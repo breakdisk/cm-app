@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useState, useEffect } from "react";
-import { Menu, X, Zap } from "lucide-react";
+import { Menu, X } from "lucide-react";
 
 const navLinks = [
   { label: "Platform", href: "#platform" },
@@ -35,17 +35,8 @@ export default function Navbar() {
         <div className="flex items-center justify-between h-16 lg:h-18">
           {/* Logo — click returns to landing home */}
           <Link href="/" className="flex items-center gap-2.5 group">
-            <div className="relative w-8 h-8 flex items-center justify-center">
-              <div className="absolute inset-0 rounded-lg bg-gradient-to-br from-cyan-neon/30 to-purple-plasma/30 group-hover:from-cyan-neon/50 group-hover:to-purple-plasma/50 transition-all duration-300" />
-              <Zap className="w-4 h-4 text-cyan-neon relative z-10" strokeWidth={2.5} />
-            </div>
-            <span
-              className="text-lg font-bold tracking-tight"
-              style={{ fontFamily: "'Space Grotesk', sans-serif" }}
-            >
-              <span className="text-gradient-brand">Cargo</span>
-              <span className="text-white">Market</span>
-            </span>
+            {/* eslint-disable-next-line @next/next/no-img-element */}
+            <img src="/cargomarket-logo.png" alt="CargoMarket" className="h-9 w-auto rounded-md" />
           </Link>
 
           {/* Desktop nav */}

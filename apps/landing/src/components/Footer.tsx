@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { Zap, Twitter, Linkedin, Github, Mail } from "lucide-react";
+import { Twitter, Linkedin, Github, Mail } from "lucide-react";
 
 // Anchors on the landing page we already render. Unknown destinations route
 // to `/` rather than `#` so clicks at least reset to the top; replace with
@@ -60,16 +60,8 @@ export default function Footer() {
           {/* Brand */}
           <div className="lg:col-span-1">
             <Link href="/" className="flex items-center gap-2.5 mb-4">
-              <div className="w-8 h-8 rounded-lg bg-gradient-to-br from-cyan-neon/30 to-purple-plasma/30 flex items-center justify-center">
-                <Zap className="w-4 h-4 text-cyan-neon" strokeWidth={2.5} />
-              </div>
-              <span
-                className="text-lg font-bold"
-                style={{ fontFamily: "'Space Grotesk', sans-serif" }}
-              >
-                <span className="text-gradient-brand">Cargo</span>
-                <span className="text-white">Market</span>
-              </span>
+              {/* eslint-disable-next-line @next/next/no-img-element */}
+              <img src="/cargomarket-logo.png" alt="CargoMarket" className="h-9 w-auto rounded-md" />
             </Link>
             <p className="text-xs text-slate-500 leading-relaxed mb-5">
               One AI logistics platform for small, medium & enterprise businesses.

@@ -23,7 +23,6 @@ import {
   ChevronLeft,
   ChevronRight,
   LogOut,
-  Zap,
   Menu,
   X,
   Container, Bike, QrCode, BadgePercent } from "lucide-react";
@@ -346,33 +345,13 @@ export default function DashboardLayout({ children }: DashboardLayoutProps) {
             )}
           </AnimatePresence>
 
-          <div className="flex items-center gap-2.5 min-w-0">
-            {/* Icon mark */}
-            <div
-              className="flex h-8 w-8 flex-shrink-0 items-center justify-center rounded-lg"
-              style={{
-                background: "linear-gradient(135deg, #A855F7 0%, #00E5FF 100%)",
-                boxShadow: "0 0 14px rgba(168,85,247,0.40)",
-              }}
-            >
-              <Zap className="h-4 w-4 text-white" strokeWidth={2.5} />
-            </div>
-
-            <AnimatePresence initial={false}>
-              {!collapsed && (
-                <motion.div
-                  initial={{ opacity: 0, width: 0 }}
-                  animate={{ opacity: 1, width: "auto" }}
-                  exit={{ opacity: 0, width: 0 }}
-                  transition={{ duration: 0.2 }}
-                  className="overflow-hidden"
-                >
-                  <span className="whitespace-nowrap font-heading text-sm font-bold tracking-tight text-white">
-                    LogisticOS
-                  </span>
-                </motion.div>
-              )}
-            </AnimatePresence>
+          <div className="flex items-center min-w-0">
+            {/* eslint-disable-next-line @next/next/no-img-element */}
+            <img
+              src={collapsed ? "/cargomarket-icon.png" : "/cargomarket-logo.png"}
+              alt="CargoMarket"
+              className={cn("flex-shrink-0 rounded-md bg-white", collapsed ? "h-8 w-8 object-cover object-left" : "h-8 w-auto")}
+            />
           </div>
         </div>
 

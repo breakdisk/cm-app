@@ -1,0 +1,186 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="stylesheet" href="_ds/industry-6aa0c804-22ae-4ce9-a071-8da5eec0344b/styles.css">
+<style>
+body { margin: 0; }
+code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .92em; }
+pre { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; line-height: 1.6; overflow-x: auto; margin: 0; }
+a { color: var(--color-accent-700); }
+a:hover { color: var(--color-accent-900); }
+</style>
+</helmet>
+
+<div style="background:var(--color-bg);color:var(--color-text);font-family:var(--font-body);padding:var(--space-8) var(--space-6);min-height:100vh">
+<div style="max-width:980px;margin:0 auto;display:flex;flex-direction:column;gap:var(--space-8)">
+
+  <header style="display:flex;flex-direction:column;gap:var(--space-2)">
+    <span style="font-family:var(--font-heading);letter-spacing:.22em;text-transform:uppercase;font-size:13px;color:var(--color-accent-700)">LogisticOS · order-intake</span>
+    <h1 style="font-family:var(--font-heading);font-weight:600;font-size:48px;line-height:1.05;margin:0">Accessorial rate card</h1>
+    <p style="margin:0;max-width:64ch;font-size:17px;line-height:1.6;color:var(--color-neutral-700);text-wrap:pretty">Helper, assembly, haul-away and carbon offset are priced in the app today and nowhere in the service. This is the config shape that moves them server-side, following order-intake's existing optional-capability pattern.</p>
+  </header>
+
+  <section class="card blueprint" style="padding:var(--space-6);display:flex;flex-direction:column;gap:var(--space-4)">
+    <i class="corner tl"></i><i class="corner tr"></i><i class="corner bl"></i><i class="corner br"></i>
+    <h2 style="font-family:var(--font-heading);font-size:26px;margin:0">Why config and not a database table</h2>
+    <p style="margin:0;font-size:16px;line-height:1.65;color:var(--color-neutral-700);max-width:70ch;text-wrap:pretty">The base tariffs are already compile-time constants in <code>Shipment::compute_base_fee</code>, and the AE table is a hand-written first cut. Accessorials belong at the same layer: a small, rarely-changing rate card that finance signs off, not per-row data. Config also means a deployment with no accessorials configured simply doesn't offer them, which is the behaviour order-intake already uses for online payment.</p>
+    <p style="margin:0;font-size:16px;line-height:1.65;color:var(--color-neutral-700);max-width:70ch;text-wrap:pretty">One departure from the existing pattern: accessorials are <em>not</em> all-or-nothing. Each is independently optional, because a market that offers haul-away but not assembly is ordinary, whereas two of three payment fields is always a misconfiguration.</p>
+  </section>
+
+  <section style="display:flex;flex-direction:column;gap:var(--space-4)">
+    <h2 style="font-family:var(--font-heading);font-size:32px;margin:0">The rate card</h2>
+    <table class="table" style="width:100%;border-collapse:collapse;font-size:15px">
+      <thead>
+        <tr>
+          <th style="text-align:left;width:22%">Code</th>
+          <th style="text-align:left;width:20%">Charged</th>
+          <th style="text-align:right;width:14%">PHP</th>
+          <th style="text-align:right;width:14%">AED</th>
+          <th style="text-align:left;width:30%">Env var</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr><td><code>helper</code></td><td>Per stair flight</td><td style="text-align:right">81200</td><td style="text-align:right">5100</td><td><code>ACCESSORIALS__HELPER__AMOUNT_CENTS</code></td></tr>
+        <tr><td><code>assembly</code></td><td>Per booking</td><td style="text-align:right">150800</td><td style="text-align:right">9500</td><td><code>ACCESSORIALS__ASSEMBLY__AMOUNT_CENTS</code></td></tr>
+        <tr><td><code>haulaway</code></td><td>Per booking</td><td style="text-align:right">226200</td><td style="text-align:right">14300</td><td><code>ACCESSORIALS__HAULAWAY__AMOUNT_CENTS</code></td></tr>
+        <tr><td><code>carbon_offset</code></td><td>Per booking</td><td style="text-align:right">23200</td><td style="text-align:right">1500</td><td><code>ACCESSORIALS__CARBON_OFFSET__AMOUNT_CENTS</code></td></tr>
+      </tbody>
+    </table>
+    <p style="margin:0;font-size:14px;line-height:1.6;color:var(--color-neutral-600);max-width:74ch">Amounts are minor units, matching <code>Money</code> everywhere else in the service. The PHP column converts the app's current figures at 58/USD; the AED column is a separate table rather than a conversion, as with <code>ae_base_fee_for</code>. Both need finance sign-off — the values here are the design's, not a commercial decision.</p>
+  </section>
+
+  <section style="display:flex;flex-direction:column;gap:var(--space-4)">
+    <h2 style="font-family:var(--font-heading);font-size:32px;margin:0">config.rs</h2>
+    <div class="card blueprint" style="padding:var(--space-6)">
+      <i class="corner tl"></i><i class="corner tr"></i><i class="corner bl"></i><i class="corner br"></i>
+      <pre>/// Optional accessorial rate card. Each entry is independently optional:
+/// an unset accessorial is simply not offered, and a quote that requests
+/// it is a 422 rather than a silent zero. Unlike `payments`, these are not
+/// bundled — a market offering haul-away but not assembly is ordinary.
+#[serde(default)]
+pub accessorials: AccessorialsConfig,
+
+#[derive(Debug, Deserialize, Clone, Default)]
+pub struct AccessorialsConfig {
+    #[serde(default)] pub helper:        Option&lt;AccessorialRate&gt;,
+    #[serde(default)] pub assembly:      Option&lt;AccessorialRate&gt;,
+    #[serde(default)] pub haulaway:      Option&lt;AccessorialRate&gt;,
+    #[serde(default)] pub carbon_offset: Option&lt;AccessorialRate&gt;,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+pub struct AccessorialRate {
+    /// Minor units, in the tenant's own currency — never converted.
+    pub amount_cents: i64,
+    /// `PHP`, `AED`. Must match the tenant's JWT currency claim or the
+    /// quote is refused, so a misconfigured market cannot underbill.
+    pub currency: String,
+    /// `Booking` (once) or `StairFlight` (multiplied by the count the
+    /// caller states). Defaults to `Booking`.
+    #[serde(default)] pub basis: AccessorialBasis,
+    /// Cap on a multiplied basis. `helper` without one lets a caller
+    /// state 400 flights.
+    #[serde(default)] pub max_units: Option&lt;u16&gt;,
+}
+
+#[derive(Debug, Deserialize, Clone, Default, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum AccessorialBasis {
+    #[default] Booking,
+    StairFlight,
+}</pre>
+    </div>
+  </section>
+
+  <section style="display:flex;flex-direction:column;gap:var(--space-4)">
+    <h2 style="font-family:var(--font-heading);font-size:32px;margin:0">Pricing them</h2>
+    <div class="card blueprint" style="padding:var(--space-6)">
+      <i class="corner tl"></i><i class="corner tr"></i><i class="corner bl"></i><i class="corner br"></i>
+      <pre>/// Total for the requested accessorials, or the first offending code.
+/// Server-side and nowhere else, same rule as `quote_price_cents`: the
+/// caller states which accessorials and how many units, never the price.
+pub fn price_accessorials(
+    cfg:      &amp;AccessorialsConfig,
+    currency: Currency,
+    requested: &amp;[AccessorialRequest],
+) -> Result&lt;Money, AccessorialError&gt; {
+    let mut total = 0i64;
+    for req in requested {
+        let rate = cfg.lookup(&amp;req.code)
+            .ok_or(AccessorialError::NotOffered(req.code.clone()))?;
+        if rate.currency != currency.as_str() {
+            return Err(AccessorialError::CurrencyMismatch(req.code.clone()));
+        }
+        let units = match rate.basis {
+            AccessorialBasis::Booking     => 1,
+            AccessorialBasis::StairFlight => req.units.unwrap_or(0),
+        };
+        if let Some(max) = rate.max_units {
+            if units > max {
+                return Err(AccessorialError::TooManyUnits(req.code.clone(), max));
+            }
+        }
+        total = total.saturating_add(rate.amount_cents * units as i64);
+    }
+    Ok(Money::new(total, currency))
+}</pre>
+    </div>
+    <p style="margin:0;font-size:15px;line-height:1.6;color:var(--color-neutral-700);max-width:74ch">Call it from <code>get_quote</code> and fold the result into the amount the quote token is signed over, so the accessorials are covered by the same tamper check as the carriage fee. <code>POST /v1/shipments</code> re-prices and compares, exactly as it does now for service type and weight.</p>
+  </section>
+
+  <section style="display:flex;flex-direction:column;gap:var(--space-4)">
+    <h2 style="font-family:var(--font-heading);font-size:32px;margin:0">What the app needs back</h2>
+    <div class="card blueprint" style="padding:var(--space-6)">
+      <i class="corner tl"></i><i class="corner tr"></i><i class="corner bl"></i><i class="corner br"></i>
+      <pre>GET /v1/accessorials     → what this tenant offers, for rendering the toggles
+
+{
+  "currency": "PHP",
+  "items": [
+    { "code": "helper",        "amount_cents": 81200,  "basis": "stair_flight", "max_units": 8 },
+    { "code": "assembly",      "amount_cents": 150800, "basis": "booking" },
+    { "code": "haulaway",      "amount_cents": 226200, "basis": "booking" },
+    { "code": "carbon_offset", "amount_cents": 23200,  "basis": "booking" }
+  ]
+}
+
+POST /v1/shipments/quote → add to the existing body
+
+  "accessorials": [ { "code": "helper", "units": 2 }, { "code": "haulaway" } ]
+
+QuoteResponse gains a breakdown, so the review screen can itemise what
+it charges without recomputing anything:
+
+  "breakdown": {
+    "currency":          "PHP",
+    "carriage_cents":    1062300,
+    "accessorial_cents": 388600,
+    "total_cents":       1450900,
+    "items": [
+      { "code": "helper",   "units": 2, "amount_cents": 162400 },
+      { "code": "haulaway", "units": 1, "amount_cents": 226200 }
+    ]
+  }</pre>
+    </div>
+    <p style="margin:0;font-size:15px;line-height:1.6;color:var(--color-neutral-700);max-width:74ch">The app currently hardcodes these four amounts in one <code>ACCESSORIALS</code> object in the Consumer design, which is the shape <code>GET /v1/accessorials</code> would replace one-for-one. <code>threshold</code> stays at zero and needs no entry — it is a promise about where the driver puts the item, not a charge.</p>
+  </section>
+
+  <section class="card blueprint" style="padding:var(--space-6);display:flex;flex-direction:column;gap:var(--space-4)">
+    <i class="corner tl"></i><i class="corner tr"></i><i class="corner bl"></i><i class="corner br"></i>
+    <h2 style="font-family:var(--font-heading);font-size:26px;margin:0">Two open questions</h2>
+    <p style="margin:0;font-size:16px;line-height:1.65;color:var(--color-neutral-700);max-width:70ch"><strong style="font-weight:600">Does the driver get paid for them?</strong> Helper and haul-away are labour the driver performs. Nothing in driver-ops splits an accessorial into driver earnings, so today the whole amount would sit with the platform. That is a payout question, not a pricing one, but it has to be answered before helper goes live.</p>
+    <p style="margin:0;font-size:16px;line-height:1.65;color:var(--color-neutral-700);max-width:70ch"><strong style="font-weight:600">Who confirms a stair flight?</strong> The customer states the count at booking and the price follows from it. If the real building has four flights and they said two, either the driver adjusts it at the stop — which needs an amend-the-job endpoint that does not exist — or the platform absorbs it. The design assumes the customer's word is final.</p>
+  </section>
+
+</div>
+</div>
+</x-dc>
+</body>
+</html>

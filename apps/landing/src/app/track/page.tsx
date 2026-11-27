@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useState } from "react";
 import { motion, AnimatePresence } from "framer-motion";
-import { Search, Package, Loader2, MapPin, Clock, CheckCircle2, XCircle, Truck, Zap } from "lucide-react";
+import { Search, Package, Loader2, MapPin, Clock, CheckCircle2, XCircle, Truck } from "lucide-react";
 
 import { API_BASE } from "@/lib/api-base";
 
@@ -102,14 +102,8 @@ export default function TrackPage() {
 
       <div className="max-w-2xl mx-auto relative">
         <a href="/" className="flex items-center gap-2.5 mb-12">
-          <div className="relative w-7 h-7 flex items-center justify-center">
-            <div className="absolute inset-0 rounded-lg bg-gradient-to-br from-cyan-neon/30 to-purple-plasma/30" />
-            <Zap className="w-3.5 h-3.5 text-cyan-neon relative z-10" strokeWidth={2.5} />
-          </div>
-          <span className="text-base font-bold tracking-tight" style={{ fontFamily: "'Space Grotesk', sans-serif" }}>
-            <span className="bg-gradient-to-r from-cyan-neon to-purple-plasma bg-clip-text text-transparent">Cargo</span>
-            <span className="text-white">Market</span>
-          </span>
+          {/* eslint-disable-next-line @next/next/no-img-element */}
+          <img src="/cargomarket-logo.png" alt="CargoMarket" className="h-9 w-auto rounded-md" />
         </a>
 
         <h1 className="text-3xl font-bold text-white mb-2" style={{ fontFamily: "'Space Grotesk', sans-serif" }}>

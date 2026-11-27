@@ -13,7 +13,7 @@ import {
   isSignInWithEmailLink,
   signInWithEmailLink,
 } from "firebase/auth";
-import { Building2, ShieldCheck, Handshake, User, Loader2, Mail, Zap } from "lucide-react";
+import { Building2, ShieldCheck, Handshake, User, Loader2, Mail } from "lucide-react";
 
 const ROLES = [
   {
@@ -257,14 +257,8 @@ function LoginPageInner() {
         className="w-full max-w-lg"
       >
         <a href="/" className="flex items-center gap-2.5 justify-center mb-8">
-          <div className="relative w-8 h-8 flex items-center justify-center">
-            <div className="absolute inset-0 rounded-lg bg-gradient-to-br from-cyan-neon/30 to-purple-plasma/30" />
-            <Zap className="w-4 h-4 text-cyan-neon relative z-10" strokeWidth={2.5} />
-          </div>
-          <span className="text-lg font-bold tracking-tight" style={{ fontFamily: "'Space Grotesk', sans-serif" }}>
-            <span className="bg-gradient-to-r from-cyan-neon via-purple-plasma to-green-signal bg-clip-text text-transparent">Cargo</span>
-            <span className="text-white">Market</span>
-          </span>
+          {/* eslint-disable-next-line @next/next/no-img-element */}
+          <img src="/cargomarket-logo.png" alt="CargoMarket" className="h-10 w-auto rounded-md" />
         </a>
 
         <div className="rounded-2xl border border-white/[0.08] bg-white/[0.03] backdrop-blur-xl p-8 shadow-glass-lg">

@@ -1,0 +1,152 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="stylesheet" href="_ds/industry-6aa0c804-22ae-4ce9-a071-8da5eec0344b/styles.css">
+<style>
+body { margin: 0; }
+code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .9em; }
+</style>
+</helmet>
+
+<div style="background:var(--color-bg);color:var(--color-text);font-family:var(--font-body);padding:var(--space-8) var(--space-6);min-height:100vh">
+<div style="max-width:1080px;margin:0 auto;display:flex;flex-direction:column;gap:var(--space-8)">
+
+  <header style="display:flex;flex-direction:column;gap:var(--space-2)">
+    <span style="font-family:var(--font-heading);letter-spacing:.22em;text-transform:uppercase;font-size:13px;color:var(--color-accent-700)">LogisticOS · Mobile design → backend</span>
+    <h1 style="font-family:var(--font-heading);font-weight:600;font-size:52px;line-height:1.05;margin:0;text-wrap:balance">Wiring map</h1>
+    <p style="margin:0;max-width:62ch;font-size:17px;line-height:1.6;color:var(--color-neutral-700);text-wrap:pretty">Every screen in the Driver and Consumer designs, matched to the service endpoint that backs it and the file in your repo where the call already lives. Four items have no endpoint yet; they are listed at the end.</p>
+  </header>
+
+  <section class="card blueprint" style="padding:var(--space-6);display:flex;flex-direction:column;gap:var(--space-4)">
+    <i class="corner tl"></i><i class="corner tr"></i><i class="corner bl"></i><i class="corner br"></i>
+    <h2 style="font-family:var(--font-heading);font-size:26px;margin:0">How the connection actually happens</h2>
+    <p style="margin:0;font-size:16px;line-height:1.65;color:var(--color-neutral-700);max-width:70ch;text-wrap:pretty">The design is not wired to anything and does not need to be. Both app shells already have a working transport layer — the design supplies the screens, states and copy that those calls render into.</p>
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:var(--space-6);margin-top:var(--space-2)">
+      <div style="display:flex;flex-direction:column;gap:var(--space-2)">
+        <span style="font-family:var(--font-heading);letter-spacing:.18em;text-transform:uppercase;font-size:12px;color:var(--color-accent-700)">Consumer app</span>
+        <p style="margin:0;font-size:15px;line-height:1.6;color:var(--color-neutral-700)">React Native / Expo. Axios clients per service in <code>src/services/api/</code>, JWT from <code>expo-secure-store</code>, automatic refresh against identity on 401, three network retries with exponential backoff. Screens go in <code>src/screens/</code> beside the eleven that exist.</p>
+      </div>
+      <div style="display:flex;flex-direction:column;gap:var(--space-2)">
+        <span style="font-family:var(--font-heading);letter-spacing:.18em;text-transform:uppercase;font-size:12px;color:var(--color-accent-700)">Driver app</span>
+        <p style="margin:0;font-size:15px;line-height:1.6;color:var(--color-neutral-700)">Android / Kotlin, Retrofit interfaces in <code>core/network/…/service/</code>. Feature modules already exist for every area the design covers: <code>home</code>, <code>route</code>, <code>pickup</code>, <code>delivery</code>, <code>pod</code>, <code>scanner</code>, <code>profile</code>, <code>navigation</code>.</p>
+      </div>
+      <div style="display:flex;flex-direction:column;gap:var(--space-2)">
+        <span style="font-family:var(--font-heading);letter-spacing:.18em;text-transform:uppercase;font-size:12px;color:var(--color-accent-700)">One caution</span>
+        <p style="margin:0;font-size:15px;line-height:1.6;color:var(--color-neutral-700)">The codebase specifies a dark neon glassmorphism language; these designs were built on the Industry system. Pick one before implementation starts, or the apps will diverge from the portals.</p>
+      </div>
+    </div>
+  </section>
+
+  <section style="display:flex;flex-direction:column;gap:var(--space-4)">
+    <h2 style="font-family:var(--font-heading);font-size:32px;margin:0">Consumer app</h2>
+    <table class="table" style="width:100%;border-collapse:collapse;font-size:14px">
+      <thead>
+        <tr>
+          <th style="text-align:left;width:22%">Design screen</th>
+          <th style="text-align:left;width:34%">Endpoint</th>
+          <th style="text-align:left;width:22%">Service</th>
+          <th style="text-align:left;width:22%">Where it lives</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr><td>Quote / price estimate</td><td><code>POST /v1/shipments/quote</code></td><td>order-intake</td><td><code>api/shipments.ts</code></td></tr>
+        <tr><td>Book move</td><td><code>POST /v1/shipments</code></td><td>order-intake</td><td><code>api/shipments.ts</code></td></tr>
+        <tr><td>AR item scan</td><td>feeds <code>weight_grams</code>, <code>length_cm</code>, <code>width_cm</code>, <code>height_cm</code> into the create call</td><td>—</td><td><code>modules/ar-measurement</code></td></tr>
+        <tr><td>My moves list</td><td><code>GET /v1/shipments</code></td><td>order-intake</td><td><code>api/shipments.ts</code></td></tr>
+        <tr><td>Live tracking</td><td><code>GET /v1/tracking/:shipmentId</code> — returns <code>driver{name,lat,lng,heading}</code></td><td>delivery-experience</td><td><code>api/tracking.ts</code></td></tr>
+        <tr><td>Driver location map</td><td>same response; currently a 30&nbsp;s poll</td><td>delivery-experience</td><td><code>subscribeToTrackingUpdates</code></td></tr>
+        <tr><td>Delivery PIN block</td><td><code>POST /v1/otps/generate</code></td><td>pod</td><td>new call</td></tr>
+        <tr><td>Chat</td><td><code>POST /v1/agents/chat</code>, <code>GET /v1/agents/chat/:id</code></td><td>ai-layer</td><td><code>api/ai.ts</code></td></tr>
+        <tr><td>Reschedule</td><td><code>POST /v1/tracking/:trackingNumber/reschedule</code></td><td>delivery-experience</td><td><code>api/tracking.ts</code></td></tr>
+        <tr><td>Rate the move</td><td><code>POST /v1/tracking/:trackingNumber/feedback</code></td><td>delivery-experience</td><td><code>api/tracking.ts</code></td></tr>
+        <tr><td>Payment</td><td><code>checkout_url</code> and <code>payment_status</code> on the shipment response</td><td>payments</td><td><code>api/invoices.ts</code></td></tr>
+        <tr><td>Market / currency</td><td><code>currency</code> on the quote response; <code>country_code</code> on the address</td><td>order-intake</td><td><code>api/shipments.ts</code></td></tr>
+      </tbody>
+    </table>
+    <p style="margin:0;font-size:14px;line-height:1.6;color:var(--color-neutral-600);max-width:74ch">The design's market switcher should not be a client setting. Currency follows <code>country_code</code> on the pickup address and the <code>currency</code> the quote returns, which is what the backend already does.</p>
+  </section>
+
+  <section style="display:flex;flex-direction:column;gap:var(--space-4)">
+    <h2 style="font-family:var(--font-heading);font-size:32px;margin:0">Driver app</h2>
+    <table class="table" style="width:100%;border-collapse:collapse;font-size:14px">
+      <thead>
+        <tr>
+          <th style="text-align:left;width:22%">Design screen</th>
+          <th style="text-align:left;width:34%">Endpoint</th>
+          <th style="text-align:left;width:22%">Service</th>
+          <th style="text-align:left;width:22%">Where it lives</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr><td>Loads board</td><td><code>GET /v1/offers/open</code></td><td>driver-ops</td><td><code>DriverOpsApiService.kt</code></td></tr>
+        <tr><td>Claim / pass a load</td><td><code>POST /v1/offers/{id}/claim</code> · <code>/pass</code> · <code>/seen</code></td><td>driver-ops</td><td><code>DriverOpsApiService.kt</code></td></tr>
+        <tr><td>Duty on / off toggle</td><td><code>POST /v1/drivers/go-online</code> · <code>/go-offline</code></td><td>driver-ops</td><td><code>DriverOpsApiService.kt</code></td></tr>
+        <tr><td>Assignment accept</td><td><code>PUT /v1/assignments/{id}/accept</code> · <code>/reject</code></td><td>driver-ops</td><td><code>DriverOpsApiService.kt</code></td></tr>
+        <tr><td>Route stop list</td><td><code>GET /v1/tasks</code></td><td>driver-ops</td><td><code>feature/route</code></td></tr>
+        <tr><td>Navigate</td><td>Google Directions</td><td>—</td><td><code>DirectionsApiService.kt</code></td></tr>
+        <tr><td>Start / complete / fail stop</td><td><code>PUT /v1/tasks/{id}/start</code> · <code>/complete</code> · <code>/fail</code></td><td>driver-ops</td><td><code>DriverOpsApiService.kt</code></td></tr>
+        <tr><td>Location ping</td><td><code>POST /v1/location</code> · <code>/v1/location/bulk</code></td><td>driver-ops</td><td><code>core/location</code></td></tr>
+        <tr><td>POD — PIN entry</td><td><code>POST /v1/otps/verify</code></td><td>pod</td><td><code>PodApiService.kt</code></td></tr>
+        <tr><td>POD — three photo frames</td><td><code>POST /v1/pods</code> → <code>/{id}/upload-url</code> → <code>/{id}/photos</code> → <code>PUT /{id}/submit</code></td><td>pod</td><td><code>PodApiService.kt</code></td></tr>
+        <tr><td>POD — signature</td><td><code>PUT /v1/pods/{id}/signature</code></td><td>pod</td><td><code>PodApiService.kt</code></td></tr>
+        <tr><td>Pickup proof</td><td><code>POST /v1/pod/pops</code> → <code>/{id}/upload-url</code> → <code>/{id}/submit</code></td><td>pod</td><td><code>PodApiService.kt</code></td></tr>
+        <tr><td>Compliance credentials</td><td><code>GET /api/v1/compliance/me/profile</code> · <code>POST /api/v1/compliance/me/documents/upload</code></td><td>compliance</td><td><code>ComplianceApiService.kt</code></td></tr>
+        <tr><td>Earnings</td><td><code>GET /v1/drivers/me/earnings</code></td><td>driver-ops</td><td><code>DriverOpsApiService.kt</code></td></tr>
+        <tr><td>COD held</td><td><code>GET /v1/cod/driver-ledger/me</code></td><td>payments</td><td><code>PaymentsApiService.kt</code></td></tr>
+        <tr><td>Hub scan</td><td><code>POST /v1/hub-transfer/scans</code> · <code>GET /v1/hub-transfer/shipment-by-awb</code></td><td>hub-ops</td><td><code>HubOpsApiService.kt</code></td></tr>
+        <tr><td>Sign in</td><td><code>POST /v1/auth/otp/send</code> · <code>/otp/verify</code> · <code>/refresh</code></td><td>identity</td><td><code>IdentityApiService.kt</code></td></tr>
+      </tbody>
+    </table>
+    <p style="margin:0;font-size:14px;line-height:1.6;color:var(--color-neutral-600);max-width:74ch">The three POD frames in the design — items, door, wide — are three passes of upload-url plus attach-photo before a single submit. The endpoint already accepts multiple photos per POD, so no backend change is needed.</p>
+  </section>
+
+  <section class="card blueprint" style="padding:var(--space-6);display:flex;flex-direction:column;gap:var(--space-4)">
+    <i class="corner tl"></i><i class="corner tr"></i><i class="corner bl"></i><i class="corner br"></i>
+    <h2 style="font-family:var(--font-heading);font-size:32px;margin:0">Four things the design needs that the backend does not have</h2>
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:var(--space-6)">
+      <div style="display:flex;flex-direction:column;gap:var(--space-2)">
+        <span class="tag tag-accent" style="align-self:flex-start">01</span>
+        <h3 style="font-family:var(--font-heading);font-size:20px;margin:0">Driver ↔ customer chat</h3>
+        <p style="margin:0;font-size:14px;line-height:1.6;color:var(--color-neutral-700)"><code>/v1/agents/chat</code> is customer-to-AI with escalation to an operator. There is no thread between the two people on a job. Needs a message entity, a Kafka topic and push fan-out on both sides.</p>
+      </div>
+      <div style="display:flex;flex-direction:column;gap:var(--space-2)">
+        <span class="tag tag-accent" style="align-self:flex-start">02</span>
+        <h3 style="font-family:var(--font-heading);font-size:20px;margin:0">Masked voice calling</h3>
+        <p style="margin:0;font-size:14px;line-height:1.6;color:var(--color-neutral-700)">Tracking returns <code>driverPhone</code> in the clear. The Call button can dial it natively today, but number masking needs a proxy-number provider alongside the existing Twilio SMS integration.</p>
+      </div>
+      <div style="display:flex;flex-direction:column;gap:var(--space-2)">
+        <span class="tag tag-accent" style="align-self:flex-start">03</span>
+        <h3 style="font-family:var(--font-heading);font-size:20px;margin:0">Hours-of-service clock</h3>
+        <p style="margin:0;font-size:14px;line-height:1.6;color:var(--color-neutral-700)">Go-online and go-offline record duty state but return no accumulated driving time. The clock on the duty card needs a server-side counter, since a local timer is not defensible in an audit.</p>
+      </div>
+      <div style="display:flex;flex-direction:column;gap:var(--space-2)">
+        <span class="tag tag-accent" style="align-self:flex-start">04</span>
+        <h3 style="font-family:var(--font-heading);font-size:20px;margin:0">Live location stream</h3>
+        <p style="margin:0;font-size:14px;line-height:1.6;color:var(--color-neutral-700)">Tracking polls every thirty seconds. The moving-vehicle map reads as broken at that interval. Either drop the poll to five seconds while the tracking screen is open, or add an SSE endpoint on delivery-experience.</p>
+      </div>
+    </div>
+  </section>
+
+  <section style="display:flex;flex-direction:column;gap:var(--space-4)">
+    <h2 style="font-family:var(--font-heading);font-size:32px;margin:0">Suggested order of work</h2>
+    <ol style="margin:0;padding-left:1.3em;display:flex;flex-direction:column;gap:var(--space-3);font-size:16px;line-height:1.6;color:var(--color-neutral-700);max-width:72ch">
+      <li>Settle the visual language — Industry or the dark neon system in <code>CLAUDE.md</code>. Everything downstream depends on it.</li>
+      <li>Rebuild the driver Loads board and duty card against <code>/v1/offers/open</code> and the go-online pair. Both endpoints are live, so this is a pure UI swap in <code>feature/home</code>.</li>
+      <li>Rebuild the POD flow in <code>feature/pod</code> to the three-frame design. No backend change needed.</li>
+      <li>Rebuild consumer booking and tracking. Drop the tracking poll interval at the same time.</li>
+      <li>Open tickets for the four gaps above; ship the screens with the Call button dialing natively and Chat pointed at the AI agent until the direct thread exists.</li>
+    </ol>
+  </section>
+
+</div>
+</div>
+</x-dc>
+</body>
+</html>

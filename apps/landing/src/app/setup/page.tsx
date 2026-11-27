@@ -3,7 +3,7 @@
 import { Suspense, useState } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import { motion } from "framer-motion";
-import { Building2, Globe2, Coins, Loader2, Zap, ArrowRight } from "lucide-react";
+import { Building2, Globe2, Coins, Loader2, ArrowRight } from "lucide-react";
 
 /**
  * Draft-tenant onboarding wizard.
@@ -98,14 +98,8 @@ function SetupPageInner() {
         className="w-full max-w-lg"
       >
         <div className="flex items-center gap-2.5 justify-center mb-8">
-          <div className="relative w-8 h-8 flex items-center justify-center">
-            <div className="absolute inset-0 rounded-lg bg-gradient-to-br from-cyan-neon/30 to-purple-plasma/30" />
-            <Zap className="w-4 h-4 text-cyan-neon relative z-10" strokeWidth={2.5} />
-          </div>
-          <span className="text-lg font-bold tracking-tight" style={{ fontFamily: "'Space Grotesk', sans-serif" }}>
-            <span className="bg-gradient-to-r from-cyan-neon via-purple-plasma to-green-signal bg-clip-text text-transparent">Cargo</span>
-            <span className="text-white">Market</span>
-          </span>
+          {/* eslint-disable-next-line @next/next/no-img-element */}
+          <img src="/cargomarket-logo.png" alt="CargoMarket" className="h-10 w-auto rounded-md" />
         </div>
 
         <form

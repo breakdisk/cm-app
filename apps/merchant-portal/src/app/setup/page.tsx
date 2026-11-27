@@ -15,7 +15,7 @@
 import { useState } from "react";
 import { useRouter } from "next/navigation";
 import { motion } from "framer-motion";
-import { Zap, Building2, Globe, ChevronRight, Loader2, CheckCircle2 } from "lucide-react";
+import { Building2, Globe, ChevronRight, Loader2, CheckCircle2 } from "lucide-react";
 import { identityApi } from "@/lib/api/identity";
 
 // ── Supported currencies + regions ───────────────────────────────────────────
@@ -124,15 +124,8 @@ export default function SetupPage() {
       >
         {/* Logo */}
         <div className="mb-8 flex flex-col items-center gap-3">
-          <div
-            className="flex h-12 w-12 items-center justify-center rounded-2xl"
-            style={{
-              background: "linear-gradient(135deg, #00E5FF 0%, #A855F7 100%)",
-              boxShadow: "0 0 24px rgba(0,229,255,0.4)",
-            }}
-          >
-            <Zap className="h-6 w-6 text-white" strokeWidth={2.5} />
-          </div>
+          {/* eslint-disable-next-line @next/next/no-img-element */}
+          <img src="/cargomarket-logo.png" alt="CargoMarket" className="h-14 w-auto rounded-lg" />
           <div className="text-center">
             <h1 className="font-heading text-2xl font-bold text-white">
               Welcome to CargoMarket

@@ -1,0 +1,1447 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="stylesheet" href="_ds/industry-6aa0c804-22ae-4ce9-a071-8da5eec0344b/styles.css">
+<script src="_ds/industry-6aa0c804-22ae-4ce9-a071-8da5eec0344b/_ds_bundle.js"></script>
+<style>
+@keyframes v2-in { from { opacity: 0; transform: translateY(14px) scale(.985) } to { opacity: 1; transform: none } }
+@keyframes v2-breathe { 0%,100% { transform: translate3d(0,0,0) scale(1); opacity: .55 } 50% { transform: translate3d(0,-24px,0) scale(1.12); opacity: .8 } }
+@keyframes v2-pulse { 0%,100% { opacity: .25 } 50% { opacity: 1 } }
+@keyframes v2-ring { 0% { transform: scale(.9); opacity: .5 } 100% { transform: scale(1.9); opacity: 0 } }
+@keyframes v2-bar { 0%,100% { transform: scaleY(.22) } 50% { transform: scaleY(1) } }
+@keyframes v2-sweep { from { transform: translateY(-120%) } to { transform: translateY(240%) } }
+@keyframes v2-orbit { to { transform: rotate(360deg) } }
+@keyframes v2-typing { 0%,100% { transform: translateY(0); opacity: .35 } 50% { transform: translateY(-4px); opacity: 1 } }
+@keyframes v2-ping { 0% { transform: scale(.92); opacity: .7 } 100% { transform: scale(1.35); opacity: 0 } }
+.v2-hscroll { scrollbar-width: none; -ms-overflow-style: none; }
+.v2-hscroll::-webkit-scrollbar { display: none; }
+</style>
+</helmet>
+
+<div style="position:absolute;inset:0;overflow:hidden;background:#0a0c0f;display:flex;align-items:center;justify-content:center">
+<div style="position:absolute;top:14px;left:14px;z-index:9;display:flex;gap:6px;padding:5px;border-radius:999px;background:rgba(255,255,255,.06);border:1px solid rgba(255,255,255,.1)">
+  <sc-for list="{{ platforms }}" as="p" hint-placeholder-count="2">
+    <button onClick="{{ p.pick }}" style="all:unset;cursor:pointer;font-size:11px;font-weight:600;letter-spacing:.14em;text-transform:uppercase;padding:7px 12px;border-radius:999px;color:{{ p.fg }};background:{{ p.bg }};transition:background .25s,color .25s">{{ p.label }}</button>
+  </sc-for>
+</div>
+
+<div style="position:relative;width:100%;max-width:{{ deviceW }};height:100%;max-height:{{ deviceH }};flex:none;overflow:hidden;border-radius:{{ deviceRadius }};background:#05070a;color:#f2f6fa;font-family:var(--font-body);font-size:15px;-webkit-font-smoothing:antialiased">
+
+<div style="position:absolute;top:0;left:0;right:0;z-index:8;height:{{ statusH }};padding:0 {{ statusPad }};display:flex;align-items:center;justify-content:space-between;font-size:13px;font-weight:600;color:rgba(242,246,250,.72);pointer-events:none">
+  <span style="letter-spacing:{{ clockTrack }}">{{ clock }}</span>
+  <span style="display:flex;align-items:center;gap:6px">
+    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1"><path d="M5 12.5a10 10 0 0114 0M8.5 16a5 5 0 017 0M12 19.5h.01"/></svg>
+    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1"><path d="M3 8h14a2 2 0 012 2v4a2 2 0 01-2 2H3zM22 11v2"/><path d="M5 10h9v4H5z" fill="currentColor" stroke="none"/></svg>
+  </span>
+</div>
+
+<sc-if value="{{ isIOS }}" hint-placeholder-val="{{ true }}">
+  <span style="position:absolute;top:9px;left:50%;transform:translateX(-50%);z-index:9;width:104px;height:28px;border-radius:999px;background:#000000"></span>
+</sc-if>
+
+<span style="position:absolute;bottom:{{ handleBottom }};left:50%;transform:translateX(-50%);z-index:9;width:{{ handleW }};height:{{ handleH }};border-radius:999px;background:{{ handleBg }};pointer-events:none"></span>
+
+
+<div style="position:absolute;inset:-20%;pointer-events:none">
+  <span style="position:absolute;left:-10%;top:4%;width:70%;height:34%;border-radius:50%;background:radial-gradient(circle,rgba(45,212,232,.30),transparent 70%);filter:blur(46px);animation:v2-breathe 13s ease-in-out infinite"></span>
+  <span style="position:absolute;right:-16%;top:36%;width:64%;height:30%;border-radius:50%;background:radial-gradient(circle,rgba(89,128,166,.36),transparent 70%);filter:blur(52px);animation:v2-breathe 17s ease-in-out infinite reverse"></span>
+  <span style="position:absolute;left:6%;bottom:-6%;width:78%;height:28%;border-radius:50%;background:radial-gradient(circle,rgba(255,176,32,.14),transparent 70%);filter:blur(60px);animation:v2-breathe 21s ease-in-out infinite"></span>
+</div>
+
+<sc-if value="{{ isHome }}" hint-placeholder-val="{{ true }}">
+<div style="position:absolute;inset:0;display:flex;flex-direction:column">
+  <div style="padding:52px 20px 8px;display:flex;align-items:center;justify-content:space-between">
+    <div style="display:flex;align-items:center;gap:10px">
+      <span style="position:relative;width:26px;height:26px;display:flex;align-items:center;justify-content:center">
+        <span style="position:absolute;inset:0;border-radius:50%;border:1px solid rgba(45,212,232,.5);animation:v2-ring 3.2s ease-out infinite"></span>
+        <span style="width:9px;height:9px;border-radius:50%;background:#2dd4e8;box-shadow:0 0 14px 2px rgba(45,212,232,.75)"></span>
+      </span>
+      <span style="font-family:var(--font-heading);font-weight:600;font-size:15px;letter-spacing:.22em">HAULLINE</span>
+    </div>
+    <div style="display:flex;gap:10px">
+      <sc-if value="{{ supportUnread }}" hint-placeholder-val="{{ false }}">
+        <button onClick="{{ goSupport }}" style="all:unset;cursor:pointer;position:relative;width:44px;height:44px;border-radius:14px;display:flex;align-items:center;justify-content:center;background:rgba(255,176,32,.1);backdrop-filter:blur(20px);-webkit-backdrop-filter:blur(20px);border:1px solid rgba(255,176,32,.32);transition:transform .32s cubic-bezier(.34,1.56,.64,1)" style-active="transform:scale(.9)" aria-label="A person replied in support">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#ffb020" stroke-width="1.6"><path d="M21 11.5a8.4 8.4 0 01-.9 3.8 8.5 8.5 0 01-7.6 4.7 8.4 8.4 0 01-3.8-.9L3 21l1.9-5.7a8.4 8.4 0 01-.9-3.8 8.5 8.5 0 014.7-7.6 8.4 8.4 0 013.8-.9h.5a8.5 8.5 0 018 8v.5z"/></svg>
+          <span style="position:absolute;top:-2px;right:-2px;width:12px;height:12px;border-radius:50%;background:#ffb020;border:2px solid #07090c;animation:v2-pulse 2s ease-in-out infinite"></span>
+        </button>
+      </sc-if>
+      <button onClick="{{ goRules }}" style="all:unset;cursor:pointer;width:44px;height:44px;border-radius:14px;display:flex;align-items:center;justify-content:center;background:rgba(255,255,255,.05);backdrop-filter:blur(20px);-webkit-backdrop-filter:blur(20px);border:1px solid rgba(255,255,255,.09);transition:transform .32s cubic-bezier(.34,1.56,.64,1),background .2s" style-hover="background:rgba(255,255,255,.1)" style-active="transform:scale(.9)" aria-label="Coverage and rules">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="rgba(242,246,250,.8)" stroke-width="1.5"><path d="M12 3l7 3v6c0 4.4-3 7.6-7 9-4-1.4-7-4.6-7-9V6z"/><path d="M9.2 12.2l2 2 3.6-4"/></svg>
+      </button>
+      <button onClick="{{ goWallet }}" style="all:unset;cursor:pointer;width:44px;height:44px;border-radius:14px;display:flex;align-items:center;justify-content:center;background:rgba(255,255,255,.05);backdrop-filter:blur(20px);-webkit-backdrop-filter:blur(20px);border:1px solid rgba(255,255,255,.09);transition:transform .32s cubic-bezier(.34,1.56,.64,1),background .2s" style-hover="background:rgba(255,255,255,.1)" style-active="transform:scale(.9)" aria-label="Payments">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="rgba(242,246,250,.8)" stroke-width="1.5"><path d="M3 7h15a3 3 0 013 3v7a3 3 0 01-3 3H5a2 2 0 01-2-2z"/><path d="M3 7V5a2 2 0 012-2h11M17 13h.01"/></svg>
+      </button>
+    </div>
+  </div>
+
+  <div style="flex:1;overflow:auto;padding:14px 20px 252px">
+    <div style="font-family:var(--font-heading);font-size:44px;line-height:.98;letter-spacing:-.015em;font-weight:200">Tell me what<br><span style="font-weight:600">needs moving.</span></div>
+    <p style="margin:14px 0 0;font-size:14px;line-height:1.5;color:rgba(242,246,250,.5);max-width:28ch">Speak or type it. I size the vehicle, price it all-in, and hold the driver.</p>
+
+    <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:22px">
+      <sc-for list="{{ suggestions }}" as="s" hint-placeholder-count="3">
+        <button onClick="{{ s.pick }}" style="all:unset;cursor:pointer;font-size:13px;padding:11px 14px;border-radius:999px;color:rgba(242,246,250,.72);background:rgba(255,255,255,.04);backdrop-filter:blur(16px);-webkit-backdrop-filter:blur(16px);border:1px solid rgba(255,255,255,.08);transition:transform .32s cubic-bezier(.34,1.56,.64,1),color .2s" style-hover="color:#f2f6fa" style-active="transform:scale(.94)">{{ s.label }}</button>
+      </sc-for>
+    </div>
+
+    <div style="display:flex;align-items:center;gap:9px;margin:34px 0 12px">
+      <span style="width:6px;height:6px;border-radius:50%;background:#2dd4e8;animation:v2-pulse 2s ease-in-out infinite"></span>
+      <span style="font-size:11px;letter-spacing:.2em;text-transform:uppercase;color:rgba(242,246,250,.45)">Live now</span>
+    </div>
+
+    <button onClick="{{ goTrack }}" style="all:unset;cursor:pointer;display:block;width:100%;box-sizing:border-box;border-radius:24px;padding:20px;background:linear-gradient(160deg,rgba(255,255,255,.09),rgba(255,255,255,.03));backdrop-filter:blur(26px) saturate(150%);-webkit-backdrop-filter:blur(26px) saturate(150%);border:1px solid rgba(255,255,255,.11);box-shadow:0 24px 60px -30px rgba(0,0,0,.9);transition:transform .4s cubic-bezier(.34,1.56,.64,1)" style-active="transform:scale(.975)">
+      <span style="display:flex;align-items:center;justify-content:space-between">
+        <span style="font-size:11px;letter-spacing:.2em;color:rgba(242,246,250,.45)">P2P-3391</span>
+        <span style="display:inline-flex;align-items:center;gap:7px;font-size:11px;letter-spacing:.14em;text-transform:uppercase;color:#2dd4e8">
+          <span style="width:5px;height:5px;border-radius:50%;background:#2dd4e8;animation:v2-pulse 1.6s ease-in-out infinite"></span>On the move
+        </span>
+      </span>
+      <span style="display:block;font-family:var(--font-heading);font-weight:300;font-size:26px;line-height:1.1;margin-top:12px">Sofa + 2 boxes<br><span style="font-weight:600">240 N Michigan</span></span>
+      <span style="display:flex;align-items:flex-end;justify-content:space-between;margin-top:18px">
+        <span style="display:block">
+          <span style="display:block;font-size:10px;letter-spacing:.2em;text-transform:uppercase;color:rgba(242,246,250,.4)">Arrives</span>
+          <span style="display:flex;align-items:baseline;gap:6px;font-family:var(--font-heading);font-weight:500;font-size:34px;line-height:1;letter-spacing:-.01em">
+            <sc-for list="{{ etaReel }}" as="c" hint-placeholder-count="4">
+              <span style="position:relative;display:inline-block;height:1em;overflow:hidden">
+                <sc-if value="{{ c.isDigit }}" hint-placeholder-val="{{ true }}">
+                  <span style="display:flex;flex-direction:column;transform:translateY({{ c.y }});transition:transform .85s cubic-bezier(.22,1,.36,1)">
+                    <sc-for list="{{ c.digits }}" as="d" hint-placeholder-count="10"><span style="height:1em;line-height:1;font-variant-numeric:tabular-nums">{{ d }}</span></sc-for>
+                  </span>
+                </sc-if>
+                <sc-if value="{{ c.flat }}"><span style="line-height:1">{{ c.ch }}</span></sc-if>
+              </span>
+            </sc-for>
+            <span style="font-size:13px;font-weight:400;color:rgba(242,246,250,.5);letter-spacing:.1em">PM</span>
+          </span>
+        </span>
+        <span style="text-align:right">
+          <span style="display:block;font-size:11px;color:rgba(242,246,250,.45)">Cargo van · 1.6 m³</span>
+          <span style="display:block;font-size:11px;color:rgba(242,246,250,.45);margin-top:2px">Dee · 3.4 km out</span>
+        </span>
+      </span>
+      <span style="display:block;height:2px;border-radius:2px;background:rgba(255,255,255,.1);margin-top:16px;position:relative;overflow:hidden">
+        <span style="position:absolute;inset:0 auto 0 0;width:{{ pctText }};background:linear-gradient(90deg,rgba(45,212,232,.4),#2dd4e8);box-shadow:0 0 12px rgba(45,212,232,.8);transition:width 1.1s cubic-bezier(.22,1,.36,1)"></span>
+      </span>
+    </button>
+
+    <sc-if value="{{ showBackhaul }}">
+      <div style="margin-top:14px;border-radius:22px;padding:18px;background:rgba(45,212,232,.07);backdrop-filter:blur(22px);-webkit-backdrop-filter:blur(22px);border:1px solid rgba(45,212,232,.24);animation:v2-in .5s cubic-bezier(.22,1,.36,1)">
+        <div style="display:flex;align-items:center;gap:9px">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="#2dd4e8" stroke-width="1.5"><path d="M13 2L3 14h7l-1 8 10-12h-7z"/></svg>
+          <span style="font-size:10px;letter-spacing:.2em;text-transform:uppercase;color:#2dd4e8">Surfaced for you · 40 min hold</span>
+        </div>
+        <div style="font-family:var(--font-heading);font-weight:300;font-size:23px;line-height:1.15;margin-top:10px">A van returns empty from Evanston. Your Thursday pallet run costs <span style="font-weight:600">$86 less</span>.</div>
+        <div style="display:flex;gap:10px;margin-top:16px">
+          <button onClick="{{ acceptBackhaul }}" style="all:unset;cursor:pointer;flex:1;height:48px;border-radius:14px;display:flex;align-items:center;justify-content:center;font-size:13px;letter-spacing:.08em;font-weight:600;color:#04222a;background:linear-gradient(180deg,#67e8f9,#22c9e0);box-shadow:0 12px 30px -12px rgba(45,212,232,.7);transition:transform .32s cubic-bezier(.34,1.56,.64,1)" style-active="transform:scale(.95)">{{ backhaulLabel }}</button>
+          <button onClick="{{ dismissBackhaul }}" style="all:unset;cursor:pointer;width:96px;height:48px;border-radius:14px;display:flex;align-items:center;justify-content:center;font-size:13px;color:rgba(242,246,250,.55);border:1px solid rgba(255,255,255,.1);transition:transform .32s cubic-bezier(.34,1.56,.64,1)" style-active="transform:scale(.95)">Not now</button>
+        </div>
+      </div>
+    </sc-if>
+  </div>
+
+  <div style="position:absolute;left:14px;right:14px;bottom:28px;border-radius:26px;padding:14px;background:rgba(14,18,24,.62);backdrop-filter:blur(34px) saturate(160%);-webkit-backdrop-filter:blur(34px) saturate(160%);border:1px solid rgba(255,255,255,.12);box-shadow:0 30px 70px -24px rgba(0,0,0,.95);transition:transform .5s cubic-bezier(.22,1,.36,1)">
+    <textarea class="input" rows="2" value="{{ prompt }}" onChange="{{ setPrompt }}" placeholder="Move my 3-seater sofa and 2 boxes downtown tomorrow at 2 PM" style="border:none;padding:0;font-size:16px;line-height:1.45;resize:none;background:transparent;color:#f2f6fa;font-family:var(--font-body)"></textarea>
+    <div style="display:flex;align-items:center;gap:10px;margin-top:12px">
+      <button onClick="{{ goVoice }}" style="all:unset;cursor:pointer;width:52px;height:52px;border-radius:16px;display:flex;align-items:center;justify-content:center;background:rgba(255,255,255,.06);border:1px solid rgba(255,255,255,.1);transition:transform .32s cubic-bezier(.34,1.56,.64,1)" style-active="transform:scale(.9)" aria-label="Speak">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#2dd4e8" stroke-width="1.5"><path d="M12 2a3 3 0 00-3 3v7a3 3 0 006 0V5a3 3 0 00-3-3z"/><path d="M19 11a7 7 0 01-14 0M12 18v4"/></svg>
+      </button>
+      <button onClick="{{ goScan }}" style="all:unset;cursor:pointer;width:52px;height:52px;border-radius:16px;display:flex;align-items:center;justify-content:center;background:rgba(255,255,255,.06);border:1px solid rgba(255,255,255,.1);transition:transform .32s cubic-bezier(.34,1.56,.64,1)" style-active="transform:scale(.9)" aria-label="Scan the item">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="rgba(242,246,250,.75)" stroke-width="1.5"><path d="M3 8V5a2 2 0 012-2h3M16 3h3a2 2 0 012 2v3M21 16v3a2 2 0 01-2 2h-3M8 21H5a2 2 0 01-2-2v-3"/><path d="M7 12h10"/></svg>
+      </button>
+      <button onClick="{{ send }}" style="all:unset;cursor:pointer;flex:1;height:52px;border-radius:16px;display:flex;align-items:center;justify-content:center;gap:10px;font-size:13px;font-weight:600;letter-spacing:.1em;color:#04222a;background:linear-gradient(180deg,#67e8f9,#22c9e0);box-shadow:0 16px 34px -14px rgba(45,212,232,.75);transition:transform .32s cubic-bezier(.34,1.56,.64,1)" style-active="transform:scale(.96)">
+        PLAN IT
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 12h14M13 6l6 6-6 6"/></svg>
+      </button>
+    </div>
+  </div>
+</div>
+</sc-if>
+
+<sc-if value="{{ isVoice }}">
+<div style="position:absolute;inset:0;display:flex;flex-direction:column;animation:v2-in .4s cubic-bezier(.22,1,.36,1)">
+  <div style="padding:52px 20px 0;display:flex;justify-content:flex-end">
+    <button onClick="{{ back }}" style="all:unset;cursor:pointer;width:44px;height:44px;border-radius:14px;display:flex;align-items:center;justify-content:center;border:1px solid rgba(255,255,255,.12);transition:transform .32s cubic-bezier(.34,1.56,.64,1)" style-active="transform:scale(.9)" aria-label="Close">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="rgba(242,246,250,.8)" stroke-width="1.5"><path d="M18 6L6 18M6 6l12 12"/></svg>
+    </button>
+  </div>
+  <div style="flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:0 26px;text-align:center">
+    <span style="position:relative;width:132px;height:132px;display:flex;align-items:center;justify-content:center">
+      <span style="position:absolute;inset:0;border-radius:50%;background:radial-gradient(circle,rgba(45,212,232,.35),transparent 68%);filter:blur(12px);animation:v2-breathe 6s ease-in-out infinite"></span>
+      <span style="position:absolute;inset:14px;border-radius:50%;border:1px solid rgba(45,212,232,.5);animation:v2-ring 2.6s ease-out infinite"></span>
+      <span style="display:flex;align-items:flex-end;gap:5px;height:44px">
+        <sc-for list="{{ bars }}" as="b" hint-placeholder-count="7">
+          <span style="width:4px;height:44px;border-radius:2px;background:#2dd4e8;transform-origin:center;animation:v2-bar 1s ease-in-out infinite;animation-delay:{{ b.delay }}"></span>
+        </sc-for>
+      </span>
+    </span>
+    <div style="font-family:var(--font-heading);font-weight:200;font-size:30px;line-height:1.16;margin-top:36px">“{{ heard }}”</div>
+    <p style="margin:16px 0 0;font-size:12px;letter-spacing:.18em;text-transform:uppercase;color:rgba(242,246,250,.42)">Listening · tap to stop</p>
+  </div>
+  <div style="padding:0 20px 34px">
+    <button onClick="{{ send }}" style="all:unset;cursor:pointer;display:flex;width:100%;height:60px;border-radius:18px;align-items:center;justify-content:center;font-size:13px;font-weight:600;letter-spacing:.1em;color:#04222a;background:linear-gradient(180deg,#67e8f9,#22c9e0);box-shadow:0 18px 40px -16px rgba(45,212,232,.75);transition:transform .32s cubic-bezier(.34,1.56,.64,1)" style-active="transform:scale(.97)">THAT'S IT — PLAN IT</button>
+  </div>
+</div>
+</sc-if>
+
+<sc-if value="{{ isThinking }}">
+<div style="position:absolute;inset:0;display:flex;flex-direction:column;padding:52px 20px 40px;animation:v2-in .4s cubic-bezier(.22,1,.36,1)">
+  <div style="display:flex;align-items:center;gap:10px">
+    <span style="width:16px;height:16px;border-radius:50%;border:1.5px solid rgba(45,212,232,.3);border-top-color:#2dd4e8;animation:v2-orbit 1s linear infinite"></span>
+    <span style="font-size:11px;letter-spacing:.2em;text-transform:uppercase;color:rgba(242,246,250,.45)">Working</span>
+  </div>
+  <div style="flex:1;display:flex;flex-direction:column;justify-content:center">
+    <sc-for list="{{ steps }}" as="st" hint-placeholder-count="5">
+      <div style="display:grid;grid-template-columns:20px 1fr;column-gap:15px;align-items:start;padding-bottom:22px;opacity:{{ st.opacity }};transform:translateY({{ st.shift }});transition:opacity .5s cubic-bezier(.22,1,.36,1),transform .5s cubic-bezier(.22,1,.36,1)">
+        <span style="width:20px;height:20px;margin-top:2px;border-radius:50%;display:flex;align-items:center;justify-content:center;border:1px solid {{ st.border }};background:{{ st.bg }}">
+          <sc-if value="{{ st.done }}"><svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="#04222a" stroke-width="3.5"><path d="M20 6L9 17l-5-5"/></svg></sc-if>
+        </span>
+        <span>
+          <span style="display:block;font-family:var(--font-heading);font-weight:500;font-size:19px;line-height:1.2">{{ st.title }}</span>
+          <span style="display:block;font-size:12px;color:rgba(242,246,250,.45);margin-top:3px;line-height:1.5">{{ st.meta }}</span>
+        </span>
+      </div>
+    </sc-for>
+  </div>
+</div>
+</sc-if>
+
+<sc-if value="{{ isPlan }}">
+<div style="position:absolute;inset:0;display:flex;flex-direction:column;animation:v2-in .4s cubic-bezier(.22,1,.36,1)">
+  <div style="padding:52px 18px 12px;display:flex;align-items:center;gap:12px">
+    <button onClick="{{ back }}" style="all:unset;cursor:pointer;width:44px;height:44px;border-radius:14px;display:flex;align-items:center;justify-content:center;transition:transform .32s cubic-bezier(.34,1.56,.64,1)" style-active="transform:scale(.9)" aria-label="Back">
+      <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="rgba(242,246,250,.8)" stroke-width="1.5"><path d="M15 18l-6-6 6-6"/></svg>
+    </button>
+    <span style="font-size:11px;letter-spacing:.2em;text-transform:uppercase;color:rgba(242,246,250,.45)">The plan</span>
+  </div>
+
+  <div style="flex:1;overflow:auto;padding:6px 20px 236px">
+    <div style="border-radius:24px;padding:18px;background:rgba(255,255,255,.045);backdrop-filter:blur(24px) saturate(150%);-webkit-backdrop-filter:blur(24px) saturate(150%);border:1px solid rgba(255,255,255,.1)">
+      <div style="display:flex;align-items:baseline;justify-content:space-between">
+        <span style="font-family:var(--font-heading);font-weight:500;font-size:19px">Cargo van</span>
+        <span style="font-size:12px;color:#2dd4e8">71% full · 1.6 of 2.3 m³</span>
+      </div>
+      <div style="display:flex;gap:3px;margin-top:14px">
+        <sc-for list="{{ fillCells }}" as="c" hint-placeholder-count="18">
+          <span style="flex:1;height:26px;border-radius:3px;background:{{ c.bg }};box-shadow:{{ c.glow }};transition:background .5s"></span>
+        </sc-for>
+      </div>
+      <p style="margin:14px 0 0;font-size:12px;color:rgba(242,246,250,.45);line-height:1.5">One trip, one driver. A smaller van would need two runs and cost {{ vanExtra }} more.</p>
+    </div>
+
+    <div style="display:flex;align-items:center;justify-content:space-between;margin:26px 0 12px">
+      <span style="font-size:11px;letter-spacing:.2em;text-transform:uppercase;color:rgba(242,246,250,.45)">Manifest</span>
+      <button onClick="{{ goScan }}" style="all:unset;cursor:pointer;font-size:12px;color:#2dd4e8">Scan another</button>
+    </div>
+    <div style="display:flex;flex-direction:column;gap:10px">
+      <sc-for list="{{ items }}" as="it" hint-placeholder-count="2">
+        <div style="border-radius:18px;padding:15px;background:rgba(255,255,255,.035);backdrop-filter:blur(18px);-webkit-backdrop-filter:blur(18px);border:1px solid rgba(255,255,255,.08);display:flex;gap:14px;align-items:flex-start">
+          <span style="width:40px;height:40px;flex:none;border-radius:12px;background:rgba(45,212,232,.1);display:flex;align-items:center;justify-content:center">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#2dd4e8" stroke-width="1.3"><path d="{{ it.icon }}"/></svg>
+          </span>
+          <span style="flex:1">
+            <span style="display:flex;align-items:baseline;justify-content:space-between;gap:10px">
+              <span style="font-family:var(--font-heading);font-weight:500;font-size:17px">{{ it.name }}</span>
+              <span style="font-size:12px;color:rgba(242,246,250,.45)">{{ it.vol }}</span>
+            </span>
+            <span style="display:block;font-size:12px;color:rgba(242,246,250,.42);margin-top:2px">{{ it.dims }}</span>
+            <sc-if value="{{ it.hasFlag }}">
+              <span style="display:inline-flex;align-items:center;gap:7px;margin-top:9px;font-size:11px;padding:6px 10px;border-radius:999px;background:rgba(255,176,32,.1);border:1px solid rgba(255,176,32,.28);color:#ffc65c">
+                <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 9v4M12 17h.01M10.3 3.9L2.4 18a2 2 0 001.7 3h15.8a2 2 0 001.7-3L13.7 3.9a2 2 0 00-3.4 0z"/></svg>
+                {{ it.flag }}
+              </span>
+            </sc-if>
+          </span>
+        </div>
+      </sc-for>
+    </div>
+
+    <div style="font-size:11px;letter-spacing:.2em;text-transform:uppercase;color:rgba(242,246,250,.45);margin:26px 0 12px">How this is priced</div>
+    <div style="border-radius:18px;padding:16px;background:rgba(255,255,255,.035);border:1px solid rgba(255,255,255,.08)">
+      <div style="display:flex;flex-direction:column;gap:12px">
+        <sc-for list="{{ feeLines }}" as="fl" hint-placeholder-count="3">
+          <div style="display:flex;align-items:baseline;justify-content:space-between;gap:12px">
+            <span style="min-width:0">
+              <span style="display:block;font-size:14px">{{ fl.label }}</span>
+              <span style="display:block;font-size:11px;color:rgba(242,246,250,.45);margin-top:2px;line-height:1.45">{{ fl.note }}</span>
+            </span>
+            <span style="flex:none;font-family:var(--font-heading);font-weight:500;font-size:17px;font-variant-numeric:tabular-nums">{{ fl.amount }}</span>
+          </div>
+        </sc-for>
+      </div>
+      <div style="height:1px;background:rgba(255,255,255,.08);margin:14px 0"></div>
+      <div style="display:flex;align-items:baseline;justify-content:space-between;gap:12px">
+        <span style="font-size:13px;color:rgba(242,246,250,.6)">Billable weight</span>
+        <span style="font-size:13px;font-variant-numeric:tabular-nums">{{ billableWeight }}</span>
+      </div>
+      <p style="margin:10px 0 0;font-size:11px;color:rgba(242,246,250,.42);line-height:1.5">Charged on the greater of scale weight and volumetric weight, at the standard 5000&nbsp;cm³/kg factor. The scan settles which one applies.</p>
+    </div>
+
+    <div style="font-size:11px;letter-spacing:.2em;text-transform:uppercase;color:rgba(242,246,250,.45);margin:26px 0 12px">Hands and muscle</div>
+    <div style="display:flex;flex-direction:column;gap:10px">
+      <sc-for list="{{ services }}" as="sv" hint-placeholder-count="4">
+        <div style="border-radius:18px;padding:15px;background:rgba(255,255,255,.035);border:1px solid rgba(255,255,255,.08);display:flex;align-items:center;gap:14px">
+          <span style="flex:1">
+            <span style="display:flex;align-items:baseline;gap:9px">
+              <span style="font-size:15px">{{ sv.label }}</span>
+              <span style="font-size:12px;color:{{ sv.priceFg }};font-variant-numeric:tabular-nums">{{ sv.price }}</span>
+            </span>
+            <span style="display:block;font-size:11px;color:rgba(242,246,250,.4);margin-top:2px">{{ sv.hint }}</span>
+          </span>
+          <sc-if value="{{ sv.isStepper }}">
+            <span style="display:flex;align-items:center;gap:6px">
+              <button onClick="{{ sv.dec }}" style="all:unset;cursor:pointer;width:36px;height:36px;border-radius:11px;display:flex;align-items:center;justify-content:center;border:1px solid rgba(255,255,255,.12);transition:transform .3s cubic-bezier(.34,1.56,.64,1)" style-active="transform:scale(.88)" aria-label="Fewer flights">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="rgba(242,246,250,.8)" stroke-width="2"><path d="M5 12h14"/></svg>
+              </button>
+              <span style="min-width:20px;text-align:center;font-family:var(--font-heading);font-weight:600;font-size:17px;font-variant-numeric:tabular-nums">{{ sv.count }}</span>
+              <button onClick="{{ sv.inc }}" style="all:unset;cursor:pointer;width:36px;height:36px;border-radius:11px;display:flex;align-items:center;justify-content:center;border:1px solid rgba(255,255,255,.12);transition:transform .3s cubic-bezier(.34,1.56,.64,1)" style-active="transform:scale(.88)" aria-label="More flights">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="rgba(242,246,250,.8)" stroke-width="2"><path d="M12 5v14M5 12h14"/></svg>
+              </button>
+            </span>
+          </sc-if>
+          <sc-if value="{{ sv.isToggle }}">
+            <button onClick="{{ sv.toggle }}" style="all:unset;cursor:pointer;width:50px;height:30px;flex:none;border-radius:999px;border:1px solid {{ sv.trackBorder }};background:{{ sv.trackBg }};position:relative;transition:background .3s,border-color .3s" aria-label="Toggle service">
+              <span style="position:absolute;top:3px;left:{{ sv.knobLeft }};width:22px;height:22px;border-radius:50%;background:{{ sv.knobBg }};transition:left .42s cubic-bezier(.34,1.56,.64,1)"></span>
+            </button>
+          </sc-if>
+        </div>
+      </sc-for>
+    </div>
+  </div>
+
+  <div style="position:absolute;left:14px;right:14px;bottom:28px;border-radius:26px;padding:16px;background:rgba(14,18,24,.66);backdrop-filter:blur(34px) saturate(160%);-webkit-backdrop-filter:blur(34px) saturate(160%);border:1px solid rgba(255,255,255,.12);box-shadow:0 30px 70px -24px rgba(0,0,0,.95)">
+    <div style="display:flex;align-items:flex-end;justify-content:space-between">
+      <span>
+        <span style="display:block;font-size:10px;letter-spacing:.2em;text-transform:uppercase;color:rgba(242,246,250,.42)">Guaranteed all-in</span>
+        <span style="display:flex;align-items:baseline;font-family:var(--font-heading);font-weight:600;font-size:42px;line-height:1;letter-spacing:-.01em">
+          <sc-for list="{{ totalReel }}" as="c" hint-placeholder-count="4">
+            <span style="position:relative;display:inline-block;height:1em;overflow:hidden">
+              <sc-if value="{{ c.isDigit }}" hint-placeholder-val="{{ true }}">
+                <span style="display:flex;flex-direction:column;transform:translateY({{ c.y }});transition:transform .8s cubic-bezier(.22,1,.36,1)">
+                  <sc-for list="{{ c.digits }}" as="d" hint-placeholder-count="10"><span style="height:1em;line-height:1;font-variant-numeric:tabular-nums">{{ d }}</span></sc-for>
+                </span>
+              </sc-if>
+              <sc-if value="{{ c.flat }}"><span style="line-height:1">{{ c.ch }}</span></sc-if>
+            </span>
+          </sc-for>
+        </span>
+      </span>
+      <span style="text-align:right;font-size:11px;color:rgba(242,246,250,.42);line-height:1.5">No surge<br>No fuel surcharge</span>
+    </div>
+    <button onClick="{{ checkout }}" style="all:unset;cursor:pointer;display:flex;width:100%;height:60px;margin-top:14px;border-radius:18px;align-items:center;justify-content:center;font-size:13px;font-weight:600;letter-spacing:.1em;color:#04222a;background:linear-gradient(180deg,#67e8f9,#22c9e0);box-shadow:0 18px 40px -16px rgba(45,212,232,.75);transition:transform .32s cubic-bezier(.34,1.56,.64,1)" style-active="transform:scale(.97)">LOCK IT IN</button>
+  </div>
+</div>
+</sc-if>
+
+<sc-if value="{{ isTrack }}">
+<div style="position:absolute;inset:0;display:flex;flex-direction:column;animation:v2-in .4s cubic-bezier(.22,1,.36,1)">
+  <div style="padding:52px 18px 12px;display:flex;align-items:center;gap:12px">
+    <button onClick="{{ back }}" style="all:unset;cursor:pointer;width:44px;height:44px;border-radius:14px;display:flex;align-items:center;justify-content:center;transition:transform .32s cubic-bezier(.34,1.56,.64,1)" style-active="transform:scale(.9)" aria-label="Back">
+      <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="rgba(242,246,250,.8)" stroke-width="1.5"><path d="M15 18l-6-6 6-6"/></svg>
+    </button>
+    <span style="font-size:11px;letter-spacing:.2em;text-transform:uppercase;color:rgba(242,246,250,.45)">P2P-3391</span>
+  </div>
+  <div style="flex:1;overflow:auto;padding:10px 20px 40px">
+    <div style="font-family:var(--font-heading);font-weight:200;font-size:15px;letter-spacing:.2em;text-transform:uppercase;color:rgba(242,246,250,.42)">Arrives</div>
+    <div style="display:flex;align-items:baseline;gap:10px;font-family:var(--font-heading);font-weight:600;font-size:66px;line-height:1;letter-spacing:-.02em;margin-top:4px">
+      <sc-for list="{{ etaReel }}" as="c" hint-placeholder-count="4">
+        <span style="position:relative;display:inline-block;height:1em;overflow:hidden">
+          <sc-if value="{{ c.isDigit }}" hint-placeholder-val="{{ true }}">
+            <span style="display:flex;flex-direction:column;transform:translateY({{ c.y }});transition:transform .9s cubic-bezier(.22,1,.36,1)">
+              <sc-for list="{{ c.digits }}" as="d" hint-placeholder-count="10"><span style="height:1em;line-height:1;font-variant-numeric:tabular-nums">{{ d }}</span></sc-for>
+            </span>
+          </sc-if>
+          <sc-if value="{{ c.flat }}"><span style="line-height:1">{{ c.ch }}</span></sc-if>
+        </span>
+      </sc-for>
+      <span style="font-size:18px;font-weight:400;color:rgba(242,246,250,.5);letter-spacing:.1em">PM</span>
+    </div>
+    <p style="margin:10px 0 0;font-size:13px;color:rgba(242,246,250,.5)">{{ trackNote }}</p>
+
+    <div style="margin-top:22px;border-radius:18px;padding:14px 16px;background:rgba(45,212,232,.06);border:1px solid rgba(45,212,232,.25);display:flex;align-items:center;justify-content:space-between;gap:14px">
+      <span style="min-width:0">
+        <span style="display:block;font-size:11px;letter-spacing:.2em;text-transform:uppercase;color:#2dd4e8">Delivery PIN</span>
+        <span style="display:block;font-size:11px;color:rgba(242,246,250,.45);margin-top:3px">Read it to Dee on arrival</span>
+      </span>
+      <span style="display:flex;gap:6px;flex:none">
+        <sc-for list="{{ pinDigits }}" as="p" hint-placeholder-count="4">
+          <span style="width:38px;height:44px;border-radius:11px;display:flex;align-items:center;justify-content:center;font-family:var(--font-heading);font-weight:600;font-size:22px;background:rgba(255,255,255,.05);border:1px solid rgba(45,212,232,.3)">{{ p.d }}</span>
+        </sc-for>
+      </span>
+    </div>
+
+    <div style="display:flex;gap:3px;margin-top:26px">
+      <sc-for list="{{ legCells }}" as="c" hint-placeholder-count="18">
+        <span style="flex:1;height:4px;border-radius:2px;background:{{ c.bg }};box-shadow:{{ c.glow }};transition:background .6s"></span>
+      </sc-for>
+    </div>
+
+    <div style="margin-top:28px;display:flex;flex-direction:column;gap:14px">
+      <sc-for list="{{ feed }}" as="f" hint-placeholder-count="4">
+        <div style="display:grid;grid-template-columns:14px 1fr;column-gap:14px;align-items:start;opacity:{{ f.opacity }}">
+          <span style="width:8px;height:8px;margin-top:6px;border-radius:50%;background:{{ f.dot }};box-shadow:{{ f.glow }}"></span>
+          <span>
+            <span style="display:block;font-size:14px">{{ f.title }}</span>
+            <span style="display:block;font-size:11px;color:rgba(242,246,250,.4);margin-top:2px">{{ f.time }}</span>
+          </span>
+        </div>
+      </sc-for>
+    </div>
+
+    <button onClick="{{ goMap }}" style="all:unset;cursor:pointer;box-sizing:border-box;display:flex;width:100%;height:56px;margin-top:22px;border-radius:16px;align-items:center;gap:12px;padding:0 16px;background:rgba(45,212,232,.1);border:1px solid rgba(45,212,232,.3);transition:transform .32s cubic-bezier(.34,1.56,.64,1)" style-active="transform:scale(.97)">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#2dd4e8" stroke-width="1.6" style="flex:none"><path d="M12 21s-7-6.3-7-11a7 7 0 1114 0c0 4.7-7 11-7 11z"/><circle cx="12" cy="10" r="2.6"/></svg>
+      <span style="flex:1;font-size:14px;color:#d6fbff">See Dee's exact location</span>
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="rgba(214,251,255,.6)" stroke-width="1.5"><path d="M9 6l6 6-6 6"/></svg>
+    </button>
+
+    <div style="margin-top:16px;border-radius:20px;padding:16px;background:rgba(255,255,255,.04);border:1px solid rgba(255,255,255,.09)">
+      <div style="display:flex;align-items:center;gap:14px">
+        <span style="flex:none;width:48px;height:48px;border-radius:50%;display:flex;align-items:center;justify-content:center;font-family:var(--font-heading);font-weight:600;font-size:18px;color:#2dd4e8;background:rgba(45,212,232,.1);border:1px solid rgba(45,212,232,.3)">DW</span>
+        <span style="flex:1;min-width:0">
+          <span style="display:block;font-size:15px">Dee Whitlock</span>
+          <span style="display:block;font-size:11px;color:rgba(242,246,250,.45);margin-top:3px">Cargo van · 4.96 · 1,240 moves</span>
+        </span>
+      </div>
+      <div style="display:flex;gap:10px;margin-top:14px">
+        <button onClick="{{ goCall }}" style="all:unset;cursor:pointer;box-sizing:border-box;flex:1;height:52px;border-radius:15px;display:flex;align-items:center;justify-content:center;gap:9px;font-size:13px;font-weight:600;letter-spacing:.06em;background:rgba(255,255,255,.05);border:1px solid rgba(255,255,255,.12);transition:transform .32s cubic-bezier(.34,1.56,.64,1)" style-active="transform:scale(.96)">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="#2dd4e8" stroke-width="1.5"><path d="M22 16.9v3a2 2 0 01-2.2 2 19.8 19.8 0 01-8.6-3.1 19.5 19.5 0 01-6-6A19.8 19.8 0 012.1 4.2 2 2 0 014.1 2h3a2 2 0 012 1.7c.1.9.4 1.8.7 2.6a2 2 0 01-.5 2.1L8.1 9.7a16 16 0 006 6l1.3-1.3a2 2 0 012.1-.4c.8.3 1.7.6 2.6.7a2 2 0 011.7 2z"/></svg>
+          CALL
+        </button>
+        <button onClick="{{ goChat }}" style="all:unset;cursor:pointer;box-sizing:border-box;flex:1;height:52px;border-radius:15px;display:flex;align-items:center;justify-content:center;gap:9px;font-size:13px;font-weight:600;letter-spacing:.06em;color:#04222a;background:linear-gradient(180deg,#67e8f9,#22c9e0);transition:transform .32s cubic-bezier(.34,1.56,.64,1)" style-active="transform:scale(.96)">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M21 11.5a8.4 8.4 0 01-9 8.4 9.3 9.3 0 01-3.3-.6L3 21l1.7-5a8.4 8.4 0 01-.6-3.3 8.4 8.4 0 018.4-9 8.4 8.4 0 018.5 7.8z"/></svg>
+          CHAT
+          <sc-if value="{{ hasUnread }}"><span style="width:7px;height:7px;border-radius:50%;background:#04222a"></span></sc-if>
+        </button>
+      </div>
+      <p style="margin:12px 0 0;font-size:11px;color:rgba(242,246,250,.38);line-height:1.5">{{ contactNote }}</p>
+    </div>
+
+    <button onClick="{{ goRules }}" style="all:unset;cursor:pointer;display:flex;width:100%;box-sizing:border-box;height:56px;margin-top:16px;border-radius:16px;align-items:center;justify-content:space-between;padding:0 18px;background:rgba(255,255,255,.04);border:1px solid rgba(255,255,255,.09);transition:transform .32s cubic-bezier(.34,1.56,.64,1)" style-active="transform:scale(.97)">
+      <span style="font-size:14px">{{ coverLine }}</span>
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="rgba(242,246,250,.5)" stroke-width="1.5"><path d="M9 6l6 6-6 6"/></svg>
+    </button>
+  </div>
+</div>
+</sc-if>
+
+<sc-if value="{{ isMap }}">
+<div style="position:absolute;inset:0;background:#020406;display:flex;flex-direction:column;animation:v2-in .4s cubic-bezier(.22,1,.36,1)">
+  <div style="position:absolute;inset:0;background:repeating-linear-gradient(0deg,transparent 0 54px,rgba(45,212,232,.055) 54px 55px),repeating-linear-gradient(90deg,transparent 0 64px,rgba(45,212,232,.055) 64px 65px)"></div>
+
+  <svg viewBox="0 0 100 100" preserveAspectRatio="none" style="position:absolute;inset:0;width:100%;height:100%">
+    <path d="M18 84 L18 60 L44 60 L44 34 L74 34 L74 18" fill="none" stroke="rgba(45,212,232,.16)" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M18 84 L18 60 L44 60 L44 34 L74 34 L74 18" fill="none" stroke="#2dd4e8" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="3 2.4"/>
+  </svg>
+
+  <span style="position:absolute;left:18%;top:60%;transform:translate(-50%,-50%);display:flex;align-items:center;justify-content:center;width:16px;height:16px">
+    <span style="position:absolute;inset:-16px;border-radius:50%;background:radial-gradient(circle,rgba(45,212,232,.3),transparent 70%)"></span>
+    <span style="position:absolute;inset:-16px;border-radius:50%;border:1px solid rgba(45,212,232,.4);animation:v2-ring 2.4s ease-out infinite"></span>
+    <span style="width:16px;height:16px;border-radius:50%;background:#2dd4e8;border:3px solid #020406"></span>
+  </span>
+  <span style="position:absolute;left:18%;top:60%;transform:translate(-50%,-140%);padding:7px 11px;border-radius:11px;white-space:nowrap;font-size:11px;letter-spacing:.1em;text-transform:uppercase;color:#d6fbff;background:rgba(45,212,232,.14);border:1px solid rgba(45,212,232,.35)">Dee · {{ mapSpeed }}</span>
+
+  <span style="position:absolute;left:74%;top:18%;transform:translate(-50%,-50%);width:14px;height:14px;border-radius:3px;background:#f2f6fa;border:3px solid #020406"></span>
+  <span style="position:absolute;left:74%;top:18%;transform:translate(-50%,72%);padding:6px 10px;border-radius:10px;white-space:nowrap;font-size:10px;letter-spacing:.14em;text-transform:uppercase;color:rgba(242,246,250,.7);background:rgba(255,255,255,.07);border:1px solid rgba(255,255,255,.14)">You · 240 N Michigan</span>
+
+  <div style="position:relative;flex:none;padding:52px 18px 0;display:flex;align-items:center;gap:12px">
+    <button onClick="{{ back }}" style="all:unset;cursor:pointer;width:44px;height:44px;border-radius:14px;display:flex;align-items:center;justify-content:center;background:rgba(2,4,6,.7);border:1px solid rgba(255,255,255,.12);transition:transform .32s cubic-bezier(.34,1.56,.64,1)" style-active="transform:scale(.9)" aria-label="Back">
+      <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="rgba(242,246,250,.85)" stroke-width="1.5"><path d="M15 18l-6-6 6-6"/></svg>
+    </button>
+    <span style="padding:9px 13px;border-radius:12px;font-size:11px;letter-spacing:.16em;text-transform:uppercase;color:#2dd4e8;background:rgba(2,4,6,.7);border:1px solid rgba(45,212,232,.28)">Live · updated {{ mapUpdated }}</span>
+  </div>
+
+  <div style="flex:1"></div>
+
+  <div style="position:relative;flex:none;margin:0 18px 34px;border-radius:22px;padding:18px;background:rgba(2,4,6,.82);border:1px solid rgba(255,255,255,.1);backdrop-filter:blur(20px);-webkit-backdrop-filter:blur(20px)">
+    <div style="display:flex;align-items:baseline;justify-content:space-between;gap:12px">
+      <span style="font-family:var(--font-heading);font-weight:300;font-size:30px;line-height:1.05">{{ mapDistance }} away</span>
+      <span style="font-size:13px;color:#2dd4e8">{{ mapEta }}</span>
+    </div>
+    <p style="margin:8px 0 0;font-size:13px;color:rgba(242,246,250,.5);line-height:1.5">{{ mapStreet }}</p>
+    <div style="display:flex;gap:10px;margin-top:16px">
+      <button onClick="{{ goCall }}" style="all:unset;cursor:pointer;box-sizing:border-box;flex:1;height:52px;border-radius:15px;display:flex;align-items:center;justify-content:center;gap:9px;font-size:13px;font-weight:600;letter-spacing:.06em;background:rgba(255,255,255,.05);border:1px solid rgba(255,255,255,.12);transition:transform .32s cubic-bezier(.34,1.56,.64,1)" style-active="transform:scale(.96)">
+        <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="#2dd4e8" stroke-width="1.5"><path d="M22 16.9v3a2 2 0 01-2.2 2 19.8 19.8 0 01-8.6-3.1 19.5 19.5 0 01-6-6A19.8 19.8 0 012.1 4.2 2 2 0 014.1 2h3a2 2 0 012 1.7c.1.9.4 1.8.7 2.6a2 2 0 01-.5 2.1L8.1 9.7a16 16 0 006 6l1.3-1.3a2 2 0 012.1-.4c.8.3 1.7.6 2.6.7a2 2 0 011.7 2z"/></svg>
+        CALL
+      </button>
+      <button onClick="{{ goChat }}" style="all:unset;cursor:pointer;box-sizing:border-box;flex:1;height:52px;border-radius:15px;display:flex;align-items:center;justify-content:center;gap:9px;font-size:13px;font-weight:600;letter-spacing:.06em;color:#04222a;background:linear-gradient(180deg,#67e8f9,#22c9e0);transition:transform .32s cubic-bezier(.34,1.56,.64,1)" style-active="transform:scale(.96)">
+        <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M21 11.5a8.4 8.4 0 01-9 8.4 9.3 9.3 0 01-3.3-.6L3 21l1.7-5a8.4 8.4 0 01-.6-3.3 8.4 8.4 0 018.4-9 8.4 8.4 0 018.5 7.8z"/></svg>
+        CHAT
+      </button>
+    </div>
+  </div>
+</div>
+</sc-if>
+
+<sc-if value="{{ isChat }}">
+<div style="position:absolute;inset:0;display:flex;flex-direction:column;animation:v2-in .4s cubic-bezier(.22,1,.36,1)">
+  <div style="flex:none;padding:52px 18px 14px;display:flex;align-items:center;gap:12px;border-bottom:1px solid rgba(255,255,255,.07)">
+    <button onClick="{{ back }}" style="all:unset;cursor:pointer;width:44px;height:44px;border-radius:14px;display:flex;align-items:center;justify-content:center;transition:transform .32s cubic-bezier(.34,1.56,.64,1)" style-active="transform:scale(.9)" aria-label="Back">
+      <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="rgba(242,246,250,.8)" stroke-width="1.5"><path d="M15 18l-6-6 6-6"/></svg>
+    </button>
+    <span style="flex:none;width:36px;height:36px;border-radius:50%;display:flex;align-items:center;justify-content:center;font-family:var(--font-heading);font-weight:600;font-size:14px;color:#2dd4e8;background:rgba(45,212,232,.1);border:1px solid rgba(45,212,232,.3)">DW</span>
+    <span style="flex:1;min-width:0">
+      <span style="display:block;font-size:14px">Dee Whitlock</span>
+      <span style="display:block;font-size:10px;letter-spacing:.14em;text-transform:uppercase;color:#2dd4e8;margin-top:2px">{{ chatPresence }}</span>
+    </span>
+    <button onClick="{{ goCall }}" style="all:unset;cursor:pointer;width:44px;height:44px;border-radius:14px;display:flex;align-items:center;justify-content:center;border:1px solid rgba(255,255,255,.12);transition:transform .32s cubic-bezier(.34,1.56,.64,1)" style-active="transform:scale(.9)" aria-label="Call">
+      <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="#2dd4e8" stroke-width="1.5"><path d="M22 16.9v3a2 2 0 01-2.2 2 19.8 19.8 0 01-8.6-3.1 19.5 19.5 0 01-6-6A19.8 19.8 0 012.1 4.2 2 2 0 014.1 2h3a2 2 0 012 1.7c.1.9.4 1.8.7 2.6a2 2 0 01-.5 2.1L8.1 9.7a16 16 0 006 6l1.3-1.3a2 2 0 012.1-.4c.8.3 1.7.6 2.6.7a2 2 0 011.7 2z"/></svg>
+    </button>
+  </div>
+
+  <div style="flex:1;overflow:auto;padding:18px 20px;display:flex;flex-direction:column;gap:12px">
+    <span style="align-self:center;font-size:10px;letter-spacing:.18em;text-transform:uppercase;color:rgba(242,246,250,.3);margin-bottom:2px">Today · in-app, recorded for the claim file</span>
+    <sc-for list="{{ messages }}" as="m" hint-placeholder-count="5">
+      <span style="max-width:78%;align-self:{{ m.align }};display:block">
+        <sc-if value="{{ m.isSystem }}">
+          <span style="display:block;padding:11px 14px;border-radius:14px;font-size:12px;line-height:1.5;text-align:center;color:rgba(242,246,250,.5);background:rgba(255,255,255,.03);border:1px dashed rgba(255,255,255,.12)">{{ m.text }}</span>
+        </sc-if>
+        <sc-if value="{{ m.isBubble }}" hint-placeholder-val="{{ true }}">
+          <span style="display:block">
+            <span style="display:block;padding:12px 15px;border-radius:{{ m.radius }};font-size:14px;line-height:1.45;color:{{ m.fg }};background:{{ m.bg }};border:1px solid {{ m.border }}">{{ m.text }}</span>
+            <span style="display:block;font-size:10px;color:rgba(242,246,250,.32);margin-top:5px;text-align:{{ m.timeAlign }}">{{ m.time }}</span>
+          </span>
+        </sc-if>
+      </span>
+    </sc-for>
+    <sc-if value="{{ chatTyping }}">
+      <span style="align-self:flex-start;display:flex;gap:5px;padding:14px 16px;border-radius:16px 16px 16px 4px;background:rgba(255,255,255,.05);border:1px solid rgba(255,255,255,.09)">
+        <sc-for list="{{ typingDots }}" as="d" hint-placeholder-count="3">
+          <span style="width:6px;height:6px;border-radius:50%;background:rgba(242,246,250,.55);animation:v2-typing 1.1s {{ d.delay }} infinite ease-in-out"></span>
+        </sc-for>
+      </span>
+    </sc-if>
+  </div>
+
+  <div style="flex:none;padding:0 20px 12px;display:flex;flex-wrap:wrap;gap:8px">
+    <sc-for list="{{ quickReplies }}" as="q" hint-placeholder-count="3">
+      <button onClick="{{ q.send }}" style="all:unset;cursor:pointer;flex:none;box-sizing:border-box;height:38px;padding:0 14px;border-radius:12px;display:flex;align-items:center;font-size:12px;white-space:nowrap;color:rgba(242,246,250,.75);background:rgba(255,255,255,.045);border:1px solid rgba(255,255,255,.1);transition:transform .3s cubic-bezier(.34,1.56,.64,1)" style-active="transform:scale(.95)">{{ q.label }}</button>
+    </sc-for>
+  </div>
+
+  <div style="flex:none;padding:0 18px 34px;display:flex;align-items:center;gap:10px">
+    <input value="{{ draft }}" onChange="{{ setDraft }}" onKeyDown="{{ draftKey }}" placeholder="Message Dee" style="flex:1;min-width:0;box-sizing:border-box;height:52px;padding:0 16px;border-radius:16px;font-family:var(--font-body);font-size:14px;color:#f2f6fa;background:rgba(255,255,255,.05);border:1px solid rgba(255,255,255,.12);outline:none">
+    <button onClick="{{ sendChat }}" style="all:unset;cursor:pointer;flex:none;width:52px;height:52px;border-radius:16px;display:flex;align-items:center;justify-content:center;color:{{ sendFg }};background:{{ sendBg }};border:1px solid {{ sendBorder }};transition:transform .32s cubic-bezier(.34,1.56,.64,1)" style-active="transform:scale(.92)" aria-label="Send">
+      <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M22 2L11 13M22 2l-7 20-4-9-9-4z"/></svg>
+    </button>
+  </div>
+</div>
+</sc-if>
+
+<sc-if value="{{ isCall }}">
+<div style="position:absolute;inset:0;background:#020406;display:flex;flex-direction:column;align-items:center;animation:v2-in .4s cubic-bezier(.22,1,.36,1)">
+  <div style="flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:20px;padding:0 30px">
+    <span style="position:relative;width:112px;height:112px;border-radius:50%;display:flex;align-items:center;justify-content:center;font-family:var(--font-heading);font-weight:600;font-size:40px;color:#2dd4e8;background:rgba(45,212,232,.08);border:1px solid rgba(45,212,232,.32)">
+      DW
+      <span style="position:absolute;inset:-14px;border-radius:50%;border:1px solid rgba(45,212,232,.22);animation:v2-ping 2.2s ease-out infinite"></span>
+    </span>
+    <span style="text-align:center;display:block">
+      <span style="display:block;font-family:var(--font-heading);font-weight:300;font-size:32px;line-height:1.1">Dee Whitlock</span>
+      <span style="display:block;font-size:12px;letter-spacing:.2em;text-transform:uppercase;color:#2dd4e8;margin-top:10px">{{ callStatus }}</span>
+    </span>
+    <p style="margin:0;text-align:center;font-size:12px;line-height:1.55;color:rgba(242,246,250,.4);max-width:30ch">Numbers are masked both ways. Neither of you sees the other's real line.</p>
+  </div>
+
+  <div style="flex:none;width:100%;padding:0 34px 44px">
+    <div style="display:flex;justify-content:center;gap:16px">
+      <sc-for list="{{ callControls }}" as="c" hint-placeholder-count="3">
+        <button onClick="{{ c.press }}" style="all:unset;cursor:pointer;width:66px;display:flex;flex-direction:column;align-items:center;gap:8px;transition:transform .3s cubic-bezier(.34,1.56,.64,1)" style-active="transform:scale(.94)">
+          <span style="width:60px;height:60px;border-radius:50%;display:flex;align-items:center;justify-content:center;color:{{ c.fg }};background:{{ c.bg }};border:1px solid {{ c.border }}">
+            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="{{ c.icon }}"/></svg>
+          </span>
+          <span style="font-size:10px;letter-spacing:.14em;text-transform:uppercase;color:rgba(242,246,250,.5)">{{ c.label }}</span>
+        </button>
+      </sc-for>
+    </div>
+    <button onClick="{{ endCall }}" style="all:unset;cursor:pointer;box-sizing:border-box;display:flex;width:100%;height:64px;margin-top:26px;border-radius:20px;align-items:center;justify-content:center;gap:10px;font-size:13px;font-weight:600;letter-spacing:.12em;color:#2a0508;background:linear-gradient(180deg,#ff8a95,#f2606f);transition:transform .32s cubic-bezier(.34,1.56,.64,1)" style-active="transform:scale(.97)">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M22 16.9v3a2 2 0 01-2.2 2 19.8 19.8 0 01-8.6-3.1 19.5 19.5 0 01-6-6A19.8 19.8 0 012.1 4.2 2 2 0 014.1 2h3a2 2 0 012 1.7c.1.9.4 1.8.7 2.6a2 2 0 01-.5 2.1L8.1 9.7a16 16 0 006 6l1.3-1.3a2 2 0 012.1-.4c.8.3 1.7.6 2.6.7a2 2 0 011.7 2z"/><path d="M2 2l20 20"/></svg>
+      END CALL
+    </button>
+  </div>
+</div>
+</sc-if>
+
+<sc-if value="{{ isScan }}">
+<div style="position:absolute;inset:0;background:#020406;display:flex;flex-direction:column;animation:v2-in .4s cubic-bezier(.22,1,.36,1)">
+  <div style="position:absolute;inset:0;opacity:.5;background:repeating-linear-gradient(0deg,transparent 0 46px,rgba(45,212,232,.06) 46px 47px),repeating-linear-gradient(90deg,transparent 0 46px,rgba(45,212,232,.06) 46px 47px)"></div>
+  <div style="position:relative;padding:52px 20px 0;display:flex;justify-content:space-between;align-items:center">
+    <span style="font-size:11px;letter-spacing:.2em;text-transform:uppercase;color:#2dd4e8">LiDAR · {{ scanState }}</span>
+    <button onClick="{{ back }}" style="all:unset;cursor:pointer;width:44px;height:44px;border-radius:14px;display:flex;align-items:center;justify-content:center;border:1px solid rgba(255,255,255,.12);transition:transform .32s cubic-bezier(.34,1.56,.64,1)" style-active="transform:scale(.9)" aria-label="Close">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="rgba(242,246,250,.8)" stroke-width="1.5"><path d="M18 6L6 18M6 6l12 12"/></svg>
+    </button>
+  </div>
+  <div style="position:relative;flex:1;display:flex;align-items:center;justify-content:center;padding:0 26px">
+    <span style="position:relative;width:100%;aspect-ratio:1;border-radius:26px;overflow:hidden;border:1px solid rgba(45,212,232,.28);background:rgba(45,212,232,.04)">
+      <sc-if value="{{ scanning }}">
+        <span style="position:absolute;left:0;right:0;top:0;height:38px;background:linear-gradient(180deg,rgba(45,212,232,0),rgba(45,212,232,.35));animation:v2-sweep 1.6s linear infinite"></span>
+      </sc-if>
+      <sc-if value="{{ scanDone }}">
+        <span style="position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);font-family:var(--font-heading);font-weight:600;font-size:17px;letter-spacing:.12em;color:#2dd4e8">3-SEATER SOFA</span>
+      </sc-if>
+    </span>
+  </div>
+  <div style="position:relative;padding:0 20px 40px">
+    <sc-if value="{{ scanning }}">
+      <div style="font-family:var(--font-heading);font-weight:300;font-size:24px;line-height:1.15">Sweep the item slowly</div>
+      <p style="margin:8px 0 18px;font-size:12px;color:rgba(242,246,250,.45);line-height:1.5">Keep the whole object in frame. I need three faces to compute volume.</p>
+      <button onClick="{{ finishScan }}" style="all:unset;cursor:pointer;display:flex;width:100%;height:60px;border-radius:18px;align-items:center;justify-content:center;font-size:13px;font-weight:600;letter-spacing:.1em;color:#04222a;background:linear-gradient(180deg,#67e8f9,#22c9e0);transition:transform .32s cubic-bezier(.34,1.56,.64,1)" style-active="transform:scale(.97)">CAPTURE</button>
+    </sc-if>
+    <sc-if value="{{ scanDone }}">
+      <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:10px">
+        <sc-for list="{{ scanStats }}" as="s" hint-placeholder-count="3">
+          <span style="border-radius:14px;padding:12px;background:rgba(255,255,255,.045);border:1px solid rgba(255,255,255,.09);display:block">
+            <span style="display:block;font-size:9px;letter-spacing:.16em;text-transform:uppercase;color:rgba(242,246,250,.4)">{{ s.label }}</span>
+            <span style="display:block;font-family:var(--font-heading);font-weight:600;font-size:19px;margin-top:3px">{{ s.value }}</span>
+          </span>
+        </sc-for>
+      </div>
+      <button onClick="{{ applyScan }}" style="all:unset;cursor:pointer;display:flex;width:100%;height:60px;margin-top:14px;border-radius:18px;align-items:center;justify-content:center;font-size:13px;font-weight:600;letter-spacing:.1em;color:#04222a;background:linear-gradient(180deg,#67e8f9,#22c9e0);transition:transform .32s cubic-bezier(.34,1.56,.64,1)" style-active="transform:scale(.97)">ADD TO THE PLAN</button>
+    </sc-if>
+  </div>
+</div>
+</sc-if>
+
+<sc-if value="{{ isBooked }}">
+<div style="position:absolute;inset:0;display:flex;flex-direction:column;padding:0 24px;animation:v2-in .5s cubic-bezier(.22,1,.36,1)">
+  <div style="flex:1;display:flex;flex-direction:column;justify-content:center">
+    <span style="width:64px;height:64px;border-radius:50%;display:flex;align-items:center;justify-content:center;background:rgba(45,212,232,.12);border:1px solid rgba(45,212,232,.4);box-shadow:0 0 50px -8px rgba(45,212,232,.6)">
+      <svg width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="#2dd4e8" stroke-width="1.6"><path d="M20 6L9 17l-5-5"/></svg>
+    </span>
+    <div style="font-family:var(--font-heading);font-weight:200;font-size:40px;line-height:1.04;margin-top:28px">Booked at<br><span style="font-weight:600">{{ totalText }}</span></div>
+    <p style="margin:14px 0 0;font-size:14px;color:rgba(242,246,250,.5);line-height:1.55">Dee Whitlock, cargo van, tomorrow 2:00 PM.</p>
+    <div style="margin-top:22px;border-radius:20px;padding:18px;background:rgba(45,212,232,.06);border:1px solid rgba(45,212,232,.25)">
+      <div style="font-size:11px;letter-spacing:.2em;text-transform:uppercase;color:#2dd4e8">Your delivery PIN</div>
+      <div style="display:flex;gap:8px;margin-top:12px">
+        <sc-for list="{{ pinDigits }}" as="p" hint-placeholder-count="4">
+          <span style="flex:1;height:64px;border-radius:14px;display:flex;align-items:center;justify-content:center;font-family:var(--font-heading);font-weight:600;font-size:34px;background:rgba(255,255,255,.05);border:1px solid rgba(45,212,232,.3)">{{ p.d }}</span>
+        </sc-for>
+      </div>
+      <p style="margin:12px 0 0;font-size:12px;color:rgba(242,246,250,.5);line-height:1.55">The driver can't close the job without it. It stays on your tracking screen and in the confirmation we texted you.</p>
+    </div>
+  </div>
+  <div style="padding-bottom:38px;display:flex;flex-direction:column;gap:12px">
+    <button onClick="{{ goTrack }}" style="all:unset;cursor:pointer;display:flex;width:100%;height:60px;border-radius:18px;align-items:center;justify-content:center;font-size:13px;font-weight:600;letter-spacing:.1em;color:#04222a;background:linear-gradient(180deg,#67e8f9,#22c9e0);box-shadow:0 18px 40px -16px rgba(45,212,232,.75);transition:transform .32s cubic-bezier(.34,1.56,.64,1)" style-active="transform:scale(.97)">TRACK IT</button>
+    <button onClick="{{ goHome }}" style="all:unset;cursor:pointer;display:flex;width:100%;height:56px;border-radius:18px;align-items:center;justify-content:center;font-size:13px;color:rgba(242,246,250,.6);border:1px solid rgba(255,255,255,.1);transition:transform .32s cubic-bezier(.34,1.56,.64,1)" style-active="transform:scale(.97)">Back to the agent</button>
+  </div>
+</div>
+</sc-if>
+
+<sc-if value="{{ isRules }}">
+<div style="position:absolute;inset:0;display:flex;flex-direction:column;animation:v2-in .4s cubic-bezier(.22,1,.36,1)">
+  <div style="padding:52px 18px 12px;display:flex;align-items:center;gap:12px">
+    <button onClick="{{ back }}" style="all:unset;cursor:pointer;width:44px;height:44px;border-radius:14px;display:flex;align-items:center;justify-content:center;transition:transform .32s cubic-bezier(.34,1.56,.64,1)" style-active="transform:scale(.9)" aria-label="Back">
+      <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="rgba(242,246,250,.8)" stroke-width="1.5"><path d="M15 18l-6-6 6-6"/></svg>
+    </button>
+    <span style="font-size:11px;letter-spacing:.2em;text-transform:uppercase;color:rgba(242,246,250,.45)">Coverage &amp; rules</span>
+  </div>
+
+  <div style="flex:1;overflow:auto;padding:8px 20px 44px">
+    <div style="border-radius:24px;padding:20px;background:linear-gradient(160deg,rgba(45,212,232,.1),rgba(255,255,255,.03));backdrop-filter:blur(26px) saturate(150%);-webkit-backdrop-filter:blur(26px) saturate(150%);border:1px solid rgba(45,212,232,.22)">
+      <div style="font-size:10px;letter-spacing:.2em;text-transform:uppercase;color:#2dd4e8">This move · P2P-3391</div>
+      <div style="font-family:var(--font-heading);font-weight:200;font-size:32px;line-height:1.06;margin-top:8px">Covered to <span style="font-weight:600">{{ coverValue }}</span><br>zero deductible</div>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:20px">
+        <sc-for list="{{ coverStats }}" as="c" hint-placeholder-count="4">
+          <span style="display:block">
+            <span style="display:block;font-size:9px;letter-spacing:.18em;text-transform:uppercase;color:rgba(242,246,250,.4)">{{ c.label }}</span>
+            <span style="display:block;font-family:var(--font-heading);font-weight:500;font-size:19px;margin-top:2px">{{ c.value }}</span>
+          </span>
+        </sc-for>
+      </div>
+    </div>
+
+    <div style="font-size:11px;letter-spacing:.2em;text-transform:uppercase;color:rgba(242,246,250,.45);margin:28px 0 12px">Protection level</div>
+    <div style="display:flex;flex-direction:column;gap:11px">
+      <sc-for list="{{ tiers }}" as="t" hint-placeholder-count="2">
+        <button onClick="{{ t.pick }}" style="all:unset;cursor:pointer;display:block;width:100%;box-sizing:border-box;border-radius:20px;padding:17px;background:{{ t.bg }};border:1px solid {{ t.border }};backdrop-filter:blur(18px);-webkit-backdrop-filter:blur(18px);transition:transform .34s cubic-bezier(.34,1.56,.64,1),background .3s,border-color .3s" style-active="transform:scale(.98)">
+          <span style="display:flex;align-items:baseline;justify-content:space-between;gap:10px">
+            <span style="font-family:var(--font-heading);font-weight:500;font-size:18px">{{ t.name }}</span>
+            <span style="font-size:13px;color:{{ t.priceFg }};font-variant-numeric:tabular-nums">{{ t.price }}</span>
+          </span>
+          <span style="display:block;font-size:12px;color:rgba(242,246,250,.45);margin-top:5px;line-height:1.55">{{ t.body }}</span>
+          <span style="display:inline-block;margin-top:11px;font-size:10px;letter-spacing:.16em;text-transform:uppercase;padding:5px 10px;border-radius:999px;color:{{ t.stateFg }};border:1px solid {{ t.stateBorder }}">{{ t.state }}</span>
+        </button>
+      </sc-for>
+    </div>
+
+    <div style="font-size:11px;letter-spacing:.2em;text-transform:uppercase;color:rgba(242,246,250,.45);margin:28px 0 12px">Your driver is verified</div>
+    <div style="border-radius:20px;overflow:hidden;background:rgba(255,255,255,.035);border:1px solid rgba(255,255,255,.08)">
+      <sc-for list="{{ creds }}" as="c" hint-placeholder-count="6">
+        <div style="display:flex;align-items:center;gap:12px;padding:14px 16px;border-bottom:1px solid rgba(255,255,255,.05)">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#2dd4e8" stroke-width="2.5" style="flex:none"><path d="M20 6L9 17l-5-5"/></svg>
+          <span style="flex:1;font-size:13px">{{ c.label }}</span>
+          <span style="font-size:11px;color:rgba(242,246,250,.42);font-variant-numeric:tabular-nums">{{ c.value }}</span>
+        </div>
+      </sc-for>
+      <div style="padding:12px 16px;font-size:11px;color:rgba(242,246,250,.38)">Re-checked against FMCSA and the insurer at 6:04 AM.</div>
+    </div>
+
+    <div style="font-size:11px;letter-spacing:.2em;text-transform:uppercase;color:rgba(242,246,250,.45);margin:28px 0 12px">What I won't move</div>
+    <div style="display:flex;flex-wrap:wrap;gap:8px">
+      <sc-for list="{{ banned }}" as="b" hint-placeholder-count="6">
+        <span style="font-size:12px;padding:9px 12px;border-radius:999px;color:rgba(242,246,250,.6);background:rgba(255,255,255,.03);border:1px solid rgba(255,255,255,.08)">{{ b }}</span>
+      </sc-for>
+    </div>
+    <p style="margin:12px 0 0;font-size:11px;color:rgba(242,246,250,.4);line-height:1.55">Ask about anything else. Regulated freight is possible with the right permit — I'll price it before you commit.</p>
+
+    <div style="font-size:11px;letter-spacing:.2em;text-transform:uppercase;color:rgba(242,246,250,.45);margin:28px 0 12px">What I do without asking</div>
+    <div style="border-radius:20px;overflow:hidden;background:rgba(255,255,255,.035);border:1px solid rgba(255,255,255,.08)">
+      <sc-for list="{{ authority }}" as="a" hint-placeholder-count="5">
+        <div style="padding:14px 16px;display:flex;align-items:center;justify-content:space-between;gap:12px;border-bottom:1px solid rgba(255,255,255,.05)">
+          <span style="font-size:13px">{{ a.label }}</span>
+          <span style="flex:none;font-size:10px;letter-spacing:.14em;text-transform:uppercase;color:{{ a.fg }}">{{ a.state }}</span>
+        </div>
+      </sc-for>
+    </div>
+    <div style="display:flex;align-items:center;justify-content:space-between;margin-top:12px">
+      <span style="font-size:11px;color:rgba(242,246,250,.4)">Autonomy is set to {{ autonomy }}.</span>
+      <span style="display:flex;gap:6px">
+        <sc-for list="{{ autonomyOpts }}" as="o" hint-placeholder-count="3">
+          <button onClick="{{ o.pick }}" style="all:unset;cursor:pointer;font-size:11px;padding:8px 11px;border-radius:999px;color:{{ o.fg }};background:{{ o.bg }};border:1px solid {{ o.border }};transition:transform .3s cubic-bezier(.34,1.56,.64,1)" style-active="transform:scale(.93)">{{ o.label }}</button>
+        </sc-for>
+      </span>
+    </div>
+
+    <div style="font-size:11px;letter-spacing:.2em;text-transform:uppercase;color:rgba(242,246,250,.45);margin:28px 0 12px">Data &amp; consent</div>
+    <div style="display:flex;flex-direction:column;gap:11px">
+      <sc-for list="{{ consents }}" as="c" hint-placeholder-count="3">
+        <div style="border-radius:18px;padding:16px;background:rgba(255,255,255,.035);border:1px solid rgba(255,255,255,.08);display:flex;align-items:flex-start;gap:14px">
+          <span style="flex:1">
+            <span style="display:block;font-size:14px">{{ c.label }}</span>
+            <span style="display:block;font-size:11px;color:rgba(242,246,250,.42);margin-top:3px;line-height:1.55">{{ c.hint }}</span>
+          </span>
+          <button onClick="{{ c.toggle }}" style="all:unset;cursor:pointer;width:50px;height:30px;flex:none;margin-top:2px;border-radius:999px;border:1px solid {{ c.trackBorder }};background:{{ c.trackBg }};position:relative;transition:background .3s,border-color .3s" aria-label="Toggle consent">
+            <span style="position:absolute;top:3px;left:{{ c.knobLeft }};width:22px;height:22px;border-radius:50%;background:{{ c.knobBg }};transition:left .42s cubic-bezier(.34,1.56,.64,1)"></span>
+          </button>
+        </div>
+      </sc-for>
+    </div>
+
+    <div style="margin-top:24px;border-radius:22px;padding:18px;background:rgba(255,176,32,.07);border:1px solid rgba(255,176,32,.24)">
+      <div style="font-family:var(--font-heading);font-weight:500;font-size:19px">Something arrive damaged?</div>
+      <p style="margin:6px 0 0;font-size:12px;color:rgba(242,246,250,.5);line-height:1.55">You have 15 days. I attach the eight condition frames and the PIN record myself, so you don't have to prove anything.</p>
+      <button onClick="{{ noop }}" style="all:unset;cursor:pointer;display:inline-flex;height:52px;padding:0 22px;box-sizing:border-box;margin-top:14px;border-radius:16px;align-items:center;justify-content:center;font-size:12px;font-weight:600;letter-spacing:.1em;color:#1a1204;background:linear-gradient(180deg,#ffcc66,#ffb020);transition:transform .32s cubic-bezier(.34,1.56,.64,1)" style-active="transform:scale(.96)">START A CLAIM</button>
+    </div>
+
+    <div style="font-size:11px;letter-spacing:.2em;text-transform:uppercase;color:rgba(242,246,250,.45);margin:28px 0 12px">Legal</div>
+    <div style="border-radius:20px;overflow:hidden;background:rgba(255,255,255,.035);border:1px solid rgba(255,255,255,.08)">
+      <sc-for list="{{ legal }}" as="l" hint-placeholder-count="4">
+        <button onClick="{{ noop }}" style="all:unset;cursor:pointer;width:100%;padding:15px 16px;display:flex;align-items:center;justify-content:space-between;gap:12px;border-bottom:1px solid rgba(255,255,255,.05);box-sizing:border-box">
+          <span>
+            <span style="display:block;font-size:13px">{{ l.label }}</span>
+            <span style="display:block;font-size:11px;color:rgba(242,246,250,.4);margin-top:2px;line-height:1.45">{{ l.meta }}</span>
+          </span>
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="rgba(242,246,250,.35)" stroke-width="1.5" style="flex:none"><path d="M9 6l6 6-6 6"/></svg>
+        </button>
+      </sc-for>
+    </div>
+  </div>
+</div>
+</sc-if>
+
+<sc-if value="{{ isWallet }}">
+<div style="position:absolute;inset:0;display:flex;flex-direction:column;animation:v2-in .4s cubic-bezier(.22,1,.36,1)">
+  <div style="padding:52px 18px 12px;display:flex;align-items:center;gap:12px">
+    <button onClick="{{ back }}" style="all:unset;cursor:pointer;width:44px;height:44px;border-radius:14px;display:flex;align-items:center;justify-content:center;transition:transform .32s cubic-bezier(.34,1.56,.64,1)" style-active="transform:scale(.9)" aria-label="Back">
+      <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="rgba(242,246,250,.8)" stroke-width="1.5"><path d="M15 18l-6-6 6-6"/></svg>
+    </button>
+    <span style="font-size:11px;letter-spacing:.2em;text-transform:uppercase;color:rgba(242,246,250,.45)">Payments</span>
+  </div>
+  <div style="flex:1;overflow:auto;padding:8px 20px 44px">
+    <div style="font-size:10px;letter-spacing:.2em;text-transform:uppercase;color:rgba(242,246,250,.42)">{{ spendLabel }}</div>
+    <div style="display:flex;align-items:baseline;font-family:var(--font-heading);font-weight:600;font-size:62px;line-height:1;letter-spacing:-.02em;margin-top:4px">
+      <sc-for list="{{ spendReel }}" as="c" hint-placeholder-count="4">
+        <span style="position:relative;display:inline-block;height:1em;overflow:hidden">
+          <sc-if value="{{ c.isDigit }}" hint-placeholder-val="{{ true }}">
+            <span style="display:flex;flex-direction:column;transform:translateY({{ c.y }});transition:transform .9s cubic-bezier(.22,1,.36,1)">
+              <sc-for list="{{ c.digits }}" as="d" hint-placeholder-count="10"><span style="height:1em;line-height:1;font-variant-numeric:tabular-nums">{{ d }}</span></sc-for>
+            </span>
+          </sc-if>
+          <sc-if value="{{ c.flat }}"><span style="line-height:1">{{ c.ch }}</span></sc-if>
+        </span>
+      </sc-for>
+    </div>
+    <p style="margin:10px 0 0;font-size:13px;color:rgba(242,246,250,.5)">{{ spendNote }}</p>
+    <div style="display:flex;gap:8px;margin-top:22px">
+      <sc-for list="{{ invoiceFilters }}" as="f" hint-placeholder-count="3">
+        <button onClick="{{ f.pick }}" style="all:unset;cursor:pointer;box-sizing:border-box;height:40px;padding:0 16px;border-radius:13px;display:flex;align-items:center;font-size:13px;font-weight:600;background:{{ f.bg }};border:1px solid {{ f.border }};color:{{ f.fg }};transition:transform .3s cubic-bezier(.34,1.56,.64,1)" style-active="transform:scale(.95)">{{ f.label }}</button>
+      </sc-for>
+    </div>
+
+    <sc-if value="{{ hasDue }}" hint-placeholder-val="{{ true }}">
+      <div style="margin-top:20px;border-radius:20px;padding:18px;background:rgba(255,176,32,.08);border:1px solid rgba(255,176,32,.3)">
+        <div style="font-size:11px;letter-spacing:.2em;text-transform:uppercase;color:#ffb020">Due in 4 days</div>
+        <div style="display:flex;align-items:flex-end;justify-content:space-between;gap:12px;margin-top:10px">
+          <span style="min-width:0">
+            <span style="display:block;font-family:var(--font-heading);font-weight:600;font-size:34px;line-height:1">{{ dueAmount }}</span>
+            <span style="display:block;font-size:13px;color:rgba(242,246,250,.66);margin-top:4px">{{ dueNumber }} · {{ dueAwbs }}</span>
+          </span>
+          <button onClick="{{ noop }}" style="all:unset;cursor:pointer;box-sizing:border-box;height:50px;padding:0 24px;border-radius:15px;display:flex;align-items:center;background:#ffb020;color:#1a1000;font-size:15px;font-weight:600;transition:transform .3s cubic-bezier(.34,1.56,.64,1)" style-active="transform:scale(.95)">Pay</button>
+        </div>
+      </div>
+    </sc-if>
+
+    <div style="margin-top:14px;display:flex;flex-direction:column;gap:10px">
+      <sc-for list="{{ invoices }}" as="iv" hint-placeholder-count="3">
+        <div style="border-radius:18px;background:rgba(255,255,255,.04);border:1px solid {{ iv.cardBorder }};overflow:hidden">
+          <button onClick="{{ iv.toggle }}" style="all:unset;cursor:pointer;box-sizing:border-box;display:block;width:100%;padding:16px">
+            <span style="display:flex;align-items:center;justify-content:space-between;gap:10px">
+              <span style="font-family:var(--font-heading);font-size:17px;font-weight:600">{{ iv.number }}</span>
+              <span style="font-size:11px;font-weight:600;letter-spacing:.1em;text-transform:uppercase;padding:5px 10px;border-radius:8px;background:{{ iv.statusBg }};border:1px solid {{ iv.statusBorder }};color:{{ iv.statusFg }}">{{ iv.status }}</span>
+            </span>
+            <span style="display:flex;align-items:baseline;justify-content:space-between;gap:10px;margin-top:10px">
+              <span style="font-size:13px;color:rgba(242,246,250,.64)">{{ iv.period }} · {{ iv.awbs }}</span>
+              <span style="font-family:var(--font-heading);font-size:22px;font-weight:600;font-variant-numeric:tabular-nums">{{ iv.total }}</span>
+            </span>
+            <span style="display:block;height:1px;background:rgba(255,255,255,.07);margin-top:12px"></span>
+            <span style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-top:11px">
+              <span style="font-size:12px;color:rgba(242,246,250,.6)">{{ iv.vat }} included</span>
+              <span style="font-size:12px;font-weight:600;color:#2dd4e8">{{ iv.toggleLabel }}</span>
+            </span>
+          </button>
+
+          <sc-if value="{{ iv.open }}">
+            <div style="padding:0 16px 16px">
+              <div style="font-size:10px;letter-spacing:.2em;text-transform:uppercase;color:rgba(242,246,250,.45);padding-bottom:4px">Jobs on this invoice</div>
+              <sc-for list="{{ iv.lines }}" as="ln" hint-placeholder-count="2">
+                <div style="padding:12px 0;display:flex;align-items:center;justify-content:space-between;gap:12px;border-top:1px solid rgba(255,255,255,.06)">
+                  <span style="min-width:0">
+                    <span style="display:block;font-size:14px">{{ ln.id }}</span>
+                    <span style="display:block;font-size:11px;color:rgba(242,246,250,.55);margin-top:2px">{{ ln.desc }} · {{ ln.when }}</span>
+                  </span>
+                  <span style="font-family:var(--font-heading);font-weight:500;font-size:19px;font-variant-numeric:tabular-nums;flex:none">{{ ln.amount }}</span>
+                </div>
+              </sc-for>
+              <button onClick="{{ noop }}" style="all:unset;cursor:pointer;box-sizing:border-box;width:100%;height:46px;margin-top:10px;border-radius:13px;display:flex;align-items:center;justify-content:center;gap:8px;background:rgba(255,255,255,.05);border:1px solid rgba(255,255,255,.11);font-size:13px;font-weight:600;color:#2dd4e8;transition:transform .3s cubic-bezier(.34,1.56,.64,1)" style-active="transform:scale(.96)">Resend receipt</button>
+            </div>
+          </sc-if>
+        </div>
+      </sc-for>
+    </div>
+
+    <button onClick="{{ noop }}" style="all:unset;cursor:pointer;box-sizing:border-box;width:100%;height:54px;margin-top:18px;border-radius:16px;display:flex;align-items:center;justify-content:center;gap:9px;background:rgba(255,255,255,.05);border:1px solid rgba(255,255,255,.12);font-size:15px;font-weight:600;transition:transform .3s cubic-bezier(.34,1.56,.64,1)" style-active="transform:scale(.97)">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M21 15v4a2 2 0 01-2 2H5a2 2 0 01-2-2v-4M7 10l5 5 5-5M12 15V3"/></svg>
+      Download statement
+    </button>
+    <p style="margin:16px 0 0;font-size:11px;color:rgba(242,246,250,.38);line-height:1.55">Drivers are paid the moment the PIN clears, out of this same authorization.</p>
+  </div>
+</div>
+</sc-if>
+
+<sc-if value="{{ isSupport }}">
+<div style="position:absolute;inset:0;display:flex;flex-direction:column;animation:v2-in .4s cubic-bezier(.22,1,.36,1)">
+  <div style="padding:52px 18px 10px;display:flex;align-items:center;gap:12px">
+    <button onClick="{{ back }}" style="all:unset;cursor:pointer;width:44px;height:44px;border-radius:14px;display:flex;align-items:center;justify-content:center;transition:transform .32s cubic-bezier(.34,1.56,.64,1)" style-active="transform:scale(.9)" aria-label="Back">
+      <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="rgba(242,246,250,.8)" stroke-width="1.5"><path d="M15 18l-6-6 6-6"/></svg>
+    </button>
+    <span style="flex:1;min-width:0">
+      <span style="display:block;font-family:var(--font-heading);font-weight:600;font-size:22px;line-height:1.1">Support</span>
+      <span style="display:block;font-size:12px;color:rgba(242,246,250,.64);margin-top:2px">Answers instantly · a person if needed</span>
+    </span>
+  </div>
+
+  <div style="margin:6px 20px 12px;flex:none;border-radius:14px;padding:11px 14px;background:rgba(255,255,255,.04);border:1px solid rgba(255,255,255,.09);display:flex;align-items:center;gap:10px">
+    <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="#2dd4e8" stroke-width="1.8" style="flex:none"><path d="M21 16V8a2 2 0 00-1-1.7l-7-4a2 2 0 00-2 0l-7 4A2 2 0 003 8v8a2 2 0 001 1.7l7 4a2 2 0 002 0l7-4A2 2 0 0021 16zM3.3 7L12 12l8.7-5M12 22V12"/></svg>
+    <span style="font-size:13px;color:rgba(242,246,250,.72);min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">{{ supportContext }}</span>
+  </div>
+
+  <div style="flex:1;overflow:auto;padding:0 20px;display:flex;flex-direction:column;gap:14px">
+    <sc-for list="{{ supportThread }}" as="m" hint-placeholder-count="3">
+      <span style="max-width:84%;align-self:{{ m.align }};display:block;border-radius:{{ m.radius }};padding:14px 16px;font-size:15px;line-height:1.55;background:{{ m.bg }};border:1px solid {{ m.border }}">{{ m.text }}</span>
+    </sc-for>
+
+    <sc-if value="{{ escalated }}" hint-placeholder-val="{{ true }}">
+      <div style="border-radius:16px;padding:14px;background:rgba(255,176,32,.09);border:1px solid rgba(255,176,32,.3);display:flex;gap:11px;align-items:flex-start">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#ffb020" stroke-width="1.9" style="flex:none;margin-top:1px"><path d="M17 21v-2a4 4 0 00-4-4H5a4 4 0 00-4 4v2M9 11a4 4 0 100-8 4 4 0 000 8zM23 21v-2a4 4 0 00-3-3.9M16 3.1a4 4 0 010 7.8"/></svg>
+        <span style="min-width:0">
+          <span style="display:block;font-size:13px;font-weight:600;color:#ffb020;letter-spacing:.04em">Handed to a person</span>
+          <span style="display:block;font-size:13px;line-height:1.5;color:rgba(242,246,250,.72);margin-top:3px">{{ claimNote }}</span>
+        </span>
+      </div>
+    </sc-if>
+  </div>
+
+  <div style="flex:none;padding:12px 20px 0;display:flex;flex-wrap:wrap;gap:8px">
+    <button onClick="{{ bookInstead }}" style="all:unset;cursor:pointer;box-sizing:border-box;height:42px;padding:0 15px;border-radius:13px;display:flex;align-items:center;gap:7px;font-size:14px;font-weight:600;color:#2dd4e8;background:rgba(45,212,232,.1);border:1px solid rgba(45,212,232,.3);transition:transform .3s cubic-bezier(.34,1.56,.64,1)" style-active="transform:scale(.95)">
+      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="flex:none"><path d="M12 5v14M5 12h14"/></svg>
+      Book a move instead
+    </button>
+    <sc-for list="{{ supportReplies }}" as="q" hint-placeholder-count="3">
+      <button onClick="{{ noop }}" style="all:unset;cursor:pointer;box-sizing:border-box;height:42px;padding:0 15px;border-radius:13px;display:flex;align-items:center;font-size:14px;background:rgba(255,255,255,.05);border:1px solid rgba(255,255,255,.11);transition:transform .3s cubic-bezier(.34,1.56,.64,1)" style-active="transform:scale(.95)">{{ q }}</button>
+    </sc-for>
+  </div>
+
+  <div style="flex:none;padding:12px 20px 26px;display:flex;gap:10px;align-items:center">
+    <div style="flex:1;height:52px;border-radius:16px;background:rgba(255,255,255,.05);border:1px solid rgba(255,255,255,.11);display:flex;align-items:center;padding:0 16px;font-size:15px;color:rgba(242,246,250,.55)">Ask anything</div>
+    <button onClick="{{ noop }}" style="all:unset;cursor:pointer;box-sizing:border-box;width:52px;height:52px;border-radius:16px;display:flex;align-items:center;justify-content:center;background:#2dd4e8;color:#00171c;transition:transform .3s cubic-bezier(.34,1.56,.64,1)" style-active="transform:scale(.92)" aria-label="Send">
+      <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M22 2L11 13M22 2l-7 20-4-9-9-4 20-7z"/></svg>
+    </button>
+  </div>
+</div>
+</sc-if>
+
+</div>
+</div>
+
+<template id="__bundler_thumbnail">
+<svg viewBox="0 0 200 200" xmlns="http://www.w3.org/2000/svg">
+  <rect width="200" height="200" fill="#07090c"/>
+  <rect x="70" y="52" width="60" height="96" rx="12" fill="none" stroke="#2dd4e8" stroke-width="4"/>
+  <text x="100" y="108" font-family="sans-serif" font-size="26" font-weight="700" fill="#2dd4e8" text-anchor="middle">C</text>
+</svg>
+</template>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props="{&quot;$preview&quot;:{&quot;width&quot;:412,&quot;height&quot;:892},&quot;platform&quot;:{&quot;editor&quot;:&quot;enum&quot;,&quot;options&quot;:[&quot;ios&quot;,&quot;android&quot;],&quot;default&quot;:&quot;ios&quot;,&quot;tsType&quot;:&quot;'ios' | 'android'&quot;,&quot;section&quot;:&quot;Device&quot;},&quot;market&quot;:{&quot;editor&quot;:&quot;enum&quot;,&quot;options&quot;:[&quot;US&quot;,&quot;EU&quot;,&quot;UK&quot;,&quot;PH&quot;,&quot;AE&quot;,&quot;SA&quot;,&quot;AU&quot;,&quot;CA&quot;,&quot;SG&quot;],&quot;default&quot;:&quot;US&quot;,&quot;tsType&quot;:&quot;'US' | 'EU' | 'UK' | 'PH' | 'AE' | 'SA' | 'AU' | 'CA' | 'SG'&quot;,&quot;section&quot;:&quot;Region&quot;}}">
+const INVOICE_DATA = [
+        { number: 'INV-2026-004417', period: '28 Jun', awbs: '3 AWBs', total: 482, vat: 51, status: 'Unpaid',
+          lines: [
+            { id: 'P2P-3391', desc: 'Sofa + 2 boxes', when: 'On PIN clear', amount: 188 },
+            { id: 'P2P-3355', desc: 'Fridge swap + haul-away', when: 'Aug 28', amount: 96 },
+            { id: 'FR-48210', desc: '6 pallets to Columbus', when: 'Net 30', amount: 198 },
+          ] },
+        { number: 'INV-2026-004392', period: '15 Jun', awbs: '2 AWBs', total: 314, vat: 34, status: 'Paid',
+          lines: [
+            { id: 'FR-48187', desc: '4 pallets to Dayton', when: 'Jun 15', amount: 270 },
+            { id: 'P2P-3340', desc: 'Single box, same-day', when: 'Jun 14', amount: 44 },
+          ] },
+        { number: 'INV-2026-004311', period: '2 Jun', awbs: '1 AWB', total: 127, vat: 14, status: 'Paid',
+          lines: [
+            { id: 'P2P-3298', desc: 'Two cartons, cross-town', when: 'Jun 2', amount: 127 },
+          ] },
+        { number: 'INV-2026-004180', period: '18 May', awbs: '3 AWBs', total: 690, vat: 74, status: 'Paid',
+          lines: [
+            { id: 'FR-47994', desc: 'Office move, 2 vans', when: 'May 18', amount: 512 },
+            { id: 'P2P-3204', desc: 'Mattress + frame', when: 'May 16', amount: 118 },
+            { id: 'P2P-3188', desc: 'Single box, same-day', when: 'May 14', amount: 60 },
+          ] },
+];
+
+const DEFAULT_PROMPT = 'Move my 3-seater sofa and 2 boxes to downtown tomorrow at 2 PM';
+
+const SUGGESTIONS = [
+  'Two pallets to Columbus Thursday',
+  'Fridge swap, haul the old one',
+  'One-bedroom apartment, Saturday',
+];
+
+const STEP_DEFS = [
+  { title: 'Parsed your request', meta: '3 items · 1 pickup · 1 drop-off · tomorrow 14:00' },
+  { title: 'Matched item profiles', meta: 'Sofa 3-seat, 2 medium cartons — upright transport flagged' },
+  { title: 'Sized the vehicle', meta: '1.6 m\u00b3, 187 kg \u2192 cargo van, 71% loaded' },
+  { title: 'Priced it off the rate card', meta: 'Base + per km + per kg on 320 kg billable' },
+  { title: 'Reserved capacity', meta: 'Dee Whitlock holds the slot for 40 minutes' },
+];
+
+const ITEMS = [
+  { name: '3-seater sofa', dims: '213 × 91 × 81 cm', vol: '1.36 m\u00b3', icon: 'M3 11V8a2 2 0 114 0v3M17 11V8a2 2 0 114 0v3M3 11h18v6a2 2 0 01-2 2H5a2 2 0 01-2-2z', flag: 'Upright only · no disassembly' },
+  { name: '2 medium cartons', dims: '46 × 46 × 41 cm each', vol: '0.28 m\u00b3', icon: 'M3 7l9-4 9 4v10l-9 4-9-4zM3 7l9 4 9-4M12 11v10' },
+];
+
+const FEED = [
+  { title: 'Loaded, 3 items aboard', time: 'Today 1:58 PM' },
+  { title: 'Rerouted around the Kennedy closure', time: 'Today 1:41 PM' },
+  { title: 'Condition photos captured, 8 frames', time: 'Today 1:32 PM' },
+  { title: 'Dee accepted the rate', time: 'Today 11:02 AM' },
+];
+
+const CREDS = [
+  { label: 'Dee Whitlock · CDL-A', value: 'Valid to 2028' },
+  { label: 'MC authority 1148902', value: 'Active' },
+  { label: 'DOT 3391866 safety rating', value: 'Satisfactory' },
+  { label: 'Cargo insurance $100,000', value: 'Exp 03/2027' },
+  { label: 'Auto liability $1,000,000', value: 'Exp 03/2027' },
+  { label: 'Background + MVR check', value: 'Jul 2026' },
+];
+
+const BANNED = ['Placarded hazmat', 'Live animals', 'Cash & bullion', 'Firearms', 'Cannabis across state lines', 'Unpackaged fuel'];
+
+const AUTHORITY = [
+  { label: 'Negotiate the rate down', state: 'Always', tone: 'go' },
+  { label: 'Reroute for traffic or weather', state: 'Always', tone: 'go' },
+  { label: 'Rebook a cancellation under $25 more', state: 'Auto', tone: 'go' },
+  { label: 'Add a service that changes the price', state: 'Asks you', tone: 'warn' },
+  { label: 'Sign a contract or waive a claim', state: 'Never', tone: 'off' },
+];
+
+const LEGAL = [
+  { label: 'Terms of carriage', meta: 'Interstate + intrastate, updated Aug 2026' },
+  { label: 'Tariff 100-C · accessorial schedule', meta: 'Every fee I can quote you, itemised' },
+  { label: 'Privacy and retention policy', meta: 'What I keep, for how long, and why' },
+  { label: 'Illinois transportation tax notice', meta: '6.25% on intrastate moves' },
+];
+
+// The move's pickup market decides the currency for both the customer and the driver.
+const MARKETS = {
+  US: { code: 'USD', symbol: '$', rate: 1, place: 'Chicago, US' },
+  EU: { code: 'EUR', symbol: '\u20ac', rate: 0.92, place: 'Rotterdam, NL' },
+  UK: { code: 'GBP', symbol: '\u00a3', rate: 0.79, place: 'Manchester, UK' },
+  PH: { code: 'PHP', symbol: '\u20b1', rate: 58, place: 'Metro Manila, PH' },
+  AE: { code: 'AED', symbol: '\u00d0', rate: 3.67, place: 'Dubai, AE' },
+  SA: { code: 'SAR', symbol: 'SR', rate: 3.75, place: 'Riyadh, SA' },
+  AU: { code: 'AUD', symbol: 'A$', rate: 1.52, place: 'Melbourne, AU' },
+  CA: { code: 'CAD', symbol: 'C$', rate: 1.36, place: 'Toronto, CA' },
+  SG: { code: 'SGD', symbol: 'S$', rate: 1.34, place: 'Singapore, SG' },
+};
+
+const PAYMENTS = [
+  { id: 'P2P-3391', desc: 'Sofa + 2 boxes', when: 'On PIN clear', amount: 188 },
+  { id: 'FR-48210', desc: '6 pallets to Columbus', when: 'Net 30', amount: 284 },
+  { id: 'P2P-3355', desc: 'Fridge swap + haul-away', when: 'Aug 28', amount: 96 },
+  { id: 'P2P-3340', desc: 'Single box, same-day', when: 'Aug 24', amount: 44 },
+];
+
+const REPLIES = [
+  'Got it, thanks.',
+  'Understood — I will bring the extra blankets up.',
+  'Copy. Five minutes out.',
+  'No problem, I will wait at the loading zone.',
+];
+
+const QUICK_REPLIES = ['At the door', 'Running 5 min late', 'Buzzer is broken', 'Use the loading zone'];
+
+const CYAN = '#2dd4e8';
+const DIM = 'rgba(242,246,250,.45)';
+const DIGITS = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+
+class Component extends DCLogic {
+  state = {
+    screen: 'home', stack: [], prompt: '', step: 0, progress: 0.62,
+    stairs: 2, services: { threshold: true, assembly: false, haulaway: false },
+    carbon: true, scanning: true, scanned: false, autonomy: 'Balanced',
+    tier: 'full', consent: { voice: true, lidar: true, scope3: false },
+    backhaul: false, backhaulSeen: true, pin: '4 7 1 9', platform: null,
+    draft: '', typing: false, unread: 1, callSec: 0, muted: false, speaker: true,
+    thread: [
+      { from: 'system', text: 'Chat opened when Dee accepted the move. Messages and calls stay inside Haulline.' },
+      { from: 'driver', text: 'Loaded up and heading over. Traffic on Michigan is light.', time: '2:04 PM' },
+      { from: 'me', text: 'Great. Buzzer is broken — call when you pull up and I will come down.', time: '2:06 PM' },
+      { from: 'driver', text: 'Will do. Is the sofa still upstairs or already at the door?', time: '2:07 PM' },
+    ],
+  };
+
+  componentDidMount() {
+    this.tick = setInterval(() => {
+      if (this.state.screen === 'track' || this.state.screen === 'home') {
+        this.setState((s) => ({ progress: Math.min(0.98, s.progress + 0.012) }));
+      }
+    }, 2400);
+    this.callTick = setInterval(() => {
+      if (this.state.screen === 'call') this.setState((s) => ({ callSec: s.callSec + 1 }));
+    }, 1000);
+  }
+  componentWillUnmount() { clearInterval(this.tick); clearInterval(this.callTick); clearTimeout(this.thinkTimer); clearTimeout(this.replyTimer); }
+
+  go = (screen) => this.setState((s) => ({ screen, stack: s.stack.concat([s.screen]) }));
+  back = () => this.setState((s) => ({ screen: s.stack.length ? s.stack[s.stack.length - 1] : 'home', stack: s.stack.slice(0, -1) }));
+
+  pushMessage = (text) => {
+    if (!text.trim()) return;
+    const time = 'Now';
+    this.setState((s) => ({ thread: s.thread.concat([{ from: 'me', text: text.trim(), time }]), draft: '', typing: true }));
+    clearTimeout(this.replyTimer);
+    this.replyTimer = setTimeout(() => {
+      this.setState((s) => ({
+        typing: false,
+        thread: s.thread.concat([{ from: 'driver', text: REPLIES[s.thread.length % REPLIES.length], time: 'Now' }]),
+      }));
+    }, 1800);
+  };
+
+  money = (n) => {
+    const m = MARKETS[this.props.market || 'US'] || MARKETS.US;
+    return m.symbol + Math.round(n * m.rate).toLocaleString('en-US');
+  };
+  // carrier::quote_price_cents — base + per_km × distance + per_kg × weight, off
+  // the matched listing's rate card. order-intake's compute_base_fee is the
+  // parcel tariff (flat fee + PHP 10 per 0.5 kg) and does not fit a furniture
+  // move: on 320 kg billable it returns a surcharge 75× the base fee.
+  LISTING = { base: 95, perKm: 2.4, perKg: 0.22 };
+
+  // Accessorial rate card. Server-supplied, not hardcoded here in production:
+  // GET /v1/accessorials returns these per tenant and currency. See
+  // "Accessorial Config.dc.html" for the proposed order-intake config shape.
+  ACCESSORIALS = {
+    helper:   { amount: 14, unit: 'flight' },
+    assembly: { amount: 26 },
+    haulaway: { amount: 39 },
+    carbon:   { amount: 4 },
+  };
+  legKm = 7.4;
+  scaleKg = 187;
+  volumeM3 = 1.6;
+
+  // unit rates need cents; money() rounds to whole units for headline amounts
+  rate = (n) => {
+    const m = MARKETS[this.state.market || this.props.market || 'US'] || MARKETS.US;
+    return m.symbol + (n * m.rate).toFixed(2);
+  };
+
+  billableKg = () => Math.max(this.scaleKg, Math.round((this.volumeM3 * 1e6) / 5000));
+  distanceFee = () => this.LISTING.perKm * this.legKm;
+  weightFee = () => this.LISTING.perKg * this.billableKg();
+  carriageFee = () => this.LISTING.base + this.distanceFee() + this.weightFee();
+
+  price = () => {
+    const a = this.ACCESSORIALS, s = this.state;
+    return this.carriageFee()
+      + s.stairs * a.helper.amount
+      + (s.services.assembly ? a.assembly.amount : 0)
+      + (s.services.haulaway ? a.haulaway.amount : 0)
+      + (s.carbon ? a.carbon.amount : 0);
+  };
+
+  reel = (str) => String(str).split('').map((ch) => {
+    const isDigit = ch >= '0' && ch <= '9';
+    return { isDigit, flat: !isDigit, ch, digits: DIGITS, y: isDigit ? '-' + Number(ch) + 'em' : '0em' };
+  });
+
+  // One box, two intents. A support-shaped message opens the persistent thread
+  // instead of the booking planner — the ai-layer agent routes the same way.
+  // Phrases that cannot be a new booking. Single words like "help", "driver" or
+  // "broken" are ordinary move vocabulary and must not route here.
+  SUPPORT_HINTS = /damaged|my claim|refund|invoice|receipt|where is my (box|move|delivery|driver|stuff)|reschedul|running late|never arrived|didn'?t arrive|missing (box|item|carton|piece)|complain|wrong address|overcharg/i;
+
+  send = () => {
+    const p = (this.state.prompt || '').trim();
+    // A support message only makes sense against a live job — with nothing in
+    // flight the same words are a booking request.
+    if (p && this.state.hasActiveJob !== false && this.SUPPORT_HINTS.test(p)) {
+      this.setState((s) => ({ screen: 'support', supportAsk: p, prompt: '', stack: s.stack.concat([s.screen]) }));
+      return;
+    }
+    this.runThinking();
+  };
+
+  runThinking = () => {
+    this.setState((s) => ({ screen: 'thinking', step: 0, stack: s.stack.concat([s.screen]) }));
+    const advance = () => this.setState((s) => {
+      const step = s.step + 1;
+      if (step >= STEP_DEFS.length) { this.thinkTimer = setTimeout(() => this.setState({ screen: 'plan' }), 700); return { step }; }
+      this.thinkTimer = setTimeout(advance, 640);
+      return { step };
+    });
+    this.thinkTimer = setTimeout(advance, 640);
+  };
+
+  renderVals() {
+    const s = this.state;
+    const paidNow = INVOICE_DATA.filter((iv) => iv.status === 'Paid' && iv.period.endsWith('Jun'));
+    const paidThisMonth = paidNow.reduce((n, iv) => n + iv.total, 0);
+    const paidJobCount = paidNow.reduce((n, iv) => n + iv.lines.length, 0);
+    const plat = s.platform || this.props.platform || 'ios';
+    const ios = plat === 'ios';
+    const total = this.price();
+    const pct = Math.round(s.progress * 100);
+    const kmLeft = Math.max(0.3, 7.4 - s.progress * 6.4);
+    const kph = 38;
+    const driveMin = Math.max(1, Math.round((kmLeft / kph) * 60));
+    const etaMin = 41 + driveMin;
+
+    const cells = (n, filled, glow) => Array.from({ length: n }, (_, i) => ({
+      bg: i < filled ? (i < filled - 1 ? 'rgba(45,212,232,.55)' : CYAN) : 'rgba(255,255,255,.09)',
+      glow: i === filled - 1 && glow !== false ? '0 0 14px rgba(45,212,232,.85)' : 'none',
+    }));
+
+    const svc = (key, label, hint, cost) => ({
+      label, hint, isToggle: true, isStepper: false,
+      price: s.services[key] ? '+' + this.money(cost) : this.money(cost),
+      priceFg: s.services[key] ? CYAN : 'rgba(242,246,250,.35)',
+      trackBg: s.services[key] ? 'rgba(45,212,232,.85)' : 'rgba(255,255,255,.06)',
+      trackBorder: s.services[key] ? 'rgba(45,212,232,.5)' : 'rgba(255,255,255,.12)',
+      knobBg: s.services[key] ? '#04222a' : 'rgba(242,246,250,.5)',
+      knobLeft: s.services[key] ? '23px' : '3px',
+      toggle: () => this.setState((p) => ({ services: Object.assign({}, p.services, { [key]: !p.services[key] }) })),
+    });
+
+    const toneFg = { go: CYAN, warn: '#ffc65c', off: 'rgba(242,246,250,.35)' };
+
+    return {
+      isHome: s.screen === 'home', isVoice: s.screen === 'voice', isThinking: s.screen === 'thinking',
+      isPlan: s.screen === 'plan', isScan: s.screen === 'scan', isBooked: s.screen === 'booked',
+      isTrack: s.screen === 'track', isRules: s.screen === 'rules', isWallet: s.screen === 'wallet',
+      isChat: s.screen === 'chat', isCall: s.screen === 'call', isMap: s.screen === 'map',
+
+      goMap: () => this.setState((p) => ({ screen: 'map', stack: p.stack.concat([p.screen]) })),
+      mapSpeed: kph + ' km/h',
+      mapUpdated: '4s ago',
+      mapDistance: kmLeft.toFixed(1) + ' km',
+      mapEta: driveMin + ' min out',
+      mapStreet: 'Northbound on N Milwaukee Ave · 3 items aboard',
+
+      hasUnread: s.unread > 0,
+      contactNote: s.unread > 0 ? '1 unread message · calls are masked both ways' : 'Calls and messages are masked and logged to the move',
+      goChat: () => this.setState((p) => ({ screen: 'chat', unread: 0, stack: p.stack.concat([p.screen]) })),
+      goCall: () => this.setState((p) => ({ screen: 'call', callSec: 0, stack: p.stack.concat([p.screen === 'call' ? 'track' : p.screen]) })),
+      endCall: () => this.setState({ screen: 'track', stack: [] }),
+
+      chatPresence: s.typing ? 'Typing…' : 'On the way · 12 min out',
+      chatTyping: s.typing,
+      typingDots: [0, 1, 2].map((i) => ({ delay: (i * 0.16).toFixed(2) + 's' })),
+      messages: s.thread.map((m) => {
+        const mine = m.from === 'me';
+        return {
+          text: m.text, time: m.time || '',
+          isSystem: m.from === 'system', isBubble: m.from !== 'system',
+          align: m.from === 'system' ? 'stretch' : mine ? 'flex-end' : 'flex-start',
+          timeAlign: mine ? 'right' : 'left',
+          radius: mine ? '16px 16px 4px 16px' : '16px 16px 16px 4px',
+          bg: mine ? 'rgba(45,212,232,.14)' : 'rgba(255,255,255,.05)',
+          border: mine ? 'rgba(45,212,232,.28)' : 'rgba(255,255,255,.09)',
+          fg: mine ? '#d6fbff' : '#f2f6fa',
+        };
+      }),
+      quickReplies: QUICK_REPLIES.map((label) => ({ label, send: () => this.pushMessage(label) })),
+      draft: s.draft,
+      setDraft: (e) => this.setState({ draft: e.target.value }),
+      draftKey: (e) => { if (e.key === 'Enter') { e.preventDefault(); this.pushMessage(s.draft); } },
+      sendChat: () => this.pushMessage(s.draft),
+      sendFg: s.draft.trim() ? '#04222a' : 'rgba(242,246,250,.4)',
+      sendBg: s.draft.trim() ? 'linear-gradient(180deg,#67e8f9,#22c9e0)' : 'rgba(255,255,255,.05)',
+      sendBorder: s.draft.trim() ? 'transparent' : 'rgba(255,255,255,.12)',
+
+      callStatus: s.callSec < 3 ? 'Connecting…' : String(Math.floor(s.callSec / 60)).padStart(2, '0') + ':' + String(s.callSec % 60).padStart(2, '0'),
+      callControls: [
+        { key: 'mute', label: s.muted ? 'Unmute' : 'Mute', on: s.muted, icon: 'M12 2a3 3 0 013 3v6a3 3 0 01-6 0V5a3 3 0 013-3zM5 11a7 7 0 0014 0M12 18v4' },
+        { key: 'speaker', label: 'Speaker', on: s.speaker, icon: 'M11 5L6 9H3v6h3l5 4zM16 9a4 4 0 010 6M19 6a8 8 0 010 12' },
+        { key: 'chat', label: 'Chat', on: false, icon: 'M21 11.5a8.4 8.4 0 01-9 8.4 9.3 9.3 0 01-3.3-.6L3 21l1.7-5a8.4 8.4 0 01-.6-3.3 8.4 8.4 0 018.4-9 8.4 8.4 0 018.5 7.8z' },
+      ].map((c) => ({
+        label: c.label, icon: c.icon,
+        press: c.key === 'chat'
+          ? () => this.setState({ screen: 'chat', unread: 0, stack: ['track'] })
+          : () => this.setState((p) => ({ [c.key]: !p[c.key] })),
+        bg: c.on ? 'rgba(45,212,232,.16)' : 'rgba(255,255,255,.05)',
+        border: c.on ? 'rgba(45,212,232,.4)' : 'rgba(255,255,255,.12)',
+        fg: c.on ? CYAN : 'rgba(242,246,250,.75)',
+      })),
+
+      prompt: s.prompt,
+      setPrompt: (e) => this.setState({ prompt: e.target.value }),
+      suggestions: SUGGESTIONS.map((label) => ({ label, pick: () => this.setState({ prompt: label }) })),
+      send: this.send,
+      supportUnread: !s.supportSeen,
+      supportUnreadNote: 'Claim CLM-7741 \u00b7 damaged carton at the Ortigas hub',
+      heard: s.prompt || DEFAULT_PROMPT,
+      bars: [0, 1, 2, 3, 4, 5, 6].map((i) => ({ delay: (i * 0.11).toFixed(2) + 's' })),
+
+      steps: STEP_DEFS.map((st, i) => ({
+        title: st.title, meta: st.meta,
+        done: i < s.step,
+        opacity: i < s.step ? 1 : i === s.step ? 0.75 : 0.22,
+        shift: i <= s.step ? '0px' : '6px',
+        border: i < s.step ? CYAN : 'rgba(255,255,255,.18)',
+        bg: i < s.step ? CYAN : 'transparent',
+      })),
+
+      items: ITEMS.map((it) => ({ name: it.name, dims: it.dims, vol: it.vol, icon: it.icon, hasFlag: !!it.flag, flag: it.flag || '' })),
+      fillCells: cells(18, 13),
+      services: [
+        {
+          label: 'Helper', hint: 'Per flight, both ends counted', isStepper: true, isToggle: false,
+          count: s.stairs,
+          price: s.stairs ? '+' + this.money(s.stairs * this.ACCESSORIALS.helper.amount) : this.money(this.ACCESSORIALS.helper.amount) + '/' + this.ACCESSORIALS.helper.unit,
+          priceFg: s.stairs ? CYAN : 'rgba(242,246,250,.35)',
+          inc: () => this.setState((p) => ({ stairs: Math.min(8, p.stairs + 1) })),
+          dec: () => this.setState((p) => ({ stairs: Math.max(0, p.stairs - 1) })),
+        },
+        svc('threshold', 'Threshold delivery', 'No elevator, not fit to door, etc.', 0),
+        svc('assembly', 'Light assembly', 'Legs, feet, basic reassembly on arrival', this.ACCESSORIALS.assembly.amount),
+        svc('haulaway', 'Old appliance haul-away', 'Certified recycling, weight receipt filed', this.ACCESSORIALS.haulaway.amount),
+        {
+          label: 'Carbon offset', hint: 'Retired against this leg\u2019s fuel burn', isToggle: true, isStepper: false,
+          price: s.carbon ? '+' + this.money(this.ACCESSORIALS.carbon.amount) : this.money(this.ACCESSORIALS.carbon.amount),
+          priceFg: s.carbon ? CYAN : 'rgba(242,246,250,.35)',
+          trackBg: s.carbon ? 'rgba(45,212,232,.85)' : 'rgba(255,255,255,.06)',
+          trackBorder: s.carbon ? 'rgba(45,212,232,.5)' : 'rgba(255,255,255,.12)',
+          knobLeft: s.carbon ? '23px' : '3px',
+          knobBg: s.carbon ? '#04222a' : 'rgba(255,255,255,.5)',
+          toggle: () => this.setState((p) => ({ carbon: !p.carbon })),
+        },
+      ],
+      billableWeight: this.billableKg().toLocaleString('en-US') + ' kg \u00b7 volumetric',
+      feeLines: [
+        { label: 'Cargo van callout', note: 'Dee\u2019s listed base rate', amount: this.money(this.LISTING.base) },
+        { label: 'Distance', note: this.legKm + ' km at ' + this.rate(this.LISTING.perKm) + ' per km', amount: this.money(this.distanceFee()) },
+        { label: 'Weight', note: this.billableKg().toLocaleString('en-US') + ' kg at ' + this.rate(this.LISTING.perKg) + ' per kg', amount: this.money(this.weightFee()) },
+      ],
+      totalText: this.money(total),
+      totalReel: this.reel(this.money(total)),
+      checkout: () => this.go('booked'),
+      pin: s.pin,
+      pinDigits: s.pin.replace(/\s/g, '').split('').map((d, i) => ({ id: i, d })),
+
+      goScan: () => this.setState((p) => ({ screen: 'scan', scanning: true, scanned: false, stack: p.stack.concat([p.screen]) })),
+      scanning: s.scanning && !s.scanned,
+      scanDone: s.scanned,
+      scanState: s.scanned ? 'locked' : 'sweeping',
+      finishScan: () => this.setState({ scanned: true }),
+      applyScan: () => this.setState((p) => ({ screen: 'plan', stack: p.stack.filter((x) => x !== 'scan') })),
+      scanStats: [
+        { label: 'Volume', value: '1.36 m³' },
+        { label: 'Longest', value: '213 cm' },
+        { label: 'Weight', value: '86 kg' },
+      ],
+
+      pctText: pct + '%',
+      etaReel: this.reel('2:' + etaMin),
+      trackNote: 'Dee is ' + kmLeft.toFixed(1) + ' km out on Milwaukee Ave · 3 items aboard',
+      legCells: cells(18, Math.max(1, Math.round(s.progress * 18))),
+      feed: FEED.map((f, i) => ({
+        title: f.title, time: f.time,
+        opacity: i === 0 ? 1 : 0.5,
+        dot: i === 0 ? CYAN : 'rgba(255,255,255,.2)',
+        glow: i === 0 ? '0 0 12px rgba(45,212,232,.9)' : 'none',
+      })),
+
+      coverLine: 'Covered to ' + this.money(2400) + ' \u00b7 ' + this.money(0) + ' deductible',
+      coverValue: this.money(2400),
+      spendNote: paidJobCount + (paidJobCount === 1 ? ' job' : ' jobs') + ' \u00b7 Visa 4417 \u00b7 settled on PIN clear',
+      spendLabel: 'Paid this month',
+      vanExtra: this.money(41),
+      showBackhaul: s.backhaulSeen,
+      backhaulLabel: s.backhaul ? 'HELD FOR YOU' : 'TAKE IT — SAVE ' + this.money(86),
+      acceptBackhaul: () => this.setState({ backhaul: true }),
+      dismissBackhaul: () => this.setState({ backhaulSeen: false }),
+
+      coverStats: [
+        { label: 'Declared value', value: this.money(2400) },
+        { label: 'Deductible', value: this.money(0) },
+        { label: 'Claim window', value: '15 days' },
+        { label: 'Added to price', value: this.money(12) },
+      ],
+      tiers: [
+        {
+          name: 'Released value', price: 'Included',
+          body: 'The legal minimum, set by weight. A 86 kg sofa pays out ' + this.money(114) + ' whatever it cost.',
+          state: s.tier === 'released' ? 'Selected' : 'Downgrade',
+          priceFg: 'rgba(242,246,250,.45)',
+          stateFg: s.tier === 'released' ? CYAN : 'rgba(242,246,250,.4)',
+          stateBorder: s.tier === 'released' ? 'rgba(45,212,232,.5)' : 'rgba(255,255,255,.12)',
+          border: s.tier === 'released' ? 'rgba(45,212,232,.45)' : 'rgba(255,255,255,.08)',
+          bg: s.tier === 'released' ? 'rgba(45,212,232,.08)' : 'rgba(255,255,255,.035)',
+          pick: () => this.setState({ tier: 'released' }),
+        },
+        {
+          name: 'Full-value protection', price: '+' + this.money(12),
+          body: 'Repair, replace or pay the declared value. Covers the sofa, the cartons and the walls on the stair carry.',
+          state: s.tier === 'full' ? 'Selected · recommended' : 'Recommended',
+          priceFg: CYAN,
+          stateFg: s.tier === 'full' ? CYAN : 'rgba(242,246,250,.4)',
+          stateBorder: s.tier === 'full' ? 'rgba(45,212,232,.5)' : 'rgba(255,255,255,.12)',
+          border: s.tier === 'full' ? 'rgba(45,212,232,.45)' : 'rgba(255,255,255,.08)',
+          bg: s.tier === 'full' ? 'rgba(45,212,232,.08)' : 'rgba(255,255,255,.035)',
+          pick: () => this.setState({ tier: 'full' }),
+        },
+      ],
+      creds: CREDS,
+      banned: BANNED,
+      authority: AUTHORITY.map((a) => ({ label: a.label, state: a.state, fg: toneFg[a.tone] })),
+      legal: LEGAL,
+      autonomy: s.autonomy,
+      autonomyOpts: ['Cautious', 'Balanced', 'Autonomous'].map((l) => ({
+        label: l, pick: () => this.setState({ autonomy: l }),
+        bg: l === s.autonomy ? 'rgba(45,212,232,.16)' : 'transparent',
+        fg: l === s.autonomy ? CYAN : 'rgba(242,246,250,.5)',
+        border: l === s.autonomy ? 'rgba(45,212,232,.45)' : 'rgba(255,255,255,.1)',
+      })),
+      consents: [
+        { key: 'voice', label: 'Keep my voice requests', hint: 'Held 30 days so I can re-read a booking if we disagree, then deleted.' },
+        { key: 'lidar', label: 'Keep LiDAR room scans', hint: 'Lets me reuse your furniture dimensions instead of asking again.' },
+        { key: 'scope3', label: 'Share emissions with my employer', hint: 'Posts the 22 kg CO₂e line to your company Scope 3 ledger. Off by default.' },
+      ].map((c) => ({
+        label: c.label, hint: c.hint,
+        trackBg: s.consent[c.key] ? 'rgba(45,212,232,.85)' : 'rgba(255,255,255,.06)',
+        trackBorder: s.consent[c.key] ? 'rgba(45,212,232,.5)' : 'rgba(255,255,255,.12)',
+        knobBg: s.consent[c.key] ? '#04222a' : 'rgba(242,246,250,.5)',
+        knobLeft: s.consent[c.key] ? '23px' : '3px',
+        toggle: () => this.setState((p) => ({ consent: Object.assign({}, p.consent, { [c.key]: !p.consent[c.key] }) })),
+      })),
+
+      isSupport: s.screen === 'support',
+      goSupport: () => this.setState((p) => ({ screen: 'support', supportSeen: true, stack: p.stack.concat([p.screen]) })),
+
+      invoiceFilters: ['All', 'Unpaid', 'Paid'].map((label) => {
+        const on = (s.invFilter || 'All') === label;
+        return {
+          label, pick: () => this.setState({ invFilter: label }),
+          bg: on ? 'rgba(45,212,232,.14)' : 'rgba(255,255,255,.05)',
+          border: on ? 'rgba(45,212,232,.34)' : 'rgba(255,255,255,.1)',
+          fg: on ? CYAN : 'rgba(242,246,250,.7)',
+        };
+      }),
+      hasDue: (s.invFilter || 'All') === 'All',
+      dueAmount: this.money(482), dueNumber: 'INV-2026-004417', dueAwbs: '3 AWBs',
+      invoices: INVOICE_DATA.filter((iv) => {
+        const f = s.invFilter || 'All';
+        return f === 'All' ? iv.status === 'Paid' : iv.status === f;
+      }).map((iv) => {
+        const open = s.openInv === iv.number;
+        return {
+          number: iv.number, period: iv.period, awbs: iv.awbs, status: iv.status,
+          total: this.money(iv.total), vat: 'VAT ' + this.money(iv.vat),
+          statusBg: iv.status === 'Unpaid' ? 'rgba(255,176,32,.13)' : 'rgba(45,212,232,.13)',
+          statusBorder: iv.status === 'Unpaid' ? 'rgba(255,176,32,.34)' : 'rgba(45,212,232,.34)',
+          statusFg: iv.status === 'Unpaid' ? '#ffb020' : CYAN,
+          open,
+          cardBorder: open ? 'rgba(45,212,232,.3)' : 'rgba(255,255,255,.09)',
+          toggleLabel: open ? 'Hide jobs' : iv.lines.length + (iv.lines.length === 1 ? ' job' : ' jobs'),
+          toggle: () => this.setState({ openInv: open ? null : iv.number }),
+          lines: iv.lines.map((ln) => ({ id: ln.id, desc: ln.desc, when: ln.when, amount: this.money(ln.amount) })),
+        };
+      }),
+
+      bookInstead: () => {
+        this.setState({ prompt: s.supportAsk || '', supportAsk: '' });
+        this.runThinking();
+      },
+      supportContext: 'Looking at AWB 8841-0277 \u00b7 out for delivery',
+      escalated: true,
+      claimNote: 'Claim CLM-7741 \u00b7 you\u2019ll get a push when they reply, and it stays in this thread.',
+      supportReplies: ['Where is my move?', 'Change the date', 'Billing question'],
+      supportThread: [
+        { who: 'bot', text: 'Hi Marisol. Your move is out with Dee and due by 3:10 PM. What can I help with?' },
+        { who: 'me', text: s.supportAsk || 'One of my boxes was marked damaged at the hub. What happens now?' },
+        { who: 'bot', text: 'The hub flagged one piece on the 14 Jun inbound scan and photographed it. Your declared value covers replacement up to ' + this.money(2400) + '. I\u2019ve opened a claim and passed it to a person \u2014 they\u2019ll confirm within two hours.' },
+      ].map((m) => ({
+        text: m.text,
+        align: m.who === 'me' ? 'flex-end' : 'flex-start',
+        radius: m.who === 'me' ? '18px 18px 6px 18px' : '18px 18px 18px 6px',
+        bg: m.who === 'me' ? 'rgba(45,212,232,.13)' : 'rgba(255,255,255,.06)',
+        border: m.who === 'me' ? 'rgba(45,212,232,.3)' : 'rgba(255,255,255,.09)',
+      })),
+
+      payments: PAYMENTS.map((p) => ({ id: p.id, desc: p.desc, when: p.when, amount: this.money(p.amount) })),
+      spendReel: this.reel(this.money(paidThisMonth)),
+
+      platform: plat, isIOS: plat === 'ios', isAndroid: plat === 'android',
+      platforms: [{ k: 'ios', label: 'iOS' }, { k: 'android', label: 'Android' }].map((p) => ({
+        label: p.label, pick: () => this.setState({ platform: p.k }),
+        bg: plat === p.k ? 'rgba(45,212,232,.9)' : 'transparent',
+        fg: plat === p.k ? '#04222a' : 'rgba(242,246,250,.55)',
+      })),
+      deviceW: ios ? '402px' : '412px',
+      deviceH: ios ? '874px' : '892px',
+      deviceRadius: ios ? '46px' : '30px',
+      statusH: ios ? '54px' : '32px',
+      statusPad: ios ? '30px' : '18px',
+      clock: ios ? '9:41' : '2:41',
+      clockTrack: ios ? '.01em' : '.02em',
+      handleBottom: ios ? '8px' : '9px',
+      handleW: ios ? '138px' : '112px',
+      handleH: ios ? '5px' : '4px',
+      handleBg: ios ? 'rgba(242,246,250,.85)' : 'rgba(242,246,250,.32)',
+
+      goVoice: () => this.go('voice'), goTrack: () => this.go('track'), goRules: () => this.go('rules'),
+      goWallet: () => this.go('wallet'),
+      goHome: () => this.setState({ screen: 'home', stack: [] }),
+      back: this.back, noop: () => {},
+      dim: DIM,
+    };
+  }
+}
+</script>
+</body>
+</html>

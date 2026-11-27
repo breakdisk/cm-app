@@ -3,7 +3,7 @@
 import { Suspense, useState } from "react";
 import { useSearchParams, useRouter } from "next/navigation";
 import { motion } from "framer-motion";
-import { CheckCircle2, XCircle, Loader2, Zap, Eye, EyeOff, Lock } from "lucide-react";
+import { CheckCircle2, XCircle, Loader2, Eye, EyeOff, Lock } from "lucide-react";
 
 import { API_BASE } from "@/lib/api-base";
 
@@ -78,18 +78,8 @@ function ResetPasswordInner() {
         className="w-full max-w-md"
       >
         <a href="/" className="flex items-center gap-2.5 justify-center mb-8">
-          <div className="relative w-8 h-8 flex items-center justify-center">
-            <div className="absolute inset-0 rounded-lg bg-gradient-to-br from-cyan-500/30 to-purple-500/30" />
-            <Zap className="w-4 h-4 text-cyan-400 relative z-10" strokeWidth={2.5} />
-          </div>
-          <span className="text-lg font-bold tracking-tight">
-            <span
-              className="bg-gradient-to-r from-cyan-400 via-purple-400 to-green-400 bg-clip-text text-transparent"
-            >
-              Cargo
-            </span>
-            <span className="text-white">Market</span>
-          </span>
+          {/* eslint-disable-next-line @next/next/no-img-element */}
+          <img src="/cargomarket-logo.png" alt="CargoMarket" className="h-10 w-auto rounded-md" />
         </a>
 
         <div className="rounded-2xl border border-white/[0.08] bg-white/[0.03] backdrop-blur-xl p-8 shadow-2xl">

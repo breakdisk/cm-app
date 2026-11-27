@@ -15,7 +15,6 @@ import {
   ChevronLeft,
   ChevronRight,
   LogOut,
-  Zap,
   Menu,
   X,
   Users,
@@ -306,16 +305,12 @@ function DashboardLayoutInner({ children }: DashboardLayoutProps) {
                 className="h-8 w-8 flex-shrink-0 rounded-lg object-contain"
               />
             ) : (
-              <div
-                className="flex h-8 w-8 flex-shrink-0 items-center justify-center rounded-lg"
-                style={{
-                  background:
-                    "linear-gradient(135deg, var(--brand-accent) 0%, var(--brand-primary) 100%)",
-                  boxShadow: "0 0 14px rgba(0,255,136,0.35)",
-                }}
-              >
-                <Zap className="h-4 w-4 text-canvas" strokeWidth={2.5} />
-              </div>
+              // eslint-disable-next-line @next/next/no-img-element
+              <img
+                src="/cargomarket-icon.png"
+                alt="CargoMarket"
+                className="h-8 w-8 flex-shrink-0 rounded-md bg-white object-cover object-left"
+              />
             )}
 
             <AnimatePresence initial={false}>

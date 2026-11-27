@@ -331,45 +331,56 @@ export default function DashboardLayout({ children }: DashboardLayoutProps) {
           )}
         >
           <div className="flex items-center gap-2.5 min-w-0">
-            {/* Icon mark — tenant logo when set, else brand-gradient bolt */}
             {branding.logo_url ? (
-              // eslint-disable-next-line @next/next/no-img-element
-              <img
-                src={branding.logo_url}
-                alt={branding.display_name}
-                className="h-8 w-8 flex-shrink-0 rounded-lg object-contain"
-              />
+              <>
+                {/* eslint-disable-next-line @next/next/no-img-element */}
+                <img
+                  src={branding.logo_url}
+                  alt={branding.display_name}
+                  className="h-8 w-8 flex-shrink-0 rounded-lg object-contain"
+                />
+                <AnimatePresence initial={false}>
+                  {!collapsed && (
+                    <motion.div
+                      initial={{ opacity: 0, width: 0 }}
+                      animate={{ opacity: 1, width: "auto" }}
+                      exit={{ opacity: 0, width: 0 }}
+                      transition={{ duration: 0.2 }}
+                      className="overflow-hidden"
+                    >
+                      <span className="whitespace-nowrap font-heading text-sm font-bold tracking-tight text-white">
+                        {branding.display_name}
+                      </span>
+                      <p className="whitespace-nowrap text-2xs text-white/30 font-mono uppercase tracking-widest">
+                        Merchant
+                      </p>
+                    </motion.div>
+                  )}
+                </AnimatePresence>
+              </>
             ) : (
-              <div
-                className="flex h-8 w-8 flex-shrink-0 items-center justify-center rounded-lg"
-                style={{
-                  background:
-                    "linear-gradient(135deg, var(--brand-primary) 0%, var(--brand-secondary) 100%)",
-                  boxShadow: "0 0 14px rgba(0,229,255,0.35)",
-                }}
-              >
-                <Zap className="h-4 w-4 text-white" strokeWidth={2.5} />
-              </div>
+              <>
+                {/* eslint-disable-next-line @next/next/no-img-element */}
+                <img
+                  src={collapsed ? "/cargomarket-icon.png" : "/cargomarket-logo.png"}
+                  alt="CargoMarket"
+                  className={cn("flex-shrink-0 rounded-md bg-white", collapsed ? "h-8 w-8 object-cover object-left" : "h-8 w-auto")}
+                />
+                <AnimatePresence initial={false}>
+                  {!collapsed && (
+                    <motion.p
+                      initial={{ opacity: 0 }}
+                      animate={{ opacity: 1 }}
+                      exit={{ opacity: 0 }}
+                      transition={{ duration: 0.2 }}
+                      className="whitespace-nowrap text-2xs text-white/30 font-mono uppercase tracking-widest"
+                    >
+                      Merchant
+                    </motion.p>
+                  )}
+                </AnimatePresence>
+              </>
             )}
-
-            <AnimatePresence initial={false}>
-              {!collapsed && (
-                <motion.div
-                  initial={{ opacity: 0, width: 0 }}
-                  animate={{ opacity: 1, width: "auto" }}
-                  exit={{ opacity: 0, width: 0 }}
-                  transition={{ duration: 0.2 }}
-                  className="overflow-hidden"
-                >
-                  <span className="whitespace-nowrap font-heading text-sm font-bold tracking-tight text-white">
-                    {branding.display_name}
-                  </span>
-                  <p className="whitespace-nowrap text-2xs text-white/30 font-mono uppercase tracking-widest">
-                    Merchant
-                  </p>
-                </motion.div>
-              )}
-            </AnimatePresence>
           </div>
         </div>
 
