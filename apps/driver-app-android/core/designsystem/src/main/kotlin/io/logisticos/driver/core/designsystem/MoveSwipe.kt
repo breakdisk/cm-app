@@ -25,7 +25,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material3.Icon
-import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -47,10 +46,8 @@ import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
@@ -172,19 +169,22 @@ fun MoveSwipeToConfirm(
                     .background(c.accentBorder)
             )
         }
-        Text(
+        // "SWIPE TO THE NEXT STOP" does not fit a 360 dp phone at 16 sp, nor a
+        // 393 dp one at a raised font scale: shrink to fit. TalkBack reads the
+        // full label from the semantics above.
+        MoveFitText(
             shownLabel,
+            maxSp = 16f,
+            minSp = 11f,
             color = if (enabled) c.ink else c.muted,
-            fontSize = 16.sp,
             fontWeight = FontWeight.Bold,
-            letterSpacing = 1.6.sp,
+            letterSpacingEm = 0.1f,
             textAlign = TextAlign.Center,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
             modifier = Modifier
-                .align(Alignment.Center)
-                // Keep the label clear of the knob at rest.
-                .padding(horizontal = KnobInset + KnobSize + 8.dp),
+                .align(Alignment.CenterStart)
+                .fillMaxWidth()
+                // Clear of the knob at rest; the right side needs only a margin.
+                .padding(start = KnobInset + KnobSize + 8.dp, end = 16.dp),
         )
         Box(
             Modifier

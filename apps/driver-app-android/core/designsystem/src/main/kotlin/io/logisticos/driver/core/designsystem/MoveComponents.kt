@@ -94,7 +94,8 @@ fun MoveScreenHeader(
         if (onBack != null) MoveSquareButton(Icons.AutoMirrored.Filled.ArrowBack, "Back", onBack)
         Column(Modifier.weight(1f)) {
             Text(label.uppercase(), color = c.muted, fontSize = 12.sp, letterSpacing = 2.6.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Text(title, color = c.ink, fontFamily = Condensed, fontWeight = FontWeight.Bold, fontSize = 22.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            // Three 56 dp actions leave a 360 dp phone ~110 dp of title: shrink before cutting.
+            MoveFitText(title, maxSp = 22f, minSp = 16f, color = c.ink, fontFamily = Condensed, fontWeight = FontWeight.Bold)
         }
         actions()
         MoveSunToggle()

@@ -8,10 +8,13 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Navigation
@@ -37,6 +40,11 @@ import io.logisticos.driver.feature.navigation.presentation.NavigationViewModel
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+
+private val MapMinHeight = 140.dp
+
+/** Turn card (~120) + map (140) + tiles (~90) + gaps: below this, scroll. */
+private val CompactNavHeight = 380.dp
 
 /**
  * Navigation to a stop (driver design): header, a turn card, the live map in a
@@ -75,61 +83,66 @@ fun NavigationScreen(
     ) {
         MoveScreenHeader(label = "Navigating", title = title, onBack = onBack)
 
-        Column(
-            modifier = Modifier
-                .weight(1f)
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            val hasTurn = state.nextInstruction.isNotEmpty()
-            TurnCard(
-                title = if (hasTurn) state.nextInstruction else task?.address.orEmpty().ifEmpty { "Finding your destination" },
-                meta = when {
-                    hasTurn -> "In ${formatMeters(state.distanceToNextM)}"
-                    route != null -> "${formatKm(route.distanceMeters)} km to go"
-                    else -> "Finding the route…"
-                },
-            )
-
-            val mapShape = RoundedCornerShape(22.dp)
-            Box(
+        BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
+            // A weighted map takes what is left, which on a 360×640 phone (or at a
+            // large font scale) is a ~40 dp sliver. Below this height the card, a
+            // fixed-height map and the tiles scroll instead.
+            val compact = maxHeight < CompactNavHeight
+            Column(
                 modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth()
-                    .heightIn(min = 140.dp)
-                    .clip(mapShape)
-                    .border(1.dp, c.hairline, mapShape)
+                    .fillMaxSize()
+                    .then(if (compact) Modifier.verticalScroll(rememberScrollState()) else Modifier)
+                    .padding(horizontal = 16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                MapboxMapView(
-                    modifier = Modifier.fillMaxSize(),
-                    driverLat = state.currentLat,
-                    driverLng = state.currentLng,
-                    driverBearing = state.currentBearing,
-                    polylineEncoded = route?.polylineEncoded,
-                    stopLat = task?.lat ?: 0.0,
-                    stopLng = task?.lng ?: 0.0
+                val hasTurn = state.nextInstruction.isNotEmpty()
+                TurnCard(
+                    title = if (hasTurn) state.nextInstruction else task?.address.orEmpty().ifEmpty { "Finding your destination" },
+                    meta = when {
+                        hasTurn -> "In ${formatMeters(state.distanceToNextM)}"
+                        route != null -> "${formatKm(route.distanceMeters)} km to go"
+                        else -> "Finding the route…"
+                    },
                 )
-            }
 
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                MoveStatTile(
-                    label = "ETA",
-                    value = route?.let { formatClock(it.etaTimestamp) } ?: "—",
-                    modifier = Modifier.weight(1f),
-                )
-                MoveStatTile(
-                    label = "Distance",
-                    value = route?.let { formatKm(it.distanceMeters) } ?: "—",
-                    meta = route?.let { "km" },
-                    modifier = Modifier.weight(1f),
-                )
-                MoveStatTile(
-                    label = "Drive",
-                    value = route?.let { (it.durationSeconds / 60).coerceAtLeast(1).toString() } ?: "—",
-                    meta = route?.let { "min" },
-                    modifier = Modifier.weight(1f),
-                )
+                val mapShape = RoundedCornerShape(22.dp)
+                Box(
+                    modifier = Modifier
+                        .then(if (compact) Modifier.height(MapMinHeight) else Modifier.weight(1f))
+                        .fillMaxWidth()
+                        .clip(mapShape)
+                        .border(1.dp, c.hairline, mapShape)
+                ) {
+                    MapboxMapView(
+                        modifier = Modifier.fillMaxSize(),
+                        driverLat = state.currentLat,
+                        driverLng = state.currentLng,
+                        driverBearing = state.currentBearing,
+                        polylineEncoded = route?.polylineEncoded,
+                        stopLat = task?.lat ?: 0.0,
+                        stopLng = task?.lng ?: 0.0
+                    )
+                }
+
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    MoveStatTile(
+                        label = "ETA",
+                        value = route?.let { formatClock(it.etaTimestamp) } ?: "—",
+                        modifier = Modifier.weight(1f),
+                    )
+                    MoveStatTile(
+                        label = "Distance",
+                        value = route?.let { formatKm(it.distanceMeters) } ?: "—",
+                        meta = route?.let { "km" },
+                        modifier = Modifier.weight(1f),
+                    )
+                    MoveStatTile(
+                        label = "Drive",
+                        value = route?.let { (it.durationSeconds / 60).coerceAtLeast(1).toString() } ?: "—",
+                        meta = route?.let { "min" },
+                        modifier = Modifier.weight(1f),
+                    )
+                }
             }
         }
 

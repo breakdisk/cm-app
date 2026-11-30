@@ -2,6 +2,7 @@ package io.logisticos.driver.navigation
 
 import android.app.Activity
 import android.content.Intent
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Scaffold
 import androidx.compose.runtime.*
@@ -142,7 +143,13 @@ fun ShiftScaffold(rootNavController: NavHostController) {
         NavHost(
             navController = shiftNavController,
             startDestination = HOME_ROUTE,
-            modifier = Modifier.padding(innerPadding)
+            // The scaffold's bottom bar already sits above the system nav bar.
+            // Consuming its padding makes the screens' own navigationBarsPadding()
+            // zero here, instead of a second, empty nav-bar-high band above the
+            // tab bar; outside this scaffold those calls still pad.
+            modifier = Modifier
+                .padding(innerPadding)
+                .consumeWindowInsets(innerPadding)
         ) {
 
             // ── Bottom tab destinations ───────────────────────────────────
