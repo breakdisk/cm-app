@@ -436,6 +436,26 @@ pub struct PaymentIntentVoided {
     pub currency: String,
 }
 
+/// Published by `services/payments` when a captured intent's refund has been
+/// accepted by the gateway. `refunded_cents` is what this refund returned;
+/// `total_refunded_cents` is everything returned against the intent so far
+/// (equal today, since an intent can be refunded once).
+///
+/// Carries `purpose`/`reference_*` like its siblings so a consumer can route on
+/// them without a lookup — OmniDeliv resolves the order from `reference_id`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PaymentIntentRefunded {
+    pub intent_id: Uuid,
+    pub tenant_id: Uuid,
+    pub purpose: String,
+    pub reference_type: String,
+    pub reference_id: Uuid,
+    pub refunded_cents: i64,
+    pub total_refunded_cents: i64,
+    pub currency: String,
+    pub gateway_ref: Option<String>,
+}
+
 /// Published by `services/payments` when a `PaymentAction::Authorize`
 /// intent's `AUTHORISED` webhook lands — funds are ring-fenced on the
 /// customer's card but NOT yet taken. Distinct from `PaymentIntentCaptured`
