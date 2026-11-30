@@ -17,6 +17,10 @@ pub enum OrderStatus {
     Delivering,
     Delivered,
     Cancelled,
+    /// Ops closed a courier exception as a failed delivery. Terminal: the goods
+    /// never arrived, and whatever the customer paid is refunded separately
+    /// (`PaymentStatus::RefundPending` -> `Refunded`).
+    Failed,
 }
 
 impl OrderStatus {
@@ -28,6 +32,7 @@ impl OrderStatus {
             OrderStatus::Delivering      => "delivering",
             OrderStatus::Delivered       => "delivered",
             OrderStatus::Cancelled       => "cancelled",
+            OrderStatus::Failed          => "failed",
         }
     }
 }
@@ -241,7 +246,8 @@ impl Fulfilment {
 /// `Pending` for one, and nothing reads it for a `Cod` order.
 ///
 /// `Pending` -> `Authorized` -> `Captured`, or `Pending`/`Authorized` -> `Failed`
-/// / `Voided`. See `Order::payment_authorized` et al. for the guarded
+/// / `Voided`. A captured payment that has to be given back goes
+/// `Captured` -> `RefundPending` -> `Refunded`. See `Order::payment_authorized` et al. for the guarded
 /// transitions — deliberately its own small state machine, independent of
 /// `OrderStatus`: a courier being offered the job and money being ring-fenced
 /// for it are two different facts about an order, discovered by two different,
@@ -255,16 +261,23 @@ pub enum PaymentStatus {
     Captured,
     Voided,
     Failed,
+    /// The refund has been asked of payments (or is owed) but payments has not
+    /// yet confirmed it with `payment.intent.refunded`.
+    RefundPending,
+    /// Payments confirmed the money is back on the customer's card.
+    Refunded,
 }
 
 impl PaymentStatus {
     pub fn as_str(&self) -> &'static str {
         match self {
-            PaymentStatus::Pending    => "pending",
-            PaymentStatus::Authorized => "authorized",
-            PaymentStatus::Captured   => "captured",
-            PaymentStatus::Voided     => "voided",
-            PaymentStatus::Failed     => "failed",
+            PaymentStatus::Pending       => "pending",
+            PaymentStatus::Authorized    => "authorized",
+            PaymentStatus::Captured      => "captured",
+            PaymentStatus::Voided        => "voided",
+            PaymentStatus::Failed        => "failed",
+            PaymentStatus::RefundPending => "refund_pending",
+            PaymentStatus::Refunded      => "refunded",
         }
     }
 }
@@ -498,6 +511,14 @@ pub struct Order {
     /// `resumable_checkout_url`, never directly, so the one rule that makes it
     /// safe to disclose lives in one place.
     pub payment_checkout_url:  Option<String>,
+    /// When a courier reported they cannot finish the job and ops has not yet
+    /// decided. A flag only (D2): nothing else about the order or its money
+    /// changes while it is set. Cleared when ops resolves it either way.
+    pub exception_open_at:     Option<DateTime<Utc>>,
+    /// What was actually refunded, once payments confirms it. `None` until then.
+    pub refunded_cents:        Option<i64>,
+    /// Why the order failed — the courier's exception reason wire string.
+    pub failure_reason:        Option<String>,
 }
 
 /// Namespaces identity mints from a phone number for OTP-only sign-in.
@@ -742,6 +763,9 @@ impl Order {
             payment_authorized_at: None,
             pending_offer_card: None,
             payment_checkout_url: None,
+            exception_open_at: None,
+            refunded_cents: None,
+            failure_reason: None,
         }
     }
 
@@ -812,7 +836,7 @@ impl Order {
             return None;
         }
         // A cancelled order is not payable, whatever its payment status says.
-        if matches!(self.status, OrderStatus::Cancelled | OrderStatus::Delivered) {
+        if matches!(self.status, OrderStatus::Cancelled | OrderStatus::Delivered | OrderStatus::Failed) {
             return None;
         }
         self.payment_checkout_url.as_deref()
@@ -879,6 +903,81 @@ impl Order {
     /// order never had a courier offered to it, and never will.
     pub fn payment_failed(&mut self) -> Result<(), PaymentTransitionError> {
         self.advance_payment(PaymentStatus::Failed, &[PaymentStatus::Pending, PaymentStatus::Authorized])
+    }
+
+    /// A refund of the captured amount has been asked of payments. Idempotent:
+    /// a repeat on an order already `RefundPending` is a no-op, and so is one on
+    /// an order already `Refunded` (a late replay must not walk it backwards).
+    pub fn payment_refund_requested(&mut self) -> Result<(), PaymentTransitionError> {
+        if self.payment_status == PaymentStatus::Refunded {
+            return Ok(());
+        }
+        self.advance_payment(PaymentStatus::RefundPending, &[PaymentStatus::Captured])
+    }
+
+    /// `payment.intent.refunded` landed: the money is back on the customer's
+    /// card. Accepted from `Captured` as well as `RefundPending`, because the
+    /// event can overtake our own save of `RefundPending` (the refund request
+    /// succeeded, then this service crashed before persisting) — and the event
+    /// is proof, not a request. Idempotent; a replay keeps the first amount.
+    pub fn payment_refunded(&mut self, refunded_cents: i64) -> Result<(), PaymentTransitionError> {
+        if self.payment_status == PaymentStatus::Refunded {
+            return Ok(());
+        }
+        self.advance_payment(
+            PaymentStatus::Refunded,
+            &[PaymentStatus::Captured, PaymentStatus::RefundPending],
+        )?;
+        self.refunded_cents = Some(refunded_cents);
+        Ok(())
+    }
+
+    /// A courier reported they cannot finish the job. A flag and nothing more:
+    /// the order's status and money stay exactly as they were until ops decides.
+    /// Keeps the first timestamp on a replay, and ignores an order that has
+    /// already finished one way or another.
+    pub fn exception_raised(&mut self) {
+        if self.exception_open_at.is_none() && !self.is_closed() {
+            self.exception_open_at = Some(Utc::now());
+        }
+    }
+
+    /// Ops chose to let the courier try again: the flag clears and nothing else
+    /// moves.
+    pub fn exception_retry(&mut self) {
+        self.exception_open_at = None;
+    }
+
+    /// Ops closed the exception as a failed delivery. Terminal.
+    ///
+    /// Legal from every in-flight status; `Delivered` and `Cancelled` are
+    /// refused (a delivered order stands, a cancelled one is already over).
+    /// A repeat on an already-`Failed` order is a no-op, so a redelivered
+    /// event neither errors nor overwrites the first reason.
+    pub fn fail(&mut self, reason: &str) -> Result<(), TransitionError> {
+        if self.status == OrderStatus::Failed {
+            return Ok(());
+        }
+        self.advance(
+            OrderStatus::Failed,
+            &[
+                OrderStatus::Placed,
+                OrderStatus::AwaitingCourier,
+                OrderStatus::Collecting,
+                OrderStatus::Delivering,
+            ],
+        )?;
+        self.failure_reason = Some(reason.to_string());
+        self.exception_open_at = None;
+        Ok(())
+    }
+
+    /// Finished one way or another: no further courier work can happen.
+    pub fn is_closed(&self) -> bool {
+        matches!(
+            self.status,
+            OrderStatus::Delivered | OrderStatus::Cancelled | OrderStatus::Failed
+        )
     }
 
     /// Kafka is at-least-once, so a repeat of the transition we already made is
@@ -974,14 +1073,18 @@ impl Order {
     /// credited. Undoing a delivery is a refund, which is a separate concern
     /// with its own money movement, so it is refused here rather than
     /// approximated.
+    ///
+    /// `Failed` is refused too: it is terminal, and its refund is already in
+    /// motion on its own path.
     pub fn cancel(&mut self) -> Result<(), TransitionError> {
-        if self.status == OrderStatus::Delivered {
+        if matches!(self.status, OrderStatus::Delivered | OrderStatus::Failed) {
             return Err(TransitionError::Illegal {
-                from: OrderStatus::Delivered,
+                from: self.status,
                 to: OrderStatus::Cancelled,
             });
         }
         self.status = OrderStatus::Cancelled;
+        self.exception_open_at = None;
         Ok(())
     }
 
@@ -1613,5 +1716,179 @@ mod customer_contact {
         let o = an_order();
         assert!(o.customer_phone.is_none());
         assert!(o.customer_name.is_none());
+    }
+}
+
+/// Failed delivery and refund: the transitions the refund-trap fix hangs on.
+#[cfg(test)]
+mod failure_and_refund {
+    use super::*;
+
+    const TENANT: Uuid = Uuid::from_u128(1);
+
+    fn captured_online_order() -> Order {
+        let leg = VendorLeg::settle(TENANT, Uuid::new_v4(), 34_000, 1_500);
+        let mut o = Order::place(
+            TENANT, Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4(),
+            vec![leg], 7_900, 4_000, 5_800, 14.5995, 120.9842,
+        );
+        let prepaid = o.grand_total_cents;
+        o = o.with_payment(PaymentMethod::Online, prepaid);
+        o.payment_authorized(Uuid::new_v4()).unwrap();
+        o.courier_claimed(Uuid::new_v4(), None).unwrap();
+        o.payment_captured().unwrap();
+        o
+    }
+
+    #[test]
+    fn a_captured_payment_goes_refund_pending_then_refunded() {
+        let mut o = captured_online_order();
+
+        o.payment_refund_requested().unwrap();
+        assert_eq!(o.payment_status, PaymentStatus::RefundPending);
+        assert_eq!(o.refunded_cents, None, "nothing is confirmed until payments says so");
+
+        o.payment_refunded(45_900).unwrap();
+        assert_eq!(o.payment_status, PaymentStatus::Refunded);
+        assert_eq!(o.refunded_cents, Some(45_900));
+    }
+
+    #[test]
+    fn the_refund_transitions_are_idempotent_and_a_replay_keeps_the_first_amount() {
+        let mut o = captured_online_order();
+        o.payment_refund_requested().unwrap();
+        o.payment_refund_requested().unwrap();
+        o.payment_refunded(45_900).unwrap();
+        o.payment_refunded(1).unwrap();
+        assert_eq!(o.refunded_cents, Some(45_900));
+
+        // A late replay of the request must not walk a refunded order back.
+        o.payment_refund_requested().unwrap();
+        assert_eq!(o.payment_status, PaymentStatus::Refunded);
+    }
+
+    /// The event can overtake our own save of `RefundPending`.
+    #[test]
+    fn the_refunded_event_is_accepted_straight_from_captured() {
+        let mut o = captured_online_order();
+        o.payment_refunded(100).unwrap();
+        assert_eq!(o.payment_status, PaymentStatus::Refunded);
+    }
+
+    #[test]
+    fn only_a_captured_payment_can_be_refunded() {
+        for from in [
+            PaymentStatus::Pending, PaymentStatus::Authorized, PaymentStatus::Voided, PaymentStatus::Failed,
+        ] {
+            let mut o = captured_online_order();
+            o.payment_status = from;
+            assert!(o.payment_refund_requested().is_err(), "{from:?} must not be refundable");
+            assert!(o.payment_refunded(1).is_err(), "{from:?} must not become refunded");
+        }
+    }
+
+    #[test]
+    fn a_refunded_or_pending_refund_payment_refuses_capture_void_and_failure() {
+        for s in [PaymentStatus::RefundPending, PaymentStatus::Refunded] {
+            let mut o = captured_online_order();
+            o.payment_status = s;
+            assert!(o.payment_captured().is_err());
+            assert!(o.payment_voided().is_err());
+            assert!(o.payment_failed().is_err());
+        }
+    }
+
+    #[test]
+    fn an_in_flight_order_can_fail_and_failed_is_terminal() {
+        let mut o = captured_online_order();
+        assert_eq!(o.status, OrderStatus::Collecting);
+
+        o.fail("customer_unreachable").unwrap();
+        assert_eq!(o.status, OrderStatus::Failed);
+        assert_eq!(o.failure_reason.as_deref(), Some("customer_unreachable"));
+
+        // Terminal: nothing moves it again.
+        assert!(o.delivered().is_err());
+        assert!(o.courier_claimed(Uuid::new_v4(), None).is_err());
+        assert!(o.cancel().is_err(), "a failed order cannot be cancelled");
+        assert_eq!(o.status, OrderStatus::Failed);
+    }
+
+    #[test]
+    fn failing_twice_keeps_the_first_reason() {
+        let mut o = captured_online_order();
+        o.fail("first").unwrap();
+        o.fail("second").unwrap();
+        assert_eq!(o.failure_reason.as_deref(), Some("first"));
+    }
+
+    #[test]
+    fn a_delivered_or_cancelled_order_cannot_fail() {
+        let mut d = captured_online_order();
+        d.status = OrderStatus::Delivered;
+        assert!(d.fail("x").is_err());
+        assert_eq!(d.status, OrderStatus::Delivered);
+
+        let mut c = captured_online_order();
+        c.cancel().unwrap();
+        assert!(c.fail("x").is_err());
+        assert_eq!(c.status, OrderStatus::Cancelled);
+    }
+
+    #[test]
+    fn a_delivered_order_still_cannot_be_cancelled() {
+        let mut d = captured_online_order();
+        d.status = OrderStatus::Delivered;
+        assert!(d.cancel().is_err());
+    }
+
+    #[test]
+    fn an_exception_is_a_flag_and_nothing_else() {
+        let mut o = captured_online_order();
+        let (status, pay) = (o.status, o.payment_status);
+
+        o.exception_raised();
+        let first = o.exception_open_at;
+        assert!(first.is_some());
+        o.exception_raised();
+        assert_eq!(o.exception_open_at, first, "a replay keeps the original timestamp");
+
+        assert_eq!((o.status, o.payment_status), (status, pay), "no money or status moves");
+
+        o.exception_retry();
+        assert!(o.exception_open_at.is_none());
+    }
+
+    #[test]
+    fn a_finished_order_is_not_flagged() {
+        let mut o = captured_online_order();
+        o.status = OrderStatus::Delivered;
+        o.exception_raised();
+        assert!(o.exception_open_at.is_none());
+    }
+
+    #[test]
+    fn failing_clears_the_open_exception() {
+        let mut o = captured_online_order();
+        o.exception_raised();
+        o.fail("x").unwrap();
+        assert!(o.exception_open_at.is_none());
+    }
+
+    #[test]
+    fn a_failed_order_offers_no_checkout_page() {
+        let mut o = captured_online_order();
+        o.payment_status = PaymentStatus::Pending;
+        o.payment_checkout_url = Some("https://pay.example/x".into());
+        assert!(o.resumable_checkout_url().is_some());
+        o.status = OrderStatus::Failed;
+        assert!(o.resumable_checkout_url().is_none());
+    }
+
+    #[test]
+    fn the_wire_strings_are_what_the_database_check_constraints_allow() {
+        assert_eq!(OrderStatus::Failed.as_str(), "failed");
+        assert_eq!(PaymentStatus::RefundPending.as_str(), "refund_pending");
+        assert_eq!(PaymentStatus::Refunded.as_str(), "refunded");
     }
 }

@@ -35,6 +35,16 @@ pub mod event_type {
     /// No courier accepted an `Online` order within the no-courier timeout —
     /// the authorization hold was released. The customer was never charged.
     pub const PAYMENT_VOIDED:     &str = "payment.voided";
+    /// A courier reported they cannot finish the job. A flag; no money moves.
+    pub const EXCEPTION_RAISED:   &str = "exception.raised";
+    /// Ops let the courier try again.
+    pub const EXCEPTION_RETRY:    &str = "exception.retry";
+    /// Ops closed the exception as a failed delivery.
+    pub const ORDER_FAILED:       &str = "order.failed";
+    /// A refund of the captured payment was asked of payments.
+    pub const REFUND_REQUESTED:   &str = "payment.refund_requested";
+    /// Payments confirmed the refund (`payment.intent.refunded`).
+    pub const PAYMENT_REFUNDED:   &str = "payment.refunded";
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

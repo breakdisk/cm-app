@@ -147,6 +147,22 @@ pub struct Config {
     #[serde(default = "default_online_no_courier_timeout_mins")]
     pub online_no_courier_timeout_mins: i64,
 
+    /// What a courier is paid when they claimed a job and the delivery then
+    /// failed, as basis points of the trip pay (R5). Sent on every field-ops
+    /// offer as `attempt_fee_cents = courier_trip_cents * bps / 10_000`.
+    ///
+    /// **Default 5000 (50%) is a business number that needs sign-off**, not an
+    /// engineering one.
+    #[serde(default = "default_failed_attempt_fee_bps")]
+    pub failed_attempt_fee_bps: i64,
+
+    /// How much of a captured payment a failed delivery refunds (R4). `full` is
+    /// the only value accepted: a reason-dependent partial policy is a business
+    /// decision nobody has made, and boot refuses any other value rather than
+    /// guess at it on real money.
+    #[serde(default = "default_failed_delivery_refund_policy")]
+    pub failed_delivery_refund_policy: String,
+
     /// The customer's whole wait on Screen B before the mesh gives up, shared
     /// across specialists. Tunable without a rebuild because the right value
     /// depends on the model and the load, and the first live run showed the
@@ -172,6 +188,8 @@ fn default_payment_return_url_base() -> String {
     "https://app.omnideliv.example/payment/return".to_string()
 }
 fn default_online_no_courier_timeout_mins() -> i64 { 30 }
+fn default_failed_attempt_fee_bps() -> i64 { 5_000 }
+fn default_failed_delivery_refund_policy() -> String { "full".to_string() }
 
 fn default_lat() -> f64 { 14.5995 }
 fn default_lng() -> f64 { 120.9842 }
@@ -204,6 +222,66 @@ impl Config {
             .set_default("app.port", 8091)?
             .add_source(config::Environment::default().separator("__"))
             .build()?;
-        Ok(c.try_deserialize()?)
+        let cfg: Self = c.try_deserialize()?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// Refuses values that would misbehave with money rather than discovering
+    /// it on the first failed delivery.
+    pub fn validate(&self) -> anyhow::Result<()> {
+        if !(0..=10_000).contains(&self.failed_attempt_fee_bps) {
+            anyhow::bail!(
+                "FAILED_ATTEMPT_FEE_BPS must be between 0 and 10000, got {}",
+                self.failed_attempt_fee_bps
+            );
+        }
+        crate::application::services::order_refunds::RefundPolicy::parse(
+            &self.failed_delivery_refund_policy,
+        )?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cfg(bps: i64, policy: &str) -> Config {
+        serde_json::from_value(serde_json::json!({
+            "app": { "env": "test", "port": 1 },
+            "database": { "url": "postgres://x" },
+            "kafka": { "brokers": "x" },
+            "claude_api_key": "k",
+            "failed_attempt_fee_bps": bps,
+            "failed_delivery_refund_policy": policy,
+        })).expect("config deserializes")
+    }
+
+    #[test]
+    fn the_defaults_are_half_the_trip_and_a_full_refund() {
+        let c: Config = serde_json::from_value(serde_json::json!({
+            "app": { "env": "test", "port": 1 },
+            "database": { "url": "postgres://x" },
+            "kafka": { "brokers": "x" },
+            "claude_api_key": "k",
+        })).unwrap();
+        assert_eq!(c.failed_attempt_fee_bps, 5_000);
+        assert_eq!(c.failed_delivery_refund_policy, "full");
+        c.validate().unwrap();
+    }
+
+    #[test]
+    fn only_a_full_refund_policy_boots() {
+        cfg(5_000, "full").validate().unwrap();
+        assert!(cfg(5_000, "partial").validate().is_err());
+    }
+
+    #[test]
+    fn the_fee_rate_must_be_a_real_share() {
+        cfg(0, "full").validate().unwrap();
+        cfg(10_000, "full").validate().unwrap();
+        assert!(cfg(-1, "full").validate().is_err());
+        assert!(cfg(10_001, "full").validate().is_err());
     }
 }

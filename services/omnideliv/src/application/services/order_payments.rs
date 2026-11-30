@@ -48,4 +48,15 @@ pub trait OrderPayments: Send + Sync {
     /// no courier accepted the job within the no-courier timeout, so the
     /// customer is never charged for a delivery nobody made.
     async fn void(&self, intent_id: Uuid) -> anyhow::Result<()>;
+
+    /// Returns captured money to the customer — a failed delivery, or an ops
+    /// cancel after the capture.
+    ///
+    /// `amount_cents` of `None` refunds everything not yet refunded (the full
+    /// captured amount today: `failed_delivery_refund_policy = full`). Idempotent
+    /// on the payments side: asking again for an already-refunded intent is a
+    /// success, so a retry after a lost response is safe. `Ok` means payments
+    /// *accepted* the refund; the customer-visible confirmation arrives later as
+    /// `payment.intent.refunded`.
+    async fn refund(&self, intent_id: Uuid, amount_cents: Option<i64>, reason: &str) -> anyhow::Result<()>;
 }

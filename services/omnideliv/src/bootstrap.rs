@@ -73,7 +73,17 @@ pub async fn run() -> anyhow::Result<()> {
     // (write) and supply (read). Same base url, same signer, one connection
     // pool — and `CourierSupply` is a separate trait so the Fleet agent's
     // capacity question can never dispatch as a side effect of being asked.
-    let field_ops = Arc::new(FieldOpsDispatch::new(cfg.field_ops_url.clone(), jwt.clone()));
+    // The failed-attempt fee rate (R5) is applied inside the adapter, so every
+    // offer — checkout's, the retry sweep's, ops' — carries it without its caller
+    // knowing.
+    let field_ops = Arc::new(
+        FieldOpsDispatch::new(cfg.field_ops_url.clone(), jwt.clone())
+            .with_failed_attempt_fee_bps(cfg.failed_attempt_fee_bps),
+    );
+    // Already validated by `Config::load`; parsed again here for the typed value.
+    let refund_policy = crate::application::services::order_refunds::RefundPolicy::parse(
+        &cfg.failed_delivery_refund_policy,
+    )?;
 
     // The mesh writes through BasketService like every other caller, so it
     // inherits the optimistic lock rather than opening a second write path.
@@ -210,6 +220,8 @@ pub async fn run() -> anyhow::Result<()> {
         telemetry: telemetry.clone(),
         ledgers: ledgers.clone(),
         order_events: order_events.clone(),
+        payments: payments.clone(),
+        refund_policy,
         jwt,
         photos,
         courier_telemetry: field_ops.clone(),
@@ -235,9 +247,9 @@ pub async fn run() -> anyhow::Result<()> {
         orders.clone(),
         ledgers,
         telemetry.clone(),
-        order_events,
+        order_events.clone(),
         payments.clone(),
-    ));
+    ).with_refund_policy(refund_policy));
 
     match logisticos_events::consumer::KafkaConsumer::new(
         &cfg.kafka.brokers,
@@ -289,10 +301,14 @@ pub async fn run() -> anyhow::Result<()> {
         &[
             logisticos_events::topics::PAYMENT_INTENT_AUTHORIZED,
             logisticos_events::topics::PAYMENT_INTENT_FAILED,
+            // A failed delivery or ops cancel after capture: payments confirms
+            // the refund and the order moves RefundPending -> Refunded.
+            logisticos_events::topics::PAYMENT_INTENT_REFUNDED,
         ],
     ) {
         Ok(consumer) => {
             let orders_for_payments = orders.clone();
+            let order_events_for_payments = order_events.clone();
             let telemetry_for_payments = telemetry.clone();
             let dispatch_for_payments: Arc<dyn crate::application::services::CourierDispatch> =
                 field_ops.clone();
@@ -303,9 +319,11 @@ pub async fn run() -> anyhow::Result<()> {
                         let telemetry = telemetry_for_payments.clone();
                         let dispatch = dispatch_for_payments.clone();
                         let vendor_events = vendor_events_for_payments.clone();
+                        let order_events = order_events_for_payments.clone();
                         async move {
                             crate::infrastructure::messaging::payment_consumer::handle(
                                 &topic, payload, &orders, &telemetry, &dispatch, &vendor_events,
+                                &order_events,
                             )
                             .await
                         }
@@ -334,7 +352,9 @@ pub async fn run() -> anyhow::Result<()> {
         field_ops.clone(),
         payments.clone(),
         cfg.online_no_courier_timeout_mins,
-    ));
+    )
+    .with_events(order_events.clone())
+    .with_refund_policy(refund_policy));
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
         // The first tick fires immediately, which would sweep before the
