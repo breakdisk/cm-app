@@ -84,6 +84,34 @@ pub trait VendorRepository: Send + Sync {
         token:     &str,
     ) -> anyhow::Result<bool>;
 
+    /// Set, change or clear (`None`) a vendor's alert phone. `phone` must already
+    /// be normalised by `check_contact_phone`. Returns false when the vendor is
+    /// not this tenant's.
+    ///
+    /// A different number drops the verification in the same UPDATE, so a new
+    /// number can never keep its predecessor's proof; the same number keeps it.
+    /// Deliberately not part of `save`, which writes a whole vendor
+    /// last-write-wins and could restore a stale number along with its proof.
+    async fn set_contact_phone(
+        &self,
+        tenant_id: Uuid,
+        vendor_id: Uuid,
+        phone:     Option<&str>,
+    ) -> anyhow::Result<bool>;
+
+    /// Record that `phone` was confirmed to reach this vendor. Conditional on it
+    /// still being the vendor's number, so one changed while somebody was
+    /// checking the old one is not marked verified. Returns whether a row was
+    /// updated.
+    async fn mark_contact_phone_verified(
+        &self,
+        tenant_id:   Uuid,
+        vendor_id:   Uuid,
+        phone:       &str,
+        method:      &str,
+        verified_by: Uuid,
+    ) -> anyhow::Result<bool>;
+
     /// Every verified, published custom domain, sorted. Feeds the edge's TLS
     /// router list. Platform-wide by nature (see `find_public_storefront`).
     async fn list_verified_domains(&self) -> anyhow::Result<Vec<String>>;

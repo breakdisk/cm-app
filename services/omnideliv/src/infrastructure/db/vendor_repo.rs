@@ -53,6 +53,9 @@ fn map_row(r: &sqlx::postgres::PgRow) -> anyhow::Result<Vendor> {
         custom_domain_token:       r.get("custom_domain_token"),
         tagline:           r.get("tagline"),
         public_enabled:    r.get("public_enabled"),
+        contact_phone:             r.get("contact_phone"),
+        contact_phone_verified_at: r.get("contact_phone_verified_at"),
+        contact_phone_verification_method: r.get("contact_phone_verification_method"),
         created_at:        r.get("created_at"),
         updated_at:        r.get("updated_at"),
     })
@@ -131,6 +134,70 @@ impl VendorRepository for PgVendorRepository {
         .bind(tenant_id)
         .bind(domain.to_ascii_lowercase())
         .bind(token)
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+        Ok(n == 1)
+    }
+
+    async fn set_contact_phone(
+        &self,
+        tenant_id: Uuid,
+        vendor_id: Uuid,
+        phone:     Option<&str>,
+    ) -> anyhow::Result<bool> {
+        // `IS NOT DISTINCT FROM` sees the row's old value, so "is this the same
+        // number" is decided by the row being written and not by a copy of it
+        // read earlier.
+        let n = sqlx::query(
+            r#"
+            UPDATE omnideliv.vendors
+               SET contact_phone_verified_at = CASE
+                       WHEN contact_phone IS NOT DISTINCT FROM $3
+                       THEN contact_phone_verified_at END,
+                   contact_phone_verification_method = CASE
+                       WHEN contact_phone IS NOT DISTINCT FROM $3
+                       THEN contact_phone_verification_method END,
+                   contact_phone_verified_by = CASE
+                       WHEN contact_phone IS NOT DISTINCT FROM $3
+                       THEN contact_phone_verified_by END,
+                   contact_phone = $3,
+                   updated_at = NOW()
+             WHERE id = $1 AND tenant_id = $2
+            "#,
+        )
+        .bind(vendor_id)
+        .bind(tenant_id)
+        .bind(phone)
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+        Ok(n == 1)
+    }
+
+    async fn mark_contact_phone_verified(
+        &self,
+        tenant_id:   Uuid,
+        vendor_id:   Uuid,
+        phone:       &str,
+        method:      &str,
+        verified_by: Uuid,
+    ) -> anyhow::Result<bool> {
+        let n = sqlx::query(
+            r#"
+            UPDATE omnideliv.vendors
+               SET contact_phone_verified_at = NOW(),
+                   contact_phone_verification_method = $4,
+                   contact_phone_verified_by = $5,
+                   updated_at = NOW()
+             WHERE id = $1 AND tenant_id = $2 AND contact_phone = $3
+            "#,
+        )
+        .bind(vendor_id)
+        .bind(tenant_id)
+        .bind(phone)
+        .bind(method)
+        .bind(verified_by)
         .execute(&self.pool)
         .await?
         .rows_affected();

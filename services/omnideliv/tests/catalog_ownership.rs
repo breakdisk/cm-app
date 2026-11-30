@@ -71,6 +71,12 @@ impl VendorRepository for FakeVendors {
     async fn mark_domain_verified(
         &self, _t: Uuid, _v: Uuid, _d: &str, _tok: &str,
     ) -> anyhow::Result<bool> { Ok(false) }
+    async fn set_contact_phone(
+        &self, _t: Uuid, _v: Uuid, _p: Option<&str>,
+    ) -> anyhow::Result<bool> { Ok(false) }
+    async fn mark_contact_phone_verified(
+        &self, _t: Uuid, _v: Uuid, _p: &str, _m: &str, _by: Uuid,
+    ) -> anyhow::Result<bool> { Ok(false) }
     async fn list_verified_domains(&self) -> anyhow::Result<Vec<String>> { Ok(vec![]) }
     async fn is_verified_domain(&self, _d: &str) -> anyhow::Result<bool> { Ok(false) }
 

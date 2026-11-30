@@ -162,7 +162,10 @@ pub async fn run() -> anyhow::Result<()> {
     // Shares the one producer above rather than opening a second connection to
     // the same brokers: two publishers, one client.
     let vendor_events: Arc<dyn crate::infrastructure::messaging::VendorLegEvents> = match &producer {
-        Some(p) => Arc::new(crate::infrastructure::messaging::KafkaVendorLegEvents::new(p.clone())),
+        Some(p) => Arc::new(crate::infrastructure::messaging::KafkaVendorLegEvents::new(
+            p.clone(),
+            vendors.clone(),
+        )),
         None => Arc::new(crate::infrastructure::messaging::NoopVendorLegEvents),
     };
 

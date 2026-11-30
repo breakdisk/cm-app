@@ -299,6 +299,9 @@ async fn run_kafka_consumer(
         topics::OMNIDELIV_ORDER_CANCELLED,
         topics::OMNIDELIV_ORDER_FAILED,
         topics::OMNIDELIV_ORDER_REFUNDED,
+        // A store's own new order (ADR-0017 tier 2). Texted only to a phone an
+        // operator has verified; everything else is dropped.
+        topics::OMNIDELIV_VENDOR_LEG_RECEIVED,
         topics::SHIPMENT_CREATED,
         topics::DRIVER_ASSIGNED,
         topics::PICKUP_COMPLETED,
