@@ -2,6 +2,8 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
+> **Migration numbers** were renumbered on 2026-11-30 against origin/master `897d9d6a`. Re-check the next free number in each service's migrations folder when the branch is cut; sqlx refuses a duplicate version.
+
 **Goal:** Sort parcels into sealed totes, carry them to an internal test store, and record every change of custody with no unexplained pieces.
 
 **Architecture:** Hub-ops owns waves, tote trips, permanent tote assets, single-use seals, transfer runs, and an append-only custody log. Dispatch reserves each parcel synchronously at sort, which removes it from every automatic assigner.
@@ -13,7 +15,7 @@
 ## Global Constraints
 
 - **Entry condition:** the Phase 1 gate has passed.
-- Next migrations: hub-ops `0018`, dispatch `0020`.
+- Next migrations: hub-ops `0018`, dispatch `0021`.
 - Code term is **tote**. "Basket" means an OmniDeliv cart.
 - Custody event types are a Rust enum on a `TEXT` column.
 - `tote_custody_events` and `seal_events` are append-only: `REVOKE UPDATE, DELETE` for the app role.
@@ -61,7 +63,7 @@
 Moved here from Phase 3, because a parcel placed in a tote must already be out of reach of the automatic assigners.
 
 **Files:**
-- Create: `services/dispatch/migrations/0020_partner_delivery_jobs.sql`
+- Create: `services/dispatch/migrations/0021_partner_delivery_jobs.sql`
 - Create: `services/dispatch/src/domain/entities/partner_job.rs`
 - Create: `services/dispatch/src/infrastructure/db/partner_job_repo.rs`
 - Create: `services/dispatch/src/api/http/partner_jobs_internal.rs`

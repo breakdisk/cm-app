@@ -24,6 +24,8 @@ Reading `origin/master` at `bb8d9519` shows the operating pieces mostly exist bu
 - Coordinates carry no quality marker.
 - There is no territory, tote, per-store cash liability, or partner ledger.
 
+**Since then (Phase 0, on master and deployed 2026-11-24 with all flags off).** These changes are built: the `pid` claim and `identity.partner_memberships`, partner-scoped reads, the manifest permission check, the `completed` assignment state, and the geocoding quality marker. Merchant and customer shipment lists are limited to the caller's own bookings, independent of any flag. Partner reads are only scoped once enforcement is on (runbook step 6). The 2026-11-30 audit found one exposure Phase 0 does not close: `driver` and `readonly` tokens still list every shipment in the tenant. The decision log is `docs/superpowers/plans/2026-11-23-neighborhood-network-phase-0-decisions.md`; the rollout is `docs/runbooks/neighborhood-phase-0-rollout.md`.
+
 ---
 
 ## Decision
@@ -38,7 +40,11 @@ The tote trip is a new aggregate modelled on `Pallet`, separate from the permane
 
 ### D3. Partner identity is an explicit membership and a `pid` claim
 
-`identity.partner_memberships` is the source of truth. `Claims.pid` is issued from it, and repositories filter on it at the application layer. This adopts ADR-0013's `pid` and replaces its RLS mechanics with ADR-0016's model. A partner-role token with no `pid` fails closed.
+`identity.partner_memberships` is the source of truth. `Claims.pid` is issued from it, and repositories filter on it at the application layer. This adopts ADR-0013's `pid` and replaces its RLS mechanics with ADR-0016's model.
+
+A partner-role token (`partner`, `store_manager`, `store_clerk`) with no `pid` fails closed only once `AUTH__ENFORCE_PARTNER_SCOPE` is on in every service that reads partner scope. Before that it is logged (`partner_scope_missing_pid`) and left unscoped, so existing sessions survive the backfill. A service that is first built for partners refuses a missing `pid` unconditionally, without reading the flag; carrier's store routes are the first case. A user whose memberships are all suspended is refused a token.
+
+Only a user whose platform roles all fall within `partner`, `store_manager`, `store_clerk` and `driver` can hold a membership, and token permissions come from the user's roles, not the membership's. This means an OmniDeliv vendor's merchant login cannot become a store manager as things stand; see *Open before acceptance*.
 
 ### D4. Store-bound parcels live in a separate dispatch table
 
@@ -56,7 +62,7 @@ A store's non-final failed attempt publishes `DELIVERY_ATTEMPTED`, because `DELI
 
 ### D7. Assignments gain a `completed` state
 
-This fixes a platform-wide defect and is a prerequisite here. Closing is derived on the server from task outcomes, and `cancel_route` closes its assignment too. Readers ship before writers because `parse_status` maps unknown values to `Pending`. `drivers.active_route_id` has no production writer and stays unwired, because writing it would make `go_offline` and `set_status` start refusing riders.
+This fixes a platform-wide defect and is a prerequisite here. Closing is derived on the server from task outcomes, and `cancel_route` closes its assignment too. Readers ship before writers: an image older than `83045370` reads an unknown status as `Pending`, which looks active. From `83045370` on, an unknown status reads as `Cancelled`, never as active. The writer runs behind `DISPATCH__CLOSE_ASSIGNMENTS`. Each assignment records `expected_tasks` in the same INSERT that creates it, and the close compares finished tasks with that count. `drivers.active_route_id` has no production writer and stays unwired, because writing it would make `go_offline` and `set_status` start refusing riders.
 
 ### D8. Only a physical release makes a store parcel `out_for_delivery`
 
@@ -88,7 +94,11 @@ Each owning service stores its rules and an append-only escalation log. Clocks a
 
 ### D15. Location quality gates only the store network
 
-Geocoder results normalize to a quality level through a provider adapter, and unknown values fail closed. Existing dispatch is not gated, because every existing shipment starts as `UNKNOWN`.
+Geocoder results normalize to a quality level through a provider adapter, and unknown values fail closed. Existing dispatch is not gated, because every existing shipment starts as `UNKNOWN`. A pin the customer drops overrides the geocoder and is recorded with `source = customer_pin`. Eligibility is an allow-list: listed quality levels or `customer_pin` qualify, and anything else, including a level added later, does not.
+
+### D16. Proof ownership is verified against the booking, and fails closed
+
+POD initiate, POP initiate and the delivery PIN only proceed on an order-intake answer that names the caller's tenant. A foreign or missing shipment returns 404. An order-intake outage, a timeout, a malformed answer, or a missing `tenant_id` returns 503, and nothing is written. A foreign proof row is not inert: it publishes milestones, and order-intake's `status_consumer` moves shipments by id. The cost is platform-wide coupling. While order-intake is down, POD and POP sync stalls in the driver app's queue, with no evidence lost. Who wrote a row first never decides ownership.
 
 ---
 
@@ -118,13 +128,13 @@ Geocoder results normalize to a quality level through a provider adapter, and un
 
 - Phase 0 closes live partner data exposure and frees riders after completed jobs, regardless of whether the network ships.
 - The network extends to non-OmniDeliv retailers through data.
-- Every parcel and peso can be traced to a scan.
+- Every parcel and every unit of money can be traced to a scan.
 
 **Negative**
 
 - The work touches identity, carrier, hub-ops, dispatch, driver-ops, order-intake, payments, engagement, three portals and the Android app.
 - Stores become a new operational dependency, so fallback paths must stay healthy.
-- Sharing recipient data with independent stores creates PDPA obligations that need legal review.
+- Sharing recipient data with independent stores creates data-protection obligations that need legal review: the UAE PDPL for the pilot, and the Philippine Data Privacy Act wherever the network later runs there. Legal to confirm.
 - Dispatch still reads `driver_ops` across schemas to validate riders. This follows the existing pattern and remains accepted debt.
 - Dispatch's assignment close reads `driver_ops.tasks` in the shared `svc_driver_ops` database (precedent: `dispatch_queue_repo.rs`), which couples dispatch to that table's layout. The expected task count recorded on the assignment is what keeps the close correct as job shapes change: finished tasks are compared with what dispatch emitted, not with a shape inferred from route stops.
 
@@ -134,7 +144,8 @@ Geocoder results normalize to a quality level through a provider adapter, and un
 - Removing partner `payments:read` before moving the Payouts page breaks that page.
 - New Kafka topics must exist on the broker before consumers depend on them.
 - PostGIS has not been used in the hub-ops database and must be verified before its first migration.
-- `parse_status` reads unknown assignment statuses as `Pending`, so the `completed` reader must deploy before the writer.
+- Images older than `83045370` read unknown assignment statuses as `Pending`, so the `completed` reader must be on every dispatch replica before `DISPATCH__CLOSE_ASSIGNMENTS` is turned on. A rollback below it turns the flag off first.
+- `AUTH__ENFORCE_PARTNER_SCOPE` is read once per process, so all eight services that read it must restart together.
 - `COD_COLLECTED` carries the `CodReconciled` shape, not the shared `CodCollected` type.
 
 ---
@@ -145,3 +156,14 @@ Geocoder results normalize to a quality level through a provider adapter, and un
 - Twilio must be configured for PIN delivery.
 - The Mapbox account must be confirmed for permanent geocoding, because results are stored but `permanent=true` is not sent today.
 - Compliance and Legal Counsel must review the store agreement, rider status and permits, and data sharing for the UAE pilot.
+
+---
+
+## Open before acceptance
+
+This ADR stays **Proposed** until each of these is decided and recorded here:
+
+1. **The vendor-to-store login model.** Either the store gets a separate login with store roles, or one user holds both merchant and store-manager roles and the rules for that are defined. Today a merchant user cannot hold a membership (identity answers 409), and a `pid` would hide the merchant's own bookings. This blocks Phase 1 Task 1.5.
+2. **Fees and currency.** The store fee and the failed-attempt fee need finance's AED cost per parcel. Currency must be carried from reservation onward (`ReserveJob` has no currency field today). This blocks the Phase 1 gate and Phase 4.
+3. **Sign-offs** from Compliance and Legal Counsel and from the CISO.
+4. **The `driver` and `readonly` shipment list**: narrow it to the caller's own work, or accept the exposure in writing.
