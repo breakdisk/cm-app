@@ -85,6 +85,24 @@ pub async fn run() -> anyhow::Result<()> {
         &cfg.failed_delivery_refund_policy,
     )?;
 
+    // One producer for the order events. A broker that is unreachable at
+    // startup degrades to Noop rather than refusing to boot: a customer who
+    // cannot order is worse off than one who is not messaged.
+    let producer = match logisticos_events::producer::KafkaProducer::new(&cfg.kafka.brokers) {
+        Ok(p) => Some(Arc::new(p)),
+        Err(e) => {
+            tracing::error!(err = %e, brokers = %cfg.kafka.brokers,
+                "Kafka unavailable — order confirmations, delivery notices and \
+                 vendor order alerts will NOT be sent");
+            None
+        }
+    };
+
+    let order_events: Arc<dyn crate::infrastructure::messaging::OrderEvents> = match &producer {
+        Some(p) => Arc::new(crate::infrastructure::messaging::KafkaOrderEvents::new(p.clone())),
+        None => Arc::new(crate::infrastructure::messaging::NoopOrderEvents),
+    };
+
     // The mesh writes through BasketService like every other caller, so it
     // inherits the optimistic lock rather than opening a second write path.
     let mesh = Arc::new(omnideliv_mesh::MeshRunner::new(
@@ -94,7 +112,7 @@ pub async fn run() -> anyhow::Result<()> {
             cfg.claude_max_tokens,
         )),
         Arc::new(PgMeshSessionStore::new(pool.clone())),
-        Arc::new(BasketServiceAdapter::new(baskets.clone())),
+        Arc::new(BasketServiceAdapter::new(baskets.clone()).with_events(order_events.clone())),
         // The runner holds the catalog and builds a tool box per run, binding
         // that run's tenant and the customer's own delivery point. It also
         // reads this directly during reconcile to verify proposed lines —
@@ -140,24 +158,6 @@ pub async fn run() -> anyhow::Result<()> {
     // credits it and the vendor endpoint that reads it back.
     let ledgers: Arc<dyn VendorLedgerRepository> =
         Arc::new(PgVendorLedgerRepository::new(pool.clone()));
-
-    // One producer for the order events. A broker that is unreachable at
-    // startup degrades to Noop rather than refusing to boot: a customer who
-    // cannot order is worse off than one who is not messaged.
-    let producer = match logisticos_events::producer::KafkaProducer::new(&cfg.kafka.brokers) {
-        Ok(p) => Some(Arc::new(p)),
-        Err(e) => {
-            tracing::error!(err = %e, brokers = %cfg.kafka.brokers,
-                "Kafka unavailable — order confirmations, delivery notices and \
-                 vendor order alerts will NOT be sent");
-            None
-        }
-    };
-
-    let order_events: Arc<dyn crate::infrastructure::messaging::OrderEvents> = match &producer {
-        Some(p) => Arc::new(crate::infrastructure::messaging::KafkaOrderEvents::new(p.clone())),
-        None => Arc::new(crate::infrastructure::messaging::NoopOrderEvents),
-    };
 
     // Shares the one producer above rather than opening a second connection to
     // the same brokers: two publishers, one client.

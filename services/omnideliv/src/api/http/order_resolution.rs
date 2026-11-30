@@ -255,6 +255,9 @@ mod tests {
         }
         async fn order_failed(&self, _: &Order) -> anyhow::Result<()> { Ok(()) }
         async fn order_refunded(&self, _: &Order) -> anyhow::Result<()> { Ok(()) }
+        async fn basket_proposed(&self, _: Uuid, _: Uuid, _: Uuid, _: usize) -> anyhow::Result<()> { Ok(()) }
+        async fn vendor_leg_picked_up(&self, _: Uuid, _: Uuid, _: Uuid, _: i64) -> anyhow::Result<()> { Ok(()) }
+        async fn vendor_payout_accrued(&self, _: Uuid, _: Uuid, _: &str, _: i64) -> anyhow::Result<()> { Ok(()) }
     }
 
     #[derive(Default)]
