@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 use logisticos_omnideliv::application::services::{CatalogService, ItemDraft, ItemPatch};
 use logisticos_omnideliv::domain::entities::{
-    Availability, CatalogItem, CatalogSource, IngestedItem, Vendor, Vertical,
+    Availability, CatalogItem, CatalogSource, IngestedItem, Vendor, VendorStatus, Vertical,
 };
 use logisticos_omnideliv::domain::repositories::{
     CatalogRepository, ItemFacts, ItemWithAvailability, VendorRepository,
@@ -28,6 +28,10 @@ const FRESH_WINDOW: i64 = 30;
 struct FakeVendors {
     /// user_id -> vendor
     by_user: Vec<(Uuid, Vendor)>,
+    /// Every vendor the service saved, in order. `find_by_user` reads the latest
+    /// back, so a sequence of calls is judged against the state the previous
+    /// call left behind.
+    saved: Mutex<Vec<Vendor>>,
 }
 
 // Every method filters on tenant, exactly as the Pg implementation's
@@ -81,11 +85,15 @@ impl VendorRepository for FakeVendors {
             .find(|(_, v)| v.id == id && v.tenant_id == tenant_id)
             .map(|(_, v)| v.clone()))
     }
-    async fn save(&self, _v: &Vendor) -> anyhow::Result<()> { Ok(()) }
+    async fn save(&self, v: &Vendor) -> anyhow::Result<()> {
+        self.saved.lock().unwrap().push(v.clone());
+        Ok(())
+    }
     async fn find_by_user(&self, tenant_id: Uuid, user_id: Uuid) -> anyhow::Result<Option<Vendor>> {
+        let saved = self.saved.lock().unwrap();
         Ok(self.by_user.iter()
             .find(|(u, v)| *u == user_id && v.tenant_id == tenant_id)
-            .map(|(_, v)| v.clone()))
+            .map(|(_, v)| saved.iter().rev().find(|s| s.id == v.id).unwrap_or(v).clone()))
     }
     async fn find_near(
         &self, _t: Uuid, _v: Vertical, _lat: f64, _lng: f64, _r: f64, _l: i64,
@@ -225,7 +233,10 @@ fn world() -> World {
         created_at: Utc::now(), updated_at: Utc::now(),
     });
 
-    let vendors = Arc::new(FakeVendors { by_user: vec![(user_a, a), (user_b, b)] });
+    let vendors = Arc::new(FakeVendors {
+        by_user: vec![(user_a, a), (user_b, b)],
+        saved: Mutex::default(),
+    });
     let svc = CatalogService::new(vendors, catalog.clone(), FRESH_WINDOW);
 
     World { svc, catalog, tenant, user_a, vendor_a, b_item }
@@ -398,4 +409,124 @@ async fn an_ingest_never_writes_a_confirmation() {
         writes.iter().all(|a| a.confirmed_at.is_none()),
         "an ingest wrote a confirmation — a machine cannot attest to a shelf",
     );
+}
+
+// ---- a store's own status --------------------------------------------------
+
+/// A store in `status`, and the portal user who runs it.
+struct OwnStore {
+    svc:    CatalogService,
+    tenant: Uuid,
+    user:   Uuid,
+}
+
+impl OwnStore {
+    fn in_status(status: VendorStatus) -> Self {
+        let (tenant, user) = (Uuid::new_v4(), Uuid::new_v4());
+        let mut v = Vendor::new(tenant, Vertical::Restaurant, "A".into(), "addr".into(), 14.6, 121.0);
+        v.user_id = Some(user);
+        v.status = status;
+        let vendors = Arc::new(FakeVendors { by_user: vec![(user, v)], saved: Mutex::default() });
+        let svc = CatalogService::new(vendors, Arc::new(FakeCatalog::default()), FRESH_WINDOW);
+        Self { svc, tenant, user }
+    }
+
+    /// Whether the update was accepted.
+    async fn patch(&self, prep: Option<i32>, status: Option<&str>) -> bool {
+        self.svc
+            .update_own_vendor(self.tenant, self.user, prep, status.map(str::to_owned))
+            .await
+            .is_ok()
+    }
+
+    async fn stored(&self) -> Vendor {
+        self.svc.vendor_for_user(self.tenant, self.user).await.unwrap()
+            .expect("the fixture's user runs a store")
+    }
+}
+
+/// Applying is open to any signed-in user, so if an applicant could set
+/// `active` the operator's review would be optional.
+#[tokio::test]
+async fn an_onboarding_vendor_cannot_activate_itself() {
+    let s = OwnStore::in_status(VendorStatus::Onboarding);
+
+    let accepted = s.patch(None, Some("active")).await;
+
+    assert_eq!(s.stored().await.status, VendorStatus::Onboarding);
+    assert!(!accepted, "the refusal must be reported, not swallowed");
+}
+
+/// The same bypass in two requests: once `paused`, resuming would be legitimate.
+#[tokio::test]
+async fn an_onboarding_vendor_cannot_reach_active_by_pausing_first() {
+    let s = OwnStore::in_status(VendorStatus::Onboarding);
+
+    let paused = s.patch(None, Some("paused")).await;
+    let resumed = s.patch(None, Some("active")).await;
+
+    assert_eq!(s.stored().await.status, VendorStatus::Onboarding);
+    assert!(!paused && !resumed, "both steps must be refused");
+}
+
+/// Offboarding is the operator's decision, so undoing it is too.
+#[tokio::test]
+async fn an_offboarded_vendor_cannot_bring_itself_back() {
+    for wanted in ["active", "paused"] {
+        let s = OwnStore::in_status(VendorStatus::Offboarded);
+
+        let accepted = s.patch(None, Some(wanted)).await;
+
+        assert_eq!(s.stored().await.status, VendorStatus::Offboarded, "via {wanted:?}");
+        assert!(!accepted, "{wanted:?} must be refused");
+    }
+}
+
+/// A refused status refuses the whole request, so a vendor told "no" is not
+/// left with half of what it asked for.
+#[tokio::test]
+async fn a_refused_status_leaves_the_prep_time_alone() {
+    let s = OwnStore::in_status(VendorStatus::Onboarding);
+    let before = s.stored().await.prep_time_minutes;
+
+    s.patch(Some(before + 10), Some("active")).await;
+
+    assert_eq!(s.stored().await.prep_time_minutes, before);
+}
+
+/// A store sets itself up while it waits for review.
+#[tokio::test]
+async fn an_onboarding_vendor_can_still_set_its_prep_time() {
+    let s = OwnStore::in_status(VendorStatus::Onboarding);
+
+    assert!(s.patch(Some(40), None).await);
+
+    let v = s.stored().await;
+    assert_eq!(v.prep_time_minutes, 40);
+    assert_eq!(v.status, VendorStatus::Onboarding);
+}
+
+#[tokio::test]
+async fn an_approved_vendor_can_pause_and_resume() {
+    let s = OwnStore::in_status(VendorStatus::Active);
+
+    assert!(s.patch(None, Some("paused")).await);
+    assert_eq!(s.stored().await.status, VendorStatus::Paused);
+
+    assert!(s.patch(Some(25), Some("active")).await);
+    let v = s.stored().await;
+    assert_eq!(v.status, VendorStatus::Active);
+    assert_eq!(v.prep_time_minutes, 25);
+}
+
+/// A client that resends the status the store already has is not asking for a
+/// transition.
+#[tokio::test]
+async fn repeating_the_current_status_is_not_an_error() {
+    for (status, same) in [(VendorStatus::Active, "active"), (VendorStatus::Paused, "paused")] {
+        let s = OwnStore::in_status(status);
+
+        assert!(s.patch(None, Some(same)).await, "{same:?}");
+        assert_eq!(s.stored().await.status, status);
+    }
 }

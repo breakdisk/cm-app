@@ -171,6 +171,18 @@ impl Vendor {
     pub fn activate(&mut self) { self.status = VendorStatus::Active; self.updated_at = Utc::now(); }
     pub fn pause(&mut self)    { self.status = VendorStatus::Paused; self.updated_at = Utc::now(); }
 
+    /// Whether the store's own operator may move it to `to`.
+    ///
+    /// Only between `Active` and `Paused`. Leaving `Onboarding` is the review's
+    /// outcome, and leaving `Offboarded` would undo the Partner's decision; an
+    /// owner who could take either step could put itself in front of customers.
+    /// `Onboarding -> Paused` is refused for the same reason, since `Paused` is
+    /// one legitimate resume away from `Active`.
+    pub fn owner_may_set(&self, to: VendorStatus) -> bool {
+        use VendorStatus::{Active, Paused};
+        matches!((self.status, to), (Active | Paused, Active | Paused))
+    }
+
     /// The Partner's commission on a goods subtotal, in cents.
     ///
     /// Integer maths throughout, truncating. Truncation rounds in the vendor's
