@@ -20,6 +20,7 @@ import kotlinx.coroutines.launch
 import net.cargomarket.omnideliv.courier.data.CourierApi
 import net.cargomarket.omnideliv.courier.data.OutboundRepository
 import net.cargomarket.omnideliv.courier.data.ProofEncoder
+import net.cargomarket.omnideliv.courier.data.location.CourierLocationSource
 import net.cargomarket.omnideliv.courier.data.DropoffDto
 import net.cargomarket.omnideliv.courier.data.LineDto
 import net.cargomarket.omnideliv.courier.data.ManifestDto
@@ -125,6 +126,7 @@ class ManifestViewModel @Inject constructor(
     private val api: CourierApi,
     private val outbound: OutboundRepository,
     private val proofs: ProofEncoder,
+    private val location: CourierLocationSource,
 ) : ViewModel() {
 
     private val _state = MutableStateFlow(ManifestUiState())
@@ -213,13 +215,16 @@ class ManifestViewModel @Inject constructor(
      *
      * Same enqueue-then-move-on rule as every milestone: the courier is back on
      * the manifest the moment the row is on disk, whether or not there is
-     * signal. The timestamp and the idempotency key are both taken inside
-     * `recordException`, at this instant.
+     * signal. The timestamp is captured here, at the tap, *before* the location
+     * fix is awaited: a slow fix (up to its timeout) must not shift the
+     * physical-event time. A missing fix is sent as null; the server accepts it.
      */
     fun reportIssue(assignmentId: String, draft: ExceptionDraft) {
         _state.value = _state.value.copy(reportingIssue = false, issueReported = true)
+        val atMillis = System.currentTimeMillis()
         viewModelScope.launch {
-            outbound.recordException(assignmentId, draft)
+            val fix = runCatching { location.currentFix() }.getOrNull()
+            outbound.recordException(assignmentId, draft, fix = fix, atMillis = atMillis)
             runCatching { outbound.drain() }
         }
     }

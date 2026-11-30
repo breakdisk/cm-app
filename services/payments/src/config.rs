@@ -196,6 +196,103 @@ impl NetworkInternationalConfig {
     }
 }
 
+/// Host fragment of NI's sandbox gateway (`api-gateway.sandbox.ngenius-payments.com`;
+/// see `docker-compose.yml` and `scripts/ni-sandbox-verify.py`).
+const NI_SANDBOX_HOST_MARKER: &str = "sandbox.ngenius-payments.com";
+
+/// Literal stand-ins that must never reach a production boot (compared
+/// case-insensitively, after trimming). Anything starting with `sandbox-` is
+/// rejected separately — that is the docker-compose default prefix.
+const NI_PLACEHOLDERS: &[&str] = &[
+    "changeme", "change-me", "change_me", "replace-me", "replace_me", "placeholder",
+    "your-api-key", "your_api_key", "dummy", "test", "todo", "xxx", "secret",
+];
+
+fn is_placeholder(value: &str) -> bool {
+    let v = value.trim().to_ascii_lowercase();
+    v.is_empty() || v.starts_with("sandbox-") || NI_PLACEHOLDERS.contains(&v.as_str())
+}
+
+impl Config {
+    /// One loud warning naming placeholder NI keys (never values). Call after
+    /// tracing is initialised. No-op when NI is unset or all values are real.
+    pub fn warn_on_ni_placeholders(&self) {
+        if let Some(ni) = &self.network_international {
+            let keys = ni.placeholder_keys();
+            if !keys.is_empty() {
+                tracing::warn!(
+                    keys = %keys.join(", "),
+                    env = %self.app.env,
+                    "Network International is running with placeholder/empty credentials; \
+                     card payments will not work against the live gateway. This would refuse \
+                     to boot in production."
+                );
+            }
+        }
+    }
+}
+
+impl AppConfig {
+    /// True for `APP__ENV` of `production` / `prod` (case-insensitive).
+    pub fn is_production(&self) -> bool {
+        matches!(self.env.trim().to_ascii_lowercase().as_str(), "production" | "prod")
+    }
+}
+
+impl NetworkInternationalConfig {
+    /// Names (never values) of NI settings that are empty or placeholders.
+    /// Webhook secrets are only checked when set: the "neither verification
+    /// mode" case is a separate boot error in `Config::load`.
+    pub fn placeholder_keys(&self) -> Vec<&'static str> {
+        let mut keys = Vec::new();
+        if is_placeholder(&self.api_key) {
+            keys.push("NETWORK_INTERNATIONAL__API_KEY");
+        }
+        if is_placeholder(&self.outlet_ref) {
+            keys.push("NETWORK_INTERNATIONAL__OUTLET_REF");
+        }
+        if let Some(s) = self.webhook_secret() {
+            if is_placeholder(s) {
+                keys.push("NETWORK_INTERNATIONAL__WEBHOOK_SECRET");
+            }
+        }
+        if let Some((_, v)) = self.webhook_header_pair() {
+            if is_placeholder(v) {
+                keys.push("NETWORK_INTERNATIONAL__WEBHOOK_HEADER_VALUE");
+            }
+        }
+        keys
+    }
+
+    /// Whether `base_url` points at NI's sandbox gateway.
+    pub fn base_url_is_sandbox(&self) -> bool {
+        self.base_url.to_ascii_lowercase().contains(NI_SANDBOX_HOST_MARKER)
+    }
+
+    /// Production guard. Errors name the offending keys, never their values.
+    /// Outside production returns the placeholder keys for the caller to warn on.
+    pub fn check_credentials(&self, production: bool) -> anyhow::Result<Vec<&'static str>> {
+        let keys = self.placeholder_keys();
+        if production {
+            if !keys.is_empty() {
+                anyhow::bail!(
+                    "Network International credentials are empty or placeholders in a production \
+                     environment: {} — set real values from NI's portal (via Vault). Refusing to \
+                     start.",
+                    keys.join(", ")
+                );
+            }
+            if self.base_url_is_sandbox() {
+                anyhow::bail!(
+                    "NETWORK_INTERNATIONAL__BASE_URL points at NI's sandbox gateway in a \
+                     production environment. Refusing to start."
+                );
+            }
+        }
+        Ok(keys)
+    }
+}
+
 #[derive(Debug, Deserialize, Clone)]
 pub struct AppConfig {
     pub host: String,
@@ -257,6 +354,11 @@ impl Config {
             // than refusing to boot once, up front. NI's
             // webhook-encryption-decryption-guide specifies AES-256-CBC,
             // which requires an exactly-32-ASCII-character key.
+            // Production: refuse to boot on placeholders. Other environments
+            // are warned by `warn_on_ni_placeholders`, called from bootstrap
+            // once tracing is initialised (a warn here would be dropped).
+            ni.check_credentials(cfg.app.is_production())?;
+
             if let Some(key) = ni.webhook_encryption_key() {
                 if key.len() != 32 {
                     anyhow::bail!(
@@ -450,5 +552,95 @@ mod config_tests {
         assert_eq!(parsed.overdue_sweep_secs, 3600);
         let parsed: PaymentsConfig = serde_json::from_str(r#"{"overdue_sweep_secs":60}"#).unwrap();
         assert_eq!(parsed.overdue_sweep_secs, 60);
+    }
+}
+
+#[cfg(test)]
+mod ni_guard_tests {
+    use super::*;
+
+    fn ni(api_key: &str, outlet: &str, secret: Option<&str>, base: &str) -> NetworkInternationalConfig {
+        NetworkInternationalConfig {
+            base_url: base.into(),
+            api_key: api_key.into(),
+            webhook_secret: secret.map(Into::into),
+            outlet_ref: outlet.into(),
+            webhook_header_key: None,
+            webhook_header_value: None,
+            webhook_encryption_key: None,
+        }
+    }
+
+    const LIVE: &str = "https://api-gateway.ngenius-payments.com";
+    const SANDBOX: &str = "https://api-gateway.sandbox.ngenius-payments.com";
+
+    fn app(env: &str) -> AppConfig {
+        AppConfig { host: "h".into(), port: 1, env: env.into() }
+    }
+
+    #[test]
+    fn production_detection() {
+        assert!(app("production").is_production());
+        assert!(app("PROD").is_production());
+        assert!(!app("staging").is_production());
+        assert!(!app("test").is_production());
+    }
+
+    #[test]
+    fn real_values_pass_in_production() {
+        let c = ni("k-9f3a", "outlet-uuid", Some("whsec-1"), LIVE);
+        assert!(c.check_credentials(true).unwrap().is_empty());
+    }
+
+    #[test]
+    fn sandbox_prefixed_api_key_refused_in_production_naming_key_not_value() {
+        let c = ni("sandbox-key", "outlet-uuid", Some("whsec-1"), LIVE);
+        let msg = c.check_credentials(true).unwrap_err().to_string();
+        assert!(msg.contains("NETWORK_INTERNATIONAL__API_KEY"));
+        assert!(!msg.contains("sandbox-key"));
+    }
+
+    #[test]
+    fn empty_and_placeholder_values_refused_in_production() {
+        let c = ni("", "outlet-uuid", Some("whsec-1"), LIVE);
+        assert!(c.check_credentials(true).unwrap_err().to_string().contains("API_KEY"));
+        let c = ni("k", "ChangeMe", Some("whsec-1"), LIVE);
+        assert!(c.check_credentials(true).unwrap_err().to_string().contains("OUTLET_REF"));
+    }
+
+    #[test]
+    fn sandbox_webhook_secret_refused_in_production() {
+        let c = ni("k", "o", Some("sandbox-webhook-secret"), LIVE);
+        let msg = c.check_credentials(true).unwrap_err().to_string();
+        assert!(msg.contains("WEBHOOK_SECRET"));
+        assert!(!msg.contains("sandbox-webhook-secret"));
+    }
+
+    #[test]
+    fn sandbox_header_value_refused_in_production() {
+        let mut c = ni("k", "o", None, LIVE);
+        c.webhook_header_key = Some("X-Hook".into());
+        c.webhook_header_value = Some("sandbox-hdr".into());
+        assert!(c.check_credentials(true).unwrap_err().to_string().contains("WEBHOOK_HEADER_VALUE"));
+    }
+
+    #[test]
+    fn sandbox_base_url_refused_in_production() {
+        let c = ni("k", "o", Some("w"), SANDBOX);
+        assert!(c.check_credentials(true).unwrap_err().to_string().contains("BASE_URL"));
+    }
+
+    #[test]
+    fn non_production_returns_placeholders_for_warning_and_never_errors() {
+        let c = ni("sandbox-key", "sandbox-outlet-ref", Some("sandbox-webhook-secret"), SANDBOX);
+        let keys = c.check_credentials(false).unwrap();
+        assert_eq!(
+            keys,
+            vec![
+                "NETWORK_INTERNATIONAL__API_KEY",
+                "NETWORK_INTERNATIONAL__OUTLET_REF",
+                "NETWORK_INTERNATIONAL__WEBHOOK_SECRET"
+            ]
+        );
     }
 }
