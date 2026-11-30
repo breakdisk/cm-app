@@ -17,6 +17,6 @@ pub use order_payments::{AuthorizedIntent, OrderPayments};
 pub use leg_recovery::{LegRecovery, LegRecoveryService};
 pub use recovery_service::{Recovery, RecoveryService};
 pub use catalog_service::{
-    CatalogService, IngestReport, ItemDraft, ItemPatch, ScoredItem,
+    CatalogService, IngestReport, ItemDraft, ItemPatch, OwnVendorError, ScoredItem,
 };
 pub use telemetry::{CourierFix, CourierTelemetry, NoopCourierTelemetry};

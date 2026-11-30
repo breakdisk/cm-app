@@ -8,6 +8,17 @@ use crate::domain::entities::{
 };
 use crate::domain::repositories::{CatalogRepository, ItemWithAvailability, VendorRepository};
 
+/// Why a vendor's edit of its own store was not applied.
+#[derive(Debug, thiserror::Error)]
+pub enum OwnVendorError {
+    /// The store is not in a state its own operator may move to the status
+    /// asked for. Nothing from the request was saved.
+    #[error("a store that is {} cannot change its own status", .0.as_str())]
+    StatusLocked(VendorStatus),
+    #[error(transparent)]
+    Other(#[from] anyhow::Error),
+}
+
 /// An item plus the agent-facing judgement about it.
 #[derive(Debug, Clone)]
 pub struct ScoredItem {
@@ -155,26 +166,30 @@ impl CatalogService {
         user_id: Uuid,
         prep_time_minutes: Option<i32>,
         status: Option<String>,
-    ) -> anyhow::Result<bool> {
+    ) -> Result<bool, OwnVendorError> {
         let Some(mut vendor) = self.vendors.find_by_user(tenant_id, user_id).await? else {
             return Ok(false);
         };
 
+        // Only pause and resume, and only for a store an operator has already
+        // approved. The HTTP layer can judge the status asked for but not the
+        // one the store is in, so this is the gate for the transition.
+        let wanted = match status.as_deref() {
+            Some("active") => Some(VendorStatus::Active),
+            Some("paused") => Some(VendorStatus::Paused),
+            Some(_) => {
+                return Err(anyhow::anyhow!("that status is not the vendor's to set").into())
+            }
+            None => None,
+        };
+        if let Some(to) = wanted {
+            if !vendor.owner_may_set(to) {
+                return Err(OwnVendorError::StatusLocked(vendor.status));
+            }
+            if to == VendorStatus::Active { vendor.activate() } else { vendor.pause() }
+        }
         if let Some(m) = prep_time_minutes {
             vendor.prep_time_minutes = m;
-        }
-        // Only pause and resume. Offboarding and completing onboarding are
-        // Partner decisions — the HTTP layer rejects the others, and this is
-        // the second gate so a future caller cannot bypass it.
-        match status.as_deref() {
-            Some("active") => vendor.activate(),
-            Some("paused") => vendor.pause(),
-            Some(_) => anyhow::bail!("that status is not the vendor's to set"),
-            None => {}
-        }
-        if vendor.status == VendorStatus::Onboarding && prep_time_minutes.is_some() {
-            // Editing prep time while onboarding is fine; it must not silently
-            // activate the store.
         }
 
         self.vendors.save(&vendor).await?;
