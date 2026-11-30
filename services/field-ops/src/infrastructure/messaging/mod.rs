@@ -77,6 +77,20 @@ pub enum CourierEvent {
     ExceptionRaised { tenant_id: Uuid, product: String, external_ref: Uuid, courier_id: Uuid,
                       exception_id: Uuid, reason: String,
                       device_timestamp: Option<chrono::DateTime<chrono::Utc>> },
+    /// Ops ruled on a raised exception. This is the money-moving counterpart
+    /// to `ExceptionRaised`: `resolution` is `"retry"` (the assignment stays
+    /// claimed, no money) or `"failed"` (the assignment is now `Failed` and
+    /// `attempt_fee_cents` has been credited to the courier).
+    ///
+    /// The offering product decides what happens to its own order and to the
+    /// customer's money. Consumers must be deployed before this is published:
+    /// an unknown variant fails every message on the partition.
+    ExceptionResolved { tenant_id: Uuid, product: String, external_ref: Uuid, courier_id: Uuid,
+                        exception_id: Uuid, assignment_id: Uuid,
+                        resolution: String,
+                        /// The original `ExceptionReason` wire string.
+                        reason: String,
+                        attempt_fee_cents: i64 },
 }
 
 impl CourierEvent {
@@ -95,7 +109,8 @@ impl CourierEvent {
             | CourierEvent::Arrived { external_ref, .. }
             | CourierEvent::Collected { external_ref, .. }
             | CourierEvent::Delivered { external_ref, .. }
-            | CourierEvent::ExceptionRaised { external_ref, .. } => *external_ref,
+            | CourierEvent::ExceptionRaised { external_ref, .. }
+            | CourierEvent::ExceptionResolved { external_ref, .. } => *external_ref,
         }
     }
 }
@@ -249,5 +264,25 @@ mod tests {
         };
         let v = serde_json::to_value(&e).expect("serialise");
         assert_eq!(v["event"], "collected");
+    }
+
+    /// The wire contract OmniDeliv's mirror enum deserializes. Field names and
+    /// the tag are what it matches on, so a rename here is a silent drop there.
+    #[test]
+    fn exception_resolved_has_the_agreed_wire_shape() {
+        let job = Uuid::new_v4();
+        let e = CourierEvent::ExceptionResolved {
+            tenant_id: Uuid::nil(), product: "omnideliv".into(), external_ref: job,
+            courier_id: Uuid::nil(), exception_id: Uuid::nil(), assignment_id: Uuid::nil(),
+            resolution: "failed".into(), reason: "cannot_pay".into(), attempt_fee_cents: 1_750,
+        };
+        assert_eq!(e.key(), job);
+        let v = serde_json::to_value(&e).expect("serialise");
+        assert_eq!(v["event"], "exception_resolved");
+        for k in ["tenant_id", "product", "external_ref", "courier_id", "exception_id",
+                  "assignment_id", "resolution", "reason", "attempt_fee_cents"] {
+            assert!(v.get(k).is_some(), "missing {k}");
+        }
+        assert_eq!(v["attempt_fee_cents"], 1_750);
     }
 }

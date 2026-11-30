@@ -7,7 +7,7 @@ use uuid::Uuid;
 
 use crate::api::http::AppState;
 use crate::application::services::dispatch_service::RemitOutcome;
-use crate::domain::entities::{ExceptionReason, ProductKey};
+use crate::domain::entities::{ExceptionReason, ExceptionResolution, ProductKey, ResolveOutcome};
 
 #[derive(Debug, Deserialize)]
 pub struct OfferRequest {
@@ -30,6 +30,10 @@ pub struct OfferRequest {
     /// never asked to collect an amount nobody declared.
     #[serde(default)]
     pub cod_amount_cents: i64,
+    /// What the courier is paid if ops rules the delivery failed. Declared by
+    /// the product, like `trip_cents`. 0 (the default) means no fee.
+    #[serde(default)]
+    pub attempt_fee_cents: i64,
     /// What the courier should see before claiming. Opaque to this service --
     /// stored and returned verbatim, never read. Optional: a product that
     /// supplies nothing still gets its job offered.
@@ -195,6 +199,7 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/v1/field-ops/assignments/:id/delivered", post(delivered))
         .route("/v1/field-ops/assignments/:id/exception", post(raise_exception))
         .route("/v1/field-ops/admin/exceptions", get(list_open_exceptions))
+        .route("/v1/field-ops/admin/exceptions/:id/resolve", post(resolve_exception))
         .route("/v1/field-ops/assignments/:id/position", get(assignment_position))
         .route("/v1/field-ops/couriers/register", post(register))
         .route("/v1/field-ops/couriers/me/status", post(set_status))
@@ -218,12 +223,16 @@ async fn offer(
     claims: AuthClaims,
     Json(req): Json<OfferRequest>,
 ) -> Result<Json<OfferResponse>, StatusCode> {
+    if req.attempt_fee_cents < 0 {
+        return Err(StatusCode::BAD_REQUEST);
+    }
     let offers = st
         .dispatch
         .offer_to_nearest(
             claims.tenant_id, req.product, req.external_ref,
             req.lat, req.lng, req.radius_km, req.fanout,
             req.trip_cents, req.tip_cents, req.cod_amount_cents, req.offer_card,
+            req.attempt_fee_cents,
         )
         .await
         .map_err(|e| {
@@ -960,6 +969,64 @@ async fn raise_exception(
         return Err(StatusCode::NOT_FOUND);
     }
     Ok(StatusCode::ACCEPTED)
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ResolveRequest {
+    /// `retry` | `failed`. Anything else is a 422 from the extractor.
+    pub resolution: ResolutionWire,
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResolutionWire {
+    Retry,
+    Failed,
+}
+
+/// `POST /v1/field-ops/admin/exceptions/:id/resolve` — ops rules on an exception.
+///
+/// 200 when resolved or when the same resolution is replayed; 404 for an
+/// unknown id; 409 for a different resolution than the recorded one, or for
+/// `failed` on an assignment that is no longer `Claimed`.
+async fn resolve_exception(
+    State(st): State<Arc<AppState>>,
+    claims: AuthClaims,
+    Path(id): Path<Uuid>,
+    Json(req): Json<ResolveRequest>,
+) -> Result<StatusCode, StatusCode> {
+    // Stricter than the queue it drains. Reading the queue is `drivers:read`,
+    // but resolving fails an assignment and credits a courier, and a read
+    // permission must never be enough to move money. `drivers:manage` is the
+    // gate field-ops already uses for its other ops writes (`set_active`).
+    if !claims.has_permission(logisticos_auth::rbac::permissions::DRIVER_MANAGE) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    if req.note.as_deref().is_some_and(|n| n.chars().count() > EXCEPTION_TEXT_MAX) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let resolution = match req.resolution {
+        ResolutionWire::Retry => ExceptionResolution::Retry,
+        ResolutionWire::Failed => ExceptionResolution::Failed,
+    };
+
+    let outcome = st
+        .dispatch
+        .resolve_exception(claims.tenant_id, id, resolution, req.note, claims.user_id)
+        .await
+        .map_err(|e| {
+            tracing::error!(err = %e, "resolving exception failed");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
+
+    match outcome {
+        ResolveOutcome::Resolved(_) | ResolveOutcome::Replayed(_) => Ok(StatusCode::OK),
+        ResolveOutcome::NotFound => Err(StatusCode::NOT_FOUND),
+        ResolveOutcome::Conflict { .. } | ResolveOutcome::AssignmentNotClaimed => {
+            Err(StatusCode::CONFLICT)
+        }
+    }
 }
 
 /// The ops queue: exceptions nobody has resolved yet, oldest first.

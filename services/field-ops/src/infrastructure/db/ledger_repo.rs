@@ -35,6 +35,17 @@ pub trait CourierLedgerRepository: Send + Sync {
         courier_id: Uuid,
         external_ref: Uuid,
     ) -> anyhow::Result<bool>;
+
+    /// As above, but for one entry kind. The attempt fee needs this because
+    /// `entry_exists_for_job` answers "any kind", and the unique index that
+    /// backstops the credit is per `(kind, external_ref)`.
+    async fn entry_exists_for_job_kind(
+        &self,
+        tenant_id: Uuid,
+        courier_id: Uuid,
+        kind: CourierEntryKind,
+        external_ref: Uuid,
+    ) -> anyhow::Result<bool>;
 }
 
 pub struct PgCourierLedgerRepository { pool: PgPool }
@@ -51,6 +62,7 @@ fn entry_kind(s: &str) -> anyhow::Result<CourierEntryKind> {
         "payout"       => CourierEntryKind::Payout,
         "cod_collected" => CourierEntryKind::CodCollected,
         "cod_remitted"  => CourierEntryKind::CodRemitted,
+        "attempt_fee"   => CourierEntryKind::AttemptFee,
         other => anyhow::bail!("unknown courier ledger entry kind in database: {other}"),
     })
 }
@@ -210,6 +222,27 @@ impl CourierLedgerRepository for PgCourierLedgerRepository {
         )
         .bind(tenant_id)
         .bind(courier_id)
+        .bind(external_ref)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(found.is_some())
+    }
+
+    async fn entry_exists_for_job_kind(
+        &self,
+        tenant_id: Uuid,
+        courier_id: Uuid,
+        kind: CourierEntryKind,
+        external_ref: Uuid,
+    ) -> anyhow::Result<bool> {
+        let found: Option<(i32,)> = sqlx::query_as(
+            "SELECT 1 FROM field_ops.courier_ledger_entries
+              WHERE tenant_id = $1 AND courier_id = $2 AND kind = $3 AND external_ref = $4
+              LIMIT 1",
+        )
+        .bind(tenant_id)
+        .bind(courier_id)
+        .bind(kind.as_str())
         .bind(external_ref)
         .fetch_optional(&self.pool)
         .await?;

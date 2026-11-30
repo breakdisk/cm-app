@@ -3,8 +3,9 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 use crate::domain::entities::{
-    AssignmentException, AssignmentStatus, Courier, CourierAssignment, CourierLocation,
-    DispatchBlock, ExceptionReason, ProductKey,
+    AssignmentException, AssignmentStatus, Courier, CourierAssignment, CourierEntryKind,
+    CourierLocation, DispatchBlock, ExceptionReason, ExceptionResolution, ProductKey,
+    ResolveOutcome, ResolvedException,
 };
 use crate::domain::repositories::CourierRepository;
 use crate::domain::entities::CourierLedger;
@@ -96,6 +97,8 @@ impl ExceptionRepository for NoExceptions {
     async fn list_open(&self, _: Uuid, _: i64) -> anyhow::Result<Vec<AssignmentException>> {
         Ok(vec![])
     }
+    async fn resolve(&self, _: Uuid, _: Uuid, _: ExceptionResolution, _: Option<&str>, _: Uuid)
+        -> anyhow::Result<ResolveOutcome> { Ok(ResolveOutcome::NotFound) }
 }
 
 #[cfg(test)]
@@ -277,7 +280,12 @@ impl DispatchService {
         // offer because the fan-out gives every candidate their own row, and a
         // courier reading their offer must see the same card as the rest.
         offer_card: Option<serde_json::Value>,
+        // Paid only if ops later rules the delivery failed; see `resolve_exception`.
+        attempt_fee_cents: i64,
     ) -> anyhow::Result<Vec<CourierAssignment>> {
+        if attempt_fee_cents < 0 {
+            anyhow::bail!("refusing the offer: attempt fee cannot be negative");
+        }
         // Checked before anything is offered or stored. Rejecting rather than
         // clamping is deliberate: clamping would credit the courier a different
         // number from the one the product recorded on its order, so the two
@@ -324,7 +332,8 @@ impl DispatchService {
             // in a fan-out that is already doing a database write each turn.
             let a = CourierAssignment::offer_with_card(
                 tenant_id, c.id, product.clone(), external_ref, trip_cents, tip_cents,
-                cod_amount_cents, offer_card.clone());
+                cod_amount_cents, offer_card.clone())
+                .with_attempt_fee(attempt_fee_cents);
             self.assignments.save(&a).await?;
             offers.push(a);
         }
@@ -804,6 +813,87 @@ impl DispatchService {
         self.exceptions.list_open(tenant_id, limit).await
     }
 
+    /// Ops rules on a raised exception.
+    ///
+    /// `retry` closes the exception and nothing else: the assignment stays
+    /// `Claimed`, no money moves. `failed` ends the assignment and pays the
+    /// courier the attempt fee the product declared on the offer.
+    ///
+    /// The exception row and the assignment status change commit together in
+    /// the repository. Money and the event come after, mirroring
+    /// `mark_delivered`: credit first, so the product is never told a job is
+    /// settled while the courier is unpaid.
+    ///
+    /// Replays are safe in both directions. The same resolution again changes
+    /// no state and publishes nothing, but for `failed` it re-runs the credit,
+    /// which is idempotent: that is the recovery path when the first call
+    /// committed and then died before paying.
+    pub async fn resolve_exception(
+        &self,
+        tenant_id: Uuid,
+        exception_id: Uuid,
+        resolution: ExceptionResolution,
+        note: Option<String>,
+        resolved_by: Uuid,
+    ) -> anyhow::Result<ResolveOutcome> {
+        let outcome = self
+            .exceptions
+            .resolve(tenant_id, exception_id, resolution, note.as_deref(), resolved_by)
+            .await?;
+
+        match &outcome {
+            ResolveOutcome::Resolved(r) | ResolveOutcome::Replayed(r) => {
+                let fee = if resolution == ExceptionResolution::Failed { r.attempt_fee_cents } else { 0 };
+                if fee > 0 {
+                    self.credit_attempt_fee(r, fee).await?;
+                }
+                if matches!(outcome, ResolveOutcome::Resolved(_)) {
+                    self.emit(CourierEvent::ExceptionResolved {
+                        tenant_id,
+                        product: r.product.clone(),
+                        external_ref: r.external_ref,
+                        courier_id: r.courier_id,
+                        exception_id: r.exception_id,
+                        assignment_id: r.assignment_id,
+                        resolution: resolution.as_str().to_string(),
+                        reason: r.reason.clone(),
+                        attempt_fee_cents: fee,
+                    })
+                    .await;
+                }
+            }
+            ResolveOutcome::NotFound
+            | ResolveOutcome::Conflict { .. }
+            | ResolveOutcome::AssignmentNotClaimed => {}
+        }
+        Ok(outcome)
+    }
+
+    /// Pay the attempt fee once per job.
+    ///
+    /// Same shape as `credit_courier`, but asks the store about *this kind*:
+    /// the any-kind guard there would let an unrelated entry for the job
+    /// suppress the fee, and the unique index it backstops is per kind.
+    async fn credit_attempt_fee(&self, r: &ResolvedException, fee_cents: i64) -> anyhow::Result<()> {
+        if self
+            .ledgers
+            .entry_exists_for_job_kind(
+                r.tenant_id, r.courier_id, CourierEntryKind::AttemptFee, r.external_ref,
+            )
+            .await?
+        {
+            return Ok(());
+        }
+        let period = current_period();
+        let mut ledger = match self.ledgers.find_open(r.tenant_id, r.courier_id, &period).await? {
+            Some(l) => l,
+            None => CourierLedger::open(r.tenant_id, r.courier_id, period),
+        };
+        // Credit only. Nothing was collected at the door, so no COD debit.
+        ledger.credit_attempt_fee(fee_cents, r.external_ref);
+        self.ledgers.save(&ledger).await
+    }
+
     /// A vendor's goods are in the bag.
     ///
     /// `user_id` is the authenticated caller and the assignment must be
@@ -1241,6 +1331,8 @@ mod claim_authorization {
         async fn save(&self, _: &CourierLedger) -> anyhow::Result<()> { Ok(()) }
         async fn find_all_open(&self, _: &str) -> anyhow::Result<Vec<CourierLedger>> { Ok(vec![]) }
         async fn entry_exists_for_job(&self, _: Uuid, _: Uuid, _: Uuid) -> anyhow::Result<bool> { Ok(false) }
+        async fn entry_exists_for_job_kind(&self, _: Uuid, _: Uuid, _: crate::domain::entities::CourierEntryKind, _: Uuid)
+            -> anyhow::Result<bool> { Ok(false) }
     }
 
     fn courier() -> Courier {
@@ -1349,6 +1441,8 @@ mod payout_rules {
             Ok(self.0.lock().unwrap().clone())
         }
         async fn entry_exists_for_job(&self, _: Uuid, _: Uuid, _: Uuid) -> anyhow::Result<bool> { Ok(false) }
+        async fn entry_exists_for_job_kind(&self, _: Uuid, _: Uuid, _: crate::domain::entities::CourierEntryKind, _: Uuid)
+            -> anyhow::Result<bool> { Ok(false) }
     }
 
     struct NoCouriers;
@@ -1654,6 +1748,8 @@ mod position_lookup {
         async fn save(&self, _: &CourierLedger) -> anyhow::Result<()> { Ok(()) }
         async fn find_all_open(&self, _: &str) -> anyhow::Result<Vec<CourierLedger>> { Ok(vec![]) }
         async fn entry_exists_for_job(&self, _: Uuid, _: Uuid, _: Uuid) -> anyhow::Result<bool> { Ok(false) }
+        async fn entry_exists_for_job_kind(&self, _: Uuid, _: Uuid, _: crate::domain::entities::CourierEntryKind, _: Uuid)
+            -> anyhow::Result<bool> { Ok(false) }
     }
 
     #[derive(Default)]
@@ -1855,6 +1951,13 @@ mod milestone_authorization {
         async fn entry_exists_for_job(&self, _: Uuid, _: Uuid, _: Uuid) -> anyhow::Result<bool> {
             Ok(false)
         }
+        async fn entry_exists_for_job_kind(&self, _: Uuid, courier: Uuid,
+                kind: crate::domain::entities::CourierEntryKind, job: Uuid) -> anyhow::Result<bool> {
+            Ok(self.saved.lock().unwrap().iter()
+                .filter(|l| l.courier_id == courier)
+                .flat_map(|l| l.entries.iter())
+                .any(|e| e.kind == kind && e.external_ref == Some(job)))
+        }
     }
 
     /// Records which milestones reached the broker.
@@ -1863,6 +1966,8 @@ mod milestone_authorization {
         emitted: Mutex<Vec<&'static str>>,
         /// `(tenant, user, jurisdiction)` for each `driver.registered`.
         registered: Mutex<Vec<(Uuid, Uuid, String)>>,
+        /// Full `ExceptionResolved` payloads, for asserting the wire fields.
+        resolved: Mutex<Vec<CourierEvent>>,
     }
 
     #[async_trait::async_trait]
@@ -1874,6 +1979,10 @@ mod milestone_authorization {
                 CourierEvent::Collected { .. } => "collected",
                 CourierEvent::Delivered { .. } => "delivered",
                 CourierEvent::ExceptionRaised { .. } => "exception_raised",
+                CourierEvent::ExceptionResolved { .. } => {
+                    self.resolved.lock().unwrap().push(e.clone());
+                    "exception_resolved"
+                }
             });
             Ok(())
         }
@@ -1891,9 +2000,11 @@ mod milestone_authorization {
 
     /// Records what was written, and enforces the same uniqueness the database
     /// index does, so the offline-replay behaviour is testable without Postgres.
-    #[derive(Default)]
     struct MemExceptions {
         rows: Mutex<Vec<AssignmentException>>,
+        /// `resolve` writes the exception and the assignment together, as the
+        /// real repository does in one transaction.
+        assignments: Arc<Assignments>,
     }
 
     #[async_trait::async_trait]
@@ -1911,6 +2022,37 @@ mod milestone_authorization {
             Ok(self.rows.lock().unwrap().iter()
                 .filter(|e| e.tenant_id == tenant_id && e.resolved_at.is_none())
                 .cloned().collect())
+        }
+        async fn resolve(&self, tenant_id: Uuid, id: Uuid, resolution: ExceptionResolution,
+                         _: Option<&str>, by: Uuid) -> anyhow::Result<ResolveOutcome> {
+            let mut g = self.rows.lock().unwrap();
+            let Some(e) = g.iter_mut().find(|e| e.tenant_id == tenant_id && e.id == id) else {
+                return Ok(ResolveOutcome::NotFound);
+            };
+            let mut asg = self.assignments.rows.lock().unwrap();
+            let a = asg.iter_mut().find(|a| a.id == e.assignment_id).expect("fk");
+            let r = ResolvedException {
+                tenant_id, exception_id: id, assignment_id: a.id, courier_id: e.courier_id,
+                product: a.product.as_str().to_string(), external_ref: a.external_ref,
+                reason: e.reason.as_str().to_string(), attempt_fee_cents: a.attempt_fee_cents,
+            };
+            if e.resolved_at.is_some() {
+                return Ok(if e.resolution.as_deref() == Some(resolution.as_str()) {
+                    ResolveOutcome::Replayed(r)
+                } else {
+                    ResolveOutcome::Conflict { existing: e.resolution.clone().unwrap_or_default() }
+                });
+            }
+            if resolution == ExceptionResolution::Failed {
+                if a.status != AssignmentStatus::Claimed {
+                    return Ok(ResolveOutcome::AssignmentNotClaimed);
+                }
+                a.status = AssignmentStatus::Failed;
+            }
+            e.resolved_at = Some(chrono::Utc::now());
+            e.resolved_by = Some(by);
+            e.resolution = Some(resolution.as_str().to_string());
+            Ok(ResolveOutcome::Resolved(r))
         }
     }
 
@@ -1961,7 +2103,10 @@ mod milestone_authorization {
 
         let ledgers = Arc::new(RecordingLedgers::default());
         let events  = Arc::new(RecordingEvents::default());
-        let exceptions = Arc::new(MemExceptions::default());
+        let exceptions = Arc::new(MemExceptions {
+            rows: Mutex::default(),
+            assignments: assignments.clone(),
+        });
 
         let svc = DispatchService::new(
             Arc::new(Couriers { by_user: vec![(holder_user, holder), (other_user, other)] }),
@@ -2198,7 +2343,189 @@ mod milestone_authorization {
         assert_eq!(*f.events.emitted.lock().unwrap(), vec!["delivered"],
                    "the duplicate stops here rather than relying on the consumer to absorb it");
     }
+
+    // ---- Phase 2: ops resolves an exception --------------------------------
+
+    /// Raise one exception on the fixture's claimed job and return its id,
+    /// after declaring an attempt fee on the assignment.
+    async fn raised(f: &Fixture, attempt_fee_cents: i64) -> Uuid {
+        f.assignments.rows.lock().unwrap()[0].attempt_fee_cents = attempt_fee_cents;
+        assert!(f.svc.raise_exception(
+            TENANT, f.holder, f.assignment, ExceptionReason::CustomerUnreachable,
+            None, None, None, Uuid::new_v4(), None,
+        ).await.unwrap());
+        f.events.emitted.lock().unwrap().clear();
+        f.svc.open_exceptions(TENANT, 50).await.unwrap()[0].id
+    }
+
+    const OPS: Uuid = Uuid::from_u128(99);
+
+    /// `retry` is "try again", not "settle": the courier keeps the job and no
+    /// money moves. Only the exception leaves the queue.
+    #[tokio::test]
+    async fn retry_closes_the_exception_and_changes_nothing_else() {
+        let f = fixture();
+        let ex = raised(&f, 1_750).await;
+
+        let out = f.svc.resolve_exception(TENANT, ex, ExceptionResolution::Retry, None, OPS)
+            .await.unwrap();
+
+        assert!(matches!(out, ResolveOutcome::Resolved(_)));
+        assert_eq!(f.assignments.rows.lock().unwrap()[0].status, AssignmentStatus::Claimed);
+        assert!(f.ledgers.saved.lock().unwrap().is_empty(), "retry pays nothing, fee or not");
+        assert!(f.svc.open_exceptions(TENANT, 50).await.unwrap().is_empty());
+        assert_eq!(*f.events.emitted.lock().unwrap(), vec!["exception_resolved"]);
+    }
+
+    /// The fee is paid once however many times the call is replayed: a lost
+    /// response makes ops' client retry, and the second call must not pay.
+    #[tokio::test]
+    async fn failed_ends_the_assignment_and_pays_the_attempt_fee_once() {
+        let f = fixture();
+        let ex = raised(&f, 1_750).await;
+
+        for _ in 0..3 {
+            f.svc.resolve_exception(TENANT, ex, ExceptionResolution::Failed, None, OPS)
+                .await.unwrap();
+        }
+
+        assert_eq!(f.assignments.rows.lock().unwrap()[0].status, AssignmentStatus::Failed);
+        let saved = f.ledgers.saved.lock().unwrap();
+        assert_eq!(saved.len(), 1, "one ledger write across three calls");
+        assert_eq!(saved[0].courier_id, f.holder_courier);
+        assert_eq!(saved[0].entries.len(), 1);
+        assert_eq!(saved[0].entries[0].kind, CourierEntryKind::AttemptFee);
+        assert_eq!(saved[0].entries[0].amount_cents, 1_750);
+        assert_eq!(saved[0].balance_cents, 1_750,
+                   "no trip credit and no COD debit: nothing was delivered or collected");
+        assert_eq!(*f.events.emitted.lock().unwrap(), vec!["exception_resolved"],
+                   "a replay publishes nothing");
+    }
+
+    /// A product that declares no fee gets the same state change and event,
+    /// without a zero-value row in the courier's ledger.
+    #[tokio::test]
+    async fn a_zero_fee_writes_no_ledger_entry() {
+        let f = fixture();
+        let ex = raised(&f, 0).await;
+
+        f.svc.resolve_exception(TENANT, ex, ExceptionResolution::Failed, None, OPS)
+            .await.unwrap();
+
+        assert_eq!(f.assignments.rows.lock().unwrap()[0].status, AssignmentStatus::Failed);
+        assert!(f.ledgers.saved.lock().unwrap().is_empty());
+        assert_eq!(*f.events.emitted.lock().unwrap(), vec!["exception_resolved"]);
+    }
+
+    #[tokio::test]
+    async fn the_same_retry_twice_is_idempotent() {
+        let f = fixture();
+        let ex = raised(&f, 0).await;
+
+        let first = f.svc.resolve_exception(TENANT, ex, ExceptionResolution::Retry, None, OPS)
+            .await.unwrap();
+        let second = f.svc.resolve_exception(TENANT, ex, ExceptionResolution::Retry, None, OPS)
+            .await.unwrap();
+
+        assert!(matches!(first, ResolveOutcome::Resolved(_)));
+        assert!(matches!(second, ResolveOutcome::Replayed(_)));
+        assert_eq!(*f.events.emitted.lock().unwrap(), vec!["exception_resolved"]);
+    }
+
+    /// Once ops has ruled, a different ruling is refused rather than applied:
+    /// `retry` then `failed` would otherwise fail a job that has been re-run.
+    #[tokio::test]
+    async fn a_conflicting_resolution_is_refused() {
+        let f = fixture();
+        let ex = raised(&f, 1_750).await;
+        f.svc.resolve_exception(TENANT, ex, ExceptionResolution::Retry, None, OPS).await.unwrap();
+
+        let out = f.svc.resolve_exception(TENANT, ex, ExceptionResolution::Failed, None, OPS)
+            .await.unwrap();
+
+        assert!(matches!(out, ResolveOutcome::Conflict { ref existing } if existing == "retry"));
+        assert_eq!(f.assignments.rows.lock().unwrap()[0].status, AssignmentStatus::Claimed);
+        assert!(f.ledgers.saved.lock().unwrap().is_empty());
+        assert_eq!(f.events.emitted.lock().unwrap().len(), 1, "only the first ruling published");
+    }
+
+    /// A job the courier already finished (or never held) cannot be failed, and
+    /// refusing leaves the exception open so ops can still close it as `retry`.
+    #[tokio::test]
+    async fn failing_a_non_claimed_assignment_is_refused() {
+        for status in [AssignmentStatus::Completed, AssignmentStatus::Offered,
+                       AssignmentStatus::Failed, AssignmentStatus::Released] {
+            let f = fixture();
+            let ex = raised(&f, 1_750).await;
+            f.assignments.rows.lock().unwrap()[0].status = status;
+
+            let out = f.svc.resolve_exception(TENANT, ex, ExceptionResolution::Failed, None, OPS)
+                .await.unwrap();
+
+            assert!(matches!(out, ResolveOutcome::AssignmentNotClaimed), "{status:?}");
+            assert_eq!(f.assignments.rows.lock().unwrap()[0].status, status);
+            assert_eq!(f.svc.open_exceptions(TENANT, 50).await.unwrap().len(), 1);
+            assert!(f.ledgers.saved.lock().unwrap().is_empty());
+            assert!(f.events.emitted.lock().unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unknown_exception_is_not_found() {
+        let f = fixture();
+        let out = f.svc.resolve_exception(
+            TENANT, Uuid::new_v4(), ExceptionResolution::Failed, None, OPS).await.unwrap();
+        assert!(matches!(out, ResolveOutcome::NotFound));
+    }
+
+    /// The wire contract OmniDeliv consumes: every field, from the right place.
+    #[tokio::test]
+    async fn the_resolution_event_carries_the_agreed_fields() {
+        let f = fixture();
+        let ex = raised(&f, 1_750).await;
+        let (job, courier) = {
+            let rows = f.assignments.rows.lock().unwrap();
+            (rows[0].external_ref, rows[0].courier_id)
+        };
+
+        f.svc.resolve_exception(TENANT, ex, ExceptionResolution::Failed, None, OPS)
+            .await.unwrap();
+
+        let events = f.events.resolved.lock().unwrap();
+        match &events[0] {
+            CourierEvent::ExceptionResolved {
+                tenant_id, product, external_ref, courier_id, exception_id, assignment_id,
+                resolution, reason, attempt_fee_cents,
+            } => {
+                assert_eq!(*tenant_id, TENANT);
+                assert_eq!(product, "omnideliv");
+                assert_eq!(*external_ref, job);
+                assert_eq!(*courier_id, courier);
+                assert_eq!(*exception_id, ex);
+                assert_eq!(*assignment_id, f.assignment);
+                assert_eq!(resolution, "failed");
+                assert_eq!(reason, "customer_unreachable");
+                assert_eq!(*attempt_fee_cents, 1_750);
+            }
+            other => panic!("expected ExceptionResolved, got {other:?}"),
+        }
+    }
+
+    /// A retry reports a zero fee even when the assignment declares one: the
+    /// consumer must not read a fee into a ruling that paid nothing.
+    #[tokio::test]
+    async fn a_retry_event_reports_a_zero_fee() {
+        let f = fixture();
+        let ex = raised(&f, 1_750).await;
+        f.svc.resolve_exception(TENANT, ex, ExceptionResolution::Retry, None, OPS).await.unwrap();
+
+        let events = f.events.resolved.lock().unwrap();
+        assert!(matches!(&events[0], CourierEvent::ExceptionResolved {
+            resolution, attempt_fee_cents: 0, ..
+        } if resolution == "retry"));
+    }
 }
+
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Credit idempotency across a period boundary
@@ -2318,6 +2645,8 @@ mod credit_idempotency {
             Ok(self.all_entries.lock().unwrap().iter()
                 .any(|(t, c, _, r)| *t == tenant_id && *c == courier_id && *r == external_ref))
         }
+        async fn entry_exists_for_job_kind(&self, _: Uuid, _: Uuid, _: crate::domain::entities::CourierEntryKind, _: Uuid)
+            -> anyhow::Result<bool> { Ok(false) }
     }
 
     /// The delivery is credited once. Then the week rolls over — which is all
@@ -2484,6 +2813,8 @@ mod registration_compliance {
         async fn entry_exists_for_job(&self, _: Uuid, _: Uuid, _: Uuid) -> anyhow::Result<bool> {
             Ok(false)
         }
+        async fn entry_exists_for_job_kind(&self, _: Uuid, _: Uuid, _: crate::domain::entities::CourierEntryKind, _: Uuid)
+            -> anyhow::Result<bool> { Ok(false) }
     }
 
     fn svc_with(events: Arc<Events>, jurisdiction: &str) -> (DispatchService, Arc<Couriers>) {
@@ -2684,6 +3015,8 @@ mod availability {
         async fn save(&self, _: &CourierLedger) -> anyhow::Result<()> { Ok(()) }
         async fn find_all_open(&self, _: &str) -> anyhow::Result<Vec<CourierLedger>> { Ok(vec![]) }
         async fn entry_exists_for_job(&self, _: Uuid, _: Uuid, _: Uuid) -> anyhow::Result<bool> { Ok(false) }
+        async fn entry_exists_for_job_kind(&self, _: Uuid, _: Uuid, _: crate::domain::entities::CourierEntryKind, _: Uuid)
+            -> anyhow::Result<bool> { Ok(false) }
     }
 
     /// A freshly registered courier, exactly as `register` leaves them: offline.
@@ -3021,6 +3354,8 @@ mod losing_offers {
         async fn save(&self, _: &CourierLedger) -> anyhow::Result<()> { Ok(()) }
         async fn find_all_open(&self, _: &str) -> anyhow::Result<Vec<CourierLedger>> { Ok(vec![]) }
         async fn entry_exists_for_job(&self, _: Uuid, _: Uuid, _: Uuid) -> anyhow::Result<bool> { Ok(false) }
+        async fn entry_exists_for_job_kind(&self, _: Uuid, _: Uuid, _: crate::domain::entities::CourierEntryKind, _: Uuid)
+            -> anyhow::Result<bool> { Ok(false) }
     }
 
     /// One job fanned out to five couriers, exactly as `offer_to_nearest` does.
@@ -3245,6 +3580,8 @@ mod courier_admin {
         async fn save(&self, _: &CourierLedger) -> anyhow::Result<()> { Ok(()) }
         async fn find_all_open(&self, _: &str) -> anyhow::Result<Vec<CourierLedger>> { Ok(vec![]) }
         async fn entry_exists_for_job(&self, _: Uuid, _: Uuid, _: Uuid) -> anyhow::Result<bool> { Ok(false) }
+        async fn entry_exists_for_job_kind(&self, _: Uuid, _: Uuid, _: crate::domain::entities::CourierEntryKind, _: Uuid)
+            -> anyhow::Result<bool> { Ok(false) }
     }
 
     fn fixture() -> (DispatchService, Arc<Couriers>, Uuid) {

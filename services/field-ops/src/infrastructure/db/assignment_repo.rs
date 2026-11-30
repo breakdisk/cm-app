@@ -80,6 +80,7 @@ fn map_row(r: &sqlx::postgres::PgRow) -> anyhow::Result<CourierAssignment> {
         external_ref: r.get("external_ref"),
         trip_cents:   r.get("trip_cents"),
         cod_amount_cents: r.get("cod_amount_cents"),
+        attempt_fee_cents: r.get("attempt_fee_cents"),
             offer_card:       r.get("offer_card"),
         tip_cents:    r.get("tip_cents"),
         status: match status.as_str() {
@@ -88,6 +89,7 @@ fn map_row(r: &sqlx::postgres::PgRow) -> anyhow::Result<CourierAssignment> {
             "completed" => AssignmentStatus::Completed,
             "released"  => AssignmentStatus::Released,
             "expired"   => AssignmentStatus::Expired,
+            "failed"    => AssignmentStatus::Failed,
             other => anyhow::bail!("unknown assignment status in database: {other}"),
         },
         offered_at:   r.get("offered_at"),
@@ -106,9 +108,9 @@ impl AssignmentRepository for PgAssignmentRepository {
             INSERT INTO field_ops.courier_assignments (
                 id, tenant_id, courier_id, product, external_ref, trip_cents, tip_cents,
                 status, offered_at, claimed_at, completed_at, heartbeat_at, created_at,
-                cod_amount_cents, offer_card
+                cod_amount_cents, offer_card, attempt_fee_cents
             )
-            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
+            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
             ON CONFLICT (id) DO UPDATE SET
                 status       = EXCLUDED.status,
                 claimed_at   = EXCLUDED.claimed_at,
@@ -123,6 +125,7 @@ impl AssignmentRepository for PgAssignmentRepository {
         .bind(a.offered_at).bind(a.claimed_at).bind(a.completed_at)
         .bind(a.heartbeat_at).bind(a.created_at).bind(a.cod_amount_cents)
             .bind(&a.offer_card)
+        .bind(a.attempt_fee_cents)
         .execute(&self.pool)
         .await?;
         Ok(())
