@@ -1,0 +1,246 @@
+# logistics.api.cargomarket.net — the existing LogisticOS routing table, made
+# explicit.
+#
+# This is the same table the api-gateway binary uses when GATEWAY__ROUTES_FILE
+# is NOT set (RouteTable::logistics_default). A unit test asserts the two are
+# rule-for-rule identical, and tests/routing_golden.rs pins the behaviour, so
+# setting GATEWAY__ROUTES_FILE to this file changes nothing. Edit both together.
+#
+# Semantics (see services/api-gateway/src/proxy/routes.rs):
+#   * `upstream` is a NAME (the ServicesConfig field without `_url`); the URL
+#     still comes from the existing *_URL env/config. Unknown names fail boot.
+#   * Matching is raw `starts_with` — NOT segment-aware — exactly like the old
+#     if/else chain (/v1/ordersomething routes to order_intake). End a prefix
+#     with "/" when you need a boundary.
+#   * Order in this file does not matter. Rules with a `suffix` win first, then
+#     the longest prefix, then lexicographic order.
+#   * /v1/internal* and any path containing /internal/ are refused regardless.
+#   * `single_segment = true` (needs `suffix`): the text between prefix and
+#     suffix must be exactly one non-empty path segment.
+
+# --- Tier-prefixed (matched ahead of flat names by design; ADR-0009/0015) ---
+[[routes]]
+prefix = "/v1/field-ops"
+upstream = "field_ops"
+[[routes]]
+prefix = "/v1/omnideliv"
+upstream = "omnideliv"
+[[routes]]
+prefix = "/v1/promotions"
+upstream = "promotions"
+
+# --- Identity & Auth ---
+[[routes]]
+prefix = "/v1/auth"
+upstream = "identity"
+[[routes]]
+prefix = "/v1/users"
+upstream = "identity"
+[[routes]]
+prefix = "/v1/tenants"
+upstream = "identity"
+[[routes]]
+prefix = "/v1/api-keys"
+upstream = "identity"
+[[routes]]
+prefix = "/v1/audit-log"
+upstream = "identity"
+[[routes]]
+prefix = "/v1/push-tokens"
+upstream = "identity"
+[[routes]]
+prefix = "/v1/public"          # tenant branding before a session exists; also allowlisted in is_public
+upstream = "identity"
+
+# --- Order & Shipment Intake ---
+[[routes]]
+prefix = "/v1/shipments"
+upstream = "order_intake"
+[[routes]]
+prefix = "/v1/orders"
+upstream = "order_intake"
+[[routes]]
+prefix = "/v1/address"
+upstream = "order_intake"
+[[routes]]
+prefix = "/v1/accessorials"
+upstream = "order_intake"
+
+# --- Dispatch & Routing ---
+[[routes]]
+prefix = "/v1/routes"
+upstream = "dispatch"
+[[routes]]
+prefix = "/v1/queue"
+upstream = "dispatch"
+[[routes]]
+prefix = "/v1/assignments"
+upstream = "dispatch"
+[[routes]]
+prefix = "/v1/offers"
+upstream = "dispatch"
+[[routes]]
+prefix = "/v1/home-reservations"
+upstream = "dispatch"
+[[routes]]
+prefix = "/v1/home-moves"
+upstream = "dispatch"
+
+# The one dispatch route under driver-ops' /v1/drivers: POST /v1/drivers/<id>/cancel-assignment
+[[routes]]
+prefix = "/v1/drivers/"
+suffix = "/cancel-assignment"
+single_segment = true
+upstream = "dispatch"
+
+# --- Driver Operations ---
+[[routes]]
+prefix = "/v1/drivers"
+upstream = "driver_ops"
+[[routes]]
+prefix = "/v1/tasks"
+upstream = "driver_ops"
+[[routes]]
+prefix = "/v1/location"
+upstream = "driver_ops"
+
+# --- Delivery Experience ---
+[[routes]]
+prefix = "/v1/tracking"
+upstream = "delivery_experience"
+[[routes]]
+prefix = "/v1/delivery"
+upstream = "delivery_experience"
+
+# --- Fleet ---
+[[routes]]
+prefix = "/v1/fleet"
+upstream = "fleet"
+[[routes]]
+prefix = "/v1/vehicles"
+upstream = "fleet"
+
+# --- Hub Operations ---
+[[routes]]
+prefix = "/v1/hubs"
+upstream = "hub_ops"
+[[routes]]
+prefix = "/v1/consolidation"
+upstream = "hub_ops"
+[[routes]]
+prefix = "/v1/containers"
+upstream = "hub_ops"
+[[routes]]
+prefix = "/v1/pallets"
+upstream = "hub_ops"
+[[routes]]
+prefix = "/v1/hub-transfer"
+upstream = "hub_ops"
+
+# --- Carrier & Marketplace ---
+[[routes]]
+prefix = "/v1/carriers"
+upstream = "carrier"
+[[routes]]
+prefix = "/v1/marketplace"
+upstream = "carrier"
+
+# --- Proof of Delivery / Pickup ---
+[[routes]]
+prefix = "/v1/pod"
+upstream = "pod"
+[[routes]]
+prefix = "/v1/pops"
+upstream = "pod"
+[[routes]]
+prefix = "/v1/otps"
+upstream = "pod"
+
+# --- Payments & Billing ---
+[[routes]]
+prefix = "/v1/payments"
+upstream = "payments"
+[[routes]]
+prefix = "/v1/invoices"
+upstream = "payments"
+[[routes]]
+prefix = "/v1/wallet"
+upstream = "payments"
+[[routes]]
+prefix = "/v1/cod"
+upstream = "payments"
+[[routes]]
+prefix = "/v1/subscriptions"
+upstream = "payments"
+
+# --- Analytics ---
+[[routes]]
+prefix = "/v1/analytics"
+upstream = "analytics"
+
+# --- Marketing ---
+[[routes]]
+prefix = "/v1/campaigns"
+upstream = "marketing"
+[[routes]]
+prefix = "/v1/journeys"
+upstream = "marketing"
+
+# --- Customer sub-resources owned by other services; must beat /v1/customers -> cdp ---
+[[routes]]
+prefix = "/v1/customers/"
+suffix = "/sends"              # engagement owns send history
+upstream = "engagement"
+[[routes]]
+prefix = "/v1/customers/"
+suffix = "/invoices"           # payments owns billing history
+upstream = "payments"
+
+# --- CDP ---
+[[routes]]
+prefix = "/v1/customers"
+upstream = "cdp"
+[[routes]]
+prefix = "/v1/segments"
+upstream = "cdp"
+[[routes]]
+prefix = "/v1/profiles"
+upstream = "cdp"
+
+# --- Engagement ---
+[[routes]]
+prefix = "/v1/notifications"
+upstream = "engagement"
+[[routes]]
+prefix = "/v1/engagement"
+upstream = "engagement"
+[[routes]]
+prefix = "/v1/templates"
+upstream = "engagement"
+
+# --- AI layer (incl. the remote MCP transport at /mcp, ADR-0004) ---
+[[routes]]
+prefix = "/v1/ai"
+upstream = "ai_layer"
+[[routes]]
+prefix = "/v1/agents"
+upstream = "ai_layer"
+[[routes]]
+prefix = "/mcp"
+upstream = "ai_layer"
+
+# --- Business logic ---
+[[routes]]
+prefix = "/v1/rules"
+upstream = "business_logic"
+
+# --- Optional upstreams (404 when their *_URL is not configured) ---
+[[routes]]
+prefix = "/api/v1/compliance"
+upstream = "compliance"
+[[routes]]
+prefix = "/v1/webhooks"
+upstream = "webhooks"
+[[routes]]
+prefix = "/v1/connectors"
+upstream = "connectors"

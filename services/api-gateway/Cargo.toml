@@ -29,6 +29,7 @@ prost.workspace      = true
 sqlx.workspace       = true
 redis.workspace      = true
 serde.workspace      = true
+toml                 = "0.8"
 serde_json.workspace = true
 thiserror.workspace  = true
 anyhow.workspace     = true

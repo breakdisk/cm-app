@@ -7,7 +7,10 @@
 //! `/v1/customers/<x>/sends` suffix rules; the `cancel-assignment` shape).
 //! If this test needs editing, production routing has changed.
 
-use logisticos_api_gateway::{config::ServicesConfig, proxy::ProxyClient};
+use logisticos_api_gateway::{
+    config::{GatewayConfig, ServicesConfig},
+    proxy::ProxyClient,
+};
 
 const REQUIRED: [&str; 16] = [
     "identity", "cdp", "engagement", "order_intake", "dispatch", "driver_ops",
@@ -34,10 +37,8 @@ fn resolve(path: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-#[test]
-fn every_branch_of_the_default_table_is_pinned() {
-    #[rustfmt::skip]
-    let golden: &[(&str, Option<&str>)] = &[
+#[rustfmt::skip]
+const GOLDEN: &[(&str, Option<&str>)] = &[
         // internal guard (before everything)
         ("/v1/internal/x", None),
         ("/v1/internalfoo", None),
@@ -145,10 +146,40 @@ fn every_branch_of_the_default_table_is_pinned() {
         ("/health", None),
         ("/api/v1/other", None),
         ("v1/users", None),
-    ];
-    for (path, want) in golden {
+];
+
+#[test]
+fn every_branch_of_the_default_table_is_pinned() {
+    for (path, want) in GOLDEN {
         assert_eq!(resolve(path).as_deref(), *want, "{path}");
     }
+}
+
+/// `infra/gateways/logistics.routes.toml` must be behaviourally identical to
+/// having no routes file at all.
+#[test]
+fn the_logistics_routes_file_reproduces_the_golden_table() {
+    let file = format!("{}/../../infra/gateways/logistics.routes.toml", env!("CARGO_MANIFEST_DIR"));
+    let routes = GatewayConfig { routes_file: Some(file) }.load_routes().expect("loads");
+    let p = ProxyClient::with_routes(services(&[&REQUIRED, &OPTIONAL]), routes);
+    for (path, want) in GOLDEN {
+        assert_eq!(p.resolve_upstream(path), *want, "{path}");
+    }
+}
+
+#[test]
+fn no_routes_file_means_the_built_in_table() {
+    for gw in [GatewayConfig::default(), GatewayConfig { routes_file: Some("  ".into()) }] {
+        let p = ProxyClient::with_routes(services(&[&REQUIRED, &OPTIONAL]), gw.load_routes().unwrap());
+        for (path, want) in GOLDEN {
+            assert_eq!(p.resolve_upstream(path), *want, "{path}");
+        }
+    }
+}
+
+#[test]
+fn a_missing_or_invalid_routes_file_fails_boot() {
+    assert!(GatewayConfig { routes_file: Some("/nonexistent/routes.toml".into()) }.load_routes().is_err());
 }
 
 #[test]
