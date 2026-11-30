@@ -501,7 +501,6 @@ mod capture_on_acceptance {
         }
         async fn find_awaiting_courier(&self) -> anyhow::Result<Vec<Order>> { Ok(vec![]) }
         async fn mark_escalated(&self, _: Uuid, _: Uuid) -> anyhow::Result<bool> { Ok(false) }
-        async fn clear_escalated(&self, _: Uuid, _: Uuid) -> anyhow::Result<bool> { Ok(false) }
         async fn list_escalated(&self, _: Uuid) -> anyhow::Result<Vec<crate::domain::repositories::EscalatedOrder>> { Ok(vec![]) }
         async fn list_summaries_for_customer(&self, _t: Uuid, _c: Uuid, _l: i64)
             -> anyhow::Result<Vec<crate::domain::repositories::OrderSummary>> { Ok(vec![]) }

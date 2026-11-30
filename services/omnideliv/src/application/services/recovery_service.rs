@@ -146,14 +146,13 @@ pub enum ReofferError {
 pub struct ReofferOutcome {
     pub offered_to: usize,
     pub radius_km:  f64,
-    /// Whether `escalated_at` was cleared. Not when nobody was reached: the
-    /// order stays in the ops queue rather than silently re-escalating.
-    pub cleared:    bool,
 }
 
-/// Ops re-offer: offer the order again at `radius_km`, record it on the
-/// timeline, and clear `escalated_at` so the ladder can escalate it again if
-/// nobody takes it.
+/// Ops re-offer: offer the order again at `radius_km` and record it on the
+/// timeline. `escalated_at` is deliberately left set: `decide()` keys on
+/// `placed_at`, so clearing it would make the very next sweep tick re-alert
+/// before any courier could reasonably accept. The order stays in the ops queue
+/// until it leaves `placed`/`awaiting_courier` (claimed or cancelled).
 pub async fn reoffer_order(
     orders:    &dyn OrderRepository,
     telemetry: &dyn TelemetryRepository,
@@ -198,14 +197,7 @@ pub async fn reoffer_order(
         tracing::error!(err = %err, order_id = %order_id, "ops re-offer telemetry failed");
     }
 
-    let cleared = if ids.is_empty() {
-        false
-    } else {
-        orders.clear_escalated(tenant_id, order_id).await
-            .map_err(ReofferError::Upstream)?
-    };
-
-    Ok(ReofferOutcome { offered_to: ids.len(), radius_km, cleared })
+    Ok(ReofferOutcome { offered_to: ids.len(), radius_km })
 }
 
 impl RecoveryService {
@@ -552,13 +544,6 @@ mod sweep_tests {
                 _ => Ok(false),
             }
         }
-        async fn clear_escalated(&self, tenant: Uuid, id: Uuid) -> anyhow::Result<bool> {
-            let mut list = self.0.lock().unwrap();
-            match list.iter_mut().find(|o| o.id == id && o.tenant_id == tenant) {
-                Some(o) if o.escalated_at.is_some() => { o.escalated_at = None; Ok(true) }
-                _ => Ok(false),
-            }
-        }
         async fn list_escalated(&self, _: Uuid)
             -> anyhow::Result<Vec<crate::domain::repositories::EscalatedOrder>> { Ok(vec![]) }
     }
@@ -865,7 +850,7 @@ mod sweep_tests {
     }
 
     #[tokio::test]
-    async fn reoffer_uses_the_clamped_radius_and_clears_the_stamp() {
+    async fn reoffer_uses_the_clamped_radius_and_leaves_the_stamp() {
         let mut o = escalating_order();
         o.escalated_at = Some(Utc::now());
         let (id, tenant) = (o.id, o.tenant_id);
@@ -874,9 +859,10 @@ mod sweep_tests {
 
         let out = reoffer(&orders, &telemetry, &dispatch, tenant, id, Some(500.0)).await.unwrap();
 
-        assert_eq!(out, ReofferOutcome { offered_to: 1, radius_km: 30.0, cleared: true });
+        assert_eq!(out, ReofferOutcome { offered_to: 1, radius_km: 30.0 });
         assert_eq!(dispatch.calls.lock().unwrap()[0].3, 30.0);
-        assert!(orders.get(id).escalated_at.is_none());
+        assert!(orders.get(id).escalated_at.is_some(),
+                "a re-offer must not clear the stamp: the order stays in the queue");
         assert!(telemetry.0.lock().unwrap().iter().any(|e| e == event_type::COURIER_REOFFERED));
 
         let out = reoffer(&orders, &telemetry, &dispatch, tenant, id, None).await.unwrap();
@@ -946,7 +932,26 @@ mod sweep_tests {
         let out = reoffer_order(&orders, &telemetry, &Nobody, tenant, id, None, None).await.unwrap();
 
         assert_eq!(out.offered_to, 0);
-        assert!(!out.cleared);
+        assert!(orders.get(id).escalated_at.is_some());
+    }
+
+    /// The point of not clearing: the sweep right after an ops re-offer must
+    /// not re-alert, because `decide()` keys on `placed_at` and would
+    /// otherwise put the order straight back on the next tick.
+    #[tokio::test]
+    async fn a_sweep_after_a_reoffer_does_not_re_alert() {
+        let o = escalating_order();
+        let (id, tenant) = (o.id, o.tenant_id);
+        let orders = Arc::new(Orders::seeded(vec![o]));
+        let telemetry = Arc::new(Telemetry::default());
+        let dispatch = Arc::new(Dispatch::default());
+        let svc = service_over(orders.clone(), telemetry.clone(), dispatch.clone());
+
+        assert_eq!(svc.sweep().await.unwrap(), 1);
+        reoffer(&orders, &telemetry, &dispatch, tenant, id, None).await.unwrap();
+        assert_eq!(svc.sweep().await.unwrap(), 0, "no re-alert after the re-offer");
+
+        assert_eq!(escalation_rows(&telemetry), 1);
         assert!(orders.get(id).escalated_at.is_some());
     }
 }

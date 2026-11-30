@@ -52,7 +52,7 @@ async fn an_awaiting_order(pool: &sqlx::PgPool, repo: &PgOrderRepository, tenant
 }
 
 #[tokio::test]
-async fn the_stamp_is_applied_once_and_can_be_cleared() {
+async fn the_stamp_is_applied_once_and_survives_saves() {
     let Some(url) = database_url() else { return };
     let pool = connect(&url).await;
     let repo = PgOrderRepository::new(pool.clone());
@@ -81,17 +81,10 @@ async fn the_stamp_is_applied_once_and_can_be_cleared() {
         Some(first),
         "saving a stale copy must not clear the stamp"
     );
-
-    assert!(repo.clear_escalated(tenant, order.id).await.unwrap());
-    assert!(!repo.clear_escalated(tenant, order.id).await.unwrap(), "nothing left to clear");
-    assert!(repo.find_by_id(tenant, order.id).await.unwrap().unwrap().escalated_at.is_none());
-
-    assert!(repo.mark_escalated(tenant, order.id).await.unwrap(),
-            "after a clear the ladder may escalate it again");
 }
 
 #[tokio::test]
-async fn stamp_and_clear_are_tenant_scoped() {
+async fn the_stamp_is_tenant_scoped() {
     let Some(url) = database_url() else { return };
     let pool = connect(&url).await;
     let repo = PgOrderRepository::new(pool.clone());
@@ -101,7 +94,6 @@ async fn stamp_and_clear_are_tenant_scoped() {
 
     assert!(!repo.mark_escalated(other, order.id).await.unwrap());
     assert!(repo.mark_escalated(tenant, order.id).await.unwrap());
-    assert!(!repo.clear_escalated(other, order.id).await.unwrap());
     assert!(repo.find_by_id(tenant, order.id).await.unwrap().unwrap().escalated_at.is_some());
 }
 
@@ -150,5 +142,17 @@ async fn the_queue_lists_only_this_tenants_escalated_waiting_orders_oldest_first
     assert_eq!(ids, vec![older.id, newer.id], "oldest first; no other tenant, no claimed order");
     assert!(!ids.contains(&unescalated.id));
     assert_eq!(queue[0].payment_method, "cod");
+    assert!(queue[0].last_reoffered_at.is_none());
+
+    sqlx::query(
+        "INSERT INTO omnideliv.order_telemetry_logs
+             (id, order_id, tenant_id, event_type, server_timestamp, payload)
+         VALUES ($1, $2, $3, 'courier.reoffered', NOW(), '{}')",
+    )
+    .bind(Uuid::new_v4()).bind(older.id).bind(tenant)
+    .execute(&pool).await.unwrap();
+    let queue = repo.list_escalated(tenant).await.unwrap();
+    assert!(queue[0].last_reoffered_at.is_some(), "a re-offer is visible to ops");
+    assert!(queue[1].last_reoffered_at.is_none());
     assert_eq!(queue[0].grand_total_cents, older.grand_total_cents);
 }

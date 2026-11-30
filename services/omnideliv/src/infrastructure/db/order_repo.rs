@@ -278,17 +278,6 @@ impl OrderRepository for PgOrderRepository {
         Ok(res.rows_affected() == 1)
     }
 
-    async fn clear_escalated(&self, tenant_id: Uuid, id: Uuid) -> anyhow::Result<bool> {
-        let res = sqlx::query(
-            "UPDATE omnideliv.orders
-                SET escalated_at = NULL
-              WHERE id = $1 AND tenant_id = $2 AND escalated_at IS NOT NULL",
-        )
-        .bind(id).bind(tenant_id)
-        .execute(&self.pool).await?;
-        Ok(res.rows_affected() == 1)
-    }
-
     async fn list_escalated(&self, tenant_id: Uuid)
         -> anyhow::Result<Vec<crate::domain::repositories::EscalatedOrder>>
     {
@@ -302,7 +291,11 @@ impl OrderRepository for PgOrderRepository {
                    o.grand_total_cents AS grand_total_cents,
                    o.delivery_lat AS delivery_lat, o.delivery_lng AS delivery_lng,
                    COUNT(l.id) AS stops_total,
-                   COALESCE(STRING_AGG(DISTINCT v.name, ', '), '') AS vendor_names
+                   COALESCE(STRING_AGG(DISTINCT v.name, ', '), '') AS vendor_names,
+                   (SELECT MAX(t.server_timestamp)
+                      FROM omnideliv.order_telemetry_logs t
+                     WHERE t.order_id = o.id AND t.tenant_id = o.tenant_id
+                       AND t.event_type = 'courier.reoffered') AS last_reoffered_at
               FROM omnideliv.orders o
               LEFT JOIN omnideliv.order_vendor_legs l ON l.order_id = o.id
               LEFT JOIN omnideliv.vendors          v ON v.id       = l.vendor_id
@@ -329,6 +322,7 @@ impl OrderRepository for PgOrderRepository {
             delivery_lng:      r.get("delivery_lng"),
             stops_total:       r.get("stops_total"),
             vendor_names:      r.get("vendor_names"),
+            last_reoffered_at: r.get("last_reoffered_at"),
         }).collect())
     }
 

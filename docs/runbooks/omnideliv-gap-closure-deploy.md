@@ -90,7 +90,7 @@ Responses:
 
 | Status | Meaning |
 |---|---|
-| `200` `{offered_to, radius_km, cleared}` | Offered. `cleared: true` means the order left the queue. `offered_to: 0` means nobody was in range: the order **stays** in the queue, so widen the radius or cancel. |
+| `200` `{offered_to, radius_km}` | Offered. `offered_to: 0` means nobody was in range, so widen the radius or cancel. Either way the order **stays** in the queue until a courier claims it or it is cancelled. |
 | `404` | Unknown id, or the order belongs to another tenant. |
 | `409` | The order is not awaiting a courier (already claimed, delivered or cancelled), is an unpaid online order, or has no delivery point. |
 | `502` | field-ops (dispatch) was unreachable. Retry. |
@@ -98,9 +98,10 @@ Responses:
 The token must carry the vendors-manage permission, the same gate as
 `/v1/omnideliv/admin/vendors`.
 
-After a successful re-offer, `escalated_at` is cleared. If nobody claims the
-order the sweep escalates it again, once, on its next 60 s tick (the order is
-already past the retry window), and it returns to the queue.
+A re-offer does not clear `escalated_at` and does not re-alert: the order stays
+in the queue until a courier claims it or it is cancelled. The queue's
+`last_reoffered_at` shows when the latest re-offer happened; if it is old and
+the order is still there, re-offer wider or cancel.
 
 ### 3b. Cancel
 

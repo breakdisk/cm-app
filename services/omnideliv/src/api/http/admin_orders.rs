@@ -43,6 +43,7 @@ pub struct EscalatedRow {
     pub vendor_names:      String,
     pub delivery_lat:      Option<f64>,
     pub delivery_lng:      Option<f64>,
+    pub last_reoffered_at: Option<String>,
 }
 
 async fn list_escalated(
@@ -71,6 +72,7 @@ async fn list_escalated(
         vendor_names:      r.vendor_names,
         delivery_lat:      r.delivery_lat,
         delivery_lng:      r.delivery_lng,
+        last_reoffered_at: r.last_reoffered_at.map(|t| t.to_rfc3339()),
     }).collect()))
 }
 
@@ -84,8 +86,6 @@ pub struct ReofferBody {
 pub struct ReofferResponse {
     pub offered_to: usize,
     pub radius_km:  f64,
-    /// False when nobody was reached: the order stays in the queue.
-    pub cleared:    bool,
 }
 
 async fn reoffer(
@@ -114,7 +114,7 @@ async fn reoffer(
         claims.tenant_id, id, Some(claims.user_id), radius,
     ).await {
         Ok(o) => Ok(Json(ReofferResponse {
-            offered_to: o.offered_to, radius_km: o.radius_km, cleared: o.cleared,
+            offered_to: o.offered_to, radius_km: o.radius_km,
         })),
         Err(ReofferError::NotFound) => Err(err(StatusCode::NOT_FOUND, "order not found")),
         Err(ReofferError::NotAwaitingCourier) =>

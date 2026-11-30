@@ -320,10 +320,6 @@ pub trait OrderRepository: Send + Sync {
     /// `VendorLegRepository::mark_escalated`.
     async fn mark_escalated(&self, tenant_id: Uuid, id: Uuid) -> anyhow::Result<bool>;
 
-    /// Clear `escalated_at` so the ladder may escalate the order again. Returns
-    /// whether a row was cleared.
-    async fn clear_escalated(&self, tenant_id: Uuid, id: Uuid) -> anyhow::Result<bool>;
-
     /// The ops queue: this tenant's escalated orders that are still waiting for
     /// a courier, oldest first. Tenant-scoped like every other read here.
     async fn list_escalated(&self, tenant_id: Uuid) -> anyhow::Result<Vec<EscalatedOrder>>;
@@ -343,6 +339,8 @@ pub struct EscalatedOrder {
     pub delivery_lng:      Option<f64>,
     pub stops_total:       i64,
     pub vendor_names:      String,
+    /// Latest ops/sweep re-offer on the timeline, so ops can see one happened.
+    pub last_reoffered_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 /// The outcome of asking a leg to move.
