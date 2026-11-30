@@ -208,6 +208,7 @@ pub async fn run() -> anyhow::Result<()> {
         checkout,
         orders: orders.clone(),
         telemetry: telemetry.clone(),
+        dispatch: field_ops.clone(),
         ledgers: ledgers.clone(),
         order_events: order_events.clone(),
         jwt,

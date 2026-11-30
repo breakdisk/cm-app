@@ -309,6 +309,40 @@ pub trait OrderRepository: Send + Sync {
         customer_id: Uuid,
         limit:       i64,
     ) -> anyhow::Result<Vec<OrderSummary>>;
+
+    /// Stamp `escalated_at = NOW()` iff it is not already set and the order is
+    /// still awaiting a courier. Returns whether this call did the stamping --
+    /// `false` means someone already had (or the order moved on), which the
+    /// sweep treats as "already handled", not as an error.
+    ///
+    /// A dedicated statement rather than part of `save`: the sweep loads an
+    /// order, may take a while, and `save` is last-write-wins. Mirrors
+    /// `VendorLegRepository::mark_escalated`.
+    async fn mark_escalated(&self, tenant_id: Uuid, id: Uuid) -> anyhow::Result<bool>;
+
+    /// Clear `escalated_at` so the ladder may escalate the order again. Returns
+    /// whether a row was cleared.
+    async fn clear_escalated(&self, tenant_id: Uuid, id: Uuid) -> anyhow::Result<bool>;
+
+    /// The ops queue: this tenant's escalated orders that are still waiting for
+    /// a courier, oldest first. Tenant-scoped like every other read here.
+    async fn list_escalated(&self, tenant_id: Uuid) -> anyhow::Result<Vec<EscalatedOrder>>;
+}
+
+/// One row of the ops escalation queue. Query-shaped, like `OrderSummary`.
+#[derive(Debug, Clone)]
+pub struct EscalatedOrder {
+    pub id:                Uuid,
+    pub placed_at:         chrono::DateTime<chrono::Utc>,
+    pub escalated_at:      chrono::DateTime<chrono::Utc>,
+    pub status:            String,
+    pub payment_method:    String,
+    pub payment_status:    String,
+    pub grand_total_cents: i64,
+    pub delivery_lat:      Option<f64>,
+    pub delivery_lng:      Option<f64>,
+    pub stops_total:       i64,
+    pub vendor_names:      String,
 }
 
 /// The outcome of asking a leg to move.

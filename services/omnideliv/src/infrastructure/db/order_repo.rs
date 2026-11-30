@@ -194,6 +194,7 @@ impl OrderRepository for PgOrderRepository {
                 payment_authorized_at: r.get("payment_authorized_at"),
                 pending_offer_card:    r.get("pending_offer_card"),
                 payment_checkout_url:  r.get("payment_checkout_url"),
+                escalated_at:          r.get("escalated_at"),
             });
         }
         Ok(out)
@@ -259,6 +260,76 @@ impl OrderRepository for PgOrderRepository {
                 delivered_at:      r.get("delivered_at"),
             })
             .collect())
+    }
+
+    async fn mark_escalated(&self, tenant_id: Uuid, id: Uuid) -> anyhow::Result<bool> {
+        // `escalated_at IS NULL` makes this the once-only gate; the status
+        // guard keeps a stamp from landing on an order that was claimed
+        // between the sweep's read and this write.
+        let res = sqlx::query(
+            "UPDATE omnideliv.orders
+                SET escalated_at = NOW()
+              WHERE id = $1 AND tenant_id = $2
+                AND escalated_at IS NULL
+                AND status IN ('placed', 'awaiting_courier')",
+        )
+        .bind(id).bind(tenant_id)
+        .execute(&self.pool).await?;
+        Ok(res.rows_affected() == 1)
+    }
+
+    async fn clear_escalated(&self, tenant_id: Uuid, id: Uuid) -> anyhow::Result<bool> {
+        let res = sqlx::query(
+            "UPDATE omnideliv.orders
+                SET escalated_at = NULL
+              WHERE id = $1 AND tenant_id = $2 AND escalated_at IS NOT NULL",
+        )
+        .bind(id).bind(tenant_id)
+        .execute(&self.pool).await?;
+        Ok(res.rows_affected() == 1)
+    }
+
+    async fn list_escalated(&self, tenant_id: Uuid)
+        -> anyhow::Result<Vec<crate::domain::repositories::EscalatedOrder>>
+    {
+        // Qualified columns and LEFT JOINs for the same reasons as
+        // `list_summaries_for_customer`. Bounded: a queue a human reads.
+        let rows = sqlx::query(
+            r#"
+            SELECT o.id AS id, o.placed_at AS placed_at, o.escalated_at AS escalated_at,
+                   o.status AS status, o.payment_method AS payment_method,
+                   o.payment_status AS payment_status,
+                   o.grand_total_cents AS grand_total_cents,
+                   o.delivery_lat AS delivery_lat, o.delivery_lng AS delivery_lng,
+                   COUNT(l.id) AS stops_total,
+                   COALESCE(STRING_AGG(DISTINCT v.name, ', '), '') AS vendor_names
+              FROM omnideliv.orders o
+              LEFT JOIN omnideliv.order_vendor_legs l ON l.order_id = o.id
+              LEFT JOIN omnideliv.vendors          v ON v.id       = l.vendor_id
+             WHERE o.tenant_id = $1
+               AND o.escalated_at IS NOT NULL
+               AND o.status IN ('placed', 'awaiting_courier')
+             GROUP BY o.id
+             ORDER BY o.placed_at ASC
+             LIMIT 200
+            "#,
+        )
+        .bind(tenant_id)
+        .fetch_all(&self.pool).await?;
+
+        Ok(rows.iter().map(|r| crate::domain::repositories::EscalatedOrder {
+            id:                r.get("id"),
+            placed_at:         r.get("placed_at"),
+            escalated_at:      r.get("escalated_at"),
+            status:            r.get("status"),
+            payment_method:    r.get("payment_method"),
+            payment_status:    r.get("payment_status"),
+            grand_total_cents: r.get("grand_total_cents"),
+            delivery_lat:      r.get("delivery_lat"),
+            delivery_lng:      r.get("delivery_lng"),
+            stops_total:       r.get("stops_total"),
+            vendor_names:      r.get("vendor_names"),
+        }).collect())
     }
 
     async fn find_by_id(&self, tenant_id: Uuid, id: Uuid) -> anyhow::Result<Option<Order>> {
@@ -330,6 +401,7 @@ impl OrderRepository for PgOrderRepository {
             payment_authorized_at: r.get("payment_authorized_at"),
             pending_offer_card:    r.get("pending_offer_card"),
             payment_checkout_url:  r.get("payment_checkout_url"),
+            escalated_at:          r.get("escalated_at"),
         }))
     }
 }

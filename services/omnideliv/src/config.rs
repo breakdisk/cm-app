@@ -85,16 +85,6 @@ pub struct Config {
     #[serde(default = "default_table_scan_base_url")]
     pub table_scan_base_url: String,
 
-    /// See the KNOWN LIMITATION in bootstrap: the mesh tool box is built once
-    /// at startup, so these stand in for per-run request context until it is
-    /// built per run.
-    #[serde(default)]
-    pub default_tenant_id: uuid::Uuid,
-    #[serde(default = "default_lat")]
-    pub default_lat: f64,
-    #[serde(default = "default_lng")]
-    pub default_lng: f64,
-
     /// field-ops, the platform tier that owns couriers. Checkout offers every
     /// placed order to it.
     #[serde(default = "default_field_ops_url")]
@@ -172,9 +162,6 @@ fn default_payment_return_url_base() -> String {
     "https://app.omnideliv.example/payment/return".to_string()
 }
 fn default_online_no_courier_timeout_mins() -> i64 { 30 }
-
-fn default_lat() -> f64 { 14.5995 }
-fn default_lng() -> f64 { 120.9842 }
 
 fn default_mesh_deadline_secs() -> u64 { 45 }
 fn default_claude_model() -> String { "claude-opus-4-6".to_string() }
