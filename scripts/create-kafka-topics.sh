@@ -206,6 +206,7 @@ create_topic "logisticos.engagement.campaign.clicked"
 create_topic "logisticos.payments.intent.authorized"
 create_topic "logisticos.payments.intent.captured"
 create_topic "logisticos.payments.intent.failed"
+create_topic "logisticos.payments.intent.voided"
 
 # SaaS subscription lifecycle. Consumed by engagement for renewal and
 # dunning notices -- a renewal nobody is told about is a lapse.
