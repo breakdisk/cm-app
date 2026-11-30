@@ -61,7 +61,8 @@ fun MoveBottomBar(navController: NavController) {
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         MOVE_TABS.forEach { tab ->
-            val selected = current == tab.route
+            // The wallet a closed stop lands on is the Wallet tab with a way home.
+            val selected = current == tab.route || (tab.route == "earnings" && current == "wallet_closed")
             val shape = RoundedCornerShape(16.dp)
             Column(
                 modifier = Modifier

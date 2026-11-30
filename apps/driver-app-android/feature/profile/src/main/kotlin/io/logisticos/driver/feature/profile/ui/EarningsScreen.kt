@@ -41,13 +41,20 @@ private fun dayLabel(iso: String?): String {
  * on Cash — they never see payout figures.
  *
  * @param onBack null where this is a bottom tab (no back affordance).
+ * @param onBackToBoard set when the driver lands here straight after closing a
+ *   stop (the design's end of the job): a "stop closed" banner and a pinned
+ *   BACK TO THE BOARD action. Null when opened as a tab.
  */
 @Composable
 fun EarningsScreen(
     onBack: (() -> Unit)?,
+    onBackToBoard: (() -> Unit)? = null,
     viewModel: EarningsViewModel = hiltViewModel(),
 ) {
     val state by viewModel.uiState.collectAsState()
+    // Arriving from a closed stop: the payout for it may land a moment after
+    // the POD does, so read the wallet fresh rather than from the tab's cache.
+    LaunchedEffect(onBackToBoard != null) { if (onBackToBoard != null) viewModel.refresh() }
     val c = LocalMoveColors.current
     val tabs = if (state.isGigWorker) listOf("Earnings", "Cash") else listOf("Cash")
     var tabIndex by remember { mutableIntStateOf(0) }
@@ -68,11 +75,11 @@ fun EarningsScreen(
         )
 
         when {
-            state.isLoading -> Box(Modifier.fillMaxWidth().padding(top = 48.dp), contentAlignment = Alignment.Center) {
+            state.isLoading -> Box(Modifier.fillMaxWidth().weight(1f).padding(top = 48.dp), contentAlignment = Alignment.TopCenter) {
                 CircularProgressIndicator(color = c.accent, strokeWidth = 2.dp)
             }
             state.error != null -> Column(
-                modifier = Modifier.padding(16.dp),
+                modifier = Modifier.weight(1f).padding(16.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 MoveNotice(title = "Couldn't load your wallet", body = state.error!!, tone = MoveTone.Penalty)
@@ -81,9 +88,20 @@ fun EarningsScreen(
             else -> {
                 val openBalance = state.ledger?.openBalanceCents ?: 0L
                 LazyColumn(
-                    modifier = Modifier.fillMaxSize(),
+                    modifier = Modifier.fillMaxWidth().weight(1f),
                     contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 24.dp),
                 ) {
+                    if (onBackToBoard != null) {
+                        item(key = "closed") {
+                            MoveNotice(
+                                title = "Stop closed",
+                                body = if (state.isGigWorker) "The payout for it is added below as soon as the server books it."
+                                    else "Proof is in. Any cash you collected is on your remit below.",
+                                tone = MoveTone.Accent,
+                                modifier = Modifier.padding(bottom = 12.dp),
+                            )
+                        }
+                    }
                     item(key = "hero") {
                         WalletHero(
                             isGig = state.isGigWorker,
@@ -128,6 +146,20 @@ fun EarningsScreen(
                 }
             }
         }
+
+        // The design's primary action on the wallet after a job: one way home.
+        // Shown in every state (loading, error, loaded) so the driver is never
+        // stuck here waiting for a slow ledger.
+        if (onBackToBoard != null) {
+            Box(
+                Modifier
+                    .fillMaxWidth()
+                    .padding(start = 16.dp, end = 16.dp, top = 10.dp, bottom = 10.dp)
+                    .navigationBarsPadding(),
+            ) {
+                MoveBigButton("BACK TO THE BOARD", onClick = onBackToBoard, height = 64.dp)
+            }
+        }
     }
 }
 
@@ -137,16 +169,13 @@ private fun WalletHero(isGig: Boolean, todayCents: Long, openBalanceCents: Long)
     val amount = pesos(if (isGig) todayCents else openBalanceCents)
     Column(Modifier.padding(top = 8.dp)) {
         Text(if (isGig) "EARNED TODAY" else "CASH TO REMIT", color = c.muted, fontSize = 12.sp, letterSpacing = 2.4.sp)
-        Text(
-            amount,
-            color = if (!isGig && openBalanceCents > 0L) c.amber else c.ink,
-            fontFamily = Condensed,
-            fontWeight = FontWeight.Bold,
-            // No auto-size in this Compose version: step down for long amounts
-            // so seven figures still fit a 360 dp screen.
+        // The design's digit reel: the amount rolls to its new value when a
+        // closed stop lands. No auto-size in this Compose version: step down for
+        // long amounts so seven figures still fit a 360 dp screen.
+        MoveDigitReel(
+            text = amount,
             fontSize = if (amount.length > 9) 48.sp else 68.sp,
-            lineHeight = if (amount.length > 9) 52.sp else 72.sp,
-            maxLines = 1,
+            color = if (!isGig && openBalanceCents > 0L) c.amber else c.ink,
             modifier = Modifier.padding(top = 4.dp),
         )
         Text(

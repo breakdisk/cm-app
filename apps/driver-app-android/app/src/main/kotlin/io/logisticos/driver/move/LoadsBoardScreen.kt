@@ -47,6 +47,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -55,7 +56,10 @@ import androidx.hilt.navigation.compose.hiltViewModel
 import io.logisticos.driver.core.common.AssignmentPayload
 import io.logisticos.driver.core.designsystem.Condensed
 import io.logisticos.driver.core.designsystem.LocalMoveColors
+import io.logisticos.driver.core.designsystem.MoveBigButton
+import io.logisticos.driver.core.designsystem.MoveDigitReel
 import io.logisticos.driver.core.designsystem.MoveTheme
+import io.logisticos.driver.core.designsystem.MoveTone
 import io.logisticos.driver.core.network.service.TaskItem
 import io.logisticos.driver.feature.home.presentation.HomeUiState
 import io.logisticos.driver.feature.home.presentation.HomeViewModel
@@ -81,6 +85,7 @@ fun LoadsBoardScreen(
     onNavigateToTask: (taskId: String) -> Unit,
     onOpenNotifications: () -> Unit,
     onOpenProfile: () -> Unit,
+    onOpenRoute: () -> Unit = {},
     viewModel: HomeViewModel = hiltViewModel(),
     earningsViewModel: EarningsViewModel = hiltViewModel(),
     hosViewModel: HosViewModel = hiltViewModel(),
@@ -120,6 +125,8 @@ fun LoadsBoardScreen(
                     acting = state.isActingOnOffer,
                     onClaim = viewModel::claimOffer,
                     onPass = viewModel::passOffer,
+                    acceptancePct = state.acceptancePct
+                        ?: if (state.offersSeen > 0) (state.offersClaimed * 100 / state.offersSeen).toInt() else null,
                 )
             } else {
                 Board(
@@ -133,6 +140,10 @@ fun LoadsBoardScreen(
                     onNavigateToTask = onNavigateToTask,
                     hos = hos,
                     onDismissReservation = viewModel::dismissReservation,
+                    onOpenRoute = {
+                        viewModel.acknowledgeClaim()
+                        onOpenRoute()
+                    },
                 )
             }
         }
@@ -153,6 +164,7 @@ private fun Board(
     onNavigateToTask: (String) -> Unit,
     hos: HosUiState,
     onDismissReservation: () -> Unit,
+    onOpenRoute: () -> Unit,
 ) {
     val c = LocalMoveColors.current
     Column(
@@ -212,10 +224,9 @@ private fun Board(
                 Text(if (isGig) "TODAY'S EARNINGS" else "TODAY", color = c.accent, fontSize = 12.sp, letterSpacing = 2.4.sp)
                 if (isGig && weekCents != null) Text("This week ${money(weekCents)}", color = c.muted, fontSize = 13.sp)
             }
-            Text(
-                if (isGig) todayCents?.let(::money) ?: "—" else "${state.tasks.size} stops",
-                color = c.ink, fontFamily = Condensed, fontWeight = FontWeight.Bold, fontSize = 60.sp, lineHeight = 64.sp,
-                maxLines = 1,
+            MoveDigitReel(
+                text = if (isGig) todayCents?.let(::money) ?: "—" else "${state.tasks.size} stops",
+                fontSize = 60.sp,
             )
             Spacer(Modifier.height(10.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(24.dp)) {
@@ -230,6 +241,20 @@ private fun Board(
         }
 
         // Loads
+        state.claimedLoad?.let { tracking ->
+            Spacer(Modifier.height(16.dp))
+            Panel(background = c.accentPanel, border = c.accentBorder) {
+                Text("CLAIMED", color = c.accent, fontSize = 12.sp, letterSpacing = 2.4.sp)
+                Text(
+                    if (tracking.isBlank()) "The load is yours" else "$tracking is yours",
+                    color = c.ink, fontFamily = Condensed, fontWeight = FontWeight.Bold, fontSize = 26.sp,
+                    modifier = Modifier.padding(top = 4.dp),
+                )
+                Text("Your stops are on the route.", color = c.muted, fontSize = 14.sp, modifier = Modifier.padding(top = 4.dp))
+                Spacer(Modifier.height(16.dp))
+                MoveBigButton(label = "REVIEW THE ROUTE", onClick = onOpenRoute, filled = true)
+            }
+        }
         SectionHeading(
             dot = if (onDuty) c.accent else c.amber,
             text = when {
@@ -348,8 +373,19 @@ private fun OfferDetail(
     acting: Boolean,
     onClaim: () -> Unit,
     onPass: () -> Unit,
+    acceptancePct: Int?,
 ) {
     val c = LocalMoveColors.current
+    var confirmingPass by rememberSaveable { mutableStateOf(false) }
+    if (confirmingPass) {
+        DeclineView(
+            acceptancePct = acceptancePct,
+            acting = acting,
+            onDecline = onPass,
+            onKeep = { confirmingPass = false },
+        )
+        return
+    }
     Column(
         Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 26.dp),
     ) {
@@ -357,15 +393,14 @@ private fun OfferDetail(
             Text("YOUR RATE", color = c.muted, fontSize = 12.sp, letterSpacing = 2.4.sp)
             if (secondsLeft != null && !taken) Text("Expires in ${secondsLeft}s", color = c.accent, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
         }
-        Text(
-            offer.payoutCents?.let(::money) ?: "Rate hidden",
-            color = c.ink, fontFamily = Condensed, fontWeight = FontWeight.Bold,
-            fontSize = if (offer.payoutCents != null) 72.sp else 36.sp, lineHeight = 76.sp,
+        MoveDigitReel(
+            text = offer.payoutCents?.let(::money) ?: "Rate hidden",
+            fontSize = if (offer.payoutCents != null) 72.sp else 36.sp,
         )
         Row(Modifier.padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(11.dp)) {
             Icon(Icons.Filled.Public, contentDescription = null, tint = c.accent, modifier = Modifier.size(18.dp))
             Text(
-                "Your contractual rate for this load. Passing never counts against you.",
+                "Your contractual rate for this load.",
                 color = c.muted, fontSize = 13.sp,
             )
         }
@@ -412,15 +447,88 @@ private fun OfferDetail(
                 .height(60.dp)
                 .clip(passShape)
                 .border(1.dp, c.penaltyBorder, passShape)
-                .clickable(enabled = !acting, role = Role.Button, onClick = onPass),
+                .clickable(enabled = !acting, role = Role.Button, onClick = { confirmingPass = true }),
             contentAlignment = Alignment.Center,
         ) {
-            Text("PASS — NO PENALTY", color = c.penalty, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, letterSpacing = 1.1.sp)
+            Text(
+                "DECLINE THIS LOAD", color = c.penalty, fontSize = 14.sp, fontWeight = FontWeight.SemiBold,
+                letterSpacing = 1.1.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(horizontal = 12.dp),
+            )
         }
         Text(
-            "This load won't be offered to you again.",
+            "No fee before you accept. Passing counts as an offer you saw and didn't take.",
             color = c.muted, fontSize = 12.sp, modifier = Modifier.padding(top = 10.dp),
         )
+    }
+}
+
+/** The pre-acceptance decline step. `POST /offers/:id/pass` takes no reason, so none is asked. */
+@Composable
+private fun DeclineView(acceptancePct: Int?, acting: Boolean, onDecline: () -> Unit, onKeep: () -> Unit) {
+    val c = LocalMoveColors.current
+    Column(
+        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 26.dp),
+    ) {
+        Text("PRE-ACCEPTANCE DECLINE", color = c.amber, fontSize = 12.sp, letterSpacing = 2.4.sp)
+        Text(
+            "No fee to pass on this.",
+            color = c.ink, fontFamily = Condensed, fontWeight = FontWeight.Bold, fontSize = 40.sp, lineHeight = 42.sp,
+            modifier = Modifier.padding(top = 8.dp),
+        )
+        Text(
+            "You haven't accepted this load yet, so declining carries no dispatch penalty. " +
+                "It won't be offered to you again.",
+            color = c.muted, fontSize = 15.sp, modifier = Modifier.padding(top = 12.dp),
+        )
+
+        Spacer(Modifier.height(20.dp))
+        Panel(background = c.amberPanel, border = c.amberBorder) {
+            Text("WHAT THIS COSTS YOU", color = c.amber, fontSize = 11.sp, letterSpacing = 2.sp)
+            Spacer(Modifier.height(14.dp))
+            CostRow("Dispatch penalty", "None")
+            Spacer(Modifier.height(14.dp))
+            CostRow("Performance rating", "No change")
+            Spacer(Modifier.height(14.dp))
+            CostRow("Acceptance rate", acceptancePct?.let { "$it%" } ?: "—")
+        }
+
+        Spacer(Modifier.height(16.dp))
+        Panel {
+            Text("ACCEPTANCE RATE", color = c.muted, fontSize = 11.sp, letterSpacing = 2.sp)
+            MoveDigitReel(text = acceptancePct?.let { "$it%" } ?: "—", fontSize = 38.sp)
+            if (acceptancePct != null) {
+                val barShape = RoundedCornerShape(4.dp)
+                Box(Modifier.padding(top = 14.dp).fillMaxWidth().height(7.dp).clip(barShape).background(c.chip)) {
+                    Box(Modifier.fillMaxWidth(acceptancePct.coerceIn(0, 100) / 100f).height(7.dp).clip(barShape).background(c.amber))
+                }
+            }
+            Text(
+                "Passing counts as an offer you saw and didn't take.",
+                color = c.muted, fontSize = 12.sp, modifier = Modifier.padding(top = 12.dp),
+            )
+        }
+
+        Spacer(Modifier.height(24.dp))
+        MoveBigButton(
+            label = "DECLINE — NO FEE",
+            onClick = onDecline,
+            filled = false,
+            tone = MoveTone.Penalty,
+            loading = acting,
+            height = 64.dp,
+        )
+        Spacer(Modifier.height(10.dp))
+        MoveBigButton(label = "KEEP THE LOAD", onClick = onKeep, filled = false, tone = MoveTone.Neutral, enabled = !acting, height = 56.dp)
+    }
+}
+
+@Composable
+private fun CostRow(label: String, value: String) {
+    val c = LocalMoveColors.current
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(14.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text(label, color = c.ink, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+        Text(value, color = c.amber, fontFamily = Condensed, fontWeight = FontWeight.Bold, fontSize = 22.sp, textAlign = TextAlign.End)
     }
 }
 

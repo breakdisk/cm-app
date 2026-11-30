@@ -12,6 +12,10 @@ import io.logisticos.driver.core.network.service.DriverOpsApiService
 import io.logisticos.driver.core.network.service.IdentityApiService
 import io.logisticos.driver.feature.home.data.ShiftRepository
 import io.mockk.coEvery
+import io.logisticos.driver.core.common.AssignmentPayload
+import io.logisticos.driver.core.common.PendingAssignmentBus
+import io.logisticos.driver.core.network.service.ClaimOfferData
+import io.logisticos.driver.core.network.service.ClaimOfferResponse
 import io.mockk.every
 import io.mockk.mockk
 import kotlinx.coroutines.Dispatchers
@@ -158,6 +162,42 @@ class HomeViewModelTest {
             val state = awaitItem()
             assertTrue(state.isHubScanner)
             assertEquals("hub-42", state.hubId)
+        }
+    }
+
+    private fun grabOffer(tracking: String) = AssignmentPayload(
+        assignmentId = "", shipmentId = "sh1", customerName = "C", address = "A",
+        taskType = "delivery", trackingNumber = tracking, codAmountCents = 0L,
+        offerId = "offer-1", payoutCents = 5000L,
+    )
+
+    @Test
+    fun `winning a claim records the load until acknowledged`() = runTest {
+        coEvery { api.claimOffer("offer-1") } returns
+            ClaimOfferResponse(ClaimOfferData(assignmentId = "a1", shipmentId = "sh1", payoutCents = 5000L))
+        PendingAssignmentBus.post(grabOffer("CM-123"))
+        try {
+            vm.claimOffer()
+            assertEquals("CM-123", vm.uiState.value.claimedLoad)
+            vm.acknowledgeClaim()
+            assertNull(vm.uiState.value.claimedLoad)
+        } finally {
+            PendingAssignmentBus.clear()
+        }
+    }
+
+    @Test
+    fun `a reserved home move is not a claimed load`() = runTest {
+        coEvery { api.claimOffer("offer-1") } returns ClaimOfferResponse(
+            ClaimOfferData(shipmentId = "sh1", reserved = true, moveDate = "2026-12-05", role = "sole"),
+        )
+        PendingAssignmentBus.post(grabOffer("CM-999"))
+        try {
+            vm.claimOffer()
+            assertNull(vm.uiState.value.claimedLoad)
+            assertEquals("2026-12-05", vm.uiState.value.reservedMoveDate)
+        } finally {
+            PendingAssignmentBus.clear()
         }
     }
 }

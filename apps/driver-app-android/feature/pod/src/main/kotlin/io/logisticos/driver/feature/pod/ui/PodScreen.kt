@@ -20,6 +20,10 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Backspace
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -110,134 +114,220 @@ fun PodScreen(
         return
     }
 
+    // The proofs this stop needs, in the order the driver does them. When both
+    // apply the tabs are two required steps, not alternatives.
+    val steps = buildList {
+        if (requiresOtp) add(PodStep.Pin)
+        if (requiresPhoto) add(PodStep.Photo)
+    }
+    var tabIndex by rememberSaveable { mutableIntStateOf(0) }
+    val step = steps.getOrNull(tabIndex.coerceIn(0, (steps.size - 1).coerceAtLeast(0)))
+
+    // Once the PIN checks out, move on to the photo if that is still to do.
+    val pinVerified = state.otpToken != null
+    LaunchedEffect(pinVerified) {
+        val photoAt = steps.indexOf(PodStep.Photo)
+        if (pinVerified && photoAt >= 0 && state.photoPath == null) tabIndex = photoAt
+    }
+
+    // What is still missing, in the order the driver is told about it.
+    val idleLabel = when {
+        state.isSubmitting                                  -> "CLOSING THE STOP…"
+        requiresOtp && state.otpToken == null               -> "ENTER THE PIN FIRST"
+        requiresPhoto && state.photoPath == null            -> "TAKE THE PHOTO FIRST"
+        requiresSignature && state.signaturePath == null    -> "SIGNATURE FIRST"
+        // Cash is deliberately not a gate: the submit rule (PodUiState.canSubmit)
+        // never required the COD toggle, and a redesign is not where that changes.
+        else                                                -> null
+    }
+    val ready = idleLabel == null && state.canSubmit
+
     Column(
         modifier = Modifier
             .fillMaxSize()
             .background(c.ground)
-            .verticalScroll(rememberScrollState())
     ) {
-        MoveScreenHeader(label = "Proof of delivery", title = "Hand it over", onBack = onBack)
-
-        // What this handover needs, ticked off as each is done.
-        Row(
+        Column(
             modifier = Modifier
+                .weight(1f)
                 .fillMaxWidth()
-                .horizontalScroll(rememberScrollState())
-                .padding(horizontal = 16.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                .verticalScroll(rememberScrollState())
         ) {
-            if (isCod)             StepPill("Cash", state.codCollected)
-            if (requiresOtp)       StepPill("PIN", state.otpToken != null)
-            if (requiresPhoto)     StepPill("Photo", state.photoPath != null)
-            if (requiresSignature) StepPill("Signature", state.signaturePath != null)
+            MoveScreenHeader(label = "Proof of delivery", title = "Hand it over", onBack = onBack)
+
+            Column(
+                modifier = Modifier.padding(horizontal = 16.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp),
+            ) {
+                // PIN / PHOTO — each ticked once its part is done.
+                if (steps.size > 1) {
+                    PodTabs(
+                        steps = steps,
+                        selected = steps.indexOf(step).coerceAtLeast(0),
+                        done = { it == PodStep.Pin && state.otpToken != null || it == PodStep.Photo && state.photoPath != null },
+                        onSelect = { tabIndex = it },
+                    )
+                }
+
+                when (step) {
+                    PodStep.Pin -> {
+                        val verified = state.otpToken != null
+                        TabHeading(
+                            title = if (verified) "PIN verified" else "Ask for their PIN",
+                            hint = when {
+                                verified -> "The recipient confirmed the handover."
+                                state.pinAlreadyIssued ->
+                                    "The recipient already has a PIN — from their booking or an earlier text. Ask them for it."
+                                state.otpSent ->
+                                    "A new PIN was texted to the recipient. Earlier PINs no longer work."
+                                else ->
+                                    "Ask the recipient for the 6-digit delivery PIN from their booking or text message."
+                            },
+                        )
+                        PinSection(
+                            otpToken = state.otpToken,
+                            otpSent = state.otpSent,
+                            isSendingOtp = state.isSendingOtp,
+                            isVerifyingOtp = state.isVerifyingOtp,
+                            otpError = state.otpError,
+                            onSendPin = { viewModel.sendOtpToRecipient() },
+                            onSendNewPin = { viewModel.sendOtpToRecipient(reissue = true) },
+                            onConfirmOtp = viewModel::confirmOtp
+                        )
+                    }
+                    PodStep.Photo -> {
+                        TabHeading(
+                            title = if (state.photoPath != null) "Photo taken" else "Photograph the drop",
+                            hint = "Frame the parcel at the door so it can be seen where it was left.",
+                        )
+                        PhotoSection(
+                            captured = state.photoPath != null,
+                            onCaptured = { path -> viewModel.onPhotoCaptured(path) },
+                            taskId = taskId,
+                            context = context
+                        )
+                    }
+                    null -> Unit
+                }
+
+                if (isCod) {
+                    CodSection(
+                        amount = codAmount,
+                        collected = state.codCollected,
+                        onToggle = viewModel::onCodToggled,
+                        partialAmountInput = state.partialCodAmountInput,
+                        onPartialAmountChanged = viewModel::onPartialCodAmountChanged,
+                    )
+                }
+
+                if (requiresSignature) {
+                    MovePanel(tone = if (state.signaturePath != null) MoveTone.Accent else MoveTone.Neutral) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            MoveLabel("Signature")
+                            if (state.signaturePath != null) Text("Captured ✓", color = c.success, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                        }
+                        SignatureCanvas(
+                            onSigned = { bitmap ->
+                                val path = saveBitmap(context, bitmap, "sig_$taskId.png")
+                                viewModel.onSignatureSaved(path)
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                }
+
+                MoveBigButton(
+                    label = "COULDN'T DELIVER",
+                    onClick = { viewModel.showFailureSheet() },
+                    filled = false,
+                    tone = MoveTone.Penalty,
+                    height = 56.dp,
+                )
+            }
+            // Clear of the swipe bar pinned below.
+            Spacer(Modifier.height(16.dp))
         }
 
         Column(
-            modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 14.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp),
+            modifier = Modifier
+                .padding(horizontal = 16.dp)
+                .padding(top = 8.dp)
+                .navigationBarsPadding()
+                .padding(bottom = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            if (isCod) {
-                CodSection(
-                    amount = codAmount,
-                    collected = state.codCollected,
-                    onToggle = viewModel::onCodToggled,
-                    partialAmountInput = state.partialCodAmountInput,
-                    onPartialAmountChanged = viewModel::onPartialCodAmountChanged,
-                )
-            }
-
-            // Delivery PIN — pod refuses a POD without it
-            if (requiresOtp) {
-                PinSection(
-                    otpToken = state.otpToken,
-                    otpSent = state.otpSent,
-                    pinAlreadyIssued = state.pinAlreadyIssued,
-                    isSendingOtp = state.isSendingOtp,
-                    isVerifyingOtp = state.isVerifyingOtp,
-                    otpError = state.otpError,
-                    onSendPin = { viewModel.sendOtpToRecipient() },
-                    onSendNewPin = { viewModel.sendOtpToRecipient(reissue = true) },
-                    onConfirmOtp = viewModel::confirmOtp
-                )
-            }
-
-            if (requiresPhoto) {
-                PhotoSection(
-                    captured = state.photoPath != null,
-                    onCaptured = { path -> viewModel.onPhotoCaptured(path) },
-                    taskId = taskId,
-                    context = context
-                )
-            }
-
-            if (requiresSignature) {
-                MovePanel(tone = if (state.signaturePath != null) MoveTone.Accent else MoveTone.Neutral) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        MoveLabel("Signature")
-                        if (state.signaturePath != null) Text("Captured ✓", color = c.success, fontSize = 13.sp, fontWeight = FontWeight.Bold)
-                    }
-                    SignatureCanvas(
-                        onSigned = { bitmap ->
-                            val path = saveBitmap(context, bitmap, "sig_$taskId.png")
-                            viewModel.onSignatureSaved(path)
-                        },
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                }
-            }
-
             // Surface submit-time failures so the user sees the real error instead
             // of the old silent-enqueue-to-sync-queue behaviour.
             state.error?.let { err ->
                 MoveNotice(title = "Proof not submitted", body = err, tone = MoveTone.Penalty)
             }
-
-            MoveBigButton(
-                label = "SUBMIT PROOF",
-                onClick = { viewModel.submit(taskId) },
-                enabled = state.canSubmit,
-                loading = state.isSubmitting,
-            )
-
-            // Hint listing what's still required when the submit button is disabled
-            if (!state.canSubmit) {
-                val missing = buildList {
-                    if (requiresPhoto && state.photoPath == null)         add("parcel photo")
-                    if (requiresSignature && state.signaturePath == null) add("signature")
-                    if (requiresOtp && state.otpToken == null)            add("delivery PIN")
-                }
-                if (missing.isNotEmpty()) {
-                    Text(
-                        "Still needed: ${missing.joinToString(", ")}",
-                        color = c.muted,
-                        fontSize = 14.sp,
-                        textAlign = TextAlign.Center,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                }
-            }
-
-            MoveBigButton(
-                label = "COULDN'T DELIVER",
-                onClick = { viewModel.showFailureSheet() },
-                filled = false,
-                tone = MoveTone.Penalty,
-                height = 56.dp,
+            // The swipe commit is the confirmation tap: submit() samples the
+            // hardware clock synchronously as it is called from here.
+            MoveSwipeToConfirm(
+                label = "SWIPE TO CLOSE THE STOP",
+                idleLabel = idleLabel,
+                enabled = ready,
+                onConfirm = { viewModel.submit(taskId) },
             )
         }
+    }
+}
 
-        Spacer(Modifier.navigationBarsPadding().height(24.dp))
+private enum class PodStep(val label: String, val icon: ImageVector) {
+    Pin("PIN", Icons.Filled.Lock),
+    Photo("Photo", Icons.Filled.CameraAlt),
+}
+
+/** Two 56 dp tabs; a tick once that proof is done. */
+@Composable
+private fun PodTabs(
+    steps: List<PodStep>,
+    selected: Int,
+    done: (PodStep) -> Boolean,
+    onSelect: (Int) -> Unit,
+) {
+    val c = LocalMoveColors.current
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        steps.forEachIndexed { i, s ->
+            val on = i == selected
+            val isDone = done(s)
+            val shape = RoundedCornerShape(16.dp)
+            val fg = if (on) c.accent else c.ink
+            Row(
+                Modifier
+                    .weight(1f)
+                    .height(56.dp)
+                    .clip(shape)
+                    .background(if (on) c.accentPanel else c.chip)
+                    .border(1.dp, if (on) c.accentBorder else c.hairline, shape)
+                    .selectable(selected = on, role = Role.Tab, onClick = { onSelect(i) })
+                    .padding(horizontal = 10.dp),
+                horizontalArrangement = Arrangement.Center,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(s.icon, contentDescription = null, tint = fg, modifier = Modifier.size(22.dp))
+                Spacer(Modifier.width(8.dp))
+                Text(s.label.uppercase(), color = fg, fontSize = 14.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.1.sp, maxLines = 1)
+                if (isDone) {
+                    Spacer(Modifier.width(8.dp))
+                    Icon(Icons.Filled.Check, contentDescription = "Done", tint = c.success, modifier = Modifier.size(20.dp))
+                }
+            }
+        }
     }
 }
 
 @Composable
-private fun StepPill(label: String, done: Boolean) {
+private fun TabHeading(title: String, hint: String) {
     val c = LocalMoveColors.current
-    MovePill(text = if (done) "✓ $label" else label, fg = if (done) c.success else c.muted, bg = c.chip)
+    Column {
+        Text(title, color = c.ink, fontFamily = Condensed, fontWeight = FontWeight.Bold, fontSize = 34.sp, lineHeight = 38.sp)
+        Text(hint, color = c.muted, fontSize = 16.sp, lineHeight = 22.sp, modifier = Modifier.padding(top = 4.dp))
+    }
 }
 
 @Composable
@@ -396,14 +486,6 @@ private fun PhotoSection(
     }
 
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            MoveLabel("Parcel photo")
-            if (captured) Text("Captured ✓", color = c.success, fontSize = 13.sp, fontWeight = FontWeight.Bold)
-        }
         MoveViewfinder(
             Modifier
                 .height(220.dp)
@@ -460,7 +542,6 @@ private fun PhotoSection(
 private fun PinSection(
     otpToken: String?,
     otpSent: Boolean,
-    pinAlreadyIssued: Boolean,
     isSendingOtp: Boolean,
     isVerifyingOtp: Boolean,
     otpError: String?,
@@ -477,39 +558,12 @@ private fun PinSection(
         if (!isVerifyingOtp && otpToken == null && entered.length == PIN_LENGTH) entered = ""
     }
 
-    MovePanel(tone = if (otpToken != null) MoveTone.Accent else MoveTone.Neutral) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            MoveLabel("Delivery PIN")
-            if (otpToken != null) MovePill("Verified", fg = c.success, bg = c.chip)
-        }
-
-        if (otpToken != null) {
-            Text("PIN verified", color = c.ink, fontFamily = Condensed, fontWeight = FontWeight.Bold, fontSize = 30.sp, modifier = Modifier.padding(top = 8.dp))
-            Text("The recipient confirmed the handover.", color = c.muted, fontSize = 15.sp)
-        } else {
-            Text("Ask for their PIN", color = c.ink, fontFamily = Condensed, fontWeight = FontWeight.Bold, fontSize = 30.sp, modifier = Modifier.padding(top = 8.dp))
-            Text(
-                when {
-                    pinAlreadyIssued ->
-                        "The recipient already has a PIN — from their booking or an earlier text. Ask them for it."
-                    otpSent ->
-                        "A new PIN was texted to the recipient. Earlier PINs no longer work."
-                    else ->
-                        "Ask the recipient for the 6-digit delivery PIN from their booking or text message."
-                },
-                color = c.muted,
-                fontSize = 15.sp,
-                lineHeight = 21.sp,
-                modifier = Modifier.padding(top = 4.dp),
-            )
-
+    // Title and hint live in the tab heading; this is the entry itself.
+    Column {
+        if (otpToken == null) {
             // Slots
             Row(
-                modifier = Modifier.fillMaxWidth().padding(top = 18.dp),
+                modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 repeat(PIN_LENGTH) { i ->
@@ -519,7 +573,7 @@ private fun PinSection(
                     Box(
                         modifier = Modifier
                             .weight(1f)
-                            .height(72.dp)
+                            .height(96.dp)
                             .clip(shape)
                             .background(if (digit != null) c.accentPanel else c.chip)
                             .border(
@@ -603,7 +657,7 @@ private fun PinKey(key: String, enabled: Boolean, modifier: Modifier, onPress: (
     val fg = if (enabled) c.ink else c.muted
     Box(
         modifier = modifier
-            .height(64.dp)
+            .height(72.dp)
             .clip(shape)
             .background(c.chip)
             .border(1.dp, c.hairline, shape)
