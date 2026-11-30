@@ -60,6 +60,24 @@ fn get_mapping(event_type: &str) -> Option<EventNotificationMapping> {
             priority: NotificationPriority::High,
             channels: &["push"],
         }),
+        // The three ways an OmniDeliv order ends without arriving. Push only,
+        // for the same reason as `placed` above. High: each is about money the
+        // customer has already paid.
+        topics::OMNIDELIV_ORDER_CANCELLED => Some(EventNotificationMapping {
+            template_id: "omnideliv_order_cancelled",
+            priority: NotificationPriority::High,
+            channels: &["push"],
+        }),
+        topics::OMNIDELIV_ORDER_FAILED => Some(EventNotificationMapping {
+            template_id: "omnideliv_order_failed",
+            priority: NotificationPriority::High,
+            channels: &["push"],
+        }),
+        topics::OMNIDELIV_ORDER_REFUNDED => Some(EventNotificationMapping {
+            template_id: "omnideliv_order_refunded",
+            priority: NotificationPriority::High,
+            channels: &["push"],
+        }),
         topics::SHIPMENT_CREATED => Some(EventNotificationMapping {
             template_id: "shipment_confirmation",
             priority: NotificationPriority::Normal,
@@ -508,6 +526,11 @@ pub async fn process_event(
             "estimated_arrival": data["estimated_arrival"].as_str().unwrap_or(""),
             "estimated_delivery": data["estimated_delivery"].as_str().unwrap_or(""),
             "failed_reason":     data["reason"].as_str().unwrap_or(""),
+            // OmniDeliv order endings. `refunded_cents` rides only on
+            // `order.refunded`; with no currency on the event the wording
+            // names no figure rather than printing a bare number.
+            "order_id":          data["order_id"].as_str().unwrap_or(""),
+            "refund_amount":     omnideliv_refund_amount(data),
             "origin_address":    data["origin_address"].as_str().unwrap_or(""),
             "destination_address": data["destination_address"].as_str().unwrap_or(""),
             "service_type":      data["service_type"].as_str().unwrap_or("standard"),
@@ -555,6 +578,23 @@ pub async fn process_event(
                  {{otp_code}}\n\n\
                  This code expires in 5 minutes. Do not share it with anyone.\n\n\
                  — CargoMarket".to_owned(),
+            ),
+            // OmniDeliv orders that ended without arriving. Inline arms, not DB
+            // rows: this consumer never reads `engagement.notification_templates`.
+            "omnideliv_order_cancelled" => (
+                Some("Your order was cancelled".to_owned()),
+                "Your order has been cancelled. If you were charged, the payment is being \
+                 returned to your original payment method.".to_owned(),
+            ),
+            "omnideliv_order_failed" => (
+                Some("We couldn't deliver your order".to_owned()),
+                "We're sorry — we couldn't complete your delivery. If you paid online, \
+                 {{refund_amount}} is being refunded to your original payment method.".to_owned(),
+            ),
+            "omnideliv_order_refunded" => (
+                Some("Your refund is on its way".to_owned()),
+                "We've refunded {{refund_amount}} to your original payment method. \
+                 It can take a few days to show on your statement.".to_owned(),
             ),
             "tier_upgraded" => (
                 Some(format!("You're now {}", vars["tier_name"].as_str().unwrap_or("a member"))),
@@ -1193,6 +1233,16 @@ pub async fn handle_campaign_triggered(
     }
 }
 
+/// How an OmniDeliv refund is worded: a figure only when the event carries both
+/// the amount and its currency, otherwise "the amount you paid" — a full refund
+/// is the only policy today, so that is accurate rather than evasive.
+fn omnideliv_refund_amount(data: &serde_json::Value) -> String {
+    match (data["refunded_cents"].as_i64(), data["currency"].as_str()) {
+        (Some(c), Some(cur)) if c > 0 && !cur.is_empty() => format!("{cur} {:.2}", c as f64 / 100.0),
+        _ => "the amount you paid".to_owned(),
+    }
+}
+
 /// The template for a home-move notice's kind. None for a kind this build
 /// does not know: dropped with a warning, never sent as something else.
 fn home_notice_template(kind: &str) -> Option<&'static str> {
@@ -1200,6 +1250,38 @@ fn home_notice_template(kind: &str) -> Option<&'static str> {
         "waitlist_offered" => Some("home_waitlist_offered"),
         "addendum_pending" => Some("home_addendum_pending"),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod omnideliv_ending_tests {
+    use super::*;
+
+    /// Each ending is wired to a push template. A missing mapping is a silent
+    /// drop: the customer is refunded and never told.
+    #[test]
+    fn each_omnideliv_ending_has_a_push_mapping() {
+        for (topic, template) in [
+            (topics::OMNIDELIV_ORDER_CANCELLED, "omnideliv_order_cancelled"),
+            (topics::OMNIDELIV_ORDER_FAILED,    "omnideliv_order_failed"),
+            (topics::OMNIDELIV_ORDER_REFUNDED,  "omnideliv_order_refunded"),
+        ] {
+            let m = get_mapping(topic).unwrap_or_else(|| panic!("{topic} has no mapping"));
+            assert_eq!(m.template_id, template);
+            assert_eq!(m.channels, &["push"], "an OmniDeliv order carries no phone or email");
+        }
+    }
+
+    #[test]
+    fn the_refund_wording_names_a_figure_only_when_it_can_name_the_currency() {
+        let with = serde_json::json!({ "refunded_cents": 45_900, "currency": "AED" });
+        assert_eq!(omnideliv_refund_amount(&with), "AED 459.00");
+
+        let without = serde_json::json!({ "refunded_cents": 45_900 });
+        assert_eq!(omnideliv_refund_amount(&without), "the amount you paid");
+
+        let none = serde_json::json!({});
+        assert_eq!(omnideliv_refund_amount(&none), "the amount you paid");
     }
 }
 

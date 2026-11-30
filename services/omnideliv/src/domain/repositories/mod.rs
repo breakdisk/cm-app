@@ -316,6 +316,18 @@ pub trait OrderRepository: Send + Sync {
     /// the sweep only runs for tenants someone remembered to enumerate.
     async fn find_awaiting_courier(&self) -> anyhow::Result<Vec<Order>>;
 
+    /// Failed (or ops-cancelled) orders whose captured payment has not yet been
+    /// confirmed back to the customer: `payment_status` is `captured` (the
+    /// refund request never succeeded) or `refund_pending` (payments accepted
+    /// it but `payment.intent.refunded` was never seen).
+    ///
+    /// Across all tenants, like `find_awaiting_courier`: it feeds a sweep.
+    /// Legs are not loaded. Defaulted to empty so a test double that has no
+    /// opinion about refunds need not implement it.
+    async fn find_refund_outstanding(&self) -> anyhow::Result<Vec<Order>> {
+        Ok(Vec::new())
+    }
+
     /// A customer's own orders, newest first.
     ///
     /// Returns summaries rather than `Order`, because an `Order` carries its

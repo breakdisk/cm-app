@@ -4,6 +4,7 @@ pub mod catalog;
 pub mod courier_jobs;
 pub mod health;
 pub mod mesh;
+pub mod order_resolution;
 pub mod orders;
 pub mod scan_limit;
 pub mod storefront;
@@ -35,6 +36,9 @@ pub struct AppState {
     pub dispatch:  Arc<dyn crate::application::services::CourierDispatch>,
     pub ledgers:   Arc<dyn VendorLedgerRepository>,
     pub order_events: Arc<dyn crate::infrastructure::messaging::OrderEvents>,
+    /// For the ops cancel route's void/refund. The same client checkout uses.
+    pub payments: Arc<dyn crate::application::services::OrderPayments>,
+    pub refund_policy: crate::application::services::order_refunds::RefundPolicy,
     pub jwt:     Arc<logisticos_auth::jwt::JwtService>,
     /// `None` when storage is unconfigured. The photo routes report that
     /// plainly rather than the service refusing to boot — a catalog without
@@ -95,6 +99,7 @@ pub fn router(state: Arc<AppState>) -> Router {
                 .merge(baskets::routes())
                 .merge(mesh::routes())
                 .merge(orders::routes())
+                .merge(order_resolution::routes())
                 .merge(tracking::routes())
                 .merge(vendors::routes())
                 .merge(tls_edge::routes())

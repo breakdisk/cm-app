@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use chrono::Duration;
-use logisticos_events::{envelope::Event, payloads::{PaymentIntentAuthorized, PaymentIntentCaptured, PaymentIntentFailed, PaymentIntentVoided}, producer::KafkaProducer, topics};
+use logisticos_events::{envelope::Event, payloads::{PaymentIntentAuthorized, PaymentIntentCaptured, PaymentIntentFailed, PaymentIntentRefunded, PaymentIntentVoided}, producer::KafkaProducer, topics};
 use uuid::Uuid;
 
 use crate::domain::entities::{PaymentIntent, PaymentIntentStatus};
@@ -366,13 +366,17 @@ impl PaymentIntentService {
         // `Refunding` one whose lease has expired, so a refund still genuinely
         // in flight is still rejected.
         if !matches!(intent.status, PaymentIntentStatus::Captured | PaymentIntentStatus::Refunding) {
-            anyhow::bail!("Only a captured intent can be refunded");
+            // A state conflict, not an internal error: the HTTP route maps
+            // `IntentConflict` to 409. The message is unchanged.
+            return Err(IntentConflict("Only a captured intent can be refunded".to_string()).into());
         }
         let gateway_payment_ref = intent.gateway_payment_ref.clone()
             .ok_or_else(|| anyhow::anyhow!("intent {intent_id} has no captured payment to refund"))?;
 
         if !self.repo.claim_for_refund(intent_id).await? {
-            anyhow::bail!("intent {intent_id} is already being refunded (lost the claim race)");
+            return Err(IntentConflict(format!(
+                "intent {intent_id} is already being refunded (lost the claim race)"
+            )).into());
         }
 
         // Winning the claim means this call now owns the refund, whether the
@@ -396,6 +400,18 @@ impl PaymentIntentService {
                 intent.refund().map_err(|e| anyhow::anyhow!("{e}"))?;
                 intent.refunded_cents = Some(refund_cents);
                 self.repo.save(&intent).await?;
+                // Best effort, deliberately: the money has already moved and the
+                // row is `Refunded`, so failing here would make the caller treat
+                // a completed refund as failed. A lost event is recovered by the
+                // idempotent replay in `refund_intent`, which re-publishes.
+                if let Err(e) = self.publish_refunded(&intent).await {
+                    tracing::error!(
+                        intent_id = %intent_id,
+                        error = %e,
+                        "refund: gateway refund succeeded and was saved, but publishing \
+                         payment.intent.refunded failed — a replayed refund request re-publishes it",
+                    );
+                }
                 Ok(())
             }
             Err(e) => {
@@ -418,6 +434,89 @@ impl PaymentIntentService {
                 Err(e)
             }
         }
+    }
+
+    /// The mesh-internal refund route's entry point (`POST .../:id/refund`).
+    ///
+    /// * `amount_cents` of `None` refunds what is left: captured minus already
+    ///   refunded. `Some(n)` is clamped to that, never above it, and must be
+    ///   positive.
+    /// * Idempotent: an already-`Refunded` intent is a success with NO gateway
+    ///   call, and its `refunded` event is re-published (deterministic envelope
+    ///   id) so a publish lost on the first attempt is recovered by the
+    ///   caller's retry.
+    /// * Anything that is not `Captured`/`Refunding`/`Refunded` is an
+    ///   [`IntentConflict`] (409): never captured, voided, expired.
+    /// * The amount is recorded as the refund obligation BEFORE the gateway is
+    ///   called (`mark_refund_requested`), so a crash or a gateway failure
+    ///   leaves it for `sweep_pending_refunds` to retry at the same amount.
+    ///   First writer wins, so a retry asking for a different amount does not
+    ///   change what is owed.
+    ///
+    /// `reason` is logged; the intent row has no column for it.
+    pub async fn refund_intent(
+        &self,
+        intent_id: Uuid,
+        amount_cents: Option<i64>,
+        reason: &str,
+    ) -> anyhow::Result<RefundOutcome> {
+        let intent = self.repo.find_by_id(intent_id).await?
+            .ok_or_else(|| anyhow::anyhow!("no payment_intent {intent_id}"))?;
+
+        match intent.status {
+            PaymentIntentStatus::Refunded => {
+                self.publish_refunded(&intent).await?;
+                return Ok(RefundOutcome::of(&intent));
+            }
+            PaymentIntentStatus::Captured | PaymentIntentStatus::Refunding => {}
+            _ => {
+                return Err(IntentConflict(format!(
+                    "intent {intent_id} is {} — only a captured intent can be refunded",
+                    intent.status.as_str()
+                )).into());
+            }
+        }
+
+        let remaining = intent.captured_or_full() - intent.refunded_cents.unwrap_or(0);
+        let owed = match amount_cents {
+            Some(n) if n <= 0 => anyhow::bail!("a refund must be a positive amount"),
+            Some(n) => n.min(remaining),
+            None => remaining,
+        };
+        if owed <= 0 {
+            return Err(IntentConflict(format!("intent {intent_id} has nothing left to refund")).into());
+        }
+
+        tracing::info!(intent_id = %intent_id, owed_cents = owed, reason, "refund requested");
+        self.repo.mark_refund_requested(intent_id, Some(owed)).await?;
+        self.refund(intent_id).await?;
+
+        let refunded = self.repo.find_by_id(intent_id).await?
+            .ok_or_else(|| anyhow::anyhow!("no payment_intent {intent_id}"))?;
+        Ok(RefundOutcome::of(&refunded))
+    }
+
+    async fn publish_refunded(&self, intent: &PaymentIntent) -> anyhow::Result<()> {
+        let refunded = intent.refunded_cents.unwrap_or_else(|| intent.captured_or_full());
+        let evt = Event::with_id(
+            Self::event_id(intent.id, "refunded"),
+            "logisticos/payments",
+            "payment.intent.refunded",
+            intent.tenant_id,
+            PaymentIntentRefunded {
+                intent_id: intent.id,
+                tenant_id: intent.tenant_id,
+                purpose: intent.purpose.clone(),
+                reference_type: intent.reference_type.clone(),
+                reference_id: intent.reference_id,
+                refunded_cents: refunded,
+                total_refunded_cents: refunded,
+                currency: intent.currency.clone(),
+                gateway_ref: intent.gateway_payment_ref.clone(),
+            },
+        );
+        self.kafka.publish_event(topics::PAYMENT_INTENT_REFUNDED, &evt).await?;
+        Ok(())
     }
 
     /// Called by the periodic sweep in `bootstrap.rs`, alongside
@@ -766,6 +865,25 @@ impl PaymentIntentService {
                 self.settle_failed_claim(intent_id, "void", &e).await;
                 Err(e)
             }
+        }
+    }
+}
+
+/// What a refund returned, for the route's response body.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct RefundOutcome {
+    pub refunded_cents: i64,
+    pub total_refunded_cents: i64,
+    pub gateway_ref: Option<String>,
+}
+
+impl RefundOutcome {
+    fn of(intent: &PaymentIntent) -> Self {
+        let refunded = intent.refunded_cents.unwrap_or_else(|| intent.captured_or_full());
+        Self {
+            refunded_cents: refunded,
+            total_refunded_cents: refunded,
+            gateway_ref: intent.gateway_payment_ref.clone(),
         }
     }
 }
@@ -1771,6 +1889,147 @@ mod tests {
         assert_eq!(gateway.refund_calls(), 1);
         let stored = repo.get(intent_id);
         assert_eq!(stored.status, PaymentIntentStatus::Refunded);
+    }
+
+    // ── refund_intent (the internal refund route's entry point) ─────────────
+
+    #[tokio::test]
+    async fn refund_intent_refunds_the_whole_capture_by_default() {
+        let repo = Arc::new(FakeRepo::default());
+        let mut intent = make_intent(Uuid::new_v4());
+        intent.capture("ni-txn-full".into()).unwrap();
+        let id = intent.id;
+        repo.seed(intent);
+        let gateway = Arc::new(FakeGateway::new());
+        let svc = service(repo.clone(), gateway.clone());
+
+        let out = svc.refund_intent(id, None, "failed_delivery").await.unwrap();
+
+        assert_eq!(out.refunded_cents, 5_000);
+        assert_eq!(out.total_refunded_cents, 5_000);
+        assert_eq!(out.gateway_ref.as_deref(), Some("ni-txn-full"));
+        assert_eq!(gateway.refund_calls(), 1);
+        assert_eq!(repo.get(id).status, PaymentIntentStatus::Refunded);
+        assert_eq!(repo.get(id).refunded_cents, Some(5_000));
+    }
+
+    /// The route's idempotency contract: asking again is a 200 with the same
+    /// answer and the gateway is not touched a second time.
+    #[tokio::test]
+    async fn a_repeated_refund_is_a_success_and_never_reaches_the_gateway_twice() {
+        let repo = Arc::new(FakeRepo::default());
+        let mut intent = make_intent(Uuid::new_v4());
+        intent.capture("ni-txn-twice".into()).unwrap();
+        let id = intent.id;
+        repo.seed(intent);
+        let gateway = Arc::new(FakeGateway::new());
+        let svc = service(repo.clone(), gateway.clone());
+
+        let first = svc.refund_intent(id, None, "failed_delivery").await.unwrap();
+        let second = svc.refund_intent(id, None, "failed_delivery").await.unwrap();
+
+        assert_eq!(first, second);
+        assert_eq!(gateway.refund_calls(), 1, "the gateway must be called exactly once");
+    }
+
+    #[tokio::test]
+    async fn a_requested_amount_above_what_is_left_is_clamped() {
+        let repo = Arc::new(FakeRepo::default());
+        let mut intent = make_intent(Uuid::new_v4());
+        intent.capture("ni-txn-clamp".into()).unwrap();
+        let id = intent.id;
+        repo.seed(intent);
+        let svc = service(repo.clone(), Arc::new(FakeGateway::new()));
+
+        let out = svc.refund_intent(id, Some(999_999), "x").await.unwrap();
+
+        assert_eq!(out.refunded_cents, 5_000, "never more than was captured");
+    }
+
+    #[tokio::test]
+    async fn a_partial_refund_returns_only_that_amount() {
+        let repo = Arc::new(FakeRepo::default());
+        let mut intent = make_intent(Uuid::new_v4());
+        intent.capture("ni-txn-partial".into()).unwrap();
+        let id = intent.id;
+        repo.seed(intent);
+        let svc = service(repo.clone(), Arc::new(FakeGateway::new()));
+
+        let out = svc.refund_intent(id, Some(1_200), "x").await.unwrap();
+
+        assert_eq!(out.refunded_cents, 1_200);
+        assert_eq!(repo.get(id).refunded_cents, Some(1_200));
+    }
+
+    #[tokio::test]
+    async fn a_non_positive_amount_is_refused_before_any_gateway_call() {
+        let repo = Arc::new(FakeRepo::default());
+        let mut intent = make_intent(Uuid::new_v4());
+        intent.capture("ni-txn-zero".into()).unwrap();
+        let id = intent.id;
+        repo.seed(intent);
+        let gateway = Arc::new(FakeGateway::new());
+        let svc = service(repo.clone(), gateway.clone());
+
+        assert!(svc.refund_intent(id, Some(0), "x").await.is_err());
+        assert_eq!(gateway.refund_calls(), 0);
+    }
+
+    /// 409, not 500, for an intent that was never captured — and no gateway call.
+    #[tokio::test]
+    async fn refunding_a_non_captured_intent_is_a_conflict() {
+        let repo = Arc::new(FakeRepo::default());
+        let intent = make_intent(Uuid::new_v4()); // Created, never captured
+        let id = intent.id;
+        repo.seed(intent);
+        let gateway = Arc::new(FakeGateway::new());
+        let svc = service(repo.clone(), gateway.clone());
+
+        let err = svc.refund_intent(id, None, "x").await.expect_err("must be refused");
+
+        assert!(is_conflict(&err), "must be an IntentConflict so the route answers 409: {err}");
+        assert_eq!(gateway.refund_calls(), 0);
+    }
+
+    /// A voided hold was never money; refunding it is a conflict too.
+    #[tokio::test]
+    async fn refunding_a_voided_intent_is_a_conflict() {
+        let repo = Arc::new(FakeRepo::default());
+        let mut intent = make_intent(Uuid::new_v4());
+        intent.status = PaymentIntentStatus::Voided;
+        let id = intent.id;
+        repo.seed(intent);
+        let svc = service(repo.clone(), Arc::new(FakeGateway::new()));
+
+        let err = svc.refund_intent(id, None, "x").await.expect_err("must be refused");
+        assert!(is_conflict(&err));
+    }
+
+    /// A gateway failure is not a conflict (the route answers 5xx so the caller
+    /// retries) and leaves the obligation recorded for the sweep.
+    #[tokio::test]
+    async fn a_gateway_failure_is_retryable_and_leaves_the_obligation_for_the_sweep() {
+        let repo = Arc::new(FakeRepo::default());
+        let mut intent = make_intent(Uuid::new_v4());
+        intent.capture("ni-txn-down".into()).unwrap();
+        let id = intent.id;
+        repo.seed(intent);
+        let gateway = Arc::new(FakeGateway::new().with_refund_failure());
+        let svc = service(repo.clone(), gateway.clone());
+
+        let err = svc.refund_intent(id, None, "x").await.expect_err("gateway is down");
+        assert!(!is_conflict(&err));
+
+        let stored = repo.get(id);
+        assert_eq!(stored.status, PaymentIntentStatus::Captured);
+        assert!(stored.refund_requested_at.is_some());
+        assert_eq!(stored.refund_requested_cents, Some(5_000));
+
+        // The sweep picks it up once the gateway recovers.
+        let healthy = Arc::new(FakeGateway::new());
+        let svc = service(repo.clone(), healthy.clone());
+        assert_eq!(svc.sweep_pending_refunds().await.unwrap(), 1);
+        assert_eq!(repo.get(id).status, PaymentIntentStatus::Refunded);
     }
 
     // Gap 1 + Gap 2 (money-safety review): before this fix, a gateway

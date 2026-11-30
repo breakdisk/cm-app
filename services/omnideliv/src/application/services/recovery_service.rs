@@ -10,7 +10,9 @@ use std::sync::Arc;
 use chrono::{DateTime, Duration, Utc};
 
 use crate::application::services::order_payments::OrderPayments;
+use crate::application::services::order_refunds::{request_refund, RefundPolicy};
 use crate::application::services::CourierDispatch;
+use crate::infrastructure::messaging::{NoopOrderEvents, OrderEvents};
 use crate::domain::entities::{
     telemetry::event_type, Order, OrderStatus, PaymentMethod, PaymentStatus, TelemetryEvent,
 };
@@ -70,6 +72,10 @@ pub struct RecoveryService {
     /// minutes, not hours — but it is a policy knob, not a magic literal:
     /// see `Config::online_no_courier_timeout_mins`.
     online_no_courier_timeout_mins: i64,
+    /// Tells the customer an order was cancelled. Defaults to a no-op so a
+    /// caller that has no broker (and every test) need not supply one.
+    events:    Arc<dyn OrderEvents>,
+    refund_policy: RefundPolicy,
 }
 
 /// A retry reaches further than the first offer. Widening is the only lever
@@ -208,7 +214,68 @@ impl RecoveryService {
         payments: Arc<dyn OrderPayments>,
         online_no_courier_timeout_mins: i64,
     ) -> Self {
-        Self { orders, telemetry, dispatch, payments, online_no_courier_timeout_mins }
+        Self {
+            orders, telemetry, dispatch, payments, online_no_courier_timeout_mins,
+            events: Arc::new(NoopOrderEvents),
+            refund_policy: RefundPolicy::default(),
+        }
+    }
+
+    /// Where `order.cancelled` goes when the no-courier timeout cancels an order.
+    #[must_use]
+    pub fn with_events(mut self, events: Arc<dyn OrderEvents>) -> Self {
+        self.events = events;
+        self
+    }
+
+    #[must_use]
+    pub fn with_refund_policy(mut self, policy: RefundPolicy) -> Self {
+        self.refund_policy = policy;
+        self
+    }
+
+    /// Retries every refund that is owed and not yet confirmed: failed or
+    /// cancelled orders whose payment is still `Captured` (the request never
+    /// succeeded) or `RefundPending` (payments accepted it but we never saw
+    /// `payment.intent.refunded`).
+    ///
+    /// Safe to repeat without limit. Payments treats a repeated refund request as
+    /// a success and re-publishes its event, which is exactly what recovers a
+    /// lost one; `order.refunded` itself is only ever published by the consumer,
+    /// once. One bad order never stops the rest.
+    async fn retry_refunds(&self) {
+        let owed = match self.orders.find_refund_outstanding().await {
+            Ok(o) => o,
+            Err(e) => {
+                tracing::error!(err = %e, "could not list orders owed a refund");
+                return;
+            }
+        };
+
+        for mut order in owed {
+            let order_id = order.id;
+            let was = order.payment_status;
+            let reason = match order.failure_reason.as_deref() {
+                Some(r) => format!("failed_delivery: {r}"),
+                None => "order_cancelled".to_string(),
+            };
+
+            if let Err(e) = request_refund(
+                &mut order, &*self.payments, &*self.telemetry, self.refund_policy, &reason,
+            ).await {
+                tracing::error!(%order_id, err = %e, "refund retry failed — will retry next sweep tick");
+                continue;
+            }
+
+            if order.payment_status != was {
+                if let Err(e) = self.orders.save(&order).await {
+                    tracing::error!(%order_id, err = %e,
+                        "refund requested but the order could not be saved — will retry next sweep tick");
+                    continue;
+                }
+                tracing::warn!(%order_id, "refund request retried successfully");
+            }
+        }
     }
 
     /// One pass. Returns how many orders were escalated, so the caller can log
@@ -331,6 +398,8 @@ impl RecoveryService {
             }
         }
 
+        self.retry_refunds().await;
+
         Ok(escalated)
     }
 
@@ -357,7 +426,11 @@ impl RecoveryService {
             PaymentStatus::Pending => {}
             // Already resolved by an earlier sweep tick or by a courier
             // accepting in the meantime — nothing to do.
-            PaymentStatus::Captured | PaymentStatus::Voided | PaymentStatus::Failed => {}
+            PaymentStatus::Captured
+            | PaymentStatus::Voided
+            | PaymentStatus::Failed
+            | PaymentStatus::RefundPending
+            | PaymentStatus::Refunded => {}
             PaymentStatus::Authorized => {
                 let authorized_at = order.payment_authorized_at.unwrap_or(order.placed_at);
                 if now - authorized_at < Duration::minutes(self.online_no_courier_timeout_mins) {
@@ -406,6 +479,14 @@ impl RecoveryService {
 
         tracing::warn!(order_id = %order_id, intent_id = %intent_id,
             "no courier accepted an authorized order within the timeout — voided and cancelled");
+
+        // The order is cancelled and saved: the customer is told, best effort.
+        if let Err(e) = self.events
+            .order_cancelled(&order, "no courier accepted within the timeout")
+            .await
+        {
+            tracing::error!(err = %e, order_id = %order_id, "order.cancelled publish failed");
+        }
 
         let e = TelemetryEvent::new(
             order.tenant_id, order_id, event_type::PAYMENT_VOIDED, None, None,
@@ -534,6 +615,13 @@ mod sweep_tests {
         async fn find_awaiting_courier(&self) -> anyhow::Result<Vec<Order>> {
             Ok(self.0.lock().unwrap().clone())
         }
+        async fn find_refund_outstanding(&self) -> anyhow::Result<Vec<Order>> {
+            Ok(self.0.lock().unwrap().iter()
+                .filter(|o| matches!(o.status, OrderStatus::Failed | OrderStatus::Cancelled)
+                    && matches!(o.payment_status, PaymentStatus::Captured | PaymentStatus::RefundPending))
+                .cloned()
+                .collect())
+        }
         async fn list_summaries_for_customer(&self, _: Uuid, _: Uuid, _: i64)
             -> anyhow::Result<Vec<crate::domain::repositories::OrderSummary>> { Ok(vec![]) }
         async fn mark_escalated(&self, tenant: Uuid, id: Uuid) -> anyhow::Result<bool> {
@@ -584,6 +672,8 @@ mod sweep_tests {
     #[derive(Default)]
     struct Payments {
         void_calls: Mutex<Vec<Uuid>>,
+        refund_calls: Mutex<Vec<(Uuid, Option<i64>)>>,
+        refund_fails: std::sync::atomic::AtomicBool,
     }
     #[async_trait::async_trait]
     impl OrderPayments for Payments {
@@ -598,6 +688,28 @@ mod sweep_tests {
             self.void_calls.lock().unwrap().push(intent_id);
             Ok(())
         }
+        async fn refund(&self, intent_id: Uuid, amount_cents: Option<i64>, _reason: &str) -> anyhow::Result<()> {
+            self.refund_calls.lock().unwrap().push((intent_id, amount_cents));
+            if self.refund_fails.load(std::sync::atomic::Ordering::SeqCst) {
+                anyhow::bail!("payments unreachable");
+            }
+            Ok(())
+        }
+    }
+
+    /// Records `order.cancelled` publishes.
+    #[derive(Default)]
+    struct Cancelled(Mutex<Vec<Uuid>>);
+    #[async_trait::async_trait]
+    impl OrderEvents for Cancelled {
+        async fn order_placed(&self, _: &Order) -> anyhow::Result<()> { Ok(()) }
+        async fn order_delivered(&self, _: &Order) -> anyhow::Result<()> { Ok(()) }
+        async fn order_cancelled(&self, o: &Order, _: &str) -> anyhow::Result<()> {
+            self.0.lock().unwrap().push(o.id);
+            Ok(())
+        }
+        async fn order_failed(&self, _: &Order) -> anyhow::Result<()> { Ok(()) }
+        async fn order_refunded(&self, _: &Order) -> anyhow::Result<()> { Ok(()) }
     }
 
     /// Old enough to be retried, not old enough to escalate.
@@ -953,5 +1065,126 @@ mod sweep_tests {
 
         assert_eq!(escalation_rows(&telemetry), 1);
         assert!(orders.get(id).escalated_at.is_some());
+    }
+
+    // ── refund retry ─────────────────────────────────────────────────────────
+
+    /// A failed order whose refund request never landed: payment still captured.
+    fn failed_captured_order() -> (Order, Uuid) {
+        let (mut o, intent_id) = authorized_online_order(1);
+        o.courier_claimed(Uuid::new_v4(), None).unwrap();
+        o.payment_captured().unwrap();
+        o.fail("customer_unreachable").unwrap();
+        (o, intent_id)
+    }
+
+    fn sweeper(orders: Arc<Orders>, payments: Arc<Payments>) -> RecoveryService {
+        RecoveryService::new(
+            orders, Arc::new(Telemetry::default()), Arc::new(Dispatch::default()), payments, TEST_TIMEOUT_MINS,
+        )
+    }
+
+    fn stored(orders: &Orders, id: Uuid) -> Order {
+        orders.0.lock().unwrap().iter().find(|o| o.id == id).cloned().unwrap()
+    }
+
+    /// The sweep half of the refund-trap fix: the courier consumer could not reach
+    /// payments, left the order `failed`/`captured`, and the sweep finishes it.
+    #[tokio::test]
+    async fn the_sweep_retries_a_refund_that_never_landed() {
+        let (order, intent_id) = failed_captured_order();
+        let id = order.id;
+        let orders = Arc::new(Orders::seeded(vec![order]));
+        let payments = Arc::new(Payments::default());
+
+        sweeper(orders.clone(), payments.clone()).sweep().await.unwrap();
+
+        let calls = payments.refund_calls.lock().unwrap().clone();
+        assert_eq!(calls, vec![(intent_id, None)], "the full amount, asked once");
+        assert_eq!(stored(&orders, id).payment_status, PaymentStatus::RefundPending);
+        assert_eq!(stored(&orders, id).status, OrderStatus::Failed);
+    }
+
+    /// Payments still down: nothing is lost, the order stays `captured` for the
+    /// next tick, and the sweep does not error.
+    #[tokio::test]
+    async fn a_refund_retry_that_fails_stays_retryable() {
+        let (order, _) = failed_captured_order();
+        let id = order.id;
+        let orders = Arc::new(Orders::seeded(vec![order]));
+        let payments = Arc::new(Payments::default());
+        payments.refund_fails.store(true, std::sync::atomic::Ordering::SeqCst);
+        let svc = sweeper(orders.clone(), payments.clone());
+
+        svc.sweep().await.expect("a payments outage must not fail the sweep");
+        assert_eq!(stored(&orders, id).payment_status, PaymentStatus::Captured);
+
+        payments.refund_fails.store(false, std::sync::atomic::Ordering::SeqCst);
+        svc.sweep().await.unwrap();
+        assert_eq!(stored(&orders, id).payment_status, PaymentStatus::RefundPending);
+    }
+
+    /// `RefundPending` is re-asked too: that is how a lost
+    /// `payment.intent.refunded` is recovered, since payments re-publishes it on a
+    /// repeated request. It does not change the order.
+    #[tokio::test]
+    async fn a_refund_still_pending_is_re_asked_so_a_lost_event_is_recovered() {
+        let (mut order, _) = failed_captured_order();
+        order.payment_refund_requested().unwrap();
+        let id = order.id;
+        let orders = Arc::new(Orders::seeded(vec![order]));
+        let payments = Arc::new(Payments::default());
+
+        sweeper(orders.clone(), payments.clone()).sweep().await.unwrap();
+
+        assert_eq!(payments.refund_calls.lock().unwrap().len(), 1);
+        assert_eq!(stored(&orders, id).payment_status, PaymentStatus::RefundPending);
+    }
+
+    /// An ops cancel after capture shares the same retry.
+    #[tokio::test]
+    async fn the_sweep_also_retries_a_cancelled_captured_order() {
+        let (mut order, _) = failed_captured_order();
+        order.status = OrderStatus::Cancelled;
+        order.failure_reason = None;
+        let id = order.id;
+        let orders = Arc::new(Orders::seeded(vec![order]));
+        let payments = Arc::new(Payments::default());
+
+        sweeper(orders.clone(), payments.clone()).sweep().await.unwrap();
+
+        assert_eq!(stored(&orders, id).payment_status, PaymentStatus::RefundPending);
+    }
+
+    /// Once refunded there is nothing left to ask, however many ticks pass.
+    #[tokio::test]
+    async fn a_refunded_order_is_never_asked_again() {
+        let (mut order, _) = failed_captured_order();
+        order.payment_refund_requested().unwrap();
+        order.payment_refunded(100).unwrap();
+        let orders = Arc::new(Orders::seeded(vec![order]));
+        let payments = Arc::new(Payments::default());
+
+        let svc = sweeper(orders, payments.clone());
+        svc.sweep().await.unwrap();
+        svc.sweep().await.unwrap();
+
+        assert!(payments.refund_calls.lock().unwrap().is_empty());
+    }
+
+    /// The no-courier void tells the customer, through the same event the ops
+    /// cancel route uses.
+    #[tokio::test]
+    async fn the_no_courier_void_publishes_order_cancelled() {
+        let (order, _) = authorized_online_order(TEST_TIMEOUT_MINS + 1);
+        let id = order.id;
+        let orders = Arc::new(Orders::seeded(vec![order]));
+        let events = Arc::new(Cancelled::default());
+        let svc = sweeper(orders, Arc::new(Payments::default())).with_events(events.clone());
+
+        svc.sweep().await.unwrap();
+        svc.sweep().await.unwrap();
+
+        assert_eq!(events.0.lock().unwrap().as_slice(), &[id], "published exactly once");
     }
 }

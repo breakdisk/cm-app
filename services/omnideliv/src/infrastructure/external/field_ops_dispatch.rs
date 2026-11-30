@@ -48,11 +48,73 @@ pub struct FieldOpsDispatch {
     /// Shared with field-ops via `AUTH__JWT_SECRET`. Holding the signer rather
     /// than a signed string is what lets the tenant vary per call.
     jwt: Arc<JwtService>,
+    /// What share of a trip's pay a courier keeps when the delivery fails after
+    /// they claimed it, in basis points (R5). The fee is computed here, at the
+    /// one place every offer passes through, so no caller of `offer` has to know
+    /// about it — and none can forget it.
+    failed_attempt_fee_bps: i64,
+}
+
+/// R5's default: half the trip. A business number that still needs sign-off —
+/// see `Config::failed_attempt_fee_bps`.
+pub const DEFAULT_FAILED_ATTEMPT_FEE_BPS: i64 = 5_000;
+
+/// `trip_cents * bps / 10_000`, rounded down, never negative.
+///
+/// Rounds down because the platform is the one paying it, and computes in
+/// 128 bits so a large trip and a large rate cannot overflow into a wrong fee.
+pub fn attempt_fee_cents(trip_cents: i64, bps: i64) -> i64 {
+    let fee = (trip_cents.max(0) as i128 * bps.max(0) as i128) / 10_000;
+    fee.min(i64::MAX as i128) as i64
 }
 
 impl FieldOpsDispatch {
     pub fn new(base_url: String, jwt: Arc<JwtService>) -> Self {
-        Self { http: reqwest::Client::new(), base_url, jwt }
+        Self {
+            http: reqwest::Client::new(), base_url, jwt,
+            failed_attempt_fee_bps: DEFAULT_FAILED_ATTEMPT_FEE_BPS,
+        }
+    }
+
+    /// Sets the failed-attempt fee rate (`Config::failed_attempt_fee_bps`).
+    #[must_use]
+    pub fn with_failed_attempt_fee_bps(mut self, bps: i64) -> Self {
+        self.failed_attempt_fee_bps = bps;
+        self
+    }
+
+    /// The JSON body of an offer. Pulled out of `offer` so the one field R5 adds
+    /// is testable without a network.
+    #[allow(clippy::too_many_arguments)]
+    fn offer_body(
+        &self,
+        order_id: Uuid,
+        lat: f64,
+        lng: f64,
+        radius_km: f64,
+        trip_cents: i64,
+        tip_cents: i64,
+        cod_amount_cents: i64,
+        offer_card: Option<serde_json::Value>,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "product":      "omnideliv",
+            "external_ref": order_id,
+            "lat":          lat,
+            "lng":          lng,
+            "radius_km":    radius_km,
+            "trip_cents":   trip_cents,
+            "tip_cents":    tip_cents,
+            "cod_amount_cents": cod_amount_cents,
+            // What the courier is paid if they claim the job and it then fails
+            // (R5). field-ops stores it on the assignment and credits it on a
+            // `failed` resolution; it never decides the amount itself.
+            "attempt_fee_cents": attempt_fee_cents(trip_cents, self.failed_attempt_fee_bps),
+            // Forwarded untouched. field-ops stores it and hands it back to
+            // the courier without reading it; serialising `None` as JSON
+            // null is what its `#[serde(default)]` expects.
+            "offer_card":   offer_card,
+        })
     }
 
     /// A single-purpose token scoped to one tenant.
@@ -148,20 +210,9 @@ impl CourierDispatch for FieldOpsDispatch {
             .http
             .post(format!("{}/v1/field-ops/assignments/offer", self.base_url))
             .bearer_auth(token)
-            .json(&serde_json::json!({
-                "product":      "omnideliv",
-                "external_ref": order_id,
-                "lat":          lat,
-                "lng":          lng,
-                "radius_km":    radius_km,
-                "trip_cents":   trip_cents,
-                "tip_cents":    tip_cents,
-                "cod_amount_cents": cod_amount_cents,
-                // Forwarded untouched. field-ops stores it and hands it back to
-                // the courier without reading it; serialising `None` as JSON
-                // null is what its `#[serde(default)]` expects.
-                "offer_card":   offer_card,
-            }))
+            .json(&self.offer_body(
+                order_id, lat, lng, radius_km, trip_cents, tip_cents, cod_amount_cents, offer_card,
+            ))
             .send()
             .await?;
 
@@ -240,6 +291,36 @@ mod tests {
             "http://field-ops:8090".into(),
             Arc::new(JwtService::new("test-secret-at-least-32-chars-long!!", 3600, 86400)),
         )
+    }
+
+    #[test]
+    fn the_attempt_fee_is_a_share_of_the_trip_rounded_down() {
+        assert_eq!(attempt_fee_cents(5_800, 5_000), 2_900, "R5's default is half the trip");
+        assert_eq!(attempt_fee_cents(5_801, 5_000), 2_900, "rounds down, never up");
+        assert_eq!(attempt_fee_cents(5_800, 0), 0, "a zero rate pays nothing");
+        assert_eq!(attempt_fee_cents(5_800, 10_000), 5_800, "100% is the whole trip");
+        assert_eq!(attempt_fee_cents(0, 5_000), 0);
+        assert_eq!(attempt_fee_cents(-100, 5_000), 0, "never negative");
+        assert_eq!(attempt_fee_cents(i64::MAX, 10_000), i64::MAX, "no overflow");
+    }
+
+    /// field-ops reads `attempt_fee_cents` off the offer. It must be there, it
+    /// must be the configured share of this offer's trip, and the existing fields
+    /// must be untouched.
+    #[test]
+    fn an_offer_carries_the_attempt_fee_computed_from_its_own_trip_pay() {
+        let order = Uuid::new_v4();
+        let body = dispatch().offer_body(order, 14.5, 121.0, 5.0, 5_800, 1_000, 7_900, None);
+
+        assert_eq!(body["attempt_fee_cents"], 2_900);
+        assert_eq!(body["trip_cents"], 5_800);
+        assert_eq!(body["external_ref"], serde_json::json!(order));
+        assert_eq!(body["product"], "omnideliv");
+        assert!(body["offer_card"].is_null());
+
+        let tight = dispatch().with_failed_attempt_fee_bps(2_500)
+            .offer_body(order, 14.5, 121.0, 5.0, 5_800, 0, 0, None);
+        assert_eq!(tight["attempt_fee_cents"], 1_450);
     }
 
     /// The property that a static token cannot have: the tenant in the token

@@ -127,4 +127,7 @@ fn internal_router(_state: Arc<AppState>) -> Router<Arc<AppState>> {
         // be charged. No JWT: Istio mTLS gates caller identity on /v1/internal/*.
         .route("/payments/intents/:id/capture", post(payment_intents::capture_intent))
         .route("/payments/intents/:id/void",    post(payment_intents::void_intent))
+        // Refund a captured intent (a failed delivery, an ops cancel). Idempotent;
+        // 409 unless the intent is captured/refunding/refunded.
+        .route("/payments/intents/:id/refund",  post(payment_intents::refund_intent))
 }

@@ -122,4 +122,47 @@ impl OrderPayments for OmniPaymentsClient {
         }
         Ok(())
     }
+
+    async fn refund(&self, intent_id: Uuid, amount_cents: Option<i64>, reason: &str) -> anyhow::Result<()> {
+        let url = format!(
+            "{}/v1/internal/payments/intents/{intent_id}/refund",
+            self.base_url.trim_end_matches('/'),
+        );
+        let resp = self.http
+            .post(&url)
+            .json(&RefundRequest { amount_cents, reason })
+            .send()
+            .await?;
+
+        // 200 is both "accepted" and "already refunded"; 409 (never captured,
+        // voided) and 5xx are failures the caller must see, and retry or
+        // escalate.
+        if let Err(e) = resp.error_for_status_ref() {
+            let body_text = resp.text().await.unwrap_or_default();
+            anyhow::bail!("payments refund failed: {e} — body: {body_text}");
+        }
+        Ok(())
+    }
+}
+
+#[derive(Serialize)]
+struct RefundRequest<'a> {
+    amount_cents: Option<i64>,
+    reason:       &'a str,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The wire contract with payments' `RefundRequest`: `amount_cents` null
+    /// means "everything not yet refunded", and `reason` is always present.
+    #[test]
+    fn the_refund_body_matches_the_payments_route() {
+        let full = serde_json::to_value(RefundRequest { amount_cents: None, reason: "failed_delivery" }).unwrap();
+        assert_eq!(full, serde_json::json!({ "amount_cents": null, "reason": "failed_delivery" }));
+
+        let part = serde_json::to_value(RefundRequest { amount_cents: Some(500), reason: "x" }).unwrap();
+        assert_eq!(part["amount_cents"], 500);
+    }
 }

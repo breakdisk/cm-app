@@ -199,3 +199,149 @@ async fn find_awaiting_courier_carries_the_payment_fields_the_recovery_sweep_nee
     assert_eq!(found.payment_intent_id, Some(intent_id));
     assert!(found.payment_authorized_at.is_some());
 }
+
+/// Migration 0030: the failure and refund states round-trip, and the columns
+/// that carry them survive an update save by a loader that never saw them.
+#[tokio::test]
+async fn a_failed_order_round_trips_through_refund_pending_and_refunded() {
+    let Some(url) = database_url() else { return };
+    let pool = connect(&url).await;
+    let tenant = Uuid::new_v4();
+    let basket_id = a_basket(&pool, tenant).await;
+    let vendor_id = a_vendor(&pool, tenant).await;
+    let repo = PgOrderRepository::new(pool);
+
+    let leg = VendorLeg::settle(tenant, vendor_id, 34_000, 1_500);
+    let mut order = Order::place(
+        tenant, Uuid::new_v4(), basket_id, Uuid::new_v4(),
+        vec![leg], 7_900, 4_000, 5_800, 14.5995, 120.9842,
+    );
+    let prepaid = order.grand_total_cents;
+    order = order.with_payment(PaymentMethod::Online, prepaid);
+    let intent_id = Uuid::new_v4();
+    order.payment_authorized(intent_id).unwrap();
+    order.courier_claimed(Uuid::new_v4(), None).unwrap();
+    order.payment_captured().unwrap();
+    let order_id = order.id;
+    repo.save(&order).await.expect("save captured order");
+
+    // 1. A courier raised an exception: a flag, nothing else.
+    let mut order = repo.find_by_id(tenant, order_id).await.unwrap().unwrap();
+    assert!(order.exception_open_at.is_none());
+    order.exception_raised();
+    repo.save(&order).await.expect("save flagged order");
+    let loaded = repo.find_by_id(tenant, order_id).await.unwrap().unwrap();
+    assert!(loaded.exception_open_at.is_some());
+    assert_eq!(loaded.status, OrderStatus::Collecting);
+    assert_eq!(loaded.payment_status, PaymentStatus::Captured);
+
+    // 2. Ops closed it as failed, and the refund was asked of payments.
+    let mut order = loaded;
+    order.fail("customer_unreachable").unwrap();
+    repo.save(&order).await.expect("save failed order");
+    let loaded = repo.find_by_id(tenant, order_id).await.unwrap().unwrap();
+    assert_eq!(loaded.status, OrderStatus::Failed);
+    assert_eq!(loaded.failure_reason.as_deref(), Some("customer_unreachable"));
+    assert!(loaded.exception_open_at.is_none(), "clearing the flag must persist");
+
+    // The refund was never requested, so the sweep's query must find it.
+    let owed = repo.find_refund_outstanding().await.expect("query");
+    let found = owed.iter().find(|o| o.id == order_id).expect("a failed, captured order is owed a refund");
+    assert_eq!(found.payment_status, PaymentStatus::Captured);
+    assert_eq!(found.payment_intent_id, Some(intent_id));
+
+    let mut order = loaded;
+    order.payment_refund_requested().unwrap();
+    repo.save(&order).await.expect("save refund_pending");
+    let loaded = repo.find_by_id(tenant, order_id).await.unwrap().unwrap();
+    assert_eq!(loaded.payment_status, PaymentStatus::RefundPending);
+    assert!(
+        repo.find_refund_outstanding().await.unwrap().iter().any(|o| o.id == order_id),
+        "refund_pending is still re-asked, which is how a lost event is recovered",
+    );
+
+    // 3. Payments confirmed.
+    let mut order = loaded;
+    order.payment_refunded(prepaid).unwrap();
+    repo.save(&order).await.expect("save refunded");
+    let loaded = repo.find_by_id(tenant, order_id).await.unwrap().unwrap();
+    assert_eq!(loaded.payment_status, PaymentStatus::Refunded);
+    assert_eq!(loaded.refunded_cents, Some(prepaid));
+    assert_eq!(loaded.failure_reason.as_deref(), Some("customer_unreachable"));
+    assert!(
+        !repo.find_refund_outstanding().await.unwrap().iter().any(|o| o.id == order_id),
+        "a refunded order is done",
+    );
+
+    // 4. A stale loader that knows nothing of the refund saves again: the amount
+    //    and the reason must not be erased.
+    let mut stale = loaded;
+    stale.refunded_cents = None;
+    stale.failure_reason = None;
+    repo.save(&stale).await.expect("save stale");
+    let after = repo.find_by_id(tenant, order_id).await.unwrap().unwrap();
+    assert_eq!(after.refunded_cents, Some(prepaid));
+    assert_eq!(after.failure_reason.as_deref(), Some("customer_unreachable"));
+}
+
+/// A cancelled order that took money is owed a refund exactly like a failed one.
+#[tokio::test]
+async fn a_cancelled_captured_order_is_owed_a_refund_but_a_cancelled_cod_order_is_not() {
+    let Some(url) = database_url() else { return };
+    let pool = connect(&url).await;
+    let tenant = Uuid::new_v4();
+    let repo = PgOrderRepository::new(pool.clone());
+
+    let mut paid = Order::place(
+        tenant, Uuid::new_v4(), a_basket(&pool, tenant).await, Uuid::new_v4(),
+        vec![], 4_900, 0, 3_500, 14.5995, 120.9842,
+    );
+    let prepaid = paid.grand_total_cents;
+    paid = paid.with_payment(PaymentMethod::Online, prepaid);
+    paid.payment_authorized(Uuid::new_v4()).unwrap();
+    paid.courier_claimed(Uuid::new_v4(), None).unwrap();
+    paid.payment_captured().unwrap();
+    paid.cancel().unwrap();
+    repo.save(&paid).await.unwrap();
+
+    let mut cod = Order::place(
+        tenant, Uuid::new_v4(), a_basket(&pool, tenant).await, Uuid::new_v4(),
+        vec![], 4_900, 0, 3_500, 14.5995, 120.9842,
+    );
+    cod.cancel().unwrap();
+    repo.save(&cod).await.unwrap();
+
+    let owed = repo.find_refund_outstanding().await.unwrap();
+    assert!(owed.iter().any(|o| o.id == paid.id));
+    assert!(!owed.iter().any(|o| o.id == cod.id));
+}
+
+/// The CHECK constraints rewritten by 0030 accept the new values and still
+/// refuse nonsense — the migration is the only thing standing between a typo in
+/// a status string and a corrupt row.
+#[tokio::test]
+async fn the_status_constraints_accept_the_new_states_and_still_refuse_others() {
+    let Some(url) = database_url() else { return };
+    let pool = connect(&url).await;
+    let tenant = Uuid::new_v4();
+    let basket_id = a_basket(&pool, tenant).await;
+    let repo = PgOrderRepository::new(pool.clone());
+
+    let mut order = Order::place(
+        tenant, Uuid::new_v4(), basket_id, Uuid::new_v4(),
+        vec![], 4_900, 0, 3_500, 14.5995, 120.9842,
+    );
+    repo.save(&order).await.unwrap();
+
+    for (col, bad) in [("status", "exploded"), ("payment_status", "exploded")] {
+        let sql = format!("UPDATE omnideliv.orders SET {col} = $1 WHERE id = $2");
+        let res = sqlx::query(&sql).bind(bad).bind(order.id).execute(&pool).await;
+        assert!(res.is_err(), "{col} = {bad:?} must be refused by its CHECK");
+    }
+
+    order.status = OrderStatus::Failed;
+    order.payment_status = PaymentStatus::RefundPending;
+    repo.save(&order).await.expect("failed / refund_pending are legal");
+    order.payment_status = PaymentStatus::Refunded;
+    repo.save(&order).await.expect("refunded is legal");
+}

@@ -29,6 +29,15 @@ use crate::domain::entities::Order;
 pub trait OrderEvents: Send + Sync {
     async fn order_placed(&self, order: &Order) -> anyhow::Result<()>;
     async fn order_delivered(&self, order: &Order) -> anyhow::Result<()>;
+    /// Ops (or the no-courier sweep) cancelled the order before delivery.
+    /// `reason` is free text for the audit trail, not for the customer.
+    async fn order_cancelled(&self, order: &Order, reason: &str) -> anyhow::Result<()>;
+    /// Ops closed a courier exception as a failed delivery. The reason is on
+    /// `order.failure_reason`.
+    async fn order_failed(&self, order: &Order) -> anyhow::Result<()>;
+    /// Payments confirmed the customer's refund. The amount is on
+    /// `order.refunded_cents`.
+    async fn order_refunded(&self, order: &Order) -> anyhow::Result<()>;
 }
 
 pub struct KafkaOrderEvents {
@@ -50,16 +59,32 @@ impl KafkaOrderEvents {
         })
     }
 
+    /// The ending events carry what their message needs on top of the base
+    /// payload: why, and (for a refund) how much. Null rather than absent when
+    /// unknown, so a consumer's `data["reason"]` is always safe to read.
+    fn ending_payload(order: &Order, reason: Option<&str>) -> serde_json::Value {
+        let mut p = Self::payload(order);
+        p["reason"] = serde_json::json!(reason);
+        p["refunded_cents"] = serde_json::json!(order.refunded_cents);
+        p["payment_status"] = serde_json::json!(order.payment_status.as_str());
+        p
+    }
+
     async fn emit(&self, topic: &str, order: &Order) -> anyhow::Result<()> {
+        self.emit_payload(topic, order, Self::payload(order)).await
+    }
+
+    async fn emit_payload(
+        &self,
+        topic: &str,
+        order: &Order,
+        payload: serde_json::Value,
+    ) -> anyhow::Result<()> {
         // Keyed on the order, not the tenant: every event about one order lands
         // on one partition and therefore in order, which is what stops a
         // "delivered" push arriving before its "placed".
         self.producer
-            .publish_raw(
-                topic,
-                &order.id.to_string(),
-                &serde_json::to_string(&Self::payload(order))?,
-            )
+            .publish_raw(topic, &order.id.to_string(), &serde_json::to_string(&payload)?)
             .await
     }
 }
@@ -73,6 +98,21 @@ impl OrderEvents for KafkaOrderEvents {
     async fn order_delivered(&self, order: &Order) -> anyhow::Result<()> {
         self.emit(topics::OMNIDELIV_ORDER_DELIVERED, order).await
     }
+
+    async fn order_cancelled(&self, order: &Order, reason: &str) -> anyhow::Result<()> {
+        self.emit_payload(topics::OMNIDELIV_ORDER_CANCELLED, order,
+                          Self::ending_payload(order, Some(reason))).await
+    }
+
+    async fn order_failed(&self, order: &Order) -> anyhow::Result<()> {
+        self.emit_payload(topics::OMNIDELIV_ORDER_FAILED, order,
+                          Self::ending_payload(order, order.failure_reason.as_deref())).await
+    }
+
+    async fn order_refunded(&self, order: &Order) -> anyhow::Result<()> {
+        self.emit_payload(topics::OMNIDELIV_ORDER_REFUNDED, order,
+                          Self::ending_payload(order, order.failure_reason.as_deref())).await
+    }
 }
 
 /// Used when the broker is unreachable at startup. Orders still place and
@@ -84,6 +124,9 @@ pub struct NoopOrderEvents;
 impl OrderEvents for NoopOrderEvents {
     async fn order_placed(&self, _: &Order) -> anyhow::Result<()> { Ok(()) }
     async fn order_delivered(&self, _: &Order) -> anyhow::Result<()> { Ok(()) }
+    async fn order_cancelled(&self, _: &Order, _: &str) -> anyhow::Result<()> { Ok(()) }
+    async fn order_failed(&self, _: &Order) -> anyhow::Result<()> { Ok(()) }
+    async fn order_refunded(&self, _: &Order) -> anyhow::Result<()> { Ok(()) }
 }
 
 #[cfg(test)]
@@ -110,6 +153,24 @@ mod tests {
 
         assert_eq!(p["customer_id"], serde_json::json!(o.customer_id));
         assert!(!p["customer_id"].is_null());
+    }
+
+    /// The ending events keep everything the base payload has (engagement
+    /// resolves the recipient from `customer_id`) and add why and how much.
+    #[test]
+    fn an_ending_payload_extends_the_base_payload() {
+        let mut o = order();
+        o.failure_reason = Some("customer_unreachable".into());
+        o.refunded_cents = Some(38_900);
+        let p = KafkaOrderEvents::ending_payload(&o, o.failure_reason.as_deref());
+
+        assert_eq!(p["customer_id"], serde_json::json!(o.customer_id));
+        assert_eq!(p["order_id"], serde_json::json!(o.id));
+        assert_eq!(p["reason"], serde_json::json!("customer_unreachable"));
+        assert_eq!(p["refunded_cents"], serde_json::json!(38_900));
+
+        let unknown = KafkaOrderEvents::ending_payload(&order(), None);
+        assert!(unknown["reason"].is_null() && unknown["refunded_cents"].is_null());
     }
 
     #[test]

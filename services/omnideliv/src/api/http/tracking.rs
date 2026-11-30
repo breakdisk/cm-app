@@ -338,6 +338,7 @@ mod tests {
     fn a_finished_order_never_discloses_a_position() {
         assert!(!discloses_position(Delivered));
         assert!(!discloses_position(Cancelled));
+        assert!(!discloses_position(Failed));
     }
 
     #[test]

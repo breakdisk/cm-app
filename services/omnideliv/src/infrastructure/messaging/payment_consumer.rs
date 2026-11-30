@@ -22,14 +22,18 @@
 //!   the order. No courier was ever offered, so there is nothing to undo on
 //!   that side, and the customer was never charged.
 //!
-//! Both handlers are idempotent against Kafka's at-least-once redelivery.
+//! * On **refunded** (a failed delivery or ops cancel after capture, confirmed by
+//!   payments): move the order's payment to `Refunded`, record the amount, and
+//!   tell the customer.
+//!
+//! Every handler is idempotent against Kafka's at-least-once redelivery.
 
 use std::sync::Arc;
 
 use anyhow::Context;
 use logisticos_events::{
     envelope::Event,
-    payloads::{PaymentIntentAuthorized, PaymentIntentFailed},
+    payloads::{PaymentIntentAuthorized, PaymentIntentFailed, PaymentIntentRefunded},
     topics,
 };
 use uuid::Uuid;
@@ -56,6 +60,7 @@ pub async fn handle(
     telemetry: &Arc<dyn TelemetryRepository>,
     dispatch: &Arc<dyn CourierDispatch>,
     vendor_events: &Arc<dyn super::VendorLegEvents>,
+    order_events: &Arc<dyn super::OrderEvents>,
 ) -> anyhow::Result<()> {
     match topic {
         topics::PAYMENT_INTENT_AUTHORIZED => {
@@ -74,8 +79,75 @@ pub async fn handle(
             }
             handle_failed(evt.tenant_id, evt.data.reference_id, &evt.data.reason, orders, telemetry).await
         }
+        topics::PAYMENT_INTENT_REFUNDED => {
+            let evt: Event<PaymentIntentRefunded> = serde_json::from_value(json)
+                .context("failed to deserialize payment.intent.refunded event")?;
+            if evt.data.purpose != OMNIDELIV_ORDER_PURPOSE {
+                return Ok(());
+            }
+            handle_refunded(
+                evt.tenant_id, evt.data.reference_id, evt.data.intent_id,
+                evt.data.total_refunded_cents, orders, telemetry, order_events,
+            ).await
+        }
         _ => Ok(()),
     }
+}
+
+/// Payments confirmed the customer's refund. `RefundPending` (or `Captured`, if
+/// this event overtook our own save of the request) becomes `Refunded`, the
+/// amount is recorded, the timeline notes it, and the customer is told.
+///
+/// Idempotent: an order already `Refunded` is a duplicate delivery and is left
+/// alone — in particular the customer is not messaged twice. Payments
+/// deliberately re-publishes this event when a refund request is repeated, so
+/// duplicates are expected, not exceptional.
+async fn handle_refunded(
+    tenant_id: Uuid,
+    order_id: Uuid,
+    intent_id: Uuid,
+    refunded_cents: i64,
+    orders: &Arc<dyn OrderRepository>,
+    telemetry: &Arc<dyn TelemetryRepository>,
+    order_events: &Arc<dyn super::OrderEvents>,
+) -> anyhow::Result<()> {
+    let Some(mut order) = orders.find_by_id(tenant_id, order_id).await? else {
+        tracing::warn!(%order_id, "payment.intent.refunded for an unknown order");
+        return Ok(());
+    };
+
+    if order.payment_status == PaymentStatus::Refunded {
+        return Ok(());
+    }
+    // A refund of some other intent is not this order's refund.
+    if order.payment_intent_id != Some(intent_id) {
+        tracing::warn!(%order_id, %intent_id, "payment.intent.refunded names a different intent — ignoring");
+        return Ok(());
+    }
+    // Anything but Captured/RefundPending means money this order never took (or
+    // already returned another way). Erroring would redeliver a message that
+    // can never succeed.
+    if let Err(e) = order.payment_refunded(refunded_cents) {
+        tracing::warn!(%order_id, err = %e, status = ?order.payment_status,
+            "payment.intent.refunded for an order whose payment is not refundable — ignoring");
+        return Ok(());
+    }
+    orders.save(&order).await?;
+
+    let e = TelemetryEvent::new(
+        tenant_id, order_id, event_type::PAYMENT_REFUNDED, None, None,
+        serde_json::json!({ "intent_id": intent_id, "refunded_cents": refunded_cents }),
+    );
+    if let Err(err) = telemetry.append(&e).await {
+        tracing::error!(err = %err, %order_id, "refund telemetry failed");
+    }
+
+    // After the save: the refund is a fact either way, and losing the
+    // notification is the smaller loss.
+    if let Err(err) = order_events.order_refunded(&order).await {
+        tracing::error!(err = %err, %order_id, "order.refunded publish failed");
+    }
+    Ok(())
 }
 
 /// Funds are ring-fenced — offer the job. Idempotent: an order already past
@@ -231,6 +303,25 @@ mod tests {
 
     use crate::domain::entities::{Order, PaymentMethod, VendorLeg};
 
+    fn noop_events() -> Arc<dyn super::super::OrderEvents> {
+        Arc::new(super::super::NoopOrderEvents)
+    }
+
+    /// Counts `order.refunded` publishes.
+    #[derive(Default)]
+    struct RefundedEvents(Mutex<u32>);
+    #[async_trait::async_trait]
+    impl super::super::OrderEvents for RefundedEvents {
+        async fn order_placed(&self, _o: &Order) -> anyhow::Result<()> { Ok(()) }
+        async fn order_delivered(&self, _o: &Order) -> anyhow::Result<()> { Ok(()) }
+        async fn order_cancelled(&self, _o: &Order, _r: &str) -> anyhow::Result<()> { Ok(()) }
+        async fn order_failed(&self, _o: &Order) -> anyhow::Result<()> { Ok(()) }
+        async fn order_refunded(&self, _o: &Order) -> anyhow::Result<()> {
+            *self.0.lock().unwrap() += 1;
+            Ok(())
+        }
+    }
+
     #[derive(Default)]
     struct Orders(Mutex<Vec<Order>>);
     #[async_trait::async_trait]
@@ -344,7 +435,7 @@ mod tests {
 
         let intent = Uuid::new_v4();
         handle(topics::PAYMENT_INTENT_AUTHORIZED, authorized_event(order_id, intent),
-               &orders, &telemetry, &dispatch_trait, &vendor_events).await.unwrap();
+               &orders, &telemetry, &dispatch_trait, &vendor_events, &noop_events()).await.unwrap();
 
         assert_eq!(dispatch.calls.lock().unwrap().len(), 1, "the courier must be offered exactly once");
         let saved = orders.find_by_id(TENANT, order_id).await.unwrap().unwrap();
@@ -370,9 +461,9 @@ mod tests {
 
         let intent = Uuid::new_v4();
         handle(topics::PAYMENT_INTENT_AUTHORIZED, authorized_event(order_id, intent),
-               &orders, &telemetry, &dispatch_trait, &vendor_events).await.unwrap();
+               &orders, &telemetry, &dispatch_trait, &vendor_events, &noop_events()).await.unwrap();
         handle(topics::PAYMENT_INTENT_AUTHORIZED, authorized_event(order_id, intent),
-               &orders, &telemetry, &dispatch_trait, &vendor_events).await.unwrap();
+               &orders, &telemetry, &dispatch_trait, &vendor_events, &noop_events()).await.unwrap();
 
         assert_eq!(dispatch.calls.lock().unwrap().len(), 1, "a redelivery must not offer a second time");
     }
@@ -393,7 +484,7 @@ mod tests {
             Arc::new(super::super::NoopVendorLegEvents);
 
         handle(topics::PAYMENT_INTENT_FAILED, failed_event(order_id, "card_declined"),
-               &orders, &telemetry, &dispatch_trait, &vendor_events).await.unwrap();
+               &orders, &telemetry, &dispatch_trait, &vendor_events, &noop_events()).await.unwrap();
 
         assert!(dispatch.calls.lock().unwrap().is_empty(), "a failed payment must never offer a courier");
         let saved = orders.find_by_id(TENANT, order_id).await.unwrap().unwrap();
@@ -423,9 +514,139 @@ mod tests {
             },
         )).unwrap();
 
-        handle(topics::PAYMENT_INTENT_AUTHORIZED, evt, &orders, &telemetry, &dispatch_trait, &vendor_events)
+        handle(topics::PAYMENT_INTENT_AUTHORIZED, evt, &orders, &telemetry, &dispatch_trait, &vendor_events, &noop_events())
             .await.unwrap();
 
         assert!(dispatch.calls.lock().unwrap().is_empty());
+    }
+
+    // ── payment.intent.refunded ──────────────────────────────────────────────
+
+    /// A failed order whose refund has been asked of payments.
+    fn refund_pending_order() -> (Order, Uuid) {
+        let mut order = online_order();
+        let intent = Uuid::new_v4();
+        order.payment_authorized(intent).unwrap();
+        order.courier_claimed(Uuid::new_v4(), None).unwrap();
+        order.payment_captured().unwrap();
+        order.fail("customer_unreachable").unwrap();
+        order.payment_refund_requested().unwrap();
+        (order, intent)
+    }
+
+    fn refunded_event(order_id: Uuid, intent_id: Uuid, purpose: &str, cents: i64) -> serde_json::Value {
+        serde_json::to_value(Event::new(
+            "logisticos/payments", "payment.intent.refunded", TENANT,
+            PaymentIntentRefunded {
+                intent_id, tenant_id: TENANT, purpose: purpose.into(),
+                reference_type: "order".into(), reference_id: order_id,
+                refunded_cents: cents, total_refunded_cents: cents,
+                currency: "AED".into(), gateway_ref: Some("ni-1".into()),
+            },
+        )).unwrap()
+    }
+
+    async fn deliver_refunded(
+        orders: &Arc<dyn OrderRepository>, events: &Arc<dyn super::super::OrderEvents>, evt: serde_json::Value,
+    ) {
+        let telemetry: Arc<dyn TelemetryRepository> = Arc::new(Telemetry::default());
+        let dispatch: Arc<dyn CourierDispatch> = Arc::new(Dispatch::default());
+        let vendor_events: Arc<dyn super::super::VendorLegEvents> = Arc::new(super::super::NoopVendorLegEvents);
+        handle(topics::PAYMENT_INTENT_REFUNDED, evt, orders, &telemetry, &dispatch, &vendor_events, events)
+            .await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn refunded_completes_a_pending_refund_records_the_amount_and_tells_the_customer() {
+        let (order, intent) = refund_pending_order();
+        let order_id = order.id;
+        let orders: Arc<dyn OrderRepository> = Arc::new(Orders(Mutex::new(vec![order])));
+        let rec = Arc::new(RefundedEvents::default());
+        let events: Arc<dyn super::super::OrderEvents> = rec.clone();
+
+        deliver_refunded(&orders, &events, refunded_event(order_id, intent, "omnideliv_order", 45_900)).await;
+
+        let saved = orders.find_by_id(TENANT, order_id).await.unwrap().unwrap();
+        assert_eq!(saved.payment_status, PaymentStatus::Refunded);
+        assert_eq!(saved.refunded_cents, Some(45_900));
+        assert_eq!(saved.status, OrderStatus::Failed, "the order itself stays failed");
+        assert_eq!(*rec.0.lock().unwrap(), 1);
+    }
+
+    /// Payments re-publishes this event whenever a refund request repeats, so a
+    /// duplicate is normal. The customer must hear about it once.
+    #[tokio::test]
+    async fn a_duplicate_refunded_event_does_not_notify_twice() {
+        let (order, intent) = refund_pending_order();
+        let order_id = order.id;
+        let orders: Arc<dyn OrderRepository> = Arc::new(Orders(Mutex::new(vec![order])));
+        let rec = Arc::new(RefundedEvents::default());
+        let events: Arc<dyn super::super::OrderEvents> = rec.clone();
+
+        let evt = refunded_event(order_id, intent, "omnideliv_order", 45_900);
+        deliver_refunded(&orders, &events, evt.clone()).await;
+        deliver_refunded(&orders, &events, evt).await;
+
+        assert_eq!(*rec.0.lock().unwrap(), 1);
+        let saved = orders.find_by_id(TENANT, order_id).await.unwrap().unwrap();
+        assert_eq!(saved.refunded_cents, Some(45_900));
+    }
+
+    /// The event can overtake our own save of `RefundPending`.
+    #[tokio::test]
+    async fn refunded_is_accepted_for_an_order_still_marked_captured() {
+        let (mut order, intent) = refund_pending_order();
+        order.payment_status = PaymentStatus::Captured;
+        let order_id = order.id;
+        let orders: Arc<dyn OrderRepository> = Arc::new(Orders(Mutex::new(vec![order])));
+        let events = noop_events();
+
+        deliver_refunded(&orders, &events, refunded_event(order_id, intent, "omnideliv_order", 1_000)).await;
+
+        let saved = orders.find_by_id(TENANT, order_id).await.unwrap().unwrap();
+        assert_eq!(saved.payment_status, PaymentStatus::Refunded);
+    }
+
+    #[tokio::test]
+    async fn another_purposes_refund_is_not_ours() {
+        let (order, intent) = refund_pending_order();
+        let order_id = order.id;
+        let orders: Arc<dyn OrderRepository> = Arc::new(Orders(Mutex::new(vec![order])));
+        let events = noop_events();
+
+        deliver_refunded(&orders, &events, refunded_event(order_id, intent, "shipping_fee", 1_000)).await;
+
+        let saved = orders.find_by_id(TENANT, order_id).await.unwrap().unwrap();
+        assert_eq!(saved.payment_status, PaymentStatus::RefundPending);
+    }
+
+    #[tokio::test]
+    async fn a_refund_of_a_different_intent_does_not_settle_this_order() {
+        let (order, _intent) = refund_pending_order();
+        let order_id = order.id;
+        let orders: Arc<dyn OrderRepository> = Arc::new(Orders(Mutex::new(vec![order])));
+        let events = noop_events();
+
+        deliver_refunded(&orders, &events, refunded_event(order_id, Uuid::new_v4(), "omnideliv_order", 1_000)).await;
+
+        let saved = orders.find_by_id(TENANT, order_id).await.unwrap().unwrap();
+        assert_eq!(saved.payment_status, PaymentStatus::RefundPending);
+    }
+
+    /// A refund event for an order that never took payment is dropped, not an
+    /// error: erroring would redeliver a message that can never succeed.
+    #[tokio::test]
+    async fn a_refund_for_an_order_that_was_never_captured_is_ignored() {
+        let mut order = online_order();
+        let intent = Uuid::new_v4();
+        order.payment_authorized(intent).unwrap();
+        let order_id = order.id;
+        let orders: Arc<dyn OrderRepository> = Arc::new(Orders(Mutex::new(vec![order])));
+        let events = noop_events();
+
+        deliver_refunded(&orders, &events, refunded_event(order_id, intent, "omnideliv_order", 1_000)).await;
+
+        let saved = orders.find_by_id(TENANT, order_id).await.unwrap().unwrap();
+        assert_eq!(saved.payment_status, PaymentStatus::Authorized);
     }
 }

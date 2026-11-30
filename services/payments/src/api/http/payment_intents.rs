@@ -140,6 +140,45 @@ pub async fn void_intent(
     Ok(StatusCode::OK)
 }
 
+/// `POST /v1/internal/payments/intents/:id/refund` — refunds a captured
+/// intent, in full or in part. Mesh-internal only, same as `capture`/`void`.
+/// OmniDeliv calls it when a delivery fails after the card was captured.
+#[derive(Debug, Default, serde::Deserialize)]
+pub struct RefundRequest {
+    /// Omit to refund everything not yet refunded; a larger value is clamped.
+    #[serde(default)]
+    pub amount_cents: Option<i64>,
+    /// Why, for the log. Not stored: the intent row has no column for it.
+    #[serde(default)]
+    pub reason: String,
+}
+
+pub async fn refund_intent(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<Uuid>,
+    body: Option<Json<RefundRequest>>,
+) -> Result<(StatusCode, Json<serde_json::Value>), AppError> {
+    let payment_intent_service = state.payment_intent_service.as_ref().ok_or_else(|| {
+        AppError::ServiceUnavailable(
+            "Online card payment is not configured for this deployment (Network \
+             International credentials are unset) — no payment intent can be refunded"
+                .into(),
+        )
+    })?;
+    let req = body.map(|Json(b)| b).unwrap_or_default();
+    // 200 for an accepted refund and for an already-refunded intent alike;
+    // 409 (via `intent_error`) when the intent was never captured.
+    let outcome = payment_intent_service
+        .refund_intent(id, req.amount_cents, &req.reason)
+        .await
+        .map_err(intent_error)?;
+    Ok((StatusCode::OK, Json(serde_json::json!({
+        "refunded_cents": outcome.refunded_cents,
+        "total_refunded_cents": outcome.total_refunded_cents,
+        "gateway_ref": outcome.gateway_ref,
+    }))))
+}
+
 #[cfg(test)]
 mod tests {
     //! Router-level test: with Network International unconfigured, the real
@@ -331,6 +370,22 @@ mod tests {
             .method("POST")
             .uri(format!("/v1/internal/payments/intents/{}/void", uuid::Uuid::new_v4()))
             .body(Body::empty())
+            .expect("build request");
+
+        let resp = app.oneshot(req).await.expect("oneshot request");
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn refund_intent_returns_503_when_network_international_is_unconfigured() {
+        let state = test_state_with_payment_disabled();
+        let app = router(state);
+
+        let req = Request::builder()
+            .method("POST")
+            .uri(format!("/v1/internal/payments/intents/{}/refund", uuid::Uuid::new_v4()))
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"reason":"failed_delivery"}"#))
             .expect("build request");
 
         let resp = app.oneshot(req).await.expect("oneshot request");

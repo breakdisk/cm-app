@@ -19,6 +19,7 @@ fn order_status(s: &str) -> anyhow::Result<OrderStatus> {
         "delivering"       => OrderStatus::Delivering,
         "delivered"        => OrderStatus::Delivered,
         "cancelled"        => OrderStatus::Cancelled,
+        "failed"           => OrderStatus::Failed,
         other => anyhow::bail!("unknown order status in database: {other}"),
     })
 }
@@ -38,6 +39,8 @@ fn payment_status(s: &str) -> anyhow::Result<PaymentStatus> {
         "captured"   => PaymentStatus::Captured,
         "voided"     => PaymentStatus::Voided,
         "failed"     => PaymentStatus::Failed,
+        "refund_pending" => PaymentStatus::RefundPending,
+        "refunded"   => PaymentStatus::Refunded,
         other => anyhow::bail!("unknown payment status in database: {other}"),
     })
 }
@@ -70,9 +73,10 @@ impl OrderRepository for PgOrderRepository {
                 delivery_lat, delivery_lng, customer_name, customer_phone, courier_user_id,
                 delivery_note, payment_method, payment_status, payment_intent_id,
                 prepaid_amount_cents, payment_authorized_at, pending_offer_card,
-                payment_checkout_url, fulfilment
+                payment_checkout_url, fulfilment,
+                exception_open_at, refunded_cents, failure_reason
             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,
-                      $21,$22,$23,$24,$25,$26,$27,$28)
+                      $21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31)
             ON CONFLICT (id) DO UPDATE SET
                 status          = EXCLUDED.status,
                 courier_task_id = EXCLUDED.courier_task_id,
@@ -98,7 +102,14 @@ impl OrderRepository for PgOrderRepository {
                 -- change again, exactly like `goods_total_cents` above them.
                 payment_status         = EXCLUDED.payment_status,
                 payment_intent_id      = EXCLUDED.payment_intent_id,
-                payment_authorized_at  = EXCLUDED.payment_authorized_at
+                payment_authorized_at  = EXCLUDED.payment_authorized_at,
+                -- Failure and refund bookkeeping. `exception_open_at` is a plain
+                -- assignment because clearing it is the point (ops resolved the
+                -- exception); the other two only ever gain a value, so a stale
+                -- load that predates them must not erase what a later save wrote.
+                exception_open_at = EXCLUDED.exception_open_at,
+                refunded_cents    = COALESCE(EXCLUDED.refunded_cents, omnideliv.orders.refunded_cents),
+                failure_reason    = COALESCE(EXCLUDED.failure_reason, omnideliv.orders.failure_reason)
             "#,
         )
         .bind(o.id).bind(o.tenant_id).bind(o.customer_id).bind(o.basket_id).bind(o.plan_id)
@@ -114,6 +125,7 @@ impl OrderRepository for PgOrderRepository {
         .bind(&o.pending_offer_card)
         .bind(&o.payment_checkout_url)
         .bind(o.fulfilment.as_str())
+        .bind(o.exception_open_at).bind(o.refunded_cents).bind(&o.failure_reason)
         .execute(&mut *tx).await?;
 
         for l in &o.legs {
@@ -161,41 +173,28 @@ impl OrderRepository for PgOrderRepository {
 
         let mut out = Vec::with_capacity(rows.len());
         for r in &rows {
-            let status: String = r.get("status");
-            let pm: String = r.get("payment_method");
-            let ps: String = r.get("payment_status");
-            out.push(Order {
-                id:                 r.get("id"),
-                tenant_id:          r.get("tenant_id"),
-                customer_id:        r.get("customer_id"),
-                basket_id:          r.get("basket_id"),
-                plan_id:            r.get("plan_id"),
-                status:             order_status(&status)?,
-                fulfilment:         fulfilment_of(r)?,
-                delivery_lat:       r.get("delivery_lat"),
-                delivery_lng:       r.get("delivery_lng"),
-                courier_user_id:    r.get("courier_user_id"),
-                customer_name:      r.get("customer_name"),
-            delivery_note:      r.get("delivery_note"),
-                customer_phone:     r.get("customer_phone"),
-                goods_total_cents:  r.get("goods_total_cents"),
-                delivery_fee_cents: r.get("delivery_fee_cents"),
-                tip_cents:          r.get("tip_cents"),
-                grand_total_cents:  r.get("grand_total_cents"),
-                courier_trip_cents: r.get("courier_trip_cents"),
-                courier_task_id:    r.get("courier_task_id"),
-                legs:               Vec::new(),
-                placed_at:          r.get("placed_at"),
-                delivered_at:       r.get("delivered_at"),
-                payment_method:        payment_method(&pm)?,
-                payment_status:        payment_status(&ps)?,
-                payment_intent_id:     r.get("payment_intent_id"),
-                prepaid_amount_cents:  r.get("prepaid_amount_cents"),
-                payment_authorized_at: r.get("payment_authorized_at"),
-                pending_offer_card:    r.get("pending_offer_card"),
-                payment_checkout_url:  r.get("payment_checkout_url"),
-                escalated_at:          r.get("escalated_at"),
-            });
+            out.push(order_from_row(r, Vec::new())?);
+        }
+        Ok(out)
+    }
+
+    async fn find_refund_outstanding(&self) -> anyhow::Result<Vec<Order>> {
+        // Legs are not loaded, for the same reason as `find_awaiting_courier`:
+        // the retry only reads status, payment fields and the intent id.
+        let rows = sqlx::query(
+            "SELECT * FROM omnideliv.orders
+              WHERE status IN ('failed', 'cancelled')
+                AND payment_status IN ('captured', 'refund_pending')
+                AND payment_intent_id IS NOT NULL
+              ORDER BY placed_at ASC
+              LIMIT 200",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+
+        let mut out = Vec::with_capacity(rows.len());
+        for r in &rows {
+            out.push(order_from_row(r, Vec::new())?);
         }
         Ok(out)
     }
@@ -362,40 +361,50 @@ impl OrderRepository for PgOrderRepository {
             });
         }
 
-        let status: String = r.get("status");
-        let pm: String = r.get("payment_method");
-        let ps: String = r.get("payment_status");
-        Ok(Some(Order {
-            id:                 r.get("id"),
-            tenant_id:          r.get("tenant_id"),
-            customer_id:        r.get("customer_id"),
-            basket_id:          r.get("basket_id"),
-            plan_id:            r.get("plan_id"),
-            status:             order_status(&status)?,
-            fulfilment:         fulfilment_of(&r)?,
-            delivery_lat:       r.get("delivery_lat"),
-            delivery_lng:       r.get("delivery_lng"),
-            courier_user_id:    r.get("courier_user_id"),
-            customer_name:      r.get("customer_name"),
-            delivery_note:      r.get("delivery_note"),
-            customer_phone:     r.get("customer_phone"),
-            goods_total_cents:  r.get("goods_total_cents"),
-            delivery_fee_cents: r.get("delivery_fee_cents"),
-            tip_cents:          r.get("tip_cents"),
-            grand_total_cents:  r.get("grand_total_cents"),
-            courier_trip_cents: r.get("courier_trip_cents"),
-            courier_task_id:    r.get("courier_task_id"),
-            legs,
-            placed_at:          r.get("placed_at"),
-            delivered_at:       r.get("delivered_at"),
-            payment_method:        payment_method(&pm)?,
-            payment_status:        payment_status(&ps)?,
-            payment_intent_id:     r.get("payment_intent_id"),
-            prepaid_amount_cents:  r.get("prepaid_amount_cents"),
-            payment_authorized_at: r.get("payment_authorized_at"),
-            pending_offer_card:    r.get("pending_offer_card"),
-            payment_checkout_url:  r.get("payment_checkout_url"),
-            escalated_at:          r.get("escalated_at"),
-        }))
+        Ok(Some(order_from_row(&r, legs)?))
     }
+}
+
+/// One `orders` row, with whatever legs the caller loaded. The single place the
+/// column list is mapped, so a new column cannot be read by one query and
+/// forgotten by another.
+fn order_from_row(r: &sqlx::postgres::PgRow, legs: Vec<VendorLeg>) -> anyhow::Result<Order> {
+    let status: String = r.get("status");
+    let pm: String = r.get("payment_method");
+    let ps: String = r.get("payment_status");
+    Ok(Order {
+        id:                 r.get("id"),
+        tenant_id:          r.get("tenant_id"),
+        customer_id:        r.get("customer_id"),
+        basket_id:          r.get("basket_id"),
+        plan_id:            r.get("plan_id"),
+        status:             order_status(&status)?,
+        fulfilment:         fulfilment_of(r)?,
+        delivery_lat:       r.get("delivery_lat"),
+        delivery_lng:       r.get("delivery_lng"),
+        courier_user_id:    r.get("courier_user_id"),
+        customer_name:      r.get("customer_name"),
+        delivery_note:      r.get("delivery_note"),
+        customer_phone:     r.get("customer_phone"),
+        goods_total_cents:  r.get("goods_total_cents"),
+        delivery_fee_cents: r.get("delivery_fee_cents"),
+        tip_cents:          r.get("tip_cents"),
+        grand_total_cents:  r.get("grand_total_cents"),
+        courier_trip_cents: r.get("courier_trip_cents"),
+        courier_task_id:    r.get("courier_task_id"),
+        legs,
+        placed_at:          r.get("placed_at"),
+        delivered_at:       r.get("delivered_at"),
+        payment_method:        payment_method(&pm)?,
+        payment_status:        payment_status(&ps)?,
+        payment_intent_id:     r.get("payment_intent_id"),
+        prepaid_amount_cents:  r.get("prepaid_amount_cents"),
+        payment_authorized_at: r.get("payment_authorized_at"),
+        pending_offer_card:    r.get("pending_offer_card"),
+        payment_checkout_url:  r.get("payment_checkout_url"),
+        exception_open_at:     r.get("exception_open_at"),
+        refunded_cents:        r.get("refunded_cents"),
+        failure_reason:        r.get("failure_reason"),
+        escalated_at:          r.get("escalated_at"),
+    })
 }

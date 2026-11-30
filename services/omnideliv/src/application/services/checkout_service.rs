@@ -620,6 +620,9 @@ mod place_tests {
         }
         async fn capture(&self, _intent_id: Uuid, _amount_cents: Option<i64>) -> anyhow::Result<()> { Ok(()) }
         async fn void(&self, _intent_id: Uuid) -> anyhow::Result<()> { Ok(()) }
+        async fn refund(&self, _intent_id: Uuid, _amount_cents: Option<i64>, _reason: &str) -> anyhow::Result<()> {
+            unreachable!("checkout never refunds")
+        }
     }
 
     fn service(
