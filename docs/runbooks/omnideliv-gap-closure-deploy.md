@@ -2,6 +2,116 @@
 
 Spec: `docs/superpowers/specs/2026-11-30-omnideliv-gap-closure-design.md`.
 
+## Deploy order (read first)
+
+The order matters. A `CourierEvent` variant that a consumer cannot deserialize
+fails **every** message on its partition. OmniDeliv must therefore be running
+with the `ExceptionResolved` / `Unknown` arms before field-ops can publish
+`ExceptionResolved`.
+
+PRs #128 (driver app and field-ops security fixes) and #155 (venue lifecycle
+controls) are already on `master`. Deploying this branch's images deploys them
+too. Nothing separate is owed for them beyond this rollout.
+
+### 0. Before anything
+
+1. **NI credentials (production only).** payments now **refuses to boot** in
+   `APP__ENV=production` if any NI value is empty, starts with `sandbox-`, or
+   if the base URL is NI's sandbox. Set the real `NETWORK_INTERNATIONAL__*`
+   values first, or the payments container will crash-loop. Outside production
+   it only logs a warning naming the placeholder keys.
+
+   `docker-compose.yml` **hardcodes**
+   `NETWORK_INTERNATIONAL__BASE_URL: https://api-gateway.sandbox.ngenius-payments.com`
+   and sets `APP__ENV: development`. The VPS today therefore runs payments against
+   NI's sandbox, in development mode. When it moves to `production`, the
+   base URL has to be overridden at the same time. Otherwise the guard refuses
+   the boot, which is the point of the guard.
+2. **Kafka topics.** Run `scripts/create-kafka-topics.sh` against the broker. The
+   new topics are:
+   - `logisticos.payments.intent.refunded`
+   - `omnideliv.order.{cancelled,failed,refunded}`
+   - `omnideliv.basket.proposed`
+   - `omnideliv.vendor.leg.picked_up`
+   - `omnideliv.vendor.payout.accrued`
+
+   A consumer that subscribes before its topic exists stays deaf until it is
+   restarted.
+3. **Vendor custom domains become unverified.** Migration omnideliv `0032`
+   marks every already-claimed `custom_domain` unverified and gives it a fresh
+   token. Storefront lookup by domain then stops matching until the vendor
+   publishes the TXT record and verifies (see "Vendor domains" below). Lookup by
+   slug is unaffected. Warn any vendor serving on its own domain **before** the
+   deploy:
+   ```sql
+   SELECT id, name, custom_domain FROM omnideliv.vendors WHERE custom_domain IS NOT NULL;
+   ```
+4. **New knobs**, all optional with safe defaults:
+   - `FAILED_ATTEMPT_FEE_BPS` defaults to `5000`, meaning a failed attempt pays
+     the courier 50% of the trip. **This needs business sign-off.**
+   - `FAILED_DELIVERY_REFUND_POLICY` defaults to `full`, which is the only value
+     accepted.
+   - `GATEWAY__ROUTES_FILE` is unset by default, which keeps today's routing
+     exactly.
+
+### 1. Roll out, in this order
+
+On the VPS, in `/etc/dokploy/compose/oscargomarketnet-logisticosbackend-pqfh0u/code/`,
+once GHCR has the images built from the merge:
+
+```bash
+docker compose pull payments omnideliv engagement field-ops api-gateway
+```
+```bash
+docker compose up -d payments
+```
+```bash
+docker compose up -d omnideliv
+```
+```bash
+docker compose up -d engagement
+```
+```bash
+docker compose up -d field-ops
+```
+```bash
+docker compose up -d api-gateway
+```
+
+| Step | Service | Migrations | Why here |
+|---|---|---|---|
+| 1 | payments | none | Serves the refund route OmniDeliv calls. Publishes `intent.refunded`. |
+| 2 | omnideliv | `0030`-`0033` | Has to understand `ExceptionResolved` before field-ops sends it. |
+| 3 | engagement | none | Consumes the new order and vendor topics. Before this step those events simply wait in Kafka. |
+| 4 | field-ops | `0012` | Starts publishing `ExceptionResolved`. |
+| 5 | api-gateway | none | No behaviour change without `GATEWAY__ROUTES_FILE`. |
+
+Check after each step: `/health` and `/ready` are green, and the container log
+shows no `migrate` error.
+
+### 2. Afterwards
+
+- Resolve the three stuck orders (next section).
+- Courier APK: install the CI-built `omnideliv-driver-android` debug APK on a
+  device. Check that "Report an issue" sends `lat`/`lng`:
+  ```sql
+  SELECT capture_lat, capture_lng, device_timestamp FROM field_ops.assignment_exceptions
+   ORDER BY server_timestamp DESC LIMIT 1;
+  ```
+  Check it once with location permission and once without. Without permission
+  it must still send, with no fix.
+- NI partial capture, refund and void: run "NI sandbox verification" at the end
+  of this file before relying on partial capture or refunds in production.
+
+### Known gaps left by this rollout
+
+- **Ops cannot cancel an order a courier already holds** (`collecting` or
+  `delivering`). It returns 409 on purpose. Use the field-ops exception flow, or
+  wait for a field-ops assignment-cancel endpoint, which does not exist yet.
+- An `Online` order cancelled while its payment is still `pending` can receive
+  a late authorization that nothing voids. This predates this branch.
+- Vendor alerts are WhatsApp/SMS only. Push (FCM) waits for an FCM project.
+
 ## Stuck orders
 
 Three live orders have no courier and have been escalating every minute since
@@ -222,3 +332,41 @@ compose file. The host running cron must be able to resolve the container name
   vendor's CNAME to the platform provides that.
 - The verify endpoint has no per-vendor rate limit in the service (each call is
   one DNS query behind a vendor login). Add a limit at the API gateway if abused.
+
+## NI sandbox verification
+
+N-Genius's public docs could not be reached from the build environment. The
+behaviour below is therefore **assumed by the code and not yet confirmed**. Run
+this once against the NI sandbox with real sandbox credentials. Use a test card
+from NI's sandbox documentation.
+
+1. **Partial capture.** Place an `Online` OmniDeliv order and let a courier
+   claim it. That is the capture point, and it captures `prepaid_amount_cents`.
+   For a foodcourt order where one stall rejected, the accepted subtotal is
+   captured (migration `0020`). Then check:
+   - the NI portal shows the order `CAPTURED`/`PARTIALLY_CAPTURED` with that
+     amount;
+   - whether the uncaptured remainder of the hold is **released** or **stays
+     held**. If it stays held, a void of the remainder is needed and is not
+     implemented;
+   - `payments.payment_intents.captured_amount_cents` equals the captured amount.
+2. **Refund.** Resolve that order's courier exception as `failed`:
+   ```bash
+   curl -X POST "$GW/v1/field-ops/admin/exceptions/$EXC_ID/resolve" -H "Authorization: Bearer $ADMIN_TOKEN" -H 'content-type: application/json' -d '{"resolution":"failed","note":"sandbox refund check"}'
+   ```
+   Confirm all of the following:
+   - NI shows a refund of the captured amount;
+   - `payment_intents.status = 'refunded'` and `refunded_cents` is set;
+   - the order reaches `payment_status = 'refunded'`;
+   - `omnideliv.order.refunded` is on the topic.
+
+   If NI's refund endpoint path differs from
+   `POST {base}/transactions/{ref}/refund` in `network_international.rs`, this is
+   where it shows up.
+3. **Void.** Place an `Online` order and let no courier claim it for
+   `online_no_courier_timeout_mins` (30). Confirm NI shows the authorization
+   reversed and the order is `cancelled`/`voided`. The void endpoint is marked
+   unverified in the adapter, and NI documents voids as same-day only.
+
+Record what NI actually did against each step in this file, and correct the
+adapter where it differs.
