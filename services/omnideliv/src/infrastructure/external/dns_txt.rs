@@ -2,6 +2,7 @@
 //! resolver configuration (`/etc/resolv.conf`).
 
 use async_trait::async_trait;
+use hickory_resolver::proto::rr::RData;
 use hickory_resolver::TokioResolver;
 
 use crate::application::services::domain_verification::DomainTxtLookup;
@@ -14,8 +15,8 @@ pub struct SystemTxtLookup {
 
 impl SystemTxtLookup {
     pub fn from_system_conf() -> Self {
-        let resolver = match TokioResolver::builder_tokio() {
-            Ok(b) => Some(b.build()),
+        let resolver = match TokioResolver::builder_tokio().and_then(|b| b.build()) {
+            Ok(r) => Some(r),
             Err(e) => {
                 tracing::warn!(error = %e, "omnideliv: no system DNS config -- domain verification disabled");
                 None
@@ -34,11 +35,16 @@ impl DomainTxtLookup for SystemTxtLookup {
             .ok_or_else(|| anyhow::anyhow!("no DNS resolver configured"))?;
         match resolver.txt_lookup(name).await {
             Ok(lookup) => Ok(lookup
+                .answers()
                 .iter()
+                .filter_map(|record| match &record.data {
+                    RData::TXT(txt) => Some(txt),
+                    _ => None,
+                })
                 .map(|txt| {
                     // One TXT record may be split into several <=255-byte
                     // strings; they are one logical value.
-                    txt.txt_data()
+                    txt.txt_data
                         .iter()
                         .map(|chunk| String::from_utf8_lossy(chunk).into_owned())
                         .collect::<String>()

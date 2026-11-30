@@ -134,7 +134,7 @@ reqwest      = { version = "0.12", default-features = false, features = ["json",
 # DNS TXT lookups (OmniDeliv vendor-domain ownership proof). No TLS/DoH
 # features: plain system-resolver UDP/TCP is all a TXT challenge needs, and it
 # keeps openssl (banned in deny.toml) out of the tree.
-hickory-resolver = { version = "0.25", default-features = false, features = ["tokio", "system-config"] }
+hickory-resolver = { version = "0.26.2", default-features = false, features = ["tokio", "system-config"] }
 
 # Object storage (S3-compatible)
 # `default-features = false` here is a security fix, not tidying. These SDKs'
