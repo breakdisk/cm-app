@@ -117,6 +117,10 @@ pub const PAYMENT_INTENT_AUTHORIZED:      &str = "logisticos.payments.intent.aut
 /// Emitted when an authorization hold is released without ever being captured
 /// (OmniDeliv's no-courier path). Must be pre-created on the broker.
 pub const PAYMENT_INTENT_VOIDED:          &str = "logisticos.payments.intent.voided";
+/// Emitted when a captured intent's refund has been accepted by the gateway
+/// (full or partial). OmniDeliv's failed-delivery and ops-cancel paths wait on
+/// it to mark an order `refunded`. Must be pre-created on the broker.
+pub const PAYMENT_INTENT_REFUNDED:        &str = "logisticos.payments.intent.refunded";
 
 // Engagement
 pub const NOTIFICATION_QUEUED:       &str = "logisticos.engagement.notification.queued";
@@ -162,6 +166,17 @@ pub const HOME_NOTICE:               &str = "logisticos.order.home.notice";
 // way it consumes logistics events — a product's customers are still customers.
 pub const OMNIDELIV_ORDER_PLACED:    &str = "omnideliv.order.placed";
 pub const OMNIDELIV_ORDER_DELIVERED: &str = "omnideliv.order.delivered";
+/// Ops or the no-courier sweep cancelled the order before delivery.
+pub const OMNIDELIV_ORDER_CANCELLED: &str = "omnideliv.order.cancelled";
+/// Ops closed a courier exception as a failed delivery (courier exceptions
+/// Phase 2). Terminal; a refund, if any, follows as `order.refunded`.
+pub const OMNIDELIV_ORDER_FAILED:    &str = "omnideliv.order.failed";
+/// The customer's card refund was accepted by the gateway.
+pub const OMNIDELIV_ORDER_REFUNDED:  &str = "omnideliv.order.refunded";
+/// Plan 10 Task 4's remaining lifecycle events (analytics and engagement).
+pub const OMNIDELIV_BASKET_PROPOSED:       &str = "omnideliv.basket.proposed";
+pub const OMNIDELIV_VENDOR_LEG_PICKED_UP:  &str = "omnideliv.vendor.leg.picked_up";
+pub const OMNIDELIV_VENDOR_PAYOUT_ACCRUED: &str = "omnideliv.vendor.payout.accrued";
 
 // Vendor-facing, and keyed on `vendor_id` rather than `order_id` (ADR-0017).
 //
@@ -198,6 +213,9 @@ mod tests {
     fn omnideliv_topics_are_namespaced_to_the_product() {
         let topics: &[&str] = &[
             OMNIDELIV_ORDER_PLACED, OMNIDELIV_ORDER_DELIVERED,
+            OMNIDELIV_ORDER_CANCELLED, OMNIDELIV_ORDER_FAILED, OMNIDELIV_ORDER_REFUNDED,
+            OMNIDELIV_BASKET_PROPOSED, OMNIDELIV_VENDOR_LEG_PICKED_UP,
+            OMNIDELIV_VENDOR_PAYOUT_ACCRUED,
             OMNIDELIV_VENDOR_LEG_RECEIVED, OMNIDELIV_VENDOR_LEG_ACCEPTED,
             OMNIDELIV_VENDOR_LEG_REJECTED,
         ];
@@ -235,7 +253,7 @@ mod tests {
             INVOICE_GENERATED, PAYMENT_RECEIVED,
             COD_COLLECTED, WEIGHT_ADJUSTMENT_INVOICED,
             WALLET_WITHDRAWAL_DISBURSED, WALLET_WITHDRAWAL_REJECTED,
-            PAYMENT_INTENT_CAPTURED, PAYMENT_INTENT_FAILED, PAYMENT_INTENT_AUTHORIZED, PAYMENT_INTENT_VOIDED,
+            PAYMENT_INTENT_CAPTURED, PAYMENT_INTENT_FAILED, PAYMENT_INTENT_AUTHORIZED, PAYMENT_INTENT_VOIDED, PAYMENT_INTENT_REFUNDED,
             NOTIFICATION_QUEUED, CAMPAIGN_TRIGGERED, CAMPAIGN_COMPLETED, CUSTOMER_SEGMENT_UPDATED,
             TASK_ASSIGNED,
             RECEIPT_EMAIL_REQUESTED, DELIVERY_FEEDBACK_SUBMITTED,

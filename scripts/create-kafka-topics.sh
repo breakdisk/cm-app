@@ -148,6 +148,12 @@ create_topic "fieldops.courier" 1
 # "delivered" push can never overtake its own "placed".
 create_topic "omnideliv.order.placed" 1
 create_topic "omnideliv.order.delivered" 1
+create_topic "omnideliv.order.cancelled" 1
+create_topic "omnideliv.order.failed" 1
+create_topic "omnideliv.order.refunded" 1
+create_topic "omnideliv.basket.proposed" 1
+create_topic "omnideliv.vendor.leg.picked_up" 1
+create_topic "omnideliv.vendor.payout.accrued" 1
 
 # OmniDeliv vendor legs (ADR-0017) — one message per vendor per order, keyed on
 # vendor_id so a stall's own work arrives in order. Created here for the same
@@ -207,6 +213,7 @@ create_topic "logisticos.payments.intent.authorized"
 create_topic "logisticos.payments.intent.captured"
 create_topic "logisticos.payments.intent.failed"
 create_topic "logisticos.payments.intent.voided"
+create_topic "logisticos.payments.intent.refunded"
 
 # SaaS subscription lifecycle. Consumed by engagement for renewal and
 # dunning notices -- a renewal nobody is told about is a lapse.
