@@ -299,16 +299,16 @@ async fn a_driver_reads_only_proofs_they_captured() {
     assert!(empty(&h::list_pops(me(), q(s.their_pop.shipment_id), state(&pool)).await.expect("list")));
 }
 
-/// Operators read the tenant; roles outside the policy read nothing.
+/// Operators (incl. readonly and finance) read the tenant; roles outside the policy read nothing.
 #[tokio::test]
 async fn operators_read_the_tenant_and_other_roles_read_nothing() {
     let Some(pool) = pool().await else { return };
     let s = seed(&pool).await;
-    for role in ["admin", "tenant_admin", "dispatcher", "ops", "support"] {
+    for role in ["admin", "tenant_admin", "dispatcher", "ops", "support", "readonly", "finance"] {
         let c = claims(s.tenant, Uuid::new_v4(), &[role], None);
         let _ = h::get_pod(c, Path(s.their_pod.id), state(&pool)).await.unwrap_or_else(|e| panic!("{role}: {e:?}"));
     }
-    for role in ["finance", "readonly", "hub_scanner", "mystery"] {
+    for role in ["hub_scanner", "partner", "mystery"] {
         let c = claims(s.tenant, s.mine, &[role], None);
         let e = h::get_pod(c, Path(s.my_pod.id), state(&pool)).await.expect_err(role);
         assert!(is_not_found(&e), "{role}: {e:?}");
