@@ -3,7 +3,6 @@ package net.cargomarket.omnideliv.courier.ui
 import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
-import io.mockk.captureNullable
 import io.mockk.mockk
 import io.mockk.slot
 import kotlinx.coroutines.Dispatchers
