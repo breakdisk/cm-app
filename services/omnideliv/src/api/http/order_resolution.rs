@@ -8,7 +8,7 @@
 //! |-------------------------------|-----------------------------------------------|
 //! | `Pending` (nothing paid, COD) | cancelled                                      |
 //! | `Authorized` (hold only)      | hold voided, then cancelled                    |
-//! | `Captured`                    | cancelled, full refund requested               |
+//! | `Captured`, courier-held       | `409`: resolve via field-ops (resolution=failed) |
 //! | already `Cancelled`           | `200`, and a still-owed refund is re-requested |
 //! | `Delivered` or `Failed`       | `409`                                          |
 //!
@@ -95,6 +95,18 @@ impl Resolver<'_> {
         let mut order = self.orders.find_by_id(tenant_id, order_id).await
             .map_err(CancelError::Internal)?
             .ok_or(CancelError::NotFound)?;
+
+        // A courier holds this job. Cancelling here would refund the customer
+        // while field-ops still lets that courier finish, be paid and debit
+        // COD — and the `delivered` that follows is refused on a cancelled
+        // order. Ending a held job is the exception flow's decision, which
+        // closes the assignment and the order together.
+        if matches!(order.status, OrderStatus::Collecting | OrderStatus::Delivering) {
+            return Err(CancelError::Conflict(
+                "a courier holds this order; resolve it through \
+                 POST /v1/field-ops/admin/exceptions/:id/resolve with resolution=failed".into(),
+            ));
+        }
 
         let newly_cancelled = order.status != OrderStatus::Cancelled;
         order.cancel().map_err(|e| CancelError::Conflict(e.to_string()))?;
@@ -345,20 +357,53 @@ mod tests {
         assert!(rig.events.0.lock().unwrap().is_empty());
     }
 
+    /// A captured order a courier holds is not ops' to cancel: the refund would
+    /// go out while field-ops still lets the courier finish. No money moves.
     #[tokio::test]
-    async fn a_captured_order_cancels_and_requests_a_full_refund() {
-        let (rig, id) = Rig::new(captured_order(), Payments::default());
+    async fn a_courier_held_captured_order_is_a_conflict_and_moves_no_money() {
+        for status in [OrderStatus::Collecting, OrderStatus::Delivering] {
+            let mut o = captured_order();
+            o.status = status;
+            let (rig, id) = Rig::new(o, Payments::default());
+
+            let err = rig.cancel(id).await.unwrap_err();
+
+            assert!(matches!(err, CancelError::Conflict(_)), "{status:?}");
+            assert_eq!(rig.order(id).status, status);
+            assert_eq!(rig.order(id).payment_status, PaymentStatus::Captured);
+            assert_eq!(*rig.payments.refunds.lock().unwrap() + *rig.payments.voids.lock().unwrap(), 0);
+            assert!(rig.events.0.lock().unwrap().is_empty());
+        }
+    }
+
+    /// Captured payment on an order that is no longer courier-held: the legacy /
+    /// sweep-retry case (cancelled before this guard existed, refund never landed).
+    /// `settle_payment`'s Captured branch is reachable from cancel only this way;
+    /// a live `Collecting`/`Delivering` order never gets that far.
+    fn cancelled_captured_order() -> Order {
+        let mut o = captured_order();
+        o.cancel().unwrap();
+        assert_eq!(o.payment_status, PaymentStatus::Captured);
+        o
+    }
+
+    /// The refund is requested, but `order.cancelled` is not published again:
+    /// the order was already cancelled.
+    #[tokio::test]
+    async fn an_already_cancelled_captured_order_gets_its_refund_requested() {
+        let (rig, id) = Rig::new(cancelled_captured_order(), Payments::default());
 
         let r = rig.cancel(id).await.unwrap();
 
         assert_eq!((r.status, r.payment_status, r.refund_requested), ("cancelled", "refund_pending", true));
         assert_eq!(*rig.payments.refunds.lock().unwrap(), 1);
+        assert!(rig.events.0.lock().unwrap().is_empty(), "no second order.cancelled");
     }
 
-    /// The cancel stands even if payments is down; the sweep owes the refund.
+    /// Payments down: the order stays cancelled/captured for the sweep.
     #[tokio::test]
-    async fn a_refund_failure_still_cancels_and_leaves_the_refund_for_the_sweep() {
-        let (rig, id) = Rig::new(captured_order(), Payments { refund_fails: true, ..Default::default() });
+    async fn a_refund_failure_leaves_the_refund_for_the_sweep() {
+        let (rig, id) = Rig::new(cancelled_captured_order(), Payments { refund_fails: true, ..Default::default() });
 
         let r = rig.cancel(id).await.unwrap();
 
@@ -367,21 +412,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_repeated_cancel_is_idempotent_and_announces_once() {
-        let (rig, id) = Rig::new(captured_order(), Payments::default());
+    async fn a_repeated_cancel_is_idempotent() {
+        let (rig, id) = Rig::new(cancelled_captured_order(), Payments::default());
 
         rig.cancel(id).await.unwrap();
         let again = rig.cancel(id).await.unwrap();
 
         assert_eq!(again.payment_status, "refund_pending");
         assert_eq!(*rig.payments.refunds.lock().unwrap(), 1, "RefundPending is not re-asked");
-        assert_eq!(rig.events.0.lock().unwrap().len(), 1, "order.cancelled is published once");
+        assert!(rig.events.0.lock().unwrap().is_empty());
     }
 
     /// A repeat is also the way ops finishes a refund that failed the first time.
     #[tokio::test]
     async fn repeating_a_cancel_retries_a_refund_that_failed() {
-        let (mut rig, id) = Rig::new(captured_order(), Payments { refund_fails: true, ..Default::default() });
+        let (mut rig, id) = Rig::new(cancelled_captured_order(), Payments { refund_fails: true, ..Default::default() });
         rig.cancel(id).await.unwrap();
         assert_eq!(rig.order(id).payment_status, PaymentStatus::Captured);
 
@@ -389,7 +434,6 @@ mod tests {
         let r = rig.cancel(id).await.unwrap();
 
         assert_eq!(r.payment_status, "refund_pending");
-        assert_eq!(rig.events.0.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]
