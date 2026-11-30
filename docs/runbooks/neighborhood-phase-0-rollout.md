@@ -16,8 +16,9 @@ Each service logs its effective value once at startup (`partner_scope_enforced`,
 Every step needs the owner's go-ahead. Do them in order and do not skip ahead.
 
 `AUTH__ENFORCE_PARTNER_SCOPE` is now `"${AUTH__ENFORCE_PARTNER_SCOPE:-true}"` in
-`docker-compose.yml`: on unless the deploy env sets it to `false`. The other two
-flags are still literal `false`. Dokploy regenerates the compose file from git on
+`docker-compose.yml`, and `DISPATCH__CLOSE_ASSIGNMENTS` is
+`"${DISPATCH__CLOSE_ASSIGNMENTS:-true}"`: both are on unless the deploy env sets them
+to `false`. `MAPBOX__PERMANENT_GEOCODING` is still literal `false`. Dokploy regenerates the compose file from git on
 every deploy, so a flag edited only on the VPS reverts at the next deploy.
 
 ## Progress (production)
@@ -30,7 +31,9 @@ every deploy, so a flag edited only on the VPS reverts at the next deploy.
 | 4 | not done | `--riders` has not been run, so no rider holds a `pid` |
 | 5 | skipped by the owner | Development environment. Check (a) was clean; the log window was only about 30 minutes |
 | 6 | 2026-11-30 12:09 UTC | All eight recreated together, with images unchanged. Seven log `partner_scope_enforced: true`; pod reads the flag but logs its mode only from PR #181 |
-| 7–9 | not done | |
+| 7 | 2026-11-30 12:37 UTC | Precheck 0, dispatch migrations at 20, image unchanged; logs `close_assignments: true` |
+| 8 | n/a | No link has needed repair |
+| 9 | 2026-11-30, partly | The owner signed in as the ATLAS partner user and saw the 37 shipments. Not yet checked: rider receives a job after finishing one (needs step 4), and that a partner can't read another partner's data |
 
 ## Steps
 

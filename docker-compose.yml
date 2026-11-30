@@ -505,8 +505,9 @@ services:
       # Phase 0 partner scope. On since 2026-11-30; set AUTH__ENFORCE_PARTNER_SCOPE=false in the
       # deploy env to roll back (all eight services; docs/runbooks/neighborhood-phase-0-rollout.md).
       AUTH__ENFORCE_PARTNER_SCOPE: "${AUTH__ENFORCE_PARTNER_SCOPE:-true}"
-      # Writes `completed` assignments when work finishes. Turn on only once every dispatch replica runs >= 83045370.
-      DISPATCH__CLOSE_ASSIGNMENTS: "false"
+      # Writes `completed` assignments when work finishes. On since 2026-11-30; needs every dispatch replica at
+      # >= 83045370. Roll back: set DISPATCH__CLOSE_ASSIGNMENTS=false in the deploy env BEFORE any older image.
+      DISPATCH__CLOSE_ASSIGNMENTS: "${DISPATCH__CLOSE_ASSIGNMENTS:-true}"
       APP__HOST: "0.0.0.0"
       APP__PORT: "8005"
       APP__ENV: development
