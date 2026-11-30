@@ -80,15 +80,15 @@ fun MoveBottomBar(navController: NavController) {
                 verticalArrangement = Arrangement.Center,
             ) {
                 Icon(tab.icon, contentDescription = null, tint = if (selected) c.accent else c.muted, modifier = Modifier.size(22.dp))
-                // "COMPLIANCE" clips at a 1.3x font scale: shrink to fit the tab.
+                // "COMPLIANCE" clips at a 1.3x font scale on a 360 dp phone (a ~60 dp
+                // tab): shrink to fit. The icon still carries the tab below the floor.
                 MoveFitText(
                     text = tab.label,
                     maxSp = 9f,
-                    minSp = 7f,
+                    minSp = 6f,
                     color = if (selected) c.accent else c.muted,
                     fontWeight = FontWeight.Bold,
-                    letterSpacingEm = 0.045f,
-                    modifier = Modifier.padding(horizontal = 4.dp),
+                    letterSpacingEm = 0.03f,
                 )
             }
         }
