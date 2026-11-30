@@ -54,6 +54,11 @@ too. Nothing separate is owed for them beyond this rollout.
    - `GATEWAY__ROUTES_FILE` is unset by default, which keeps today's routing
      exactly.
 
+   **`docker-compose.yml` passes none of these through.** Setting one in the
+   VPS `.env` alone has no effect: the default stays live. To change one, add it
+   to that service's `environment:` block first, for example
+   `FAILED_ATTEMPT_FEE_BPS: ${FAILED_ATTEMPT_FEE_BPS:-5000}` under `omnideliv`.
+
 ### 1. Roll out, in this order
 
 On the VPS, in `/etc/dokploy/compose/oscargomarketnet-logisticosbackend-pqfh0u/code/`,
@@ -66,7 +71,7 @@ docker compose pull payments omnideliv engagement field-ops api-gateway
 docker compose up -d payments
 ```
 ```bash
-docker compose up -d omnideliv
+docker compose up -d --no-deps omnideliv
 ```
 ```bash
 docker compose up -d engagement
@@ -78,16 +83,24 @@ docker compose up -d field-ops
 docker compose up -d api-gateway
 ```
 
+**Keep `--no-deps` on omnideliv.** omnideliv declares `depends_on: field-ops`,
+and the first command has already pulled the new field-ops image. A plain
+`up -d omnideliv` therefore recreates field-ops **first**, which is the order
+this section exists to prevent. The other four services depend only on
+Postgres, Redis and Kafka.
+
 | Step | Service | Migrations | Why here |
 |---|---|---|---|
 | 1 | payments | none | Serves the refund route OmniDeliv calls. Publishes `intent.refunded`. |
-| 2 | omnideliv | `0030`-`0033` | Has to understand `ExceptionResolved` before field-ops sends it. |
-| 3 | engagement | none | Consumes the new order and vendor topics. Before this step those events simply wait in Kafka. |
+| 2 | omnideliv | `0030`-`0032` | Has to understand `ExceptionResolved` before field-ops sends it. |
+| 3 | engagement | none | Consumes `omnideliv.order.{cancelled,failed,refunded}`. Before this step those events simply wait in Kafka. Nothing consumes `basket.proposed`, `vendor.leg.picked_up` or `vendor.payout.accrued` yet. |
 | 4 | field-ops | `0012` | Starts publishing `ExceptionResolved`. |
 | 5 | api-gateway | none | No behaviour change without `GATEWAY__ROUTES_FILE`. |
 
 Check after each step: `/health` and `/ready` are green, and the container log
-shows no `migrate` error.
+shows no `migrate` error. The exception is api-gateway: its `/ready` sits behind
+auth and answers `401` (it did before this rollout too), so check only `/health`
+there.
 
 ### 2. Afterwards
 
@@ -110,7 +123,9 @@ shows no `migrate` error.
   wait for a field-ops assignment-cancel endpoint, which does not exist yet.
 - An `Online` order cancelled while its payment is still `pending` can receive
   a late authorization that nothing voids. This predates this branch.
-- Vendor alerts are WhatsApp/SMS only. Push (FCM) waits for an FCM project.
+- Vendor alerts (spec 5b: `vendors.contact_phone`, WhatsApp/SMS) are **not in
+  this rollout**. They ship separately, with omnideliv migration `0033`. Push
+  (FCM) waits for an FCM project.
 
 ## Stuck orders
 
@@ -215,9 +230,8 @@ the order is still there, re-offer wider or cancel.
 
 ### 3b. Cancel
 
-`POST /v1/omnideliv/admin/orders/:id/cancel` is built by the refund workstream
-(spec section 1, `order_resolution.rs`) and ships separately; check it is
-deployed before relying on it. Behaviour per the spec: a `Pending` COD order
+`POST /v1/omnideliv/admin/orders/:id/cancel` (spec section 1,
+`order_resolution.rs`) ships in this rollout. Behaviour per the spec: a `Pending` COD order
 cancels with no money movement, `Authorized` voids then cancels, `Captured`
 cancels and refunds, and `Delivered` or `Failed` returns `409`.
 
