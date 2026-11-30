@@ -33,6 +33,7 @@ pub async fn run() -> anyhow::Result<()> {
     logisticos_auth::partner::log_partner_scope_mode();
 
     tracing::info!(env = %cfg.app.env, "payments service starting");
+    cfg.warn_on_ni_placeholders();
 
     let pool = PgPoolOptions::new()
         .max_connections(cfg.database.max_connections)
