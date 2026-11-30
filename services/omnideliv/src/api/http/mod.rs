@@ -1,3 +1,4 @@
+pub mod admin_orders;
 pub mod baskets;
 pub mod catalog;
 pub mod courier_jobs;
@@ -30,6 +31,8 @@ pub struct AppState {
     pub checkout: Arc<CheckoutService>,
     pub orders:    Arc<dyn OrderRepository>,
     pub telemetry: Arc<dyn TelemetryRepository>,
+    /// Offers a job to couriers. Used by the ops re-offer action.
+    pub dispatch:  Arc<dyn crate::application::services::CourierDispatch>,
     pub ledgers:   Arc<dyn VendorLedgerRepository>,
     pub order_events: Arc<dyn crate::infrastructure::messaging::OrderEvents>,
     pub jwt:     Arc<logisticos_auth::jwt::JwtService>,
@@ -99,6 +102,7 @@ pub fn router(state: Arc<AppState>) -> Router {
                 .merge(tables::routes())
                 .merge(venues::routes())
                 .merge(courier_jobs::routes())
+                .merge(admin_orders::routes())
                 .layer(auth_layer)
                 .with_state(state),
         )

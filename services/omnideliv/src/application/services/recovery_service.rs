@@ -77,6 +77,129 @@ pub struct RecoveryService {
 /// alternative to a bigger circle is a human.
 const RETRY_RADIUS_KM: f64 = 12.0;
 
+/// Ops may widen a re-offer, but not without limit: 30 km is already past any
+/// sensible last-mile catchment, and a typo'd 3000 would fan the job out to
+/// every courier on the platform.
+pub const REOFFER_MIN_RADIUS_KM: f64 = 1.0;
+pub const REOFFER_MAX_RADIUS_KM: f64 = 30.0;
+
+/// The radius an ops re-offer actually uses: the caller's value clamped to
+/// 1-30 km, `RETRY_RADIUS_KM` when absent or not a number.
+pub fn clamp_reoffer_radius(requested: Option<f64>) -> f64 {
+    match requested {
+        Some(r) if r.is_finite() => r.clamp(REOFFER_MIN_RADIUS_KM, REOFFER_MAX_RADIUS_KM),
+        _ => RETRY_RADIUS_KM,
+    }
+}
+
+/// Offer a stuck order to couriers again. The one place a re-offer is built, so
+/// the sweep's Retry arm and the ops re-offer endpoint cannot drift apart.
+///
+/// Re-offering is safe to repeat. field-ops keys the credit on `external_ref`
+/// -- the order -- not the assignment, so a courier cannot be paid twice for the
+/// same job however many times it is offered. Offers to couriers who already
+/// hold one are refused by the single-live-claim index.
+pub async fn offer_to_couriers(
+    dispatch:  &dyn CourierDispatch,
+    order:     &Order,
+    lat:       f64,
+    lng:       f64,
+    radius_km: f64,
+) -> anyhow::Result<Vec<uuid::Uuid>> {
+    dispatch
+        .offer(order.tenant_id, order.id, lat, lng, radius_km,
+               order.courier_trip_cents, order.tip_cents,
+               order.grand_total_cents,
+               // A retried order is one nobody took, so it needs a card more
+               // than a fresh one does -- but this service holds no vendor
+               // names. Give what the order itself knows: how many pickups and
+               // how many are already collected. Omitting the names is honest;
+               // omitting the card entirely would make the retry the blindest
+               // offer on the platform.
+               Some(serde_json::json!({
+                   "v": 1,
+                   "stops": order.legs.len() + 1,
+                   "pickups": order.legs.len(),
+                   "vendors": [],
+                   "verticals": [],
+                   "temperature": [],
+                   "retry": true,
+               })))
+        .await
+}
+
+/// Why an ops re-offer was refused.
+#[derive(Debug)]
+pub enum ReofferError {
+    /// Unknown id, or another tenant's order -- indistinguishable on purpose.
+    NotFound,
+    /// The order is not waiting for a courier (claimed, delivered, cancelled,
+    /// or an online order whose payment has not been authorized).
+    NotAwaitingCourier,
+    /// Orders placed before migration 0013 have no destination to offer to.
+    NoDeliveryPoint,
+    /// Dispatch (field-ops) or the database failed.
+    Upstream(anyhow::Error),
+}
+
+#[derive(Debug, PartialEq)]
+pub struct ReofferOutcome {
+    pub offered_to: usize,
+    pub radius_km:  f64,
+}
+
+/// Ops re-offer: offer the order again at `radius_km` and record it on the
+/// timeline. `escalated_at` is deliberately left set: `decide()` keys on
+/// `placed_at`, so clearing it would make the very next sweep tick re-alert
+/// before any courier could reasonably accept. The order stays in the ops queue
+/// until it leaves `placed`/`awaiting_courier` (claimed or cancelled).
+pub async fn reoffer_order(
+    orders:    &dyn OrderRepository,
+    telemetry: &dyn TelemetryRepository,
+    dispatch:  &dyn CourierDispatch,
+    tenant_id: uuid::Uuid,
+    order_id:  uuid::Uuid,
+    actor_id:  Option<uuid::Uuid>,
+    radius_km: Option<f64>,
+) -> Result<ReofferOutcome, ReofferError> {
+    let radius_km = clamp_reoffer_radius(radius_km);
+
+    // Tenant-scoped read: another tenant's id is a 404, not a 403.
+    let order = orders.find_by_id(tenant_id, order_id).await
+        .map_err(ReofferError::Upstream)?
+        .ok_or(ReofferError::NotFound)?;
+
+    let awaiting = matches!(order.status, OrderStatus::AwaitingCourier | OrderStatus::Placed);
+    // An unpaid online order has had no courier offered on purpose.
+    let payable = order.payment_method != PaymentMethod::Online
+        || order.payment_status == PaymentStatus::Authorized;
+    if !awaiting || !payable {
+        return Err(ReofferError::NotAwaitingCourier);
+    }
+
+    let (Some(lat), Some(lng)) = (order.delivery_lat, order.delivery_lng) else {
+        return Err(ReofferError::NoDeliveryPoint);
+    };
+
+    let ids = offer_to_couriers(dispatch, &order, lat, lng, radius_km).await
+        .map_err(ReofferError::Upstream)?;
+
+    let e = TelemetryEvent::new(
+        tenant_id, order_id, event_type::COURIER_REOFFERED, None, actor_id,
+        serde_json::json!({
+            "offered_to": ids.len(),
+            "radius_km":  radius_km,
+            "minutes_waiting": (Utc::now() - order.placed_at).num_minutes(),
+            "by": "ops",
+        }),
+    );
+    if let Err(err) = telemetry.append(&e).await {
+        tracing::error!(err = %err, order_id = %order_id, "ops re-offer telemetry failed");
+    }
+
+    Ok(ReofferOutcome { offered_to: ids.len(), radius_km })
+}
+
 impl RecoveryService {
     pub fn new(
         orders: Arc<dyn OrderRepository>,
@@ -123,27 +246,7 @@ impl RecoveryService {
                     // courier cannot be paid twice for the same job however many
                     // times it is offered. Offers to couriers who already hold
                     // one are refused by the single-live-claim index.
-                    match self
-                        .dispatch
-                        .offer(order.tenant_id, order.id, lat, lng, RETRY_RADIUS_KM,
-                               order.courier_trip_cents, order.tip_cents,
-                               order.grand_total_cents,
-                               // A retried order is one nobody took, so it needs
-                               // a card more than a fresh one does -- but this
-                               // service holds no vendor names. Give what the
-                               // order itself knows: how many pickups and how
-                               // many are already collected. Omitting the names
-                               // is honest; omitting the card entirely would make
-                               // the retry the blindest offer on the platform.
-                               Some(serde_json::json!({
-                                   "v": 1,
-                                   "stops": order.legs.len() + 1,
-                                   "pickups": order.legs.len(),
-                                   "vendors": [],
-                                   "verticals": [],
-                                   "temperature": [],
-                                   "retry": true,
-                               })))
+                    match offer_to_couriers(self.dispatch.as_ref(), &order, lat, lng, RETRY_RADIUS_KM)
                         .await
                     {
                         Ok(ids) if ids.is_empty() => {
@@ -178,11 +281,33 @@ impl RecoveryService {
                 }
 
                 Recovery::Escalate => {
+                    // Act once. Without this guard the arm re-fired every 60 s
+                    // forever: a log line and a telemetry row per tick per
+                    // order, and no way for ops to act on it.
+                    if order.escalated_at.is_some() {
+                        continue;
+                    }
+                    match self.orders.mark_escalated(order.tenant_id, order.id).await {
+                        Ok(true) => {}
+                        // Another pod or an earlier tick already raised it.
+                        Ok(false) => continue,
+                        // Alerting twice is the safe direction; going silent is
+                        // not. Raise it this tick and let the next tick retry
+                        // the stamp. The sweep itself must not abort.
+                        Err(err) => tracing::error!(err = %err, order_id = %order.id,
+                            "failed to stamp escalated_at; alerting anyway"),
+                    }
+
                     escalated += 1;
+                    // No "paid" here: this arm only sees non-Online orders,
+                    // which are cash-on-delivery or pre-payment, so nothing
+                    // may have been taken. `payment_method` says which.
                     tracing::error!(
                         order_id = %order.id,
+                        payment_method = order.payment_method.as_str(),
+                        payment_status = order.payment_status.as_str(),
                         grand_total_cents = order.grand_total_cents,
-                        "order paid but no courier past the retry window — needs a human",
+                        "order has no courier past the retry window — needs a human",
                     );
 
                     // The customer's timeline is the record that someone knew.
@@ -383,9 +508,14 @@ mod sweep_tests {
     const TEST_TIMEOUT_MINS: i64 = 30;
 
     #[derive(Default)]
-    struct Orders(Mutex<Vec<Order>>);
+    struct Orders(Mutex<Vec<Order>>, bool);
     impl Orders {
-        fn seeded(orders: Vec<Order>) -> Self { Self(Mutex::new(orders)) }
+        fn seeded(orders: Vec<Order>) -> Self { Self(Mutex::new(orders), false) }
+        /// A double whose `mark_escalated` always errors.
+        fn with_failing_stamp(orders: Vec<Order>) -> Self { Self(Mutex::new(orders), true) }
+        fn get(&self, id: Uuid) -> Order {
+            self.0.lock().unwrap().iter().find(|o| o.id == id).cloned().unwrap()
+        }
     }
     #[async_trait::async_trait]
     impl OrderRepository for Orders {
@@ -398,14 +528,24 @@ mod sweep_tests {
             }
             Ok(())
         }
-        async fn find_by_id(&self, _: Uuid, id: Uuid) -> anyhow::Result<Option<Order>> {
-            Ok(self.0.lock().unwrap().iter().find(|o| o.id == id).cloned())
+        async fn find_by_id(&self, tenant: Uuid, id: Uuid) -> anyhow::Result<Option<Order>> {
+            Ok(self.0.lock().unwrap().iter().find(|o| o.id == id && o.tenant_id == tenant).cloned())
         }
         async fn find_awaiting_courier(&self) -> anyhow::Result<Vec<Order>> {
             Ok(self.0.lock().unwrap().clone())
         }
         async fn list_summaries_for_customer(&self, _: Uuid, _: Uuid, _: i64)
             -> anyhow::Result<Vec<crate::domain::repositories::OrderSummary>> { Ok(vec![]) }
+        async fn mark_escalated(&self, tenant: Uuid, id: Uuid) -> anyhow::Result<bool> {
+            if self.1 { anyhow::bail!("db down") }
+            let mut list = self.0.lock().unwrap();
+            match list.iter_mut().find(|o| o.id == id && o.tenant_id == tenant) {
+                Some(o) if o.escalated_at.is_none() => { o.escalated_at = Some(Utc::now()); Ok(true) }
+                _ => Ok(false),
+            }
+        }
+        async fn list_escalated(&self, _: Uuid)
+            -> anyhow::Result<Vec<crate::domain::repositories::EscalatedOrder>> { Ok(vec![]) }
     }
 
     #[derive(Default)]
@@ -629,5 +769,189 @@ mod sweep_tests {
         assert!(!telemetry.0.lock().unwrap().iter().any(|e| e == event_type::ORDER_ESCALATED),
                 "a pending online order is not a stuck COD order");
         assert_eq!(escalated, 0);
+    }
+
+    /// An escalation-aged COD order.
+    fn escalating_order() -> Order {
+        let mut o = stuck_order(true);
+        o.placed_at = Utc::now() - Duration::minutes(RETRY_WINDOW_MINUTES + 5);
+        o
+    }
+
+    fn service_over(orders: Arc<Orders>, telemetry: Arc<Telemetry>, dispatch: Arc<Dispatch>)
+        -> RecoveryService
+    {
+        RecoveryService::new(orders, telemetry, dispatch, Arc::new(Payments::default()),
+                             TEST_TIMEOUT_MINS)
+    }
+
+    fn escalation_rows(t: &Telemetry) -> usize {
+        t.0.lock().unwrap().iter().filter(|e| *e == event_type::ORDER_ESCALATED).count()
+    }
+
+    /// The regression: the arm used to fire on every tick forever.
+    #[tokio::test]
+    async fn an_order_is_escalated_once_across_repeated_sweeps() {
+        let o = escalating_order();
+        let id = o.id;
+        let orders = Arc::new(Orders::seeded(vec![o]));
+        let telemetry = Arc::new(Telemetry::default());
+        let svc = service_over(orders.clone(), telemetry.clone(), Arc::new(Dispatch::default()));
+
+        assert_eq!(svc.sweep().await.unwrap(), 1, "first tick escalates");
+        assert_eq!(svc.sweep().await.unwrap(), 0, "second tick must stay quiet");
+        assert_eq!(svc.sweep().await.unwrap(), 0);
+
+        assert_eq!(escalation_rows(&telemetry), 1);
+        assert!(orders.get(id).escalated_at.is_some(), "the stamp is persisted");
+    }
+
+    /// A failed stamp must neither abort the sweep nor swallow the alert: the
+    /// order after it is still looked at.
+    #[tokio::test]
+    async fn a_stamp_failure_does_not_abort_the_sweep() {
+        let first = escalating_order();
+        let second = escalating_order();
+        let orders = Arc::new(Orders::with_failing_stamp(vec![first, second]));
+        let telemetry = Arc::new(Telemetry::default());
+        let svc = service_over(orders, telemetry.clone(), Arc::new(Dispatch::default()));
+
+        let n = svc.sweep().await.expect("a stamp error must not fail the sweep");
+
+        assert_eq!(n, 2, "both orders are still raised");
+        assert_eq!(escalation_rows(&telemetry), 2);
+    }
+
+    #[tokio::test]
+    async fn an_already_escalated_order_is_skipped() {
+        let mut o = escalating_order();
+        o.escalated_at = Some(Utc::now());
+        let (_, telemetry, escalated) = sweep_with(o, false).await;
+        assert_eq!(escalated, 0);
+        assert_eq!(escalation_rows(&telemetry), 0);
+    }
+
+    #[test]
+    fn the_reoffer_radius_defaults_and_clamps() {
+        assert_eq!(clamp_reoffer_radius(None), 12.0);
+        assert_eq!(clamp_reoffer_radius(Some(f64::NAN)), 12.0);
+        assert_eq!(clamp_reoffer_radius(Some(0.0)), 1.0);
+        assert_eq!(clamp_reoffer_radius(Some(-5.0)), 1.0);
+        assert_eq!(clamp_reoffer_radius(Some(7.5)), 7.5);
+        assert_eq!(clamp_reoffer_radius(Some(3000.0)), 30.0);
+        assert_eq!(clamp_reoffer_radius(Some(f64::INFINITY)), 12.0);
+    }
+
+    async fn reoffer(orders: &Orders, telemetry: &Telemetry, dispatch: &Dispatch,
+                     tenant: Uuid, id: Uuid, radius: Option<f64>)
+        -> Result<ReofferOutcome, ReofferError>
+    {
+        reoffer_order(orders, telemetry, dispatch, tenant, id, None, radius).await
+    }
+
+    #[tokio::test]
+    async fn reoffer_uses_the_clamped_radius_and_leaves_the_stamp() {
+        let mut o = escalating_order();
+        o.escalated_at = Some(Utc::now());
+        let (id, tenant) = (o.id, o.tenant_id);
+        let orders = Orders::seeded(vec![o]);
+        let (telemetry, dispatch) = (Telemetry::default(), Dispatch::default());
+
+        let out = reoffer(&orders, &telemetry, &dispatch, tenant, id, Some(500.0)).await.unwrap();
+
+        assert_eq!(out, ReofferOutcome { offered_to: 1, radius_km: 30.0 });
+        assert_eq!(dispatch.calls.lock().unwrap()[0].3, 30.0);
+        assert!(orders.get(id).escalated_at.is_some(),
+                "a re-offer must not clear the stamp: the order stays in the queue");
+        assert!(telemetry.0.lock().unwrap().iter().any(|e| e == event_type::COURIER_REOFFERED));
+
+        let out = reoffer(&orders, &telemetry, &dispatch, tenant, id, None).await.unwrap();
+        assert_eq!(out.radius_km, 12.0, "default radius");
+    }
+
+    #[tokio::test]
+    async fn reoffer_is_tenant_scoped() {
+        let o = escalating_order();
+        let id = o.id;
+        let orders = Orders::seeded(vec![o]);
+        let (telemetry, dispatch) = (Telemetry::default(), Dispatch::default());
+
+        let r = reoffer(&orders, &telemetry, &dispatch, Uuid::new_v4(), id, None).await;
+
+        assert!(matches!(r, Err(ReofferError::NotFound)), "another tenant's order is a 404");
+        assert!(dispatch.calls.lock().unwrap().is_empty(), "and nothing was offered");
+        assert!(matches!(
+            reoffer(&orders, &telemetry, &dispatch, Uuid::new_v4(), Uuid::new_v4(), None).await,
+            Err(ReofferError::NotFound)));
+    }
+
+    #[tokio::test]
+    async fn reoffer_refuses_an_order_not_awaiting_a_courier() {
+        let mut o = escalating_order();
+        o.status = OrderStatus::Collecting;
+        let (id, tenant) = (o.id, o.tenant_id);
+        let orders = Orders::seeded(vec![o]);
+        let (telemetry, dispatch) = (Telemetry::default(), Dispatch::default());
+
+        let r = reoffer(&orders, &telemetry, &dispatch, tenant, id, None).await;
+
+        assert!(matches!(r, Err(ReofferError::NotAwaitingCourier)));
+        assert!(dispatch.calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn reoffer_refuses_an_unpaid_online_order() {
+        let mut o = escalating_order();
+        let prepaid = o.grand_total_cents;
+        o = o.with_payment(PaymentMethod::Online, prepaid);
+        let (id, tenant) = (o.id, o.tenant_id);
+        let orders = Orders::seeded(vec![o]);
+        let (telemetry, dispatch) = (Telemetry::default(), Dispatch::default());
+
+        let r = reoffer(&orders, &telemetry, &dispatch, tenant, id, None).await;
+
+        assert!(matches!(r, Err(ReofferError::NotAwaitingCourier)));
+    }
+
+    #[tokio::test]
+    async fn reoffer_that_reaches_nobody_keeps_the_order_in_the_queue() {
+        let mut o = escalating_order();
+        o.escalated_at = Some(Utc::now());
+        let (id, tenant) = (o.id, o.tenant_id);
+        let orders = Orders::seeded(vec![o]);
+        let telemetry = Telemetry::default();
+        struct Nobody;
+        #[async_trait::async_trait]
+        impl CourierDispatch for Nobody {
+            async fn offer(&self, _: Uuid, _: Uuid, _: f64, _: f64, _: f64, _: i64, _: i64,
+                           _: i64, _: Option<serde_json::Value>) -> anyhow::Result<Vec<Uuid>> {
+                Ok(vec![])
+            }
+        }
+
+        let out = reoffer_order(&orders, &telemetry, &Nobody, tenant, id, None, None).await.unwrap();
+
+        assert_eq!(out.offered_to, 0);
+        assert!(orders.get(id).escalated_at.is_some());
+    }
+
+    /// The point of not clearing: the sweep right after an ops re-offer must
+    /// not re-alert, because `decide()` keys on `placed_at` and would
+    /// otherwise put the order straight back on the next tick.
+    #[tokio::test]
+    async fn a_sweep_after_a_reoffer_does_not_re_alert() {
+        let o = escalating_order();
+        let (id, tenant) = (o.id, o.tenant_id);
+        let orders = Arc::new(Orders::seeded(vec![o]));
+        let telemetry = Arc::new(Telemetry::default());
+        let dispatch = Arc::new(Dispatch::default());
+        let svc = service_over(orders.clone(), telemetry.clone(), dispatch.clone());
+
+        assert_eq!(svc.sweep().await.unwrap(), 1);
+        reoffer(&orders, &telemetry, &dispatch, tenant, id, None).await.unwrap();
+        assert_eq!(svc.sweep().await.unwrap(), 0, "no re-alert after the re-offer");
+
+        assert_eq!(escalation_rows(&telemetry), 1);
+        assert!(orders.get(id).escalated_at.is_some());
     }
 }

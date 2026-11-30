@@ -498,6 +498,14 @@ pub struct Order {
     /// `resumable_checkout_url`, never directly, so the one rule that makes it
     /// safe to disclose lives in one place.
     pub payment_checkout_url:  Option<String>,
+    /// When the recovery sweep gave up on finding this order a courier and
+    /// handed it to ops. `None` until then; never cleared (an ops re-offer
+    /// leaves it set; the order drops out of the queue when it leaves
+    /// placed/awaiting_courier). Bookkeeping beside `status` -- never part of
+    /// the state machine -- and persisted only by the dedicated
+    /// `mark_escalated` repository method, never by `save`, so a sweep that
+    /// loaded the order cannot resurrect or erase it by saving a stale copy.
+    pub escalated_at:          Option<DateTime<Utc>>,
 }
 
 /// Namespaces identity mints from a phone number for OTP-only sign-in.
@@ -742,6 +750,7 @@ impl Order {
             payment_authorized_at: None,
             pending_offer_card: None,
             payment_checkout_url: None,
+            escalated_at: None,
         }
     }
 
