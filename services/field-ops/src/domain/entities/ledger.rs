@@ -38,6 +38,9 @@ pub enum CourierEntryKind {
     CodCollected,
     /// That cash handed back. Positive, clearing the debt.
     CodRemitted,
+    /// Paid for a delivery attempt that ended in a failed delivery. Positive.
+    /// Its own kind so it is idempotent per job independently of a trip credit.
+    AttemptFee,
 }
 
 impl CourierEntryKind {
@@ -49,6 +52,7 @@ impl CourierEntryKind {
             CourierEntryKind::Payout      => "payout",
             CourierEntryKind::CodCollected => "cod_collected",
             CourierEntryKind::CodRemitted  => "cod_remitted",
+            CourierEntryKind::AttemptFee   => "attempt_fee",
         }
     }
 }
@@ -133,6 +137,12 @@ impl CourierLedger {
     /// The tip reaches the courier in full — never a Partner revenue line.
     pub fn credit_tip(&mut self, amount_cents: i64, external_ref: Uuid) {
         self.append(CourierEntryKind::Tip, amount_cents, Some(external_ref), None);
+    }
+
+    /// Compensation for a failed delivery attempt. No COD entry accompanies it:
+    /// nothing was collected, so the courier holds none of the platform's cash.
+    pub fn credit_attempt_fee(&mut self, amount_cents: i64, external_ref: Uuid) {
+        self.append(CourierEntryKind::AttemptFee, amount_cents, Some(external_ref), None);
     }
 
     /// Cash collected at the door.

@@ -52,6 +52,59 @@ impl ExceptionReason {
     }
 }
 
+/// What ops decided about a raised exception.
+///
+/// Closed to match the `assignment_exceptions_resolution_check` constraint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExceptionResolution {
+    /// Try the delivery again. The assignment stays `Claimed`; no money moves.
+    Retry,
+    /// The delivery is over. The assignment becomes `Failed` and the courier is
+    /// paid the attempt fee.
+    Failed,
+}
+
+impl ExceptionResolution {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ExceptionResolution::Retry => "retry",
+            ExceptionResolution::Failed => "failed",
+        }
+    }
+}
+
+/// The facts of a resolved exception that the service needs to pay the courier
+/// and tell the offering product, read in the same transaction that resolved it.
+#[derive(Debug, Clone)]
+pub struct ResolvedException {
+    pub tenant_id: Uuid,
+    pub exception_id: Uuid,
+    pub assignment_id: Uuid,
+    pub courier_id: Uuid,
+    pub product: String,
+    pub external_ref: Uuid,
+    /// The original reason, as the exception recorded it.
+    pub reason: String,
+    pub attempt_fee_cents: i64,
+}
+
+/// How a resolve attempt ended. Each arm is an ordinary outcome the handler
+/// maps to a status code, not an error.
+#[derive(Debug, Clone)]
+pub enum ResolveOutcome {
+    /// No such exception in this tenant.
+    NotFound,
+    /// Resolved by this call.
+    Resolved(ResolvedException),
+    /// Already resolved with the same resolution. Nothing changed.
+    Replayed(ResolvedException),
+    /// Already resolved, differently. Carries what it was resolved as.
+    Conflict { existing: String },
+    /// `failed` was asked of an assignment that is not `Claimed`. Nothing changed.
+    AssignmentNotClaimed,
+}
+
 /// One report from a courier that a delivery could not be completed.
 ///
 /// Append-only in practice: nothing in Phase 1 updates a row after it is
