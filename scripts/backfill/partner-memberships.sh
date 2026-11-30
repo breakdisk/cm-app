@@ -16,6 +16,9 @@
 # Safety: dry-run unless --apply. A user who maps to more than one carrier is
 # reported and NOT inserted, because picking one would scope them to someone
 # else's data. A user who already has an active membership is never changed.
+# A partner user whose email matches no carrier (and who holds no active
+# membership) is reported as unmatched_users: no membership is created, so once
+# enforcement is on every partner call that user makes is refused with 403.
 # Idempotent: re-running adds nothing.
 #
 # The three schemas live in three databases in production, so this exports from
@@ -87,6 +90,16 @@ awk -F'|' -v unmatched="$work/unmatched" '
 : >> "$work/unmatched"
 awk -F'|' '{ print $1 "|" $2 "|" $3 "|store_rider" }' "$work/riders" >> "$work/candidates"
 
+# Partner users that match no carrier and hold no active membership: they would
+# be locked out once enforcement is on. Same FILENAME == ARGV[n] reasoning as
+# above (either of the first two inputs may be empty).
+awk -F'|' -v out_users="$work/unmatched_users" '
+  FILENAME == ARGV[1] { has_carrier[$1 "|" $3] = 1; next }
+  FILENAME == ARGV[2] { member[$1 "|" $2] = 1; next }
+  { if (!(($1 "|" $3) in has_carrier) && !(($1 "|" $2) in member)) print $1 "|" $2 "|" $3 > out_users }
+' "$work/carriers" "$work/existing" "$work/users"
+: >> "$work/unmatched_users"
+
 # Drop anything that is not a well-formed uuid triple before it nears SQL.
 invalid=0
 : > "$work/clean"
@@ -125,14 +138,18 @@ for f in multi insert present other; do : >> "$work/$f"; done
 matched=$(cat "$work/insert" "$work/present" "$work/other" | wc -l | tr -d ' ')
 multi=$(wc -l < "$work/multi" | tr -d ' ')
 unmatched=$(wc -l < "$work/unmatched" | tr -d ' ')
+unmatched_users=$(wc -l < "$work/unmatched_users" | tr -d ' ')
 to_insert=$(wc -l < "$work/insert" | tr -d ' ')
 present=$(wc -l < "$work/present" | tr -d ' ')
 other=$(wc -l < "$work/other" | tr -d ' ')
 
-echo "matched=$matched unmatched_email=$unmatched multiple_carriers=$multi"
+echo "matched=$matched unmatched_email=$unmatched multiple_carriers=$multi unmatched_users=$unmatched_users"
 echo "  would_insert=$to_insert already_present=$present held_by_other_carrier=$other skipped_invalid=$invalid"
 if [ "$unmatched" -gt 0 ]; then
   echo "carriers with no matching partner user (tenant|carrier|contact_email):"; sed 's/^/  /' "$work/unmatched"
+fi
+if [ "$unmatched_users" -gt 0 ]; then
+  echo "partner users with no matching carrier, no membership will be created (tenant|user|email):"; sed 's/^/  /' "$work/unmatched_users"
 fi
 if [ "$multi" -gt 0 ]; then
   echo "users matching more than one carrier, NOT inserted (tenant|user|carriers):"; sed 's/^/  /' "$work/multi"

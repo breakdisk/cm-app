@@ -2,6 +2,8 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
+> **Migration numbers** were renumbered on 2026-11-30 against origin/master `897d9d6a`. Re-check the next free number in each service's migrations folder when the branch is cut; sqlx refuses a duplicate version.
+
 **Goal:** Pay stores from an append-only ledger in which every line traces to a custody event and replaying events changes nothing.
 
 **Architecture:** Payments projects partner jobs from Kafka and posts idempotent entries to `partner_ledger_entries`, split into `earnings` and `cod_held`. Settlements are a finance-approved view over those entries, and payouts are recorded manually.
@@ -13,7 +15,7 @@
 ## Global Constraints
 
 - **Entry condition:** the Phase 3 gate has passed.
-- Next migrations: payments `0022`.
+- Next migrations: payments `0024`.
 - Money is integer `*_cents` plus an ISO 4217 `currency` from the tenant. Never hard-code a currency. The first pilot settles in **AED**.
 - `partner_ledger_entries` is append-only: `REVOKE UPDATE, DELETE` for the app role. Corrections are new entries.
 - Idempotency keys are exactly: `fee:{shipment}`, `failfee:{shipment}:{attempt}`, `cod:{shipment}`, `remit:{reference}`, `case:{case_id}`, `adj:{id}`, `payout:{settlement}`.
@@ -38,7 +40,7 @@
 ### Task 4.1: Ledger schema and repository
 
 **Files:**
-- Create: `services/payments/migrations/0022_partner_ledger.sql`
+- Create: `services/payments/migrations/0024_partner_ledger.sql`
 - Create: `services/payments/src/domain/entities/partner_ledger.rs`
 - Create: `services/payments/src/infrastructure/db/partner_ledger_repo.rs`
 - Modify: `docs/api/openapi/payments.yaml`, `scripts/openapi-tracked-prefixes.txt`, `services/api-gateway/src/proxy/mod.rs`
@@ -157,7 +159,7 @@ pub trait PartnerLedgerRepository {
 ### Task 4.6: Settlements and remittance
 
 **Files:**
-- Create: `services/payments/migrations/0023_partner_settlements.sql`
+- Create: `services/payments/migrations/0025_partner_settlements.sql`
 - Create: `services/payments/src/application/services/partner_settlement_service.rs`
 - Create: `services/payments/src/api/http/partner_ledger.rs`
 - Test: `services/payments/tests/partner_settlement_db.rs`

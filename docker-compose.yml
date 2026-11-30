@@ -839,6 +839,9 @@ services:
     ports:
       - 8011:8011
     environment:
+      # Phase 0 rollout flag. Read once per process: flip together with the other partner-scoped
+      # services (docs/runbooks/neighborhood-phase-0-rollout.md).
+      AUTH__ENFORCE_PARTNER_SCOPE: "false"
       APP__HOST: "0.0.0.0"
       APP__PORT: "8011"
       APP__ENV: development

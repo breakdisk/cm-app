@@ -2,6 +2,8 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
+> **Migration numbers** were renumbered on 2026-11-30 against origin/master `897d9d6a`. Re-check the next free number in each service's migrations folder when the branch is cut; sqlx refuses a duplicate version.
+
 **Goal:** Let a store assign received parcels to its own riders in ordered batches, deliver them with POD, and handle failed attempts, returns and cancellations.
 
 **Architecture:** Dispatch owns partner jobs and creates one route, N stops and one assignment per batch. A physical release scan in hub-ops is the only thing that makes a store parcel `out_for_delivery`.
@@ -13,7 +15,7 @@
 ## Global Constraints
 
 - **Entry condition:** the Phase 2 gate has passed.
-- Next migrations: dispatch `0021`, driver-ops `0020`, order-intake `0026`, hub-ops `0024`.
+- Next migrations: dispatch `0022`, driver-ops `0021`, order-intake `0028`, hub-ops `0024`.
 - A batch has at most **24 stops**. Mapbox Matrix `driving`, 25 coordinates, 60 requests a minute, called only at batch creation or re-sequence.
 - A Matrix failure orders by straight-line distance with `distance_basis = direct`.
 - Task snapshots use an explicit `payout_cents = 0`. `NULL` is wrong.
@@ -39,7 +41,7 @@
 
 **Files:**
 - Modify: `docs/api/openapi/dispatch.yaml`, `scripts/openapi-tracked-prefixes.txt`, `services/api-gateway/src/proxy/mod.rs`
-- Create: `services/dispatch/migrations/0021_store_partner_refs.sql`
+- Create: `services/dispatch/migrations/0022_store_partner_refs.sql`
 - Create: `services/dispatch/src/infrastructure/messaging/partner_store_consumer.rs`, `tote_event_consumer.rs`
 - Modify: `libs/events/src/payloads.rs`, `services/dispatch/src/bootstrap.rs`
 - Test: `services/dispatch/tests/partner_job_events_db.rs`
@@ -105,7 +107,7 @@ pub struct NearestNeighborSequencer<M: DistanceMatrix> { /* */ }
 ### Task 3.4: Batch assignment
 
 **Files:**
-- Create: `services/dispatch/migrations/0022_route_sequence_history.sql`
+- Create: `services/dispatch/migrations/0023_route_sequence_history.sql`
 - Create: `services/dispatch/src/application/services/partner_batch_service.rs`
 - Create: `services/dispatch/src/api/http/partner_delivery.rs`
 - Modify: `libs/events/src/payloads.rs:457`
@@ -174,7 +176,7 @@ pub struct NearestNeighborSequencer<M: DistanceMatrix> { /* */ }
 
 **Files:**
 - Modify: `services/driver-ops/src/application/services/task_service.rs:287,391`
-- Create: `services/driver-ops/migrations/0020_partner_task_fields.sql`
+- Create: `services/driver-ops/migrations/0021_partner_task_fields.sql`
 - Modify: `libs/events/src/payloads.rs`
 - Modify: `services/order-intake/src/infrastructure/messaging/status_consumer.rs:253`
 - Modify: `services/dispatch/src/infrastructure/messaging/tote_event_consumer.rs`
@@ -239,7 +241,7 @@ pub struct NearestNeighborSequencer<M: DistanceMatrix> { /* */ }
 ### Task 3.10: Recipient data limits
 
 **Files:**
-- Create: `services/dispatch/migrations/0023_recipient_access_log.sql`
+- Create: `services/dispatch/migrations/0024_recipient_access_log.sql`
 - Modify: `services/dispatch/src/api/http/partner_delivery.rs`, `services/driver-ops/src/application/services/task_service.rs:136`
 
 **Interfaces:**
@@ -256,7 +258,7 @@ pub struct NearestNeighborSequencer<M: DistanceMatrix> { /* */ }
 ### Task 3.11: Dispatch timers
 
 **Files:**
-- Create: `services/dispatch/migrations/0024_operational_timers.sql`
+- Create: `services/dispatch/migrations/0025_operational_timers.sql`
 - Create: `services/dispatch/src/application/services/timer_sweep.rs`
 - Test: `services/dispatch/tests/partner_timers_db.rs`
 

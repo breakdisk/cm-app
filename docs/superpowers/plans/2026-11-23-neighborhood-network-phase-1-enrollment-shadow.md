@@ -2,6 +2,8 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
+> **Migration numbers** were renumbered on 2026-11-30 against origin/master `897d9d6a`. Re-check the next free number in each service's migrations folder when the branch is cut; sqlx refuses a duplicate version.
+
 **Goal:** Enroll OmniDeliv vendors as store partners, draw territories, and run the sort resolver on real parcels without changing anything physical.
 
 **Architecture:** A vendor's opt-in event creates a linked carrier and store profile. Hub-ops owns versioned PostGIS territories and a pure resolver. Shadow mode records what the resolver would have done.
@@ -13,7 +15,7 @@
 ## Global Constraints
 
 - **Entry condition:** the Phase 0 gate has passed.
-- Next migrations: carrier `0008`, omnideliv `0030`, hub-ops `0014`.
+- Next migrations: carrier `0008`, omnideliv `0034`, hub-ops `0014`.
 - `boundary` is `geometry(MultiPolygon, 4326)`, never `geography`.
 - Published territories in a hub must not overlap in area: `ST_Relate(a, b, '2********')` inside a per-hub advisory lock. Shared edges are allowed.
 - A point on a shared edge resolves to the lowest label.
@@ -84,7 +86,7 @@ pub trait StorePartnerRepository {
 ### Task 1.3: Vendor opt-in
 
 **Files:**
-- Create: `services/omnideliv/migrations/0030_vendor_partner_requests.sql`
+- Create: `services/omnideliv/migrations/0034_vendor_partner_requests.sql`
 - Create: `services/omnideliv/src/api/http/vendor_partner.rs`
 - Modify: `services/omnideliv/src/api/http/mod.rs`
 - Test: `services/omnideliv/tests/vendor_partner_request.rs`
@@ -256,7 +258,7 @@ pub fn resolve(parcel: &ParcelFacts, ctx: &ResolverContext, now: DateTime<Utc>) 
 
 - [ ] **Step 1: Write failing table tests**, one per spec step in spec order: disabled hub; each location quality including `customer_pin`; overweight, oversized, non-`parcel` category, `balikbayan`, value over cap, missing value when required; no territory; missed cutoff joins the next wave; no wave left gives `SlaRisk`; next wave misses SLA gives `SlaRisk`; primary full uses backup; inactive primary is skipped; COD over cap is skipped; COD with `allow_cod = false` is `Ineligible("cod")`; no partner left. Add `same_inputs_give_the_same_result`.
 - [ ] **Step 2: Confirm they fail.** `cargo test -p logisticos-hub-ops --lib sort_resolver` → FAIL.
-- [ ] **Step 3: Implement** in the spec's order. `INTERPOLATED`, `STREET`, `LOCALITY` and `UNKNOWN` fall back unless the source is `customer_pin`.
+- [ ] **Step 3: Implement** in the spec's order. Location quality is an allow-list (ADR-0018 D15): only `ROOFTOP`, `BUILDING` and `PARCEL` qualify, or any level when the source is `customer_pin`. Every other value falls back, including `INTERPOLATED`, `STREET`, `LOCALITY`, `UNKNOWN` and any level added later. Add a test that an unrecognised quality string falls back.
 - [ ] **Step 4: Confirm they pass.** Same command → PASS.
 - [ ] **Step 5: Commit.** `feat(hub-ops): deterministic sort resolver`
 

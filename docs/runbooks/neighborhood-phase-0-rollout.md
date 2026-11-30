@@ -6,7 +6,7 @@ three flags, all default `false` and all set explicitly in `docker-compose.yml`:
 
 | Flag | Services | Effect |
 |---|---|---|
-| `AUTH__ENFORCE_PARTNER_SCOPE` | order-intake, dispatch, driver-ops, hub-ops, payments, analytics, delivery-experience | Refuse a partner-role token that has no `pid` (403 `PARTNER_CONTEXT_REQUIRED`). Read **once per process**. |
+| `AUTH__ENFORCE_PARTNER_SCOPE` | order-intake, dispatch, driver-ops, hub-ops, payments, analytics, delivery-experience, pod | Refuse a partner-role token that has no `pid` (403 `PARTNER_CONTEXT_REQUIRED`). Read **once per process**. |
 | `DISPATCH__CLOSE_ASSIGNMENTS` | dispatch | Write `completed` assignments when a rider's work finishes. |
 | `MAPBOX__PERMANENT_GEOCODING` | order-intake | Send `permanent=true` to Mapbox. Only after the account is confirmed for it. |
 
@@ -79,20 +79,55 @@ Every step needs the owner's go-ahead. Do them in order and do not skip ahead.
    at enforcement. From that moment the partner sees only linked shipments, so
    memberships before links blank their shipment list.
 
+   Review the dry-run's `unmatched_users` list with the owner before `--apply`.
+   Each listed user holds a partner role but matches no carrier's `contact_email`,
+   so no membership is created for them and step 6 locks them out. Fix the email
+   on the user or the carrier and re-run the dry-run, or have the owner accept the
+   lockout for that user in writing.
+
 4. **Do not run `--riders` until one rider has been smoke-tested end to end**
    (sign in, receive a job, finish it, receive another). Binding riders changes
    what their tokens can read. A user whose memberships are all suspended is
    refused a token (403 `PARTNER_MEMBERSHIP_INACTIVE`) at their next login or
    refresh; they do not fall back to a tenant-wide driver token.
 
-5. **Wait one full token lifetime**, then confirm zero `partner_scope_missing_pid`
-   log lines across all seven services for that period. Any line is a partner
-   session that would be refused after step 6.
+5. **Wait one full token lifetime.** The minimum is one access-token lifetime
+   (`AUTH__JWT_EXPIRY_SECONDS`, 3600 s today). By then every token issued before
+   step 3 has expired, and refreshes have reissued them with a `pid`. Prefer a full
+   day (`AUTH__REFRESH_TOKEN_EXPIRY_SECONDS`, 86400 s), so that check (b) sees a
+   normal day's partner traffic. Then run both checks. Both must be clean.
 
-6. **Set `AUTH__ENFORCE_PARTNER_SCOPE=true` on all seven services and restart them
+   a. **Nobody is left without a membership.** This is the check that matters,
+      because it also catches partners who did not log in during the wait. Run it in
+      `svc_identity`. It must return no rows, or only rows the owner accepted at
+      step 3:
+
+      ```sql
+      SELECT u.tenant_id, u.id, u.email, u.roles
+        FROM identity.users u
+       WHERE u.is_active
+         AND u.roles && ARRAY['partner', 'store_manager', 'store_clerk']::text[]
+         AND NOT EXISTS (
+               SELECT 1 FROM identity.partner_memberships m
+                WHERE m.tenant_id = u.tenant_id
+                  AND m.user_id   = u.id
+                  AND m.status    = 'active');
+      ```
+
+   b. **No live session still lacks a `pid`.** Look for zero `partner_scope_missing_pid`
+      lines across all eight services for the whole wait. `docker logs` only covers
+      the current container, so first confirm none of the eight was recreated during
+      the wait (`docker inspect -f '{{.Created}}' logisticos-<svc>`). If one was, the
+      wait starts again from that time. Silence alone is weak evidence: it can just
+      mean no partner logged in, which is why check (a) comes first.
+
+6. **Set `AUTH__ENFORCE_PARTNER_SCOPE=true` on all eight services and restart them
    together.** The value is read once per process, so a partial flip leaves some
    services enforcing and others not. Confirm from the startup logs that every
    service reports `partner_scope_enforced=true`.
+
+   The carrier service does not read this flag. Phase 1's store routes live there,
+   so they must refuse a partner-role token without a `pid` whatever the flag says.
 
 7. **Set `DISPATCH__CLOSE_ASSIGNMENTS=true`, only after every dispatch replica runs
    an image at or after `83045370`.** An older image reads a `completed` assignment
@@ -127,5 +162,17 @@ Every step needs the owner's go-ahead. Do them in order and do not skip ahead.
 
 ## Rolling back enforcement
 
-Set `AUTH__ENFORCE_PARTNER_SCOPE=false` on all seven services and restart them
+Set `AUTH__ENFORCE_PARTNER_SCOPE=false` on all eight services and restart them
 together. Tokens that already carry `pid` stay scoped; that is intended.
+
+## What enforcement does not close
+
+Found in the 2026-11-30 audit. Do not report the shipment list as closed after step 9.
+
+- **`driver` and `readonly` tokens still list every shipment in the tenant** through
+  `GET /v1/shipments`, recipient details included. `shipments_tenant_wide`
+  (`libs/auth/src/rbac.rs`) treats both roles as tenant-wide, and a test locks that in.
+  The flag only acts on partner roles. No driver app calls the list. Narrowing it
+  is a separate owner decision.
+- **Merchant and customer tokens** were limited to their own bookings when Phase 0
+  was deployed, whatever the flag says. Nothing in this runbook changes that.

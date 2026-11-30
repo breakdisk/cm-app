@@ -37,6 +37,9 @@ check() { # check <name> <expected> <actual>
 contains() { # contains <name> <needle> <haystack>
   if [[ "$3" == *"$2"* ]]; then echo "ok   - $1"; else echo "FAIL - $1: [$2] not in output:"; echo "$3"; fail=1; fi
 }
+lacks() { # lacks <name> <needle> <haystack>
+  if [[ "$3" != *"$2"* ]]; then echo "ok   - $1"; else echo "FAIL - $1: [$2] unexpectedly in output:"; echo "$3"; fail=1; fi
+}
 members() { sql "SELECT count(*) FROM identity.partner_memberships WHERE tenant_id = '$1'"; }
 
 seed_user() { # tenant email roles-literal
@@ -56,9 +59,13 @@ CB=$(seed_carrier "$T1" cb 'b@example.com')
 seed_carrier "$T1" cx 'nobody@example.com' >/dev/null      # no user
 seed_carrier "$T1" cc1 'c@example.com' >/dev/null
 seed_carrier "$T1" cc2 'C@example.com' >/dev/null          # mixed-case carrier email
+UF=$(seed_user "$T1" 'f@example.com' "ARRAY['partner']")   # partner user, no carrier at all
 
 out=$(run "$T1")
 contains "dry-run counts" "matched=2 unmatched_email=1 multiple_carriers=1" "$out"
+contains "partner user with no carrier is counted" "unmatched_users=1" "$out"
+contains "unmatched-user section is printed" "partner users with no matching carrier, no membership will be created (tenant|user|email):" "$out"
+contains "unmatched user is listed" "$T1|$UF|f@example.com" "$out"
 check "dry-run writes nothing" "0" "$(members "$T1")"
 
 out=$(run "$T1" --apply)
@@ -67,6 +74,7 @@ check "two memberships exist" "2" "$(members "$T1")"
 check "mixed-case user bound to its carrier" "$CA" "$(sql "SELECT carrier_id FROM identity.partner_memberships WHERE user_id = '$UA'")"
 check "second user bound to its carrier" "$CB" "$(sql "SELECT carrier_id FROM identity.partner_memberships WHERE user_id = '$UB'")"
 check "user on two carriers is not inserted" "0" "$(sql "SELECT count(*) FROM identity.partner_memberships WHERE user_id = '$UC'")"
+check "unmatched user gets no membership" "0" "$(sql "SELECT count(*) FROM identity.partner_memberships WHERE user_id = '$UF'")"
 
 out=$(run "$T1" --apply)
 contains "re-run finds nothing to insert" "nothing to insert" "$out"
@@ -78,7 +86,7 @@ T2=$(seed_tenant)
 seed_user "$T2" 'd@example.com' "ARRAY['merchant']" >/dev/null
 seed_carrier "$T2" cd 'd@example.com' >/dev/null
 out=$(run "$T2" --apply)
-contains "non-partner user is not matched" "matched=0 unmatched_email=1" "$out"
+contains "non-partner user is not matched" "matched=0 unmatched_email=1 multiple_carriers=0 unmatched_users=0" "$out"
 check "non-partner user gets no membership" "0" "$(members "$T2")"
 
 # ── Tenant 3: an existing active membership is never changed ─────────────────
@@ -86,9 +94,13 @@ T3=$(seed_tenant)
 UE=$(seed_user "$T3" 'e@example.com' "ARRAY['partner']")
 CE=$(seed_carrier "$T3" ce 'e@example.com')
 OTHER=$(uuid)
+UG=$(seed_user "$T3" 'g@example.com' "ARRAY['partner']")   # no carrier, but already a member
+sql "INSERT INTO identity.partner_memberships (tenant_id, user_id, carrier_id, role) VALUES ('$T3', '$UG', '$OTHER', 'partner')"
 sql "INSERT INTO identity.partner_memberships (tenant_id, user_id, carrier_id, role) VALUES ('$T3', '$UE', '$OTHER', 'partner')"
 out=$(run "$T3" --apply)
 contains "held by another carrier is reported" "held_by_other_carrier=1" "$out"
+contains "member without a carrier match is not counted" "unmatched_users=0" "$out"
+lacks "member without a carrier match is not listed" "g@example.com" "$out"
 check "existing membership is untouched" "$OTHER" "$(sql "SELECT carrier_id FROM identity.partner_memberships WHERE user_id = '$UE'")"
 
 # ── Tenant 4: riders are opt-in ──────────────────────────────────────────────
