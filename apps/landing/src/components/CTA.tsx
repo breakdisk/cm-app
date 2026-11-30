@@ -18,8 +18,7 @@ export default function CTA() {
         </div>
 
         <h2
-          className="text-5xl lg:text-6xl font-bold mb-6 leading-tight"
-          style={{ fontFamily: "'Space Grotesk', sans-serif" }}
+          className="text-5xl lg:text-6xl font-bold mb-6 leading-tight font-heading"
         >
           <span className="text-white">Ready to ship </span>
           <span className="text-shimmer">smarter?</span>

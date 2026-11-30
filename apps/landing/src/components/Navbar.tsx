@@ -40,8 +40,7 @@ export default function Navbar() {
               <Zap className="w-4 h-4 text-cyan-neon relative z-10" strokeWidth={2.5} />
             </div>
             <span
-              className="text-lg font-bold tracking-tight"
-              style={{ fontFamily: "'Space Grotesk', sans-serif" }}
+              className="text-lg font-bold tracking-tight font-heading"
             >
               <span className="text-gradient-brand">Cargo</span>
               <span className="text-white">Market</span>

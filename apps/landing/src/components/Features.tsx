@@ -99,8 +99,7 @@ export default function Features() {
             Everything you need
           </div>
           <h2
-            className="text-4xl lg:text-5xl font-bold text-white mb-4"
-            style={{ fontFamily: "'Space Grotesk', sans-serif" }}
+            className="text-4xl lg:text-5xl font-bold text-white mb-4 font-heading"
           >
             The Complete{" "}
             <span className="text-gradient-cyan-purple">Logistics Stack</span>

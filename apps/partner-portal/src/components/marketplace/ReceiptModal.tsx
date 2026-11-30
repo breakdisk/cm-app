@@ -177,7 +177,7 @@ function Row({ label, children, mono }: { label: string; children: React.ReactNo
       <span className="sm:min-w-[9rem] text-2xs font-mono uppercase tracking-wider text-white/40 print:text-gray-500">
         {label}
       </span>
-      <span className={cn("break-words sm:text-right text-white/85 print:text-black", mono && "font-mono")}>
+      <span className={cn("break-words sm:text-end text-white/85 print:text-black", mono && "font-mono")}>
         {children}
       </span>
     </div>

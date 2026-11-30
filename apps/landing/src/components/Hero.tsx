@@ -99,8 +99,7 @@ export default function Hero({ onGetQuote }: HeroProps) {
 
         {/* Headline */}
         <h1
-          className="text-5xl sm:text-6xl lg:text-7xl xl:text-8xl font-bold tracking-tight leading-[0.95] mb-6"
-          style={{ fontFamily: "'Space Grotesk', sans-serif" }}
+          className="text-5xl sm:text-6xl lg:text-7xl xl:text-8xl font-bold tracking-tight leading-[0.95] mb-6 font-heading"
         >
           <span className="block text-white">AI-Powered Global Freight</span>
           <span className="block text-shimmer mt-1">&amp; Delivery Booking</span>
@@ -150,8 +149,7 @@ export default function Hero({ onGetQuote }: HeroProps) {
               className="glass-panel rounded-2xl p-4 text-center hover:bg-white/[0.06] transition-colors duration-300"
             >
               <div
-                className={`text-2xl lg:text-3xl font-bold ${stat.color}`}
-                style={{ fontFamily: "'Space Grotesk', sans-serif" }}
+                className={`text-2xl lg:text-3xl font-bold ${stat.color} font-heading`}
               >
                 {stat.value}
               </div>
@@ -207,7 +205,7 @@ export default function Hero({ onGetQuote }: HeroProps) {
                 ].map((kpi) => (
                   <div key={kpi.label} className="rounded-xl bg-white/[0.03] border border-white/[0.06] p-3">
                     <div className="text-xs text-slate-500 mb-1.5">{kpi.label}</div>
-                    <div className={`text-xl font-bold ${kpi.color}`} style={{ fontFamily: "'Space Grotesk', sans-serif" }}>{kpi.val}</div>
+                    <div className={`text-xl font-bold ${kpi.color} font-heading`}>{kpi.val}</div>
                     <div className="mt-2 h-1 rounded-full bg-white/[0.06]">
                       <div className={`h-full rounded-full ${kpi.bar} opacity-70`} style={{ width: "72%" }} />
                     </div>
@@ -291,7 +289,7 @@ function FloatingCard({
       <Icon className={`w-5 h-5 ${colorMap[color].split(" ")[0]}`} />
       <div>
         <div className="text-xs text-slate-500">{title}</div>
-        <div className={`text-base font-bold ${colorMap[color].split(" ")[0]}`} style={{ fontFamily: "'Space Grotesk', sans-serif" }}>{value}</div>
+        <div className={`text-base font-bold ${colorMap[color].split(" ")[0]} font-heading`}>{value}</div>
         <div className="text-xs text-slate-600">{sub}</div>
       </div>
     </div>

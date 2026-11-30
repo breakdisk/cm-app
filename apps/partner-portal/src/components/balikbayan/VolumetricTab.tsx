@@ -108,7 +108,7 @@ export function VolumetricTab({ groups, editing, onChange }: Props) {
                         type="number" min={0} step={step}
                         value={g[key]}
                         onChange={(e) => patch(g.group, key, parseFloat(e.target.value || "0"))}
-                        className={inputCls + " w-28 text-right"}
+                        className={inputCls + " w-28 text-end"}
                       />
                     ) : (
                       <span className={`text-sm font-bold font-mono ${meta.color}`}>{fmt(g[key] as number)}</span>

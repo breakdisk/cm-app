@@ -91,8 +91,7 @@ function BoxSizeCard({
       </div>
 
       <div className="text-center">
-        <div className={`text-sm font-bold ${selected ? "text-cyan-neon" : "text-white"}`}
-          style={{ fontFamily: "'Space Grotesk', sans-serif" }}>
+        <div className={`text-sm font-bold ${selected ? "text-cyan-neon" : "text-white"} font-heading`}>
           {size.name}
         </div>
         <div className="text-[10px] text-slate-500 font-mono mt-0.5">{size.dimensions}</div>
@@ -199,7 +198,7 @@ export default function QuoteTool({ isOpen, onClose }: Props) {
               <Calculator className="w-4 h-4 text-cyan-neon" />
             </div>
             <div>
-              <div className="text-white font-semibold text-sm" style={{ fontFamily: "'Space Grotesk', sans-serif" }}>
+              <div className="text-white font-semibold text-sm font-heading">
                 Balikbayan Box Quote
               </div>
               <div className="text-xs text-slate-500">Instant price estimate · No sign-up required</div>
@@ -223,7 +222,7 @@ export default function QuoteTool({ isOpen, onClose }: Props) {
           {step === 0 && (
             <div className="space-y-6">
               <div>
-                <h2 className="text-xl font-bold text-white mb-1" style={{ fontFamily: "'Space Grotesk', sans-serif" }}>
+                <h2 className="text-xl font-bold text-white mb-1 font-heading">
                   How are you sending?
                 </h2>
                 <p className="text-sm text-slate-400">Choose your preferred shipping method.</p>
@@ -246,8 +245,7 @@ export default function QuoteTool({ isOpen, onClose }: Props) {
                       : <Plane className={`w-10 h-10 ${mode === "air" ? "text-purple-plasma" : "text-slate-500"}`} />
                     }
                     <div className="text-center">
-                      <div className={`text-base font-bold ${mode === m ? (m === "sea" ? "text-cyan-neon" : "text-purple-plasma") : "text-white"}`}
-                        style={{ fontFamily: "'Space Grotesk', sans-serif" }}>
+                      <div className={`text-base font-bold ${mode === m ? (m === "sea" ? "text-cyan-neon" : "text-purple-plasma") : "text-white"} font-heading`}>
                         {m === "sea" ? "Sea Cargo" : "Air Cargo"}
                       </div>
                       <div className="text-xs text-slate-500 mt-1">
@@ -274,7 +272,7 @@ export default function QuoteTool({ isOpen, onClose }: Props) {
           {step === 1 && (
             <div className="space-y-6">
               <div>
-                <h2 className="text-xl font-bold text-white mb-1" style={{ fontFamily: "'Space Grotesk', sans-serif" }}>
+                <h2 className="text-xl font-bold text-white mb-1 font-heading">
                   {mode === "sea" ? "Where are you shipping from?" : "Select your region"}
                 </h2>
                 <p className="text-sm text-slate-400">
@@ -285,8 +283,7 @@ export default function QuoteTool({ isOpen, onClose }: Props) {
                 <select
                   value={originKey}
                   onChange={e => setOriginKey(e.target.value)}
-                  className="w-full px-4 py-3 rounded-xl border border-white/10 bg-white/[0.04] text-white text-sm appearance-none outline-none focus:border-cyan-neon/40 cursor-pointer"
-                  style={{ fontFamily: "'Space Grotesk', sans-serif" }}
+                  className="w-full px-4 py-3 rounded-xl border border-white/10 bg-white/[0.04] text-white text-sm appearance-none outline-none focus:border-cyan-neon/40 cursor-pointer font-heading"
                 >
                   {origins.map(o => (
                     <option key={o} value={o} className="bg-[#0a0f1e]">{o}</option>
@@ -334,7 +331,7 @@ export default function QuoteTool({ isOpen, onClose }: Props) {
           {step === 2 && (
             <div className="space-y-6">
               <div>
-                <h2 className="text-xl font-bold text-white mb-1" style={{ fontFamily: "'Space Grotesk', sans-serif" }}>
+                <h2 className="text-xl font-bold text-white mb-1 font-heading">
                   Select your box size
                 </h2>
                 <p className="text-sm text-slate-400">
@@ -410,7 +407,7 @@ export default function QuoteTool({ isOpen, onClose }: Props) {
           {step === 3 && (
             <div className="space-y-6">
               <div>
-                <h2 className="text-xl font-bold text-white mb-1" style={{ fontFamily: "'Space Grotesk', sans-serif" }}>
+                <h2 className="text-xl font-bold text-white mb-1 font-heading">
                   Where in the Philippines?
                 </h2>
                 <p className="text-sm text-slate-400">
@@ -465,7 +462,7 @@ export default function QuoteTool({ isOpen, onClose }: Props) {
           {step === 4 && result && (
             <div className="space-y-6">
               <div>
-                <h2 className="text-xl font-bold text-white mb-1" style={{ fontFamily: "'Space Grotesk', sans-serif" }}>
+                <h2 className="text-xl font-bold text-white mb-1 font-heading">
                   Your estimate is ready
                 </h2>
                 <p className="text-sm text-slate-400">
@@ -499,7 +496,7 @@ export default function QuoteTool({ isOpen, onClose }: Props) {
                   <div className="text-xs text-slate-400">Estimated Total</div>
                   <div className="text-xs text-slate-600 mt-0.5">All-in · {result.origin_currency} · incl. PH delivery</div>
                 </div>
-                <div className="text-2xl font-bold text-cyan-neon" style={{ fontFamily: "'Space Grotesk', sans-serif" }}>
+                <div className="text-2xl font-bold text-cyan-neon font-heading">
                   {fmtAmount(result.total_origin_currency, result.origin_currency)}
                 </div>
               </div>

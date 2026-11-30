@@ -289,7 +289,7 @@ function OrdersPageInner() {
                 <tr className="border-b border-glass-border">
                   {["AWB / Type", "Sender → Receiver", "Package", "Status"].map((h) => (
                     <th key={h} className={cn(
-                      "px-4 py-2.5 text-left text-2xs font-medium uppercase tracking-widest text-white/30",
+                      "px-4 py-2.5 text-start text-2xs font-medium uppercase tracking-widest text-white/30",
                       h === "Package" && "hidden lg:table-cell"
                     )}>
                       {h}

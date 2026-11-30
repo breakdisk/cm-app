@@ -105,8 +105,7 @@ export default function Pricing() {
             Transparent pricing. No hidden fees.
           </div>
           <h2
-            className="text-4xl lg:text-5xl font-bold text-white mb-4"
-            style={{ fontFamily: "'Space Grotesk', sans-serif" }}
+            className="text-4xl lg:text-5xl font-bold text-white mb-4 font-heading"
           >
             Simple,{" "}
             <span className="text-gradient-brand">Scalable</span> Pricing
@@ -156,16 +155,16 @@ export default function Pricing() {
               {/* Price */}
               <div className="mb-4">
                 {plan.monthly === null ? (
-                  <div className={`text-3xl font-bold ${plan.accent}`} style={{ fontFamily: "'Space Grotesk', sans-serif" }}>
+                  <div className={`text-3xl font-bold ${plan.accent} font-heading`}>
                     Custom
                   </div>
                 ) : plan.monthly === 0 ? (
-                  <div className={`text-3xl font-bold ${plan.accent}`} style={{ fontFamily: "'Space Grotesk', sans-serif" }}>
+                  <div className={`text-3xl font-bold ${plan.accent} font-heading`}>
                     Free
                   </div>
                 ) : (
                   <div className="flex items-end gap-1">
-                    <span className={`text-4xl font-bold ${plan.accent}`} style={{ fontFamily: "'Space Grotesk', sans-serif" }}>
+                    <span className={`text-4xl font-bold ${plan.accent} font-heading`}>
                       ${annual ? plan.annual : plan.monthly}
                     </span>
                     <span className="text-slate-500 text-sm mb-1">/mo</span>

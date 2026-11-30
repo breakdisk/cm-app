@@ -272,3 +272,31 @@ fn route_from_row(row: RouteRow, stops: Vec<DeliveryStop>) -> Route {
         completed_at: row.completed_at,
     }
 }
+
+#[cfg(test)]
+mod route_status_tests {
+    use super::*;
+
+    #[test]
+    fn every_route_status_round_trips() {
+        // The `match` is exhaustive: a new `RouteStatus` variant fails to
+        // compile here until it is added to the round-trip list.
+        fn text(s: RouteStatus) -> &'static str {
+            match s {
+                RouteStatus::Planned => "planned",
+                RouteStatus::InProgress => "in_progress",
+                RouteStatus::Completed => "completed",
+                RouteStatus::Cancelled => "cancelled",
+            }
+        }
+        for s in [
+            RouteStatus::Planned,
+            RouteStatus::InProgress,
+            RouteStatus::Completed,
+            RouteStatus::Cancelled,
+        ] {
+            assert_eq!(status_str(s), text(s));
+            assert_eq!(parse_status(status_str(s)), s);
+        }
+    }
+}

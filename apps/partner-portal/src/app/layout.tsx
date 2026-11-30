@@ -13,7 +13,7 @@ import "./globals.css";
 const geist   = Inter({ subsets: ["latin"], variable: "--font-sans" });
 const heading = Space_Grotesk({ subsets: ["latin"], variable: "--font-heading" });
 const mono    = JetBrains_Mono({ subsets: ["latin"], variable: "--font-mono" });
-const arabic  = Noto_Sans_Arabic({ subsets: ["arabic"], variable: "--font-arabic" });
+const arabic  = Noto_Sans_Arabic({ subsets: ["arabic"], preload: false, variable: "--font-arabic" });
 
 export const metadata = {
   title: "LogisticOS — Partner Portal",

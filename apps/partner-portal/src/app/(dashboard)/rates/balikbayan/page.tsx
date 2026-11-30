@@ -236,7 +236,7 @@ export default function BalikbayanRatesPage() {
             href="/rates"
             className="flex items-center gap-1.5 rounded-lg border border-glass-border px-2.5 py-1.5 text-xs text-white/50 hover:text-white transition-colors"
           >
-            <ArrowLeft size={12} /> Rate Cards
+            <ArrowLeft size={12} className="rtl:rotate-180" /> Rate Cards
           </Link>
           <div>
             <h1 className="font-heading text-2xl font-bold text-white flex items-center gap-2">
@@ -386,7 +386,7 @@ export default function BalikbayanRatesPage() {
                   <Icon size={13} />
                   {label}
                   {isEditing && editable && (
-                    <NeonBadge variant="amber" className="ml-1">edit</NeonBadge>
+                    <NeonBadge variant="amber" className="ms-1">edit</NeonBadge>
                   )}
                 </Tabs.Trigger>
               ))}
@@ -466,7 +466,7 @@ export default function BalikbayanRatesPage() {
       {/* ── Last updated ──────────────────────────────────────────────────── */}
       {display?.updated_at && !loading && (
         <motion.div variants={variants.fadeInUp}>
-          <p className="text-2xs font-mono text-white/20 text-right">
+          <p className="text-2xs font-mono text-white/20 text-end">
             Last updated: {new Date(display.updated_at).toLocaleString()}
           </p>
         </motion.div>

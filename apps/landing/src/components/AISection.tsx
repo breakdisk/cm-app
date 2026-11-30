@@ -62,8 +62,7 @@ export default function AISection() {
             Powered by Anthropic Claude + OpenAI
           </div>
           <h2
-            className="text-4xl lg:text-5xl font-bold text-white mb-4"
-            style={{ fontFamily: "'Space Grotesk', sans-serif" }}
+            className="text-4xl lg:text-5xl font-bold text-white mb-4 font-heading"
           >
             AI Agents That Run{" "}
             <span className="text-gradient-brand">Your Logistics</span>
@@ -117,8 +116,7 @@ export default function AISection() {
               </div>
 
               <h3
-                className="text-sm font-semibold text-white mb-1.5"
-                style={{ fontFamily: "'Space Grotesk', sans-serif" }}
+                className="text-sm font-semibold text-white mb-1.5 font-heading"
               >
                 {agent.name}
               </h3>
@@ -127,8 +125,7 @@ export default function AISection() {
               <div className="flex items-center gap-1.5 pt-3 border-t border-white/[0.05]">
                 <span className="w-1.5 h-1.5 rounded-full bg-cyan-neon animate-pulse-neon" />
                 <span
-                  className="text-xs text-cyan-neon"
-                  style={{ fontFamily: "'JetBrains Mono', monospace" }}
+                  className="text-xs text-cyan-neon font-mono"
                 >
                   {agent.metrics}
                 </span>

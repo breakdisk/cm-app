@@ -120,7 +120,7 @@ export function PhDeliveryTab({ zones, boxSizes, currency, onCurrencyChange, edi
           style={{ gridTemplateColumns: colTemplate }}
         >
           {["Code", "Zone Name", "Coverage", ...boxSizes.map((s) => s.name), "Transit", ""].map((h, i) => (
-            <span key={i} className="text-2xs font-mono text-white/30 uppercase tracking-wider text-center first:text-left">{h}</span>
+            <span key={i} className="text-2xs font-mono text-white/30 uppercase tracking-wider text-center first:text-start">{h}</span>
           ))}
         </div>
 

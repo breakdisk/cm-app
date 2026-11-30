@@ -64,8 +64,7 @@ export default function Footer() {
                 <Zap className="w-4 h-4 text-cyan-neon" strokeWidth={2.5} />
               </div>
               <span
-                className="text-lg font-bold"
-                style={{ fontFamily: "'Space Grotesk', sans-serif" }}
+                className="text-lg font-bold font-heading"
               >
                 <span className="text-gradient-brand">Cargo</span>
                 <span className="text-white">Market</span>
@@ -95,8 +94,7 @@ export default function Footer() {
           {Object.entries(footerLinks).map(([group, links]) => (
             <div key={group}>
               <h4
-                className="text-xs font-semibold text-white uppercase tracking-wider mb-4"
-                style={{ fontFamily: "'Space Grotesk', sans-serif" }}
+                className="text-xs font-semibold text-white uppercase tracking-wider mb-4 font-heading"
               >
                 {group}
               </h4>
@@ -131,8 +129,7 @@ export default function Footer() {
             </span>
             <span className="text-xs text-slate-700">|</span>
             <span
-              className="text-xs text-slate-600"
-              style={{ fontFamily: "'JetBrains Mono', monospace" }}
+              className="text-xs text-slate-600 font-mono"
             >
               v2.4.1
             </span>

@@ -4,7 +4,7 @@ import { NextIntlClientProvider } from "next-intl";
 import { getLocale, getMessages } from "next-intl/server";
 import "./globals.css";
 
-const arabic  = Noto_Sans_Arabic({ subsets: ["arabic"], variable: "--font-arabic" });
+const arabic  = Noto_Sans_Arabic({ subsets: ["arabic"], preload: false, variable: "--font-arabic" });
 
 
 export const metadata: Metadata = {

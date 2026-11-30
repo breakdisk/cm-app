@@ -242,7 +242,7 @@ function ManifestsPageInner() {
                 </button>
               ))}
             </div>
-            <div className="ml-auto flex items-center gap-2 rounded-lg border border-glass-border bg-glass-100 px-3 py-2">
+            <div className="ms-auto flex items-center gap-2 rounded-lg border border-glass-border bg-glass-100 px-3 py-2">
               <Search size={13} className="text-white/30" />
               <input
                 value={search}
