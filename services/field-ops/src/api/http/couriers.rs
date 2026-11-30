@@ -996,9 +996,11 @@ async fn resolve_exception(
     Path(id): Path<Uuid>,
     Json(req): Json<ResolveRequest>,
 ) -> Result<StatusCode, StatusCode> {
-    // Same gate as the queue it drains. A write behind a weaker check than the
-    // read would let a role that cannot see the queue move money out of it.
-    if !claims.has_permission(logisticos_auth::rbac::permissions::DRIVER_READ) {
+    // Stricter than the queue it drains. Reading the queue is `drivers:read`,
+    // but resolving fails an assignment and credits a courier, and a read
+    // permission must never be enough to move money. `drivers:manage` is the
+    // gate field-ops already uses for its other ops writes (`set_active`).
+    if !claims.has_permission(logisticos_auth::rbac::permissions::DRIVER_MANAGE) {
         return Err(StatusCode::FORBIDDEN);
     }
     if req.note.as_deref().is_some_and(|n| n.chars().count() > EXCEPTION_TEXT_MAX) {
