@@ -28,12 +28,12 @@ every deploy, so a flag edited only on the VPS reverts at the next deploy.
 | 1 | 2026-11-24 | All images deployed, flags false |
 | 2 | 2026-11-24 | `inserted=37`, all ATLAS CARGO USA |
 | 3 | 2026-11-30 11:38 UTC | `inserted=3`, `unmatched_users=0`; the step 5(a) query returns 0 |
-| 4 | not done | `--riders` has not been run, so no rider holds a `pid` |
+| 4 | 2026-11-30 12:40 UTC, smoke test still owed | The owner chose to apply `--riders` before the phone smoke test (development environment). `inserted=3`, all ATLAS CARGO USA riders, role `store_rider`. A static check found that the only driver-app call a `pid` now refuses is the hub-transfer AWB lookup, which riders could not complete anyway. Roll back a rider by **deleting** their membership row; a suspended row refuses them a token |
 | 5 | skipped by the owner | Development environment. Check (a) was clean; the log window was only about 30 minutes |
 | 6 | 2026-11-30 12:09 UTC | All eight recreated together, with images unchanged. Seven log `partner_scope_enforced: true`; pod reads the flag but logs its mode only from PR #181 |
 | 7 | 2026-11-30 12:37 UTC | Precheck 0, dispatch migrations at 20, image unchanged; logs `close_assignments: true` |
 | 8 | n/a | No link has needed repair |
-| 9 | 2026-11-30, partly | The owner signed in as the ATLAS partner user and saw the 37 shipments. Not yet checked: rider receives a job after finishing one (needs step 4), and that a partner can't read another partner's data |
+| 9 | 2026-11-30, partly | The owner signed in as the ATLAS partner user and saw the 37 shipments. Not yet checked: a bound rider signs in, finishes a job and receives another; and a partner can't read another partner's data |
 
 ## Steps
 
