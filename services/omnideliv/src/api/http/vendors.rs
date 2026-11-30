@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::api::http::AppState;
+use crate::application::services::OwnVendorError;
 use crate::domain::entities::{current_period, LedgerStatus};
 use crate::domain::entities::Vertical;
 use logisticos_auth::rbac::permissions::VENDORS_MANAGE;
@@ -378,13 +379,26 @@ struct EarningsResponse {
     entries:       Vec<EarningEntry>,
 }
 
+/// 409 when the store's current status is not its operator's to change: the
+/// request is well-formed and may succeed once the store has been approved.
+fn own_vendor_error(e: OwnVendorError) -> (StatusCode, String) {
+    match e {
+        OwnVendorError::StatusLocked(_) => (StatusCode::CONFLICT, e.to_string()),
+        OwnVendorError::Other(e) => {
+            tracing::error!(err = %e, "vendor profile update failed");
+            (StatusCode::INTERNAL_SERVER_ERROR, "could not save".into())
+        }
+    }
+}
+
 async fn patch_me(
     State(st): State<Arc<AppState>>,
     claims: AuthClaims,
     Json(p): Json<ProfilePatch>,
 ) -> Result<StatusCode, (StatusCode, String)> {
-    // A vendor may pause or resume itself. It may not offboard itself, or mark
-    // itself active while still onboarding — those are Partner decisions.
+    // A vendor may pause or resume itself. Any other status is refused here;
+    // whether this store may pause or resume depends on the status it is in, so
+    // the service decides that and answers `StatusLocked`.
     if let Some(s) = p.status.as_deref() {
         if !matches!(s, "active" | "paused") {
             return Err((StatusCode::FORBIDDEN, "that status is not yours to set".into()));
@@ -402,10 +416,7 @@ async fn patch_me(
         .catalog
         .update_own_vendor(claims.tenant_id, claims.user_id, p.prep_time_minutes, p.status)
         .await
-        .map_err(|e| {
-            tracing::error!(err = %e, "vendor profile update failed");
-            (StatusCode::INTERNAL_SERVER_ERROR, "could not save".into())
-        })?;
+        .map_err(own_vendor_error)?;
 
     if !updated {
         return Err((StatusCode::NOT_FOUND, "you do not operate a store".into()));
@@ -650,4 +661,26 @@ async fn verify_my_domain(
         })?
         .ok_or((StatusCode::NOT_FOUND, "you do not operate a store".to_string()))?;
     Ok(Json(settings_of(&vendor, &st.table_scan_base_url)))
+}
+
+#[cfg(test)]
+mod own_status_tests {
+    use super::*;
+    use crate::domain::entities::VendorStatus;
+
+    #[test]
+    fn a_locked_status_is_a_409_that_names_the_state() {
+        let (code, msg) = own_vendor_error(OwnVendorError::StatusLocked(VendorStatus::Onboarding));
+        assert_eq!(code, StatusCode::CONFLICT);
+        assert!(msg.contains("onboarding"), "unhelpful: {msg}");
+    }
+
+    /// Storage detail stays in the log.
+    #[test]
+    fn a_storage_failure_is_a_500_that_says_nothing_internal() {
+        let (code, msg) =
+            own_vendor_error(OwnVendorError::Other(anyhow::anyhow!("relation vendors")));
+        assert_eq!(code, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(!msg.contains("relation"), "leaked: {msg}");
+    }
 }
