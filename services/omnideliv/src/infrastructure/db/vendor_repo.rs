@@ -49,6 +49,8 @@ fn map_row(r: &sqlx::postgres::PgRow) -> anyhow::Result<Vendor> {
         status,
         slug:              r.get("slug"),
         custom_domain:     r.get("custom_domain"),
+        custom_domain_verified_at: r.get("custom_domain_verified_at"),
+        custom_domain_token:       r.get("custom_domain_token"),
         tagline:           r.get("tagline"),
         public_enabled:    r.get("public_enabled"),
         created_at:        r.get("created_at"),
@@ -73,7 +75,8 @@ impl VendorRepository for PgVendorRepository {
             r#"
             SELECT * FROM omnideliv.vendors
              WHERE public_enabled = TRUE
-               AND (slug = $1 OR lower(custom_domain) = $1)
+               AND (slug = $1
+                    OR (lower(custom_domain) = $1 AND custom_domain_verified_at IS NOT NULL))
              LIMIT 1
             "#,
         )
@@ -84,33 +87,85 @@ impl VendorRepository for PgVendorRepository {
         row.as_ref().map(map_row).transpose()
     }
 
-    async fn set_public_handle(
-        &self,
-        tenant_id:      Uuid,
-        vendor_id:      Uuid,
-        slug:           Option<&str>,
-        custom_domain:  Option<&str>,
-        tagline:        Option<&str>,
-        public_enabled: bool,
-    ) -> anyhow::Result<bool> {
+    async fn set_public_handle(&self, tenant_id: Uuid, v: &Vendor) -> anyhow::Result<bool> {
         let n = sqlx::query(
             r#"
             UPDATE omnideliv.vendors
                SET slug = $3, custom_domain = $4, tagline = $5,
-                   public_enabled = $6, updated_at = NOW()
+                   public_enabled = $6,
+                   custom_domain_verified_at = $7, custom_domain_token = $8,
+                   updated_at = NOW()
              WHERE id = $1 AND tenant_id = $2
             "#,
         )
-        .bind(vendor_id)
+        .bind(v.id)
         .bind(tenant_id)
-        .bind(slug)
-        .bind(custom_domain)
-        .bind(tagline)
-        .bind(public_enabled)
+        .bind(&v.slug)
+        .bind(&v.custom_domain)
+        .bind(&v.tagline)
+        .bind(v.public_enabled)
+        .bind(v.custom_domain_verified_at)
+        .bind(&v.custom_domain_token)
         .execute(&self.pool)
         .await?
         .rows_affected();
         Ok(n == 1)
+    }
+
+    async fn mark_domain_verified(
+        &self,
+        tenant_id: Uuid,
+        vendor_id: Uuid,
+        domain:    &str,
+        token:     &str,
+    ) -> anyhow::Result<bool> {
+        let n = sqlx::query(
+            r#"
+            UPDATE omnideliv.vendors
+               SET custom_domain_verified_at = NOW(), updated_at = NOW()
+             WHERE id = $1 AND tenant_id = $2
+               AND lower(custom_domain) = $3 AND custom_domain_token = $4
+            "#,
+        )
+        .bind(vendor_id)
+        .bind(tenant_id)
+        .bind(domain.to_ascii_lowercase())
+        .bind(token)
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+        Ok(n == 1)
+    }
+
+    async fn list_verified_domains(&self) -> anyhow::Result<Vec<String>> {
+        let rows = sqlx::query(
+            r#"
+            SELECT lower(custom_domain) AS d FROM omnideliv.vendors
+             WHERE custom_domain IS NOT NULL
+               AND custom_domain_verified_at IS NOT NULL
+               AND public_enabled = TRUE
+             ORDER BY 1
+            "#,
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.iter().map(|r| r.get::<String, _>("d")).collect())
+    }
+
+    async fn is_verified_domain(&self, domain: &str) -> anyhow::Result<bool> {
+        let row = sqlx::query(
+            r#"
+            SELECT 1 AS one FROM omnideliv.vendors
+             WHERE lower(custom_domain) = $1
+               AND custom_domain_verified_at IS NOT NULL
+               AND public_enabled = TRUE
+             LIMIT 1
+            "#,
+        )
+        .bind(domain.trim().to_ascii_lowercase())
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.is_some())
     }
 
     async fn find_by_id(&self, tenant_id: Uuid, id: Uuid) -> anyhow::Result<Option<Vendor>> {

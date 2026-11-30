@@ -7,6 +7,7 @@ pub mod orders;
 pub mod scan_limit;
 pub mod storefront;
 pub mod tables;
+pub mod tls_edge;
 pub mod tracking;
 pub mod vendor_orders;
 pub mod vendors;
@@ -59,6 +60,8 @@ pub struct AppState {
     /// Bounds the unauthenticated scan endpoint. Per-process — see the
     /// module docs for what that does and does not buy.
     pub scan_limiter:        Arc<scan_limit::ScanLimiter>,
+    /// TXT lookups for vendor-domain ownership proofs. A trait so tests need no DNS.
+    pub domain_lookup:       Arc<dyn crate::application::services::domain_verification::DomainTxtLookup>,
 }
 
 pub fn router(state: Arc<AppState>) -> Router {
@@ -91,6 +94,7 @@ pub fn router(state: Arc<AppState>) -> Router {
                 .merge(orders::routes())
                 .merge(tracking::routes())
                 .merge(vendors::routes())
+                .merge(tls_edge::routes())
                 .merge(vendor_orders::routes())
                 .merge(tables::routes())
                 .merge(venues::routes())

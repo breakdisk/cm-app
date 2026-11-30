@@ -50,27 +50,25 @@ impl VendorRepository for FakeVendors {
             .find(|v| {
                 v.public_enabled
                     && (v.slug.as_deref() == Some(h.as_str())
-                        || v.custom_domain.as_deref() == Some(h.as_str()))
+                        || (v.custom_domain.as_deref() == Some(h.as_str())
+                            && v.custom_domain_verified_at.is_some()))
             })
             .cloned())
     }
 
-    async fn set_public_handle(
-        &self,
-        tenant_id:       Uuid,
-        vendor_id:       Uuid,
-        _slug:           Option<&str>,
-        _custom_domain:  Option<&str>,
-        _tagline:        Option<&str>,
-        _public_enabled: bool,
-    ) -> anyhow::Result<bool> {
+    async fn set_public_handle(&self, tenant_id: Uuid, v: &Vendor) -> anyhow::Result<bool> {
         // Reports the same "is this yours" answer the real UPDATE's row count
         // does; the fake holds no mutable state, so nothing is written.
         Ok(self
             .by_user
             .iter()
-            .any(|(_, v)| v.id == vendor_id && v.tenant_id == tenant_id))
+            .any(|(_, x)| x.id == v.id && x.tenant_id == tenant_id))
     }
+    async fn mark_domain_verified(
+        &self, _t: Uuid, _v: Uuid, _d: &str, _tok: &str,
+    ) -> anyhow::Result<bool> { Ok(false) }
+    async fn list_verified_domains(&self) -> anyhow::Result<Vec<String>> { Ok(vec![]) }
+    async fn is_verified_domain(&self, _d: &str) -> anyhow::Result<bool> { Ok(false) }
 
     async fn find_by_id(&self, tenant_id: Uuid, id: Uuid) -> anyhow::Result<Option<Vendor>> {
         Ok(self.by_user.iter()

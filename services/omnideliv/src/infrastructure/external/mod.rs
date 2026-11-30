@@ -1,3 +1,4 @@
+pub mod dns_txt;
 pub mod field_ops_dispatch;
 pub mod mesh_basket;
 pub mod mesh_catalog;

@@ -222,6 +222,9 @@ pub async fn run() -> anyhow::Result<()> {
         table_scan_base_url: cfg.table_scan_base_url.clone(),
         online_payment_enabled: cfg.online_payment_enabled,
         scan_limiter:        scan_limiter.clone(),
+        domain_lookup:       Arc::new(
+            crate::infrastructure::external::dns_txt::SystemTxtLookup::from_system_conf(),
+        ),
     });
 
     // Courier milestones. Spawned rather than awaited so the HTTP surface comes
