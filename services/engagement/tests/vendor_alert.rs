@@ -240,8 +240,19 @@ async fn database() -> Option<(sqlx::PgPool, NotificationDb)> {
             Ok(())
         }))
         .connect(&url).await.expect("connect");
-    logisticos_common::migrations::run(&pool, "engagement", &sqlx::migrate!("./migrations"))
-        .await.expect("migrate");
+
+    // CI migrates with sqlx-cli before the tests, recording it in `public`.
+    // Engagement's 0001 is not re-runnable (and is applied in production, so
+    // cannot be edited), so a schema that tool already built is used as it is.
+    let built_elsewhere: bool = sqlx::query_scalar(
+        "SELECT to_regclass('engagement.notifications') IS NOT NULL
+            AND to_regclass('engagement._sqlx_migrations') IS NULL",
+    )
+    .fetch_one(&pool).await.expect("inspect schema");
+    if !built_elsewhere {
+        logisticos_common::migrations::run(&pool, "engagement", &sqlx::migrate!("./migrations"))
+            .await.expect("migrate");
+    }
     Some((pool.clone(), NotificationDb::new(pool)))
 }
 

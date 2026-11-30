@@ -24,6 +24,12 @@ ALTER TABLE omnideliv.vendors
     ADD COLUMN IF NOT EXISTS contact_phone_verification_method TEXT,
     ADD COLUMN IF NOT EXISTS contact_phone_verified_by         UUID;
 
+-- Dropped first, as 0024 and 0030 do: CI applies every migration twice (once by
+-- sqlx-cli, once by the service's own runner), so each must be re-runnable.
+ALTER TABLE omnideliv.vendors
+    DROP CONSTRAINT IF EXISTS vendors_contact_phone_e164,
+    DROP CONSTRAINT IF EXISTS vendors_contact_phone_verified_complete;
+
 -- E.164: `+`, a country code that does not start with 0, 8-15 digits in all.
 ALTER TABLE omnideliv.vendors
     ADD CONSTRAINT vendors_contact_phone_e164
