@@ -80,6 +80,15 @@ pub struct Vendor {
     /// **Opt-in.** False means the storefront 404s even with a slug set.
     /// Publishing a catalog and its prices to the open internet is a decision.
     pub public_enabled:    bool,
+    /// E.164. What the store typed; **not** proof that anyone answers it, so
+    /// alerts go through [`Vendor::verified_contact_phone`] and never read this.
+    pub contact_phone:     Option<String>,
+    /// When the number above was confirmed to reach this store. `None` means
+    /// unverified, and an unverified number is never sent to.
+    pub contact_phone_verified_at: Option<DateTime<Utc>>,
+    /// How it was confirmed (`operator` today). Kept so a verification made
+    /// through a weaker path stays distinguishable from a real one (ADR-0017).
+    pub contact_phone_verification_method: Option<String>,
     pub created_at:        DateTime<Utc>,
     pub updated_at:        DateTime<Utc>,
 }
@@ -116,6 +125,9 @@ impl Vendor {
             custom_domain_token: None,
             tagline: None,
             public_enabled: false,
+            contact_phone: None,
+            contact_phone_verified_at: None,
+            contact_phone_verification_method: None,
             created_at: now,
             updated_at: now,
         }
@@ -137,6 +149,12 @@ impl Vendor {
     /// True only when a domain is set AND its ownership was proven.
     pub fn domain_verified(&self) -> bool {
         self.custom_domain.is_some() && self.custom_domain_verified_at.is_some()
+    }
+
+    /// The number alerts may be sent to: set AND verified, or nothing.
+    pub fn verified_contact_phone(&self) -> Option<&str> {
+        self.contact_phone_verified_at?;
+        self.contact_phone.as_deref()
     }
 
     /// The TXT record name the vendor must create.
@@ -297,6 +315,44 @@ pub fn check_slug(raw: &str) -> Result<String, HandleInvalid> {
         return Err(HandleInvalid::SlugShape);
     }
     Ok(s)
+}
+
+/// Why a contact phone was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PhoneInvalid;
+
+impl std::fmt::Display for PhoneInvalid {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "a phone number must be in international format with its country code, \
+             e.g. +639171234567"
+        )
+    }
+}
+
+/// Normalise a phone to E.164, dropping the separators people type.
+///
+/// A number without a country code is refused, never completed: guessing one
+/// would text a store's orders to whoever owns that number somewhere else. The
+/// database enforces the same shape (migration 0033).
+pub fn check_contact_phone(raw: &str) -> Result<String, PhoneInvalid> {
+    let digits: String = raw
+        .trim()
+        .strip_prefix('+')
+        .ok_or(PhoneInvalid)?
+        .chars()
+        .filter(|c| !matches!(c, ' ' | '-' | '.' | '(' | ')'))
+        .collect();
+
+    let shaped = (8..=15).contains(&digits.len())
+        && digits.bytes().all(|b| b.is_ascii_digit())
+        && !digits.starts_with('0');
+    if shaped {
+        Ok(format!("+{digits}"))
+    } else {
+        Err(PhoneInvalid)
+    }
 }
 
 /// Normalise and vet a CNAME target.

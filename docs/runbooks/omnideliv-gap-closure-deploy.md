@@ -116,6 +116,42 @@ there.
 - NI partial capture, refund and void: run "NI sandbox verification" at the end
   of this file before relying on partial capture or refunds in production.
 
+### Vendor order texts (spec 5b, omnideliv migration `0033`)
+
+Ships after the rollout above. omnideliv and engagement may be deployed in either
+order. An old engagement ignores the new event fields, and an old omnideliv
+publishes messages the new engagement drops because they carry no phone. The
+topic `omnideliv.vendor.leg.received` already exists; confirm it with
+`scripts/check-kafka-partitions.sh` before restarting engagement.
+
+Nothing is texted until a store has a **verified** phone, and every store starts
+with none:
+
+1. The store sets its number, in international format:
+   `PATCH /v1/omnideliv/vendors/me {"contact_phone": "+639171234567"}`.
+2. An operator rings that number, confirms it reaches the store, then calls
+   `POST /v1/omnideliv/admin/vendors/:id/contact-phone/verify {"phone": "+639171234567"}`
+   (needs `vendors:manage`). `GET /v1/omnideliv/admin/vendors` shows each store's
+   number and whether it is verified.
+
+Changing the number clears the verification, so repeat step 2.
+
+Each leg is texted once per channel. The unanswered-leg sweep's re-alerts ring the
+console only, except that they retry a channel that failed. To check:
+
+```sql
+SELECT channel, status, error_message, queued_at FROM engagement.notifications
+ WHERE template_id = 'vendor_order_received' ORDER BY queued_at DESC LIMIT 10;
+```
+
+Two things make a `sent` row weaker evidence than it looks:
+
+- With `META_WHATSAPP_*` or `TWILIO_*` unset, that channel is the log adapter. It
+  records `sent` and reaches nobody. The provider id then starts with `log-`.
+- Meta delivers free text only inside 24 hours of the store's last WhatsApp
+  message. Outside that window it needs an approved template, which the adapter
+  does not send yet. Until then SMS is the channel that arrives.
+
 ### Known gaps left by this rollout
 
 - **Ops cannot cancel an order a courier already holds** (`collecting` or
@@ -124,8 +160,8 @@ there.
 - An `Online` order cancelled while its payment is still `pending` can receive
   a late authorization that nothing voids. This predates this branch.
 - Vendor alerts (spec 5b: `vendors.contact_phone`, WhatsApp/SMS) are **not in
-  this rollout**. They ship separately, with omnideliv migration `0033`. Push
-  (FCM) waits for an FCM project.
+  this rollout**. They ship separately, with omnideliv migration `0033`, see
+  "Vendor order texts" above. Push (FCM) waits for an FCM project.
 
 ## Stuck orders
 

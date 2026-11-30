@@ -190,6 +190,19 @@ taken at the tap, as now. A missing permission sends no fix and never crashes.
 gated on a verified phone (ADR-0017 tier 2). FCM (tier 1) waits for an FCM
 project.
 
+As built (migration `0033`, its own PR):
+
+- The phone reaches engagement on the event: `vendor_name`, `contact_phone` and
+  `contact_phone_verified` on `leg.received`, read when the leg is published. An
+  unverified number is left off the event, and engagement checks the flag again.
+- The verified flag is `contact_phone_verified_at`. An operator sets it after
+  ringing the store, and the method and the operator are recorded. Identity's OTP
+  path is not used: while `AUTH__ALLOW_DEV_OTP` is on it proves nothing.
+- Each leg is texted once per channel, because the leg sweep republishes
+  `leg.received` every minute.
+- Not built: accept/reject quick replies, the `onboarding → active` phone
+  precondition, and the console banner for stores without a phone (ADR-0017 §4).
+
 ## 5c. Per-product gateway (workstream P)
 
 Deployment plan Tasks 1-2: config-driven prefix→upstream routing loaded from
@@ -236,4 +249,4 @@ the catalog with their own values.
 ## Migration numbers (reserved)
 
 field-ops `0012`; payments: none (the refund columns exist); omnideliv `0030` (A2),
-`0031` (B), `0032` (T).
+`0031` (B), `0032` (T), `0033` (5b).

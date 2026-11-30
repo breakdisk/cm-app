@@ -28,6 +28,7 @@ pub use venue::{
     TableStatus, Venue, VenueInvalid, VenueKind, VenueStatus,
 };
 pub use vendor::{
-    check_custom_domain, check_slug, HandleInvalid, DOMAIN_CHALLENGE_LABEL, Vendor, VendorStatus, Vertical,
+    check_contact_phone, check_custom_domain, check_slug, HandleInvalid, PhoneInvalid,
+    DOMAIN_CHALLENGE_LABEL, Vendor, VendorStatus, Vertical,
 };
 pub use vendor_ledger::{current_period,EntryKind, LedgerEntry, LedgerStatus, VendorLedger};

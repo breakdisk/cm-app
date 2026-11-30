@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 use crate::api::http::AppState;
 use crate::domain::entities::{current_period, LedgerStatus};
-use crate::domain::entities::Vertical;
+use crate::domain::entities::{check_contact_phone, Vendor, Vertical};
 use logisticos_auth::rbac::permissions::VENDORS_MANAGE;
 
 /// A vendor as the operator review queue sees it.
@@ -24,6 +24,9 @@ pub struct VendorAdminRow {
     pub vertical: String,
     pub status: String,
     pub has_owner: bool,
+    /// What the operator rings before marking it verified.
+    pub contact_phone: Option<String>,
+    pub contact_phone_verified: bool,
     pub created_at: String,
 }
 
@@ -56,12 +59,54 @@ pub struct VendorProfile {
     pub address: String,
     pub prep_time_minutes: i32,
     pub status: String,
+    /// The store's own alert number, returned only to the store itself.
+    pub contact_phone: Option<String>,
+    /// Order alerts by WhatsApp/SMS are sent only once this is true.
+    pub contact_phone_verified: bool,
+}
+
+impl From<Vendor> for VendorProfile {
+    fn from(v: Vendor) -> Self {
+        Self {
+            id: v.id,
+            status: v.status.as_str().to_string(),
+            contact_phone_verified: v.verified_contact_phone().is_some(),
+            contact_phone: v.contact_phone,
+            name: v.name,
+            address: v.address,
+            prep_time_minutes: v.prep_time_minutes,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
 pub struct ProfilePatch {
     pub prep_time_minutes: Option<i32>,
     pub status: Option<String>,
+    /// Absent leaves it alone; `""` clears it (the `StorefrontPatch` encoding).
+    /// A different number starts out unverified.
+    #[serde(default)]
+    pub contact_phone: Option<String>,
+}
+
+/// The number an operator confirmed, echoed back so a verification can only
+/// land on the number that was actually checked.
+#[derive(Debug, Deserialize)]
+pub struct VerifyContactPhone {
+    pub phone: String,
+}
+
+/// How an operator's confirmation is recorded on the vendor.
+const VERIFIED_BY_OPERATOR: &str = "operator";
+
+/// `""` clears, anything else must be an E.164 number.
+fn parse_contact_phone(raw: &str) -> Result<Option<String>, (StatusCode, String)> {
+    if raw.trim().is_empty() {
+        return Ok(None);
+    }
+    check_contact_phone(raw)
+        .map(Some)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))
 }
 
 pub fn routes() -> Router<Arc<AppState>> {
@@ -77,6 +122,10 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/v1/omnideliv/vendors/apply", post(apply))
         .route("/v1/omnideliv/admin/vendors", get(list_all))
         .route("/v1/omnideliv/admin/vendors/:id/approve", post(approve))
+        .route(
+            "/v1/omnideliv/admin/vendors/:id/contact-phone/verify",
+            post(verify_contact_phone),
+        )
 }
 
 async fn list_near(
@@ -130,13 +179,7 @@ async fn me(
         // an absence rather than a permission failure.
         .ok_or(StatusCode::NOT_FOUND)?;
 
-    Ok(Json(VendorProfile {
-        id: vendor.id,
-        name: vendor.name,
-        address: vendor.address,
-        prep_time_minutes: vendor.prep_time_minutes,
-        status: vendor.status.as_str().to_string(),
-    }))
+    Ok(Json(vendor.into()))
 }
 
 /// `POST /v1/omnideliv/vendors/apply` — a store applies to sell.
@@ -167,11 +210,7 @@ async fn apply(
             StatusCode::INTERNAL_SERVER_ERROR
         })?;
 
-    Ok(Json(VendorProfile {
-        id: v.id, name: v.name, address: v.address,
-        prep_time_minutes: v.prep_time_minutes,
-        status: v.status.as_str().to_string(),
-    }))
+    Ok(Json(v.into()))
 }
 
 /// `POST /v1/omnideliv/admin/vendors/:id/approve` — operator approval.
@@ -197,6 +236,7 @@ async fn list_all(
     })?;
     Ok(Json(vendors.into_iter().map(|v| VendorAdminRow {
         id: v.id,
+        contact_phone_verified: v.verified_contact_phone().is_some(),
         name: v.name,
         address: v.address,
         vertical: v.vertical.as_str().to_string(),
@@ -205,6 +245,7 @@ async fn list_all(
         // its catalog, because /vendors/me resolves by user_id. Seeded rows
         // land this way, so the operator needs to see it.
         has_owner: v.user_id.is_some(),
+        contact_phone: v.contact_phone,
         created_at: v.created_at.to_rfc3339(),
     }).collect()))
 }
@@ -226,6 +267,60 @@ async fn approve(
         StatusCode::INTERNAL_SERVER_ERROR
     })?;
     if ok { Ok(StatusCode::NO_CONTENT) } else { Err(StatusCode::NOT_FOUND) }
+}
+
+/// `POST /v1/omnideliv/admin/vendors/:id/contact-phone/verify`
+///
+/// An operator confirms they reached this store on this number. From then on
+/// new orders are texted to it.
+///
+/// An operator rather than a self-service code: identity's OTP path accepts a
+/// fixed code for any number while `AUTH__ALLOW_DEV_OTP` is on, so a
+/// verification made through it would assert nothing (ADR-0017). The method is
+/// recorded, so an OTP path added later stays distinguishable from this one.
+///
+/// 204 on success; 400 for a malformed number; 403 without `vendors:manage`;
+/// 404 when the vendor is not this tenant's; 409 when the store's number is not
+/// the one that was confirmed.
+async fn verify_contact_phone(
+    State(st): State<Arc<AppState>>,
+    claims: AuthClaims,
+    Path(id): Path<Uuid>,
+    Json(req): Json<VerifyContactPhone>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    if !claims.has_permission(VENDORS_MANAGE) {
+        return Err((StatusCode::FORBIDDEN, "vendors:manage is required".into()));
+    }
+    let phone = check_contact_phone(&req.phone)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    let store_error = |e: anyhow::Error| {
+        tracing::error!(err = %e, vendor_id = %id, "contact phone verification failed");
+        (StatusCode::INTERNAL_SERVER_ERROR, "could not save".to_string())
+    };
+
+    st.vendors
+        .find_by_id(claims.tenant_id, id)
+        .await
+        .map_err(store_error)?
+        .ok_or((StatusCode::NOT_FOUND, "no such vendor".to_string()))?;
+
+    let marked = st
+        .vendors
+        .mark_contact_phone_verified(
+            claims.tenant_id, id, &phone, VERIFIED_BY_OPERATOR, claims.user_id,
+        )
+        .await
+        .map_err(store_error)?;
+    if !marked {
+        return Err((
+            StatusCode::CONFLICT,
+            "that is not this store's number -- reload and check it again".to_string(),
+        ));
+    }
+
+    tracing::info!(vendor_id = %id, tenant_id = %claims.tenant_id, actor = %claims.user_id,
+        method = VERIFIED_BY_OPERATOR, "vendor contact phone verified");
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(Debug, Deserialize)]
@@ -397,6 +492,8 @@ async fn patch_me(
             return Err((StatusCode::BAD_REQUEST, "prep time must be 0-180 minutes".into()));
         }
     }
+    // Vetted with the rest, so a bad number changes nothing at all.
+    let contact_phone = p.contact_phone.as_deref().map(parse_contact_phone).transpose()?;
 
     let updated = st
         .catalog
@@ -409,6 +506,33 @@ async fn patch_me(
 
     if !updated {
         return Err((StatusCode::NOT_FOUND, "you do not operate a store".into()));
+    }
+
+    if let Some(phone) = contact_phone {
+        let save_error = |e: anyhow::Error| {
+            tracing::error!(err = %e, "vendor contact phone update failed");
+            (StatusCode::INTERNAL_SERVER_ERROR, "could not save".to_string())
+        };
+        let no_store = || (StatusCode::NOT_FOUND, "you do not operate a store".to_string());
+
+        let vendor = st
+            .vendors
+            .find_by_user(claims.tenant_id, claims.user_id)
+            .await
+            .map_err(save_error)?
+            .ok_or_else(no_store)?;
+        let saved = st
+            .vendors
+            .set_contact_phone(claims.tenant_id, vendor.id, phone.as_deref())
+            .await
+            .map_err(save_error)?;
+        if !saved {
+            return Err(no_store());
+        }
+        // The number itself is personal data and stays out of the log.
+        tracing::info!(vendor_id = %vendor.id, tenant_id = %claims.tenant_id,
+            actor = %claims.user_id, cleared = phone.is_none(),
+            "vendor contact phone changed");
     }
 
     Ok(StatusCode::NO_CONTENT)
@@ -650,4 +774,29 @@ async fn verify_my_domain(
         })?
         .ok_or((StatusCode::NOT_FOUND, "you do not operate a store".to_string()))?;
     Ok(Json(settings_of(&vendor, &st.table_scan_base_url)))
+}
+
+#[cfg(test)]
+mod contact_phone_tests {
+    use super::*;
+
+    #[test]
+    fn an_empty_string_clears_and_a_number_is_normalised() {
+        assert_eq!(parse_contact_phone("  "), Ok(None));
+        assert_eq!(parse_contact_phone("+63 917 123 4567"), Ok(Some("+639171234567".into())));
+    }
+
+    #[test]
+    fn a_bad_number_is_a_400_that_says_what_shape_is_wanted() {
+        let (code, msg) = parse_contact_phone("09171234567").unwrap_err();
+        assert_eq!(code, StatusCode::BAD_REQUEST);
+        assert!(msg.contains("+63"), "unhelpful: {msg}");
+    }
+
+    /// Clients in the wild send a patch with no `contact_phone` at all.
+    #[test]
+    fn a_patch_without_the_field_leaves_the_phone_alone() {
+        let p: ProfilePatch = serde_json::from_str(r#"{"prep_time_minutes": 20}"#).unwrap();
+        assert!(p.contact_phone.is_none());
+    }
 }

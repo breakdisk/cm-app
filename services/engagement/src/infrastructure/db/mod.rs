@@ -244,6 +244,17 @@ impl NotificationDb {
         Ok(())
     }
 
+    /// Whether a notification with this id has been recorded for the tenant.
+    pub async fn notification_exists(&self, tenant_id: Uuid, id: Uuid) -> anyhow::Result<bool> {
+        Ok(sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM engagement.notifications WHERE id = $1 AND tenant_id = $2)",
+        )
+        .bind(id)
+        .bind(tenant_id)
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
     /// Look up a single notification by primary key.
     pub async fn find_by_id(&self, id: Uuid) -> anyhow::Result<Option<Notification>> {
         let row = sqlx::query_as::<_, NotificationRow>(

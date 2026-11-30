@@ -19,12 +19,15 @@
 //!   identity.tenant.finalized        → "merchant_welcome"      → Email              (new merchant onboarded)
 //!   identity.otp_requested (email)   → "otp_code"             → Email
 //!   identity.otp_requested (phone)   → "otp_code"             → SMS
+//!   omnideliv.vendor.leg.received    → "vendor_order_received" → WhatsApp + SMS     (the store, verified phone only)
 
 use tracing::{error, info, warn};
 use crate::application::services::notification_service::NotificationService;
 use crate::domain::entities::notification::NotificationPriority;
 use crate::infrastructure::cache::SuppressionCache;
 use crate::infrastructure::db::NotificationDb;
+use crate::application::services::vendor_alert::{alert_id, VendorAlert};
+use crate::domain::entities::notification::NotificationStatus;
 use logisticos_events::topics;
 
 /// Minimal Kafka publisher interface used by the engagement service to emit
@@ -77,6 +80,16 @@ fn get_mapping(event_type: &str) -> Option<EventNotificationMapping> {
             template_id: "omnideliv_order_refunded",
             priority: NotificationPriority::High,
             channels: &["push"],
+        }),
+        // The one OmniDeliv event addressed to a store rather than a customer.
+        // Both channels, not one falling back to the other: an accepted send is
+        // not a delivered one (Meta drops free text outside its 24-hour window,
+        // and the log adapter accepts everything), so a fallback keyed on the
+        // first send's result would never fire.
+        topics::OMNIDELIV_VENDOR_LEG_RECEIVED => Some(EventNotificationMapping {
+            template_id: "vendor_order_received",
+            priority: NotificationPriority::High,
+            channels: &["whatsapp", "sms"],
         }),
         topics::SHIPMENT_CREATED => Some(EventNotificationMapping {
             template_id: "shipment_confirmation",
@@ -239,6 +252,18 @@ pub async fn process_event(
     notification_service: &NotificationService,
     _suppression_cache: &SuppressionCache,
 ) {
+    notify_for_event(event_type, payload, db, notification_service).await;
+}
+
+/// [`process_event`] without the suppression cache, which it does not consult
+/// (transactional messages are never suppressed) and which cannot be built
+/// without a live Redis.
+pub async fn notify_for_event(
+    event_type: &str,
+    payload: &serde_json::Value,
+    db: &NotificationDb,
+    notification_service: &NotificationService,
+) {
     let Some(mapping) = get_mapping(event_type) else {
         // Not every event triggers a notification — this is expected
         return;
@@ -271,6 +296,21 @@ pub async fn process_event(
     let is_tier_changed       = event_type == topics::TIER_CHANGED;
     let is_home_notice        = event_type == topics::HOME_NOTICE;
 
+    // A store's own new order. Resolved before anything else so a store that
+    // cannot be texted costs one log line and no work.
+    let vendor_alert = if event_type == topics::OMNIDELIV_VENDOR_LEG_RECEIVED {
+        match VendorAlert::from_payload(data) {
+            Ok(alert) => Some(alert),
+            Err(reason) => {
+                info!(event_type, %reason, vendor_id = data["vendor_id"].as_str().unwrap_or(""),
+                      "vendor not texted — the console queue still has the order");
+                return;
+            }
+        }
+    } else {
+        None
+    };
+
     // For invoice events we resolve (template_id, channels) dynamically here
     // and override the sentinel values from get_mapping().
     let (resolved_template, resolved_channels): (&str, &[&str]) = if is_otp_event || is_withdrawal_event {
@@ -295,7 +335,11 @@ pub async fn process_event(
         (mapping.template_id, mapping.channels)
     };
 
-    let (customer_id, phone, email, vars) = if is_home_notice {
+    let (customer_id, phone, email, vars) = if let Some(alert) = &vendor_alert {
+        // Filed under the vendor: `customer_id` is the notification's audit key
+        // for whoever it addressed, as it is for a merchant's invoice.
+        (alert.vendor_id, alert.phone.clone(), String::new(), alert.vars())
+    } else if is_home_notice {
         let Some(account_id) = data["account_id"].as_str().and_then(|s| s.parse::<uuid::Uuid>().ok()) else {
             warn!(event_type, "HOME_NOTICE missing account_id — skipping notification");
             return;
@@ -569,6 +613,23 @@ pub async fn process_event(
             continue;
         }
 
+        // The unanswered-leg sweep republishes `leg.received` every minute, so
+        // each leg is texted once per channel and the repeats ring the console
+        // only. Unknown (the lookup failed) means send: a store told twice is a
+        // nuisance, one never told is a lost order.
+        let once_id = vendor_alert.as_ref().map(|a| alert_id(a.leg_id, channel));
+        if let Some(id) = once_id {
+            match db.notification_exists(tenant_id, id).await {
+                Ok(true) => {
+                    info!(event_type, channel, notification_id = %id, "vendor already texted about this leg");
+                    continue;
+                }
+                Ok(false) => {}
+                Err(e) => warn!(event_type, channel, err = %e,
+                                "could not check for an earlier vendor alert — sending"),
+            }
+        }
+
         // Build inline templates — these are the hardcoded receipt templates.
         // In production, templates come from the DB template registry.
         let (subject, body) = match resolved_template {
@@ -595,6 +656,14 @@ pub async fn process_event(
                 Some("Your refund is on its way".to_owned()),
                 "We've refunded {{refund_amount}} to your original payment method. \
                  It can take a few days to show on your statement.".to_owned(),
+            ),
+            // Says nothing about the customer or the goods: the event carries
+            // neither, and the console is where a store reads what to make.
+            // ASCII on purpose — see `vendor_alert`.
+            "vendor_order_received" => (
+                None,
+                "OmniDeliv: new order #{{order_ref}} for {{vendor_name}}. \
+                 Open your store console to accept it.".to_owned(),
             ),
             "tier_upgraded" => (
                 Some(format!("You're now {}", vars["tier_name"].as_str().unwrap_or("a member"))),
@@ -804,6 +873,14 @@ pub async fn process_event(
         }
 
         let outcome = notification_service.dispatch(&mut notification).await;
+
+        // Only a send that worked claims the leg's id. A failed one is filed
+        // under its own id, so the next re-alert tries this channel again —
+        // which is also the only retry an event-driven send has. The status, not
+        // `outcome`: `dispatch` answers Ok for a failure that could be retried.
+        if let (Some(id), NotificationStatus::Sent) = (once_id, notification.status) {
+            notification.id = id;
+        }
 
         // Persist whatever happened, before reacting to it.
         //
@@ -1282,6 +1359,27 @@ mod omnideliv_ending_tests {
 
         let none = serde_json::json!({});
         assert_eq!(omnideliv_refund_amount(&none), "the amount you paid");
+    }
+}
+
+#[cfg(test)]
+mod vendor_alert_mapping_tests {
+    use super::*;
+
+    /// Without a mapping the consumer drops the event silently, which is the
+    /// state this topic was in from the day it was first published.
+    #[test]
+    fn a_new_vendor_leg_goes_to_the_store_by_phone_only() {
+        let m = get_mapping(topics::OMNIDELIV_VENDOR_LEG_RECEIVED).expect("mapped");
+        assert_eq!(m.template_id, "vendor_order_received");
+        assert_eq!(m.channels, &["whatsapp", "sms"]);
+    }
+
+    /// Nobody asked to be texted about their own tap.
+    #[test]
+    fn a_stores_own_answer_is_not_echoed_back_to_it() {
+        assert!(get_mapping(topics::OMNIDELIV_VENDOR_LEG_ACCEPTED).is_none());
+        assert!(get_mapping(topics::OMNIDELIV_VENDOR_LEG_REJECTED).is_none());
     }
 }
 

@@ -10,9 +10,9 @@
 //!   vendor recipient to it would put two audiences with two different
 //!   authorization rules on one message.
 //!
-//! Nothing consumes these yet. The vendor queue endpoint is the record, and
-//! these exist so a later notification transport has something to wake on — a
-//! dropped message costs a poll interval, never an order.
+//! Engagement consumes `leg.received` to text the store (ADR-0017 tier 2);
+//! nothing consumes the other two. The vendor queue endpoint is the record
+//! either way — a dropped message costs a poll interval, never an order.
 
 use std::sync::Arc;
 
@@ -20,7 +20,8 @@ use async_trait::async_trait;
 use logisticos_events::topics;
 use uuid::Uuid;
 
-use crate::domain::entities::{LegStatus, VendorLeg};
+use crate::domain::entities::{LegStatus, Vendor, VendorLeg};
+use crate::domain::repositories::VendorRepository;
 
 /// The identifying context a vendor message carries.
 ///
@@ -60,11 +61,53 @@ pub trait VendorLegEvents: Send + Sync {
 
 pub struct KafkaVendorLegEvents {
     producer: Arc<logisticos_events::producer::KafkaProducer>,
+    /// Read when a leg is published rather than carried on `LegRef`: three
+    /// callers publish `leg_received`, none of them holds the vendor, and a
+    /// re-alert minutes later should reach the number the store has *now*.
+    vendors:  Arc<dyn VendorRepository>,
+}
+
+/// What `leg.received` says about the store it is for.
+///
+/// Engagement cannot read omnideliv's tables, so the number it texts travels on
+/// the event — the store's own number, on the store's own message. An unverified
+/// number is left off entirely rather than sent along flagged: nobody may use
+/// it, so it has no reason to be on the broker.
+///
+/// `None` (the vendor could not be read) adds nothing, which is exactly the
+/// message published before this existed.
+fn received_extra(vendor: Option<&Vendor>) -> serde_json::Value {
+    let Some(v) = vendor else { return serde_json::json!({}) };
+    let mut extra = serde_json::json!({
+        "vendor_name":            v.name,
+        "contact_phone_verified": false,
+    });
+    if let Some(phone) = v.verified_contact_phone() {
+        extra["contact_phone"] = serde_json::json!(phone);
+        extra["contact_phone_verified"] = serde_json::json!(true);
+    }
+    extra
 }
 
 impl KafkaVendorLegEvents {
-    pub fn new(producer: Arc<logisticos_events::producer::KafkaProducer>) -> Self {
-        Self { producer }
+    pub fn new(
+        producer: Arc<logisticos_events::producer::KafkaProducer>,
+        vendors: Arc<dyn VendorRepository>,
+    ) -> Self {
+        Self { producer, vendors }
+    }
+
+    /// The store this leg is for, or `None` when it could not be read. Never an
+    /// error: a failed lookup must cost the text message, not the event.
+    async fn vendor_of(&self, leg: &LegRef) -> Option<Vendor> {
+        match self.vendors.find_by_id(leg.tenant_id, leg.vendor_id).await {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::warn!(err = %e, vendor_id = %leg.vendor_id, leg_id = %leg.leg_id,
+                    "vendor lookup failed — publishing leg.received without a contact phone");
+                None
+            }
+        }
     }
 
     /// Carries this vendor's leg and nothing else.
@@ -99,10 +142,11 @@ impl KafkaVendorLegEvents {
 #[async_trait]
 impl VendorLegEvents for KafkaVendorLegEvents {
     async fn leg_received(&self, leg: &LegRef) -> anyhow::Result<()> {
+        let vendor = self.vendor_of(leg).await;
         self.emit(
             topics::OMNIDELIV_VENDOR_LEG_RECEIVED,
             leg.vendor_id,
-            Self::payload(leg, serde_json::json!({})),
+            Self::payload(leg, received_extra(vendor.as_ref())),
         )
         .await
     }
@@ -148,6 +192,7 @@ impl VendorLegEvents for NoopVendorLegEvents {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::entities::Vertical;
 
     fn leg_ref() -> LegRef {
         let mut l = VendorLeg::settle(Uuid::new_v4(), Uuid::new_v4(), 12_500, 1_500);
@@ -191,6 +236,52 @@ mod tests {
         ] {
             assert!(p.get(leaked).is_none(), "payload leaked {leaked}");
         }
+    }
+
+    fn vendor(phone: Option<&str>, verified: bool) -> Vendor {
+        let mut v = Vendor::new(
+            Uuid::new_v4(), Vertical::Restaurant, "Kanto Freestyle".into(),
+            "123 Mabini St".into(), 14.5995, 120.9842,
+        );
+        v.contact_phone = phone.map(str::to_owned);
+        v.contact_phone_verified_at = verified.then(chrono::Utc::now);
+        v
+    }
+
+    #[test]
+    fn a_verified_phone_travels_with_the_received_event() {
+        // Engagement may not read omnideliv's tables, so the number it alerts
+        // has to be on the event.
+        let e = received_extra(Some(&vendor(Some("+639171234567"), true)));
+
+        assert_eq!(e["contact_phone"], serde_json::json!("+639171234567"));
+        assert_eq!(e["contact_phone_verified"], serde_json::json!(true));
+        assert_eq!(e["vendor_name"], serde_json::json!("Kanto Freestyle"));
+    }
+
+    #[test]
+    fn an_unverified_phone_never_leaves_the_service() {
+        // Not merely flagged unverified: a number nobody may send to has no
+        // reason to be on the broker at all.
+        let e = received_extra(Some(&vendor(Some("+639171234567"), false)));
+
+        assert!(e.get("contact_phone").is_none(), "leaked an unverified phone: {e}");
+        assert_eq!(e["contact_phone_verified"], serde_json::json!(false));
+    }
+
+    #[test]
+    fn a_store_with_no_phone_still_gets_its_event() {
+        let e = received_extra(Some(&vendor(None, false)));
+
+        assert!(e.get("contact_phone").is_none());
+        assert_eq!(e["contact_phone_verified"], serde_json::json!(false));
+    }
+
+    #[test]
+    fn a_vendor_that_could_not_be_read_yields_the_event_as_it_was_before_0033() {
+        // The queue is the record; losing the phone lookup must cost the text
+        // message, never the event.
+        assert_eq!(received_extra(None), serde_json::json!({}));
     }
 
     #[test]
