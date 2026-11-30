@@ -99,3 +99,144 @@ fn a_vendor_cannot_claim_a_platform_domain() {
     assert!(check_custom_domain("cargomarket.net.example.com").is_ok());
     assert!(check_custom_domain("notcargomarket.net").is_ok());
 }
+
+// ---------------------------------------------------------------------------
+// Custom-domain ownership (migration 0032)
+// ---------------------------------------------------------------------------
+
+use logisticos_omnideliv::domain::entities::{Vendor, Vertical};
+use uuid::Uuid;
+
+fn a_vendor() -> Vendor {
+    Vendor::new(Uuid::new_v4(), Vertical::Restaurant, "Kanto".into(), "1 Rizal St".into(), 14.5, 121.0)
+}
+
+#[test]
+fn claiming_a_domain_mints_a_token_and_starts_unverified() {
+    let mut v = a_vendor();
+    v.set_custom_domain(Some("menu.kanto.ph".into()));
+    let tok = v.custom_domain_token.clone().expect("token minted");
+    assert!(tok.len() >= 64, "token must carry real entropy, got {} chars", tok.len());
+    assert!(v.custom_domain_verified_at.is_none());
+    assert!(!v.domain_verified());
+    assert_eq!(v.domain_challenge_name().as_deref(), Some("_omnideliv-challenge.menu.kanto.ph"));
+}
+
+#[test]
+fn changing_the_domain_resets_verification_and_rotates_the_token() {
+    let mut v = a_vendor();
+    v.set_custom_domain(Some("menu.kanto.ph".into()));
+    let old = v.custom_domain_token.clone().unwrap();
+    v.custom_domain_verified_at = Some(chrono::Utc::now());
+    assert!(v.domain_verified());
+
+    v.set_custom_domain(Some("order.kanto.ph".into()));
+    assert!(!v.domain_verified(), "a new domain inherits nothing from the old proof");
+    assert_ne!(v.custom_domain_token.as_deref(), Some(old.as_str()));
+}
+
+#[test]
+fn resubmitting_the_same_domain_keeps_its_proof() {
+    let mut v = a_vendor();
+    v.set_custom_domain(Some("menu.kanto.ph".into()));
+    let tok = v.custom_domain_token.clone();
+    v.custom_domain_verified_at = Some(chrono::Utc::now());
+
+    v.set_custom_domain(Some("menu.kanto.ph".into()));
+    assert!(v.domain_verified(), "re-saving a form must not un-verify a live storefront");
+    assert_eq!(v.custom_domain_token, tok);
+}
+
+#[test]
+fn clearing_the_domain_clears_verification_and_token() {
+    let mut v = a_vendor();
+    v.set_custom_domain(Some("menu.kanto.ph".into()));
+    v.custom_domain_verified_at = Some(chrono::Utc::now());
+    v.set_custom_domain(None);
+    assert!(v.custom_domain.is_none());
+    assert!(v.custom_domain_verified_at.is_none());
+    assert!(v.custom_domain_token.is_none());
+    assert!(v.domain_challenge_name().is_none());
+}
+
+mod db {
+    use super::*;
+    use logisticos_omnideliv::domain::repositories::VendorRepository;
+    use logisticos_omnideliv::infrastructure::db::PgVendorRepository;
+
+    async fn pool() -> Option<sqlx::PgPool> {
+        let Ok(url) = std::env::var("DATABASE_URL") else {
+            assert!(
+                std::env::var("CI").is_err(),
+                "DATABASE_URL is unset while CI is set — Postgres provisioning failed."
+            );
+            eprintln!("skipping: DATABASE_URL not set (this is fatal when CI is set)");
+            return None;
+        };
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .after_connect(|c, _| Box::pin(async move {
+                sqlx::query("SET search_path TO omnideliv, public").execute(&mut *c).await?;
+                Ok(())
+            }))
+            .connect(&url).await.expect("connect");
+        logisticos_common::migrations::run(&pool, "omnideliv", &sqlx::migrate!("./migrations"))
+            .await.expect("migrate");
+        Some(pool)
+    }
+
+    /// Unique per run so reruns against a persistent database never collide on
+    /// the platform-wide unique domain index.
+    fn unique_domain() -> String {
+        format!("menu-{}.kanto-test.ph", Uuid::new_v4().simple())
+    }
+
+    #[tokio::test]
+    async fn an_unverified_domain_is_not_served_and_a_verified_one_is() {
+        let Some(pool) = pool().await else { return };
+        let repo = PgVendorRepository::new(pool);
+        let domain = unique_domain();
+
+        let mut v = a_vendor();
+        v.public_enabled = true;
+        v.slug = Some(format!("k-{}", Uuid::new_v4().simple()));
+        v.set_custom_domain(Some(domain.clone()));
+        repo.save(&v).await.expect("save");
+        assert!(repo.set_public_handle(v.tenant_id, &v).await.expect("handle"));
+
+        // Claimed but unproven: absent by domain, still present by slug.
+        assert!(repo.find_public_storefront(&domain).await.unwrap().is_none());
+        assert!(!repo.is_verified_domain(&domain).await.unwrap());
+        assert!(!repo.list_verified_domains().await.unwrap().contains(&domain));
+        assert!(repo.find_public_storefront(v.slug.as_deref().unwrap()).await.unwrap().is_some());
+
+        // A stale token (domain changed mid-lookup) must not verify.
+        assert!(!repo.mark_domain_verified(v.tenant_id, v.id, &domain, "wrong").await.unwrap());
+        // Another tenant cannot verify it either.
+        let token = v.custom_domain_token.clone().unwrap();
+        assert!(!repo.mark_domain_verified(Uuid::new_v4(), v.id, &domain, &token).await.unwrap());
+        assert!(repo.find_public_storefront(&domain).await.unwrap().is_none());
+
+        assert!(repo.mark_domain_verified(v.tenant_id, v.id, &domain, &token).await.unwrap());
+        let got = repo.find_public_storefront(&domain).await.unwrap().expect("served once verified");
+        assert_eq!(got.id, v.id);
+        assert!(got.domain_verified());
+        assert!(repo.is_verified_domain(&domain.to_uppercase()).await.unwrap());
+        assert!(repo.list_verified_domains().await.unwrap().contains(&domain));
+
+        // Unpublishing removes it from TLS even though it stays verified.
+        let mut off = got.clone();
+        off.public_enabled = false;
+        repo.set_public_handle(v.tenant_id, &off).await.unwrap();
+        assert!(!repo.is_verified_domain(&domain).await.unwrap());
+        assert!(!repo.list_verified_domains().await.unwrap().contains(&domain));
+
+        // Changing the domain through the entity + repo drops the proof.
+        let mut moved = off.clone();
+        moved.public_enabled = true;
+        let new_domain = unique_domain();
+        moved.set_custom_domain(Some(new_domain.clone()));
+        repo.set_public_handle(v.tenant_id, &moved).await.unwrap();
+        assert!(repo.find_public_storefront(&new_domain).await.unwrap().is_none());
+        assert!(repo.find_public_storefront(&domain).await.unwrap().is_none());
+    }
+}

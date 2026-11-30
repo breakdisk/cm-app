@@ -69,6 +69,12 @@ pub struct Vendor {
     pub slug:              Option<String>,
     /// A domain the vendor CNAMEs at us, e.g. `menu.kanto.ph`. Lowercase.
     pub custom_domain:     Option<String>,
+    /// When the vendor proved they control `custom_domain` (TXT challenge).
+    /// `None` means unverified: the domain is neither served nor given TLS.
+    pub custom_domain_verified_at: Option<DateTime<Utc>>,
+    /// The secret the vendor publishes in the challenge TXT record. Minted
+    /// fresh whenever the domain changes; `None` iff no domain is set.
+    pub custom_domain_token:   Option<String>,
     /// One line under the name; also the description on a social card.
     pub tagline:           Option<String>,
     /// **Opt-in.** False means the storefront 404s even with a slug set.
@@ -106,11 +112,38 @@ impl Vendor {
             // switching the storefront on are both later, deliberate acts.
             slug: None,
             custom_domain: None,
+            custom_domain_verified_at: None,
+            custom_domain_token: None,
             tagline: None,
             public_enabled: false,
             created_at: now,
             updated_at: now,
         }
+    }
+
+    /// Claim, change or clear the custom domain. A genuinely different domain
+    /// resets verification and mints a fresh token; the same domain is a no-op
+    /// (re-sending a form must not un-verify a working storefront); clearing
+    /// drops both. `domain` must already be normalised by `check_custom_domain`.
+    pub fn set_custom_domain(&mut self, domain: Option<String>) {
+        if self.custom_domain == domain {
+            return;
+        }
+        self.custom_domain_verified_at = None;
+        self.custom_domain_token = domain.as_ref().map(|_| mint_domain_token());
+        self.custom_domain = domain;
+    }
+
+    /// True only when a domain is set AND its ownership was proven.
+    pub fn domain_verified(&self) -> bool {
+        self.custom_domain.is_some() && self.custom_domain_verified_at.is_some()
+    }
+
+    /// The TXT record name the vendor must create.
+    pub fn domain_challenge_name(&self) -> Option<String> {
+        self.custom_domain
+            .as_ref()
+            .map(|d| format!("{DOMAIN_CHALLENGE_LABEL}.{d}"))
     }
 
     pub fn is_orderable(&self) -> bool {
@@ -225,6 +258,15 @@ impl std::fmt::Display for HandleInvalid {
             }
         }
     }
+}
+
+/// Label prefixed to a vendor's domain for the ownership TXT record.
+pub const DOMAIN_CHALLENGE_LABEL: &str = "_omnideliv-challenge";
+
+/// 244 bits of randomness (two v4 UUIDs, hyphens dropped): unguessable, so
+/// finding it in a zone's DNS proves control of that zone.
+fn mint_domain_token() -> String {
+    format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
 }
 
 /// Hosts the platform serves itself.

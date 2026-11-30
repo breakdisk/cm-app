@@ -72,6 +72,7 @@ pub fn routes() -> Router<Arc<AppState>> {
             "/v1/omnideliv/vendors/me/storefront",
             get(my_storefront).patch(patch_my_storefront),
         )
+        .route("/v1/omnideliv/vendors/me/domain/verify", post(verify_my_domain))
         .route("/v1/omnideliv/vendors/me/earnings", get(my_earnings))
         .route("/v1/omnideliv/vendors/apply", post(apply))
         .route("/v1/omnideliv/admin/vendors", get(list_all))
@@ -420,6 +421,15 @@ pub struct StorefrontSettings {
     pub custom_domain:  Option<String>,
     pub tagline:        Option<String>,
     pub public_enabled: bool,
+    /// True only once the TXT challenge passed. Until then the domain is
+    /// neither served nor given TLS, and `public_url` falls back to the slug.
+    pub domain_verified:    bool,
+    pub domain_verified_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// What to publish in DNS to prove ownership: a TXT record named
+    /// `domain_challenge_name` whose value is `domain_challenge_token`.
+    /// Only the vendor's own `/me` endpoints return the token.
+    pub domain_challenge_name:  Option<String>,
+    pub domain_challenge_token: Option<String>,
     /// The shareable link, assembled server-side from the same base the table
     /// QRs use. The portal must not build this: it does not know the public
     /// origin, and a second copy of it in a `NEXT_PUBLIC_*` would be compiled
@@ -447,12 +457,13 @@ pub struct StorefrontPatch {
 }
 
 fn settings_of(v: &crate::domain::entities::Vendor, base: &str) -> StorefrontSettings {
-    // A custom domain wins when set: that is the whole point of pointing one at
-    // us, and showing the platform link instead would be showing the vendor a
-    // URL they did not ask their customers to use.
+    // A VERIFIED custom domain wins: that is the whole point of pointing one at
+    // us. An unverified one is not served (and has no certificate), so
+    // advertising it would hand the vendor a link that does not work -- fall
+    // back to the platform slug link until the TXT proof passes.
     let public_url = if !v.public_enabled {
         None
-    } else if let Some(d) = &v.custom_domain {
+    } else if let (true, Some(d)) = (v.domain_verified(), &v.custom_domain) {
         Some(format!("https://{d}"))
     } else {
         v.slug
@@ -465,6 +476,10 @@ fn settings_of(v: &crate::domain::entities::Vendor, base: &str) -> StorefrontSet
         custom_domain:  v.custom_domain.clone(),
         tagline:        v.tagline.clone(),
         public_enabled: v.public_enabled,
+        domain_verified:    v.domain_verified(),
+        domain_verified_at: v.custom_domain_verified_at,
+        domain_challenge_name:  v.domain_challenge_name(),
+        domain_challenge_token: v.custom_domain_token.clone(),
         public_url,
     }
 }
@@ -519,7 +534,9 @@ async fn patch_my_storefront(
         };
     }
     if let Some(raw) = p.custom_domain {
-        vendor.custom_domain = if raw.trim().is_empty() {
+        // `set_custom_domain` resets verification and mints a fresh token when
+        // the domain actually changes (and clears both when it is cleared).
+        let domain = if raw.trim().is_empty() {
             None
         } else {
             Some(
@@ -527,6 +544,7 @@ async fn patch_my_storefront(
                     .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?,
             )
         };
+        vendor.set_custom_domain(domain);
     }
     if let Some(raw) = p.tagline {
         let t: String = raw.trim().chars().take(160).collect();
@@ -548,14 +566,7 @@ async fn patch_my_storefront(
 
     let saved = st
         .vendors
-        .set_public_handle(
-            claims.tenant_id,
-            vendor.id,
-            vendor.slug.as_deref(),
-            vendor.custom_domain.as_deref(),
-            vendor.tagline.as_deref(),
-            vendor.public_enabled,
-        )
+        .set_public_handle(claims.tenant_id, &vendor)
         .await
         .map_err(|e| {
             // The unique indexes are the arbiter of who owns a name, and a
@@ -578,5 +589,65 @@ async fn patch_my_storefront(
         return Err((StatusCode::NOT_FOUND, "you do not operate a store".to_string()));
     }
 
+    Ok(Json(settings_of(&vendor, &st.table_scan_base_url)))
+}
+
+/// `POST /v1/omnideliv/vendors/me/domain/verify`
+///
+/// Looks up the TXT record `_omnideliv-challenge.<domain>` and, if it carries
+/// the vendor's token, marks the domain verified. 200 with the settings on
+/// success; 409 when no domain is set; 422 when the record is missing or does
+/// not match; 503 when DNS itself failed (retry).
+///
+/// Not rate-limited here: each call costs one outbound DNS query and is gated
+/// by a vendor login, but a loop could still hammer the resolver. The existing
+/// `scan_limiter` is keyed for anonymous table scans, not per vendor, so it is
+/// not reused; a per-vendor limit belongs at the API gateway.
+async fn verify_my_domain(
+    State(st): State<Arc<AppState>>,
+    claims: AuthClaims,
+) -> Result<Json<StorefrontSettings>, (StatusCode, String)> {
+    use crate::application::services::domain_verification::{verify_vendor_domain, DomainVerifyError};
+
+    let vendor = st
+        .vendors
+        .find_by_user(claims.tenant_id, claims.user_id)
+        .await
+        .map_err(|e| {
+            tracing::error!(err = %e, "vendor lookup failed");
+            (StatusCode::INTERNAL_SERVER_ERROR, "could not load".to_string())
+        })?
+        .ok_or((StatusCode::NOT_FOUND, "you do not operate a store".to_string()))?;
+
+    match verify_vendor_domain(&st.vendors, &st.domain_lookup, claims.tenant_id, &vendor).await {
+        Ok(_) => {}
+        Err(e @ (DomainVerifyError::NoDomain | DomainVerifyError::Changed)) => {
+            return Err((StatusCode::CONFLICT, e.to_string()))
+        }
+        Err(
+            e @ (DomainVerifyError::RecordMissing { .. } | DomainVerifyError::TokenMismatch { .. }),
+        ) => return Err((StatusCode::UNPROCESSABLE_ENTITY, e.to_string())),
+        Err(DomainVerifyError::Lookup(e)) => {
+            tracing::warn!(err = %e, "domain verification DNS lookup failed");
+            return Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                "DNS lookup failed -- try again in a minute".to_string(),
+            ));
+        }
+        Err(DomainVerifyError::Store(e)) => {
+            tracing::error!(err = %e, "domain verification save failed");
+            return Err((StatusCode::INTERNAL_SERVER_ERROR, "could not save".to_string()));
+        }
+    }
+
+    let vendor = st
+        .vendors
+        .find_by_user(claims.tenant_id, claims.user_id)
+        .await
+        .map_err(|e| {
+            tracing::error!(err = %e, "vendor reload failed");
+            (StatusCode::INTERNAL_SERVER_ERROR, "could not load".to_string())
+        })?
+        .ok_or((StatusCode::NOT_FOUND, "you do not operate a store".to_string()))?;
     Ok(Json(settings_of(&vendor, &st.table_scan_base_url)))
 }

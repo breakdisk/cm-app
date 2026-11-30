@@ -563,12 +563,14 @@ mod place_tests {
         async fn find_public_storefront(&self, _h: &str) -> anyhow::Result<Option<Vendor>> {
             Ok(None)
         }
-        async fn set_public_handle(
-            &self, _t: Uuid, _v: Uuid, _s: Option<&str>, _d: Option<&str>,
-            _tag: Option<&str>, _on: bool,
-        ) -> anyhow::Result<bool> {
+        async fn set_public_handle(&self, _t: Uuid, _v: &Vendor) -> anyhow::Result<bool> {
             Ok(false)
         }
+        async fn mark_domain_verified(
+            &self, _t: Uuid, _v: Uuid, _d: &str, _tok: &str,
+        ) -> anyhow::Result<bool> { Ok(false) }
+        async fn list_verified_domains(&self) -> anyhow::Result<Vec<String>> { Ok(vec![]) }
+        async fn is_verified_domain(&self, _d: &str) -> anyhow::Result<bool> { Ok(false) }
         async fn find_by_id(&self, _t: Uuid, _id: Uuid) -> anyhow::Result<Option<Vendor>> {
             Ok(Some(self.0.clone()))
         }
