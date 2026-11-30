@@ -42,6 +42,7 @@ rdkafka.workspace     = true
 tracing.workspace     = true
 async-trait.workspace = true
 reqwest.workspace     = true
+hickory-resolver.workspace = true
 futures-util  = "0.3"
 tokio-stream  = "0.1"
 
@@ -49,3 +50,4 @@ tokio-stream  = "0.1"
 tokio      = { version = "1", features = ["macros", "rt-multi-thread"] }
 uuid       = { version = "1", features = ["v4"] }
 serde_json = "1"
+logisticos-agent-runtime = { workspace = true, features = ["testing"] }

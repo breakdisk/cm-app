@@ -10,6 +10,7 @@ use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::application::services::order_payments::OrderPayments;
+use crate::application::services::order_refunds::{settle_payment, RefundPolicy};
 use crate::domain::entities::order::TransitionError;
 use crate::domain::entities::telemetry::event_type;
 use crate::domain::entities::{
@@ -62,12 +63,26 @@ pub enum CourierEvent {
                 device_timestamp: Option<chrono::DateTime<chrono::Utc>> },
     /// Mirrors field-ops. A courier reported they cannot finish the job. It
     /// is a claim, not a verdict (D2): the assignment stays `claimed` and
-    /// nothing here moves the order or any money. Declared so it parses —
-    /// without it every report lands in the "unparseable, skipping" error
-    /// log. Acting on it (ops flag, attempt fee, refund) is Phase 2/3.
+    /// nothing here moves any money. All this service does is flag the order
+    /// (`exception_open_at`) and add a timeline entry.
     ExceptionRaised { tenant_id: Uuid, product: String, external_ref: Uuid, courier_id: Uuid,
                       exception_id: Uuid, reason: String,
                       device_timestamp: Option<chrono::DateTime<chrono::Utc>> },
+    /// Mirrors field-ops (workstream A1), field for field. Ops decided what the
+    /// courier's exception means. `resolution` is `"retry"` (the courier tries
+    /// again; the flag clears) or `"failed"` (the order fails and the customer's
+    /// money goes back). `attempt_fee_cents` is the courier's side of it, settled
+    /// in field-ops; it is carried here for the timeline only.
+    ExceptionResolved { tenant_id: Uuid, product: String, external_ref: Uuid, courier_id: Uuid,
+                        exception_id: Uuid, assignment_id: Uuid,
+                        resolution: String, reason: String, attempt_fee_cents: i64 },
+    /// R6, deploy consumers before producers. A variant this build does not know
+    /// (one field-ops adds later) must deserialize rather than fail: a failed
+    /// deserialize lands in the "unparseable, skipping" error log, which pages
+    /// someone for what is really a version skew. Parsed as `Unknown` it is
+    /// ignored on purpose, with a warning that names it.
+    #[serde(other)]
+    Unknown,
 }
 
 impl CourierEvent {
@@ -77,7 +92,10 @@ impl CourierEvent {
             | CourierEvent::Arrived { product, .. }
             | CourierEvent::Collected { product, .. }
             | CourierEvent::Delivered { product, .. }
-            | CourierEvent::ExceptionRaised { product, .. } => product,
+            | CourierEvent::ExceptionRaised { product, .. }
+            | CourierEvent::ExceptionResolved { product, .. } => product,
+            // Never ours: skipped by the product filter at the top of `handle`.
+            CourierEvent::Unknown => "",
         }
     }
 
@@ -87,7 +105,9 @@ impl CourierEvent {
             | CourierEvent::Arrived { tenant_id, .. }
             | CourierEvent::Collected { tenant_id, .. }
             | CourierEvent::Delivered { tenant_id, .. }
-            | CourierEvent::ExceptionRaised { tenant_id, .. } => *tenant_id,
+            | CourierEvent::ExceptionRaised { tenant_id, .. }
+            | CourierEvent::ExceptionResolved { tenant_id, .. } => *tenant_id,
+            CourierEvent::Unknown => Uuid::nil(),
         }
     }
 
@@ -98,7 +118,9 @@ impl CourierEvent {
             | CourierEvent::Arrived { external_ref, .. }
             | CourierEvent::Collected { external_ref, .. }
             | CourierEvent::Delivered { external_ref, .. }
-            | CourierEvent::ExceptionRaised { external_ref, .. } => *external_ref,
+            | CourierEvent::ExceptionRaised { external_ref, .. }
+            | CourierEvent::ExceptionResolved { external_ref, .. } => *external_ref,
+            CourierEvent::Unknown => Uuid::nil(),
         }
     }
 }
@@ -111,6 +133,8 @@ pub struct CourierMilestoneHandler {
     /// Captures a prepaid order's authorization hold the moment a courier
     /// actually accepts the job — see the `Assigned` arm in `handle`.
     payments:  Arc<dyn OrderPayments>,
+    /// How much a failed delivery refunds. Only `Full` exists.
+    refund_policy: RefundPolicy,
 }
 
 impl CourierMilestoneHandler {
@@ -121,7 +145,117 @@ impl CourierMilestoneHandler {
         events: Arc<dyn crate::infrastructure::messaging::OrderEvents>,
         payments: Arc<dyn OrderPayments>,
     ) -> Self {
-        Self { orders, ledgers, telemetry, events, payments }
+        Self { orders, ledgers, telemetry, events, payments, refund_policy: RefundPolicy::default() }
+    }
+
+    #[must_use]
+    pub fn with_refund_policy(mut self, policy: RefundPolicy) -> Self {
+        self.refund_policy = policy;
+        self
+    }
+
+    /// A courier reported an exception. Flags the order and records it; moves no
+    /// status and no money (D2). A replay finds the flag already set and stops.
+    async fn on_exception_raised(
+        &self,
+        tenant_id: Uuid,
+        order_id: Uuid,
+        courier_id: Uuid,
+        exception_id: Uuid,
+        reason: &str,
+        device_timestamp: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> anyhow::Result<()> {
+        let Some(mut order) = self.orders.find_by_id(tenant_id, order_id).await? else {
+            tracing::warn!(%order_id, "courier exception for an unknown order");
+            return Ok(());
+        };
+        if order.exception_open_at.is_some() || order.is_closed() {
+            return Ok(());
+        }
+        order.exception_raised();
+        self.orders.save(&order).await?;
+        self.append(tenant_id, order_id, event_type::EXCEPTION_RAISED, device_timestamp, Some(courier_id),
+                    serde_json::json!({ "exception_id": exception_id, "reason": reason })).await;
+        tracing::info!(%order_id, %exception_id, %reason,
+            "courier raised a delivery exception; awaiting ops resolution");
+        Ok(())
+    }
+
+    /// Ops resolved a courier exception. See the two arms below; neither is ever
+    /// partially applied in a way a replay cannot finish.
+    #[allow(clippy::too_many_arguments)]
+    async fn on_exception_resolved(
+        &self,
+        tenant_id: Uuid,
+        order_id: Uuid,
+        courier_id: Uuid,
+        exception_id: Uuid,
+        resolution: &str,
+        reason: &str,
+        attempt_fee_cents: i64,
+    ) -> anyhow::Result<()> {
+        let Some(mut order) = self.orders.find_by_id(tenant_id, order_id).await? else {
+            tracing::warn!(%order_id, "exception resolution for an unknown order");
+            return Ok(());
+        };
+
+        match resolution {
+            // The courier keeps the job. Money untouched.
+            "retry" => {
+                if order.exception_open_at.is_none() {
+                    return Ok(());
+                }
+                order.exception_retry();
+                self.orders.save(&order).await?;
+                self.append(tenant_id, order_id, event_type::EXCEPTION_RETRY, None, Some(courier_id),
+                            serde_json::json!({ "exception_id": exception_id })).await;
+            }
+
+            "failed" => {
+                let newly_failed = order.status != OrderStatus::Failed;
+                if let Err(e) = order.fail(reason) {
+                    // Delivered or Cancelled: the order already ended another way.
+                    // Erroring would make Kafka redeliver a message that can never
+                    // succeed, so it is dropped loudly instead.
+                    tracing::warn!(%order_id, err = %e, status = order.status.as_str(),
+                        "exception resolved as failed on an order that already ended — ignoring");
+                    return Ok(());
+                }
+
+                // Settle the money BEFORE saving, so a successful refund request is
+                // recorded as `RefundPending` in the same write. But a refund
+                // failure must NOT stop the failure itself being recorded: the order
+                // is saved `Failed` with its payment still `Captured`, and the
+                // recovery sweep retries the request until it lands. Bailing out
+                // here instead would leave the order `Collecting` with the exception
+                // closed in field-ops — the refund trap, exactly.
+                if let Err(e) = settle_payment(
+                    &mut order, &*self.payments, &*self.telemetry, self.refund_policy,
+                    &format!("failed_delivery: {reason}"),
+                ).await {
+                    tracing::error!(%order_id, err = %e,
+                        "order failed but the refund request did not go through — the recovery sweep will retry");
+                }
+
+                self.orders.save(&order).await?;
+
+                if newly_failed {
+                    self.append(tenant_id, order_id, event_type::ORDER_FAILED, None, Some(courier_id),
+                                serde_json::json!({
+                                    "exception_id": exception_id, "reason": reason,
+                                    "attempt_fee_cents": attempt_fee_cents,
+                                })).await;
+                    if let Err(e) = self.events.order_failed(&order).await {
+                        tracing::error!(err = %e, %order_id, "order.failed publish failed");
+                    }
+                }
+            }
+
+            other => {
+                tracing::warn!(%order_id, resolution = other, "unknown exception resolution — ignoring");
+            }
+        }
+        Ok(())
     }
 
     /// Handle one milestone.
@@ -132,6 +266,10 @@ impl CourierMilestoneHandler {
     pub async fn handle(&self, event: CourierEvent) -> anyhow::Result<()> {
         // field-ops publishes for every product on one topic. Anything not ours
         // is another product's business and is skipped without complaint.
+        if let CourierEvent::Unknown = event {
+            tracing::warn!("courier event of a kind this build does not know — ignoring (deploy order, R6)");
+            return Ok(());
+        }
         if event.product() != "omnideliv" {
             return Ok(());
         }
@@ -139,12 +277,23 @@ impl CourierMilestoneHandler {
         let tenant_id = event.tenant_id();
         let order_id = event.order_id();
 
-        // Recorded and visible in field-ops' ops queue; nothing for this
-        // service to change until Phase 2 defines what resolution does.
-        if let CourierEvent::ExceptionRaised { exception_id, reason, .. } = &event {
-            tracing::info!(%order_id, %exception_id, %reason,
-                "courier raised a delivery exception; awaiting ops resolution");
-            return Ok(());
+        // The exception pair is handled whole, ahead of the load-and-save every
+        // other milestone shares: each arm loads and saves for itself because
+        // "nothing to change" must not cost a write.
+        match &event {
+            CourierEvent::ExceptionRaised { courier_id, exception_id, reason, device_timestamp, .. } => {
+                return self.on_exception_raised(
+                    tenant_id, order_id, *courier_id, *exception_id, reason, *device_timestamp,
+                ).await;
+            }
+            CourierEvent::ExceptionResolved {
+                courier_id, exception_id, resolution, reason, attempt_fee_cents, ..
+            } => {
+                return self.on_exception_resolved(
+                    tenant_id, order_id, *courier_id, *exception_id, resolution, reason, *attempt_fee_cents,
+                ).await;
+            }
+            _ => {}
         }
 
         let Some(mut order) = self.orders.find_by_id(tenant_id, order_id).await? else {
@@ -233,7 +382,23 @@ impl CourierMilestoneHandler {
                 // the order stays in Collecting and the event will be retried.
                 // Advancing first would leave a delivered order whose vendor was
                 // never paid, which no later replay would fix.
-                self.credit_vendor(tenant_id, vendor_id, goods, commission, order_id, leg_id).await?;
+                let (period, payout_cents) =
+                    self.credit_vendor(tenant_id, vendor_id, goods, commission, order_id, leg_id).await?;
+
+                // Only reachable on a first collection: a replay returned at the
+                // `PickedUp` guard above, so neither event can double-publish.
+                // Publish failures are logged, never propagated: the vendor is
+                // already credited and the order must still advance.
+                if let Err(e) = self.events
+                    .vendor_leg_picked_up(tenant_id, order_id, vendor_id, payout_cents).await
+                {
+                    tracing::error!(err = %e, %order_id, %vendor_id, "vendor.leg.picked_up publish failed");
+                }
+                if let Err(e) = self.events
+                    .vendor_payout_accrued(tenant_id, vendor_id, &period, payout_cents).await
+                {
+                    tracing::error!(err = %e, %order_id, %vendor_id, "vendor.payout.accrued publish failed");
+                }
 
                 self.append(tenant_id, order_id, event_type::LEG_PICKED_UP,
                             device_timestamp, Some(courier_id),
@@ -264,7 +429,9 @@ impl CourierMilestoneHandler {
                 }
             }
             // Returned early above, before the order is even loaded.
-            CourierEvent::ExceptionRaised { .. } => return Ok(()),
+            CourierEvent::ExceptionRaised { .. }
+            | CourierEvent::ExceptionResolved { .. }
+            | CourierEvent::Unknown => return Ok(()),
         }
 
         self.orders.save(&order).await?;
@@ -279,15 +446,17 @@ impl CourierMilestoneHandler {
         commission_cents: i64,
         order_id: Uuid,
         leg_id: Uuid,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<(String, i64)> {
         let period = current_period();
         let mut ledger = match self.ledgers.find_open(tenant_id, vendor_id, &period).await? {
             Some(l) => l,
-            None => VendorLedger::open(tenant_id, vendor_id, period),
+            None => VendorLedger::open(tenant_id, vendor_id, period.clone()),
         };
 
         ledger.credit_leg(goods_cents, commission_cents, order_id, leg_id);
-        self.ledgers.save(&ledger).await
+        self.ledgers.save(&ledger).await?;
+        // The net accrued by this leg: what both lifecycle events report.
+        Ok((period, goods_cents - commission_cents))
     }
 
     /// Telemetry is best-effort: losing a timeline entry is bad, but refusing a
@@ -340,6 +509,53 @@ mod tests {
         });
         let e: CourierEvent = serde_json::from_value(raw).expect("must parse");
         assert!(matches!(e, CourierEvent::ExceptionRaised { .. }));
+    }
+
+    /// The wire contract with field-ops' `ExceptionResolved` (workstream A1),
+    /// field for field. A rename on either side would drop every resolution.
+    #[test]
+    fn an_exception_resolution_parses_with_every_field_field_ops_sends() {
+        let raw = serde_json::json!({
+            "event": "exception_resolved",
+            "tenant_id": Uuid::nil(), "product": "omnideliv", "external_ref": Uuid::nil(),
+            "courier_id": Uuid::nil(), "exception_id": Uuid::nil(), "assignment_id": Uuid::nil(),
+            "resolution": "failed", "reason": "customer_unreachable", "attempt_fee_cents": 2900
+        });
+        match serde_json::from_value::<CourierEvent>(raw).expect("must parse") {
+            CourierEvent::ExceptionResolved { resolution, reason, attempt_fee_cents, .. } => {
+                assert_eq!(resolution, "failed");
+                assert_eq!(reason, "customer_unreachable");
+                assert_eq!(attempt_fee_cents, 2_900);
+            }
+            other => panic!("wrong variant: {other:?}"),
+        }
+    }
+
+    /// R6. `#[serde(other)]` on an internally tagged enum: an `event` this build
+    /// has never heard of must deserialize to `Unknown`, extra fields and all,
+    /// instead of failing.
+    #[test]
+    fn an_unknown_event_deserializes_to_unknown() {
+        let raw = serde_json::json!({
+            "event": "something_field_ops_adds_next_quarter",
+            "tenant_id": Uuid::nil(), "product": "omnideliv", "external_ref": Uuid::nil(),
+            "some_new_field": { "nested": true }
+        });
+        let e: CourierEvent = serde_json::from_value(raw).expect("an unknown event must still parse");
+        assert!(matches!(e, CourierEvent::Unknown), "got {e:?}");
+    }
+
+    /// The other half of that guarantee: the known variants are not swallowed by
+    /// the catch-all.
+    #[test]
+    fn known_events_are_not_swallowed_by_the_catch_all() {
+        let raw = serde_json::json!({
+            "event": "delivered",
+            "tenant_id": Uuid::nil(), "product": "omnideliv", "external_ref": Uuid::nil(),
+            "courier_id": Uuid::nil(), "device_timestamp": null
+        });
+        let e: CourierEvent = serde_json::from_value(raw).unwrap();
+        assert!(matches!(e, CourierEvent::Delivered { .. }));
     }
 
     #[test]
@@ -500,6 +716,8 @@ mod capture_on_acceptance {
             Ok(self.0.lock().unwrap().iter().find(|o| o.id == id).cloned())
         }
         async fn find_awaiting_courier(&self) -> anyhow::Result<Vec<Order>> { Ok(vec![]) }
+        async fn mark_escalated(&self, _: Uuid, _: Uuid) -> anyhow::Result<bool> { Ok(false) }
+        async fn list_escalated(&self, _: Uuid) -> anyhow::Result<Vec<crate::domain::repositories::EscalatedOrder>> { Ok(vec![]) }
         async fn list_summaries_for_customer(&self, _t: Uuid, _c: Uuid, _l: i64)
             -> anyhow::Result<Vec<crate::domain::repositories::OrderSummary>> { Ok(vec![]) }
     }
@@ -540,11 +758,54 @@ mod capture_on_acceptance {
     impl crate::infrastructure::messaging::OrderEvents for NoopEvents {
         async fn order_placed(&self, _o: &Order) -> anyhow::Result<()> { Ok(()) }
         async fn order_delivered(&self, _o: &Order) -> anyhow::Result<()> { Ok(()) }
+        async fn order_cancelled(&self, _o: &Order, _r: &str) -> anyhow::Result<()> { Ok(()) }
+        async fn order_failed(&self, _o: &Order) -> anyhow::Result<()> { Ok(()) }
+        async fn order_refunded(&self, _o: &Order) -> anyhow::Result<()> { Ok(()) }
+        async fn basket_proposed(&self, _: Uuid, _: Uuid, _: Uuid, _: usize) -> anyhow::Result<()> { Ok(()) }
+        async fn vendor_leg_picked_up(&self, _: Uuid, _: Uuid, _: Uuid, _: i64) -> anyhow::Result<()> { Ok(()) }
+        async fn vendor_payout_accrued(&self, _: Uuid, _: Uuid, _: &str, _: i64) -> anyhow::Result<()> { Ok(()) }
+    }
+
+    /// Records which ending events were published, by name.
+    #[derive(Default)]
+    struct RecEvents(Mutex<Vec<&'static str>>, Mutex<Vec<(&'static str, Uuid, i64)>>);
+    #[async_trait::async_trait]
+    impl crate::infrastructure::messaging::OrderEvents for RecEvents {
+        async fn order_placed(&self, _o: &Order) -> anyhow::Result<()> { Ok(()) }
+        async fn order_delivered(&self, _o: &Order) -> anyhow::Result<()> { Ok(()) }
+        async fn order_cancelled(&self, _o: &Order, _r: &str) -> anyhow::Result<()> {
+            self.0.lock().unwrap().push("cancelled"); Ok(())
+        }
+        async fn order_failed(&self, _o: &Order) -> anyhow::Result<()> {
+            self.0.lock().unwrap().push("failed"); Ok(())
+        }
+        async fn order_refunded(&self, _o: &Order) -> anyhow::Result<()> {
+            self.0.lock().unwrap().push("refunded"); Ok(())
+        }
+        async fn basket_proposed(&self, _: Uuid, _: Uuid, _: Uuid, _: usize) -> anyhow::Result<()> { Ok(()) }
+        async fn vendor_leg_picked_up(&self, _: Uuid, _: Uuid, v: Uuid, p: i64) -> anyhow::Result<()> {
+            self.1.lock().unwrap().push(("leg_picked_up", v, p)); Ok(())
+        }
+        async fn vendor_payout_accrued(&self, _: Uuid, v: Uuid, period: &str, a: i64) -> anyhow::Result<()> {
+            assert!(period.contains("-W"), "period is an ISO week, got {period}");
+            self.1.lock().unwrap().push(("payout_accrued", v, a)); Ok(())
+        }
     }
 
     #[derive(Default)]
     struct Payments {
         capture_calls: Mutex<Vec<Uuid>>,
+        void_calls:    Mutex<Vec<Uuid>>,
+        /// (intent, amount, reason) per refund request.
+        refund_calls:  Mutex<Vec<(Uuid, Option<i64>, String)>>,
+        /// While set, every refund request fails — payments is down.
+        refund_fails:  std::sync::atomic::AtomicBool,
+    }
+    impl Payments {
+        fn refunds(&self) -> usize { self.refund_calls.lock().unwrap().len() }
+        fn calls(&self) -> usize {
+            self.capture_calls.lock().unwrap().len() + self.void_calls.lock().unwrap().len() + self.refunds()
+        }
     }
     #[async_trait::async_trait]
     impl crate::application::services::order_payments::OrderPayments for Payments {
@@ -556,8 +817,16 @@ mod capture_on_acceptance {
             self.capture_calls.lock().unwrap().push(intent_id);
             Ok(())
         }
-        async fn void(&self, _intent_id: Uuid) -> anyhow::Result<()> {
-            unreachable!("this handler never voids")
+        async fn void(&self, intent_id: Uuid) -> anyhow::Result<()> {
+            self.void_calls.lock().unwrap().push(intent_id);
+            Ok(())
+        }
+        async fn refund(&self, intent_id: Uuid, amount_cents: Option<i64>, reason: &str) -> anyhow::Result<()> {
+            self.refund_calls.lock().unwrap().push((intent_id, amount_cents, reason.to_string()));
+            if self.refund_fails.load(std::sync::atomic::Ordering::SeqCst) {
+                anyhow::bail!("payments unreachable");
+            }
+            Ok(())
         }
     }
 
@@ -685,5 +954,286 @@ mod capture_on_acceptance {
             saved.legs[0].status, LegStatus::Rejected,
             "the leg status must not be overwritten by a stray collection event",
         );
+    }
+
+    /// A first collection publishes both vendor events once, vendor-keyed data
+    /// carrying the net payout; Kafka's redelivery publishes nothing more.
+    #[tokio::test]
+    async fn a_collection_publishes_the_vendor_events_once_and_not_on_replay() {
+        let vendor_id = Uuid::new_v4();
+        let leg = VendorLeg::settle(TENANT, vendor_id, 34_000, 1_500); // 5_100 commission
+        let order = Order::place(
+            TENANT, Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4(),
+            vec![leg], 7_900, 4_000, 5_800, 14.5995, 120.9842,
+        );
+        let order_id = order.id;
+        let orders = Arc::new(Orders(Mutex::new(vec![order])));
+        let events = Arc::new(RecEvents::default());
+        let h = CourierMilestoneHandler::new(
+            orders.clone(), Arc::new(NoopLedgers), Arc::new(NoopTelemetry),
+            events.clone(), Arc::new(Payments::default()),
+        );
+        let collected = || CourierEvent::Collected {
+            tenant_id: TENANT, product: "omnideliv".into(), external_ref: order_id,
+            courier_id: Uuid::new_v4(), vendor_id, device_timestamp: None,
+        };
+
+        h.handle(collected()).await.unwrap();
+        h.handle(collected()).await.unwrap();
+
+        assert_eq!(
+            events.1.lock().unwrap().as_slice(),
+            &[("leg_picked_up", vendor_id, 28_900), ("payout_accrued", vendor_id, 28_900)],
+        );
+    }
+
+    // ── courier exceptions: flag, resolve, refund ───────────────────────────
+
+    /// A timeline that remembers what it was told.
+    #[derive(Default)]
+    struct RecTelemetry(Mutex<Vec<String>>);
+    impl RecTelemetry {
+        fn count(&self, kind: &str) -> usize { self.0.lock().unwrap().iter().filter(|k| *k == kind).count() }
+    }
+    #[async_trait::async_trait]
+    impl TelemetryRepository for RecTelemetry {
+        async fn append(&self, e: &TelemetryEvent) -> anyhow::Result<()> {
+            self.0.lock().unwrap().push(e.event_type.clone());
+            Ok(())
+        }
+        async fn timeline(&self, _t: Uuid, _o: Uuid) -> anyhow::Result<Vec<TelemetryEvent>> { Ok(vec![]) }
+    }
+
+    struct Rig {
+        orders:   Arc<Orders>,
+        payments: Arc<Payments>,
+        events:   Arc<RecEvents>,
+        timeline: Arc<RecTelemetry>,
+        handler:  CourierMilestoneHandler,
+        order_id: Uuid,
+    }
+
+    impl Rig {
+        fn new(order: Order) -> Self {
+            let order_id = order.id;
+            let orders = Arc::new(Orders(Mutex::new(vec![order])));
+            let payments = Arc::new(Payments::default());
+            let events = Arc::new(RecEvents::default());
+            let timeline = Arc::new(RecTelemetry::default());
+            let handler = CourierMilestoneHandler::new(
+                orders.clone(), Arc::new(NoopLedgers), timeline.clone(), events.clone(), payments.clone(),
+            );
+            Self { orders, payments, events, timeline, handler, order_id }
+        }
+
+        fn order(&self) -> Order {
+            self.orders.0.lock().unwrap().iter().find(|o| o.id == self.order_id).cloned().unwrap()
+        }
+
+        fn raised(&self) -> CourierEvent {
+            CourierEvent::ExceptionRaised {
+                tenant_id: TENANT, product: "omnideliv".into(), external_ref: self.order_id,
+                courier_id: Uuid::new_v4(), exception_id: Uuid::from_u128(5),
+                reason: "customer_unreachable".into(), device_timestamp: None,
+            }
+        }
+
+        fn resolved(&self, resolution: &str) -> CourierEvent {
+            CourierEvent::ExceptionResolved {
+                tenant_id: TENANT, product: "omnideliv".into(), external_ref: self.order_id,
+                courier_id: Uuid::new_v4(), exception_id: Uuid::from_u128(5),
+                assignment_id: Uuid::new_v4(), resolution: resolution.into(),
+                reason: "customer_unreachable".into(), attempt_fee_cents: 2_900,
+            }
+        }
+    }
+
+    /// An online order a courier has claimed: capture has happened, money is taken.
+    fn captured_order() -> Order {
+        let (mut o, _intent) = authorized_online_order();
+        o.courier_claimed(Uuid::new_v4(), None).unwrap();
+        o.payment_captured().unwrap();
+        o
+    }
+
+    /// D2: an exception report is a flag. Nothing else about the order moves, and
+    /// no payment call is made.
+    #[tokio::test]
+    async fn a_raised_exception_flags_the_order_and_moves_nothing_else() {
+        let rig = Rig::new(captured_order());
+
+        rig.handler.handle(rig.raised()).await.unwrap();
+
+        let o = rig.order();
+        assert!(o.exception_open_at.is_some());
+        assert_eq!(o.status, OrderStatus::Collecting);
+        assert_eq!(o.payment_status, PaymentStatus::Captured);
+        assert_eq!(rig.payments.calls(), 0, "a claim is not a verdict: no money moves");
+        assert_eq!(rig.timeline.count("exception.raised"), 1);
+        assert!(rig.events.0.lock().unwrap().is_empty(), "the customer is not told yet");
+    }
+
+    #[tokio::test]
+    async fn a_replayed_exception_report_is_idempotent() {
+        let rig = Rig::new(captured_order());
+        rig.handler.handle(rig.raised()).await.unwrap();
+        let first = rig.order().exception_open_at;
+
+        rig.handler.handle(rig.raised()).await.unwrap();
+
+        assert_eq!(rig.order().exception_open_at, first, "the first timestamp stands");
+        assert_eq!(rig.timeline.count("exception.raised"), 1, "no duplicate timeline entry");
+    }
+
+    #[tokio::test]
+    async fn resolving_as_retry_clears_the_flag_and_touches_no_money() {
+        let rig = Rig::new(captured_order());
+        rig.handler.handle(rig.raised()).await.unwrap();
+
+        rig.handler.handle(rig.resolved("retry")).await.unwrap();
+
+        let o = rig.order();
+        assert!(o.exception_open_at.is_none());
+        assert_eq!(o.status, OrderStatus::Collecting);
+        assert_eq!(o.payment_status, PaymentStatus::Captured);
+        assert_eq!(rig.payments.calls(), 0);
+        assert_eq!(rig.timeline.count("exception.retry"), 1);
+
+        // A replay finds nothing to clear.
+        rig.handler.handle(rig.resolved("retry")).await.unwrap();
+        assert_eq!(rig.timeline.count("exception.retry"), 1);
+    }
+
+    /// The whole point: a failed delivery on a captured order asks payments for
+    /// the full amount back, fails the order, and tells the customer.
+    #[tokio::test]
+    async fn resolving_as_failed_refunds_a_captured_order_in_full_and_publishes_failed() {
+        let order = captured_order();
+        let intent = order.payment_intent_id.unwrap();
+        let rig = Rig::new(order);
+        rig.handler.handle(rig.raised()).await.unwrap();
+
+        rig.handler.handle(rig.resolved("failed")).await.unwrap();
+
+        let o = rig.order();
+        assert_eq!(o.status, OrderStatus::Failed);
+        assert_eq!(o.failure_reason.as_deref(), Some("customer_unreachable"));
+        assert!(o.exception_open_at.is_none(), "resolved, so no longer open");
+        assert_eq!(o.payment_status, PaymentStatus::RefundPending);
+
+        let refunds = rig.payments.refund_calls.lock().unwrap().clone();
+        assert_eq!(refunds.len(), 1);
+        assert_eq!(refunds[0].0, intent);
+        assert_eq!(refunds[0].1, None, "None is the full captured amount (R4)");
+        assert_eq!(rig.events.0.lock().unwrap().as_slice(), &["failed"]);
+        assert_eq!(rig.timeline.count("order.failed"), 1);
+        assert_eq!(rig.timeline.count("payment.refund_requested"), 1);
+    }
+
+    #[tokio::test]
+    async fn a_replayed_failed_resolution_neither_refunds_nor_announces_twice() {
+        let rig = Rig::new(captured_order());
+        rig.handler.handle(rig.resolved("failed")).await.unwrap();
+        rig.handler.handle(rig.resolved("failed")).await.unwrap();
+
+        assert_eq!(rig.payments.refunds(), 1, "the refund is asked for once");
+        assert_eq!(rig.events.0.lock().unwrap().as_slice(), &["failed"], "the customer is told once");
+        assert_eq!(rig.order().payment_status, PaymentStatus::RefundPending);
+    }
+
+    #[tokio::test]
+    async fn resolving_as_failed_voids_an_authorized_hold_instead_of_refunding() {
+        let (mut o, intent) = authorized_online_order();
+        o.status = OrderStatus::AwaitingCourier;
+        let rig = Rig::new(o);
+
+        rig.handler.handle(rig.resolved("failed")).await.unwrap();
+
+        assert_eq!(rig.payments.void_calls.lock().unwrap().as_slice(), &[intent]);
+        assert_eq!(rig.payments.refunds(), 0, "nothing was taken, so nothing is refunded");
+        let saved = rig.order();
+        assert_eq!(saved.payment_status, PaymentStatus::Voided);
+        assert_eq!(saved.status, OrderStatus::Failed);
+        assert_eq!(rig.events.0.lock().unwrap().as_slice(), &["failed"]);
+    }
+
+    #[tokio::test]
+    async fn resolving_a_cod_order_as_failed_makes_no_payment_call() {
+        let leg = VendorLeg::settle(TENANT, Uuid::new_v4(), 34_000, 1_500);
+        let mut o = Order::place(
+            TENANT, Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4(),
+            vec![leg], 7_900, 4_000, 5_800, 14.5995, 120.9842,
+        );
+        o.courier_claimed(Uuid::new_v4(), None).unwrap();
+        let rig = Rig::new(o);
+
+        rig.handler.handle(rig.resolved("failed")).await.unwrap();
+
+        assert_eq!(rig.payments.calls(), 0, "cash was never collected, so there is nothing to give back");
+        assert_eq!(rig.order().status, OrderStatus::Failed);
+        assert_eq!(rig.order().payment_status, PaymentStatus::Pending);
+        assert_eq!(rig.events.0.lock().unwrap().as_slice(), &["failed"]);
+    }
+
+    /// A refund that cannot be requested must not undo the failure, and must stay
+    /// findable by the recovery sweep: status `failed`, payment still `captured`.
+    #[tokio::test]
+    async fn a_refund_failure_still_fails_the_order_and_leaves_it_retryable() {
+        let rig = Rig::new(captured_order());
+        rig.payments.refund_fails.store(true, std::sync::atomic::Ordering::SeqCst);
+
+        rig.handler.handle(rig.resolved("failed")).await
+            .expect("a refund failure is the sweep's to retry, not Kafka's to redeliver forever");
+
+        let o = rig.order();
+        assert_eq!(o.status, OrderStatus::Failed, "the failure is recorded regardless");
+        assert_eq!(o.payment_status, PaymentStatus::Captured, "and the refund is still owed");
+        assert_eq!(rig.events.0.lock().unwrap().as_slice(), &["failed"]);
+
+        // Payments comes back; a redelivery finishes the job without re-announcing.
+        rig.payments.refund_fails.store(false, std::sync::atomic::Ordering::SeqCst);
+        rig.handler.handle(rig.resolved("failed")).await.unwrap();
+        assert_eq!(rig.order().payment_status, PaymentStatus::RefundPending);
+        assert_eq!(rig.events.0.lock().unwrap().as_slice(), &["failed"]);
+    }
+
+    /// A delivered order stands. A late "failed" must not walk it back or touch
+    /// its money, and must not error into a redelivery loop.
+    #[tokio::test]
+    async fn a_failed_resolution_for_an_already_delivered_order_is_ignored() {
+        let mut o = captured_order();
+        o.status = OrderStatus::Delivered;
+        let rig = Rig::new(o);
+
+        rig.handler.handle(rig.resolved("failed")).await.unwrap();
+
+        assert_eq!(rig.order().status, OrderStatus::Delivered);
+        assert_eq!(rig.payments.calls(), 0);
+        assert!(rig.events.0.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_unknown_resolution_is_ignored_not_an_error() {
+        let rig = Rig::new(captured_order());
+        rig.handler.handle(rig.resolved("escalate")).await.unwrap();
+        assert_eq!(rig.order().status, OrderStatus::Collecting);
+        assert_eq!(rig.payments.calls(), 0);
+    }
+
+    #[tokio::test]
+    async fn another_products_resolution_is_not_ours() {
+        let rig = Rig::new(captured_order());
+        let mut e = rig.resolved("failed");
+        if let CourierEvent::ExceptionResolved { product, .. } = &mut e { *product = "logistics".into(); }
+        rig.handler.handle(e).await.unwrap();
+        assert_eq!(rig.order().status, OrderStatus::Collecting);
+        assert_eq!(rig.payments.calls(), 0);
+    }
+
+    #[tokio::test]
+    async fn an_unknown_event_is_ignored() {
+        let rig = Rig::new(captured_order());
+        rig.handler.handle(CourierEvent::Unknown).await.unwrap();
+        assert_eq!(rig.order().status, OrderStatus::Collecting);
     }
 }

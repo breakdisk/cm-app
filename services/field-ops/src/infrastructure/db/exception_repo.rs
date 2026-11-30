@@ -1,7 +1,9 @@
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
-use crate::domain::entities::{AssignmentException, ExceptionReason};
+use crate::domain::entities::{
+    AssignmentException, ExceptionReason, ExceptionResolution, ResolveOutcome, ResolvedException,
+};
 
 #[async_trait::async_trait]
 pub trait ExceptionRepository: Send + Sync {
@@ -15,6 +17,23 @@ pub trait ExceptionRepository: Send + Sync {
         tenant_id: Uuid,
         limit: i64,
     ) -> anyhow::Result<Vec<AssignmentException>>;
+
+    /// Rule on an exception: stamp the resolution and, for `Failed`, move the
+    /// assignment to `failed`, **in one transaction**.
+    ///
+    /// One method rather than two repository calls because the pair must not be
+    /// split: an exception marked resolved over a still-claimed assignment
+    /// leaves the courier locked on a job ops already closed, and an assignment
+    /// failed with its exception still open puts a settled job back in the
+    /// queue. Money is credited by the caller *after* this commits.
+    async fn resolve(
+        &self,
+        tenant_id: Uuid,
+        exception_id: Uuid,
+        resolution: ExceptionResolution,
+        note: Option<&str>,
+        resolved_by: Uuid,
+    ) -> anyhow::Result<ResolveOutcome>;
 }
 
 pub struct PgExceptionRepository {
@@ -108,5 +127,103 @@ impl ExceptionRepository for PgExceptionRepository {
             })
             .collect::<Result<Vec<_>, sqlx::Error>>()
             .map_err(Into::into)
+    }
+
+    async fn resolve(
+        &self,
+        tenant_id: Uuid,
+        exception_id: Uuid,
+        resolution: ExceptionResolution,
+        note: Option<&str>,
+        resolved_by: Uuid,
+    ) -> anyhow::Result<ResolveOutcome> {
+        let mut tx = self.pool.begin().await?;
+
+        // FOR UPDATE on the exception serialises two ops users resolving the
+        // same row: the second blocks, then sees `resolved_at` set and gets a
+        // replay or a conflict instead of a second assignment write.
+        let Some(e) = sqlx::query(
+            "SELECT assignment_id, courier_id, reason, resolved_at, resolution
+               FROM field_ops.assignment_exceptions
+              WHERE tenant_id = $1 AND id = $2
+                FOR UPDATE",
+        )
+        .bind(tenant_id)
+        .bind(exception_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        else {
+            return Ok(ResolveOutcome::NotFound);
+        };
+
+        let assignment_id: Uuid = e.try_get("assignment_id")?;
+        let courier_id: Uuid = e.try_get("courier_id")?;
+        let reason: String = e.try_get("reason")?;
+        let resolved_at: Option<chrono::DateTime<chrono::Utc>> = e.try_get("resolved_at")?;
+        let existing: Option<String> = e.try_get("resolution")?;
+
+        let a = sqlx::query(
+            "SELECT product, external_ref, status, attempt_fee_cents
+               FROM field_ops.courier_assignments
+              WHERE tenant_id = $1 AND id = $2
+                FOR UPDATE",
+        )
+        .bind(tenant_id)
+        .bind(assignment_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        let status: String = a.try_get("status")?;
+
+        let resolved = ResolvedException {
+            tenant_id,
+            exception_id,
+            assignment_id,
+            courier_id,
+            product: a.try_get("product")?,
+            external_ref: a.try_get("external_ref")?,
+            reason,
+            attempt_fee_cents: a.try_get("attempt_fee_cents")?,
+        };
+
+        if resolved_at.is_some() {
+            return Ok(match existing {
+                Some(prev) if prev == resolution.as_str() => ResolveOutcome::Replayed(resolved),
+                other => ResolveOutcome::Conflict { existing: other.unwrap_or_default() },
+            });
+        }
+
+        if resolution == ExceptionResolution::Failed {
+            // `status` was read under the row lock, so this cannot race a
+            // concurrent `mark_delivered`. A `retry` has no status requirement:
+            // closing an exception on a job the courier then completed anyway
+            // is how ops clears that stale row from the queue.
+            if status != "claimed" {
+                return Ok(ResolveOutcome::AssignmentNotClaimed);
+            }
+            sqlx::query(
+                "UPDATE field_ops.courier_assignments SET status = 'failed'
+                  WHERE tenant_id = $1 AND id = $2",
+            )
+            .bind(tenant_id)
+            .bind(assignment_id)
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        sqlx::query(
+            "UPDATE field_ops.assignment_exceptions
+                SET resolved_at = NOW(), resolved_by = $3, resolution = $4, resolution_note = $5
+              WHERE tenant_id = $1 AND id = $2",
+        )
+        .bind(tenant_id)
+        .bind(exception_id)
+        .bind(resolved_by)
+        .bind(resolution.as_str())
+        .bind(note)
+        .execute(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+        Ok(ResolveOutcome::Resolved(resolved))
     }
 }

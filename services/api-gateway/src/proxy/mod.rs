@@ -1,180 +1,45 @@
 //! Reverse proxy layer: forwards validated requests to downstream services.
 //! Uses reqwest for HTTP proxying. In production this is replaced/augmented by Envoy sidecar.
 
+pub mod routes;
+
 use crate::config::ServicesConfig;
+pub use routes::{RouteRule, RouteTable, RoutesError, Upstream};
 
 pub struct ProxyClient {
     pub client: reqwest::Client,
     pub services: ServicesConfig,
+    routes: RouteTable,
 }
 
 impl ProxyClient {
+    /// Gateway with the built-in LogisticOS routing table (no routes file).
     pub fn new(services: ServicesConfig) -> Self {
+        Self::with_routes(services, RouteTable::logistics_default())
+    }
+
+    /// Gateway with an explicit routing table (e.g. loaded from `GATEWAY__ROUTES_FILE`).
+    pub fn with_routes(services: ServicesConfig, routes: RouteTable) -> Self {
         let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(30))
             .pool_max_idle_per_host(20)
             .build()
             .expect("Failed to build HTTP client");
-        Self { client, services }
+        Self { client, services, routes }
     }
 
+    pub fn routes(&self) -> &RouteTable {
+        &self.routes
+    }
 
-    /// Resolve the base URL for a service given the request path prefix.
+    /// Resolve the base URL for a service given the request path.
+    ///
+    /// Path -> upstream *name* comes from the [`RouteTable`] (built-in
+    /// LogisticOS table, or a routes file); name -> URL is the `[services]`
+    /// config. `None` means no route, or a route to an optional upstream that
+    /// is not configured (unchanged from the former chain).
     pub fn resolve_upstream(&self, path: &str) -> Option<&str> {
-        // Internal-only routes (e.g. Firebase → LogisticOS JWT exchange) must
-        // never be reachable from the public gateway; reject them here as a
-        // defence-in-depth measure on top of identity's internal-secret guard.
-        if path.starts_with("/v1/internal") || path.contains("/internal/") {
-            return None;
-        }
-        // Tier-prefixed routes are matched first and deliberately so.
-        //
-        // This resolver is a first-match-wins chain over a single flat `/v1`
-        // namespace, which works only while one team owns every resource name.
-        // It stopped being true with the second product: field-ops serves
-        // assignments, dispatch already owns `/v1/assignments`, and OmniDeliv
-        // will serve orders against an `/v1/orders` that resolves to
-        // order-intake. Rather than arbitrate collisions by branch order —
-        // which silently re-breaks whenever a branch is added above another —
-        // every non-LogisticOS tier carries its own prefix and is resolved
-        // before the flat names below. Adding a product means adding a prefix
-        // here, not auditing twenty existing branches.
-        //
-        // Both are optional: an environment that has not deployed them yet gets
-        // a 503 for these paths instead of a gateway that fails to boot.
-        if path.starts_with("/v1/field-ops") {
-            return self.services.field_ops_url.as_deref();
-        }
-        if path.starts_with("/v1/omnideliv") {
-            return self.services.omnideliv_url.as_deref();
-        }
-        // Consumer offers and promo codes. Prefixed, because the design's
-        // `/v1/offers` would land on dispatch's gig load board below.
-        if path.starts_with("/v1/promotions") {
-            return self.services.promotions_url.as_deref();
-        }
-        // Identity & Auth
-        if path.starts_with("/v1/auth")
-            || path.starts_with("/v1/users")
-            || path.starts_with("/v1/tenants")
-            || path.starts_with("/v1/api-keys")
-            || path.starts_with("/v1/audit-log")
-            || path.starts_with("/v1/push-tokens")
-            // Tenant branding for a caller with no session yet — the customer
-            // app fetches this to brand its *login* screen, before there is a
-            // token to send. Identity serves it; the gateway did not route it,
-            // so a white-label app reaching the gateway got a 404 and silently
-            // fell back to the default brand. Also allowlisted in `is_public`
-            // (see bootstrap.rs), or it would 401 instead — the same outcome
-            // by a different door.
-            || path.starts_with("/v1/public")
-        {
-            Some(&self.services.identity_url)
-        // Order & Shipment Intake
-        } else if path.starts_with("/v1/shipments")
-            || path.starts_with("/v1/orders")
-            // Address autocomplete for the booking form. Authenticated, unlike
-            // /v1/public above.
-            || path.starts_with("/v1/address")
-            // Accessorial rate card for the consumer Review screen's toggles.
-            || path.starts_with("/v1/accessorials")
-        {
-            Some(&self.services.order_intake_url)
-        // Dispatch & Routing — dispatch service exposes /v1/routes, /v1/queue,
-        // /v1/assignments, and /v1/offers (gig grab surface)
-        } else if path.starts_with("/v1/routes")
-            // Exactly one dispatch route lives under the `/v1/drivers` prefix
-            // that driver-ops otherwise owns: ops cancelling a driver's stale
-            // assignment. Matched by full shape, and this branch sits ahead of
-            // the generic driver-ops rule, so the rest of `/v1/drivers/...`
-            // still goes to driver-ops.
-            || is_driver_cancel_assignment(path)
-            || path.starts_with("/v1/queue")
-            || path.starts_with("/v1/assignments")
-            || path.starts_with("/v1/offers")
-            // A lead's reserved whole-home moves, and ops offering one's
-            // second or extra truck. (order-intake owns /v1/shipments/home.)
-            || path.starts_with("/v1/home-reservations")
-            || path.starts_with("/v1/home-moves")
-        {
-            Some(&self.services.dispatch_url)
-        // Driver Operations (includes /tasks and /location from driver app)
-        } else if path.starts_with("/v1/drivers") || path.starts_with("/v1/tasks") || path.starts_with("/v1/location") {
-            Some(&self.services.driver_ops_url)
-        // Delivery Experience & Tracking
-        } else if path.starts_with("/v1/tracking") || path.starts_with("/v1/delivery") {
-            Some(&self.services.delivery_experience_url)
-        // Fleet Management
-        } else if path.starts_with("/v1/fleet") || path.starts_with("/v1/vehicles") {
-            Some(&self.services.fleet_url)
-        // Hub Operations (hubs, consolidation plans/specs, container/pallet management)
-        } else if path.starts_with("/v1/hubs")
-            || path.starts_with("/v1/consolidation")
-            || path.starts_with("/v1/containers")
-            || path.starts_with("/v1/pallets")
-            // Driver app hub scan. Without this the two calls
-            // HubOpsApiService.kt already declares both 404 at the gateway.
-            || path.starts_with("/v1/hub-transfer")
-        {
-            Some(&self.services.hub_ops_url)
-        // Carrier Management + Marketplace listings/bookings
-        } else if path.starts_with("/v1/carriers") || path.starts_with("/v1/marketplace") {
-            Some(&self.services.carrier_url)
-        // Proof of Delivery + Proof of Pickup (includes /otps for recipient OTP verification)
-        } else if path.starts_with("/v1/pod") || path.starts_with("/v1/pops") || path.starts_with("/v1/otps") {
-            Some(&self.services.pod_url)
-        // Payments & Invoices (includes /wallet for customer app)
-        } else if path.starts_with("/v1/payments") || path.starts_with("/v1/invoices")
-            || path.starts_with("/v1/wallet") || path.starts_with("/v1/cod")
-            // SaaS plan billing. Without this line the merchant portal's
-            // billing screen 404s at the gateway and the whole subscription
-            // surface is unreachable from outside the mesh -- the same way the
-            // NI webhook route was, before it was allowlisted.
-            || path.starts_with("/v1/subscriptions") {
-            Some(&self.services.payments_url)
-        // Analytics
-        } else if path.starts_with("/v1/analytics") {
-            Some(&self.services.analytics_url)
-        // Marketing Automation + Journey Builder
-        } else if path.starts_with("/v1/campaigns") || path.starts_with("/v1/journeys") {
-            Some(&self.services.marketing_url)
-        // Customer communication history — engagement service owns /sends
-        // Must be checked before the generic /v1/customers → CDP rule.
-        } else if path.starts_with("/v1/customers/") && path.ends_with("/sends") {
-            Some(&self.services.engagement_url)
-        // Billing history — payments owns /customers/:id/invoices (see
-        // services/payments/src/api/http/mod.rs). Same reason as /sends: it
-        // has to beat the generic /v1/customers rule below, which would hand
-        // it to CDP, where the route does not exist. The customer app's
-        // Invoices and Receipt screens were both getting a bare 404 from
-        // axum — indistinguishable from "you have no invoices".
-        } else if path.starts_with("/v1/customers/") && path.ends_with("/invoices") {
-            Some(&self.services.payments_url)
-        // Customer Data Platform — customers + segment CRUD + segment membership
-        } else if path.starts_with("/v1/customers") || path.starts_with("/v1/segments") || path.starts_with("/v1/profiles") {
-            Some(&self.services.cdp_url)
-        // Engagement & Notifications (templates are managed by the engagement service)
-        } else if path.starts_with("/v1/notifications") || path.starts_with("/v1/engagement") || path.starts_with("/v1/templates") {
-            Some(&self.services.engagement_url)
-        // AI Intelligence Layer (including the remote MCP transport at /mcp —
-        // Enterprise Extension per ADR-0004)
-        } else if path.starts_with("/v1/ai") || path.starts_with("/v1/agents") || path.starts_with("/mcp") {
-            Some(&self.services.ai_layer_url)
-        // Business Logic / Automation Rules
-        } else if path.starts_with("/v1/rules") {
-            Some(&self.services.business_logic_url)
-        // Compliance (note: uses /api/v1/compliance/* prefix, not /v1/)
-        } else if path.starts_with("/api/v1/compliance") {
-            self.services.compliance_url.as_deref()
-        // Webhooks management (admin portal Settings → Webhooks tab)
-        } else if path.starts_with("/v1/webhooks") {
-            self.services.webhooks_url.as_deref()
-        // E-commerce connectors (Shopify, WooCommerce, etc.)
-        } else if path.starts_with("/v1/connectors") {
-            self.services.connectors_url.as_deref()
-        } else {
-            None
-        }
+        self.routes.resolve(path)?.url(&self.services)
     }
 }
 
@@ -233,13 +98,6 @@ pub fn diner_may_reach(method: &str, path: &str) -> bool {
     //   create vendor applications.
     // - every other service on the platform.
     false
-}
-
-/// `POST /v1/drivers/<id>/cancel-assignment` — served by dispatch, not driver-ops.
-fn is_driver_cancel_assignment(path: &str) -> bool {
-    path.strip_prefix("/v1/drivers/")
-        .and_then(|rest| rest.strip_suffix("/cancel-assignment"))
-        .is_some_and(|id| !id.is_empty() && !id.contains('/'))
 }
 
 #[cfg(test)]

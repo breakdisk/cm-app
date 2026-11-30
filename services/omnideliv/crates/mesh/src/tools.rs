@@ -95,6 +95,17 @@ pub trait MeshBasket: Send + Sync {
     /// How many lines still need a customer decision. Drives `needs_review`.
     async fn lines_awaiting_review(&self, tenant_id: Uuid, basket_id: Uuid) -> anyhow::Result<usize>;
 
+    /// The run has finished proposing into `basket_id`. Called exactly once per
+    /// completed run, just before the `Completed` event, so the host can tell
+    /// the rest of the platform. Best-effort: the runner ignores a failure.
+    async fn proposed(
+        &self,
+        tenant_id: Uuid,
+        basket_id: Uuid,
+        customer_id: Uuid,
+        needs_review: usize,
+    ) -> anyhow::Result<()>;
+
     /// Persist what reconcile found, so Screen C can restate it at the point of
     /// decision. The SSE events reach Screen B only, and a customer who taps
     /// through before the stream ends never sees them — which matters most for

@@ -39,6 +39,10 @@ pub enum AssignmentStatus {
     Completed,
     Released,
     Expired,
+    /// The attempt ended without a delivery and ops ruled it so. Terminal, and
+    /// like every non-`Claimed` status it releases the courier's single live
+    /// claim. Distinct from `Released`: that is a job handed back to be redone.
+    Failed,
 }
 
 impl AssignmentStatus {
@@ -49,6 +53,7 @@ impl AssignmentStatus {
             AssignmentStatus::Completed => "completed",
             AssignmentStatus::Released  => "released",
             AssignmentStatus::Expired   => "expired",
+            AssignmentStatus::Failed    => "failed",
         }
     }
 }
@@ -68,6 +73,9 @@ pub struct CourierAssignment {
     /// Cash to collect at the door, also declared by the product. 0 when there
     /// is nothing to collect — a prepaid order, once that rail exists.
     pub cod_amount_cents: i64,
+    /// What the courier is paid if ops rules the delivery failed, declared by the
+    /// offering product like `trip_cents`. 0 means no fee.
+    pub attempt_fee_cents: i64,
     /// What the offering product wants a courier to see *before* they claim.
     ///
     /// Opaque, exactly like `external_ref`: this tier stores it, returns it and
@@ -132,6 +140,7 @@ impl CourierAssignment {
             trip_cents,
             tip_cents,
             cod_amount_cents,
+            attempt_fee_cents: 0,
             offer_card: None,
             status: AssignmentStatus::Offered,
             offered_at: now,
@@ -140,6 +149,13 @@ impl CourierAssignment {
             heartbeat_at: None,
             created_at: now,
         }
+    }
+
+    /// Builder so the fee does not widen `offer_with_card`'s signature, which
+    /// every existing caller and test constructs positionally.
+    pub fn with_attempt_fee(mut self, attempt_fee_cents: i64) -> Self {
+        self.attempt_fee_cents = attempt_fee_cents;
+        self
     }
 
     pub fn claim(&mut self) {
@@ -211,7 +227,10 @@ mod tests {
     /// expired ones must not — otherwise a courier is never reusable.
     #[test]
     fn only_a_claimed_assignment_holds_the_courier() {
-        for terminal in [AssignmentStatus::Completed, AssignmentStatus::Released, AssignmentStatus::Expired] {
+        for terminal in [
+            AssignmentStatus::Completed, AssignmentStatus::Released,
+            AssignmentStatus::Expired, AssignmentStatus::Failed,
+        ] {
             let mut a = offered();
             a.claim();
             a.status = terminal;

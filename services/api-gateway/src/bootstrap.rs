@@ -42,7 +42,23 @@ pub async fn run() -> anyhow::Result<()> {
     })?;
 
     let redis_client = redis::Client::open(cfg.redis.url.clone())?;
-    let proxy_client = Arc::new(ProxyClient::new(cfg.services.clone()));
+    // Routing table: built-in LogisticOS table unless GATEWAY__ROUTES_FILE is
+    // set. An invalid routes file aborts boot here rather than 404ing live.
+    let routes = cfg
+        .gateway
+        .load_routes()
+        .map_err(|e| anyhow::anyhow!("invalid gateway routes configuration: {e}"))?;
+    match cfg.gateway.routes_file.as_deref().filter(|p| !p.trim().is_empty()) {
+        Some(path) => tracing::info!(routes_file = %path, rules = routes.rules().len(), "gateway routing loaded from file"),
+        None => tracing::info!(rules = routes.rules().len(), "gateway routing: built-in LogisticOS table"),
+    }
+    for rule in routes.rules() {
+        if rule.upstream.url(&cfg.services).is_none() {
+            tracing::warn!(prefix = %rule.prefix, upstream = %rule.upstream,
+                "route targets an optional upstream with no URL configured; it will 404");
+        }
+    }
+    let proxy_client = Arc::new(ProxyClient::with_routes(cfg.services.clone(), routes));
     let jwt_service = Arc::new(JwtService::new(
         &cfg.auth.jwt_secret,
         cfg.auth.jwt_expiry_seconds,

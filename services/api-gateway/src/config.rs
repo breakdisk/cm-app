@@ -6,6 +6,29 @@ pub struct Config {
     pub auth: AuthConfig,
     pub redis: RedisConfig,
     pub services: ServicesConfig,
+    /// Per-product routing (ADR-0009). Entirely optional: absent, the built-in
+    /// LogisticOS routing table is used and behaviour is unchanged.
+    #[serde(default)]
+    pub gateway: GatewayConfig,
+}
+
+#[derive(Debug, Deserialize, Clone, Default)]
+pub struct GatewayConfig {
+    /// Path to a TOML routes file (`GATEWAY__ROUTES_FILE`), e.g.
+    /// `infra/gateways/omnideliv.routes.toml`. Empty string is treated as unset.
+    #[serde(default)]
+    pub routes_file: Option<String>,
+}
+
+impl GatewayConfig {
+    /// Load the routing table: the routes file when configured (any problem is a
+    /// boot error), otherwise the built-in LogisticOS table.
+    pub fn load_routes(&self) -> Result<crate::proxy::RouteTable, crate::proxy::RoutesError> {
+        match self.routes_file.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+            Some(path) => crate::proxy::RouteTable::from_file(path),
+            None => Ok(crate::proxy::RouteTable::logistics_default()),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize, Clone)]

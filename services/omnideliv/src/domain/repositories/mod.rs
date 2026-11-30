@@ -44,7 +44,8 @@ pub trait VendorRepository: Send + Sync {
     async fn find_by_id(&self, tenant_id: Uuid, id: Uuid) -> anyhow::Result<Option<Vendor>>;
     async fn save(&self, vendor: &Vendor) -> anyhow::Result<()>;
 
-    /// Resolve a public storefront by its slug or its custom domain.
+    /// Resolve a public storefront by its slug or its VERIFIED custom domain.
+    /// An unverified domain never matches: ownership was not proven.
     ///
     /// **The second method in this file that does not take `tenant_id`, and
     /// like `find_table_by_token` it cannot.** A stranger opening
@@ -62,17 +63,34 @@ pub trait VendorRepository: Send + Sync {
     /// storefront is indistinguishable from one that does not exist.
     async fn find_public_storefront(&self, handle: &str) -> anyhow::Result<Option<Vendor>>;
 
-    /// Claim or change a vendor's public handle. Returns false when the vendor
-    /// is not this tenant's, and errors on a slug or domain already taken.
-    async fn set_public_handle(
+    /// Persist a vendor's public-handle fields (`slug`, `custom_domain`, the
+    /// domain's verification state and token, `tagline`, `public_enabled`) as
+    /// they stand on `vendor`. Returns false when the vendor is not this
+    /// tenant's, and errors on a slug or domain already taken.
+    ///
+    /// The verification columns are written together with the domain in one
+    /// UPDATE so a changed domain can never keep its predecessor's proof.
+    async fn set_public_handle(&self, tenant_id: Uuid, vendor: &Vendor) -> anyhow::Result<bool>;
+
+    /// Record a successful ownership proof. Conditional on the domain AND token
+    /// still being what was checked, so a domain changed while a DNS lookup was
+    /// in flight cannot be marked verified by the old answer. Returns whether a
+    /// row was updated.
+    async fn mark_domain_verified(
         &self,
-        tenant_id:      Uuid,
-        vendor_id:      Uuid,
-        slug:           Option<&str>,
-        custom_domain:  Option<&str>,
-        tagline:        Option<&str>,
-        public_enabled: bool,
+        tenant_id: Uuid,
+        vendor_id: Uuid,
+        domain:    &str,
+        token:     &str,
     ) -> anyhow::Result<bool>;
+
+    /// Every verified, published custom domain, sorted. Feeds the edge's TLS
+    /// router list. Platform-wide by nature (see `find_public_storefront`).
+    async fn list_verified_domains(&self) -> anyhow::Result<Vec<String>>;
+
+    /// Whether `domain` is a verified, published custom domain (the Caddy
+    /// `on_demand_tls ask` question).
+    async fn is_verified_domain(&self, domain: &str) -> anyhow::Result<bool>;
 
     /// The vendor a portal user operates. `None` when the user runs no store —
     /// which is the answer for every customer, so it is not an error.
@@ -298,6 +316,18 @@ pub trait OrderRepository: Send + Sync {
     /// the sweep only runs for tenants someone remembered to enumerate.
     async fn find_awaiting_courier(&self) -> anyhow::Result<Vec<Order>>;
 
+    /// Failed (or ops-cancelled) orders whose captured payment has not yet been
+    /// confirmed back to the customer: `payment_status` is `captured` (the
+    /// refund request never succeeded) or `refund_pending` (payments accepted
+    /// it but `payment.intent.refunded` was never seen).
+    ///
+    /// Across all tenants, like `find_awaiting_courier`: it feeds a sweep.
+    /// Legs are not loaded. Defaulted to empty so a test double that has no
+    /// opinion about refunds need not implement it.
+    async fn find_refund_outstanding(&self) -> anyhow::Result<Vec<Order>> {
+        Ok(Vec::new())
+    }
+
     /// A customer's own orders, newest first.
     ///
     /// Returns summaries rather than `Order`, because an `Order` carries its
@@ -309,6 +339,38 @@ pub trait OrderRepository: Send + Sync {
         customer_id: Uuid,
         limit:       i64,
     ) -> anyhow::Result<Vec<OrderSummary>>;
+
+    /// Stamp `escalated_at = NOW()` iff it is not already set and the order is
+    /// still awaiting a courier. Returns whether this call did the stamping --
+    /// `false` means someone already had (or the order moved on), which the
+    /// sweep treats as "already handled", not as an error.
+    ///
+    /// A dedicated statement rather than part of `save`: the sweep loads an
+    /// order, may take a while, and `save` is last-write-wins. Mirrors
+    /// `VendorLegRepository::mark_escalated`.
+    async fn mark_escalated(&self, tenant_id: Uuid, id: Uuid) -> anyhow::Result<bool>;
+
+    /// The ops queue: this tenant's escalated orders that are still waiting for
+    /// a courier, oldest first. Tenant-scoped like every other read here.
+    async fn list_escalated(&self, tenant_id: Uuid) -> anyhow::Result<Vec<EscalatedOrder>>;
+}
+
+/// One row of the ops escalation queue. Query-shaped, like `OrderSummary`.
+#[derive(Debug, Clone)]
+pub struct EscalatedOrder {
+    pub id:                Uuid,
+    pub placed_at:         chrono::DateTime<chrono::Utc>,
+    pub escalated_at:      chrono::DateTime<chrono::Utc>,
+    pub status:            String,
+    pub payment_method:    String,
+    pub payment_status:    String,
+    pub grand_total_cents: i64,
+    pub delivery_lat:      Option<f64>,
+    pub delivery_lng:      Option<f64>,
+    pub stops_total:       i64,
+    pub vendor_names:      String,
+    /// Latest ops/sweep re-offer on the timeline, so ops can see one happened.
+    pub last_reoffered_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 /// The outcome of asking a leg to move.

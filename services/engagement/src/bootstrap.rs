@@ -295,6 +295,10 @@ async fn run_kafka_consumer(
         // hears nothing at all — no confirmation, no delivery notice.
         topics::OMNIDELIV_ORDER_PLACED,
         topics::OMNIDELIV_ORDER_DELIVERED,
+        // ...and the three ways an order can end without arriving.
+        topics::OMNIDELIV_ORDER_CANCELLED,
+        topics::OMNIDELIV_ORDER_FAILED,
+        topics::OMNIDELIV_ORDER_REFUNDED,
         topics::SHIPMENT_CREATED,
         topics::DRIVER_ASSIGNED,
         topics::PICKUP_COMPLETED,

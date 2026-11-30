@@ -1,0 +1,42 @@
+# omnideliv.api.cargomarket.net — the OmniDeliv product gateway.
+#
+# Same api-gateway binary as logistics; set GATEWAY__ROUTES_FILE to this file
+# (e.g. in the image: /etc/gateway/routes.toml, mounted from infra/gateways/).
+# See logistics.routes.toml for matching semantics (raw starts_with, order
+# independent, /internal paths always refused, upstream = NAME not URL).
+#
+# The subdomain split means /v1/orders *here* could safely mean OmniDeliv
+# orders. The services nonetheless serve prefixed paths, for two reasons the
+# host split does not cover:
+#
+#   1. Until this gateway is live there is one gateway, and an unprefixed
+#      POST /v1/orders resolves to order-intake, where it does not 404 — it
+#      succeeds and creates a real shipment.
+#   2. field-ops is a *platform* tier reachable from both gateways. Unprefixed,
+#      /v1/assignments would mean field-ops here and dispatch on the logistics
+#      host. The driver app already calls PUT /v1/assignments/:id/accept against
+#      dispatch; a shared or merged courier app would make that ambiguity a bug.
+#
+# The /v1/omnideliv prefix is redundant once this gateway is the only front
+# door and may be dropped then. The /v1/field-ops prefix is permanent.
+#
+# Anything not listed 404s here on purpose: LogisticOS shipments, dispatch,
+# payments etc. are not reachable through the OmniDeliv host.
+#
+# NOTE: the gateway's [services] config still requires every non-optional
+# *_URL to be set (identity_url, order_intake_url, ...); routes not listed here
+# simply never use them. Only omnideliv_url / field_ops_url are meaningful to
+# set for real on this gateway.
+
+[[routes]]
+prefix = "/v1/omnideliv"
+upstream = "omnideliv"
+
+# Platform tier, reachable from this gateway because the app talks to one host.
+[[routes]]
+prefix = "/v1/auth"
+upstream = "identity"
+
+[[routes]]
+prefix = "/v1/field-ops"
+upstream = "field_ops"

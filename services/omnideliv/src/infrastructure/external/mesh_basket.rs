@@ -14,13 +14,25 @@ use omnideliv_mesh::transition::ProposedLine;
 
 use crate::application::services::BasketService;
 use crate::domain::entities::{BasketConflict, BasketDelta, BasketLine, Vertical};
+use crate::infrastructure::messaging::{NoopOrderEvents, OrderEvents};
 
 pub struct BasketServiceAdapter {
     baskets: Arc<BasketService>,
+    events:  Arc<dyn OrderEvents>,
 }
 
 impl BasketServiceAdapter {
-    pub fn new(baskets: Arc<BasketService>) -> Self { Self { baskets } }
+    pub fn new(baskets: Arc<BasketService>) -> Self {
+        Self { baskets, events: Arc::new(NoopOrderEvents) }
+    }
+
+    /// Where `omnideliv.basket.proposed` is published. Without this the adapter
+    /// publishes nothing (a broker-less deployment, or a test).
+    #[must_use]
+    pub fn with_events(mut self, events: Arc<dyn OrderEvents>) -> Self {
+        self.events = events;
+        self
+    }
 }
 
 fn parse_vertical(s: &str) -> anyhow::Result<Vertical> {
@@ -100,6 +112,16 @@ impl MeshBasket for BasketServiceAdapter {
             .await?;
 
         Ok(())
+    }
+
+    async fn proposed(
+        &self,
+        tenant_id: Uuid,
+        basket_id: Uuid,
+        customer_id: Uuid,
+        needs_review: usize,
+    ) -> anyhow::Result<()> {
+        self.events.basket_proposed(tenant_id, basket_id, customer_id, needs_review).await
     }
 
     async fn lines_awaiting_review(&self, tenant_id: Uuid, basket_id: Uuid) -> anyhow::Result<usize> {

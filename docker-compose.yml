@@ -1480,11 +1480,6 @@ services:
       CLAUDE_API_KEY: ${ANTHROPIC_API_KEY:-}
       CLAUDE_MODEL: claude-opus-4-6
       CLAUDE_MAX_TOKENS: "8192"
-      # Slice-one placeholders: the mesh tool box is built once at startup, so
-      # these stand in for per-request tenant and delivery address.
-      DEFAULT_TENANT_ID: ${OMNIDELIV_DEFAULT_TENANT_ID:-00000000-0000-0000-0000-000000000001}
-      DEFAULT_LAT: "14.5995"
-      DEFAULT_LNG: "120.9842"
       # The origin printed into every table QR: the code encodes
       # `{TABLE_SCAN_BASE_URL}/t/{token}`. It MUST be the host that serves
       # `/t/:token`, which is the landing app.
