@@ -417,9 +417,9 @@ services:
     ports:
       - 8004:8004
     environment:
-      # Phase 0 rollout flag. Read once per process: flip on all seven services
-      # together (docs/runbooks/neighborhood-phase-0-rollout.md).
-      AUTH__ENFORCE_PARTNER_SCOPE: "false"
+      # Phase 0 partner scope. On since 2026-11-30; set AUTH__ENFORCE_PARTNER_SCOPE=false in the
+      # deploy env to roll back (all eight services; docs/runbooks/neighborhood-phase-0-rollout.md).
+      AUTH__ENFORCE_PARTNER_SCOPE: "${AUTH__ENFORCE_PARTNER_SCOPE:-true}"
       # Mapbox permanent (storable, separately priced) geocoding.
       MAPBOX__PERMANENT_GEOCODING: "false"
       # Promo codes at quote and booking. Unset, quotes simply carry no
@@ -502,9 +502,9 @@ services:
     ports:
       - 8005:8005
     environment:
-      # Phase 0 rollout flag. Read once per process: flip on all seven services
-      # together (docs/runbooks/neighborhood-phase-0-rollout.md).
-      AUTH__ENFORCE_PARTNER_SCOPE: "false"
+      # Phase 0 partner scope. On since 2026-11-30; set AUTH__ENFORCE_PARTNER_SCOPE=false in the
+      # deploy env to roll back (all eight services; docs/runbooks/neighborhood-phase-0-rollout.md).
+      AUTH__ENFORCE_PARTNER_SCOPE: "${AUTH__ENFORCE_PARTNER_SCOPE:-true}"
       # Writes `completed` assignments when work finishes. Turn on only once every dispatch replica runs >= 83045370.
       DISPATCH__CLOSE_ASSIGNMENTS: "false"
       APP__HOST: "0.0.0.0"
@@ -560,9 +560,9 @@ services:
     ports:
       - 8006:8006
     environment:
-      # Phase 0 rollout flag. Read once per process: flip on all seven services
-      # together (docs/runbooks/neighborhood-phase-0-rollout.md).
-      AUTH__ENFORCE_PARTNER_SCOPE: "false"
+      # Phase 0 partner scope. On since 2026-11-30; set AUTH__ENFORCE_PARTNER_SCOPE=false in the
+      # deploy env to roll back (all eight services; docs/runbooks/neighborhood-phase-0-rollout.md).
+      AUTH__ENFORCE_PARTNER_SCOPE: "${AUTH__ENFORCE_PARTNER_SCOPE:-true}"
       APP__HOST: "0.0.0.0"
       APP__PORT: "8006"
       APP__ENV: development
@@ -622,9 +622,9 @@ services:
     ports:
       - 8007:8007
     environment:
-      # Phase 0 rollout flag. Read once per process: flip on all seven services
-      # together (docs/runbooks/neighborhood-phase-0-rollout.md).
-      AUTH__ENFORCE_PARTNER_SCOPE: "false"
+      # Phase 0 partner scope. On since 2026-11-30; set AUTH__ENFORCE_PARTNER_SCOPE=false in the
+      # deploy env to roll back (all eight services; docs/runbooks/neighborhood-phase-0-rollout.md).
+      AUTH__ENFORCE_PARTNER_SCOPE: "${AUTH__ENFORCE_PARTNER_SCOPE:-true}"
       APP__HOST: "0.0.0.0"
       APP__PORT: "8007"
       APP__ENV: development
@@ -732,9 +732,9 @@ services:
     ports:
       - 8009:8009
     environment:
-      # Phase 0 rollout flag. Read once per process: flip on all seven services
-      # together (docs/runbooks/neighborhood-phase-0-rollout.md).
-      AUTH__ENFORCE_PARTNER_SCOPE: "false"
+      # Phase 0 partner scope. On since 2026-11-30; set AUTH__ENFORCE_PARTNER_SCOPE=false in the
+      # deploy env to roll back (all eight services; docs/runbooks/neighborhood-phase-0-rollout.md).
+      AUTH__ENFORCE_PARTNER_SCOPE: "${AUTH__ENFORCE_PARTNER_SCOPE:-true}"
       APP__HOST: "0.0.0.0"
       APP__PORT: "8009"
       APP__ENV: development
@@ -839,9 +839,9 @@ services:
     ports:
       - 8011:8011
     environment:
-      # Phase 0 rollout flag. Read once per process: flip together with the other partner-scoped
-      # services (docs/runbooks/neighborhood-phase-0-rollout.md).
-      AUTH__ENFORCE_PARTNER_SCOPE: "false"
+      # Phase 0 partner scope. On since 2026-11-30; set AUTH__ENFORCE_PARTNER_SCOPE=false in the
+      # deploy env to roll back (all eight services; docs/runbooks/neighborhood-phase-0-rollout.md).
+      AUTH__ENFORCE_PARTNER_SCOPE: "${AUTH__ENFORCE_PARTNER_SCOPE:-true}"
       APP__HOST: "0.0.0.0"
       APP__PORT: "8011"
       APP__ENV: development
@@ -914,9 +914,9 @@ services:
     ports:
       - 8012:8012
     environment:
-      # Phase 0 rollout flag. Read once per process: flip on all seven services
-      # together (docs/runbooks/neighborhood-phase-0-rollout.md).
-      AUTH__ENFORCE_PARTNER_SCOPE: "false"
+      # Phase 0 partner scope. On since 2026-11-30; set AUTH__ENFORCE_PARTNER_SCOPE=false in the
+      # deploy env to roll back (all eight services; docs/runbooks/neighborhood-phase-0-rollout.md).
+      AUTH__ENFORCE_PARTNER_SCOPE: "${AUTH__ENFORCE_PARTNER_SCOPE:-true}"
       APP__HOST: "0.0.0.0"
       APP__PORT: "8012"
       APP__ENV: development
@@ -1003,9 +1003,9 @@ services:
     ports:
       - 8013:8013
     environment:
-      # Phase 0 rollout flag. Read once per process: flip on all seven services
-      # together (docs/runbooks/neighborhood-phase-0-rollout.md).
-      AUTH__ENFORCE_PARTNER_SCOPE: "false"
+      # Phase 0 partner scope. On since 2026-11-30; set AUTH__ENFORCE_PARTNER_SCOPE=false in the
+      # deploy env to roll back (all eight services; docs/runbooks/neighborhood-phase-0-rollout.md).
+      AUTH__ENFORCE_PARTNER_SCOPE: "${AUTH__ENFORCE_PARTNER_SCOPE:-true}"
       APP__HOST: "0.0.0.0"
       APP__PORT: "8013"
       APP__ENV: development

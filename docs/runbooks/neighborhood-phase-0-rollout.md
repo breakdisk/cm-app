@@ -15,6 +15,23 @@ Each service logs its effective value once at startup (`partner_scope_enforced`,
 
 Every step needs the owner's go-ahead. Do them in order and do not skip ahead.
 
+`AUTH__ENFORCE_PARTNER_SCOPE` is now `"${AUTH__ENFORCE_PARTNER_SCOPE:-true}"` in
+`docker-compose.yml`: on unless the deploy env sets it to `false`. The other two
+flags are still literal `false`. Dokploy regenerates the compose file from git on
+every deploy, so a flag edited only on the VPS reverts at the next deploy.
+
+## Progress (production)
+
+| Step | Done | Notes |
+|---|---|---|
+| 1 | 2026-11-24 | All images deployed, flags false |
+| 2 | 2026-11-24 | `inserted=37`, all ATLAS CARGO USA |
+| 3 | 2026-11-30 11:38 UTC | `inserted=3`, `unmatched_users=0`; the step 5(a) query returns 0 |
+| 4 | not done | `--riders` has not been run, so no rider holds a `pid` |
+| 5 | skipped by the owner | Development environment. Check (a) was clean; the log window was only about 30 minutes |
+| 6 | 2026-11-30 12:09 UTC | All eight recreated together, with images unchanged. Seven log `partner_scope_enforced: true`; pod reads the flag but logs its mode only from PR #181 |
+| 7–9 | not done | |
+
 ## Steps
 
 1. **Deploy all images with all three flags `false`.** Nothing changes for users.
@@ -162,8 +179,12 @@ Every step needs the owner's go-ahead. Do them in order and do not skip ahead.
 
 ## Rolling back enforcement
 
-Set `AUTH__ENFORCE_PARTNER_SCOPE=false` on all eight services and restart them
-together. Tokens that already carry `pid` stay scoped; that is intended.
+Set `AUTH__ENFORCE_PARTNER_SCOPE=false` in the Dokploy environment for the compose
+app and redeploy, or, for an immediate rollback, edit the eight values on the VPS
+and run `docker compose up -d --no-deps` with the eight service names. The VPS
+edit lasts only until the next Dokploy deploy, so set the env as well. Never
+`git reset` that checkout: it deletes the API route (Traefik labels live only on
+disk). Tokens that already carry `pid` stay scoped; that is intended.
 
 ## What enforcement does not close
 
