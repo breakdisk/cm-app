@@ -2760,6 +2760,7 @@ dependencies = [
  "sqlx",
  "thiserror 1.0.69",
  "tokio",
+ "toml",
  "tonic",
  "tower-http 0.5.2",
  "tracing",
