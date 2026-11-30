@@ -17,6 +17,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use logisticos_events::topics;
+use uuid::Uuid;
 
 use crate::domain::entities::Order;
 
@@ -38,6 +39,22 @@ pub trait OrderEvents: Send + Sync {
     /// Payments confirmed the customer's refund. The amount is on
     /// `order.refunded_cents`.
     async fn order_refunded(&self, order: &Order) -> anyhow::Result<()>;
+    /// A mesh run finished proposing a basket. `needs_review` is how many lines
+    /// still await the customer's decision. Keyed by basket.
+    async fn basket_proposed(
+        &self, tenant_id: Uuid, basket_id: Uuid, customer_id: Uuid, needs_review: usize,
+    ) -> anyhow::Result<()>;
+    /// A courier collected a vendor's leg and the vendor ledger was credited.
+    /// `payout_cents` is the net credit (goods less commission). Keyed by vendor.
+    async fn vendor_leg_picked_up(
+        &self, tenant_id: Uuid, order_id: Uuid, vendor_id: Uuid, payout_cents: i64,
+    ) -> anyhow::Result<()>;
+    /// The vendor's ledger for `period` (ISO week, e.g. `2026-W32`) accrued
+    /// `amount_cents` -- the delta, not the running balance, so a consumer can
+    /// sum events. Keyed by vendor.
+    async fn vendor_payout_accrued(
+        &self, tenant_id: Uuid, vendor_id: Uuid, period: &str, amount_cents: i64,
+    ) -> anyhow::Result<()>;
 }
 
 pub struct KafkaOrderEvents {
@@ -87,6 +104,39 @@ impl KafkaOrderEvents {
             .publish_raw(topic, &order.id.to_string(), &serde_json::to_string(&payload)?)
             .await
     }
+
+    async fn emit_keyed(&self, topic: &str, key: Uuid, payload: serde_json::Value) -> anyhow::Result<()> {
+        self.producer
+            .publish_raw(topic, &key.to_string(), &serde_json::to_string(&payload)?)
+            .await
+    }
+
+    pub(crate) fn basket_proposed_payload(
+        tenant_id: Uuid, basket_id: Uuid, customer_id: Uuid, needs_review: usize,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "tenant_id": tenant_id, "basket_id": basket_id,
+            "customer_id": customer_id, "needs_review": needs_review,
+        })
+    }
+
+    pub(crate) fn vendor_leg_picked_up_payload(
+        tenant_id: Uuid, order_id: Uuid, vendor_id: Uuid, payout_cents: i64,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "tenant_id": tenant_id, "order_id": order_id,
+            "vendor_id": vendor_id, "payout_cents": payout_cents,
+        })
+    }
+
+    pub(crate) fn vendor_payout_accrued_payload(
+        tenant_id: Uuid, vendor_id: Uuid, period: &str, amount_cents: i64,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "tenant_id": tenant_id, "vendor_id": vendor_id,
+            "period": period, "amount_cents": amount_cents,
+        })
+    }
 }
 
 #[async_trait]
@@ -113,6 +163,28 @@ impl OrderEvents for KafkaOrderEvents {
         self.emit_payload(topics::OMNIDELIV_ORDER_REFUNDED, order,
                           Self::ending_payload(order, order.failure_reason.as_deref())).await
     }
+
+    async fn basket_proposed(
+        &self, tenant_id: Uuid, basket_id: Uuid, customer_id: Uuid, needs_review: usize,
+    ) -> anyhow::Result<()> {
+        self.emit_keyed(topics::OMNIDELIV_BASKET_PROPOSED, basket_id,
+            Self::basket_proposed_payload(tenant_id, basket_id, customer_id, needs_review)).await
+    }
+
+    async fn vendor_leg_picked_up(
+        &self, tenant_id: Uuid, order_id: Uuid, vendor_id: Uuid, payout_cents: i64,
+    ) -> anyhow::Result<()> {
+        // Vendor-keyed (ADR-0017): one vendor's events stay ordered.
+        self.emit_keyed(topics::OMNIDELIV_VENDOR_LEG_PICKED_UP, vendor_id,
+            Self::vendor_leg_picked_up_payload(tenant_id, order_id, vendor_id, payout_cents)).await
+    }
+
+    async fn vendor_payout_accrued(
+        &self, tenant_id: Uuid, vendor_id: Uuid, period: &str, amount_cents: i64,
+    ) -> anyhow::Result<()> {
+        self.emit_keyed(topics::OMNIDELIV_VENDOR_PAYOUT_ACCRUED, vendor_id,
+            Self::vendor_payout_accrued_payload(tenant_id, vendor_id, period, amount_cents)).await
+    }
 }
 
 /// Used when the broker is unreachable at startup. Orders still place and
@@ -127,6 +199,9 @@ impl OrderEvents for NoopOrderEvents {
     async fn order_cancelled(&self, _: &Order, _: &str) -> anyhow::Result<()> { Ok(()) }
     async fn order_failed(&self, _: &Order) -> anyhow::Result<()> { Ok(()) }
     async fn order_refunded(&self, _: &Order) -> anyhow::Result<()> { Ok(()) }
+    async fn basket_proposed(&self, _: Uuid, _: Uuid, _: Uuid, _: usize) -> anyhow::Result<()> { Ok(()) }
+    async fn vendor_leg_picked_up(&self, _: Uuid, _: Uuid, _: Uuid, _: i64) -> anyhow::Result<()> { Ok(()) }
+    async fn vendor_payout_accrued(&self, _: Uuid, _: Uuid, _: &str, _: i64) -> anyhow::Result<()> { Ok(()) }
 }
 
 #[cfg(test)]
@@ -171,6 +246,20 @@ mod tests {
 
         let unknown = KafkaOrderEvents::ending_payload(&order(), None);
         assert!(unknown["reason"].is_null() && unknown["refunded_cents"].is_null());
+    }
+
+    #[test]
+    fn the_new_payloads_carry_the_documented_fields() {
+        let (t, a, b) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let p = KafkaOrderEvents::basket_proposed_payload(t, a, b, 2);
+        assert_eq!((p["basket_id"].clone(), p["customer_id"].clone(), p["needs_review"].clone()),
+                   (serde_json::json!(a), serde_json::json!(b), serde_json::json!(2)));
+        let p = KafkaOrderEvents::vendor_leg_picked_up_payload(t, a, b, 31_000);
+        assert_eq!((p["order_id"].clone(), p["vendor_id"].clone(), p["payout_cents"].clone()),
+                   (serde_json::json!(a), serde_json::json!(b), serde_json::json!(31_000)));
+        let p = KafkaOrderEvents::vendor_payout_accrued_payload(t, b, "2026-W48", 31_000);
+        assert_eq!((p["period"].clone(), p["amount_cents"].clone()),
+                   (serde_json::json!("2026-W48"), serde_json::json!(31_000)));
     }
 
     #[test]

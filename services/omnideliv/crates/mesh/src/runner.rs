@@ -413,6 +413,17 @@ impl MeshRunner {
             .await
             .unwrap_or(0);
 
+        // The single point a proposal is complete: once per run, whatever the
+        // number of specialists or deltas. Failure is logged, never surfaced --
+        // the customer's basket is already saved.
+        if let Err(e) = self
+            .basket
+            .proposed(tenant_id.inner(), basket_id, customer_id, needs_review)
+            .await
+        {
+            tracing::error!(err = %e, %basket_id, "basket.proposed publish failed");
+        }
+
         let _ = events.send(MeshEvent::Completed { basket_id, needs_review }).await;
     }
 
@@ -609,6 +620,7 @@ mod tests {
         sessions:  Mutex<Vec<Uuid>>,
         writes:    Mutex<Vec<(Uuid, usize)>>,
         conflicts: Mutex<Vec<crate::conflict::Conflict>>,
+        proposed:  Mutex<Vec<(Uuid, Uuid, usize)>>,
     }
 
     #[async_trait::async_trait]
@@ -632,6 +644,11 @@ mod tests {
             Ok(())
         }
         async fn lines_awaiting_review(&self, _: Uuid, _: Uuid) -> anyhow::Result<usize> { Ok(0) }
+        async fn proposed(&self, _: Uuid, basket_id: Uuid, customer_id: Uuid, n: usize)
+            -> anyhow::Result<()> {
+            self.proposed.lock().unwrap().push((basket_id, customer_id, n));
+            Ok(())
+        }
     }
 
     fn collect(rx: &mut mpsc::Receiver<MeshEvent>) -> Vec<MeshEvent> {
@@ -977,6 +994,49 @@ mod tests {
                 "and it must be the run's own parent session, not an invented uuid");
     }
 
+    /// One proposal, one event: the hook fires once per completed run with the
+    /// customer it was for, and not at all for a run that fails before a basket.
+    #[tokio::test]
+    async fn a_completed_run_reports_the_proposal_once() {
+        let (tx, _rx) = mpsc::channel(64);
+        let basket = Arc::new(RecordingBasket::default());
+        let customer = Uuid::new_v4();
+        let runner = MeshRunner::new(
+            Arc::new(StubClaude::new(vec![
+                StubClaude::tool_call("t1", "decompose_intent", serde_json::json!({
+                    "sub_intents": [{"vertical": "grocery", "raw_text": "milk", "constraints": {}}]
+                })),
+                StubClaude::text("split"),
+                StubClaude::tool_call("t2", "propose_lines", serde_json::json!({ "lines": [] })),
+                StubClaude::text("done"),
+                StubClaude::tool_call("t3", "plan_route", serde_json::json!({
+                    "vendor_order": [], "flat_fee_cents": 4900, "total_minutes": 30
+                })),
+                StubClaude::text("planned"),
+            ])),
+            Arc::new(InMemoryStore::default()),
+            basket.clone(),
+            Arc::new(NoopCatalog),
+            MeshConfig::default(),
+        );
+        runner.run(TenantId::from_uuid(Uuid::new_v4()), customer, "milk".into(), 14.5995, 120.9842, tx).await;
+
+        let created = basket.created.lock().unwrap().clone();
+        assert_eq!(basket.proposed.lock().unwrap().as_slice(), &[(created[0], customer, 0)]);
+
+        let (tx, _rx) = mpsc::channel(64);
+        let failing = Arc::new(RecordingBasket::default());
+        let runner = MeshRunner::new(
+            Arc::new(StubClaude::new(vec![StubClaude::text("nothing")])),
+            Arc::new(InMemoryStore::default()),
+            failing.clone(),
+            Arc::new(NoopCatalog),
+            MeshConfig::default(),
+        );
+        runner.run(TenantId::from_uuid(Uuid::new_v4()), customer, "???".into(), 14.5995, 120.9842, tx).await;
+        assert!(failing.proposed.lock().unwrap().is_empty(), "no proposal, no event");
+    }
+
     #[tokio::test]
     async fn a_run_emits_the_screen_b_event_sequence() {
         let (tx, mut rx) = mpsc::channel(64);
@@ -1190,6 +1250,7 @@ mod per_run_tool_box {
         async fn write_delta(&self, _: Uuid, _: Uuid, _: Uuid, _: &str, _: &str,
                              _: Vec<ProposedLine>) -> anyhow::Result<()> { Ok(()) }
         async fn lines_awaiting_review(&self, _: Uuid, _: Uuid) -> anyhow::Result<usize> { Ok(0) }
+        async fn proposed(&self, _: Uuid, _: Uuid, _: Uuid, _: usize) -> anyhow::Result<()> { Ok(()) }
         async fn record_conflicts(&self, _: Uuid, _: Uuid, _: &[crate::conflict::Conflict])
             -> anyhow::Result<()> { Ok(()) }
     }

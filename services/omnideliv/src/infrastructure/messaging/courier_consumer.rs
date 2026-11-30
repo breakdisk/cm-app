@@ -382,7 +382,23 @@ impl CourierMilestoneHandler {
                 // the order stays in Collecting and the event will be retried.
                 // Advancing first would leave a delivered order whose vendor was
                 // never paid, which no later replay would fix.
-                self.credit_vendor(tenant_id, vendor_id, goods, commission, order_id, leg_id).await?;
+                let (period, payout_cents) =
+                    self.credit_vendor(tenant_id, vendor_id, goods, commission, order_id, leg_id).await?;
+
+                // Only reachable on a first collection: a replay returned at the
+                // `PickedUp` guard above, so neither event can double-publish.
+                // Publish failures are logged, never propagated: the vendor is
+                // already credited and the order must still advance.
+                if let Err(e) = self.events
+                    .vendor_leg_picked_up(tenant_id, order_id, vendor_id, payout_cents).await
+                {
+                    tracing::error!(err = %e, %order_id, %vendor_id, "vendor.leg.picked_up publish failed");
+                }
+                if let Err(e) = self.events
+                    .vendor_payout_accrued(tenant_id, vendor_id, &period, payout_cents).await
+                {
+                    tracing::error!(err = %e, %order_id, %vendor_id, "vendor.payout.accrued publish failed");
+                }
 
                 self.append(tenant_id, order_id, event_type::LEG_PICKED_UP,
                             device_timestamp, Some(courier_id),
@@ -430,15 +446,17 @@ impl CourierMilestoneHandler {
         commission_cents: i64,
         order_id: Uuid,
         leg_id: Uuid,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<(String, i64)> {
         let period = current_period();
         let mut ledger = match self.ledgers.find_open(tenant_id, vendor_id, &period).await? {
             Some(l) => l,
-            None => VendorLedger::open(tenant_id, vendor_id, period),
+            None => VendorLedger::open(tenant_id, vendor_id, period.clone()),
         };
 
         ledger.credit_leg(goods_cents, commission_cents, order_id, leg_id);
-        self.ledgers.save(&ledger).await
+        self.ledgers.save(&ledger).await?;
+        // The net accrued by this leg: what both lifecycle events report.
+        Ok((period, goods_cents - commission_cents))
     }
 
     /// Telemetry is best-effort: losing a timeline entry is bad, but refusing a
@@ -743,11 +761,14 @@ mod capture_on_acceptance {
         async fn order_cancelled(&self, _o: &Order, _r: &str) -> anyhow::Result<()> { Ok(()) }
         async fn order_failed(&self, _o: &Order) -> anyhow::Result<()> { Ok(()) }
         async fn order_refunded(&self, _o: &Order) -> anyhow::Result<()> { Ok(()) }
+        async fn basket_proposed(&self, _: Uuid, _: Uuid, _: Uuid, _: usize) -> anyhow::Result<()> { Ok(()) }
+        async fn vendor_leg_picked_up(&self, _: Uuid, _: Uuid, _: Uuid, _: i64) -> anyhow::Result<()> { Ok(()) }
+        async fn vendor_payout_accrued(&self, _: Uuid, _: Uuid, _: &str, _: i64) -> anyhow::Result<()> { Ok(()) }
     }
 
     /// Records which ending events were published, by name.
     #[derive(Default)]
-    struct RecEvents(Mutex<Vec<&'static str>>);
+    struct RecEvents(Mutex<Vec<&'static str>>, Mutex<Vec<(&'static str, Uuid, i64)>>);
     #[async_trait::async_trait]
     impl crate::infrastructure::messaging::OrderEvents for RecEvents {
         async fn order_placed(&self, _o: &Order) -> anyhow::Result<()> { Ok(()) }
@@ -760,6 +781,14 @@ mod capture_on_acceptance {
         }
         async fn order_refunded(&self, _o: &Order) -> anyhow::Result<()> {
             self.0.lock().unwrap().push("refunded"); Ok(())
+        }
+        async fn basket_proposed(&self, _: Uuid, _: Uuid, _: Uuid, _: usize) -> anyhow::Result<()> { Ok(()) }
+        async fn vendor_leg_picked_up(&self, _: Uuid, _: Uuid, v: Uuid, p: i64) -> anyhow::Result<()> {
+            self.1.lock().unwrap().push(("leg_picked_up", v, p)); Ok(())
+        }
+        async fn vendor_payout_accrued(&self, _: Uuid, v: Uuid, period: &str, a: i64) -> anyhow::Result<()> {
+            assert!(period.contains("-W"), "period is an ISO week, got {period}");
+            self.1.lock().unwrap().push(("payout_accrued", v, a)); Ok(())
         }
     }
 
@@ -924,6 +953,37 @@ mod capture_on_acceptance {
         assert_eq!(
             saved.legs[0].status, LegStatus::Rejected,
             "the leg status must not be overwritten by a stray collection event",
+        );
+    }
+
+    /// A first collection publishes both vendor events once, vendor-keyed data
+    /// carrying the net payout; Kafka's redelivery publishes nothing more.
+    #[tokio::test]
+    async fn a_collection_publishes_the_vendor_events_once_and_not_on_replay() {
+        let vendor_id = Uuid::new_v4();
+        let leg = VendorLeg::settle(TENANT, vendor_id, 34_000, 1_500); // 5_100 commission
+        let order = Order::place(
+            TENANT, Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4(),
+            vec![leg], 7_900, 4_000, 5_800, 14.5995, 120.9842,
+        );
+        let order_id = order.id;
+        let orders = Arc::new(Orders(Mutex::new(vec![order])));
+        let events = Arc::new(RecEvents::default());
+        let h = CourierMilestoneHandler::new(
+            orders.clone(), Arc::new(NoopLedgers), Arc::new(NoopTelemetry),
+            events.clone(), Arc::new(Payments::default()),
+        );
+        let collected = || CourierEvent::Collected {
+            tenant_id: TENANT, product: "omnideliv".into(), external_ref: order_id,
+            courier_id: Uuid::new_v4(), vendor_id, device_timestamp: None,
+        };
+
+        h.handle(collected()).await.unwrap();
+        h.handle(collected()).await.unwrap();
+
+        assert_eq!(
+            events.1.lock().unwrap().as_slice(),
+            &[("leg_picked_up", vendor_id, 28_900), ("payout_accrued", vendor_id, 28_900)],
         );
     }
 
