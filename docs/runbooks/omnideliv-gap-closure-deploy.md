@@ -121,7 +121,7 @@ there.
 Ships after the rollout above. omnideliv and engagement may be deployed in either
 order. An old engagement ignores the new event fields, and an old omnideliv
 publishes messages the new engagement drops because they carry no phone. The
-topic `omnideliv.vendor.leg.received` already exists; confirm it with
+topic `omnideliv.vendor.leg.received` is in `scripts/create-kafka-topics.sh`; check it with
 `scripts/check-kafka-partitions.sh` before restarting engagement.
 
 Nothing is texted until a store has a **verified** phone, and every store starts
