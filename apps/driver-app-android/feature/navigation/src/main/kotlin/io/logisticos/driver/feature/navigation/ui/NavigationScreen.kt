@@ -44,11 +44,12 @@ import java.util.Locale
 private val MapMinHeight = 140.dp
 
 /**
- * Turn card (~120) + tiles (~90) + gaps (24) + a ~100 dp map: below this the
+ * Turn card (~110) + tiles (~90) + gaps (24) + a ~96 dp map: below this the
  * weighted map would be a sliver, so scroll with a [MapMinHeight] map instead.
- * 360×640 (~372 dp of room) stays on the weighted layout with a ~138 dp map.
+ * A 360×640 phone has ~324 dp here (status bar, header, button, tab bar and the
+ * system nav bar under it), and stays weighted with the tiles in view.
  */
-private val CompactNavHeight = 340.dp
+private val CompactNavHeight = 320.dp
 
 /**
  * Navigation to a stop (driver design): header, a turn card, the live map in a
