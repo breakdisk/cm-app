@@ -17,6 +17,7 @@ fn entry_kind(s: &str) -> anyhow::Result<EntryKind> {
         "commission_debit" => EntryKind::CommissionDebit,
         "adjustment"       => EntryKind::Adjustment,
         "payout"           => EntryKind::Payout,
+        "cash_held"        => EntryKind::CashHeld,
         other => anyhow::bail!("unknown ledger entry kind in database: {other}"),
     })
 }
@@ -170,6 +171,28 @@ impl VendorLedgerRepository for PgVendorLedgerRepository {
 
         tx.commit().await?;
         Ok(())
+    }
+
+    async fn leg_credited(&self, tenant_id: Uuid, leg_id: Uuid) -> anyhow::Result<bool> {
+        // Joined to the ledger for the tenant: entries carry no tenant_id of
+        // their own, and a leg id alone must never answer for another tenant.
+        let row = sqlx::query(
+            r#"
+            SELECT EXISTS (
+                SELECT 1
+                  FROM omnideliv.vendor_ledger_entries e
+                  JOIN omnideliv.vendor_ledgers l ON l.id = e.ledger_id
+                 WHERE l.tenant_id = $1
+                   AND e.leg_id    = $2
+                   AND e.kind      = 'goods_credit'
+            ) AS credited
+            "#,
+        )
+        .bind(tenant_id)
+        .bind(leg_id)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(row.get("credited"))
     }
 }
 

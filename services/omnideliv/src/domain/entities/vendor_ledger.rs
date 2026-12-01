@@ -34,6 +34,10 @@ pub enum EntryKind {
     CommissionDebit,
     Adjustment,
     Payout,
+    /// Cash the store took from the customer itself — a dine-in table that paid
+    /// cash. Negative: the platform never held that money, so it must not owe
+    /// it back. See `VendorLedger::credit_leg_cash_held`.
+    CashHeld,
 }
 
 impl EntryKind {
@@ -43,6 +47,7 @@ impl EntryKind {
             EntryKind::CommissionDebit => "commission_debit",
             EntryKind::Adjustment      => "adjustment",
             EntryKind::Payout          => "payout",
+            EntryKind::CashHeld        => "cash_held",
         }
     }
 }
@@ -120,6 +125,23 @@ impl VendorLedger {
     pub fn credit_leg(&mut self, goods_cents: i64, commission_cents: i64, order_id: Uuid, leg_id: Uuid) {
         self.append(EntryKind::GoodsCredit, goods_cents, Some(order_id), Some(leg_id), None);
         self.append(EntryKind::CommissionDebit, -commission_cents, Some(order_id), Some(leg_id), None);
+    }
+
+    /// Credit a leg whose customer paid the store directly, in cash.
+    ///
+    /// The gross goods and the commission are recorded exactly as for a
+    /// courier-collected leg, so the two kinds of leg read the same on the
+    /// vendor's statement. A third entry then takes the goods back out, because
+    /// the store already has that cash in its till. What is left is the
+    /// commission, negative: the store owes it to the platform.
+    ///
+    /// Crediting the goods alone (the courier-path shape) would have the
+    /// platform pay the store a second time for food it was already paid for.
+    pub fn credit_leg_cash_held(
+        &mut self, goods_cents: i64, commission_cents: i64, order_id: Uuid, leg_id: Uuid,
+    ) {
+        self.credit_leg(goods_cents, commission_cents, order_id, leg_id);
+        self.append(EntryKind::CashHeld, -goods_cents, Some(order_id), Some(leg_id), None);
     }
 
     pub fn record_payout(&mut self, amount_cents: i64, batch: Option<String>) {
@@ -249,5 +271,14 @@ mod tests {
         l.credit_leg(leg.goods_subtotal_cents, leg.commission_cents, Uuid::new_v4(), leg.id);
 
         assert_eq!(l.balance_cents, leg.payout_cents);
+    }
+
+    #[test]
+    fn a_cash_leg_leaves_the_store_owing_only_the_commission() {
+        let mut l = ledger();
+        l.credit_leg_cash_held(34_000, 5_100, Uuid::new_v4(), Uuid::new_v4());
+        assert_eq!(l.balance_cents, -5_100, "the store holds the goods cash and owes commission");
+        assert_eq!(l.entries.len(), 3, "gross, commission and cash held stay visible separately");
+        assert_eq!(l.recomputed_balance_cents(), l.balance_cents);
     }
 }

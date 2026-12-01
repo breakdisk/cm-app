@@ -20,7 +20,7 @@ use chrono::{DateTime, Utc};
 
 use crate::domain::entities::{
     Availability, Basket, BasketConflict, CatalogItem, CatalogSource, LedgerStatus, LegStatus,
-    Order, Table, TableSession, TableStatus, TelemetryEvent, Vendor, VendorLedger, Venue,
+    Order, PaymentStatus, Table, TableSession, TableStatus, TelemetryEvent, Vendor, VendorLedger, Venue,
     Vertical,
 };
 
@@ -354,6 +354,39 @@ pub trait OrderRepository: Send + Sync {
     /// opinion about refunds need not implement it.
     async fn find_refund_outstanding(&self) -> anyhow::Result<Vec<Order>> {
         Ok(Vec::new())
+    }
+
+    /// Dine-in orders that still have table money to settle: an online hold
+    /// not yet captured or voided, or a served leg not yet credited to its
+    /// store. `(tenant_id, order_id)` pairs; the caller loads each in full.
+    ///
+    /// Across all tenants, because it feeds a sweep. Defaulted to empty so a
+    /// test double with no opinion about tables need not implement it.
+    async fn find_dine_in_unsettled(&self) -> anyhow::Result<Vec<(Uuid, Uuid)>> {
+        Ok(Vec::new())
+    }
+
+    /// Records the outcome of a dine-in order's authorization hold, and
+    /// cancels the order with it when `cancel` is set (every stall refused).
+    ///
+    /// A dedicated column write, never `save`: `save` rewrites every leg's
+    /// status from the copy it was given, and a gateway call sits between the
+    /// load and this write. A tablet that moved a leg during that call would
+    /// have its move silently reverted.
+    ///
+    /// Guarded on the hold still being `authorized`, so a second settler that
+    /// lost the race changes nothing. Returns whether this call made the change.
+    ///
+    /// Defaulted to an error so a test double that forgets it fails loudly
+    /// rather than pretending money moved.
+    async fn settle_table_payment(
+        &self,
+        _tenant_id: Uuid,
+        _order_id:  Uuid,
+        _to:        PaymentStatus,
+        _cancel:    bool,
+    ) -> anyhow::Result<bool> {
+        anyhow::bail!("settle_table_payment is not implemented by this repository")
     }
 
     /// A customer's own orders, newest first.
@@ -719,6 +752,14 @@ pub trait VendorLedgerRepository: Send + Sync {
     /// ever inserted — an update would break the append-only guarantee the
     /// whole shape exists for.
     async fn save(&self, ledger: &VendorLedger) -> anyhow::Result<()>;
+
+    /// Whether this leg has already been credited, in any period.
+    ///
+    /// The guard that makes crediting a served table leg safe to retry. It
+    /// looks across every period, not just the open one: a leg served late on
+    /// Sunday and retried on Monday lands in a different week, and checking
+    /// only the current ledger would credit it twice.
+    async fn leg_credited(&self, tenant_id: Uuid, leg_id: Uuid) -> anyhow::Result<bool>;
 }
 
 #[async_trait]

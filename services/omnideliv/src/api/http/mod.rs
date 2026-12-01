@@ -69,6 +69,9 @@ pub struct AppState {
     pub scan_limiter:        Arc<scan_limit::ScanLimiter>,
     /// TXT lookups for vendor-domain ownership proofs. A trait so tests need no DNS.
     pub domain_lookup:       Arc<dyn crate::application::services::domain_verification::DomainTxtLookup>,
+    /// Takes a table's payment and credits its stores. Called after a vendor
+    /// action as a fast path; the sweep in `bootstrap` is the backstop.
+    pub table_settlement:    Arc<crate::application::services::TableSettlementService>,
 }
 
 pub fn router(state: Arc<AppState>) -> Router {

@@ -199,6 +199,56 @@ impl OrderRepository for PgOrderRepository {
         Ok(out)
     }
 
+    async fn find_dine_in_unsettled(&self) -> anyhow::Result<Vec<(Uuid, Uuid)>> {
+        // `fulfilment = 'dine_in'` is load-bearing: the delivery path settles
+        // through courier events, and a delivery leg at `served` cannot exist.
+        let rows = sqlx::query(
+            r#"
+            SELECT o.tenant_id, o.id
+              FROM omnideliv.orders o
+             WHERE o.fulfilment = 'dine_in'
+               AND o.status NOT IN ('cancelled', 'failed')
+               AND (
+                    (o.payment_method = 'online' AND o.payment_status = 'authorized')
+                 OR EXISTS (SELECT 1 FROM omnideliv.order_vendor_legs l
+                             WHERE l.order_id = o.id AND l.status = 'served')
+               )
+             ORDER BY o.placed_at ASC
+             LIMIT 500
+            "#,
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.iter().map(|r| (r.get("tenant_id"), r.get("id"))).collect())
+    }
+
+    async fn settle_table_payment(
+        &self,
+        tenant_id: Uuid,
+        order_id:  Uuid,
+        to:        PaymentStatus,
+        cancel:    bool,
+    ) -> anyhow::Result<bool> {
+        let r = sqlx::query(
+            r#"
+            UPDATE omnideliv.orders
+               SET payment_status = $3,
+                   status         = CASE WHEN $4 THEN 'cancelled' ELSE status END
+             WHERE id             = $1
+               AND tenant_id      = $2
+               AND fulfilment     = 'dine_in'
+               AND payment_status = 'authorized'
+            "#,
+        )
+        .bind(order_id)
+        .bind(tenant_id)
+        .bind(to.as_str())
+        .bind(cancel)
+        .execute(&self.pool)
+        .await?;
+        Ok(r.rows_affected() == 1)
+    }
+
     async fn list_summaries_for_customer(
         &self,
         tenant_id:   Uuid,

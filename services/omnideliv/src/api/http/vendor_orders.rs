@@ -168,6 +168,22 @@ async fn act(
                     "vendor leg event not published — the queue is still correct");
             }
 
+            // Table money. Accept/reject can complete the acceptance barrier
+            // (capture or void); serve credits the store. Spawned so a slow
+            // gateway never holds up a tablet, and best-effort because the
+            // settlement sweep retries anything this drops. A delivery order
+            // returns from `settle` at once.
+            if matches!(to, LegStatus::Accepted | LegStatus::Rejected | LegStatus::Served) {
+                let settlement = st.table_settlement.clone();
+                let tenant_id = claims.tenant_id;
+                tokio::spawn(async move {
+                    if let Err(e) = settlement.settle(tenant_id, order_id).await {
+                        tracing::warn!(err = %e, %order_id,
+                            "table settlement after a vendor action failed — the sweep retries");
+                    }
+                });
+            }
+
             TransitionResponse { leg_id, status: to.as_str().to_owned(), changed: true }
         }
 
