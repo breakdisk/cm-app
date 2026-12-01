@@ -24,6 +24,15 @@ use crate::domain::entities::{
     Vertical,
 };
 
+/// A dine-in order with table money still to settle — see
+/// `OrderRepository::find_dine_in_unsettled`. `placed_at` is the page cursor.
+#[derive(Debug, Clone, Copy)]
+pub struct UnsettledTable {
+    pub tenant_id: Uuid,
+    pub order_id:  Uuid,
+    pub placed_at: DateTime<Utc>,
+}
+
 /// One period's headline figures, without its entries.
 ///
 /// A payout has three distinct meanings and the console had been showing one
@@ -356,13 +365,22 @@ pub trait OrderRepository: Send + Sync {
         Ok(Vec::new())
     }
 
-    /// Dine-in orders that still have table money to settle: an online hold
-    /// not yet captured or voided, or a served leg not yet credited to its
-    /// store. `(tenant_id, order_id)` pairs; the caller loads each in full.
+    /// One page of dine-in orders that still have table money to settle: an
+    /// online hold not yet captured or voided, or a served leg not yet credited
+    /// to its store. Oldest first, strictly after `after` (`placed_at`, `id`).
+    ///
+    /// Paged rather than capped, because some of these cannot progress without
+    /// a person (a stall that never answers, a foodcourt waiting on partial
+    /// capture). A fixed oldest-first LIMIT would let enough of those starve
+    /// every newer table of settlement.
     ///
     /// Across all tenants, because it feeds a sweep. Defaulted to empty so a
     /// test double with no opinion about tables need not implement it.
-    async fn find_dine_in_unsettled(&self) -> anyhow::Result<Vec<(Uuid, Uuid)>> {
+    async fn find_dine_in_unsettled(
+        &self,
+        _after: Option<(DateTime<Utc>, Uuid)>,
+        _limit: i64,
+    ) -> anyhow::Result<Vec<UnsettledTable>> {
         Ok(Vec::new())
     }
 
@@ -748,9 +766,13 @@ pub trait VendorLedgerRepository: Send + Sync {
     /// every period to display three totals would be a scan per card render.
     async fn list_recent(&self, tenant_id: Uuid, vendor_id: Uuid, limit: i64)
         -> anyhow::Result<Vec<LedgerPeriod>>;
-    /// Persists the ledger and any entries not yet written. Entries are only
-    /// ever inserted — an update would break the append-only guarantee the
-    /// whole shape exists for.
+    /// Persists any entries not yet written, creating the ledger row for a new
+    /// period. Entries are only ever inserted — an update would break the
+    /// append-only guarantee the whole shape exists for.
+    ///
+    /// The stored balance is recomputed from the entries under a row lock, never
+    /// copied from `ledger.balance_cents`, so two concurrent credits both land.
+    /// The status of an existing ledger is not written from here.
     async fn save(&self, ledger: &VendorLedger) -> anyhow::Result<()>;
 
     /// Whether this leg has already been credited, in any period.

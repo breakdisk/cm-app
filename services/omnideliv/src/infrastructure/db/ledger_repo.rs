@@ -121,33 +121,47 @@ impl VendorLedgerRepository for PgVendorLedgerRepository {
     }
 
     async fn save(&self, l: &VendorLedger) -> anyhow::Result<()> {
+        // The balance is never taken from the caller's copy. It used to be,
+        // behind a `version < EXCLUDED.version` guard, and that guard lost
+        // money: two writers that loaded the same ledger and appended
+        // different numbers of entries (a cash table appends three, a courier
+        // collection two) both passed it in turn, and the larger version's
+        // stale balance overwrote the other's while both sets of entries
+        // persisted. Now the row is locked, the entries go in, and the balance
+        // is recomputed from every entry, so concurrent credits both land.
         let mut tx = self.pool.begin().await?;
 
-        // Version-gated like the basket: two concurrent collections crediting
-        // the same vendor must not lose an entry to a last-write-wins race.
-        let result = sqlx::query(
+        // Creates the row for a new period. An existing row is left exactly as
+        // it is: status in particular is never written from a caller's copy,
+        // which could be stale. A status change needs its own guarded method.
+        sqlx::query(
             r#"
             INSERT INTO omnideliv.vendor_ledgers (
                 id, tenant_id, vendor_id, period, status, balance_cents, version,
                 created_at, updated_at
-            ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
-            ON CONFLICT (id) DO UPDATE SET
-                status        = EXCLUDED.status,
-                balance_cents = EXCLUDED.balance_cents,
-                version       = EXCLUDED.version,
-                updated_at    = EXCLUDED.updated_at
-            WHERE omnideliv.vendor_ledgers.version < EXCLUDED.version
+            ) VALUES ($1,$2,$3,$4,$5,0,0,$6,$7)
+            ON CONFLICT (id) DO NOTHING
             "#,
         )
         .bind(l.id).bind(l.tenant_id).bind(l.vendor_id).bind(&l.period)
-        .bind(l.status.as_str()).bind(l.balance_cents).bind(l.version)
-        .bind(l.created_at).bind(l.updated_at)
+        .bind(l.status.as_str()).bind(l.created_at).bind(l.updated_at)
         .execute(&mut *tx)
         .await?;
 
-        if result.rows_affected() == 0 {
+        // Serialises writers on this ledger. Taken as its own statement so the
+        // SUM below, a later statement, sees every entry a writer that held the
+        // lock before us committed.
+        let locked = sqlx::query(
+            "SELECT id FROM omnideliv.vendor_ledgers WHERE id = $1 AND tenant_id = $2 FOR UPDATE",
+        )
+        .bind(l.id).bind(l.tenant_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if locked.is_none() {
+            // Not this tenant's ledger, or a second ledger for the same
+            // vendor and period lost the unique race. Either way, write nothing.
             tx.rollback().await?;
-            anyhow::bail!("vendor ledger {} was modified concurrently", l.id);
+            anyhow::bail!("vendor ledger {} could not be locked for this tenant", l.id);
         }
 
         // Entries are inserted, never updated: ON CONFLICT DO NOTHING rather
@@ -168,6 +182,21 @@ impl VendorLedgerRepository for PgVendorLedgerRepository {
             .execute(&mut *tx)
             .await?;
         }
+
+        sqlx::query(
+            r#"
+            UPDATE omnideliv.vendor_ledgers
+               SET balance_cents = (SELECT COALESCE(SUM(amount_cents), 0)
+                                      FROM omnideliv.vendor_ledger_entries
+                                     WHERE ledger_id = $1),
+                   version       = version + 1,
+                   updated_at    = NOW()
+             WHERE id = $1
+            "#,
+        )
+        .bind(l.id)
+        .execute(&mut *tx)
+        .await?;
 
         tx.commit().await?;
         Ok(())

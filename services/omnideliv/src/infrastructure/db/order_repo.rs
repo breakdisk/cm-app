@@ -199,12 +199,22 @@ impl OrderRepository for PgOrderRepository {
         Ok(out)
     }
 
-    async fn find_dine_in_unsettled(&self) -> anyhow::Result<Vec<(Uuid, Uuid)>> {
+    async fn find_dine_in_unsettled(
+        &self,
+        after: Option<(chrono::DateTime<chrono::Utc>, Uuid)>,
+        limit: i64,
+    ) -> anyhow::Result<Vec<crate::domain::repositories::UnsettledTable>> {
         // `fulfilment = 'dine_in'` is load-bearing: the delivery path settles
         // through courier events, and a delivery leg at `served` cannot exist.
+        // Keyset paging on (placed_at, id): an OFFSET would skip or repeat rows
+        // as earlier orders settle mid-sweep.
+        let (after_at, after_id) = match after {
+            Some((at, id)) => (Some(at), Some(id)),
+            None => (None, None),
+        };
         let rows = sqlx::query(
             r#"
-            SELECT o.tenant_id, o.id
+            SELECT o.tenant_id, o.id, o.placed_at
               FROM omnideliv.orders o
              WHERE o.fulfilment = 'dine_in'
                AND o.status NOT IN ('cancelled', 'failed')
@@ -213,13 +223,24 @@ impl OrderRepository for PgOrderRepository {
                  OR EXISTS (SELECT 1 FROM omnideliv.order_vendor_legs l
                              WHERE l.order_id = o.id AND l.status = 'served')
                )
-             ORDER BY o.placed_at ASC
-             LIMIT 500
+               AND ($1::timestamptz IS NULL OR (o.placed_at, o.id) > ($1, $2::uuid))
+             ORDER BY o.placed_at ASC, o.id ASC
+             LIMIT $3
             "#,
         )
+        .bind(after_at)
+        .bind(after_id)
+        .bind(limit)
         .fetch_all(&self.pool)
         .await?;
-        Ok(rows.iter().map(|r| (r.get("tenant_id"), r.get("id"))).collect())
+        Ok(rows
+            .iter()
+            .map(|r| crate::domain::repositories::UnsettledTable {
+                tenant_id: r.get("tenant_id"),
+                order_id:  r.get("id"),
+                placed_at: r.get("placed_at"),
+            })
+            .collect())
     }
 
     async fn settle_table_payment(

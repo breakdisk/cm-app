@@ -41,14 +41,17 @@ use uuid::Uuid;
 
 use crate::application::services::order_payments::OrderPayments;
 use crate::domain::entities::{
-    current_period, AcceptanceState, Fulfilment, LegStatus, Order, PaymentMethod, PaymentStatus,
-    TelemetryEvent, VendorLedger, VendorLeg,
+    current_period, AcceptanceState, Fulfilment, LegStatus, Order, OrderStatus, PaymentMethod,
+    PaymentStatus, TelemetryEvent, VendorLedger, VendorLeg,
 };
 use crate::domain::entities::telemetry::event_type;
 use crate::domain::repositories::{
     OrderRepository, TelemetryRepository, VendorLedgerRepository, VendorLegRepository,
 };
 use crate::domain::repositories::LegTransition;
+
+/// Orders loaded per sweep page.
+const SWEEP_PAGE: i64 = 200;
 
 /// What to do with a table's authorization hold right now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -124,15 +127,26 @@ impl TableSettlementService {
         Self { orders, legs, ledgers, payments, telemetry, partial_capture_enabled }
     }
 
-    /// One pass over every dine-in order with money still to settle. Errors are
-    /// logged per order; one bad order must not stop the rest.
+    /// One pass over every dine-in order with money still to settle, a page at
+    /// a time so orders parked for a person cannot crowd out newer ones. Errors
+    /// are logged per order; one bad order must not stop the rest.
     pub async fn sweep(&self) -> anyhow::Result<()> {
-        for (tenant_id, order_id) in self.orders.find_dine_in_unsettled().await? {
-            if let Err(e) = self.settle(tenant_id, order_id).await {
-                tracing::error!(%order_id, err = %e, "dine-in settlement failed — the next sweep retries");
+        let mut after = None;
+        loop {
+            let page = self.orders.find_dine_in_unsettled(after, SWEEP_PAGE).await?;
+            for t in &page {
+                if let Err(e) = self.settle(t.tenant_id, t.order_id).await {
+                    tracing::error!(order_id = %t.order_id, err = %e,
+                        "dine-in settlement failed — the next sweep retries");
+                }
+            }
+            match page.last() {
+                Some(last) if page.len() as i64 == SWEEP_PAGE => {
+                    after = Some((last.placed_at, last.order_id));
+                }
+                _ => return Ok(()),
             }
         }
-        Ok(())
     }
 
     /// Settles whatever is settleable on this order right now. Idempotent.
@@ -143,11 +157,18 @@ impl TableSettlementService {
         if order.fulfilment != Fulfilment::DineIn {
             return Ok(());
         }
+        // A cancelled or failed table is over: ops has voided or refunded it,
+        // and crediting a stall now would pay out for an order that was
+        // undone. Same filter the sweep's query applies, restated here because
+        // the vendor action route reaches `settle` without that query.
+        if matches!(order.status, OrderStatus::Cancelled | OrderStatus::Failed) {
+            return Ok(());
+        }
 
         if let Some(status) = self.settle_payment(&order).await? {
-            // Only the payment fields moved, and they were written by the
-            // guarded update; the copy is brought level so the credit step
-            // below sees money that is now in.
+            // Only reached when OUR guarded update moved the row, so this is
+            // the stored truth, not a guess. The copy is brought level so the
+            // credit step below sees money that is now in.
             order.payment_status = status;
         }
 
@@ -194,16 +215,21 @@ impl TableSettlementService {
         };
 
         let moved = self.orders.settle_table_payment(order.tenant_id, order.id, to, cancel).await?;
-        if moved {
-            let kind = if to == PaymentStatus::Captured {
-                event_type::PAYMENT_CAPTURED
-            } else {
-                event_type::PAYMENT_VOIDED
-            };
-            self.append(order, kind, None, serde_json::json!({
-                "fulfilment": "dine_in", "amount_cents": amount, "order_cancelled": cancel,
-            })).await;
+        if !moved {
+            // Someone else moved the hold first: a concurrent settler, or ops
+            // cancelling the order. Whatever it is now, it is not something
+            // this call established, so report nothing and let the next pass
+            // read the stored status rather than trust ours.
+            return Ok(None);
         }
+        let kind = if to == PaymentStatus::Captured {
+            event_type::PAYMENT_CAPTURED
+        } else {
+            event_type::PAYMENT_VOIDED
+        };
+        self.append(order, kind, None, serde_json::json!({
+            "fulfilment": "dine_in", "amount_cents": amount, "order_cancelled": cancel,
+        })).await;
         Ok(Some(to))
     }
 
@@ -222,8 +248,9 @@ impl TableSettlementService {
                     leg.goods_subtotal_cents, leg.commission_cents, order.id, leg.id,
                 ),
             }
-            // A concurrent credit to the same store bails on the version check;
-            // the sweep retries it, and `leg_credited` keeps the retry honest.
+            // Concurrent credits to the same store both land: `save` locks the
+            // ledger row and recomputes the balance from the entries. A failed
+            // save is retried by the sweep, and `leg_credited` keeps that honest.
             self.ledgers.save(&ledger).await?;
         }
 
@@ -295,6 +322,9 @@ mod tests {
     struct Orders {
         order:   Mutex<Option<Order>>,
         settled: Mutex<Vec<(PaymentStatus, bool)>>,
+        /// Simulates another writer moving the hold between our load and our
+        /// guarded write: the UPDATE matches no row.
+        lose_race: Mutex<bool>,
     }
     #[async_trait::async_trait]
     impl OrderRepository for Orders {
@@ -316,6 +346,9 @@ mod tests {
             &self, _t: Uuid, _id: Uuid, to: PaymentStatus, cancel: bool,
         ) -> anyhow::Result<bool> {
             // Mirrors the guarded UPDATE: only an authorized hold moves.
+            if *self.lose_race.lock().unwrap() {
+                return Ok(false);
+            }
             let mut guard = self.order.lock().unwrap();
             let o = guard.as_mut().expect("order");
             if o.payment_status != PaymentStatus::Authorized {
@@ -579,6 +612,95 @@ mod tests {
 
         assert_eq!(*r.payments.captures.lock().unwrap(), vec![Some(10_000)]);
         assert_eq!(r.ledgers.saved.lock().unwrap().len(), 1, "only the served stall is credited");
+    }
+
+    /// Serves `find_dine_in_unsettled` from a list, keyset-paged exactly like
+    /// the SQL, and counts which orders the sweep went on to load.
+    struct PagedOrders {
+        all:    Vec<crate::domain::repositories::UnsettledTable>,
+        loaded: Mutex<Vec<Uuid>>,
+    }
+    #[async_trait::async_trait]
+    impl OrderRepository for PagedOrders {
+        async fn save(&self, _o: &Order) -> anyhow::Result<()> { unreachable!() }
+        async fn find_by_id(&self, _t: Uuid, id: Uuid) -> anyhow::Result<Option<Order>> {
+            self.loaded.lock().unwrap().push(id);
+            Ok(None)
+        }
+        async fn find_awaiting_courier(&self) -> anyhow::Result<Vec<Order>> { Ok(vec![]) }
+        async fn list_summaries_for_customer(
+            &self, _t: Uuid, _c: Uuid, _l: i64,
+        ) -> anyhow::Result<Vec<crate::domain::repositories::OrderSummary>> { Ok(vec![]) }
+        async fn mark_escalated(&self, _t: Uuid, _id: Uuid) -> anyhow::Result<bool> { Ok(false) }
+        async fn list_escalated(
+            &self, _t: Uuid,
+        ) -> anyhow::Result<Vec<crate::domain::repositories::EscalatedOrder>> { Ok(vec![]) }
+        async fn find_dine_in_unsettled(
+            &self, after: Option<(chrono::DateTime<chrono::Utc>, Uuid)>, limit: i64,
+        ) -> anyhow::Result<Vec<crate::domain::repositories::UnsettledTable>> {
+            Ok(self.all.iter()
+                .filter(|t| after.is_none_or(|(at, id)| (t.placed_at, t.order_id) > (at, id)))
+                .take(limit as usize)
+                .copied()
+                .collect())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_sweep_reaches_every_table_past_the_first_page() {
+        // More orders than one page, as if the oldest page were all parked
+        // foodcourt tables. The newest must still be reached.
+        let base = chrono::Utc::now();
+        let mut all: Vec<_> = (0..(SWEEP_PAGE * 2 + 7))
+            .map(|i| crate::domain::repositories::UnsettledTable {
+                tenant_id: Uuid::new_v4(),
+                order_id:  Uuid::new_v4(),
+                placed_at: base + chrono::Duration::seconds(i),
+            })
+            .collect();
+        all.sort_by_key(|t| (t.placed_at, t.order_id));
+        let expected: Vec<Uuid> = all.iter().map(|t| t.order_id).collect();
+        let orders = Arc::new(PagedOrders { all, loaded: Mutex::new(vec![]) });
+        let svc = TableSettlementService::new(
+            orders.clone(), Arc::new(Legs::default()), Arc::new(Ledgers::default()),
+            Arc::new(Payments::default()), Arc::new(NoTelemetry), false,
+        );
+
+        svc.sweep().await.expect("sweep");
+
+        assert_eq!(*orders.loaded.lock().unwrap(), expected, "every order, once, in order");
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_cash_table_credits_no_stall() {
+        // Ops cancelled the order after the food was served. Cash needs no
+        // capture, so without the status check this would still credit.
+        let mut o = table(vec![leg(10_000)], 0, PaymentMethod::Cod);
+        set(&mut o, 0, LegStatus::Served);
+        o.status = OrderStatus::Cancelled;
+        let (t, id) = ids(&o);
+        let r = rig(o, false);
+
+        r.svc.settle(t, id).await.expect("settle");
+
+        assert!(r.ledgers.saved.lock().unwrap().is_empty(), "an undone order pays nobody");
+        assert!(r.legs.moved.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn losing_the_payment_race_credits_nothing_on_this_pass() {
+        // Capture went through but another writer moved the hold first. This
+        // call did not establish `captured`, so it must not credit on the
+        // strength of its own stale copy.
+        let mut o = table(vec![leg(10_000)], 0, PaymentMethod::Online);
+        set(&mut o, 0, LegStatus::Served);
+        let (t, id) = ids(&o);
+        let r = rig(o, false);
+        *r.orders.lose_race.lock().unwrap() = true;
+
+        r.svc.settle(t, id).await.expect("settle");
+
+        assert!(r.ledgers.saved.lock().unwrap().is_empty(), "the next pass reads the stored status");
     }
 
     #[tokio::test]
