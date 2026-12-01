@@ -14,7 +14,8 @@
  * a window held off it arrives here as `waitlist`, chosen and counting down.
  */
 import React, { useEffect, useState } from 'react';
-import { ActivityIndicator, Alert, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { ActivityIndicator, Alert, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { Ionicons } from '@expo/vector-icons';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useSelector } from 'react-redux';
 import type { RootState } from '../../../store';
@@ -23,10 +24,10 @@ import {
   surgeFromError, surgeLabel, validMovePick, NO_SURGE_BPS, type HomeQuote, type HomeSlots,
 } from '../../../services/api/homeMove';
 import { formatMoney } from '../format';
-import { M } from '../theme';
-import { Ambient, Field, Label, Panel, PrimaryButton, TopBar } from '../ui';
+import { HEADING, M } from '../theme';
+import { Ambient, Field, Panel, PrimaryButton, TopBar } from '../ui';
 import { resetDraft, useHomeDraft } from './homeDraft';
-import { apiMessage, h, makeKey } from './homeUi';
+import { apiMessage, h, HC, makeKey, RadioRow, Section } from './homeUi';
 
 export function MoveHomeScheduleScreen({ navigation, route }: { navigation: any; route: any }) {
   const insets = useSafeAreaInsets();
@@ -144,7 +145,7 @@ export function MoveHomeScheduleScreen({ navigation, route }: { navigation: any;
   return (
     <View style={h.root}>
       <Ambient />
-      <TopBar label="Dates" onBack={() => navigation.goBack()} />
+      <TopBar label="Dates and crew" onBack={() => navigation.goBack()} />
       <ScrollView contentContainerStyle={[h.content, { paddingBottom: 24 }]} keyboardShouldPersistTaps="handled">
         {error && <Panel tone="amber"><Text style={h.body}>{error}</Text></Panel>}
         {!slots && !error && <ActivityIndicator color={M.accent} style={{ marginTop: 32 }} />}
@@ -161,44 +162,74 @@ export function MoveHomeScheduleScreen({ navigation, route }: { navigation: any;
                 </Text>
               </Panel>
             )}
-            <Panel>
-              <Text style={[h.note, { letterSpacing: 1.4 }]}>YOUR CREW</Text>
-              <Text style={[h.rowLabel, { marginTop: 4 }]}>{crewLine(quote.trucks, quote.crew_total ?? quote.trucks + quote.helpers)}</Text>
-              <Text style={[h.body, { marginTop: 6 }]}>
+            <View style={s.crew}>
+              <View style={s.crewRow}>
+                <View style={s.crewBadge}><Ionicons name="people-outline" size={20} color={HC.cyan} /></View>
+                <View style={{ flex: 1, minWidth: 0 }}>
+                  <Text style={s.crewTitle}>Your crew lead</Text>
+                  <Text style={s.crewMeta}>{crewLine(quote.trucks, quote.crew_total ?? quote.trucks + quote.helpers)}</Text>
+                </View>
+              </View>
+              <Text style={s.crewNote}>
                 {required
-                  ? 'Your crew lead is named before the survey. The same lead surveys the home and runs the move, so you meet the same person twice.'
-                  : 'Your crew is named before the move day.'}
+                  ? 'Your crew lead surveys the property and leads the crew on move day. One name, one company, both visits — named before the survey.'
+                  : 'Your crew lead runs the move. No survey at this property size, so the first visit is the move itself.'}
               </Text>
-            </Panel>
+            </View>
 
             {required && (
               <>
-                <Label>Survey</Label>
-                <View style={s.slots}>
+                <Section>Survey visit</Section>
+                <View style={s.list}>
                   {slots.survey.slice(0, 12).map((sl, i) => (
-                    <SlotPill key={sl.starts_at} on={i === surveyPick} disabled={sl.open === false} top={slotDay(sl.starts_at, slots.utc_offset_minutes)} bottom={sl.open === false ? 'Fully booked' : slotHours(sl, slots.utc_offset_minutes)} onPress={() => { setSurveyPick(i); setMovePick(validMovePick(slots, i, movePick, required)); }} />
+                    <RadioRow
+                      key={sl.starts_at}
+                      on={i === surveyPick}
+                      disabled={sl.open === false}
+                      label={slotDay(sl.starts_at, slots.utc_offset_minutes)}
+                      right={sl.open === false ? 'Fully booked' : slotHours(sl, slots.utc_offset_minutes)}
+                      onPress={() => { setSurveyPick(i); setMovePick(validMovePick(slots, i, movePick, required)); }}
+                    />
                   ))}
                 </View>
+                {typeof quote.survey_cents === 'number' && quote.survey_cents > 0 && (
+                  <Text style={s.fine}>
+                    {formatMoney(quote.survey_cents, quote.currency, { whole: true })} is taken when you confirm this appointment and credited back on the move invoice.
+                  </Text>
+                )}
               </>
             )}
 
-            <Label>Move day</Label>
-            <View style={s.slots}>
+            <Section>Move day</Section>
+            <View style={s.list}>
               {slots.move.slice(0, 16).map((sl, i) => {
                 const ok = moveOk(sl, survey, required, slots);
+                const full = sl.open === false;
+                const surgeText = surgeLabel(sl.surge_bps);
+                const arrives = `Crew arrives ${slotHours(sl, slots.utc_offset_minutes).split(' – ')[0]}`;
+                const right = full
+                  ? 'Fully booked'
+                  : required && survey && !ok
+                    ? 'Too soon after the survey'
+                    : surgeText ?? arrives;
                 return (
-                  <SlotPill
+                  <RadioRow
                     key={sl.starts_at}
                     on={i === move}
                     disabled={!ok || (!!waitlist && !!held && sl.starts_at !== waitlist.move_at)}
-                    top={slotDay(sl.starts_at, slots.utc_offset_minutes)}
-                    bottom={sl.open === false ? 'Fully booked' : surgeLabel(sl.surge_bps) ?? `Crew arrives ${slotHours(sl, slots.utc_offset_minutes).split(' – ')[0]}`}
-                    hot={!!surgeLabel(sl.surge_bps) && sl.open !== false}
+                    label={slotDay(sl.starts_at, slots.utc_offset_minutes)}
+                    right={right}
+                    note={!full && ok && surgeText ? arrives : undefined}
                     onPress={() => setMovePick(i)}
                   />
                 );
               })}
             </View>
+            {required && (
+              <Text style={s.fine}>
+                The survey has to sit at least two clear days before move day, so the inventory and the crew size can be corrected before dispatch.
+              </Text>
+            )}
             {slots.move.slice(0, 16).every((m) => m.open === false) ? (
               <Panel tone="amber">
                 <Text style={h.body}>
@@ -206,27 +237,23 @@ export function MoveHomeScheduleScreen({ navigation, route }: { navigation: any;
                   {slots.next_open_move ? ` The next available slot is ${slotDay(slots.next_open_move, slots.utc_offset_minutes)}.` : ' Check back soon — teams open new days every week.'}
                 </Text>
               </Panel>
-            ) : (
-              <Text style={h.note}>
-                {required ? 'Days before the survey plus two, and fully booked windows, are greyed out.' : 'Fully booked windows are greyed out.'}
-              </Text>
-            )}
+            ) : null}
 
             {queueable.length > 0 && !waitlist && (
               <>
-                <Label>Priority waitlist</Label>
+                <Section>Priority waitlist</Section>
                 <Panel>
                   <Text style={h.body}>Want a fully booked day? Queue for it — first come, first served. When a team opens we push you, and it's held for you for 5 minutes.</Text>
-                  <View style={[s.slots, { marginTop: 10 }]}>
+                  <View style={[s.list, { marginTop: 10 }]}>
                     {queueable.slice(0, 8).map((day) => (
-                      <SlotPill key={day} on={false} disabled={joining} top={slotDay(`${day}T12:00:00Z`, 0)} bottom="Join the waitlist" onPress={() => queueFor(day)} />
+                      <RadioRow key={day} on={false} disabled={joining} label={slotDay(`${day}T12:00:00Z`, 0)} right="Join the waitlist" onPress={() => queueFor(day)} />
                     ))}
                   </View>
                 </Panel>
               </>
             )}
 
-            <Label>Contact</Label>
+            <Section>Contact</Section>
             <Panel>
               <Field label="Phone for the crew" value={phone} onChangeText={setPhone} keyboardType="phone-pad" placeholder="+63 917 555 0123" />
             </Panel>
@@ -247,31 +274,19 @@ export function MoveHomeScheduleScreen({ navigation, route }: { navigation: any;
         )}
       </ScrollView>
       <View style={[h.footer, { paddingBottom: insets.bottom + 12 }]}>
-        <PrimaryButton label="BOOK THE MOVE" loading={booking} disabled={!slots || phone.trim().length < 7 || (!!waitlist && !held && slots.move[move]?.starts_at === waitlist.move_at)} onPress={book} />
+        <PrimaryButton label="CONFIRM THE BOOKING →" loading={booking} disabled={!slots || phone.trim().length < 7 || (!!waitlist && !held && slots.move[move]?.starts_at === waitlist.move_at)} onPress={book} />
       </View>
     </View>
   );
 }
 
-function SlotPill({ top, bottom, on, disabled, hot, onPress }: { top: string; bottom: string; on: boolean; disabled?: boolean; hot?: boolean; onPress: () => void }) {
-  return (
-    <Pressable
-      onPress={onPress}
-      disabled={disabled}
-      accessibilityRole="radio"
-      accessibilityState={{ selected: on, disabled: !!disabled }}
-      style={({ pressed }) => [s.slot, on && s.slotOn, disabled && { opacity: 0.35 }, pressed && { opacity: 0.75 }]}
-    >
-      <Text style={[s.slotTop, on && { color: M.accent }]}>{top}</Text>
-      <Text style={[s.slotBottom, hot && { color: M.amberText }]}>{bottom}</Text>
-    </Pressable>
-  );
-}
-
 const s = StyleSheet.create({
-  slots:      { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
-  slot:       { width: '48%', flexGrow: 1, minHeight: 56, padding: 10, borderRadius: 14, borderWidth: 1, borderColor: M.hairlineStrong },
-  slotOn:     { borderColor: M.accentBorder, backgroundColor: M.accentTintStrong },
-  slotTop:    { fontSize: 13, fontWeight: '600', color: M.ink },
-  slotBottom: { fontSize: 11, color: M.faint, marginTop: 3 },
+  list:      { gap: 8 },
+  fine:      { fontSize: 11, lineHeight: 17, color: 'rgba(242,246,250,0.42)', marginTop: 11 },
+  crew:      { borderRadius: 20, padding: 18, borderWidth: 1, borderColor: 'rgba(255,255,255,0.1)', backgroundColor: 'rgba(255,255,255,0.03)' },
+  crewRow:   { flexDirection: 'row', alignItems: 'center', gap: 13 },
+  crewBadge: { width: 44, height: 44, borderRadius: 14, alignItems: 'center', justifyContent: 'center', backgroundColor: 'rgba(45,212,232,0.14)', borderWidth: 1, borderColor: 'rgba(45,212,232,0.3)' },
+  crewTitle: { fontFamily: HEADING, fontWeight: '700', fontSize: 19, lineHeight: 22, color: M.ink },
+  crewMeta:  { fontSize: 12, color: 'rgba(242,246,250,0.5)', marginTop: 3 },
+  crewNote:  { fontSize: 12, lineHeight: 18.6, color: 'rgba(242,246,250,0.55)', marginTop: 13 },
 });
