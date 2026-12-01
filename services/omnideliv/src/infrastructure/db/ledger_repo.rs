@@ -151,34 +151,62 @@ impl VendorLedgerRepository for PgVendorLedgerRepository {
         // Serialises writers on this ledger. Taken as its own statement so the
         // SUM below, a later statement, sees every entry a writer that held the
         // lock before us committed.
+        //
+        // Only an OPEN ledger is locked. A period closed between the caller's
+        // `find_open` and this save must not take new entries; the caller
+        // fails, and its retry opens or finds the current period instead.
         let locked = sqlx::query(
-            "SELECT id FROM omnideliv.vendor_ledgers WHERE id = $1 AND tenant_id = $2 FOR UPDATE",
+            "SELECT id FROM omnideliv.vendor_ledgers
+              WHERE id = $1 AND tenant_id = $2 AND status = 'open'
+                FOR UPDATE",
         )
         .bind(l.id).bind(l.tenant_id)
         .fetch_optional(&mut *tx)
         .await?;
         if locked.is_none() {
-            // Not this tenant's ledger, or a second ledger for the same
-            // vendor and period lost the unique race. Either way, write nothing.
+            // Not this tenant's ledger, no longer open, or a second ledger for
+            // the same vendor and period lost the unique race. Write nothing.
             tx.rollback().await?;
-            anyhow::bail!("vendor ledger {} could not be locked for this tenant", l.id);
+            anyhow::bail!("vendor ledger {} is not an open ledger of this tenant", l.id);
         }
 
         // Entries are inserted, never updated: ON CONFLICT DO NOTHING rather
         // than DO UPDATE, so a replayed save cannot rewrite history. That is the
         // append-only guarantee the REVOKE cannot enforce while services run as
         // the schema owner.
+        //
+        // A leg is credited at most once. Two settlers (the vendor-action fast
+        // path and the sweep, or a redelivered courier event) can both check
+        // `leg_credited`, both see false, and both arrive here with freshly
+        // minted entry ids that no `ON CONFLICT (id)` would catch. Under the
+        // lock the second sees the first's committed entries and skips its
+        // own; the partial unique index from migration 0034 backs this for the
+        // one case the lock cannot serialise (the two land in different
+        // periods' ledgers). Entries without a leg (payouts, adjustments) are
+        // never deduplicated this way.
         for e in &l.entries {
             sqlx::query(
                 r#"
                 INSERT INTO omnideliv.vendor_ledger_entries (
                     id, ledger_id, kind, amount_cents, order_id, leg_id, reference, created_at
-                ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+                )
+                SELECT $1,$2,$3,$4,$5,$6,$7,$8
+                 WHERE $6::uuid IS NULL
+                    OR NOT EXISTS (
+                        SELECT 1
+                          FROM omnideliv.vendor_ledger_entries x
+                          JOIN omnideliv.vendor_ledgers xl ON xl.id = x.ledger_id
+                         WHERE xl.tenant_id = $9
+                           AND x.leg_id     = $6
+                           AND x.kind       = $3
+                           AND x.id        <> $1
+                    )
                 ON CONFLICT (id) DO NOTHING
                 "#,
             )
             .bind(e.id).bind(e.ledger_id).bind(e.kind.as_str()).bind(e.amount_cents)
             .bind(e.order_id).bind(e.leg_id).bind(&e.reference).bind(e.created_at)
+            .bind(l.tenant_id)
             .execute(&mut *tx)
             .await?;
         }

@@ -40,3 +40,33 @@ ALTER TABLE omnideliv.vendor_ledger_entries
 CREATE INDEX IF NOT EXISTS idx_vendor_entry_leg
     ON omnideliv.vendor_ledger_entries (leg_id)
     WHERE leg_id IS NOT NULL;
+
+-- 3. At most one credit of each kind per leg, enforced by the database.
+--
+-- `VendorLedgerRepository::save` already skips a duplicate under the ledger
+-- row lock. This index catches the one case that lock cannot: two credits for
+-- the same leg landing in different periods' ledgers.
+--
+-- Created only if live data already satisfies it. A courier-path race before
+-- this migration could have left a duplicate, and a failing CREATE UNIQUE INDEX
+-- would fail the migration and pin the service to its previous image. If
+-- duplicates exist, this warns loudly and leaves the index for a follow-up that
+-- reconciles them by hand.
+DO $$
+BEGIN
+    IF EXISTS (
+        SELECT 1
+          FROM omnideliv.vendor_ledger_entries
+         WHERE leg_id IS NOT NULL
+           AND kind IN ('goods_credit','commission_debit','cash_held')
+         GROUP BY leg_id, kind
+        HAVING COUNT(*) > 1
+    ) THEN
+        RAISE WARNING 'vendor_ledger_entries has duplicate leg credits; uq_vendor_entry_leg_credit NOT created — reconcile and add it manually';
+    ELSE
+        CREATE UNIQUE INDEX IF NOT EXISTS uq_vendor_entry_leg_credit
+            ON omnideliv.vendor_ledger_entries (leg_id, kind)
+         WHERE leg_id IS NOT NULL
+           AND kind IN ('goods_credit','commission_debit','cash_held');
+    END IF;
+END $$;
