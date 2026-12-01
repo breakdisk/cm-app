@@ -14,7 +14,10 @@
 //! If neither has happened the offset is not committed and the position does
 //! not advance. See ADR-0020.
 
-use std::{collections::HashMap, time::Duration};
+use std::{
+    collections::{BTreeMap, HashMap},
+    time::Duration,
+};
 
 use rdkafka::{
     config::ClientConfig,
@@ -84,10 +87,7 @@ impl KafkaConsumer {
         F: FnMut(String, serde_json::Value) -> Fut,
         Fut: std::future::Future<Output = anyhow::Result<()>>,
     {
-        // Events whose handling is over but whose dead letter is not published
-        // yet, by topic and partition. They are read again, and must not run
-        // the handler again.
-        let mut held: HashMap<(String, i32), DeadLetter> = HashMap::new();
+        let mut held = Held::default();
 
         loop {
             let msg = match self.inner.recv().await {
@@ -98,11 +98,9 @@ impl KafkaConsumer {
                 }
             };
 
-            let partition = (msg.topic().to_owned(), msg.partition());
-            let given_up = match held.remove(&partition) {
-                Some(letter) if letter.original_offset == msg.offset() => Some(letter),
-                // Another member finished it while the partition was away.
-                Some(_) | None => self.process(&msg, &mut handler).await,
+            let given_up = match held.take(msg.topic(), msg.partition(), msg.offset()) {
+                Some(letter) => Some(letter),
+                None => self.process(&msg, &mut handler).await,
             };
 
             if let Some(letter) = given_up {
@@ -112,7 +110,7 @@ impl KafkaConsumer {
                         group_id = %self.group_id,
                         "dead letter not published, holding the partition: {e}"
                     );
-                    held.insert(partition, letter);
+                    held.keep(letter);
                     self.rewind(&msg);
                     tokio::time::sleep(DEAD_LETTER_RETRY_DELAY).await;
                     continue;
@@ -225,8 +223,95 @@ impl KafkaConsumer {
     }
 }
 
+/// Dead letters that could not be published yet. Their events are read again,
+/// and must not run the handler again.
+///
+/// Kept per offset rather than one per partition: after a rejoin the partition
+/// is read from its committed offset, which can be *before* a held event if an
+/// async commit did not land. Dropping the letter there would run the held
+/// event's handler a second time, whatever the retry policy says.
+#[derive(Default)]
+struct Held(HashMap<(String, i32), BTreeMap<i64, DeadLetter>>);
+
+impl Held {
+    fn keep(&mut self, letter: DeadLetter) {
+        self.0
+            .entry((letter.original_topic.clone(), letter.original_partition))
+            .or_default()
+            .insert(letter.original_offset, letter);
+    }
+
+    /// The letter for the event just read, if it has one. Letters before it are
+    /// forgotten: the group has committed past them, so another member settled
+    /// them while the partition was away. Letters after it stay.
+    fn take(&mut self, topic: &str, partition: i32, offset: i64) -> Option<DeadLetter> {
+        let key = (topic.to_owned(), partition);
+        let letters = self.0.get_mut(&key)?;
+        *letters = letters.split_off(&offset);
+        let letter = letters.remove(&offset);
+        if letters.is_empty() {
+            self.0.remove(&key);
+        }
+        letter
+    }
+}
+
 fn decode(payload: Option<&[u8]>) -> anyhow::Result<serde_json::Value> {
     let bytes = payload.ok_or_else(|| anyhow::anyhow!("empty payload"))?;
     let text = std::str::from_utf8(bytes).map_err(|e| anyhow::anyhow!("not UTF-8: {e}"))?;
     serde_json::from_str(text).map_err(|e| anyhow::anyhow!("not JSON: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn letter(partition: i32, offset: i64) -> DeadLetter {
+        DeadLetter {
+            original_topic:         "t".into(),
+            original_partition:     partition,
+            original_offset:        offset,
+            original_key_bytes:     None,
+            original_payload_bytes: None,
+            consumer_group:         "g".into(),
+            error_type:             DeadLetterReason::HandlerError,
+            error_message:          String::new(),
+            retry_count:            0,
+            failed_at:              chrono::Utc::now(),
+        }
+    }
+
+    fn take(held: &mut Held, partition: i32, offset: i64) -> Option<i64> {
+        held.take("t", partition, offset).map(|l| l.original_offset)
+    }
+
+    #[test]
+    fn a_held_letter_survives_rereading_an_earlier_event() {
+        let mut held = Held::default();
+        held.keep(letter(0, 7));
+        assert_eq!(take(&mut held, 0, 5), None);
+        // The earlier event can end up held as well.
+        held.keep(letter(0, 5));
+        assert_eq!(take(&mut held, 0, 5), Some(5));
+        assert_eq!(take(&mut held, 0, 6), None);
+        assert_eq!(take(&mut held, 0, 7), Some(7));
+        assert_eq!(take(&mut held, 0, 7), None);
+    }
+
+    #[test]
+    fn a_letter_the_group_has_moved_past_is_forgotten() {
+        let mut held = Held::default();
+        held.keep(letter(0, 7));
+        assert_eq!(take(&mut held, 0, 8), None);
+        assert_eq!(take(&mut held, 0, 7), None);
+        assert!(held.0.is_empty());
+    }
+
+    #[test]
+    fn other_partitions_are_left_alone() {
+        let mut held = Held::default();
+        held.keep(letter(0, 7));
+        assert_eq!(take(&mut held, 1, 9), None);
+        assert_eq!(take(&mut held, 0, 7), Some(7));
+    }
 }
