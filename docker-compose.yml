@@ -420,6 +420,10 @@ services:
       # Phase 0 partner scope. On since 2026-11-30; set AUTH__ENFORCE_PARTNER_SCOPE=false in the
       # deploy env to roll back (all eight services; docs/runbooks/neighborhood-phase-0-rollout.md).
       AUTH__ENFORCE_PARTNER_SCOPE: "${AUTH__ENFORCE_PARTNER_SCOPE:-true}"
+      # Whole-home moving base fare per trip, in centavos (PHP 2,500). At 0, home
+      # moves are switched off entirely. On since 2026-12-01; override in the
+      # deploy env. Every other HOME_MOVE__* rate is unset, so 0 (free).
+      HOME_MOVE__TRIP_CENTS: "${HOME_MOVE__TRIP_CENTS:-250000}"
       # Mapbox permanent (storable, separately priced) geocoding.
       MAPBOX__PERMANENT_GEOCODING: "false"
       # Promo codes at quote and booking. Unset, quotes simply carry no
