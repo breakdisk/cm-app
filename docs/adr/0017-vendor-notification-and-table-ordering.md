@@ -185,6 +185,17 @@ Rate limiting alone is the weakest of the controls, because it bounds request vo
 
 ---
 
+## Amendment (2026-12-01): table settlement implemented
+
+Until this amendment the dine-in money path was undefined in code. A table that paid online was authorized and then never captured or voided, so the hold expired at the gateway. A served leg never reached its store's ledger, so no commission was recorded for any table order, cash or online. `services/omnideliv/src/application/services/table_settlement.rs` now settles both.
+
+- **Capture trigger:** the acceptance barrier, as designed above. Once every leg has answered: all accepted → capture in full; all declined → void and cancel; mixed → capture the accepted subtotal plus tip. The mixed case is behind `DINE_IN_PARTIAL_CAPTURE_ENABLED` (default off) until NI's below-authorization capture is verified. While the flag is off, the hold is left untouched and logged for ops. A standalone restaurant never reaches the mixed case.
+- **Vendor credit:** on `served`, and for an online order only once the hold is captured. A cash table credits the store as **cash held**: gross goods, minus commission, minus the goods again. That leaves the store owing the commission, because the diner paid the store directly. The credited leg moves `served → settled`.
+- **Assumption to confirm:** at a foodcourt, cash for a stall's food is taken by that stall. If a venue instead runs one central cashier, that cashier (not each stall) holds the cash, and cash tables there need the courier-path credit shape instead.
+- **Delivery:** retried by a 60-second sweep. The vendor action route also settles straight away as a fast path. Capture is idempotent in `services/payments`; the payment write is guarded on `authorized`; a credit is refused for a leg already credited in any period.
+
+---
+
 ## References
 
 - ADR-0004 — MCP for AI interoperability (`accept_vendor_leg` tool registration)

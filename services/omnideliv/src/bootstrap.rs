@@ -191,6 +191,18 @@ pub async fn run() -> anyhow::Result<()> {
         Arc::new(crate::infrastructure::db::PgVendorLegRepository::new(pool.clone()));
     let legs_for_recovery = legs.clone();
 
+    // Dine-in money: capture/void at the acceptance barrier, credit stores on
+    // `served`. The same instance serves the vendor action route and the sweep.
+    let table_settlement = Arc::new(crate::application::services::TableSettlementService::new(
+        orders.clone(),
+        legs.clone(),
+        ledgers.clone(),
+        payments.clone(),
+        telemetry.clone(),
+        cfg.dine_in_partial_capture_enabled,
+    ));
+    let table_settlement_for_sweep = table_settlement.clone();
+
     // Storage is optional. An environment with no STORAGE__* vars keeps
     // serving catalogs; only the photo routes go dark, and they say so.
     let photos = if cfg.storage.endpoint.trim().is_empty() {
@@ -241,15 +253,18 @@ pub async fn run() -> anyhow::Result<()> {
         domain_lookup:       Arc::new(
             crate::infrastructure::external::dns_txt::SystemTxtLookup::from_system_conf(),
         ),
+        table_settlement,
     });
 
     // Courier milestones. Spawned rather than awaited so the HTTP surface comes
     // up regardless: a broker outage must not take down checkout and browse,
     // which do not need it.
     //
-    // The consumer commits only after the handler returns Ok, so a failed
-    // ledger credit is redelivered rather than dropped — which is what the
-    // credit-before-advance ordering in the handler relies on.
+    // The consumer commits only after the handler returns Ok, but a failed
+    // message is NOT redelivered in-process: the loop moves on, and the next
+    // successful commit on the partition skips it. It comes back only if the
+    // service restarts first. So a ledger credit must not fail for a reason a
+    // retry would fix — see `PgVendorLedgerRepository::save`.
     let milestones = Arc::new(CourierMilestoneHandler::new(
         orders.clone(),
         ledgers,
@@ -396,6 +411,20 @@ pub async fn run() -> anyhow::Result<()> {
                 Ok(0) => {}
                 Ok(n) => tracing::warn!(escalated = n, "vendor legs still unanswered"),
                 Err(e) => tracing::error!(err = %e, "vendor leg sweep failed"),
+            }
+        }
+    });
+
+    // The backstop for dine-in money. Every vendor action already settles its
+    // order straight away; this catches whatever that fast path dropped — a
+    // gateway blip, a ledger version clash, a pod that died mid-request.
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
+        tick.tick().await;
+        loop {
+            tick.tick().await;
+            if let Err(e) = table_settlement_for_sweep.sweep().await {
+                tracing::error!(err = %e, "dine-in settlement sweep failed");
             }
         }
     });

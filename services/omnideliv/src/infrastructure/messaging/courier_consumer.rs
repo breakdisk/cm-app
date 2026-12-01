@@ -728,6 +728,7 @@ mod capture_on_acceptance {
         async fn find_open(&self, _t: Uuid, _v: Uuid, _p: &str) -> anyhow::Result<Option<VendorLedger>> { Ok(None) }
         async fn list_recent(&self, _t: Uuid, _v: Uuid, _l: i64) -> anyhow::Result<Vec<LedgerPeriod>> { Ok(vec![]) }
         async fn save(&self, _l: &VendorLedger) -> anyhow::Result<()> { Ok(()) }
+        async fn leg_credited(&self, _t: Uuid, _l: Uuid) -> anyhow::Result<bool> { Ok(false) }
     }
 
     /// Unlike `NoopLedgers`, records every `save` so a test can assert a
@@ -744,6 +745,7 @@ mod capture_on_acceptance {
             self.credit_calls.lock().unwrap().push(l.vendor_id);
             Ok(())
         }
+        async fn leg_credited(&self, _t: Uuid, _l: Uuid) -> anyhow::Result<bool> { Ok(false) }
     }
 
     struct NoopTelemetry;
