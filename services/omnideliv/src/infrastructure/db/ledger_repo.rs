@@ -134,13 +134,17 @@ impl VendorLedgerRepository for PgVendorLedgerRepository {
         // Creates the row for a new period. An existing row is left exactly as
         // it is: status in particular is never written from a caller's copy,
         // which could be stale. A status change needs its own guarded method.
+        //
+        // The conflict is untargeted on purpose: it also covers
+        // `(tenant_id, vendor_id, period)`, where another writer opened this
+        // period first under its own id. That is resolved below, not raised.
         sqlx::query(
             r#"
             INSERT INTO omnideliv.vendor_ledgers (
                 id, tenant_id, vendor_id, period, status, balance_cents, version,
                 created_at, updated_at
             ) VALUES ($1,$2,$3,$4,$5,0,0,$6,$7)
-            ON CONFLICT (id) DO NOTHING
+            ON CONFLICT DO NOTHING
             "#,
         )
         .bind(l.id).bind(l.tenant_id).bind(l.vendor_id).bind(&l.period)
@@ -155,20 +159,25 @@ impl VendorLedgerRepository for PgVendorLedgerRepository {
         // Only an OPEN ledger is locked. A period closed between the caller's
         // `find_open` and this save must not take new entries; the caller
         // fails, and its retry opens or finds the current period instead.
+        //
+        // Found by period, not by `l.id`: when two writers open the same period
+        // at once, the loser's entries go into the winner's ledger. Failing the
+        // loser instead would lose a courier's credit for good, because the
+        // Kafka consumer does not redeliver an event whose handler failed.
         let locked = sqlx::query(
             "SELECT id FROM omnideliv.vendor_ledgers
-              WHERE id = $1 AND tenant_id = $2 AND status = 'open'
+              WHERE tenant_id = $1 AND vendor_id = $2 AND period = $3 AND status = 'open'
                 FOR UPDATE",
         )
-        .bind(l.id).bind(l.tenant_id)
+        .bind(l.tenant_id).bind(l.vendor_id).bind(&l.period)
         .fetch_optional(&mut *tx)
         .await?;
-        if locked.is_none() {
-            // Not this tenant's ledger, no longer open, or a second ledger for
-            // the same vendor and period lost the unique race. Write nothing.
+        let Some(locked) = locked else {
+            // Not this tenant's ledger, or no longer open. Write nothing.
             tx.rollback().await?;
             anyhow::bail!("vendor ledger {} is not an open ledger of this tenant", l.id);
-        }
+        };
+        let ledger_id: Uuid = locked.get("id");
 
         // Entries are inserted, never updated: ON CONFLICT DO NOTHING rather
         // than DO UPDATE, so a replayed save cannot rewrite history. That is the
@@ -204,7 +213,7 @@ impl VendorLedgerRepository for PgVendorLedgerRepository {
                 ON CONFLICT (id) DO NOTHING
                 "#,
             )
-            .bind(e.id).bind(e.ledger_id).bind(e.kind.as_str()).bind(e.amount_cents)
+            .bind(e.id).bind(ledger_id).bind(e.kind.as_str()).bind(e.amount_cents)
             .bind(e.order_id).bind(e.leg_id).bind(&e.reference).bind(e.created_at)
             .bind(l.tenant_id)
             .execute(&mut *tx)
@@ -222,7 +231,7 @@ impl VendorLedgerRepository for PgVendorLedgerRepository {
              WHERE id = $1
             "#,
         )
-        .bind(l.id)
+        .bind(ledger_id)
         .execute(&mut *tx)
         .await?;
 

@@ -260,9 +260,11 @@ pub async fn run() -> anyhow::Result<()> {
     // up regardless: a broker outage must not take down checkout and browse,
     // which do not need it.
     //
-    // The consumer commits only after the handler returns Ok, so a failed
-    // ledger credit is redelivered rather than dropped — which is what the
-    // credit-before-advance ordering in the handler relies on.
+    // The consumer commits only after the handler returns Ok, but a failed
+    // message is NOT redelivered in-process: the loop moves on, and the next
+    // successful commit on the partition skips it. It comes back only if the
+    // service restarts first. So a ledger credit must not fail for a reason a
+    // retry would fix — see `PgVendorLedgerRepository::save`.
     let milestones = Arc::new(CourierMilestoneHandler::new(
         orders.clone(),
         ledgers,
