@@ -260,12 +260,11 @@ pub async fn run() -> anyhow::Result<()> {
     // up regardless: a broker outage must not take down checkout and browse,
     // which do not need it.
     //
-    // A failed milestone is not retried: it goes to `fieldops.courier.dlq` and
-    // the partition moves on (ADR-0020). So a ledger credit must not fail for a
-    // reason a retry would fix — see `PgVendorLedgerRepository::save`. That save
-    // also refuses a second credit for a leg, which removes the double-credit
-    // objection to retries; what is left to check before turning them on is in
-    // ADR-0020.
+    // A failed milestone is retried, then goes to `fieldops.courier.dlq` and the
+    // partition moves on (ADR-0020). Retrying is safe because the ledger refuses
+    // a second credit for a leg (`PgVendorLedgerRepository::save`), payments
+    // treats a repeated capture as done, and nothing is announced before the
+    // order is saved. Keep all three true.
     let milestones = Arc::new(CourierMilestoneHandler::new(
         orders.clone(),
         ledgers,
@@ -280,6 +279,7 @@ pub async fn run() -> anyhow::Result<()> {
         &[TOPIC_COURIER],
     ) {
         Ok(consumer) => {
+            let consumer = consumer.with_retry(logisticos_events::retry::RetryPolicy::idempotent());
             tokio::spawn(async move {
                 let r = consumer
                     .run(|_topic, payload| {

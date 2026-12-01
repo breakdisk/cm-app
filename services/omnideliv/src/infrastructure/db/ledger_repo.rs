@@ -162,8 +162,8 @@ impl VendorLedgerRepository for PgVendorLedgerRepository {
         //
         // Found by period, not by `l.id`: when two writers open the same period
         // at once, the loser's entries go into the winner's ledger. Failing the
-        // loser instead would leave a courier's credit on the dead-letter
-        // topic, because the Kafka consumer does not retry a failed event.
+        // loser instead would spend the courier event's retries on a race
+        // that has an answer, and dead-letter the credit if they run out.
         let locked = sqlx::query(
             "SELECT id FROM omnideliv.vendor_ledgers
               WHERE tenant_id = $1 AND vendor_id = $2 AND period = $3 AND status = 'open'

@@ -78,7 +78,7 @@ Retries were enabled only on the rows marked **On**.
 | payments `pickup.captured` (driver ledger debit) | **On** | One transaction, version-guarded, skipped if the `pop_id` already has an entry |
 | payments `intent.captured` (subscription) | **On** | Keyed on the intent id, one statement. Nothing after the save can fail the handler; tier sync has its own sweep |
 | payments `shipment.cancelled` (refund) | **On** | Looks up a captured intent, records the obligation idempotently, swallows gateway failure. The refund sweep is the durable retry |
-| omnideliv `fieldops.courier` | Off | Repeated money when audited: `Collected` commits the vendor credit, then saves the order, and a second run credited the leg again. PR 187 (merged) closed that at the ledger. Off until the remaining check below is done |
+| omnideliv `fieldops.courier` | **On** | Repeated money when first audited. Safe since: the ledger refuses a second credit for a leg (PR 187), and the order is saved before anything is published or put on the timeline. (`order.delivered` was published before the save, and engagement does not deduplicate it.) Payments does a repeated capture, void or refund once. Remaining repeat: a second `refund_requested` timeline entry |
 | omnideliv `intent.authorized/failed/refunded` | Off | **Repeats an effect.** `authorized` offers the job in field-ops, then saves the order. If that save fails, a second run offers it again (no unique key on offers). `failed` and `refunded` are safe |
 | payments `pod.captured` | Off | **Repeats a document.** `issue_payment_receipt` saves the invoice, then publishes. A second run issues another receipt under a new number. Also does not finish: COD is saved before `cod.collected` is published, and a second run skips both |
 | order-intake `intent.captured/failed` | Off | **Does not finish.** `failed` saves `Cancelled`, then publishes `shipment.cancelled`; a second run sees it cancelled and reports success. An addendum settled by `captured` has the same shape for a crash before its trucks are offered. Main `captured` path resumes correctly, but republishes all three events if one failed |
@@ -89,7 +89,6 @@ What these already risk is not changed: a restart between the effect and the com
 
 | Consumer | Needs |
 |---|---|
-| omnideliv courier | PR 187 is merged: the ledger `save` refuses a second credit for the same leg and kind, under the row lock. Still to check: a second run can publish `vendor.leg.picked_up` and `payout.accrued` twice, so their consumers must tolerate that |
 | omnideliv intents | An idempotent offer in field-ops for a (product, external_ref) already on offer |
 | payments pod | Receipt keyed by shipment (unique index), and publish re-attempted when the row exists |
 | order-intake | Publish `shipment.cancelled` when the shipment is cancelled but unannounced, for example by an outbox row written with the save |
@@ -138,7 +137,7 @@ Rolling back needs nothing: offsets are ordinary, and unread dead letters stay u
 | Dead letters in each service's database | Needs a table, migration and repository in every consumer, and fails together with the dependency most likely to have caused the failure |
 | Retry topics (`.retry.5s`, ...) | Breaks per-entity order, and adds a topic and consumer per delay |
 | One dead-letter topic per consumer group | Group ids come from environment variables, so the names would not be known when topics are created. The envelope carries the group |
-| Retries on by default | Four of seven consumers would repeat an effect or hide a loss |
+| Retries on by default | Three of seven consumers would repeat an effect or hide a loss |
 | Pause partitions and keep polling while backing off | Lifts the 240s limit, at the cost of tracking paused partitions through rebalances. Not needed for 10.5s of backoff |
 
 ---
