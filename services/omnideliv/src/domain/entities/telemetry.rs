@@ -14,6 +14,9 @@ pub mod event_type {
     pub const ORDER_PLACED:      &str = "order.placed";
     pub const LEG_PICKED_UP:     &str = "vendor_leg.picked_up";
     pub const LEG_FAILED:        &str = "vendor_leg.failed";
+    /// A dine-in leg was served and its store credited. The table's
+    /// counterpart to `LEG_PICKED_UP`, which is what credits a delivery leg.
+    pub const LEG_SETTLED:       &str = "vendor_leg.settled";
     /// The store never answered. Written by the sweep, which deliberately
     /// leaves the leg `pending` rather than rejecting it.
     pub const VENDOR_LEG_UNANSWERED: &str = "vendor_leg.unanswered";

@@ -78,7 +78,7 @@ Retries were enabled only on the rows marked **On**.
 | payments `pickup.captured` (driver ledger debit) | **On** | One transaction, version-guarded, skipped if the `pop_id` already has an entry |
 | payments `intent.captured` (subscription) | **On** | Keyed on the intent id, one statement. Nothing after the save can fail the handler; tier sync has its own sweep |
 | payments `shipment.cancelled` (refund) | **On** | Looks up a captured intent, records the obligation idempotently, swallows gateway failure. The refund sweep is the durable retry |
-| omnideliv `fieldops.courier` | Off | **Repeats money.** `Collected` commits the vendor credit, then saves the order. If that save fails, a second run still sees the leg uncollected and credits it again, because entries get fresh ids |
+| omnideliv `fieldops.courier` | Off | Repeated money when audited: `Collected` commits the vendor credit, then saves the order, and a second run credited the leg again. PR 187 (merged) closed that at the ledger. Off until the remaining check below is done |
 | omnideliv `intent.authorized/failed/refunded` | Off | **Repeats an effect.** `authorized` offers the job in field-ops, then saves the order. If that save fails, a second run offers it again (no unique key on offers). `failed` and `refunded` are safe |
 | payments `pod.captured` | Off | **Repeats a document.** `issue_payment_receipt` saves the invoice, then publishes. A second run issues another receipt under a new number. Also does not finish: COD is saved before `cod.collected` is published, and a second run skips both |
 | order-intake `intent.captured/failed` | Off | **Does not finish.** `failed` saves `Cancelled`, then publishes `shipment.cancelled`; a second run sees it cancelled and reports success. An addendum settled by `captured` has the same shape for a crash before its trucks are offered. Main `captured` path resumes correctly, but republishes all three events if one failed |
@@ -89,7 +89,7 @@ What these already risk is not changed: a restart between the effect and the com
 
 | Consumer | Needs |
 |---|---|
-| omnideliv courier | PR 187. Its ledger `save` refuses a second credit for the same leg and kind, under the ledger's row lock. Duplicate `vendor.leg.picked_up` and `payout.accrued` publishes remain possible; check their consumers |
+| omnideliv courier | PR 187 is merged: the ledger `save` refuses a second credit for the same leg and kind, under the row lock. Still to check: a second run can publish `vendor.leg.picked_up` and `payout.accrued` twice, so their consumers must tolerate that |
 | omnideliv intents | An idempotent offer in field-ops for a (product, external_ref) already on offer |
 | payments pod | Receipt keyed by shipment (unique index), and publish re-attempted when the row exists |
 | order-intake | Publish `shipment.cancelled` when the shipment is cancelled but unannounced, for example by an outbox row written with the save |

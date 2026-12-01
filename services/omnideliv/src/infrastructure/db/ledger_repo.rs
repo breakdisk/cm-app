@@ -17,6 +17,7 @@ fn entry_kind(s: &str) -> anyhow::Result<EntryKind> {
         "commission_debit" => EntryKind::CommissionDebit,
         "adjustment"       => EntryKind::Adjustment,
         "payout"           => EntryKind::Payout,
+        "cash_held"        => EntryKind::CashHeld,
         other => anyhow::bail!("unknown ledger entry kind in database: {other}"),
     })
 }
@@ -120,56 +121,144 @@ impl VendorLedgerRepository for PgVendorLedgerRepository {
     }
 
     async fn save(&self, l: &VendorLedger) -> anyhow::Result<()> {
+        // The balance is never taken from the caller's copy. It used to be,
+        // behind a `version < EXCLUDED.version` guard, and that guard lost
+        // money: two writers that loaded the same ledger and appended
+        // different numbers of entries (a cash table appends three, a courier
+        // collection two) both passed it in turn, and the larger version's
+        // stale balance overwrote the other's while both sets of entries
+        // persisted. Now the row is locked, the entries go in, and the balance
+        // is recomputed from every entry, so concurrent credits both land.
         let mut tx = self.pool.begin().await?;
 
-        // Version-gated like the basket: two concurrent collections crediting
-        // the same vendor must not lose an entry to a last-write-wins race.
-        let result = sqlx::query(
+        // Creates the row for a new period. An existing row is left exactly as
+        // it is: status in particular is never written from a caller's copy,
+        // which could be stale. A status change needs its own guarded method.
+        //
+        // The conflict is untargeted on purpose: it also covers
+        // `(tenant_id, vendor_id, period)`, where another writer opened this
+        // period first under its own id. That is resolved below, not raised.
+        sqlx::query(
             r#"
             INSERT INTO omnideliv.vendor_ledgers (
                 id, tenant_id, vendor_id, period, status, balance_cents, version,
                 created_at, updated_at
-            ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
-            ON CONFLICT (id) DO UPDATE SET
-                status        = EXCLUDED.status,
-                balance_cents = EXCLUDED.balance_cents,
-                version       = EXCLUDED.version,
-                updated_at    = EXCLUDED.updated_at
-            WHERE omnideliv.vendor_ledgers.version < EXCLUDED.version
+            ) VALUES ($1,$2,$3,$4,$5,0,0,$6,$7)
+            ON CONFLICT DO NOTHING
             "#,
         )
         .bind(l.id).bind(l.tenant_id).bind(l.vendor_id).bind(&l.period)
-        .bind(l.status.as_str()).bind(l.balance_cents).bind(l.version)
-        .bind(l.created_at).bind(l.updated_at)
+        .bind(l.status.as_str()).bind(l.created_at).bind(l.updated_at)
         .execute(&mut *tx)
         .await?;
 
-        if result.rows_affected() == 0 {
+        // Serialises writers on this ledger. Taken as its own statement so the
+        // SUM below, a later statement, sees every entry a writer that held the
+        // lock before us committed.
+        //
+        // Only an OPEN ledger is locked. A period closed between the caller's
+        // `find_open` and this save must not take new entries; the caller
+        // fails, and its retry opens or finds the current period instead.
+        //
+        // Found by period, not by `l.id`: when two writers open the same period
+        // at once, the loser's entries go into the winner's ledger. Failing the
+        // loser instead would leave a courier's credit on the dead-letter
+        // topic, because the Kafka consumer does not retry a failed event.
+        let locked = sqlx::query(
+            "SELECT id FROM omnideliv.vendor_ledgers
+              WHERE tenant_id = $1 AND vendor_id = $2 AND period = $3 AND status = 'open'
+                FOR UPDATE",
+        )
+        .bind(l.tenant_id).bind(l.vendor_id).bind(&l.period)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(locked) = locked else {
+            // Not this tenant's ledger, or no longer open. Write nothing.
             tx.rollback().await?;
-            anyhow::bail!("vendor ledger {} was modified concurrently", l.id);
-        }
+            anyhow::bail!("vendor ledger {} is not an open ledger of this tenant", l.id);
+        };
+        let ledger_id: Uuid = locked.get("id");
 
         // Entries are inserted, never updated: ON CONFLICT DO NOTHING rather
         // than DO UPDATE, so a replayed save cannot rewrite history. That is the
         // append-only guarantee the REVOKE cannot enforce while services run as
         // the schema owner.
+        //
+        // A leg is credited at most once. Two settlers (the vendor-action fast
+        // path and the sweep, or a redelivered courier event) can both check
+        // `leg_credited`, both see false, and both arrive here with freshly
+        // minted entry ids that no `ON CONFLICT (id)` would catch. Under the
+        // lock the second sees the first's committed entries and skips its
+        // own; the partial unique index from migration 0034 backs this for the
+        // one case the lock cannot serialise (the two land in different
+        // periods' ledgers). Entries without a leg (payouts, adjustments) are
+        // never deduplicated this way.
         for e in &l.entries {
             sqlx::query(
                 r#"
                 INSERT INTO omnideliv.vendor_ledger_entries (
                     id, ledger_id, kind, amount_cents, order_id, leg_id, reference, created_at
-                ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+                )
+                SELECT $1,$2,$3,$4,$5,$6,$7,$8
+                 WHERE $6::uuid IS NULL
+                    OR NOT EXISTS (
+                        SELECT 1
+                          FROM omnideliv.vendor_ledger_entries x
+                          JOIN omnideliv.vendor_ledgers xl ON xl.id = x.ledger_id
+                         WHERE xl.tenant_id = $9
+                           AND x.leg_id     = $6
+                           AND x.kind       = $3
+                           AND x.id        <> $1
+                    )
                 ON CONFLICT (id) DO NOTHING
                 "#,
             )
-            .bind(e.id).bind(e.ledger_id).bind(e.kind.as_str()).bind(e.amount_cents)
+            .bind(e.id).bind(ledger_id).bind(e.kind.as_str()).bind(e.amount_cents)
             .bind(e.order_id).bind(e.leg_id).bind(&e.reference).bind(e.created_at)
+            .bind(l.tenant_id)
             .execute(&mut *tx)
             .await?;
         }
 
+        sqlx::query(
+            r#"
+            UPDATE omnideliv.vendor_ledgers
+               SET balance_cents = (SELECT COALESCE(SUM(amount_cents), 0)
+                                      FROM omnideliv.vendor_ledger_entries
+                                     WHERE ledger_id = $1),
+                   version       = version + 1,
+                   updated_at    = NOW()
+             WHERE id = $1
+            "#,
+        )
+        .bind(ledger_id)
+        .execute(&mut *tx)
+        .await?;
+
         tx.commit().await?;
         Ok(())
+    }
+
+    async fn leg_credited(&self, tenant_id: Uuid, leg_id: Uuid) -> anyhow::Result<bool> {
+        // Joined to the ledger for the tenant: entries carry no tenant_id of
+        // their own, and a leg id alone must never answer for another tenant.
+        let row = sqlx::query(
+            r#"
+            SELECT EXISTS (
+                SELECT 1
+                  FROM omnideliv.vendor_ledger_entries e
+                  JOIN omnideliv.vendor_ledgers l ON l.id = e.ledger_id
+                 WHERE l.tenant_id = $1
+                   AND e.leg_id    = $2
+                   AND e.kind      = 'goods_credit'
+            ) AS credited
+            "#,
+        )
+        .bind(tenant_id)
+        .bind(leg_id)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(row.get("credited"))
     }
 }
 
