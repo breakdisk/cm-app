@@ -55,6 +55,29 @@ create_topic() {
     2>&1 | grep -v "^$" || true
 }
 
+# Dead letters for a topic read through logisticos_events::KafkaConsumer
+# (ADR-0020). Created here for its settings, not only its name: the broker would
+# auto-create it on first use, but with the default 7-day retention, and
+# --if-not-exists will not correct a topic that already exists that way. For one
+# that does, run kafka-configs --alter with the same two settings.
+#
+#   retention.ms       14 days (ADR-0006 section 4)
+#   max.message.bytes  4 MB, matching the publisher: the envelope is base64, so a
+#                      large event outgrows the 1 MB default. A letter the broker
+#                      refuses holds its partition.
+create_dlq_topic() {
+  docker exec "$KAFKA_CONTAINER" "$KAFKA_BIN" \
+    --bootstrap-server "$BOOTSTRAP" \
+    --create \
+    --if-not-exists \
+    --topic "$1.dlq" \
+    --partitions 1 \
+    --replication-factor 1 \
+    --config retention.ms=1209600000 \
+    --config max.message.bytes=4194304 \
+    2>&1 | grep -v "^$" || true
+}
+
 echo ""
 echo "=== Creating LogisticOS Kafka Topics ==="
 echo ""
@@ -287,6 +310,17 @@ create_topic "logisticos.identity.tenant.finalized"
 create_topic "logisticos.hub.load.changed"
 create_topic "logisticos.payments.invoice.overdue"
 create_topic "logisticos.order.shipment.sla_breached"
+
+# Dead letters. One line per topic some service reads through
+# logisticos_events::KafkaConsumer; check-kafka-topics.sh fails without it.
+create_dlq_topic "fieldops.courier"
+create_dlq_topic "logisticos.order.shipment.cancelled"
+create_dlq_topic "logisticos.payments.intent.authorized"
+create_dlq_topic "logisticos.payments.intent.captured"
+create_dlq_topic "logisticos.payments.intent.failed"
+create_dlq_topic "logisticos.payments.intent.refunded"
+create_dlq_topic "logisticos.pod.captured"
+create_dlq_topic "logisticos.pod.pickup.captured"
 
 echo ""
 echo "=== Done. Verify with: ==="

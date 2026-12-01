@@ -147,6 +147,8 @@ cdp-service-shipment-events
 
 ### 6. Dead Letter Queue (DLQ) Pattern
 
+> Implemented for the shared `KafkaConsumer` by [ADR-0020](0020-consumer-retry-and-dead-letter.md), which lists what differs. Hand-written consumers do not implement it, and the replay script below does not exist.
+
 High-criticality consumers implement the DLQ pattern. A consumer is classified as high-criticality if message processing failure has direct customer impact (missed notification, failed payment reconciliation, lost POD event).
 
 **DLQ-enabled topics:**

@@ -393,6 +393,12 @@ jobs:
           cargo clippy --workspace --lib --bins --all-features \
             -- -D clippy::unwrap_used
 
+      # The test matrix is services only, so nothing under libs/ is tested by it.
+      # This crate decides whether a failed event is lost. Its broker is
+      # in-process (rdkafka's MockCluster), so no service container is needed.
+      - name: Test the shared Kafka consumer
+        run: cargo test --package logisticos-events
+
       # Replaces a check that could not fail: it grepped src/main.rs and
       # src/router.rs — files these services do not use for routing — and
       # printed a WARNING with no exit code. It passed while NINE services had

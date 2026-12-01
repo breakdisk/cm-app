@@ -607,6 +607,8 @@ kubectl exec -it -n logisticos-core kafka-client-pod -- \
 
 ## 7. Dead Letter Queue Pattern
 
+> **What exists today is in [ADR-0020](../adr/0020-consumer-retry-and-dead-letter.md).** Only consumers built on `logisticos_events::KafkaConsumer` dead-letter, to `<source topic>.dlq` with 14-day retention. The payload field is `original_payload_bytes` (base64). The `dlq-replay` tool below does not exist, and publishing back to the source topic re-runs every consumer group that reads it, not only the one that failed.
+
 ### Overview
 
 Every consumer in LogisticOS applies the following retry and DLQ pattern:
