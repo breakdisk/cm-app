@@ -118,6 +118,27 @@ class PickupViewModel @Inject constructor(
         }
     }
 
+    /** True while the verdict on screen came from typing, not the camera. */
+    private var typedVerdict = false
+
+    /**
+     * Manual AWB entry. The comparison runs by itself the moment the typed
+     * text is as long as the expected AWB — no tap on the check mark. Editing
+     * away from that length clears a verdict that typing produced, so a
+     * half-corrected entry never keeps showing the old match or mismatch.
+     */
+    fun onManualAwbTyped(typed: String) {
+        val expected = _uiState.value.task?.awb?.trim().orEmpty()
+        val text = typed.trim()
+        if (expected.isNotEmpty() && text.length == expected.length) {
+            onAwbScanned(text)
+            typedVerdict = true
+        } else if (typedVerdict) {
+            onAwbScanned("")
+            typedVerdict = false
+        }
+    }
+
     fun onPhotoCaptured(path: String) {
         _uiState.update { it.copy(photoPath = path) }
     }

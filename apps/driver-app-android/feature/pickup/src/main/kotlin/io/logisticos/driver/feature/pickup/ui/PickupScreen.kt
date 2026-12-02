@@ -375,7 +375,9 @@ fun PickupScreen(
                 var manualEntry by remember { mutableStateOf("") }
                 MoveTextField(
                     value = manualEntry,
-                    onValueChange = { manualEntry = it },
+                    // Checks itself once the length matches; the check mark
+                    // stays for an entry of a different length.
+                    onValueChange = { manualEntry = it; viewModel.onManualAwbTyped(it) },
                     label = "Enter AWB manually",
                     mono = true,
                     trailingIcon = {
