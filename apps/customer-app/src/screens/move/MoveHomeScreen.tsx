@@ -17,6 +17,7 @@ import { unreadCount } from '../../services/api/inbox';
 import { resetDraft } from './home/homeDraft';
 import { HEADING, HEADING_LIGHT, M } from './theme';
 import { Ambient, IconButton, Label, PrimaryButton } from './ui';
+import { MoveMenuSheet } from './MoveMenuSheet';
 
 const SUGGESTIONS = [
   'Sofa and 2 boxes to my new place Saturday',
@@ -48,6 +49,7 @@ export function MoveHomeScreen({ navigation }: { navigation: any }) {
 
   // The inbox dot: refreshed each time home comes back into view.
   const [unread, setUnread] = useState(0);
+  const [menuOpen, setMenuOpen] = useState(false);
   useFocusEffect(useCallback(() => {
     refetch();
     unreadCount().then(setUnread);
@@ -75,17 +77,13 @@ export function MoveHomeScreen({ navigation }: { navigation: any }) {
           <Text style={s.brand} numberOfLines={1}>{(brand || 'LogisticOS').toUpperCase()}</Text>
         </View>
         <View style={s.headerIcons}>
-          <IconButton name="chatbubble-ellipses-outline" label="Support" onPress={() => navigation.navigate('Support')} />
-          <IconButton name="shield-checkmark-outline" label="Coverage and rules" onPress={() => navigation.navigate('MoveRules')} />
-          <IconButton name="pricetags-outline" label="Offers" onPress={() => navigation.navigate('MoveOffers')} />
           <IconButton
             name="mail-outline"
             label={unread > 0 ? `Inbox, ${unread} unread` : 'Inbox'}
             onPress={() => navigation.navigate('MoveInbox')}
             badge={unread > 0}
           />
-          <IconButton name="wallet-outline" label="Payments" onPress={() => navigation.navigate('MovePayments')} />
-          <IconButton name="person-circle-outline" label="Account" onPress={() => navigation.navigate('Profile')} />
+          <IconButton name="person-circle-outline" label="Account, payments, offers and help" onPress={() => setMenuOpen(true)} />
         </View>
       </View>
 
@@ -170,13 +168,14 @@ export function MoveHomeScreen({ navigation }: { navigation: any }) {
           <PrimaryButton label="PLAN IT  →" onPress={send} disabled={!prompt.trim()} style={{ flex: 1 }} />
         </View>
       </View>
+      <MoveMenuSheet visible={menuOpen} onClose={() => setMenuOpen(false)} onOpen={(route) => navigation.navigate(route)} />
     </KeyboardAvoidingView>
   );
 }
 
 const s = StyleSheet.create({
   root:           { flex: 1, backgroundColor: M.ground },
-  // The brand keeps its full width and the six actions wrap onto a second
+  // The brand keeps its full width and the two actions wrap onto a second
   // line when both don't fit (a long tenant name, a narrow phone or large
   // text). Shrinking the brand instead cut it to "CA…" at 393dp and to a
   // lone "." at 360dp with 1.3x text. It truncates only past a full line.
@@ -185,7 +184,8 @@ const s = StyleSheet.create({
   brandRing:      { width: 26, height: 26, borderRadius: 13, borderWidth: 1, borderColor: 'rgba(0,229,255,0.5)', alignItems: 'center', justifyContent: 'center' },
   brandDot:       { width: 9, height: 9, borderRadius: 5, backgroundColor: M.accent },
   brand:          { flexShrink: 1, fontFamily: HEADING, fontWeight: '700', fontSize: 15, letterSpacing: 3.3, color: M.ink },
-  // Six 40px buttons with 6px gaps: 270px, which fits a 320px phone on its own line.
+  // Two 40px buttons (inbox, and the menu holding payments, offers, help and
+  // account): 86px, so the brand keeps the rest of the line on any phone.
   headerIcons:    { flexDirection: 'row', gap: 6, flexShrink: 0, marginLeft: 'auto' },
   h1Light:        { fontFamily: HEADING_LIGHT, fontWeight: '300', fontSize: 44, lineHeight: 46, letterSpacing: -0.6, color: M.ink },
   h1Strong:       { fontFamily: HEADING, fontWeight: '700', fontSize: 44, lineHeight: 46, letterSpacing: -0.6, color: M.ink },
