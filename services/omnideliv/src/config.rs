@@ -113,6 +113,18 @@ pub struct Config {
     #[serde(default)]
     pub online_payment_enabled: bool,
 
+    /// Whether a foodcourt table where only some stalls accepted may be
+    /// charged for just those stalls: a capture below the authorization.
+    ///
+    /// **Off by default.** Network International's handling of a capture
+    /// below the authorized amount, and of the remainder, has never been
+    /// verified on this platform (`scripts/ni-sandbox-verify.py`,
+    /// `NI_VERIFY_CAPTURE`). While it is off such a table's hold is left
+    /// untouched and logged for ops. A standalone restaurant, which only ever
+    /// captures in full or voids, is unaffected either way.
+    #[serde(default)]
+    pub dine_in_partial_capture_enabled: bool,
+
     /// The currency every `Online` authorization is opened in. One value for
     /// the whole service: OmniDeliv has no multi-currency concept anywhere
     /// else in this crate (baskets, prices and fees are all bare cents with

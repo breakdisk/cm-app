@@ -6,6 +6,7 @@
  */
 import React, { useCallback, useState } from 'react';
 import { KeyboardAvoidingView, Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, View, Alert } from 'react-native';
+import { useKeyboardHeight } from '../../hooks/useKeyboardHeight';
 import { useFocusEffect } from '@react-navigation/native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useSelector } from 'react-redux';
@@ -15,8 +16,19 @@ import { useShipments } from '../../hooks/useShipments';
 import { speechAvailable } from './voice';
 import { unreadCount } from '../../services/api/inbox';
 import { resetDraft } from './home/homeDraft';
+import { KIND_LABEL, parcelPrefill, type ParcelKind } from './parcelIntent';
 import { HEADING, HEADING_LIGHT, M } from './theme';
 import { Ambient, IconButton, Label, PrimaryButton } from './ui';
+
+/** The courier's everyday jobs, one tap from Home. Each opens the parcel
+ *  booking (courier, rate card), never the vehicle planner. */
+// One word per title: a third of a 360dp phone at large text has no room
+// for two, and a long word shrinks to fit rather than breaking mid-word.
+const SEND_TILES: { kind: ParcelKind; icon: React.ComponentProps<typeof Ionicons>['name']; title: string; meta: string }[] = [
+  { kind: 'parcel',     icon: 'cube-outline',          title: 'Parcel',     meta: 'Boxes and packages' },
+  { kind: 'document',   icon: 'document-text-outline', title: 'Documents',  meta: 'Envelopes and papers' },
+  { kind: 'balikbayan', icon: 'archive-outline',       title: 'Balikbayan', meta: 'Box by sea or air to the Philippines' },
+];
 
 const SUGGESTIONS = [
   'Sofa and 2 boxes to my new place Saturday',
@@ -40,6 +52,7 @@ export const STATUS_WORDS: Record<string, string> = {
 
 export function MoveHomeScreen({ navigation }: { navigation: any }) {
   const insets = useSafeAreaInsets();
+  const keyboard = useKeyboardHeight();
   const brand = useSelector((s: RootState) => s.branding.displayName);
   const { list, refetch } = useShipments();
   const [prompt, setPrompt] = useState('');
@@ -110,6 +123,23 @@ export function MoveHomeScreen({ navigation }: { navigation: any }) {
           ))}
         </View>
 
+        <Label>Send</Label>
+        <View style={s.sendRow}>
+          {SEND_TILES.map((t) => (
+            <Pressable
+              key={t.kind}
+              onPress={() => navigation.navigate('Booking', { prefill: parcelPrefill(t.kind, { from: '', to: '' }), fromMove: true })}
+              accessibilityRole="button"
+              accessibilityLabel={`Send ${KIND_LABEL[t.kind].toLowerCase()}. ${t.meta}`}
+              style={({ pressed }) => [s.sendTile, pressed && { transform: [{ scale: 0.97 }] }]}
+            >
+              <View style={s.sendIcon}><Ionicons name={t.icon} size={19} color={M.accent} /></View>
+              <Text style={s.sendTitle} numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.7}>{t.title}</Text>
+              <Text style={s.sendMeta}>{t.meta}</Text>
+            </Pressable>
+          ))}
+        </View>
+
         <Pressable
           onPress={() => { resetDraft(); navigation.navigate('MoveHomeSet'); }}
           accessibilityRole="button"
@@ -146,7 +176,9 @@ export function MoveHomeScreen({ navigation }: { navigation: any }) {
         )}
       </ScrollView>
 
-      <View style={[s.composer, { bottom: insets.bottom + 14 }]}>
+      {/* Above the keyboard while typing: on Android the window no longer
+          shrinks for it (edge-to-edge), so the composer is lifted by hand. */}
+      <View style={[s.composer, { bottom: (keyboard > 0 ? keyboard : insets.bottom) + 14 }]}>
         <TextInput
           value={prompt}
           onChangeText={setPrompt}
@@ -189,7 +221,12 @@ const s = StyleSheet.create({
   chips:          { flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginTop: 22 },
   chip:           { paddingHorizontal: 14, paddingVertical: 11, borderRadius: 999, backgroundColor: 'rgba(255,255,255,0.04)', borderWidth: 1, borderColor: M.hairline },
   chipText:       { fontSize: 13, color: 'rgba(242,246,250,0.75)' },
-  homeCard:       { flexDirection: 'row', alignItems: 'center', gap: 13, marginTop: 20, padding: 16, borderRadius: 18, backgroundColor: 'rgba(255,255,255,0.04)', borderWidth: 1, borderColor: M.hairlineStrong },
+  sendRow:        { flexDirection: 'row', gap: 8 },
+  sendTile:       { flex: 1, minHeight: 112, padding: 10, borderRadius: 18, backgroundColor: 'rgba(255,255,255,0.04)', borderWidth: 1, borderColor: M.hairlineStrong },
+  sendIcon:       { width: 34, height: 34, borderRadius: 11, alignItems: 'center', justifyContent: 'center', backgroundColor: M.accentTint, borderWidth: 1, borderColor: M.accentBorder, marginBottom: 10 },
+  sendTitle:      { fontSize: 14, lineHeight: 18, color: M.ink },
+  sendMeta:       { fontSize: 11, lineHeight: 15, color: M.faint, marginTop: 3 },
+  homeCard:       { flexDirection: 'row', alignItems: 'center', gap: 13, marginTop: 10, padding: 16, borderRadius: 18, backgroundColor: 'rgba(255,255,255,0.04)', borderWidth: 1, borderColor: M.hairlineStrong },
   homeTitle:      { fontSize: 14, color: M.ink },
   homeMeta:       { fontSize: 11, color: M.faint, marginTop: 3 },
   soon:           { fontSize: 10, letterSpacing: 1.6, color: M.label, paddingHorizontal: 8, paddingVertical: 4, borderRadius: 7, borderWidth: 1, borderColor: M.hairlineStrong },

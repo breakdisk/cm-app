@@ -28,6 +28,9 @@ import { ArMeasurementModule } from '../../../modules/ar-measurement/src';
 import { combineLoad, dimsFromScan, formatDims, formatVolume, volumeCm3, type ItemDims } from './scan';
 import { formatKg, formatMoney } from './format';
 import { HEADING, M } from './theme';
+import { PARCEL_MAX_KG } from './parcelIntent';
+import { quoteProblem } from './quoteError';
+import { useKeyboardHeight } from '../../hooks/useKeyboardHeight';
 import { Ambient, Field, GhostButton, Label, Panel, PrimaryButton, Stepper, Toggle, TopBar } from './ui';
 
 function makeKey(): string {
@@ -43,6 +46,7 @@ const cm = (v: string) => (v ? Math.round(Number(v)) : undefined);
 
 export function MovePlanScreen({ navigation, route }: { navigation: any; route: any }) {
   const insets = useSafeAreaInsets();
+  const keyboard = useKeyboardHeight();
   const dispatch = useDispatch<AppDispatch>();
   const auth = useSelector((s: RootState) => s.auth);
   const parsed: ParsedMove = route.params?.parsed ?? { items: [], from: '', to: '', when: '' };
@@ -56,7 +60,7 @@ export function MovePlanScreen({ navigation, route }: { navigation: any; route: 
   const [toLine, setToLine] = useState(parsed.to);
   const [toCity, setToCity] = useState('');
   const [country, setCountry] = useState('PH');
-  const [weightKg, setWeightKg] = useState('');
+  const [weightKg, setWeightKg] = useState(parsed.weightKg !== undefined ? String(parsed.weightKg) : '');
   const [lengthCm, setLengthCm] = useState('');
   const [widthCm, setWidthCm] = useState('');
   const [heightCm, setHeightCm] = useState('');
@@ -137,11 +141,36 @@ export function MovePlanScreen({ navigation, route }: { navigation: any; route: 
   }
 
   const grams = Math.round((parseFloat(weightKg) || 0) * 1000);
-  const ready =
-    fromLine.trim().length >= 5 && fromCity.trim().length >= 2 &&
-    toLine.trim().length >= 5 && toCity.trim().length >= 2 &&
-    country.trim().length === 2 && grams > 0 &&
-    positive(lengthCm) && positive(widthCm) && positive(heightCm);
+  // What the quote still waits on, in the order the form asks for it.
+  const missing = [
+    fromLine.trim().length < 5 && 'pickup street',
+    fromCity.trim().length < 2 && 'pickup city',
+    toLine.trim().length < 5 && 'drop-off street',
+    toCity.trim().length < 2 && 'drop-off city',
+    country.trim().length !== 2 && 'country',
+    grams <= 0 && 'total weight',
+    !(positive(lengthCm) && positive(widthCm) && positive(heightCm)) && 'a valid size',
+  ].filter((x): x is string => !!x);
+  const ready = missing.length === 0;
+  const problem = quoteError ? quoteProblem(quoteError) : null;
+  // Small enough to go by courier when no vehicle is free.
+  const parcelSized = grams > 0 && grams <= PARCEL_MAX_KG * 1000;
+
+  function sendAsParcel() {
+    const description = items.filter((i) => i.name.trim()).map((i) => (i.qty > 1 ? `${i.qty} × ${i.name.trim()}` : i.name.trim())).join(', ');
+    navigation.navigate('Booking', {
+      fromMove: true,
+      prefill: {
+        kind: 'parcel',
+        ...(fromLine.trim() ? { from_line: fromLine.trim() } : {}),
+        ...(fromCity.trim() ? { from_city: fromCity.trim() } : {}),
+        ...(toLine.trim() ? { to_line: toLine.trim() } : {}),
+        ...(toCity.trim() ? { to_city: toCity.trim() } : {}),
+        ...(grams > 0 ? { weight_kg: grams / 1000 } : {}),
+        ...(description ? { description } : {}),
+      },
+    });
+  }
 
   const accessorials = useMemo(
     () => Object.entries(units).filter(([, n]) => n > 0).map(([code, n]) => ({ code, units: n })),
@@ -299,8 +328,12 @@ export function MovePlanScreen({ navigation, route }: { navigation: any; route: 
       <Ambient />
       <TopBar label="The plan" onBack={() => navigation.goBack()} />
 
+      {/* While typing, the list ends at the keyboard (Android edge-to-edge
+          no longer shrinks the window for it), so the field being typed in
+          scrolls into view instead of sitting under the keys. */}
       <ScrollView
-        contentContainerStyle={{ paddingHorizontal: 20, paddingTop: 6, paddingBottom: 240 + insets.bottom }}
+        style={{ marginBottom: keyboard }}
+        contentContainerStyle={{ paddingHorizontal: 20, paddingTop: 6, paddingBottom: keyboard > 0 ? 24 : 240 + insets.bottom }}
         keyboardShouldPersistTaps="handled"
       >
         <Panel>
@@ -321,15 +354,25 @@ export function MovePlanScreen({ navigation, route }: { navigation: any; route: 
               <Text style={s.vehicle}>Pricing…</Text>
               <ActivityIndicator color={M.accent} />
             </View>
-          ) : quoteError ? (
+          ) : problem ? (
             <>
               <Text style={s.vehicle}>No price yet</Text>
-              <Text style={[s.note, { color: M.amberText }]}>{quoteError}</Text>
+              <Text style={[s.note, { color: M.amberText }]}>{problem.text}</Text>
+              {problem.noVehicle && parcelSized && (
+                <>
+                  <Text style={s.note}>At this weight it can go by parcel courier instead, door to door.</Text>
+                  <GhostButton label="SEND IT AS A PARCEL" onPress={sendAsParcel} style={{ marginTop: 12 }} />
+                </>
+              )}
             </>
           ) : (
             <>
               <Text style={s.vehicle}>Confirm the move</Text>
-              <Text style={s.note}>Check the route and the load below. The vehicle and the price follow.</Text>
+              <Text style={s.note}>
+                {missing.length
+                  ? `Still needed for a price: ${missing.join(', ')}.`
+                  : 'Check the route and the load below. The vehicle and the price follow.'}
+              </Text>
             </>
           )}
         </Panel>
@@ -603,6 +646,7 @@ export function MovePlanScreen({ navigation, route }: { navigation: any; route: 
         </View>
       </ScrollView>
 
+      {keyboard === 0 && (
       <View style={[s.sheet, { bottom: insets.bottom + 14 }]}>
         <View style={s.sheetTop}>
           <View>
@@ -621,6 +665,7 @@ export function MovePlanScreen({ navigation, route }: { navigation: any; route: 
           style={{ marginTop: 14 }}
         />
       </View>
+      )}
     </KeyboardAvoidingView>
   );
 }
