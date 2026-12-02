@@ -2,7 +2,8 @@
  * "LogisticOS Move" — the consumer moving app from the mobile design handoff.
  *
  * One stack with Home as the only entry point (the design has no tab bar).
- * Shared screens — support, profile, invoices, the card-payment flow — are the
+ * Shared screens — support, profile, invoices, the card-payment flow, the
+ * parcel booking — are the
  * existing ones. Some of them navigate to "Tabs"; that name is kept here and
  * lands on Home.
  */
@@ -36,6 +37,7 @@ import { InvoiceDetailScreen } from '../screens/invoices/InvoiceDetailScreen';
 import { NotificationsScreen } from '../screens/notifications/NotificationsScreen';
 import { PaymentWebViewScreen } from '../screens/booking/PaymentWebView';
 import { BookingConfirmationPendingScreen } from '../screens/booking/BookingConfirmationPending';
+import { BookingScreen } from '../screens/booking/BookingScreen';
 import { CollectionScreen } from '../screens/collection/CollectionScreen';
 import { ReceiptScreen } from '../screens/history/ReceiptScreen';
 
@@ -77,6 +79,8 @@ export function MoveNavigator() {
       <Stack.Screen name="Notifications" component={NotificationsScreen} />
       <Stack.Screen name="PaymentWebView" component={PaymentWebViewScreen} />
       <Stack.Screen name="BookingConfirmationPending" component={BookingConfirmationPendingScreen} />
+      {/* Parcel, documents and balikbayan boxes: the courier booking, not a vehicle. */}
+      <Stack.Screen name="Booking" component={BookingScreen} />
       <Stack.Screen name="Collection" component={CollectionScreen} />
       <Stack.Screen name="Receipt" component={ReceiptScreen} />
       <Stack.Screen name="Tabs" component={MoveHomeScreen} />

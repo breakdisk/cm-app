@@ -37,13 +37,30 @@ export interface ParsedMove {
   from: string;
   to: string;
   when: string;
+  /** A stated total weight ("1 kg", "500 g"). Absent when none was said. */
+  weightKg?: number;
 }
 
 // A time needs am/pm or minutes: "at 12 Elm St" is an address, not noon.
 const WHEN =
   /\b(today|tonight|tomorrow|this (?:morning|afternoon|evening|weekend)|next week|(?:on )?(?:mon|tues|wednes|thurs|fri|satur|sun)day|at \d{1,2}(?::\d{2}\s*(?:am|pm)?|\s*(?:am|pm)))\b|\b\d{1,2}(?::\d{2})?\s*(?:am|pm)\b/gi;
 
-const LEADING_VERB = /^(?:please\s+)?(?:i\s+(?:want|need)\s+to\s+)?(?:move|moving|haul|deliver|send|ship|take|bring|pick up|get)\s+/i;
+const LEADING_VERB = /^(?:please\s+)?(?:(?:i|we)\s+(?:want|need|would like|'d like)\s+to\s+)?(?:move|moving|haul|deliver|send|ship|take|bring|pick up|get)\s+/i;
+
+/** "1 kg", "1.5kg", "2 kilos", "500 g". Grams only with a space-free unit
+ *  word, so "2 g" reads but "2 glasses" does not. */
+const WEIGHT = /\b(\d+(?:[.,]\d+)?)\s*(kgs?|kilos?|kilograms?|grams?|g)\b/i;
+
+/** Words that announce a direction and would otherwise end an item's name. */
+const DIRECTION_TAIL = /\s+(?:going|heading|headed|bound|that goes|which goes)$/i;
+
+export function readWeightKg(text: string): number | undefined {
+  const m = text.match(WEIGHT);
+  if (!m) return undefined;
+  const n = Number(m[1].replace(',', '.'));
+  if (!Number.isFinite(n) || n <= 0) return undefined;
+  return /^g|^gram/i.test(m[2]) ? n / 1000 : n;
+}
 const ARTICLE = /^(?:my|the|our|a|an|some)\s+/i;
 const NUMBER_WORDS: Record<string, number> = {
   one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9, ten: 10,
@@ -72,26 +89,39 @@ export function parsePrompt(input: string): ParsedMove {
   const when = tidy((text.match(WHEN) ?? []).map(tidy).join(' '));
   text = tidy(text.replace(WHEN, ' '));
 
+  const weightKg = readWeightKg(text);
+  text = tidy(text.replace(WEIGHT, ' '));
+
+  // The request phrase first: the "to" in "I want to send" is not a
+  // destination.
+  text = text.replace(LEADING_VERB, '');
+
   let from = '';
   let to = '';
   const fromTo = text.match(/\bfrom\s+(.+?)\s+to\s+(.+)$/i);
+  // "… going to Dubai from Abu Dhabi": the destination named first.
+  const toFrom = text.match(/\s+to\s+(.+?)\s+from\s+(.+)$/i);
   const toOnly = text.match(/\s+to\s+(.+)$/i);
   if (fromTo && fromTo.index !== undefined) {
     from = tidy(fromTo[1]);
     to = tidy(fromTo[2]);
     text = text.slice(0, fromTo.index);
+  } else if (toFrom && toFrom.index !== undefined) {
+    to = tidy(toFrom[1]);
+    from = tidy(toFrom[2]);
+    text = text.slice(0, toFrom.index);
   } else if (toOnly && toOnly.index !== undefined) {
     to = tidy(toOnly[1]);
     text = text.slice(0, toOnly.index);
   }
 
-  const items = text
-    .replace(LEADING_VERB, '')
+  const items = tidy(text)
+    .replace(DIRECTION_TAIL, '')
     .split(/,|\band\b|\+|&/i)
     .map(toItem)
     .filter((i): i is ParsedItem => i !== null);
 
-  return { items, from, to, when };
+  return weightKg !== undefined ? { items, from, to, when, weightKg } : { items, from, to, when };
 }
 
 /** "3 items · 1 pickup · 1 drop-off · tomorrow at 2 PM" — the thinking screen's

@@ -16,6 +16,13 @@ import { classifyIntent, describeParse, parsePrompt } from './parsePrompt';
 import { classifyPrompt, route as routePrompt, type Classification, type Routed } from '../../services/api/classify';
 import { isHomeMove, readChips, readHome, sizeFromRead, SIZES_BY_TYPE, type HomeRead } from '../../services/api/homeMove';
 import { resetDraft, emptyDraft } from './home/homeDraft';
+import { describeParcel, parcelKind, parcelPrefill, stillNeeded, type ParcelKind } from './parcelIntent';
+
+const SERVICE_LINE: Record<ParcelKind, string> = {
+  parcel: 'Parcel courier, door to door — no vehicle to hire',
+  document: 'Documents courier, door to door',
+  balikbayan: 'Balikbayan box — sea or air freight to the Philippines',
+};
 
 /** The design's floor for trusting the server's reading of a home sentence. */
 const HOME_CONFIDENCE = 0.6;
@@ -108,9 +115,27 @@ export function MoveThinkingScreen({ navigation, route }: { navigation: any; rou
     if (routed?.intent === 'support') navigation.replace('Support', { initialMessage: prompt });
   }, [routed, navigation, prompt]);
 
-  const parsed = routed?.parsed ?? regex;
+  // The server reads items and the route but not a weight; a stated weight
+  // comes from the on-device reading either way.
+  const parsed = useMemo(() => {
+    const base = routed?.parsed ?? regex;
+    return base.weightKg === undefined && regex.weightKg !== undefined ? { ...base, weightKg: regex.weightKg } : base;
+  }, [routed, regex]);
 
-  const steps = useMemo(() => home ? [
+  // A parcel, documents or a balikbayan box: the parcel booking, not a
+  // vehicle. Decided on-device, so it holds with the AI layer down.
+  const parcel = useMemo(() => {
+    if (routed?.intent !== 'book') return null;
+    const kind = parcelKind(prompt, parsed.items.map((i) => i.name), parsed.weightKg);
+    return kind ? parcelPrefill(kind, parsed) : null;
+  }, [routed, prompt, parsed]);
+
+  const steps = useMemo(() => parcel ? [
+    { title: 'Read your message', meta: describeParcel(parcel) },
+    { title: 'Picked the service', meta: SERVICE_LINE[parcel.kind] },
+    { title: 'Checked what is missing', meta: `Still needed: ${stillNeeded(parcel).join(', ')}` },
+    { title: 'Ready for your check', meta: 'You fill in the rest next. Nothing is booked until you confirm' },
+  ] : home ? [
     { title: 'Read your message', meta: 'Whole-home relocation — not a single load' },
     { title: 'Matched the property', meta: readChips(home.read, home.size).join(' · ') || 'Property type still needed' },
     { title: 'Loaded the room list', meta: 'Rooms with a preset inventory each' },
@@ -130,7 +155,7 @@ export function MoveThinkingScreen({ navigation, route }: { navigation: any; rou
     { title: 'Sized the vehicle', meta: 'From the weight and size of the load' },
     { title: 'Priced it off the rate card', meta: 'Base + per km + per kg, on billable weight' },
     { title: 'Ready for your check', meta: 'Nothing is booked until you lock it in' },
-  ], [parsed, home]);
+  ], [parsed, home, parcel]);
 
   const [step, setStep] = useState(0);
   useEffect(() => {
@@ -143,7 +168,9 @@ export function MoveThinkingScreen({ navigation, route }: { navigation: any; rou
       return () => clearTimeout(t);
     }
     const t = setTimeout(() => {
-      if (home) {
+      if (parcel) {
+        navigation.replace('Booking', { prefill: parcel, fromMove: true });
+      } else if (home) {
         // Type and size both read, confidently: straight to the rooms.
         // Anything less: the property step, with what was read filled in.
         const base = emptyDraft().property;
@@ -166,7 +193,7 @@ export function MoveThinkingScreen({ navigation, route }: { navigation: any; rou
       }
     }, LAND_MS);
     return () => clearTimeout(t);
-  }, [step, steps.length, navigation, parsed, routed, home, prompt]);
+  }, [step, steps.length, navigation, parsed, routed, home, prompt, parcel]);
 
   return (
     <View style={[s.root, { paddingTop: insets.top + 16, paddingBottom: insets.bottom + 40 }]}>

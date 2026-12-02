@@ -43,6 +43,8 @@ import { lookupByPostalCode, lookupByCity, type AddressCode } from "../../servic
 import { getStoredCustomerId, getStoredToken, logout } from "../../services/api/auth";
 import { getMyTenant } from "../../services/api/tenant";
 import { savePendingShipment } from "../../db/sync";
+import { COUNTRY_FOR_CURRENCY } from "../../services/api/move";
+import { describeParcel, stillNeeded, type ParcelPrefill } from "../move/parcelIntent";
 
 const CANVAS  = "#050810";
 const CYAN    = "#00E5FF";
@@ -230,21 +232,58 @@ export function BookingScreen({ route }: { route?: any }) {
     getStoredToken().then((t) => setIsDemo(!t));
   }, []);
 
-  // Pre-populate form when arriving from QuoteScreen
+  // Pre-populate the form: from QuoteScreen (sizes + freight mode), or from
+  // the Move app's prompt and tiles (a parcel kind + whatever was said).
+  // Only what was given is filled; every other field stays for the customer.
+  const prefill = route?.params?.prefill as (Partial<ParcelPrefill> & {
+    length_cm?: number; width_cm?: number; height_cm?: number; freight_mode?: FreightMode;
+  }) | undefined;
+  const parcelKindParam = prefill?.kind;
+  // Opened inside the Move app's stack: no tab bar, so it needs its own back.
+  const fromMove: boolean = !!route?.params?.fromMove;
+  // Opened from a typed request (not a bare tile): say what was read.
+  const fromPrompt: boolean = !!prefill?.kind && Object.keys(prefill).some((k) => k !== 'kind' && k !== 'description');
   React.useEffect(() => {
-    const prefill = route?.params?.prefill;
     if (!prefill) return;
-    if (prefill.weight_kg || prefill.length_cm || prefill.width_cm || prefill.height_cm) {
+    const desc = prefill.description ?? "";
+    if (prefill.weight_kg || prefill.length_cm || prefill.width_cm || prefill.height_cm || desc) {
       setPieces([{
         weight: prefill.weight_kg ? String(prefill.weight_kg) : "",
         l:      prefill.length_cm ? String(prefill.length_cm) : "",
         w:      prefill.width_cm  ? String(prefill.width_cm)  : "",
         h:      prefill.height_cm ? String(prefill.height_cm) : "",
-        description: "",
+        description: desc,
       }]);
     }
-    if (prefill.freight_mode) setFreightMode(prefill.freight_mode as FreightMode);
-    setReceiverCountry('PH');
+    if (prefill.weight_kg) setWeight(String(prefill.weight_kg));
+    if (desc) setDescription(desc);
+    if (prefill.from_line) setSenderAddress(prefill.from_line);
+    if (prefill.from_city) setSenderCity(prefill.from_city);
+    if (prefill.to_line)   setReceiverAddress(prefill.to_line);
+    if (prefill.to_city)   setReceiverCity(prefill.to_city);
+    if (prefill.freight_mode) setFreightMode(prefill.freight_mode);
+
+    if (!prefill.kind) {
+      // QuoteScreen: the balikbayan quote is always to the Philippines.
+      setReceiverCountry('PH');
+      return;
+    }
+    if (prefill.kind === 'balikbayan') {
+      setReceiverCountry('PH');
+      setFreightMode(prefill.freight_mode ?? 'sea');
+    }
+    // A parcel stays in the tenant's own country unless the customer says
+    // otherwise: "Abu Dhabi to Dubai" for a UAE tenant is local, not PH → AE.
+    let cancelled = false;
+    getMyTenant()
+      .then((t) => {
+        const home = t.currency ? COUNTRY_FOR_CURRENCY[t.currency] : undefined;
+        if (cancelled || !home) return;
+        setSenderCountry(home);
+        if (prefill.kind !== 'balikbayan') setReceiverCountry(home);
+      })
+      .catch(() => {});
+    return () => { cancelled = true; };
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Toast & loading
@@ -732,10 +771,34 @@ export function BookingScreen({ route }: { route?: any }) {
             style={s.hero}
           >
             <FadeInView fromY={-12}>
-              <Text style={s.heroTitle}>New Shipment</Text>
+              {fromMove && (
+                <Pressable
+                  onPress={() => (step > 1 ? setStep(step - 1) : navigation.goBack())}
+                  accessibilityRole="button"
+                  accessibilityLabel={step > 1 ? "Previous step" : "Back"}
+                  hitSlop={10}
+                  style={s.heroBack}
+                >
+                  <Ionicons name="chevron-back" size={20} color="#FFF" />
+                </Pressable>
+              )}
+              <Text style={s.heroTitle}>{parcelKindParam ? `Send ${parcelKindParam === 'parcel' ? 'a parcel' : parcelKindParam === 'document' ? 'documents' : 'a balikbayan box'}` : "New Shipment"}</Text>
               <Text style={s.heroSub}>Step {step} of {totalSteps}</Text>
             </FadeInView>
           </LinearGradient>
+        )}
+
+        {/* What the Move app's prompt already gave, and what is still to fill in */}
+        {fromPrompt && prefill?.kind && step === 1 && !confirmedAwb && (
+          <FadeInView delay={20} fromY={-8} style={s.prefillNote}>
+            <Ionicons name="sparkles-outline" size={15} color={CYAN} />
+            <View style={{ flex: 1 }}>
+              <Text style={s.prefillTitle}>From your message: {describeParcel({ ...prefill, kind: prefill.kind })}</Text>
+              <Text style={s.prefillBody}>
+                Still needed: {stillNeeded({ ...prefill, kind: prefill.kind }).join(", ")}.
+              </Text>
+            </View>
+          </FadeInView>
         )}
 
         {/* Demo-mode banner — no real JWT, booking will be rejected */}
@@ -1409,6 +1472,10 @@ const s = StyleSheet.create({
   demoBannerBtn:     { paddingHorizontal: 12, paddingVertical: 7, borderRadius: 8, borderWidth: 1, borderColor: "rgba(255,59,92,0.5)", alignSelf: "flex-start", marginTop: 8 },
   demoBannerBtnText: { fontSize: 12, fontFamily: "SpaceGrotesk-SemiBold", color: "#FF3B5C" },
   hero:              { paddingHorizontal: 20, paddingTop: 52, paddingBottom: 12 },
+  heroBack:          { width: 36, height: 36, borderRadius: 12, alignItems: "center", justifyContent: "center", backgroundColor: GLASS, borderWidth: 1, borderColor: BORDER, marginBottom: 12 },
+  prefillNote:       { flexDirection: "row", gap: 10, marginHorizontal: 16, marginBottom: 12, padding: 12, borderRadius: 12, backgroundColor: "rgba(0,229,255,0.06)", borderWidth: 1, borderColor: "rgba(0,229,255,0.22)" },
+  prefillTitle:      { fontSize: 13, fontWeight: "600", color: "#FFF" },
+  prefillBody:       { fontSize: 12, lineHeight: 17, color: "rgba(255,255,255,0.55)", marginTop: 3 },
   heroTitle:         { fontSize: 26, fontWeight: "700", color: "#FFF", fontFamily: "SpaceGrotesk-Bold" },
   heroSub:           { fontSize: 13, color: "rgba(255,255,255,0.4)", marginTop: 4 },
 
