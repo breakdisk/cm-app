@@ -30,7 +30,7 @@ import { formatKg, formatMoney } from './format';
 import { HEADING, M } from './theme';
 import { PARCEL_MAX_KG } from './parcelIntent';
 import { quoteProblem } from './quoteError';
-import { useKeyboardHeight } from '../../hooks/useKeyboardHeight';
+import { keyboardOpen, useKeyboardHeight } from '../../hooks/useKeyboardHeight';
 import { Ambient, Field, GhostButton, Label, Panel, PrimaryButton, Stepper, Toggle, TopBar } from './ui';
 
 function makeKey(): string {
@@ -333,7 +333,7 @@ export function MovePlanScreen({ navigation, route }: { navigation: any; route: 
           scrolls into view instead of sitting under the keys. */}
       <ScrollView
         style={{ marginBottom: keyboard }}
-        contentContainerStyle={{ paddingHorizontal: 20, paddingTop: 6, paddingBottom: keyboard > 0 ? 24 : 240 + insets.bottom }}
+        contentContainerStyle={{ paddingHorizontal: 20, paddingTop: 6, paddingBottom: keyboardOpen(keyboard) ? 24 : 240 + insets.bottom }}
         keyboardShouldPersistTaps="handled"
       >
         <Panel>
@@ -646,7 +646,7 @@ export function MovePlanScreen({ navigation, route }: { navigation: any; route: 
         </View>
       </ScrollView>
 
-      {keyboard === 0 && (
+      {!keyboardOpen(keyboard) && (
       <View style={[s.sheet, { bottom: insets.bottom + 14 }]}>
         <View style={s.sheetTop}>
           <View>

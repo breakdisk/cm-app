@@ -38,7 +38,7 @@ import type { AppDispatch, RootState } from "../../store";
 import { AwbQRCode } from "../../components/AwbQRCode";
 import { DeliveryPinCard } from "../../components/DeliveryPinCard";
 import Toast from "../../components/Toast";
-import { useKeyboardHeight } from "../../hooks/useKeyboardHeight";
+import { keyboardOpen, useKeyboardHeight } from "../../hooks/useKeyboardHeight";
 import * as shipmentsService from "../../services/api/shipments";
 import { lookupByPostalCode, lookupByCity, type AddressCode } from "../../services/api/addresses";
 import { getStoredCustomerId, getStoredToken, logout } from "../../services/api/auth";
@@ -786,7 +786,7 @@ export function BookingScreen({ route }: { route?: any }) {
           being typed in scrolls into view rather than sitting under the keys. */}
       <ScrollView
         style={{ marginBottom: keyboard }}
-        contentContainerStyle={{ paddingBottom: keyboard > 0 ? 24 : 40 }}
+        contentContainerStyle={{ paddingBottom: keyboardOpen(keyboard) ? 24 : 40 }}
         keyboardShouldPersistTaps="handled"
       >
 

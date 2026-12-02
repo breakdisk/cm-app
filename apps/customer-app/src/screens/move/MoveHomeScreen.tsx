@@ -6,7 +6,7 @@
  */
 import React, { useCallback, useState } from 'react';
 import { KeyboardAvoidingView, Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, View, Alert } from 'react-native';
-import { useKeyboardHeight } from '../../hooks/useKeyboardHeight';
+import { keyboardOpen, useKeyboardHeight } from '../../hooks/useKeyboardHeight';
 import { useFocusEffect } from '@react-navigation/native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useSelector } from 'react-redux';
@@ -217,8 +217,10 @@ export function MoveHomeScreen({ navigation }: { navigation: any }) {
       </ScrollView>
 
       {/* Above the keyboard while typing: on Android the window no longer
-          shrinks for it (edge-to-edge), so the composer is lifted by hand. */}
-      <View style={[s.composer, { bottom: (keyboard > 0 ? keyboard : insets.bottom) + 14 }]}>
+          shrinks for it (edge-to-edge), so the composer is lifted by hand.
+          Closed, `keyboard` is 0 or the hook's 1 px nudge — added on so the
+          nudge moves something and the first keyboard gets reported. */}
+      <View style={[s.composer, { bottom: (keyboardOpen(keyboard) ? keyboard : insets.bottom + keyboard) + 14 }]}>
         <TextInput
           value={prompt}
           onChangeText={setPrompt}
