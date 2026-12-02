@@ -44,7 +44,7 @@ import { getStoredCustomerId, getStoredToken, logout } from "../../services/api/
 import { getMyTenant } from "../../services/api/tenant";
 import { savePendingShipment } from "../../db/sync";
 import { COUNTRY_FOR_CURRENCY } from "../../services/api/move";
-import { describeParcel, stillNeeded, type ParcelPrefill } from "../move/parcelIntent";
+import { describeParcel, stillNeededLine, type ParcelPrefill } from "../move/parcelIntent";
 
 const CANVAS  = "#050810";
 const CYAN    = "#00E5FF";
@@ -243,20 +243,31 @@ export function BookingScreen({ route }: { route?: any }) {
   const fromMove: boolean = !!route?.params?.fromMove;
   // Opened from a typed request (not a bare tile): say what was read.
   const fromPrompt: boolean = !!prefill?.kind && Object.keys(prefill).some((k) => k !== 'kind' && k !== 'description');
+  // Opened from a photo: 'read' when the AI made it out, 'unread' when it
+  // could not (AI down, no signal, a blurry shot) and the form is the backup.
+  const photo = route?.params?.photo as { uri: string; status: 'read' | 'unread' } | undefined;
   React.useEffect(() => {
     if (!prefill) return;
     const desc = prefill.description ?? "";
-    if (prefill.weight_kg || prefill.length_cm || prefill.width_cm || prefill.height_cm || desc) {
-      setPieces([{
+    const count = Math.max(1, Math.min(prefill.pieces ?? 1, 20));
+    if (prefill.weight_kg || prefill.length_cm || prefill.width_cm || prefill.height_cm || desc || count > 1) {
+      const first: PieceEntry = {
         weight: prefill.weight_kg ? String(prefill.weight_kg) : "",
         l:      prefill.length_cm ? String(prefill.length_cm) : "",
         w:      prefill.width_cm  ? String(prefill.width_cm)  : "",
         h:      prefill.height_cm ? String(prefill.height_cm) : "",
         description: desc,
-      }]);
+      };
+      // A photo of three boxes is three pieces, each weighed on its own.
+      setPieces([first, ...Array.from({ length: count - 1 }, () => ({ ...EMPTY_PIECE }))]);
     }
+    if (prefill.from_name)  setSenderName(prefill.from_name);
+    if (prefill.from_phone) setSenderPhone(prefill.from_phone);
+    if (prefill.to_name)    setReceiverName(prefill.to_name);
+    if (prefill.to_phone)   setReceiverPhone(prefill.to_phone);
     if (prefill.weight_kg) setWeight(String(prefill.weight_kg));
-    if (desc) setDescription(desc);
+    if (desc) setDescription(count > 1 ? `${count} pieces · ${desc}` : desc);
+    else if (count > 1) setDescription(`${count} pieces`);
     if (prefill.from_line) setSenderAddress(prefill.from_line);
     if (prefill.from_city) setSenderCity(prefill.from_city);
     if (prefill.to_line)   setReceiverAddress(prefill.to_line);
@@ -272,6 +283,9 @@ export function BookingScreen({ route }: { route?: any }) {
       setReceiverCountry('PH');
       setFreightMode(prefill.freight_mode ?? 'sea');
     }
+    // A country written on the label wins over every default below.
+    if (prefill.from_country) setSenderCountry(prefill.from_country);
+    if (prefill.to_country)   setReceiverCountry(prefill.to_country);
     // A parcel stays in the tenant's own country unless the customer says
     // otherwise: "Abu Dhabi to Dubai" for a UAE tenant is local, not PH → AE.
     let cancelled = false;
@@ -279,8 +293,8 @@ export function BookingScreen({ route }: { route?: any }) {
       .then((t) => {
         const home = t.currency ? COUNTRY_FOR_CURRENCY[t.currency] : undefined;
         if (cancelled || !home) return;
-        setSenderCountry(home);
-        if (prefill.kind !== 'balikbayan') setReceiverCountry(home);
+        if (!prefill.from_country) setSenderCountry(home);
+        if (prefill.kind !== 'balikbayan' && !prefill.to_country) setReceiverCountry(home);
       })
       .catch(() => {});
     return () => { cancelled = true; };
@@ -789,14 +803,32 @@ export function BookingScreen({ route }: { route?: any }) {
         )}
 
         {/* What the Move app's prompt already gave, and what is still to fill in */}
-        {fromPrompt && prefill?.kind && step === 1 && !confirmedAwb && (
+        {photo && prefill?.kind && step === 1 && !confirmedAwb && (
+          <FadeInView delay={20} fromY={-8} style={s.prefillNote}>
+            <Image source={{ uri: photo.uri }} style={s.prefillThumb} accessibilityLabel="The photo you took" />
+            <View style={{ flex: 1 }}>
+              <Text style={s.prefillTitle}>
+                {photo.status === 'read'
+                  ? `From your photo: ${describeParcel({ ...prefill, kind: prefill.kind })}`
+                  : "Couldn't read the photo just now"}
+              </Text>
+              <Text style={s.prefillBody}>
+                {photo.status === 'read'
+                  ? `Check the names and numbers it filled in. ${stillNeededLine({ ...prefill, kind: prefill.kind })}`.trim()
+                  : "Fill in the details below — nothing was guessed."}
+              </Text>
+            </View>
+          </FadeInView>
+        )}
+
+        {!photo && fromPrompt && prefill?.kind && step === 1 && !confirmedAwb && (
           <FadeInView delay={20} fromY={-8} style={s.prefillNote}>
             <Ionicons name="sparkles-outline" size={15} color={CYAN} />
             <View style={{ flex: 1 }}>
               <Text style={s.prefillTitle}>From your message: {describeParcel({ ...prefill, kind: prefill.kind })}</Text>
-              <Text style={s.prefillBody}>
-                Still needed: {stillNeeded({ ...prefill, kind: prefill.kind }).join(", ")}.
-              </Text>
+              {!!stillNeededLine({ ...prefill, kind: prefill.kind }) && (
+                <Text style={s.prefillBody}>{stillNeededLine({ ...prefill, kind: prefill.kind })}</Text>
+              )}
             </View>
           </FadeInView>
         )}
@@ -1473,6 +1505,7 @@ const s = StyleSheet.create({
   demoBannerBtnText: { fontSize: 12, fontFamily: "SpaceGrotesk-SemiBold", color: "#FF3B5C" },
   hero:              { paddingHorizontal: 20, paddingTop: 52, paddingBottom: 12 },
   heroBack:          { width: 36, height: 36, borderRadius: 12, alignItems: "center", justifyContent: "center", backgroundColor: GLASS, borderWidth: 1, borderColor: BORDER, marginBottom: 12 },
+  prefillThumb:      { width: 52, height: 52, borderRadius: 8, backgroundColor: "rgba(255,255,255,0.06)" },
   prefillNote:       { flexDirection: "row", gap: 10, marginHorizontal: 16, marginBottom: 12, padding: 12, borderRadius: 12, backgroundColor: "rgba(0,229,255,0.06)", borderWidth: 1, borderColor: "rgba(0,229,255,0.22)" },
   prefillTitle:      { fontSize: 13, fontWeight: "600", color: "#FFF" },
   prefillBody:       { fontSize: 12, lineHeight: 17, color: "rgba(255,255,255,0.55)", marginTop: 3 },

@@ -14,6 +14,9 @@ import { Ionicons } from '@expo/vector-icons';
 import type { RootState } from '../../store';
 import { useShipments } from '../../hooks/useShipments';
 import { speechAvailable } from './voice';
+import * as ImagePicker from 'expo-image-picker';
+import { processKycImage } from '../../utils/imageProcessing';
+import { handOffPhoto } from './photoIntent';
 import { unreadCount } from '../../services/api/inbox';
 import { resetDraft } from './home/homeDraft';
 import { KIND_LABEL, parcelPrefill, type ParcelKind } from './parcelIntent';
@@ -76,6 +79,43 @@ export function MoveHomeScreen({ navigation }: { navigation: any }) {
     // on-device reading. With no job running, a question is still a booking.
     navigation.navigate('MoveThinking', { prompt: text, mode: 'prompt', hasActiveJob: !!active });
     setPrompt('');
+  }
+
+  // A photo of the parcel, its label or a note with the addresses: read
+  // into the booking form. Whatever is typed goes along with it.
+  const [readingPhoto, setReadingPhoto] = useState(false);
+  async function pickPhoto(source: 'camera' | 'library') {
+    try {
+      const perm = source === 'camera'
+        ? await ImagePicker.requestCameraPermissionsAsync()
+        : await ImagePicker.requestMediaLibraryPermissionsAsync();
+      if (!perm.granted) {
+        Alert.alert('Permission needed', `Allow ${source === 'camera' ? 'camera' : 'photo'} access in Settings, or type it instead.`);
+        return;
+      }
+      const result = source === 'camera'
+        ? await ImagePicker.launchCameraAsync({ quality: 1, base64: false })
+        : await ImagePicker.launchImageLibraryAsync({ mediaTypes: ['images'] as any, quality: 1, base64: false });
+      if (result.canceled || !result.assets?.length) return;
+      setReadingPhoto(true);
+      const uri = result.assets[0]!.uri;
+      // Down to 1280px: a label stays legible and the upload stays small.
+      const { base64, contentType } = await processKycImage(uri);
+      handOffPhoto({ uri, base64, mediaType: contentType });
+      navigation.navigate('MoveThinking', { prompt: prompt.trim(), mode: 'photo', photoUri: uri, hasActiveJob: !!active });
+      setPrompt('');
+    } catch {
+      Alert.alert('Photo', "Couldn't open that photo. Try again, or type it instead.");
+    } finally {
+      setReadingPhoto(false);
+    }
+  }
+  function choosePhoto() {
+    Alert.alert('Add a photo', 'The parcel, its label, or a note with both addresses.', [
+      { text: 'Take a photo', onPress: () => pickPhoto('camera') },
+      { text: 'Choose from photos', onPress: () => pickPhoto('library') },
+      { text: 'Cancel', style: 'cancel' },
+    ]);
   }
 
   return (
@@ -189,6 +229,15 @@ export function MoveHomeScreen({ navigation }: { navigation: any }) {
           accessibilityLabel="What needs moving"
         />
         <View style={s.composerRow}>
+          <Pressable
+            onPress={choosePhoto}
+            disabled={readingPhoto}
+            accessibilityRole="button"
+            accessibilityLabel="Add a photo of the parcel or its label"
+            style={({ pressed }) => [s.mic, (pressed || readingPhoto) && { transform: [{ scale: 0.92 }], opacity: 0.7 }]}
+          >
+            <Ionicons name="camera-outline" size={22} color={M.accent} />
+          </Pressable>
           {canSpeak && (
             <Pressable
               onPress={() => navigation.navigate('MoveVoice')}

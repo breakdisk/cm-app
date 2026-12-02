@@ -7,7 +7,7 @@
 ///   GET  /v1/agents/escalated    — List sessions awaiting human review
 ///   POST /v1/agents/sessions/:id/resolve — Human resolves an escalated session
 use axum::{
-    extract::{Path, Query, State},
+    extract::{DefaultBodyLimit, Path, Query, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Json},
     routing::{get, post},
@@ -26,6 +26,8 @@ use crate::AppState;
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/v1/agents/classify",                  post(classify_prompt))
+        // A phone photo is up to 5 MB of image, about 6.7 MB as base64.
+        .route("/v1/agents/read-photo",                post(read_photo).layer(DefaultBodyLimit::max(8 * 1024 * 1024)))
         .route("/v1/agents/chat",                      post(chat))
         .route("/v1/agents/chat/:id",                  get(get_chat))
         .route("/v1/agents/run",                       post(run_agent))
@@ -97,6 +99,50 @@ async fn classify_prompt(
         items = answer.extracted.items.len(), "prompt classified"
     );
     Ok((StatusCode::OK, Json(serde_json::json!({ "data": answer }))))
+}
+
+// ---------------------------------------------------------------------------
+// POST /v1/agents/read-photo — read a photo from the Move app's prompt box
+//
+// Stateless like classify: the kind of shipment, the pieces, and the sender
+// and receiver as written on a label or note. The app fills a form with it
+// for the customer to check, and opens the same form empty when this refuses
+// or fails — the photo never books anything by itself.
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+struct ReadPhotoRequest {
+    image_base64: String,
+    media_type:   String,
+    /// Anything typed alongside the photo.
+    #[serde(default)]
+    note: String,
+}
+
+async fn read_photo(
+    State(state): State<AppState>,
+    claims: AuthClaims,
+    Json(req): Json<ReadPhotoRequest>,
+) -> impl IntoResponse {
+    if !claims.can_use_ai() {
+        return Err(AppError::Forbidden { resource: "ai_features".into() });
+    }
+    crate::application::photo_read::check_image(&req.image_base64, &req.media_type)
+        .map_err(AppError::Validation)?;
+    let reading = crate::application::photo_read::read_photo(
+        state.classifier.as_ref(), &req.image_base64, &req.media_type, &req.note,
+    )
+    .await
+    .map_err(|e| {
+        tracing::warn!(tenant_id = %claims.tenant_id, err = %e, "photo reading failed — the app opens the form empty");
+        AppError::ServiceUnavailable("Couldn't read that photo right now".into())
+    })?;
+    // Counts only: names, phones and addresses stay out of the logs.
+    tracing::info!(
+        tenant_id = %claims.tenant_id, kind = ?reading.kind, confidence = reading.confidence,
+        pieces = reading.pieces, "photo read"
+    );
+    Ok((StatusCode::OK, Json(serde_json::json!({ "data": reading }))))
 }
 
 // ---------------------------------------------------------------------------

@@ -40,6 +40,15 @@ export interface ParcelPrefill {
   to_city?: string;
   weight_kg?: number;
   description?: string;
+  /** From a photo of a label or note: only what it shows. */
+  from_name?: string;
+  from_phone?: string;
+  from_country?: string;
+  to_name?: string;
+  to_phone?: string;
+  to_country?: string;
+  /** More than one piece in the photo. */
+  pieces?: number;
 }
 
 /**
@@ -77,6 +86,7 @@ export function describeParcel(p: ParcelPrefill): string {
   const from = p.from_city ?? p.from_line;
   const to = p.to_city ?? p.to_line;
   const parts: string[] = [KIND_LABEL[p.kind]];
+  if (p.pieces && p.pieces > 1) parts.push(`${p.pieces} pieces`);
   if (p.weight_kg !== undefined) parts.push(`${p.weight_kg} kg`);
   if (from && to) parts.push(`${from} → ${to}`);
   else if (to) parts.push(`to ${to}`);
@@ -92,6 +102,12 @@ export function stillNeeded(p: ParcelPrefill): string[] {
   if (!p.to_line) need.push('drop-off street');
   if (!p.to_city) need.push('drop-off city');
   if (p.weight_kg === undefined) need.push('weight');
-  need.push('who receives it');
+  if (!p.to_name || !p.to_phone) need.push('who receives it');
   return need;
+}
+
+/** "Still needed: weight, pickup city." — or nothing, when nothing is. */
+export function stillNeededLine(p: ParcelPrefill): string {
+  const need = stillNeeded(p);
+  return need.length ? `Still needed: ${need.join(', ')}.` : '';
 }
