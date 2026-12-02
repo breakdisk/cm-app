@@ -208,13 +208,17 @@ export function MoveHomeScreen({ navigation }: { navigation: any }) {
 
 const s = StyleSheet.create({
   root:           { flex: 1, backgroundColor: M.ground },
-  header:         { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: 20, paddingBottom: 8, gap: 10 },
-  brandRow:       { flexDirection: 'row', alignItems: 'center', gap: 10, flexShrink: 1 },
+  // The brand keeps its full width and the six actions wrap onto a second
+  // line when both don't fit (a long tenant name, a narrow phone or large
+  // text). Shrinking the brand instead cut it to "CA…" at 393dp and to a
+  // lone "." at 360dp with 1.3x text. It truncates only past a full line.
+  header:         { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: 20, paddingBottom: 8, columnGap: 10, rowGap: 12 },
+  brandRow:       { flexDirection: 'row', alignItems: 'center', gap: 10, flexShrink: 0, maxWidth: '100%' },
   brandRing:      { width: 26, height: 26, borderRadius: 13, borderWidth: 1, borderColor: 'rgba(0,229,255,0.5)', alignItems: 'center', justifyContent: 'center' },
   brandDot:       { width: 9, height: 9, borderRadius: 5, backgroundColor: M.accent },
   brand:          { flexShrink: 1, fontFamily: HEADING, fontWeight: '700', fontSize: 15, letterSpacing: 3.3, color: M.ink },
-  // Six 40px buttons: 6px gaps keep them and the brand ring on a 320px phone.
-  headerIcons:    { flexDirection: 'row', gap: 6, flexShrink: 0 },
+  // Six 40px buttons with 6px gaps: 270px, which fits a 320px phone on its own line.
+  headerIcons:    { flexDirection: 'row', gap: 6, flexShrink: 0, marginLeft: 'auto' },
   h1Light:        { fontFamily: HEADING_LIGHT, fontWeight: '300', fontSize: 44, lineHeight: 46, letterSpacing: -0.6, color: M.ink },
   h1Strong:       { fontFamily: HEADING, fontWeight: '700', fontSize: 44, lineHeight: 46, letterSpacing: -0.6, color: M.ink },
   sub:            { marginTop: 14, fontSize: 14, lineHeight: 21, color: M.muted, maxWidth: 300 },
