@@ -1,5 +1,8 @@
 package io.logisticos.driver.feature.pod.ui
 
+import androidx.compose.runtime.mutableIntStateOf
+import io.logisticos.driver.core.designsystem.MovePhotoFill
+import io.logisticos.driver.core.designsystem.rememberPhotoBitmap
 import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
@@ -201,7 +204,7 @@ fun PodScreen(
                             hint = "Frame the parcel at the door so it can be seen where it was left.",
                         )
                         PhotoSection(
-                            captured = state.photoPath != null,
+                            photoPath = state.photoPath,
                             onCaptured = { path -> viewModel.onPhotoCaptured(path) },
                             taskId = taskId,
                             context = context
@@ -441,7 +444,7 @@ private fun CodSection(
  */
 @Composable
 private fun PhotoSection(
-    captured: Boolean,
+    photoPath: String?,
     onCaptured: (String) -> Unit,
     taskId: String,
     context: Context
@@ -449,6 +452,11 @@ private fun PhotoSection(
     val c = LocalMoveColors.current
     // Stable file path — same name on retake so old file is overwritten cleanly.
     val photoFile = remember(taskId) { File(context.filesDir, "photo_$taskId.jpg") }
+    val captured = photoPath != null
+    // Bumped on every capture: a retake reuses the file name, so the preview
+    // needs something that changes to decode the new shot.
+    var photoVersion by remember { mutableIntStateOf(0) }
+    val photo = rememberPhotoBitmap(photoPath, photoVersion)
 
     var cameraPermissionGranted by remember {
         mutableStateOf(
@@ -469,7 +477,10 @@ private fun PhotoSection(
         if (success) {
             scope.launch(Dispatchers.IO) {
                 ImageCompressor.compressToFile(photoFile)
-                withContext(Dispatchers.Main) { onCaptured(photoFile.absolutePath) }
+                withContext(Dispatchers.Main) {
+                    photoVersion++
+                    onCaptured(photoFile.absolutePath)
+                }
             }
         }
     }
@@ -489,9 +500,11 @@ private fun PhotoSection(
         MoveViewfinder(
             Modifier
                 .height(220.dp)
-                .clickable(role = Role.Button, onClickLabel = "Take photo") { launchCamera() }
+                .clickable(role = Role.Button, onClickLabel = if (captured) "Retake photo" else "Take photo") { launchCamera() }
         ) {
-            Column(
+            if (photo != null) {
+                MovePhotoFill(photo, caption = "Tap to retake", contentDescription = "Photo of the drop you took")
+            } else Column(
                 modifier = Modifier.fillMaxSize().padding(28.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.Center,

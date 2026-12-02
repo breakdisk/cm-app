@@ -1,5 +1,8 @@
 package io.logisticos.driver.feature.pickup.ui
 
+import androidx.compose.runtime.mutableIntStateOf
+import io.logisticos.driver.core.designsystem.MovePhotoFill
+import io.logisticos.driver.core.designsystem.rememberPhotoBitmap
 import android.Manifest
 import android.content.pm.PackageManager
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -400,6 +403,9 @@ fun PickupScreen(
             // because the manifest declares <uses-permission android:name=".CAMERA"/>.
             val photoScope = rememberCoroutineScope()
             val photoFile = remember(taskId) { File(context.filesDir, "pickup_${taskId}.jpg") }
+            // Bumped on every capture: a retake reuses the file name, so the
+            // preview needs something that changes to decode the new shot.
+            var photoVersion by remember { mutableIntStateOf(0) }
             val photoUri = remember(taskId) {
                 FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", photoFile)
             }
@@ -409,7 +415,10 @@ fun PickupScreen(
                 if (success) {
                     photoScope.launch(Dispatchers.IO) {
                         ImageCompressor.compressToFile(photoFile)
-                        withContext(Dispatchers.Main) { viewModel.onPhotoCaptured(photoFile.absolutePath) }
+                        withContext(Dispatchers.Main) {
+                            photoVersion++
+                            viewModel.onPhotoCaptured(photoFile.absolutePath)
+                        }
                     }
                 }
             }
@@ -444,8 +453,15 @@ fun PickupScreen(
                 }
                 Spacer(Modifier.height(12.dp))
 
-                MoveViewfinder(Modifier.height(140.dp).clickable { launchPhotoCapture() }) {
-                    Column(
+                val photo = rememberPhotoBitmap(state.photoPath, photoVersion)
+                MoveViewfinder(
+                    Modifier
+                        .height(if (photo != null) 220.dp else 140.dp)
+                        .clickable(onClickLabel = "Retake photo") { launchPhotoCapture() }
+                ) {
+                    if (photo != null) {
+                        MovePhotoFill(photo, caption = "Tap to retake", contentDescription = "Parcel photo you took")
+                    } else Column(
                         modifier = Modifier.align(Alignment.Center).padding(horizontal = 36.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(6.dp)
