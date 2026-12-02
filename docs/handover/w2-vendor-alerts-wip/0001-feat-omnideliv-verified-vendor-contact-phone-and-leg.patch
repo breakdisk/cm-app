@@ -1,0 +1,1124 @@
+From 809c47197fee3e3a9aec8d09b1a0586e9e84f5be Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 30 Nov 2026 04:44:04 +0000
+Subject: [PATCH 1/2] feat(omnideliv): verified vendor contact phone and
+ leg.received vendor_alert
+
+ADR-0017 tier 2 prerequisite. Vendors set an E.164 contact_phone on their own
+profile (PATCH /vendors/me/contact); it starts unverified, changing it clears
+verification, and an ops admin verifies it via
+POST /admin/vendors/:id/contact-phone/verify (VENDORS_MANAGE gate).
+
+vendor.leg.received now carries vendor_alert { phone, channel } only for a
+verified phone with channel != none, looked up with one find_by_ids per order
+at both publish sites (COD checkout, payment-authorized consumer). The recovery
+re-alert publishes without it.
+
+Migration 0033 adds contact_phone, contact_phone_verified_at, alert_channel.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01M7ZtSzwRrn3DBmddCriNWV
+---
+ .../migrations/0033_vendor_contact_phone.sql  |  14 ++
+ services/omnideliv/src/api/http/orders.rs     |   9 +-
+ services/omnideliv/src/api/http/vendors.rs    | 128 ++++++++++++++
+ .../application/services/checkout_service.rs  |   2 +
+ .../services/domain_verification.rs           |   4 +-
+ .../src/application/services/leg_recovery.rs  |   9 +-
+ services/omnideliv/src/bootstrap.rs           |   4 +-
+ services/omnideliv/src/domain/entities/mod.rs |   3 +-
+ .../omnideliv/src/domain/entities/vendor.rs   | 162 ++++++++++++++++++
+ .../omnideliv/src/domain/repositories/mod.rs  |  10 ++
+ .../src/infrastructure/db/vendor_repo.rs      |  45 ++++-
+ .../src/infrastructure/messaging/mod.rs       |   2 +-
+ .../messaging/payment_consumer.rs             | 105 +++++++++++-
+ .../infrastructure/messaging/vendor_events.rs |  70 +++++++-
+ services/omnideliv/tests/catalog_ownership.rs |   2 +
+ .../omnideliv/tests/vendor_contact_phone.rs   | 129 ++++++++++++++
+ 16 files changed, 674 insertions(+), 24 deletions(-)
+ create mode 100644 services/omnideliv/migrations/0033_vendor_contact_phone.sql
+ create mode 100644 services/omnideliv/tests/vendor_contact_phone.rs
+
+diff --git a/services/omnideliv/migrations/0033_vendor_contact_phone.sql b/services/omnideliv/migrations/0033_vendor_contact_phone.sql
+new file mode 100644
+index 0000000..65a1cff
+--- /dev/null
++++ b/services/omnideliv/migrations/0033_vendor_contact_phone.sql
+@@ -0,0 +1,14 @@
++-- A phone number a store can be alerted on outside the app (ADR-0017 tier 2).
++--
++-- `contact_phone` is entered by the vendor and is E.164. It starts unverified:
++-- `contact_phone_verified_at` is NULL until an ops admin vouches for it, and
++-- the application clears it again whenever the number changes. Only a verified
++-- number is ever put on a `vendor.leg.received` event.
++--
++-- `alert_channel` picks the transport for a verified number; `none` is an
++-- opt-out that keeps the number on file.
++ALTER TABLE omnideliv.vendors
++    ADD COLUMN IF NOT EXISTS contact_phone             TEXT,
++    ADD COLUMN IF NOT EXISTS contact_phone_verified_at TIMESTAMPTZ,
++    ADD COLUMN IF NOT EXISTS alert_channel             TEXT NOT NULL DEFAULT 'whatsapp'
++        CHECK (alert_channel IN ('whatsapp', 'sms', 'none'));
+diff --git a/services/omnideliv/src/api/http/orders.rs b/services/omnideliv/src/api/http/orders.rs
+index 8933a17..d97cee1 100644
+--- a/services/omnideliv/src/api/http/orders.rs
++++ b/services/omnideliv/src/api/http/orders.rs
+@@ -161,10 +161,17 @@ async fn checkout(
+     // consumer instead — the same place, and for the same reason, that the
+     // courier offer is deferred to.
+     if order.payment_method == PaymentMethod::Cod {
++        let alerts = crate::infrastructure::messaging::vendor_alerts_for(
++            &st.vendors, order.tenant_id, &order.legs,
++        )
++        .await;
+         for leg in &order.legs {
+             if let Err(e) = st
+                 .vendor_events
+-                .leg_received(&crate::infrastructure::messaging::LegRef::of(leg))
++                .leg_received(
++                    &crate::infrastructure::messaging::LegRef::of(leg),
++                    alerts.get(&leg.vendor_id),
++                )
+                 .await
+             {
+                 // The queue endpoint is the record, so a store still sees this
+diff --git a/services/omnideliv/src/api/http/vendors.rs b/services/omnideliv/src/api/http/vendors.rs
+index 4bea5c5..c98e95a 100644
+--- a/services/omnideliv/src/api/http/vendors.rs
++++ b/services/omnideliv/src/api/http/vendors.rs
+@@ -24,6 +24,10 @@ pub struct VendorAdminRow {
+     pub vertical: String,
+     pub status: String,
+     pub has_owner: bool,
++    /// What ops needs to verify an alert phone: the number on file and whether
++    /// it has been vouched for yet.
++    pub contact_phone: Option<String>,
++    pub contact_phone_verified: bool,
+     pub created_at: String,
+ }
+ 
+@@ -73,10 +77,15 @@ pub fn routes() -> Router<Arc<AppState>> {
+             get(my_storefront).patch(patch_my_storefront),
+         )
+         .route("/v1/omnideliv/vendors/me/domain/verify", post(verify_my_domain))
++        .route("/v1/omnideliv/vendors/me/contact", get(my_contact).patch(patch_my_contact))
+         .route("/v1/omnideliv/vendors/me/earnings", get(my_earnings))
+         .route("/v1/omnideliv/vendors/apply", post(apply))
+         .route("/v1/omnideliv/admin/vendors", get(list_all))
+         .route("/v1/omnideliv/admin/vendors/:id/approve", post(approve))
++        .route(
++            "/v1/omnideliv/admin/vendors/:id/contact-phone/verify",
++            post(verify_contact_phone),
++        )
+ }
+ 
+ async fn list_near(
+@@ -205,6 +214,8 @@ async fn list_all(
+         // its catalog, because /vendors/me resolves by user_id. Seeded rows
+         // land this way, so the operator needs to see it.
+         has_owner: v.user_id.is_some(),
++        contact_phone_verified: v.contact_phone_verified_at.is_some(),
++        contact_phone: v.contact_phone,
+         created_at: v.created_at.to_rfc3339(),
+     }).collect()))
+ }
+@@ -228,6 +239,123 @@ async fn approve(
+     if ok { Ok(StatusCode::NO_CONTENT) } else { Err(StatusCode::NOT_FOUND) }
+ }
+ 
++/// A vendor's out-of-app alert contact (ADR-0017 tier 2).
++#[derive(Debug, Serialize)]
++pub struct ContactSettings {
++    pub contact_phone:             Option<String>,
++    /// False until an ops admin verifies the number; an unverified number is
++    /// never alerted. Changing the number resets this.
++    pub contact_phone_verified:    bool,
++    pub contact_phone_verified_at: Option<chrono::DateTime<chrono::Utc>>,
++    pub alert_channel:             String,
++}
++
++fn contact_of(v: &crate::domain::entities::Vendor) -> ContactSettings {
++    ContactSettings {
++        contact_phone:             v.contact_phone.clone(),
++        contact_phone_verified:    v.contact_phone_verified_at.is_some(),
++        contact_phone_verified_at: v.contact_phone_verified_at,
++        alert_channel:             v.alert_channel.as_str().to_string(),
++    }
++}
++
++/// Absent leaves a field alone; `""` clears the phone (same encoding as
++/// `StorefrontPatch`).
++#[derive(Debug, Deserialize)]
++pub struct ContactPatch {
++    #[serde(default)]
++    pub contact_phone: Option<String>,
++    #[serde(default)]
++    pub alert_channel: Option<String>,
++}
++
++async fn my_contact(
++    State(st): State<Arc<AppState>>,
++    claims: AuthClaims,
++) -> Result<Json<ContactSettings>, (StatusCode, String)> {
++    let vendor = st
++        .vendors
++        .find_by_user(claims.tenant_id, claims.user_id)
++        .await
++        .map_err(|e| {
++            tracing::error!(err = %e, "vendor lookup failed");
++            (StatusCode::INTERNAL_SERVER_ERROR, "could not load".to_string())
++        })?
++        .ok_or((StatusCode::NOT_FOUND, "you do not operate a store".to_string()))?;
++    Ok(Json(contact_of(&vendor)))
++}
++
++/// `PATCH /v1/omnideliv/vendors/me/contact` -- the vendor sets its own alert
++/// phone. It starts unverified, and changing it clears any earlier verification;
++/// only an ops admin can verify it.
++async fn patch_my_contact(
++    State(st): State<Arc<AppState>>,
++    claims: AuthClaims,
++    Json(p): Json<ContactPatch>,
++) -> Result<Json<ContactSettings>, (StatusCode, String)> {
++    let mut vendor = st
++        .vendors
++        .find_by_user(claims.tenant_id, claims.user_id)
++        .await
++        .map_err(|e| {
++            tracing::error!(err = %e, "vendor lookup failed");
++            (StatusCode::INTERNAL_SERVER_ERROR, "could not load".to_string())
++        })?
++        .ok_or((StatusCode::NOT_FOUND, "you do not operate a store".to_string()))?;
++
++    // Validate everything before assigning, so a rejected change leaves the
++    // contact exactly as it was.
++    let phone = match p.contact_phone {
++        None => None,
++        Some(raw) if raw.trim().is_empty() => Some(None),
++        Some(raw) => Some(Some(
++            crate::domain::entities::check_contact_phone(&raw)
++                .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?,
++        )),
++    };
++    let channel = match p.alert_channel {
++        None => None,
++        Some(c) => Some(crate::domain::entities::AlertChannel::parse(&c).ok_or((
++            StatusCode::BAD_REQUEST,
++            "alert_channel must be whatsapp, sms or none".to_string(),
++        ))?),
++    };
++    if let Some(ph) = phone {
++        vendor.set_contact_phone(ph);
++    }
++    if let Some(c) = channel {
++        vendor.alert_channel = c;
++    }
++
++    let saved = st.vendors.set_contact(claims.tenant_id, &vendor).await.map_err(|e| {
++        tracing::error!(err = %e, "vendor contact update failed");
++        (StatusCode::INTERNAL_SERVER_ERROR, "could not save".to_string())
++    })?;
++    if !saved {
++        return Err((StatusCode::NOT_FOUND, "you do not operate a store".to_string()));
++    }
++    Ok(Json(contact_of(&vendor)))
++}
++
++/// `POST /v1/omnideliv/admin/vendors/:id/contact-phone/verify` -- ops vouches
++/// for the number on file (same gate as `approve`). Verification is a human
++/// act: the vendor can set a number but never mark it verified itself.
++async fn verify_contact_phone(
++    State(st): State<Arc<AppState>>,
++    claims: AuthClaims,
++    Path(id): Path<Uuid>,
++) -> Result<StatusCode, StatusCode> {
++    if !claims.has_permission(VENDORS_MANAGE) {
++        return Err(StatusCode::FORBIDDEN);
++    }
++    let ok = st.vendors.verify_contact_phone(claims.tenant_id, id).await.map_err(|e| {
++        tracing::error!(err = %e, "contact phone verification failed");
++        StatusCode::INTERNAL_SERVER_ERROR
++    })?;
++    // 404 covers both "not your tenant's vendor" and "no number on file".
++    if ok { Ok(StatusCode::NO_CONTENT) } else { Err(StatusCode::NOT_FOUND) }
++}
++
+ #[derive(Debug, Deserialize)]
+ pub struct ApplyRequest {
+     pub vertical: String,
+diff --git a/services/omnideliv/src/application/services/checkout_service.rs b/services/omnideliv/src/application/services/checkout_service.rs
+index 10d1e39..b1a04a2 100644
+--- a/services/omnideliv/src/application/services/checkout_service.rs
++++ b/services/omnideliv/src/application/services/checkout_service.rs
+@@ -570,6 +570,8 @@ mod place_tests {
+             &self, _t: Uuid, _v: Uuid, _d: &str, _tok: &str,
+         ) -> anyhow::Result<bool> { Ok(false) }
+         async fn list_verified_domains(&self) -> anyhow::Result<Vec<String>> { Ok(vec![]) }
++        async fn set_contact(&self, _t: Uuid, _v: &Vendor) -> anyhow::Result<bool> { Ok(false) }
++        async fn verify_contact_phone(&self, _t: Uuid, _v: Uuid) -> anyhow::Result<bool> { Ok(false) }
+         async fn is_verified_domain(&self, _d: &str) -> anyhow::Result<bool> { Ok(false) }
+         async fn find_by_id(&self, _t: Uuid, _id: Uuid) -> anyhow::Result<Option<Vendor>> {
+             Ok(Some(self.0.clone()))
+diff --git a/services/omnideliv/src/application/services/domain_verification.rs b/services/omnideliv/src/application/services/domain_verification.rs
+index 8cb040e..d9eaf7f 100644
+--- a/services/omnideliv/src/application/services/domain_verification.rs
++++ b/services/omnideliv/src/application/services/domain_verification.rs
+@@ -109,7 +109,9 @@ mod tests {
+             self.marked.lock().unwrap().push((d.into(), tok.into()));
+             Ok(self.accept)
+         }
+-        async fn list_verified_domains(&self) -> anyhow::Result<Vec<String>> { Ok(vec![]) }
++        async fn set_contact(&self, _t: Uuid, _v: &Vendor) -> anyhow::Result<bool> { Ok(false) }
++    async fn verify_contact_phone(&self, _t: Uuid, _v: Uuid) -> anyhow::Result<bool> { Ok(false) }
++    async fn list_verified_domains(&self) -> anyhow::Result<Vec<String>> { Ok(vec![]) }
+         async fn is_verified_domain(&self, _d: &str) -> anyhow::Result<bool> { Ok(false) }
+         async fn find_by_user(&self, _t: Uuid, _u: Uuid) -> anyhow::Result<Option<Vendor>> { Ok(None) }
+         async fn list_for_tenant(&self, _t: Uuid) -> anyhow::Result<Vec<Vendor>> { Ok(vec![]) }
+diff --git a/services/omnideliv/src/application/services/leg_recovery.rs b/services/omnideliv/src/application/services/leg_recovery.rs
+index fc35c55..21d0d3a 100644
+--- a/services/omnideliv/src/application/services/leg_recovery.rs
++++ b/services/omnideliv/src/application/services/leg_recovery.rs
+@@ -100,6 +100,10 @@ impl LegRecoveryService {
+                 LegRecovery::None | LegRecovery::Wait => {}
+ 
+                 LegRecovery::Realert => {
++                    // Republishes the same event checkout published, WITHOUT the
++                    // vendor_alert block: re-alerting over WhatsApp/SMS is a
++                    // follow-up (ADR-0017 D-V4), so only the first alert goes out
++                    // of band and the engagement consumer ignores this one.
+                     // Republishes the same event checkout published. A transport
+                     // that missed the first gets another chance; one that
+                     // delivered it delivers a duplicate, which for a store is a
+@@ -113,7 +117,7 @@ impl LegRecoveryService {
+                         goods_subtotal_cents: leg.goods_subtotal_cents,
+                         status:               LegStatus::Pending,
+                     };
+-                    if let Err(e) = self.events.leg_received(&r).await {
++                    if let Err(e) = self.events.leg_received(&r, None).await {
+                         tracing::warn!(err = %e, leg_id = %leg.leg_id, "re-alert publish failed");
+                     }
+                 }
+@@ -235,7 +239,8 @@ mod sweep_tests {
+ 
+     #[async_trait::async_trait]
+     impl VendorLegEvents for Events {
+-        async fn leg_received(&self, leg: &LegRef) -> anyhow::Result<()> {
++        async fn leg_received(&self, leg: &LegRef, alert: Option<&crate::domain::entities::VendorAlert>) -> anyhow::Result<()> {
++            assert!(alert.is_none(), "a re-alert is not an out-of-app alert");
+             self.realerts.lock().unwrap().push(leg.leg_id);
+             Ok(())
+         }
+diff --git a/services/omnideliv/src/bootstrap.rs b/services/omnideliv/src/bootstrap.rs
+index 136da9c..8c73def 100644
+--- a/services/omnideliv/src/bootstrap.rs
++++ b/services/omnideliv/src/bootstrap.rs
+@@ -313,6 +313,7 @@ pub async fn run() -> anyhow::Result<()> {
+         Ok(consumer) => {
+             let orders_for_payments = orders.clone();
+             let order_events_for_payments = order_events.clone();
++            let vendors_for_payments = vendors.clone();
+             let telemetry_for_payments = telemetry.clone();
+             let dispatch_for_payments: Arc<dyn crate::application::services::CourierDispatch> =
+                 field_ops.clone();
+@@ -324,10 +325,11 @@ pub async fn run() -> anyhow::Result<()> {
+                         let dispatch = dispatch_for_payments.clone();
+                         let vendor_events = vendor_events_for_payments.clone();
+                         let order_events = order_events_for_payments.clone();
++                        let vendors = vendors_for_payments.clone();
+                         async move {
+                             crate::infrastructure::messaging::payment_consumer::handle(
+                                 &topic, payload, &orders, &telemetry, &dispatch, &vendor_events,
+-                                &order_events,
++                                &order_events, &vendors,
+                             )
+                             .await
+                         }
+diff --git a/services/omnideliv/src/domain/entities/mod.rs b/services/omnideliv/src/domain/entities/mod.rs
+index c2b71bf..2bfd6b2 100644
+--- a/services/omnideliv/src/domain/entities/mod.rs
++++ b/services/omnideliv/src/domain/entities/mod.rs
+@@ -28,6 +28,7 @@ pub use venue::{
+     TableStatus, Venue, VenueInvalid, VenueKind, VenueStatus,
+ };
+ pub use vendor::{
+-    check_custom_domain, check_slug, HandleInvalid, DOMAIN_CHALLENGE_LABEL, Vendor, VendorStatus, Vertical,
++    check_contact_phone, check_custom_domain, check_slug, AlertChannel, HandleInvalid, PhoneInvalid,
++    VendorAlert, DOMAIN_CHALLENGE_LABEL, Vendor, VendorStatus, Vertical,
+ };
+ pub use vendor_ledger::{current_period,EntryKind, LedgerEntry, LedgerStatus, VendorLedger};
+diff --git a/services/omnideliv/src/domain/entities/vendor.rs b/services/omnideliv/src/domain/entities/vendor.rs
+index 4171ba4..dcf8e4a 100644
+--- a/services/omnideliv/src/domain/entities/vendor.rs
++++ b/services/omnideliv/src/domain/entities/vendor.rs
+@@ -47,6 +47,43 @@ impl VendorStatus {
+     }
+ }
+ 
++/// How a verified phone is alerted. `None` opts out entirely.
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
++#[serde(rename_all = "snake_case")]
++pub enum AlertChannel {
++    #[default]
++    Whatsapp,
++    Sms,
++    None,
++}
++
++impl AlertChannel {
++    pub fn as_str(&self) -> &'static str {
++        match self {
++            AlertChannel::Whatsapp => "whatsapp",
++            AlertChannel::Sms      => "sms",
++            AlertChannel::None     => "none",
++        }
++    }
++
++    pub fn parse(s: &str) -> Option<Self> {
++        Some(match s {
++            "whatsapp" => AlertChannel::Whatsapp,
++            "sms"      => AlertChannel::Sms,
++            "none"     => AlertChannel::None,
++            _ => return Option::None,
++        })
++    }
++}
++
++/// The recipient block of a `leg.received` event. Present only for a verified
++/// phone -- see `Vendor::vendor_alert`.
++#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
++pub struct VendorAlert {
++    pub phone:   String,
++    pub channel: AlertChannel,
++}
++
+ #[derive(Debug, Clone, Serialize, Deserialize)]
+ pub struct Vendor {
+     pub id:                Uuid,
+@@ -75,6 +112,16 @@ pub struct Vendor {
+     /// The secret the vendor publishes in the challenge TXT record. Minted
+     /// fresh whenever the domain changes; `None` iff no domain is set.
+     pub custom_domain_token:   Option<String>,
++    /// Where a non-app alert (WhatsApp / SMS, ADR-0017 tier 2) goes, E.164.
++    /// Set by the vendor on its own profile; never trusted until an ops admin
++    /// verifies it (`contact_phone_verified_at`).
++    pub contact_phone:     Option<String>,
++    /// When an ops admin confirmed the vendor controls `contact_phone`. `None`
++    /// means unverified: the number is stored but never put on an event.
++    /// Changing the phone clears it (`set_contact_phone`).
++    pub contact_phone_verified_at: Option<DateTime<Utc>>,
++    /// Which transport a verified phone is alerted on.
++    pub alert_channel:     AlertChannel,
+     /// One line under the name; also the description on a social card.
+     pub tagline:           Option<String>,
+     /// **Opt-in.** False means the storefront 404s even with a slug set.
+@@ -114,6 +161,9 @@ impl Vendor {
+             custom_domain: None,
+             custom_domain_verified_at: None,
+             custom_domain_token: None,
++            contact_phone: None,
++            contact_phone_verified_at: None,
++            alert_channel: AlertChannel::default(),
+             tagline: None,
+             public_enabled: false,
+             created_at: now,
+@@ -134,6 +184,43 @@ impl Vendor {
+         self.custom_domain = domain;
+     }
+ 
++    /// Set or clear the contact phone. `phone` must already be normalised by
++    /// `check_contact_phone`. A genuinely different number clears verification
++    /// (the proof was for the old one); the same number is a no-op so
++    /// re-saving a form cannot silently drop a working alert channel.
++    pub fn set_contact_phone(&mut self, phone: Option<String>) {
++        if self.contact_phone == phone {
++            return;
++        }
++        self.contact_phone_verified_at = None;
++        self.contact_phone = phone;
++        self.updated_at = Utc::now();
++    }
++
++    /// An ops admin vouches for the stored number. Returns false (and changes
++    /// nothing) when there is no number to vouch for.
++    pub fn verify_contact_phone(&mut self) -> bool {
++        if self.contact_phone.is_none() {
++            return false;
++        }
++        self.contact_phone_verified_at = Some(Utc::now());
++        self.updated_at = Utc::now();
++        true
++    }
++
++    /// What goes on a `leg.received` event: `Some` ONLY for a verified phone
++    /// with a channel other than `none`. An unverified number never leaves the
++    /// service, so PII stays out of Kafka unless ops has vouched for it.
++    pub fn vendor_alert(&self) -> Option<VendorAlert> {
++        if self.alert_channel == AlertChannel::None || self.contact_phone_verified_at.is_none() {
++            return None;
++        }
++        Some(VendorAlert {
++            phone:   self.contact_phone.clone()?,
++            channel: self.alert_channel,
++        })
++    }
++
+     /// True only when a domain is set AND its ownership was proven.
+     pub fn domain_verified(&self) -> bool {
+         self.custom_domain.is_some() && self.custom_domain_verified_at.is_some()
+@@ -225,6 +312,55 @@ mod tests {
+                    "commission and payout must always sum to the subtotal");
+     }
+ 
++    #[test]
++    fn a_phone_must_be_e164() {
++        assert_eq!(check_contact_phone(" +63 917-123-4567 ").unwrap(), "+639171234567");
++        for bad in ["09171234567", "+0123456789", "+63abc", "+123", "", "639171234567",
++                    "+1234567890123456"] {
++            assert!(check_contact_phone(bad).is_err(), "{bad:?} should be refused");
++        }
++    }
++
++    #[test]
++    fn a_new_phone_is_unverified_and_never_alerts() {
++        let mut v = vendor();
++        v.set_contact_phone(Some("+639171234567".into()));
++        assert!(v.contact_phone_verified_at.is_none());
++        assert!(v.vendor_alert().is_none(), "unverified numbers stay off the event");
++    }
++
++    #[test]
++    fn verifying_enables_the_alert_and_the_channel_none_disables_it() {
++        let mut v = vendor();
++        assert!(!v.verify_contact_phone(), "nothing to verify without a number");
++        v.set_contact_phone(Some("+639171234567".into()));
++        assert!(v.verify_contact_phone());
++        let a = v.vendor_alert().expect("verified");
++        assert_eq!(a.phone, "+639171234567");
++        assert_eq!(a.channel, AlertChannel::Whatsapp);
++
++        v.alert_channel = AlertChannel::None;
++        assert!(v.vendor_alert().is_none());
++    }
++
++    #[test]
++    fn changing_the_phone_clears_verification_but_resaving_it_does_not() {
++        let mut v = vendor();
++        v.set_contact_phone(Some("+639171234567".into()));
++        v.verify_contact_phone();
++
++        v.set_contact_phone(Some("+639171234567".into()));
++        assert!(v.contact_phone_verified_at.is_some(), "same number keeps its proof");
++
++        v.set_contact_phone(Some("+639179999999".into()));
++        assert!(v.contact_phone_verified_at.is_none(), "new number must be re-verified");
++        assert!(v.vendor_alert().is_none());
++
++        v.verify_contact_phone();
++        v.set_contact_phone(None);
++        assert!(v.contact_phone.is_none() && v.contact_phone_verified_at.is_none());
++    }
++
+     #[test]
+     fn zero_commission_pays_out_the_whole_subtotal() {
+         let mut v = vendor();
+@@ -299,6 +435,32 @@ pub fn check_slug(raw: &str) -> Result<String, HandleInvalid> {
+     Ok(s)
+ }
+ 
++/// Normalise and vet a contact phone: E.164, `+` then 8-15 digits, first digit
++/// non-zero. Spaces, hyphens and parentheses are stripped (people type them);
++/// anything else is refused rather than guessed at, because a wrong number
++/// pages a stranger about someone else's order.
++pub fn check_contact_phone(raw: &str) -> Result<String, PhoneInvalid> {
++    let cleaned: String = raw
++        .trim()
++        .chars()
++        .filter(|c| !matches!(c, ' ' | '-' | '(' | ')'))
++        .collect();
++    let digits = cleaned.strip_prefix('+').ok_or(PhoneInvalid)?;
++    let ok = (8..=15).contains(&digits.len())
++        && digits.bytes().all(|b| b.is_ascii_digit())
++        && !digits.starts_with('0');
++    if ok { Ok(cleaned) } else { Err(PhoneInvalid) }
++}
++
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct PhoneInvalid;
++
++impl std::fmt::Display for PhoneInvalid {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        write!(f, "a contact phone must be in international format, e.g. +639171234567")
++    }
++}
++
+ /// Normalise and vet a CNAME target.
+ pub fn check_custom_domain(raw: &str) -> Result<String, HandleInvalid> {
+     let d = raw
+diff --git a/services/omnideliv/src/domain/repositories/mod.rs b/services/omnideliv/src/domain/repositories/mod.rs
+index 70502b0..a7c2bcb 100644
+--- a/services/omnideliv/src/domain/repositories/mod.rs
++++ b/services/omnideliv/src/domain/repositories/mod.rs
+@@ -88,6 +88,16 @@ pub trait VendorRepository: Send + Sync {
+     /// router list. Platform-wide by nature (see `find_public_storefront`).
+     async fn list_verified_domains(&self) -> anyhow::Result<Vec<String>>;
+ 
++    /// Persist the vendor's alert contact (`contact_phone`, its verification
++    /// stamp, `alert_channel`) as they stand on `vendor`. Written together so a
++    /// changed number can never keep its predecessor's verification. Returns
++    /// false when the vendor is not this tenant's.
++    async fn set_contact(&self, tenant_id: Uuid, vendor: &Vendor) -> anyhow::Result<bool>;
++
++    /// An ops admin vouches for the number on file. False when the vendor is
++    /// not this tenant's or has no number.
++    async fn verify_contact_phone(&self, tenant_id: Uuid, vendor_id: Uuid) -> anyhow::Result<bool>;
++
+     /// Whether `domain` is a verified, published custom domain (the Caddy
+     /// `on_demand_tls ask` question).
+     async fn is_verified_domain(&self, domain: &str) -> anyhow::Result<bool>;
+diff --git a/services/omnideliv/src/infrastructure/db/vendor_repo.rs b/services/omnideliv/src/infrastructure/db/vendor_repo.rs
+index ea90e48..d240178 100644
+--- a/services/omnideliv/src/infrastructure/db/vendor_repo.rs
++++ b/services/omnideliv/src/infrastructure/db/vendor_repo.rs
+@@ -2,7 +2,7 @@ use async_trait::async_trait;
+ use sqlx::{PgPool, Row};
+ use uuid::Uuid;
+ 
+-use crate::domain::entities::{Vendor, VendorStatus, Vertical};
++use crate::domain::entities::{AlertChannel, Vendor, VendorStatus, Vertical};
+ use crate::domain::repositories::VendorRepository;
+ 
+ pub struct PgVendorRepository { pool: PgPool }
+@@ -51,6 +51,13 @@ fn map_row(r: &sqlx::postgres::PgRow) -> anyhow::Result<Vendor> {
+         custom_domain:     r.get("custom_domain"),
+         custom_domain_verified_at: r.get("custom_domain_verified_at"),
+         custom_domain_token:       r.get("custom_domain_token"),
++        contact_phone:             r.get("contact_phone"),
++        contact_phone_verified_at: r.get("contact_phone_verified_at"),
++        alert_channel: {
++            let c: String = r.get("alert_channel");
++            AlertChannel::parse(&c)
++                .ok_or_else(|| anyhow::anyhow!("unknown alert_channel in database: {c}"))?
++        },
+         tagline:           r.get("tagline"),
+         public_enabled:    r.get("public_enabled"),
+         created_at:        r.get("created_at"),
+@@ -152,6 +159,42 @@ impl VendorRepository for PgVendorRepository {
+         Ok(rows.iter().map(|r| r.get::<String, _>("d")).collect())
+     }
+ 
++    async fn set_contact(&self, tenant_id: Uuid, v: &Vendor) -> anyhow::Result<bool> {
++        let n = sqlx::query(
++            r#"
++            UPDATE omnideliv.vendors
++               SET contact_phone = $3, contact_phone_verified_at = $4,
++                   alert_channel = $5, updated_at = NOW()
++             WHERE id = $1 AND tenant_id = $2
++            "#,
++        )
++        .bind(v.id)
++        .bind(tenant_id)
++        .bind(&v.contact_phone)
++        .bind(v.contact_phone_verified_at)
++        .bind(v.alert_channel.as_str())
++        .execute(&self.pool)
++        .await?
++        .rows_affected();
++        Ok(n == 1)
++    }
++
++    async fn verify_contact_phone(&self, tenant_id: Uuid, vendor_id: Uuid) -> anyhow::Result<bool> {
++        let n = sqlx::query(
++            r#"
++            UPDATE omnideliv.vendors
++               SET contact_phone_verified_at = NOW(), updated_at = NOW()
++             WHERE id = $1 AND tenant_id = $2 AND contact_phone IS NOT NULL
++            "#,
++        )
++        .bind(vendor_id)
++        .bind(tenant_id)
++        .execute(&self.pool)
++        .await?
++        .rows_affected();
++        Ok(n == 1)
++    }
++
+     async fn is_verified_domain(&self, domain: &str) -> anyhow::Result<bool> {
+         let row = sqlx::query(
+             r#"
+diff --git a/services/omnideliv/src/infrastructure/messaging/mod.rs b/services/omnideliv/src/infrastructure/messaging/mod.rs
+index 5d67211..83191a0 100644
+--- a/services/omnideliv/src/infrastructure/messaging/mod.rs
++++ b/services/omnideliv/src/infrastructure/messaging/mod.rs
+@@ -5,4 +5,4 @@ pub mod vendor_events;
+ 
+ pub use courier_consumer::{CourierEvent, CourierMilestoneHandler, TOPIC_COURIER};
+ pub use order_events::{KafkaOrderEvents, NoopOrderEvents, OrderEvents};
+-pub use vendor_events::{KafkaVendorLegEvents, LegRef, NoopVendorLegEvents, VendorLegEvents};
++pub use vendor_events::{vendor_alerts_for, KafkaVendorLegEvents, LegRef, NoopVendorLegEvents, VendorLegEvents};
+diff --git a/services/omnideliv/src/infrastructure/messaging/payment_consumer.rs b/services/omnideliv/src/infrastructure/messaging/payment_consumer.rs
+index fbe7ae4..9b51b22 100644
+--- a/services/omnideliv/src/infrastructure/messaging/payment_consumer.rs
++++ b/services/omnideliv/src/infrastructure/messaging/payment_consumer.rs
+@@ -61,6 +61,7 @@ pub async fn handle(
+     dispatch: &Arc<dyn CourierDispatch>,
+     vendor_events: &Arc<dyn super::VendorLegEvents>,
+     order_events: &Arc<dyn super::OrderEvents>,
++    vendors: &Arc<dyn crate::domain::repositories::VendorRepository>,
+ ) -> anyhow::Result<()> {
+     match topic {
+         topics::PAYMENT_INTENT_AUTHORIZED => {
+@@ -69,7 +70,7 @@ pub async fn handle(
+             if evt.data.purpose != OMNIDELIV_ORDER_PURPOSE {
+                 return Ok(());
+             }
+-            handle_authorized(evt.tenant_id, evt.data.reference_id, evt.data.intent_id, orders, telemetry, dispatch, vendor_events).await
++            handle_authorized(evt.tenant_id, evt.data.reference_id, evt.data.intent_id, orders, telemetry, dispatch, vendor_events, vendors).await
+         }
+         topics::PAYMENT_INTENT_FAILED => {
+             let evt: Event<PaymentIntentFailed> = serde_json::from_value(json)
+@@ -163,6 +164,7 @@ async fn handle_authorized(
+     telemetry: &Arc<dyn TelemetryRepository>,
+     dispatch: &Arc<dyn CourierDispatch>,
+     vendor_events: &Arc<dyn super::VendorLegEvents>,
++    vendors: &Arc<dyn crate::domain::repositories::VendorRepository>,
+ ) -> anyhow::Result<()> {
+     let Some(mut order) = orders.find_by_id(tenant_id, order_id).await? else {
+         // Not an error: the order may have been purged, or this is a replay
+@@ -231,8 +233,12 @@ async fn handle_authorized(
+     // Reached only on the first delivery of this event — an order already past
+     // `Placed` returned above — so a redelivery does not re-notify a store that
+     // is already cooking.
++    let alerts = super::vendor_alerts_for(vendors, tenant_id, &order.legs).await;
+     for leg in &order.legs {
+-        if let Err(err) = vendor_events.leg_received(&super::LegRef::of(leg)).await {
++        if let Err(err) = vendor_events
++            .leg_received(&super::LegRef::of(leg), alerts.get(&leg.vendor_id))
++            .await
++        {
+             tracing::warn!(err = %err, %order_id, vendor_id = %leg.vendor_id,
+                 "vendor.leg.received publish failed — the queue is still correct");
+         }
+@@ -303,6 +309,35 @@ mod tests {
+ 
+     use crate::domain::entities::{Order, PaymentMethod, VendorLeg};
+ 
++    /// A vendor repository that knows only the vendors it was given.
++    struct Vendors(Vec<crate::domain::entities::Vendor>);
++
++    #[async_trait::async_trait]
++    impl crate::domain::repositories::VendorRepository for Vendors {
++        async fn find_by_id(&self, t: Uuid, id: Uuid) -> anyhow::Result<Option<crate::domain::entities::Vendor>> {
++            Ok(self.0.iter().find(|v| v.tenant_id == t && v.id == id).cloned())
++        }
++        async fn save(&self, _v: &crate::domain::entities::Vendor) -> anyhow::Result<()> { Ok(()) }
++        async fn find_public_storefront(&self, _h: &str) -> anyhow::Result<Option<crate::domain::entities::Vendor>> { Ok(None) }
++        async fn set_public_handle(&self, _t: Uuid, _v: &crate::domain::entities::Vendor) -> anyhow::Result<bool> { Ok(false) }
++        async fn mark_domain_verified(&self, _t: Uuid, _v: Uuid, _d: &str, _k: &str) -> anyhow::Result<bool> { Ok(false) }
++        async fn list_verified_domains(&self) -> anyhow::Result<Vec<String>> { Ok(vec![]) }
++        async fn set_contact(&self, _t: Uuid, _v: &crate::domain::entities::Vendor) -> anyhow::Result<bool> { Ok(false) }
++        async fn verify_contact_phone(&self, _t: Uuid, _v: Uuid) -> anyhow::Result<bool> { Ok(false) }
++        async fn is_verified_domain(&self, _d: &str) -> anyhow::Result<bool> { Ok(false) }
++        async fn find_by_user(&self, _t: Uuid, _u: Uuid) -> anyhow::Result<Option<crate::domain::entities::Vendor>> { Ok(None) }
++        async fn list_for_tenant(&self, _t: Uuid) -> anyhow::Result<Vec<crate::domain::entities::Vendor>> { Ok(vec![]) }
++        async fn find_near(&self, _t: Uuid, _v: crate::domain::entities::Vertical, _la: f64, _ln: f64, _r: f64, _l: i64)
++            -> anyhow::Result<Vec<crate::domain::entities::Vendor>> { Ok(vec![]) }
++        async fn find_by_ids(&self, t: Uuid, ids: &[Uuid]) -> anyhow::Result<Vec<crate::domain::entities::Vendor>> {
++            Ok(self.0.iter().filter(|v| v.tenant_id == t && ids.contains(&v.id)).cloned().collect())
++        }
++    }
++
++    fn no_vendors() -> Arc<dyn crate::domain::repositories::VendorRepository> {
++        Arc::new(Vendors(vec![]))
++    }
++
+     fn noop_events() -> Arc<dyn super::super::OrderEvents> {
+         Arc::new(super::super::NoopOrderEvents)
+     }
+@@ -435,7 +470,7 @@ mod tests {
+ 
+         let intent = Uuid::new_v4();
+         handle(topics::PAYMENT_INTENT_AUTHORIZED, authorized_event(order_id, intent),
+-               &orders, &telemetry, &dispatch_trait, &vendor_events, &noop_events()).await.unwrap();
++               &orders, &telemetry, &dispatch_trait, &vendor_events, &noop_events(), &no_vendors()).await.unwrap();
+ 
+         assert_eq!(dispatch.calls.lock().unwrap().len(), 1, "the courier must be offered exactly once");
+         let saved = orders.find_by_id(TENANT, order_id).await.unwrap().unwrap();
+@@ -444,6 +479,60 @@ mod tests {
+         assert_eq!(saved.status, OrderStatus::AwaitingCourier);
+     }
+ 
++    /// Records the alert each `leg.received` carried.
++    #[derive(Default)]
++    struct AlertSpy(Mutex<Vec<(Uuid, Option<crate::domain::entities::VendorAlert>)>>);
++    #[async_trait::async_trait]
++    impl super::super::VendorLegEvents for AlertSpy {
++        async fn leg_received(
++            &self, leg: &super::super::LegRef, alert: Option<&crate::domain::entities::VendorAlert>,
++        ) -> anyhow::Result<()> {
++            self.0.lock().unwrap().push((leg.vendor_id, alert.cloned()));
++            Ok(())
++        }
++        async fn leg_accepted(&self, _l: &super::super::LegRef, _r: i32) -> anyhow::Result<()> { Ok(()) }
++        async fn leg_rejected(&self, _l: &super::super::LegRef, _r: &str) -> anyhow::Result<()> { Ok(()) }
++    }
++
++    /// Only a VERIFIED phone rides on the event; an unverified one stays home.
++    #[tokio::test]
++    async fn authorized_alerts_only_the_vendor_with_a_verified_phone() {
++        use crate::domain::entities::{Vendor, Vertical};
++        let mut order = online_order();
++        let verified_leg = order.legs[0].clone();
++        let mut second = VendorLeg::settle(TENANT, Uuid::new_v4(), 1_000, 1500);
++        second.order_id = order.id;
++        order.legs.push(second.clone());
++        let order_id = order.id;
++
++        let mk = |id: Uuid| {
++            let mut v = Vendor::new(TENANT, Vertical::Restaurant, "S".into(), "A".into(), 0.0, 0.0);
++            v.id = id;
++            v.set_contact_phone(Some("+639171234567".into()));
++            v
++        };
++        let mut a = mk(verified_leg.vendor_id);
++        a.verify_contact_phone();
++        let b = mk(second.vendor_id); // phone on file, never verified
++        let vendors: Arc<dyn crate::domain::repositories::VendorRepository> =
++            Arc::new(Vendors(vec![a, b]));
++
++        let orders: Arc<dyn OrderRepository> = Arc::new(Orders(Mutex::new(vec![order])));
++        let telemetry: Arc<dyn TelemetryRepository> = Arc::new(Telemetry::default());
++        let dispatch_trait: Arc<dyn CourierDispatch> = Arc::new(Dispatch::default());
++        let spy = Arc::new(AlertSpy::default());
++        let ve: Arc<dyn super::super::VendorLegEvents> = spy.clone();
++
++        handle(topics::PAYMENT_INTENT_AUTHORIZED, authorized_event(order_id, Uuid::new_v4()),
++               &orders, &telemetry, &dispatch_trait, &ve, &noop_events(), &vendors).await.unwrap();
++
++        let got = spy.0.lock().unwrap().clone();
++        assert_eq!(got.len(), 2);
++        let alert_of = |vid: Uuid| got.iter().find(|(v, _)| *v == vid).unwrap().1.clone();
++        assert_eq!(alert_of(verified_leg.vendor_id).unwrap().phone, "+639171234567");
++        assert!(alert_of(second.vendor_id).is_none(), "unverified number must not be published");
++    }
++
+     /// Kafka redelivers at least once — a second authorized event for an
+     /// order already offered must not re-offer it.
+     #[tokio::test]
+@@ -461,9 +550,9 @@ mod tests {
+ 
+         let intent = Uuid::new_v4();
+         handle(topics::PAYMENT_INTENT_AUTHORIZED, authorized_event(order_id, intent),
+-               &orders, &telemetry, &dispatch_trait, &vendor_events, &noop_events()).await.unwrap();
++               &orders, &telemetry, &dispatch_trait, &vendor_events, &noop_events(), &no_vendors()).await.unwrap();
+         handle(topics::PAYMENT_INTENT_AUTHORIZED, authorized_event(order_id, intent),
+-               &orders, &telemetry, &dispatch_trait, &vendor_events, &noop_events()).await.unwrap();
++               &orders, &telemetry, &dispatch_trait, &vendor_events, &noop_events(), &no_vendors()).await.unwrap();
+ 
+         assert_eq!(dispatch.calls.lock().unwrap().len(), 1, "a redelivery must not offer a second time");
+     }
+@@ -484,7 +573,7 @@ mod tests {
+             Arc::new(super::super::NoopVendorLegEvents);
+ 
+         handle(topics::PAYMENT_INTENT_FAILED, failed_event(order_id, "card_declined"),
+-               &orders, &telemetry, &dispatch_trait, &vendor_events, &noop_events()).await.unwrap();
++               &orders, &telemetry, &dispatch_trait, &vendor_events, &noop_events(), &no_vendors()).await.unwrap();
+ 
+         assert!(dispatch.calls.lock().unwrap().is_empty(), "a failed payment must never offer a courier");
+         let saved = orders.find_by_id(TENANT, order_id).await.unwrap().unwrap();
+@@ -514,7 +603,7 @@ mod tests {
+             },
+         )).unwrap();
+ 
+-        handle(topics::PAYMENT_INTENT_AUTHORIZED, evt, &orders, &telemetry, &dispatch_trait, &vendor_events, &noop_events())
++        handle(topics::PAYMENT_INTENT_AUTHORIZED, evt, &orders, &telemetry, &dispatch_trait, &vendor_events, &noop_events(), &no_vendors())
+             .await.unwrap();
+ 
+         assert!(dispatch.calls.lock().unwrap().is_empty());
+@@ -552,7 +641,7 @@ mod tests {
+         let telemetry: Arc<dyn TelemetryRepository> = Arc::new(Telemetry::default());
+         let dispatch: Arc<dyn CourierDispatch> = Arc::new(Dispatch::default());
+         let vendor_events: Arc<dyn super::super::VendorLegEvents> = Arc::new(super::super::NoopVendorLegEvents);
+-        handle(topics::PAYMENT_INTENT_REFUNDED, evt, orders, &telemetry, &dispatch, &vendor_events, events)
++        handle(topics::PAYMENT_INTENT_REFUNDED, evt, orders, &telemetry, &dispatch, &vendor_events, events, &no_vendors())
+             .await.unwrap();
+     }
+ 
+diff --git a/services/omnideliv/src/infrastructure/messaging/vendor_events.rs b/services/omnideliv/src/infrastructure/messaging/vendor_events.rs
+index b76536f..442539b 100644
+--- a/services/omnideliv/src/infrastructure/messaging/vendor_events.rs
++++ b/services/omnideliv/src/infrastructure/messaging/vendor_events.rs
+@@ -10,9 +10,15 @@
+ //!   vendor recipient to it would put two audiences with two different
+ //!   authorization rules on one message.
+ //!
+-//! Nothing consumes these yet. The vendor queue endpoint is the record, and
+-//! these exist so a later notification transport has something to wake on — a
+-//! dropped message costs a poll interval, never an order.
++//! `leg.received` is consumed by engagement (ADR-0017 tier 2: WhatsApp / SMS).
++//! The vendor queue endpoint is still the record, and these exist to wake a
++//! notification transport -- a dropped message costs a poll interval, never an
++//! order.
++//!
++//! `leg.received` carries a `vendor_alert { phone, channel }` block ONLY when the
++//! vendor's contact phone has been verified by ops and its channel is not
++//! `none`. Otherwise the field is absent, so an unverified number never reaches
++//! Kafka.
+ 
+ use std::sync::Arc;
+ 
+@@ -20,7 +26,7 @@ use async_trait::async_trait;
+ use logisticos_events::topics;
+ use uuid::Uuid;
+ 
+-use crate::domain::entities::{LegStatus, VendorLeg};
++use crate::domain::entities::{LegStatus, VendorAlert, VendorLeg};
+ 
+ /// The identifying context a vendor message carries.
+ ///
+@@ -51,9 +57,37 @@ impl LegRef {
+     }
+ }
+ 
++/// The alert block for each vendor among `legs`, in ONE `find_by_ids` round
++/// trip (not a lookup per leg). Vendors with no verified phone, or with channel
++/// `none`, are simply absent from the map. A lookup failure is logged and
++/// yields an empty map: the alert is best-effort and the queue endpoint is the
++/// record, so it must never fail a checkout.
++pub async fn vendor_alerts_for(
++    vendors:   &Arc<dyn crate::domain::repositories::VendorRepository>,
++    tenant_id: Uuid,
++    legs:      &[VendorLeg],
++) -> std::collections::HashMap<Uuid, VendorAlert> {
++    let mut ids: Vec<Uuid> = legs.iter().map(|l| l.vendor_id).collect();
++    ids.sort();
++    ids.dedup();
++    match vendors.find_by_ids(tenant_id, &ids).await {
++        Ok(vs) => vs
++            .into_iter()
++            .filter_map(|v| v.vendor_alert().map(|a| (v.id, a)))
++            .collect(),
++        Err(e) => {
++            tracing::warn!(err = %e, "vendor alert lookup failed — sending no out-of-app alert");
++            Default::default()
++        }
++    }
++}
++
+ #[async_trait]
+ pub trait VendorLegEvents: Send + Sync {
+-    async fn leg_received(&self, leg: &LegRef) -> anyhow::Result<()>;
++    /// `alert` is `Vendor::vendor_alert()` of the leg's vendor. Callers that do
++    /// not hold the vendor (the recovery re-alert, which is deliberately not an
++    /// out-of-app alert) pass `None`.
++    async fn leg_received(&self, leg: &LegRef, alert: Option<&VendorAlert>) -> anyhow::Result<()>;
+     async fn leg_accepted(&self, leg: &LegRef, ready_in_minutes: i32) -> anyhow::Result<()>;
+     async fn leg_rejected(&self, leg: &LegRef, reason: &str) -> anyhow::Result<()>;
+ }
+@@ -89,6 +123,13 @@ impl KafkaVendorLegEvents {
+         base
+     }
+ 
++    fn received_payload(leg: &LegRef, alert: Option<&VendorAlert>) -> serde_json::Value {
++        match alert {
++            Some(a) => Self::payload(leg, serde_json::json!({ "vendor_alert": a })),
++            None => Self::payload(leg, serde_json::json!({})),
++        }
++    }
++
+     async fn emit(&self, topic: &str, key: Uuid, payload: serde_json::Value) -> anyhow::Result<()> {
+         self.producer
+             .publish_raw(topic, &key.to_string(), &serde_json::to_string(&payload)?)
+@@ -98,11 +139,11 @@ impl KafkaVendorLegEvents {
+ 
+ #[async_trait]
+ impl VendorLegEvents for KafkaVendorLegEvents {
+-    async fn leg_received(&self, leg: &LegRef) -> anyhow::Result<()> {
++    async fn leg_received(&self, leg: &LegRef, alert: Option<&VendorAlert>) -> anyhow::Result<()> {
+         self.emit(
+             topics::OMNIDELIV_VENDOR_LEG_RECEIVED,
+             leg.vendor_id,
+-            Self::payload(leg, serde_json::json!({})),
++            Self::received_payload(leg, alert),
+         )
+         .await
+     }
+@@ -134,7 +175,7 @@ pub struct NoopVendorLegEvents;
+ 
+ #[async_trait]
+ impl VendorLegEvents for NoopVendorLegEvents {
+-    async fn leg_received(&self, _leg: &LegRef) -> anyhow::Result<()> {
++    async fn leg_received(&self, _leg: &LegRef, _alert: Option<&VendorAlert>) -> anyhow::Result<()> {
+         Ok(())
+     }
+     async fn leg_accepted(&self, _leg: &LegRef, _ready_in_minutes: i32) -> anyhow::Result<()> {
+@@ -193,6 +234,19 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn leg_received_carries_the_alert_only_when_given_one() {
++        let l = leg_ref();
++        let none = KafkaVendorLegEvents::received_payload(&l, None);
++        assert!(none.get("vendor_alert").is_none(), "no phone, no PII on the event");
++
++        let a = VendorAlert { phone: "+639171234567".into(), channel: crate::domain::entities::AlertChannel::Sms };
++        let some = KafkaVendorLegEvents::received_payload(&l, Some(&a));
++        assert_eq!(some["vendor_alert"]["phone"], serde_json::json!("+639171234567"));
++        assert_eq!(some["vendor_alert"]["channel"], serde_json::json!("sms"));
++        assert_eq!(some["leg_id"], serde_json::json!(l.leg_id), "base fields survive");
++    }
++
+     #[test]
+     fn extra_fields_are_merged_without_displacing_the_base() {
+         let l = leg_ref();
+diff --git a/services/omnideliv/tests/catalog_ownership.rs b/services/omnideliv/tests/catalog_ownership.rs
+index 1188aaa..3fc310e 100644
+--- a/services/omnideliv/tests/catalog_ownership.rs
++++ b/services/omnideliv/tests/catalog_ownership.rs
+@@ -67,6 +67,8 @@ impl VendorRepository for FakeVendors {
+     async fn mark_domain_verified(
+         &self, _t: Uuid, _v: Uuid, _d: &str, _tok: &str,
+     ) -> anyhow::Result<bool> { Ok(false) }
++    async fn set_contact(&self, _t: Uuid, _v: &Vendor) -> anyhow::Result<bool> { Ok(false) }
++    async fn verify_contact_phone(&self, _t: Uuid, _v: Uuid) -> anyhow::Result<bool> { Ok(false) }
+     async fn list_verified_domains(&self) -> anyhow::Result<Vec<String>> { Ok(vec![]) }
+     async fn is_verified_domain(&self, _d: &str) -> anyhow::Result<bool> { Ok(false) }
+ 
+diff --git a/services/omnideliv/tests/vendor_contact_phone.rs b/services/omnideliv/tests/vendor_contact_phone.rs
+new file mode 100644
+index 0000000..90a5baa
+--- /dev/null
++++ b/services/omnideliv/tests/vendor_contact_phone.rs
+@@ -0,0 +1,129 @@
++//! Vendor alert phone against a real database: set, verify, clear-on-change,
++//! tenant scoping, and which vendors `vendor_alerts_for` puts on an event.
++//!
++//! Skipped locally when DATABASE_URL is unset, fatal when CI is set.
++
++use std::sync::Arc;
++
++use sqlx::postgres::PgPoolOptions;
++use uuid::Uuid;
++
++use logisticos_omnideliv::domain::entities::{AlertChannel, Vendor, VendorLeg, Vertical};
++use logisticos_omnideliv::domain::repositories::VendorRepository;
++use logisticos_omnideliv::infrastructure::db::PgVendorRepository;
++use logisticos_omnideliv::infrastructure::messaging::vendor_alerts_for;
++
++async fn repo() -> Option<Arc<dyn VendorRepository>> {
++    let Ok(url) = std::env::var("DATABASE_URL") else {
++        assert!(std::env::var("CI").is_err(), "DATABASE_URL unset while CI is set");
++        eprintln!("skipping: DATABASE_URL not set");
++        return None;
++    };
++    let pool = PgPoolOptions::new()
++        .max_connections(4)
++        .after_connect(|c, _| {
++            Box::pin(async move {
++                sqlx::query("SET search_path TO omnideliv, public").execute(&mut *c).await?;
++                Ok(())
++            })
++        })
++        .connect(&url)
++        .await
++        .expect("connect");
++    logisticos_common::migrations::run(&pool, "omnideliv", &sqlx::migrate!("./migrations"))
++        .await
++        .expect("migrations");
++    Some(Arc::new(PgVendorRepository::new(pool)))
++}
++
++async fn a_vendor(repo: &Arc<dyn VendorRepository>, tenant: Uuid) -> Vendor {
++    let v = Vendor::new(tenant, Vertical::Restaurant, "Kuya's".into(), "12 Mabini".into(), 14.6, 121.0);
++    repo.save(&v).await.expect("save");
++    v
++}
++
++#[tokio::test]
++async fn a_set_phone_is_unverified_until_ops_verifies_it() {
++    let Some(repo) = repo().await else { return };
++    let tenant = Uuid::new_v4();
++    let mut v = a_vendor(&repo, tenant).await;
++
++    v.set_contact_phone(Some("+639171234567".into()));
++    assert!(repo.set_contact(tenant, &v).await.unwrap());
++    let got = repo.find_by_id(tenant, v.id).await.unwrap().unwrap();
++    assert_eq!(got.contact_phone.as_deref(), Some("+639171234567"));
++    assert!(got.contact_phone_verified_at.is_none());
++    assert_eq!(got.alert_channel, AlertChannel::Whatsapp, "default channel");
++    assert!(got.vendor_alert().is_none());
++
++    assert!(repo.verify_contact_phone(tenant, v.id).await.unwrap());
++    let got = repo.find_by_id(tenant, v.id).await.unwrap().unwrap();
++    assert!(got.contact_phone_verified_at.is_some());
++    assert_eq!(got.vendor_alert().unwrap().phone, "+639171234567");
++}
++
++#[tokio::test]
++async fn changing_the_phone_clears_verification_in_storage() {
++    let Some(repo) = repo().await else { return };
++    let tenant = Uuid::new_v4();
++    let mut v = a_vendor(&repo, tenant).await;
++    v.set_contact_phone(Some("+639171234567".into()));
++    repo.set_contact(tenant, &v).await.unwrap();
++    repo.verify_contact_phone(tenant, v.id).await.unwrap();
++
++    let mut v = repo.find_by_id(tenant, v.id).await.unwrap().unwrap();
++    v.set_contact_phone(Some("+639179999999".into()));
++    repo.set_contact(tenant, &v).await.unwrap();
++
++    let got = repo.find_by_id(tenant, v.id).await.unwrap().unwrap();
++    assert!(got.contact_phone_verified_at.is_none(), "new number must be re-verified");
++}
++
++#[tokio::test]
++async fn verification_needs_a_number_and_the_right_tenant() {
++    let Some(repo) = repo().await else { return };
++    let tenant = Uuid::new_v4();
++    let mut v = a_vendor(&repo, tenant).await;
++
++    assert!(!repo.verify_contact_phone(tenant, v.id).await.unwrap(), "no number on file");
++
++    v.set_contact_phone(Some("+639171234567".into()));
++    repo.set_contact(tenant, &v).await.unwrap();
++    assert!(!repo.verify_contact_phone(Uuid::new_v4(), v.id).await.unwrap(), "other tenant");
++    assert!(!repo.set_contact(Uuid::new_v4(), &v).await.unwrap(), "other tenant cannot write");
++}
++
++#[tokio::test]
++async fn only_verified_non_opted_out_vendors_get_an_alert_on_the_event() {
++    let Some(repo) = repo().await else { return };
++    let tenant = Uuid::new_v4();
++
++    let mut verified = a_vendor(&repo, tenant).await;
++    verified.set_contact_phone(Some("+639171111111".into()));
++    verified.alert_channel = AlertChannel::Sms;
++    repo.set_contact(tenant, &verified).await.unwrap();
++    repo.verify_contact_phone(tenant, verified.id).await.unwrap();
++
++    let mut unverified = a_vendor(&repo, tenant).await;
++    unverified.set_contact_phone(Some("+639172222222".into()));
++    repo.set_contact(tenant, &unverified).await.unwrap();
++
++    let mut opted_out = a_vendor(&repo, tenant).await;
++    opted_out.set_contact_phone(Some("+639173333333".into()));
++    opted_out.alert_channel = AlertChannel::None;
++    repo.set_contact(tenant, &opted_out).await.unwrap();
++    repo.verify_contact_phone(tenant, opted_out.id).await.unwrap();
++
++    let no_phone = a_vendor(&repo, tenant).await;
++
++    let legs: Vec<VendorLeg> = [&verified, &unverified, &opted_out, &no_phone]
++        .iter()
++        .map(|v| VendorLeg::settle(tenant, v.id, 1_000, 1_500))
++        .collect();
++
++    let alerts = vendor_alerts_for(&repo, tenant, &legs).await;
++    assert_eq!(alerts.len(), 1);
++    let a = &alerts[&verified.id];
++    assert_eq!(a.phone, "+639171111111");
++    assert_eq!(a.channel, AlertChannel::Sms);
++}
+-- 
+2.43.0
+

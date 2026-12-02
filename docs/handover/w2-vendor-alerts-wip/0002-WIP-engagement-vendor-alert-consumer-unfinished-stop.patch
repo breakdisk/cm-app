@@ -1,0 +1,607 @@
+From 56d22b0a03ccef25570f2f3185ed3d879470c014 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 2 Dec 2026 15:09:59 +0000
+Subject: [PATCH 2/2] =?UTF-8?q?WIP(engagement):=20vendor=20alert=20consume?=
+ =?UTF-8?q?r=20=E2=80=94=20unfinished,=20stopped=20at=20usage=20limit=20(f?=
+ =?UTF-8?q?akes=20not=20yet=20updated,=20unverified)?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+---
+ .../migrations/0011_vendor_alert_claims.sql   |  16 ++
+ .../application/services/event_consumer.rs    |   9 +
+ .../src/application/services/mod.rs           |   1 +
+ .../src/application/services/vendor_alert.rs  | 260 ++++++++++++++++++
+ services/engagement/src/bootstrap.rs          |   2 +
+ .../engagement/src/infrastructure/db/mod.rs   |  45 +++
+ services/engagement/tests/integration/mod.rs  |   2 +
+ .../tests/integration/vendor_alert.rs         | 172 ++++++++++++
+ 8 files changed, 507 insertions(+)
+ create mode 100644 services/engagement/migrations/0011_vendor_alert_claims.sql
+ create mode 100644 services/engagement/src/application/services/vendor_alert.rs
+ create mode 100644 services/engagement/tests/integration/vendor_alert.rs
+
+diff --git a/services/engagement/migrations/0011_vendor_alert_claims.sql b/services/engagement/migrations/0011_vendor_alert_claims.sql
+new file mode 100644
+index 0000000..09ecbd5
+--- /dev/null
++++ b/services/engagement/migrations/0011_vendor_alert_claims.sql
+@@ -0,0 +1,16 @@
++-- Dedupe for out-of-app vendor alerts (OmniDeliv ADR-0017 tier 2).
++--
++-- One row per (tenant, vendor, order) alert that has been sent or is being sent.
++-- The consumer claims the row (ON CONFLICT DO NOTHING) before it sends, so a
++-- replayed `omnideliv.vendor.leg.received` cannot double-send.
++-- `engagement.notifications` cannot serve as the dedupe: its ids are random per
++-- build.
++--
++-- A row is removed again if every channel failed, so a redelivery can retry.
++CREATE TABLE IF NOT EXISTS engagement.vendor_alert_claims (
++    tenant_id  UUID        NOT NULL,
++    vendor_id  UUID        NOT NULL,
++    order_id   UUID        NOT NULL,
++    claimed_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
++    PRIMARY KEY (tenant_id, vendor_id, order_id)
++);
+diff --git a/services/engagement/src/application/services/event_consumer.rs b/services/engagement/src/application/services/event_consumer.rs
+index 577573c..06b1cca 100644
+--- a/services/engagement/src/application/services/event_consumer.rs
++++ b/services/engagement/src/application/services/event_consumer.rs
+@@ -239,6 +239,15 @@ pub async fn process_event(
+     notification_service: &NotificationService,
+     _suppression_cache: &SuppressionCache,
+ ) {
++    // A vendor's own alert, not a customer notification: addressed by the
++    // `vendor_alert` block on the event rather than resolved from a customer
++    // id, deduped per (vendor, order), and with its own WhatsApp -> SMS
++    // fallback. See `vendor_alert`.
++    if event_type == topics::OMNIDELIV_VENDOR_LEG_RECEIVED {
++        super::vendor_alert::handle_vendor_leg_received(payload, db, notification_service).await;
++        return;
++    }
++
+     let Some(mapping) = get_mapping(event_type) else {
+         // Not every event triggers a notification — this is expected
+         return;
+diff --git a/services/engagement/src/application/services/mod.rs b/services/engagement/src/application/services/mod.rs
+index c5833e1..162ecfe 100644
+--- a/services/engagement/src/application/services/mod.rs
++++ b/services/engagement/src/application/services/mod.rs
+@@ -1,2 +1,3 @@
+ pub mod notification_service;
+ pub mod event_consumer;
++pub mod vendor_alert;
+diff --git a/services/engagement/src/application/services/vendor_alert.rs b/services/engagement/src/application/services/vendor_alert.rs
+new file mode 100644
+index 0000000..2b740ef
+--- /dev/null
++++ b/services/engagement/src/application/services/vendor_alert.rs
+@@ -0,0 +1,260 @@
++//! Out-of-app alerts to a vendor (ADR-0017 tier 2): a short WhatsApp or SMS
++//! when `omnideliv.vendor.leg.received` carries a `vendor_alert` block.
++//!
++//! omnideliv puts `vendor_alert { phone, channel }` on the event ONLY for a phone
++//! an ops admin verified, so this consumer never decides who is allowed to be
++//! messaged -- it just refuses to message anyone the event did not name. The
++//! recovery re-alert publishes the same topic without the block and is ignored
++//! here (re-alerting over WhatsApp/SMS is a follow-up).
++//!
++//! Inline wording, not a DB template: like every Kafka-driven notification in
++//! this service, this does not read `engagement.notification_templates`. There
++//! is no locale mechanism in the event consumer yet (every inline template is
++//! built with `language: "en"`), so the message is English.
++//!
++//! Delivery rules:
++//!   * dedupe on (tenant, vendor, order) BEFORE sending, so a replayed event
++//!     cannot double-send. `Notification.id` is random per build, so the
++//!     `ON CONFLICT (id)` on the notifications table is no dedupe at all;
++//!   * WhatsApp first. A non-retryable WhatsApp failure falls back to SMS once;
++//!     a retryable one (transport, 429, 5xx) is retried once in place and, if it
++//!     still fails, falls back too -- nothing else would ever retry it, and a
++//!     kitchen that never hears about an order is the failure this tier exists
++//!     to prevent;
++//!   * if every attempt fails the claim is released, so a redelivery can try
++//!     again instead of being swallowed by the dedupe.
++
++use async_trait::async_trait;
++use serde::Deserialize;
++use tracing::{error, info, warn};
++use uuid::Uuid;
++
++use crate::application::services::notification_service::NotificationService;
++use crate::domain::entities::{
++    notification::{Notification, NotificationPriority, NotificationStatus},
++    template::{NotificationChannel, NotificationTemplate},
++};
++
++pub const TEMPLATE_ID: &str = "omnideliv_vendor_new_order";
++
++/// Where an alert's dedupe claim and its audit rows live. `NotificationDb`
++/// implements it; tests use an in-memory one.
++#[async_trait]
++pub trait AlertLedger: Send + Sync {
++    /// Atomically claim (tenant, vendor, order). True only for the first caller.
++    async fn claim(&self, tenant_id: Uuid, vendor_id: Uuid, order_id: Uuid) -> anyhow::Result<bool>;
++    /// Give the claim back after a total failure so a redelivery can retry.
++    async fn release(&self, tenant_id: Uuid, vendor_id: Uuid, order_id: Uuid) -> anyhow::Result<()>;
++    /// File the attempt (sent or failed) in the audit table.
++    async fn record(&self, n: &Notification) -> anyhow::Result<()>;
++}
++
++#[derive(Debug, Deserialize)]
++struct LegReceived {
++    #[serde(default)]
++    tenant_id: Option<Uuid>,
++    #[serde(default)]
++    vendor_id: Option<Uuid>,
++    #[serde(default)]
++    order_id: Option<Uuid>,
++    /// Absent on old messages and on the recovery re-alert.
++    #[serde(default)]
++    vendor_alert: Option<VendorAlert>,
++    /// Not yet populated by omnideliv (a leg does not carry its line count);
++    /// the wording drops the count when it is missing.
++    #[serde(default)]
++    item_count: Option<i64>,
++}
++
++#[derive(Debug, Deserialize)]
++struct VendorAlert {
++    phone:   String,
++    channel: String,
++}
++
++/// `<n> item(s)` wording, or none when the count is unknown.
++fn message(order_id: Uuid, item_count: Option<i64>) -> String {
++    let short: String = order_id.simple().to_string().chars().take(8).collect::<String>().to_uppercase();
++    match item_count.filter(|n| *n > 0) {
++        Some(n) => format!(
++            "New OmniDeliv order {short}: {n} item(s). Open your console to accept."
++        ),
++        None => format!("New OmniDeliv order {short}. Open your console to accept."),
++    }
++}
++
++/// Transport errors, 429 and 5xx are worth another go; anything else (bad
++/// number, template/policy rejection, auth) will fail the same way again.
++fn is_retryable(err: &str) -> bool {
++    err.contains("request failed")
++        || err.contains("error 429")
++        || err.contains("error 5")
++        || err.contains("timed out")
++}
++
++pub async fn handle_vendor_leg_received(
++    payload: &serde_json::Value,
++    ledger: &dyn AlertLedger,
++    svc: &NotificationService,
++) {
++    let data = payload.get("data").unwrap_or(payload);
++    // The omnideliv publisher writes a flat payload; tolerate an envelope too,
++    // where tenant_id sits one level up.
++    let mut evt: LegReceived = match serde_json::from_value(data.clone()) {
++        Ok(e) => e,
++        Err(e) => {
++            warn!(err = %e, "vendor.leg.received did not parse — no alert sent");
++            return;
++        }
++    };
++    if evt.tenant_id.is_none() {
++        evt.tenant_id = payload["tenant_id"].as_str().and_then(|s| s.parse().ok());
++    }
++    let (Some(tenant_id), Some(vendor_id), Some(order_id)) =
++        (evt.tenant_id, evt.vendor_id, evt.order_id)
++    else {
++        warn!("vendor.leg.received missing tenant/vendor/order id — no alert sent");
++        return;
++    };
++    let Some(alert) = evt.vendor_alert else {
++        // No verified phone (or a recovery re-alert): the console is the channel.
++        info!(%vendor_id, %order_id, "no vendor_alert on leg.received — nothing to send");
++        return;
++    };
++    if alert.phone.trim().is_empty() {
++        warn!(%vendor_id, %order_id, "vendor_alert has an empty phone — no alert sent");
++        return;
++    }
++
++    match ledger.claim(tenant_id, vendor_id, order_id).await {
++        Ok(true) => {}
++        Ok(false) => {
++            info!(%vendor_id, %order_id, "vendor alert already sent for this order — replay ignored");
++            return;
++        }
++        Err(e) => {
++            // Cannot prove it is not a replay. Sending risks a duplicate
++            // buzz; not sending risks a kitchen never hearing. The queue still
++            // shows the order either way, so prefer the quiet failure.
++            error!(err = %e, %vendor_id, %order_id, "vendor alert dedupe claim failed — not sending");
++            return;
++        }
++    }
++
++    let body = message(order_id, evt.item_count);
++    let mut delivered = false;
++
++    match alert.channel.as_str() {
++        "whatsapp" => {
++            let mut n = attempt(svc, ledger, NotificationChannel::WhatsApp, tenant_id, vendor_id, &alert.phone, &body).await;
++            if n.status == NotificationStatus::Failed
++                && is_retryable(n.error_message.as_deref().unwrap_or(""))
++            {
++                n = attempt(svc, ledger, NotificationChannel::WhatsApp, tenant_id, vendor_id, &alert.phone, &body).await;
++            }
++            if n.status == NotificationStatus::Failed {
++                warn!(%vendor_id, %order_id, err = n.error_message.as_deref().unwrap_or(""),
++                      "WhatsApp vendor alert failed — falling back to SMS once");
++                let s = attempt(svc, ledger, NotificationChannel::Sms, tenant_id, vendor_id, &alert.phone, &body).await;
++                delivered = s.status != NotificationStatus::Failed;
++            } else {
++                delivered = true;
++            }
++        }
++        "sms" => {
++            let s = attempt(svc, ledger, NotificationChannel::Sms, tenant_id, vendor_id, &alert.phone, &body).await;
++            delivered = s.status != NotificationStatus::Failed;
++        }
++        other => {
++            warn!(channel = other, %vendor_id, "vendor_alert has an unknown channel — no alert sent");
++        }
++    }
++
++    if delivered {
++        info!(%vendor_id, %order_id, "vendor alert sent");
++    } else {
++        error!(%vendor_id, %order_id, "vendor alert could not be delivered on any channel");
++        if let Err(e) = ledger.release(tenant_id, vendor_id, order_id).await {
++            error!(err = %e, %vendor_id, %order_id, "could not release the vendor alert claim");
++        }
++    }
++}
++
++/// One send on one channel, recorded whatever happens.
++async fn attempt(
++    svc: &NotificationService,
++    ledger: &dyn AlertLedger,
++    channel: NotificationChannel,
++    tenant_id: Uuid,
++    vendor_id: Uuid,
++    phone: &str,
++    body: &str,
++) -> Notification {
++    let template = NotificationTemplate {
++        id:          Uuid::new_v4(),
++        tenant_id:   Some(tenant_id),
++        template_id: TEMPLATE_ID.to_owned(),
++        channel,
++        language:    "en".into(),
++        subject:     None,
++        body:        "{{body}}".to_owned(),
++        variables:   vec!["body".to_owned()],
++        is_active:   true,
++    };
++    let vars = serde_json::json!({ "body": body });
++    // `build_from_template` only fails on a missing variable, which cannot
++    // happen with the fixed template above; fall back to a hand-built failed
++    // notification rather than panic.
++    let mut n = NotificationService::build_from_template(
++        &template, tenant_id, vendor_id, phone.to_owned(), &vars, NotificationPriority::High,
++    )
++    .unwrap_or_else(|e| {
++        let mut n = Notification {
++            id: Uuid::new_v4(), tenant_id, customer_id: vendor_id, channel,
++            recipient: phone.to_owned(), template_id: TEMPLATE_ID.to_owned(),
++            rendered_body: body.to_owned(), subject: None,
++            status: NotificationStatus::Queued, priority: NotificationPriority::High,
++            provider_message_id: None, error_message: None,
++            queued_at: chrono::Utc::now(), sent_at: None, delivered_at: None,
++            retry_count: 0, extra_data: None,
++        };
++        n.mark_failed(e.to_string());
++        n
++    });
++
++    if n.status != NotificationStatus::Failed {
++        // `dispatch` records the outcome on the entity; a failure it reports as
++        // Err (retries exhausted) is already on `n` as Failed, so the status is
++        // the single source of truth either way.
++        let _ = svc.dispatch(&mut n).await;
++    }
++    if let Err(e) = ledger.record(&n).await {
++        error!(err = %e, notification_id = %n.id, "could not record the vendor alert");
++    }
++    n
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn the_message_names_a_short_order_id_and_the_count_when_known() {
++        let id = Uuid::parse_str("a1b2c3d4-0000-0000-0000-000000000000").unwrap();
++        assert_eq!(
++            message(id, Some(3)),
++            "New OmniDeliv order A1B2C3D4: 3 item(s). Open your console to accept."
++        );
++        assert_eq!(message(id, None), "New OmniDeliv order A1B2C3D4. Open your console to accept.");
++        assert_eq!(message(id, Some(0)), message(id, None));
++    }
++
++    #[test]
++    fn only_transient_failures_count_as_retryable() {
++        assert!(is_retryable("Meta WhatsApp request failed: connection reset"));
++        assert!(is_retryable("Meta WhatsApp error 503 Service Unavailable: x"));
++        assert!(is_retryable("Meta WhatsApp error 429 Too Many Requests: x"));
++        assert!(!is_retryable("Meta WhatsApp error 400 Bad Request: invalid recipient"));
++        assert!(!is_retryable("Meta WhatsApp error 401 Unauthorized: token"));
++    }
++}
+diff --git a/services/engagement/src/bootstrap.rs b/services/engagement/src/bootstrap.rs
+index f334b79..cc7efd9 100644
+--- a/services/engagement/src/bootstrap.rs
++++ b/services/engagement/src/bootstrap.rs
+@@ -299,6 +299,8 @@ async fn run_kafka_consumer(
+         topics::OMNIDELIV_ORDER_CANCELLED,
+         topics::OMNIDELIV_ORDER_FAILED,
+         topics::OMNIDELIV_ORDER_REFUNDED,
++        // A store's own new-order alert over WhatsApp/SMS (ADR-0017 tier 2).
++        topics::OMNIDELIV_VENDOR_LEG_RECEIVED,
+         topics::SHIPMENT_CREATED,
+         topics::DRIVER_ASSIGNED,
+         topics::PICKUP_COMPLETED,
+diff --git a/services/engagement/src/infrastructure/db/mod.rs b/services/engagement/src/infrastructure/db/mod.rs
+index be8398b..27f7a7d 100644
+--- a/services/engagement/src/infrastructure/db/mod.rs
++++ b/services/engagement/src/infrastructure/db/mod.rs
+@@ -200,6 +200,38 @@ impl NotificationDb {
+     // Notification operations
+     // -----------------------------------------------------------------------
+ 
++    /// Claim an out-of-app vendor alert. True only for the first caller for this
++    /// (tenant, vendor, order) -- see migration 0011.
++    pub async fn claim_vendor_alert(
++        &self, tenant_id: Uuid, vendor_id: Uuid, order_id: Uuid,
++    ) -> anyhow::Result<bool> {
++        let n = sqlx::query(
++            r#"
++            INSERT INTO engagement.vendor_alert_claims (tenant_id, vendor_id, order_id)
++            VALUES ($1, $2, $3)
++            ON CONFLICT DO NOTHING
++            "#,
++        )
++        .bind(tenant_id).bind(vendor_id).bind(order_id)
++        .execute(&self.pool)
++        .await?
++        .rows_affected();
++        Ok(n == 1)
++    }
++
++    pub async fn release_vendor_alert(
++        &self, tenant_id: Uuid, vendor_id: Uuid, order_id: Uuid,
++    ) -> anyhow::Result<()> {
++        sqlx::query(
++            "DELETE FROM engagement.vendor_alert_claims
++              WHERE tenant_id = $1 AND vendor_id = $2 AND order_id = $3",
++        )
++        .bind(tenant_id).bind(vendor_id).bind(order_id)
++        .execute(&self.pool)
++        .await?;
++        Ok(())
++    }
++
+     /// Persist a new notification record.  ON CONFLICT DO NOTHING ensures that
+     /// idempotent retries from the Kafka consumer do not create duplicates when
+     /// the same message is re-delivered.
+@@ -1047,3 +1079,16 @@ pub struct ReceiptTransition {
+ pub mod job_chat;
+ /// The customer's campaign inbox, read from `campaign_sends`.
+ pub mod inbox;
++
++#[async_trait::async_trait]
++impl crate::application::services::vendor_alert::AlertLedger for NotificationDb {
++    async fn claim(&self, t: Uuid, v: Uuid, o: Uuid) -> anyhow::Result<bool> {
++        self.claim_vendor_alert(t, v, o).await
++    }
++    async fn release(&self, t: Uuid, v: Uuid, o: Uuid) -> anyhow::Result<()> {
++        self.release_vendor_alert(t, v, o).await
++    }
++    async fn record(&self, n: &crate::domain::entities::notification::Notification) -> anyhow::Result<()> {
++        self.insert_notification(n).await
++    }
++}
+diff --git a/services/engagement/tests/integration/mod.rs b/services/engagement/tests/integration/mod.rs
+index 098117b..db27563 100644
+--- a/services/engagement/tests/integration/mod.rs
++++ b/services/engagement/tests/integration/mod.rs
+@@ -5,6 +5,8 @@
+ //! directly using mock `ChannelAdapter` implementations that record the calls
+ //! they receive — no real Twilio/SendGrid/WhatsApp credentials are needed.
+ 
++mod vendor_alert;
++
+ use std::sync::Arc;
+ 
+ use async_trait::async_trait;
+diff --git a/services/engagement/tests/integration/vendor_alert.rs b/services/engagement/tests/integration/vendor_alert.rs
+new file mode 100644
+index 0000000..9ebc825
+--- /dev/null
++++ b/services/engagement/tests/integration/vendor_alert.rs
+@@ -0,0 +1,172 @@
++//! Vendor alerts (OmniDeliv ADR-0017 tier 2) through `NotificationService` with
++//! the same recording `MockAdapter` the rest of this suite uses. No Twilio or
++//! Meta credentials are involved.
++
++use super::*;
++use logisticos_engagement::application::services::vendor_alert::{
++    handle_vendor_leg_received, AlertLedger,
++};
++use std::collections::HashSet;
++
++/// In-memory stand-in for `NotificationDb`'s claim table and audit table.
++#[derive(Default)]
++struct MemLedger {
++    claims:   std::sync::Mutex<HashSet<(Uuid, Uuid, Uuid)>>,
++    recorded: std::sync::Mutex<Vec<(NotificationChannel, NotificationStatus)>>,
++}
++
++#[async_trait]
++impl AlertLedger for MemLedger {
++    async fn claim(&self, t: Uuid, v: Uuid, o: Uuid) -> anyhow::Result<bool> {
++        Ok(self.claims.lock().unwrap().insert((t, v, o)))
++    }
++    async fn release(&self, t: Uuid, v: Uuid, o: Uuid) -> anyhow::Result<()> {
++        self.claims.lock().unwrap().remove(&(t, v, o));
++        Ok(())
++    }
++    async fn record(&self, n: &Notification) -> anyhow::Result<()> {
++        self.recorded.lock().unwrap().push((n.channel, n.status.clone()));
++        Ok(())
++    }
++}
++
++fn svc(wa: &Arc<MockAdapter>, sms: &Arc<MockAdapter>) -> NotificationService {
++    let other = MockAdapter::succeeds("other");
++    NotificationService::new(wa.clone(), sms.clone(), other.clone(), other.clone(), other)
++}
++
++fn event(order: Uuid, vendor: Uuid, alert: Option<(&str, &str)>) -> serde_json::Value {
++    let mut e = serde_json::json!({
++        "tenant_id": Uuid::from_u128(7),
++        "vendor_id": vendor,
++        "order_id":  order,
++        "leg_id":    Uuid::new_v4(),
++        "goods_subtotal_cents": 12_500,
++        "status": "pending",
++    });
++    if let Some((phone, channel)) = alert {
++        e["vendor_alert"] = serde_json::json!({ "phone": phone, "channel": channel });
++    }
++    e
++}
++
++const PHONE: &str = "+639171234567";
++
++#[tokio::test]
++async fn sends_one_whatsapp_naming_the_order() {
++    let (wa, sms) = (MockAdapter::succeeds("wamid"), MockAdapter::succeeds("sid"));
++    let ledger = MemLedger::default();
++    let order = Uuid::new_v4();
++
++    handle_vendor_leg_received(
++        &event(order, Uuid::new_v4(), Some((PHONE, "whatsapp"))), &ledger, &svc(&wa, &sms),
++    ).await;
++
++    assert_eq!(wa.call_count().await, 1);
++    assert_eq!(sms.call_count().await, 0);
++    assert_eq!(wa.last_recipient().await.as_deref(), Some(PHONE));
++    let body = wa.calls.lock().await[0].1.clone();
++    let short = order.simple().to_string()[..8].to_uppercase();
++    assert!(body.contains(&short), "{body}");
++    assert!(body.contains("Open your console to accept."), "{body}");
++    assert_eq!(ledger.recorded.lock().unwrap().len(), 1);
++}
++
++#[tokio::test]
++async fn a_non_retryable_whatsapp_failure_falls_back_to_sms_once() {
++    let wa = MockAdapter::fails("Meta WhatsApp error 400 Bad Request: invalid recipient");
++    let sms = MockAdapter::succeeds("sid");
++    let ledger = MemLedger::default();
++
++    handle_vendor_leg_received(
++        &event(Uuid::new_v4(), Uuid::new_v4(), Some((PHONE, "whatsapp"))), &ledger, &svc(&wa, &sms),
++    ).await;
++
++    assert_eq!(wa.call_count().await, 1, "a permanent failure is not retried");
++    assert_eq!(sms.call_count().await, 1);
++    assert_eq!(sms.last_recipient().await.as_deref(), Some(PHONE));
++}
++
++#[tokio::test]
++async fn a_transient_whatsapp_failure_is_retried_once_then_falls_back() {
++    let wa = MockAdapter::fails("Meta WhatsApp request failed: connection reset");
++    let sms = MockAdapter::succeeds("sid");
++    let ledger = MemLedger::default();
++
++    handle_vendor_leg_received(
++        &event(Uuid::new_v4(), Uuid::new_v4(), Some((PHONE, "whatsapp"))), &ledger, &svc(&wa, &sms),
++    ).await;
++
++    assert_eq!(wa.call_count().await, 2);
++    assert_eq!(sms.call_count().await, 1);
++}
++
++#[tokio::test]
++async fn the_sms_channel_goes_straight_to_sms() {
++    let (wa, sms) = (MockAdapter::succeeds("wamid"), MockAdapter::succeeds("sid"));
++    let ledger = MemLedger::default();
++
++    handle_vendor_leg_received(
++        &event(Uuid::new_v4(), Uuid::new_v4(), Some((PHONE, "sms"))), &ledger, &svc(&wa, &sms),
++    ).await;
++
++    assert_eq!(wa.call_count().await, 0);
++    assert_eq!(sms.call_count().await, 1);
++}
++
++#[tokio::test]
++async fn no_vendor_alert_means_no_message_and_no_claim() {
++    let (wa, sms) = (MockAdapter::succeeds("wamid"), MockAdapter::succeeds("sid"));
++    let ledger = MemLedger::default();
++
++    // An old message / a recovery re-alert: no `vendor_alert` field at all.
++    handle_vendor_leg_received(
++        &event(Uuid::new_v4(), Uuid::new_v4(), None), &ledger, &svc(&wa, &sms),
++    ).await;
++
++    assert_eq!(wa.call_count().await + sms.call_count().await, 0);
++    assert!(ledger.claims.lock().unwrap().is_empty());
++    assert!(ledger.recorded.lock().unwrap().is_empty());
++}
++
++#[tokio::test]
++async fn a_replayed_event_does_not_double_send() {
++    let (wa, sms) = (MockAdapter::succeeds("wamid"), MockAdapter::succeeds("sid"));
++    let ledger = MemLedger::default();
++    let e = event(Uuid::new_v4(), Uuid::new_v4(), Some((PHONE, "whatsapp")));
++    let s = svc(&wa, &sms);
++
++    handle_vendor_leg_received(&e, &ledger, &s).await;
++    handle_vendor_leg_received(&e, &ledger, &s).await;
++
++    assert_eq!(wa.call_count().await, 1);
++}
++
++#[tokio::test]
++async fn the_same_vendor_is_alerted_again_for_a_different_order() {
++    let (wa, sms) = (MockAdapter::succeeds("wamid"), MockAdapter::succeeds("sid"));
++    let ledger = MemLedger::default();
++    let vendor = Uuid::new_v4();
++    let s = svc(&wa, &sms);
++
++    handle_vendor_leg_received(&event(Uuid::new_v4(), vendor, Some((PHONE, "whatsapp"))), &ledger, &s).await;
++    handle_vendor_leg_received(&event(Uuid::new_v4(), vendor, Some((PHONE, "whatsapp"))), &ledger, &s).await;
++
++    assert_eq!(wa.call_count().await, 2);
++}
++
++#[tokio::test]
++async fn when_nothing_could_be_delivered_a_redelivery_may_try_again() {
++    let wa = MockAdapter::fails("Meta WhatsApp error 400 Bad Request: x");
++    let sms = MockAdapter::fails("Twilio SMS error: boom");
++    let ledger = MemLedger::default();
++    let e = event(Uuid::new_v4(), Uuid::new_v4(), Some((PHONE, "whatsapp")));
++    let s = svc(&wa, &sms);
++
++    handle_vendor_leg_received(&e, &ledger, &s).await;
++    assert!(ledger.claims.lock().unwrap().is_empty(), "claim released after total failure");
++    assert!(ledger.recorded.lock().unwrap().iter().all(|(_, st)| *st == NotificationStatus::Failed));
++
++    handle_vendor_leg_received(&e, &ledger, &s).await;
++    assert_eq!(wa.call_count().await, 2, "the redelivery was not swallowed by the dedupe");
++}
+-- 
+2.43.0
+

@@ -610,6 +610,12 @@ Captured: actor (`user_id`/`email`), tenant (`session.tenant_id`), timestamp (`e
 
 ---
 
+## Session Continuity Notes — OmniDeliv gap closure (PR #177, branch `claude/keen-tesla-v5y1dr`)
+
+Handover: [docs/handover/2026-11-30-omnideliv-gap-closure.md](docs/handover/2026-11-30-omnideliv-gap-closure.md). It covers the state of all 8 items, what is open, and how to resume. Design: `docs/superpowers/specs/2026-11-30-omnideliv-gap-closure-design.md`. Deploy: `docs/runbooks/omnideliv-gap-closure-deploy.md`. **Deploy field-ops last**: OmniDeliv must understand `ExceptionResolved` before field-ops publishes it.
+
+---
+
 ## Development Environment & Gotchas
 
 ### Git
