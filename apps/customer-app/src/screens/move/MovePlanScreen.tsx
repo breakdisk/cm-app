@@ -30,6 +30,7 @@ import { formatKg, formatMoney } from './format';
 import { HEADING, M } from './theme';
 import { PARCEL_MAX_KG } from './parcelIntent';
 import { quoteProblem } from './quoteError';
+import { useKeyboardHeight } from '../../hooks/useKeyboardHeight';
 import { Ambient, Field, GhostButton, Label, Panel, PrimaryButton, Stepper, Toggle, TopBar } from './ui';
 
 function makeKey(): string {
@@ -45,6 +46,7 @@ const cm = (v: string) => (v ? Math.round(Number(v)) : undefined);
 
 export function MovePlanScreen({ navigation, route }: { navigation: any; route: any }) {
   const insets = useSafeAreaInsets();
+  const keyboard = useKeyboardHeight();
   const dispatch = useDispatch<AppDispatch>();
   const auth = useSelector((s: RootState) => s.auth);
   const parsed: ParsedMove = route.params?.parsed ?? { items: [], from: '', to: '', when: '' };
@@ -326,8 +328,12 @@ export function MovePlanScreen({ navigation, route }: { navigation: any; route: 
       <Ambient />
       <TopBar label="The plan" onBack={() => navigation.goBack()} />
 
+      {/* While typing, the list ends at the keyboard (Android edge-to-edge
+          no longer shrinks the window for it), so the field being typed in
+          scrolls into view instead of sitting under the keys. */}
       <ScrollView
-        contentContainerStyle={{ paddingHorizontal: 20, paddingTop: 6, paddingBottom: 240 + insets.bottom }}
+        style={{ marginBottom: keyboard }}
+        contentContainerStyle={{ paddingHorizontal: 20, paddingTop: 6, paddingBottom: keyboard > 0 ? 24 : 240 + insets.bottom }}
         keyboardShouldPersistTaps="handled"
       >
         <Panel>
@@ -640,6 +646,7 @@ export function MovePlanScreen({ navigation, route }: { navigation: any; route: 
         </View>
       </ScrollView>
 
+      {keyboard === 0 && (
       <View style={[s.sheet, { bottom: insets.bottom + 14 }]}>
         <View style={s.sheetTop}>
           <View>
@@ -658,6 +665,7 @@ export function MovePlanScreen({ navigation, route }: { navigation: any; route: 
           style={{ marginTop: 14 }}
         />
       </View>
+      )}
     </KeyboardAvoidingView>
   );
 }

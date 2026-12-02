@@ -6,6 +6,7 @@
  */
 import React, { useCallback, useState } from 'react';
 import { KeyboardAvoidingView, Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, View, Alert } from 'react-native';
+import { useKeyboardHeight } from '../../hooks/useKeyboardHeight';
 import { useFocusEffect } from '@react-navigation/native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useSelector } from 'react-redux';
@@ -51,6 +52,7 @@ export const STATUS_WORDS: Record<string, string> = {
 
 export function MoveHomeScreen({ navigation }: { navigation: any }) {
   const insets = useSafeAreaInsets();
+  const keyboard = useKeyboardHeight();
   const brand = useSelector((s: RootState) => s.branding.displayName);
   const { list, refetch } = useShipments();
   const [prompt, setPrompt] = useState('');
@@ -174,7 +176,9 @@ export function MoveHomeScreen({ navigation }: { navigation: any }) {
         )}
       </ScrollView>
 
-      <View style={[s.composer, { bottom: insets.bottom + 14 }]}>
+      {/* Above the keyboard while typing: on Android the window no longer
+          shrinks for it (edge-to-edge), so the composer is lifted by hand. */}
+      <View style={[s.composer, { bottom: (keyboard > 0 ? keyboard : insets.bottom) + 14 }]}>
         <TextInput
           value={prompt}
           onChangeText={setPrompt}
