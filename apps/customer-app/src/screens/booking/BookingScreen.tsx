@@ -38,6 +38,7 @@ import type { AppDispatch, RootState } from "../../store";
 import { AwbQRCode } from "../../components/AwbQRCode";
 import { DeliveryPinCard } from "../../components/DeliveryPinCard";
 import Toast from "../../components/Toast";
+import { useKeyboardHeight } from "../../hooks/useKeyboardHeight";
 import * as shipmentsService from "../../services/api/shipments";
 import { lookupByPostalCode, lookupByCity, type AddressCode } from "../../services/api/addresses";
 import { getStoredCustomerId, getStoredToken, logout } from "../../services/api/auth";
@@ -45,14 +46,17 @@ import { getMyTenant } from "../../services/api/tenant";
 import { savePendingShipment } from "../../db/sync";
 import { COUNTRY_FOR_CURRENCY } from "../../services/api/move";
 import { describeParcel, stillNeededLine, type ParcelPrefill } from "../move/parcelIntent";
+import { B, BOOKING_GRAD } from "./bookingTheme";
 
-const CANVAS  = "#050810";
-const CYAN    = "#00E5FF";
-const GREEN   = "#00FF88";
-const AMBER   = "#FFAB00";
-const PURPLE  = "#A855F7";
-const GLASS   = "rgba(255,255,255,0.04)";
-const BORDER  = "rgba(255,255,255,0.08)";
+// Colours and type come from the build's theme: the default build keeps its
+// original palette; the Move build uses the Move tokens (see bookingTheme).
+const CANVAS  = B.canvas;
+const CYAN    = B.accent;
+const GREEN   = B.local;
+const AMBER   = B.amber;
+const PURPLE  = B.intl;
+const GLASS   = B.glass;
+const BORDER  = B.border;
 
 type FreightMode = "sea" | "air";
 
@@ -137,8 +141,8 @@ function CountryPickerRN({ value, onChange, accent = CYAN }: {
     <View>
       <Pressable onPress={() => setOpen(v => !v)} style={[s.inputWrap, { alignItems: "center" }]}>
         <Text style={{ fontSize: 16 }}>{selected?.flag ?? "🌐"}</Text>
-        <Text style={[s.input, { color: "#FFF", flex: 1 }]}>{selected?.label ?? "Select country"}</Text>
-        <Text style={{ fontSize: 11, fontFamily: "JetBrainsMono-Regular", color: "rgba(255,255,255,0.3)" }}>{selected?.code}</Text>
+        <Text style={[s.input, { color: B.ink, flex: 1 }]}>{selected?.label ?? "Select country"}</Text>
+        <Text style={{ fontSize: 11, ...B.mono, color: "rgba(255,255,255,0.3)" }}>{selected?.code}</Text>
         <Ionicons name={open ? "chevron-up" : "chevron-down"} size={13} color="rgba(255,255,255,0.3)" />
       </Pressable>
       {open && (
@@ -221,6 +225,7 @@ export function BookingScreen({ route }: { route?: any }) {
   const authEmail     = useSelector((s: RootState) => s.auth.email);
   const shipmentCount = useSelector((s: RootState) => s.shipments.list.length);
   const { isConnected } = useNetInfo();
+  const keyboard      = useKeyboardHeight();
 
   const [step, setStep] = useState(1);
   const [confirmedAwb, setConfirmedAwb]             = useState<string | null>(null);
@@ -776,12 +781,19 @@ export function BookingScreen({ route }: { route?: any }) {
 
   return (
     <KeyboardAvoidingView style={{ flex: 1, backgroundColor: CANVAS }} behavior={Platform.OS === "ios" ? "padding" : undefined}>
-      <ScrollView contentContainerStyle={{ paddingBottom: 40 }}>
+      {/* Android draws edge-to-edge, so the window no longer shrinks for the
+          keyboard: the list ends at the keyboard's top instead, and the field
+          being typed in scrolls into view rather than sitting under the keys. */}
+      <ScrollView
+        style={{ marginBottom: keyboard }}
+        contentContainerStyle={{ paddingBottom: keyboard > 0 ? 24 : 40 }}
+        keyboardShouldPersistTaps="handled"
+      >
 
         {/* Hero */}
         {!confirmedAwb && (
           <LinearGradient
-            colors={isIntl ? ["rgba(168,85,247,0.12)", "transparent"] : ["rgba(0,229,255,0.10)", "transparent"]}
+            colors={isIntl ? [B.intlA(0.12), "transparent"] : [B.accentA(0.10), "transparent"]}
             style={s.hero}
           >
             <FadeInView fromY={-12}>
@@ -793,7 +805,7 @@ export function BookingScreen({ route }: { route?: any }) {
                   hitSlop={10}
                   style={s.heroBack}
                 >
-                  <Ionicons name="chevron-back" size={20} color="#FFF" />
+                  <Ionicons name="chevron-back" size={20} color={B.ink} />
                 </Pressable>
               )}
               <Text style={s.heroTitle}>{parcelKindParam ? `Send ${parcelKindParam === 'parcel' ? 'a parcel' : parcelKindParam === 'document' ? 'documents' : 'a balikbayan box'}` : "New Shipment"}</Text>
@@ -836,7 +848,7 @@ export function BookingScreen({ route }: { route?: any }) {
         {/* Demo-mode banner — no real JWT, booking will be rejected */}
         {isDemo && !confirmedAwb && (
           <FadeInView fromY={-8} style={s.demoBanner}>
-            <Ionicons name="warning-outline" size={16} color="#FF3B5C" />
+            <Ionicons name="warning-outline" size={16} color={B.danger} />
             <View style={{ flex: 1 }}>
               <Text style={s.demoBannerTitle}>Demo mode — bookings disabled</Text>
               <Text style={s.demoBannerBody}>
@@ -869,7 +881,7 @@ export function BookingScreen({ route }: { route?: any }) {
           <View style={s.stepRow}>
             {Array.from({ length: totalSteps }, (_, i) => i + 1).map(n => (
               <View key={n} style={[s.stepDot, {
-                backgroundColor: n < step ? accentAlt : n === step ? accent : BORDER,
+                backgroundColor: n < step ? (B.stepDone ?? accentAlt) : n === step ? accent : BORDER,
               }]} />
             ))}
           </View>
@@ -921,8 +933,8 @@ export function BookingScreen({ route }: { route?: any }) {
                 {senderCitySuggestions.map((item) => (
                   <Pressable key={`${item.postal_code}-${item.city}`}
                     onPress={() => { setSenderCity(item.city); setSenderZip(item.postal_code); setSenderCitySuggestions([]); }}
-                    style={{ backgroundColor: "rgba(0,229,255,0.08)", borderWidth: 1, borderColor: "rgba(0,229,255,0.2)", borderRadius: 20, paddingHorizontal: 12, paddingVertical: 6, marginRight: 6 }}>
-                    <Text style={{ color: "#00E5FF", fontSize: 12, fontFamily: "JetBrainsMono-Regular" }}>
+                    style={{ backgroundColor: B.accentA(0.08), borderWidth: 1, borderColor: B.accentA(0.2), borderRadius: 20, paddingHorizontal: 12, paddingVertical: 6, marginRight: 6 }}>
+                    <Text style={{ color: CYAN, fontSize: 12, ...B.mono }}>
                       {item.city}  {item.postal_code}
                     </Text>
                   </Pressable>
@@ -935,7 +947,7 @@ export function BookingScreen({ route }: { route?: any }) {
 
             <Pressable onPress={() => setStep(2)} disabled={!canStep1}
               style={({ pressed }) => [s.btn, { opacity: pressed || !canStep1 ? 0.5 : 1, marginTop: 8 }]}>
-              <LinearGradient colors={[CYAN, PURPLE]} start={{ x: 0, y: 0 }} end={{ x: 1, y: 0 }} style={s.btnGradient}>
+              <LinearGradient colors={BOOKING_GRAD.primary} start={{ x: 0, y: 0 }} end={{ x: 1, y: 0 }} style={s.btnGradient}>
                 <Text style={s.btnText}>Next →</Text>
               </LinearGradient>
             </Pressable>
@@ -975,8 +987,8 @@ export function BookingScreen({ route }: { route?: any }) {
                 {receiverCitySuggestions.map((item) => (
                   <Pressable key={`${item.postal_code}-${item.city}`}
                     onPress={() => { setReceiverCity(item.city); setReceiverZip(item.postal_code); setReceiverCitySuggestions([]); }}
-                    style={{ backgroundColor: "rgba(168,85,247,0.08)", borderWidth: 1, borderColor: "rgba(168,85,247,0.2)", borderRadius: 20, paddingHorizontal: 12, paddingVertical: 6, marginRight: 6 }}>
-                    <Text style={{ color: "#A855F7", fontSize: 12, fontFamily: "JetBrainsMono-Regular" }}>
+                    style={{ backgroundColor: B.intlA(0.08), borderWidth: 1, borderColor: B.intlA(0.2), borderRadius: 20, paddingHorizontal: 12, paddingVertical: 6, marginRight: 6 }}>
+                    <Text style={{ color: PURPLE, fontSize: 12, ...B.mono }}>
                       {item.city}  {item.postal_code}
                     </Text>
                   </Pressable>
@@ -1001,7 +1013,7 @@ export function BookingScreen({ route }: { route?: any }) {
               <BackBtn to={1} />
               <Pressable onPress={() => setStep(3)} disabled={!canStep2}
                 style={({ pressed }) => [s.btn, { flex: 1, opacity: pressed || !canStep2 ? 0.5 : 1 }]}>
-                <LinearGradient colors={isIntl ? [PURPLE, "#6B21D8"] : [CYAN, PURPLE]}
+                <LinearGradient colors={isIntl ? BOOKING_GRAD.intl : BOOKING_GRAD.primary}
                   start={{ x: 0, y: 0 }} end={{ x: 1, y: 0 }} style={s.btnGradient}>
                   <Text style={s.btnText}>Next →</Text>
                 </LinearGradient>
@@ -1076,7 +1088,7 @@ export function BookingScreen({ route }: { route?: any }) {
               <BackBtn to={2} />
               <Pressable onPress={() => setStep(reviewStep)} disabled={!canStep3}
                 style={({ pressed }) => [s.btn, { flex: 1, opacity: pressed || !canStep3 ? 0.5 : 1 }]}>
-                <LinearGradient colors={[CYAN, PURPLE]} start={{ x: 0, y: 0 }} end={{ x: 1, y: 0 }} style={s.btnGradient}>
+                <LinearGradient colors={BOOKING_GRAD.primary} start={{ x: 0, y: 0 }} end={{ x: 1, y: 0 }} style={s.btnGradient}>
                   <Text style={s.btnText}>Review →</Text>
                 </LinearGradient>
               </Pressable>
@@ -1100,9 +1112,9 @@ export function BookingScreen({ route }: { route?: any }) {
 
             {/* Pre-fill banner from QuoteScreen */}
             {route?.params?.prefill && (
-              <FadeInView duration={250} style={[s.intlHint, { borderColor: "rgba(0,255,136,0.25)", backgroundColor: "rgba(0,255,136,0.06)" }]}>
+              <FadeInView duration={250} style={[s.intlHint, { borderColor: B.localA(0.25), backgroundColor: B.localA(0.06) }]}>
                 <Ionicons name="checkmark-circle-outline" size={14} color={GREEN} />
-                <Text style={[s.intlHintText, { color: "rgba(0,255,136,0.8)" }]}>
+                <Text style={[s.intlHintText, { color: B.localA(0.8) }]}>
                   Dimensions pre-filled from your quote. Review and adjust if needed.
                 </Text>
               </FadeInView>
@@ -1140,7 +1152,10 @@ export function BookingScreen({ route }: { route?: any }) {
                       <TextInput
                         value={piece[dim]}
                         onChangeText={v => setPieces(pieces.map((p, i) => i === idx ? { ...p, [dim]: v } : p))}
-                        placeholder={["Length", "Width", "Height"][di]}
+                        // Single letters: "Length" and "Height" were cut off in a
+                        // third of a 360 dp phone at large text.
+                        placeholder={["L", "W", "H"][di]}
+                        accessibilityLabel={`${["Length", "Width", "Height"][di]} in centimetres`}
                         placeholderTextColor="rgba(255,255,255,0.2)"
                         style={[s.input, { textAlign: "center" }]}
                         keyboardType="decimal-pad"
@@ -1176,7 +1191,7 @@ export function BookingScreen({ route }: { route?: any }) {
 
             <Text style={s.label}>Declared Value (PHP) — for Customs</Text>
             <View style={s.inputWrap}>
-              <Text style={{ fontSize: 14, color: AMBER, fontFamily: "JetBrainsMono-Regular" }}>₱</Text>
+              <Text style={{ fontSize: 14, color: AMBER, ...B.mono }}>₱</Text>
               <TextInput value={declaredValue} onChangeText={setDeclaredValue} placeholder="e.g. 15000"
                 placeholderTextColor="rgba(255,171,0,0.3)" style={[s.input, { color: AMBER }]} keyboardType="decimal-pad" />
             </View>
@@ -1200,7 +1215,7 @@ export function BookingScreen({ route }: { route?: any }) {
 
             {/* AE-region tenants only — see the tenant-currency effect above. */}
             {payOnlineAvailable && (
-              <View style={[s.toggleRow, { backgroundColor: "rgba(168,85,247,0.04)", borderColor: "rgba(168,85,247,0.2)" }]}>
+              <View style={[s.toggleRow, { backgroundColor: B.intlA(0.04), borderColor: B.intlA(0.2) }]}>
                 <View style={{ flex: 1 }}>
                   <Text style={s.toggleLabel}>Pay Online</Text>
                   <Text style={s.toggleSub}>
@@ -1220,7 +1235,7 @@ export function BookingScreen({ route }: { route?: any }) {
               <BackBtn to={2} />
               <Pressable onPress={() => setStep(passportStep)} disabled={!canStep3}
                 style={({ pressed }) => [s.btn, { flex: 1, opacity: pressed || !canStep3 ? 0.5 : 1 }]}>
-                <LinearGradient colors={[PURPLE, "#6B21D8"]} start={{ x: 0, y: 0 }} end={{ x: 1, y: 0 }} style={s.btnGradient}>
+                <LinearGradient colors={BOOKING_GRAD.intl} start={{ x: 0, y: 0 }} end={{ x: 1, y: 0 }} style={s.btnGradient}>
                   <Text style={s.btnText}>Next →</Text>
                 </LinearGradient>
               </Pressable>
@@ -1248,7 +1263,7 @@ export function BookingScreen({ route }: { route?: any }) {
                 "All text clearly readable, no glare",
               ].map((r, i) => (
                 <View key={i} style={s.reqRow}>
-                  <Ionicons name="checkmark-circle-outline" size={13} color="rgba(168,85,247,0.6)" />
+                  <Ionicons name="checkmark-circle-outline" size={13} color={B.intlA(0.6)} />
                   <Text style={s.reqText}>{r}</Text>
                 </View>
               ))}
@@ -1267,15 +1282,15 @@ export function BookingScreen({ route }: { route?: any }) {
               </FadeInView>
             ) : (
               <View style={s.uploadZone}>
-                <Ionicons name="document-outline" size={30} color="rgba(168,85,247,0.3)" />
+                <Ionicons name="document-outline" size={30} color={B.intlA(0.3)} />
                 <Text style={s.uploadTitle}>Upload Passport</Text>
                 <Text style={s.uploadSub}>JPG or PNG · Max 10MB</Text>
                 <View style={s.uploadBtns}>
-                  <Pressable onPress={takePassportPhoto} style={[s.uploadBtn, { borderColor: "rgba(168,85,247,0.3)" }]}>
+                  <Pressable onPress={takePassportPhoto} style={[s.uploadBtn, { borderColor: B.intlA(0.3) }]}>
                     <Ionicons name="camera-outline" size={15} color={PURPLE} />
                     <Text style={[s.uploadBtnText, { color: PURPLE }]}>Camera</Text>
                   </Pressable>
-                  <Pressable onPress={pickPassport} style={[s.uploadBtn, { borderColor: "rgba(168,85,247,0.3)" }]}>
+                  <Pressable onPress={pickPassport} style={[s.uploadBtn, { borderColor: B.intlA(0.3) }]}>
                     <Ionicons name="images-outline" size={15} color={PURPLE} />
                     <Text style={[s.uploadBtnText, { color: PURPLE }]}>Gallery</Text>
                   </Pressable>
@@ -1287,7 +1302,7 @@ export function BookingScreen({ route }: { route?: any }) {
               <BackBtn to={3} />
               <Pressable onPress={() => setStep(reviewStep)} disabled={!canStep4}
                 style={({ pressed }) => [s.btn, { flex: 1, opacity: pressed || !canStep4 ? 0.5 : 1 }]}>
-                <LinearGradient colors={[PURPLE, "#6B21D8"]} start={{ x: 0, y: 0 }} end={{ x: 1, y: 0 }} style={s.btnGradient}>
+                <LinearGradient colors={BOOKING_GRAD.intl} start={{ x: 0, y: 0 }} end={{ x: 1, y: 0 }} style={s.btnGradient}>
                   <Text style={s.btnText}>Review →</Text>
                 </LinearGradient>
               </Pressable>
@@ -1376,7 +1391,7 @@ export function BookingScreen({ route }: { route?: any }) {
                   if (v) setRedeemAmount(Math.floor(maxRedemptionValue(loyaltyPoints, calcBaseTotal()) * 10) / 10);
                   else setRedeemAmount(0);
                 }} thumbColor={redeemPoints ? GREEN : "rgba(255,255,255,0.3)"}
-                  trackColor={{ false: BORDER, true: "rgba(0,255,136,0.3)" }} />
+                  trackColor={{ false: BORDER, true: B.localA(0.3) }} />
               </View>
             )}
 
@@ -1401,7 +1416,7 @@ export function BookingScreen({ route }: { route?: any }) {
 
             {isIntl && (
               <View style={s.transitNote}>
-                <Ionicons name="time-outline" size={13} color="rgba(168,85,247,0.6)" />
+                <Ionicons name="time-outline" size={13} color={B.intlA(0.6)} />
                 <Text style={s.transitNoteText}>
                   Estimated transit: {freightMode === "sea" ? SEA_DAYS : AIR_DAYS}. Customs clearance may add 3–7 days.
                 </Text>
@@ -1412,7 +1427,7 @@ export function BookingScreen({ route }: { route?: any }) {
               <BackBtn to={isIntl ? passportStep : 3} />
               <Pressable onPress={handleBook} disabled={isLoading || (payOnline && (quoteLoading || !onlineQuote))}
                 style={({ pressed }) => [s.btn, { flex: 1, opacity: pressed || isLoading || (payOnline && (quoteLoading || !onlineQuote)) ? 0.5 : 1 }]}>
-                <LinearGradient colors={isIntl ? [PURPLE, "#6B21D8"] : [GREEN, CYAN]}
+                <LinearGradient colors={isIntl ? BOOKING_GRAD.intl : BOOKING_GRAD.local}
                   start={{ x: 0, y: 0 }} end={{ x: 1, y: 0 }} style={s.btnGradient}>
                   <Text style={s.btnText}>{isLoading ? "Booking..." : isIntl ? "Book Balikbayan Box" : "Confirm Booking"}</Text>
                 </LinearGradient>
@@ -1425,7 +1440,7 @@ export function BookingScreen({ route }: { route?: any }) {
         {confirmedAwb && (
           <FadeInView fromY={16} style={s.successCard}>
             <LinearGradient
-              colors={isIntl ? ["rgba(168,85,247,0.15)", "rgba(168,85,247,0.04)"] : ["rgba(0,255,136,0.15)", "rgba(0,255,136,0.04)"]}
+              colors={isIntl ? [B.intlA(0.15), B.intlA(0.04)] : [B.localA(0.15), B.localA(0.04)]}
               style={s.successGradient}
             >
               <View style={[s.successIcon, { backgroundColor: accentAlt + "25" }]}>
@@ -1475,11 +1490,11 @@ export function BookingScreen({ route }: { route?: any }) {
                 style={[s.btn, { marginTop: 4 }]}
               >
                 <LinearGradient
-                  colors={isIntl ? [PURPLE, "#6B21D8"] : [GREEN, CYAN]}
+                  colors={isIntl ? BOOKING_GRAD.intl : BOOKING_GRAD.local}
                   start={{ x: 0, y: 0 }} end={{ x: 1, y: 0 }}
                   style={s.btnGradient}
                 >
-                  <Ionicons name="locate-outline" size={16} color="#050810" />
+                  <Ionicons name="locate-outline" size={16} color={B.onAccent} />
                   <Text style={s.btnText}>Track Pickup</Text>
                 </LinearGradient>
               </Pressable>
@@ -1499,62 +1514,62 @@ export function BookingScreen({ route }: { route?: any }) {
 
 const s = StyleSheet.create({
   demoBanner:        { flexDirection: "row", alignItems: "flex-start", gap: 10, marginHorizontal: 16, marginTop: 12, backgroundColor: "rgba(255,59,92,0.10)", borderWidth: 1, borderColor: "rgba(255,59,92,0.35)", borderRadius: 14, padding: 14 },
-  demoBannerTitle:   { fontSize: 13, fontFamily: "SpaceGrotesk-SemiBold", color: "#FF3B5C", marginBottom: 3 },
+  demoBannerTitle:   { fontSize: 13, ...B.headingSemi, color: B.danger, marginBottom: 3 },
   demoBannerBody:    { fontSize: 12, color: "rgba(255,255,255,0.55)", lineHeight: 17 },
   demoBannerBtn:     { paddingHorizontal: 12, paddingVertical: 7, borderRadius: 8, borderWidth: 1, borderColor: "rgba(255,59,92,0.5)", alignSelf: "flex-start", marginTop: 8 },
-  demoBannerBtnText: { fontSize: 12, fontFamily: "SpaceGrotesk-SemiBold", color: "#FF3B5C" },
+  demoBannerBtnText: { fontSize: 12, ...B.headingSemi, color: B.danger },
   hero:              { paddingHorizontal: 20, paddingTop: 52, paddingBottom: 12 },
-  heroBack:          { width: 36, height: 36, borderRadius: 12, alignItems: "center", justifyContent: "center", backgroundColor: GLASS, borderWidth: 1, borderColor: BORDER, marginBottom: 12 },
+  heroBack:          { width: 36, height: 36, borderRadius: 12, alignItems: "center", justifyContent: "center", backgroundColor: GLASS, borderWidth: 1, borderColor: BORDER, marginBottom: 12, ...B.back },
   prefillThumb:      { width: 52, height: 52, borderRadius: 8, backgroundColor: "rgba(255,255,255,0.06)" },
-  prefillNote:       { flexDirection: "row", gap: 10, marginHorizontal: 16, marginBottom: 12, padding: 12, borderRadius: 12, backgroundColor: "rgba(0,229,255,0.06)", borderWidth: 1, borderColor: "rgba(0,229,255,0.22)" },
-  prefillTitle:      { fontSize: 13, fontWeight: "600", color: "#FFF" },
+  prefillNote:       { flexDirection: "row", gap: 10, marginHorizontal: 16, marginBottom: 12, padding: 12, borderRadius: 12, backgroundColor: B.accentA(0.06), borderWidth: 1, borderColor: B.accentA(0.22) },
+  prefillTitle:      { fontSize: 13, fontWeight: "600", color: B.ink },
   prefillBody:       { fontSize: 12, lineHeight: 17, color: "rgba(255,255,255,0.55)", marginTop: 3 },
-  heroTitle:         { fontSize: 26, fontWeight: "700", color: "#FFF", fontFamily: "SpaceGrotesk-Bold" },
-  heroSub:           { fontSize: 13, color: "rgba(255,255,255,0.4)", marginTop: 4 },
+  heroTitle:         { fontSize: 26, fontWeight: "700", color: B.ink, ...B.heading },
+  heroSub:           { fontSize: 13, color: "rgba(255,255,255,0.4)", marginTop: 4, ...B.kicker },
 
   typeBadgeWrap:     { paddingHorizontal: 16, marginBottom: 10 },
   typeBadge:         { flexDirection: "row", alignItems: "center", gap: 6, alignSelf: "flex-start", paddingHorizontal: 12, paddingVertical: 6, borderRadius: 20, borderWidth: 1 },
-  typeBadgeLocal:    { backgroundColor: "rgba(0,255,136,0.08)", borderColor: "rgba(0,255,136,0.25)" },
-  typeBadgeIntl:     { backgroundColor: "rgba(168,85,247,0.08)", borderColor: "rgba(168,85,247,0.25)" },
+  typeBadgeLocal:    { backgroundColor: B.localA(0.08), borderColor: B.localA(0.25) },
+  typeBadgeIntl:     { backgroundColor: B.intlA(0.08), borderColor: B.intlA(0.25) },
   typeBadgeText:     { fontSize: 12, fontWeight: "600" },
 
   stepRow:           { flexDirection: "row", gap: 6, paddingHorizontal: 20, marginBottom: 16 },
   stepDot:           { flex: 1, height: 3, borderRadius: 2 },
 
-  card:              { marginHorizontal: 16, marginBottom: 16, backgroundColor: GLASS, borderWidth: 1, borderColor: BORDER, borderRadius: 16, padding: 20, gap: 10 },
+  card:              { marginHorizontal: 16, marginBottom: 16, backgroundColor: GLASS, borderWidth: 1, borderColor: BORDER, borderRadius: 16, padding: 20, gap: 10, ...B.card },
 
   sectionHeader:     { flexDirection: "row", alignItems: "center", gap: 8, marginBottom: 4 },
-  sectionHeading:    { fontSize: 13, fontWeight: "700", letterSpacing: 0.5, textTransform: "uppercase" },
+  sectionHeading:    { fontSize: 13, fontWeight: "700", letterSpacing: 0.5, textTransform: "uppercase", ...B.kicker },
   sectionDivider:    { height: 1, backgroundColor: BORDER, marginVertical: 4 },
 
-  gpsBtn:            { flexDirection: "row", alignItems: "center", gap: 8, backgroundColor: "rgba(0,229,255,0.06)", borderWidth: 1, borderColor: "rgba(0,229,255,0.2)", borderRadius: 10, paddingHorizontal: 14, paddingVertical: 10 },
-  gpsBtnActive:      { backgroundColor: "rgba(0,255,136,0.06)", borderColor: "rgba(0,255,136,0.25)" },
-  gpsBtnText:        { flex: 1, fontSize: 12, color: CYAN, fontFamily: "JetBrainsMono-Regular" },
+  gpsBtn:            { flexDirection: "row", alignItems: "center", gap: 8, backgroundColor: B.accentA(0.06), borderWidth: 1, borderColor: B.accentA(0.2), borderRadius: 10, paddingHorizontal: 14, paddingVertical: 10 },
+  gpsBtnActive:      { backgroundColor: B.localA(0.06), borderColor: B.localA(0.25) },
+  gpsBtnText:        { flex: 1, fontSize: 12, color: CYAN, ...B.mono },
 
-  fieldInput:        { backgroundColor: "rgba(255,255,255,0.04)", borderWidth: 1, borderColor: BORDER, borderRadius: 10, paddingHorizontal: 14, paddingVertical: 11, color: "#FFF", fontSize: 14 },
+  fieldInput:        { backgroundColor: "rgba(255,255,255,0.04)", borderWidth: 1, borderColor: BORDER, borderRadius: 10, paddingHorizontal: 14, paddingVertical: 11, color: B.ink, fontSize: 14 },
   rowInputs:         { flexDirection: "row", gap: 10 },
 
-  label:             { fontSize: 11, fontWeight: "600", color: "rgba(255,255,255,0.4)", textTransform: "uppercase", letterSpacing: 0.8, marginTop: 4 },
+  label:             { fontSize: 11, fontWeight: "600", color: "rgba(255,255,255,0.4)", textTransform: "uppercase", letterSpacing: 0.8, marginTop: 4, ...B.kicker },
 
   inputWrap:         { flexDirection: "row", alignItems: "center", gap: 10, backgroundColor: "rgba(255,255,255,0.04)", borderWidth: 1, borderColor: BORDER, borderRadius: 10, paddingHorizontal: 12, paddingVertical: 10, marginTop: 4 },
-  input:             { flex: 1, color: "#FFF", fontSize: 14 },
+  input:             { flex: 1, color: B.ink, fontSize: 14 },
 
   countryPickerDrop: { backgroundColor: "#0D1117", borderWidth: 1, borderColor: BORDER, borderRadius: 12, marginTop: 4, overflow: "hidden" },
   countrySearchRow:  { flexDirection: "row", alignItems: "center", gap: 8, paddingHorizontal: 12, paddingVertical: 10, borderBottomWidth: 1, borderBottomColor: BORDER },
-  countrySearchInput:{ flex: 1, color: "#FFF", fontSize: 13 },
+  countrySearchInput:{ flex: 1, color: B.ink, fontSize: 13 },
   countryGroupLabel: { fontSize: 10, color: "rgba(255,255,255,0.25)", fontWeight: "700", textTransform: "uppercase", letterSpacing: 1, paddingHorizontal: 14, paddingVertical: 6 },
   countryOption:     { flexDirection: "row", alignItems: "center", gap: 10, paddingHorizontal: 14, paddingVertical: 10 },
   countryOptionText: { flex: 1, fontSize: 13, color: "rgba(255,255,255,0.7)" },
-  countryCode:       { fontSize: 11, color: "rgba(255,255,255,0.25)", fontFamily: "JetBrainsMono-Regular" },
+  countryCode:       { fontSize: 11, color: "rgba(255,255,255,0.25)", ...B.mono },
 
-  intlHint:          { flexDirection: "row", alignItems: "flex-start", gap: 8, backgroundColor: "rgba(168,85,247,0.06)", borderWidth: 1, borderColor: "rgba(168,85,247,0.2)", borderRadius: 10, padding: 12 },
+  intlHint:          { flexDirection: "row", alignItems: "flex-start", gap: 8, backgroundColor: B.intlA(0.06), borderWidth: 1, borderColor: B.intlA(0.2), borderRadius: 10, padding: 12 },
   intlHintText:      { flex: 1, fontSize: 12, color: "rgba(255,255,255,0.5)", lineHeight: 18 },
 
-  cardTitle:         { fontSize: 16, fontWeight: "700", color: "#FFF", marginBottom: 4 },
+  cardTitle:         { fontSize: 16, fontWeight: "700", color: B.ink, marginBottom: 4, ...B.heading },
   fieldNote:         { fontSize: 11, color: "rgba(255,255,255,0.3)", lineHeight: 16, marginTop: -4 },
 
   toggleRow:         { flexDirection: "row", alignItems: "center", backgroundColor: "rgba(255,255,255,0.02)", borderWidth: 1, borderColor: BORDER, borderRadius: 10, padding: 12, marginTop: 4 },
-  toggleLabel:       { fontSize: 13, fontWeight: "600", color: "#FFF" },
+  toggleLabel:       { fontSize: 13, fontWeight: "600", color: B.ink },
   toggleSub:         { fontSize: 11, color: "rgba(255,255,255,0.35)", marginTop: 2 },
 
   freightOption:     { flex: 1, alignItems: "center", gap: 4, backgroundColor: "rgba(255,255,255,0.02)", borderWidth: 1, borderColor: BORDER, borderRadius: 12, padding: 14 },
@@ -1562,16 +1577,16 @@ const s = StyleSheet.create({
   freightSub:        { fontSize: 11, color: "rgba(255,255,255,0.35)" },
   freightNote:       { fontSize: 10, marginTop: 2 },
 
-  passportInfoBox:   { flexDirection: "row", alignItems: "flex-start", gap: 10, backgroundColor: "rgba(168,85,247,0.06)", borderWidth: 1, borderColor: "rgba(168,85,247,0.2)", borderRadius: 10, padding: 12 },
+  passportInfoBox:   { flexDirection: "row", alignItems: "flex-start", gap: 10, backgroundColor: B.intlA(0.06), borderWidth: 1, borderColor: B.intlA(0.2), borderRadius: 10, padding: 12 },
   passportInfoText:  { flex: 1, fontSize: 12, color: "rgba(255,255,255,0.55)", lineHeight: 18 },
   reqBox:            { backgroundColor: "rgba(255,255,255,0.02)", borderWidth: 1, borderColor: BORDER, borderRadius: 10, padding: 12, gap: 8 },
   reqRow:            { flexDirection: "row", alignItems: "flex-start", gap: 8 },
   reqText:           { flex: 1, fontSize: 12, color: "rgba(255,255,255,0.5)", lineHeight: 18 },
-  passportPreview:   { width: "100%", height: 180, borderRadius: 12, backgroundColor: "rgba(168,85,247,0.1)" },
+  passportPreview:   { width: "100%", height: 180, borderRadius: 12, backgroundColor: B.intlA(0.1) },
   passportPreviewRow:{ flexDirection: "row", alignItems: "center", gap: 8, paddingTop: 10 },
   passportPreviewText:{ flex: 1, fontSize: 13, color: GREEN },
   retakeText:        { fontSize: 12, color: PURPLE, textDecorationLine: "underline" },
-  uploadZone:        { alignItems: "center", gap: 8, backgroundColor: "rgba(168,85,247,0.04)", borderWidth: 1, borderColor: "rgba(168,85,247,0.15)", borderRadius: 14, borderStyle: "dashed", paddingVertical: 28 },
+  uploadZone:        { alignItems: "center", gap: 8, backgroundColor: B.intlA(0.04), borderWidth: 1, borderColor: B.intlA(0.15), borderRadius: 14, borderStyle: "dashed", paddingVertical: 28 },
   uploadTitle:       { fontSize: 14, fontWeight: "600", color: "rgba(255,255,255,0.6)" },
   uploadSub:         { fontSize: 11, color: "rgba(255,255,255,0.25)" },
   uploadBtns:        { flexDirection: "row", gap: 12, marginTop: 8 },
@@ -1579,53 +1594,53 @@ const s = StyleSheet.create({
   uploadBtnText:     { fontSize: 12, fontWeight: "600" },
 
   serviceTypeBadge:  { flexDirection: "row", alignItems: "center", gap: 8, borderRadius: 10, paddingHorizontal: 12, paddingVertical: 8, borderWidth: 1, marginBottom: 4 },
-  badgeLocal:        { backgroundColor: "rgba(0,255,136,0.06)", borderColor: "rgba(0,255,136,0.2)" },
-  badgeIntl:         { backgroundColor: "rgba(168,85,247,0.06)", borderColor: "rgba(168,85,247,0.2)" },
+  badgeLocal:        { backgroundColor: B.localA(0.06), borderColor: B.localA(0.2) },
+  badgeIntl:         { backgroundColor: B.intlA(0.06), borderColor: B.intlA(0.2) },
   serviceTypeText:   { fontSize: 12, fontWeight: "600", flex: 1, flexWrap: "wrap" },
 
-  reviewBlock:       { backgroundColor: "rgba(255,255,255,0.02)", borderWidth: 1, borderColor: "rgba(0,229,255,0.2)", borderRadius: 10, padding: 12, gap: 3 },
+  reviewBlock:       { backgroundColor: "rgba(255,255,255,0.02)", borderWidth: 1, borderColor: B.accentA(0.2), borderRadius: 10, padding: 12, gap: 3 },
   reviewBlockTitle:  { fontSize: 10, fontWeight: "700", textTransform: "uppercase", letterSpacing: 1, marginBottom: 4 },
-  reviewBlockName:   { fontSize: 14, fontWeight: "600", color: "#FFF" },
+  reviewBlockName:   { fontSize: 14, fontWeight: "600", color: B.ink },
   reviewBlockAddr:   { fontSize: 12, color: "rgba(255,255,255,0.5)" },
   reviewRow:         { flexDirection: "row", justifyContent: "space-between", alignItems: "center", paddingVertical: 6, borderBottomWidth: 1, borderBottomColor: BORDER },
   reviewLabel:       { fontSize: 12, color: "rgba(255,255,255,0.4)" },
-  reviewValue:       { fontSize: 12, color: "#FFF", fontWeight: "600", textAlign: "right", flex: 1, marginLeft: 12 },
+  reviewValue:       { fontSize: 12, color: B.ink, fontWeight: "600", textAlign: "right", flex: 1, marginLeft: 12 },
   totalRow:          { borderBottomWidth: 0, paddingVertical: 10, marginTop: 4 },
-  totalLabel:        { fontSize: 15, fontWeight: "700", color: "#FFF" },
+  totalLabel:        { fontSize: 15, fontWeight: "700", color: B.ink },
   totalValue:        { fontSize: 20, fontWeight: "700" },
 
-  loyaltyRedeemRow:  { flexDirection: "row", alignItems: "center", backgroundColor: "rgba(0,255,136,0.04)", borderWidth: 1, borderColor: "rgba(0,255,136,0.15)", borderRadius: 10, padding: 12, gap: 12 },
-  loyaltyRedeemTitle:{ fontSize: 13, fontWeight: "600", color: "#FFF" },
+  loyaltyRedeemRow:  { flexDirection: "row", alignItems: "center", backgroundColor: B.localA(0.04), borderWidth: 1, borderColor: B.localA(0.15), borderRadius: 10, padding: 12, gap: 12 },
+  loyaltyRedeemTitle:{ fontSize: 13, fontWeight: "600", color: B.ink },
   loyaltyRedeemSub:  { fontSize: 11, color: "rgba(255,255,255,0.35)", marginTop: 2 },
 
   earnPtsRow:        { flexDirection: "row", alignItems: "center", gap: 8, paddingVertical: 8 },
   earnPtsText:       { fontSize: 12 },
-  transitNote:       { flexDirection: "row", alignItems: "flex-start", gap: 8, backgroundColor: "rgba(168,85,247,0.04)", borderRadius: 8, padding: 10 },
-  transitNoteText:   { flex: 1, fontSize: 11, color: "rgba(168,85,247,0.7)", lineHeight: 16 },
-  feeSummaryRow:     { flexDirection: "row", alignItems: "center", gap: 8, backgroundColor: "rgba(168,85,247,0.06)", borderWidth: 1, borderColor: "rgba(168,85,247,0.25)", borderRadius: 10, padding: 10 },
-  feeSummaryText:    { flex: 1, fontSize: 12, color: "#A855F7", lineHeight: 18 },
-  pieceCard:         { backgroundColor: "rgba(168,85,247,0.04)", borderWidth: 1, borderColor: "rgba(168,85,247,0.2)", borderRadius: 12, padding: 14, gap: 8 },
+  transitNote:       { flexDirection: "row", alignItems: "flex-start", gap: 8, backgroundColor: B.intlA(0.04), borderRadius: 8, padding: 10 },
+  transitNoteText:   { flex: 1, fontSize: 11, color: B.intlA(0.7), lineHeight: 16 },
+  feeSummaryRow:     { flexDirection: "row", alignItems: "center", gap: 8, backgroundColor: B.intlA(0.06), borderWidth: 1, borderColor: B.intlA(0.25), borderRadius: 10, padding: 10 },
+  feeSummaryText:    { flex: 1, fontSize: 12, color: PURPLE, lineHeight: 18 },
+  pieceCard:         { backgroundColor: B.intlA(0.04), borderWidth: 1, borderColor: B.intlA(0.2), borderRadius: 12, padding: 14, gap: 8 },
   pieceCardHeader:   { flexDirection: "row", alignItems: "center", justifyContent: "space-between", marginBottom: 2 },
-  pieceCardTitle:    { fontSize: 12, fontWeight: "700", color: "#A855F7", textTransform: "uppercase", letterSpacing: 0.8 },
-  addPieceBtn:       { flexDirection: "row", alignItems: "center", gap: 8, justifyContent: "center", paddingVertical: 13, borderWidth: 1, borderColor: "rgba(168,85,247,0.35)", borderRadius: 12 },
-  addPieceBtnText:   { fontSize: 13, fontWeight: "600", color: "#A855F7" },
+  pieceCardTitle:    { fontSize: 12, fontWeight: "700", color: PURPLE, textTransform: "uppercase", letterSpacing: 0.8 },
+  addPieceBtn:       { flexDirection: "row", alignItems: "center", gap: 8, justifyContent: "center", paddingVertical: 13, borderWidth: 1, borderColor: B.intlA(0.35), borderRadius: 12 },
+  addPieceBtnText:   { fontSize: 13, fontWeight: "600", color: PURPLE },
 
-  btn:               { borderRadius: 12, overflow: "hidden" },
-  btnGradient:       { flexDirection: "row", gap: 8, paddingVertical: 14, alignItems: "center", justifyContent: "center", borderRadius: 12 },
-  btnText:           { fontSize: 14, fontWeight: "700", color: "#050810" },
+  btn:               { overflow: "hidden", borderRadius: B.button.borderRadius },
+  btnGradient:       { flexDirection: "row", gap: 8, alignItems: "center", justifyContent: "center", ...B.button },
+  btnText:           { fontSize: 14, fontWeight: "700", color: B.onAccent, ...B.buttonText },
   btnSecondary:      { paddingVertical: 13, alignItems: "center", justifyContent: "center", borderRadius: 12, borderWidth: 1, borderColor: "rgba(255,255,255,0.12)", backgroundColor: "rgba(255,255,255,0.04)", marginTop: 8 },
   btnSecondaryText:  { fontSize: 14, fontWeight: "600", color: "rgba(255,255,255,0.55)" },
 
   successCard:       { margin: 16 },
   successGradient:   { borderRadius: 20, padding: 24, alignItems: "center", gap: 12, borderWidth: 1, borderColor: BORDER },
   successIcon:       { width: 80, height: 80, borderRadius: 40, alignItems: "center", justifyContent: "center" },
-  successTitle:      { fontSize: 22, fontWeight: "700", color: "#FFF", fontFamily: "SpaceGrotesk-Bold" },
+  successTitle:      { fontSize: 22, fontWeight: "700", color: B.ink, ...B.heading },
   successSub:        { fontSize: 13, color: "rgba(255,255,255,0.4)", textAlign: "center" },
   awbBox:            { backgroundColor: "rgba(255,255,255,0.04)", borderWidth: 1, borderColor: BORDER, borderRadius: 12, paddingHorizontal: 20, paddingVertical: 12, alignItems: "center", width: "100%" },
   awbBoxLabel:       { fontSize: 10, color: "rgba(255,255,255,0.35)", textTransform: "uppercase", letterSpacing: 1 },
-  awbBoxValue:       { fontSize: 20, fontWeight: "700", fontFamily: "JetBrainsMono-Regular", marginTop: 4 },
+  awbBoxValue:       { fontSize: 20, fontWeight: "700", ...B.mono, marginTop: 4 },
   successRows:       { width: "100%", gap: 2 },
   successRow:        { flexDirection: "row", alignItems: "center", gap: 10, paddingVertical: 6, borderBottomWidth: 1, borderBottomColor: BORDER },
   successRowLabel:   { fontSize: 12, color: "rgba(255,255,255,0.35)", flex: 1 },
-  successRowValue:   { fontSize: 12, color: "#FFF", fontWeight: "600" },
+  successRowValue:   { fontSize: 12, color: B.ink, fontWeight: "600" },
 });
