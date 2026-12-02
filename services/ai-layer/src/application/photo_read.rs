@@ -250,7 +250,7 @@ pub fn check_image(image_base64: &str, media_type: &str) -> Result<(), String> {
     if len / 4 * 3 > MAX_IMAGE_BYTES {
         return Err("the photo is over 5 MB".into());
     }
-    if len % 4 != 0
+    if !len.is_multiple_of(4)
         || !image_base64.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
     {
         return Err("image_base64 is not base64".into());
