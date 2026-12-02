@@ -26,7 +26,6 @@ import { LinearGradient } from "expo-linear-gradient";
 import { Ionicons } from "@expo/vector-icons";
 import * as ImagePicker from "expo-image-picker";
 import { File, Paths } from "expo-file-system";
-import { fetch as expoFetch } from "expo/fetch";
 import { useDispatch, useSelector } from "react-redux";
 import { authActions } from "../../store";
 import type { RootState, AppDispatch, IdType } from "../../store";
@@ -232,7 +231,6 @@ export function KYCScreen() {
     if (!selectedId || !imageUri || !imageBase64 || isProcessing || docNumber.trim().length === 0) return;
 
     setSubmitting(true);
-    let tempUpload: File | null = null;
     try {
       const token = await getStoredToken();
       if (!token) {
@@ -247,41 +245,16 @@ export function KYCScreen() {
         return;
       }
 
-      // Step 1 — get a presigned R2 PUT URL from the compliance service
-      const { upload_url, s3_key, upload_headers } = await complianceApi.getUploadUrl(imageMime);
-
-      // Step 2 — write the processed base64 image to a temp file so the native
-      // layer does the base64 decode, then upload the raw bytes directly to
-      // Cloudflare R2 (no base64 body through the backend, no 33% bandwidth
-      // overhead). `processKycImage` only ever emits WebP or JPEG.
-      const ext = imageMime === 'image/webp' ? 'webp' : 'jpg';
-      tempUpload = new File(Paths.cache, `kyc_r2_${Date.now()}.${ext}`);
-      tempUpload.write(imageBase64, { encoding: 'base64' });
-
-      // The body must be the raw bytes: anything that makes the request go out
-      // as multipart/form-data mismatches the Content-Type signed into the
-      // presigned URL and causes R2 to return SignatureDoesNotMatch. A
-      // Uint8Array body is passed through verbatim — handing `expoFetch` the
-      // File as a Blob would let it overwrite Content-Type with the file's own
-      // sniffed mime type.
-      const uploadResult = await expoFetch(upload_url, {
-        method: 'PUT',
-        body: await tempUpload.bytes(),
-        headers: { 'Content-Type': imageMime, ...upload_headers },
-      });
-
-      if (uploadResult.status === 401) {
-        throw Object.assign(new Error('Session expired'), { status: 401 });
-      }
-      if (uploadResult.status < 200 || uploadResult.status >= 300) {
-        throw new Error(`Direct R2 upload failed with status ${uploadResult.status}`);
-      }
-
-      // Step 3 — register the uploaded document with the compliance service
-      await complianceApi.confirmDocument({
+      // The document goes through the compliance service, which stores it.
+      // Do NOT go back to the presigned-URL flow (`upload-url` → PUT →
+      // `confirm`): the object store sits on the backend's private network, so
+      // the signed URL names a host a phone cannot resolve
+      // ("Unable to resolve host minio"). The processed image is a few hundred
+      // KB, so the base64 overhead is small.
+      await complianceApi.uploadDocument({
         document_type_code: selectedId,
         document_number:    docNumber.trim(),
-        s3_key,
+        file_base64:        imageBase64,
         content_type:       imageMime,
       });
 
@@ -302,7 +275,6 @@ export function KYCScreen() {
       const msg = (err as { message?: string })?.message ?? "Please check your connection and try again.";
       Alert.alert("Upload failed", msg);
     } finally {
-      discardTempFile(tempUpload);
       setSubmitting(false);
     }
   }

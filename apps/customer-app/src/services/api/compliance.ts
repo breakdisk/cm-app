@@ -3,13 +3,16 @@
  *
  * Backend: services/compliance
  *
- * Preferred flow (presigned R2 upload — direct client-to-R2):
- *   1. POST /api/v1/compliance/me/documents/upload-url  → { upload_url, s3_key, upload_headers }
- *   2. PUT  <upload_url>  with raw file bytes (no base64 overhead, uploads directly to R2)
- *   3. POST /api/v1/compliance/me/documents/confirm     → DriverDocument record created
+ * Upload flow used by the app — through the service:
+ *   POST /api/v1/compliance/me/documents/upload  (base64 + metadata → server decodes → storage)
  *
- * Legacy flow (kept for backwards compatibility):
- *   POST /api/v1/compliance/me/documents/upload  (base64 + metadata → server decodes → S3)
+ * Presigned flow (upload-url → PUT → confirm) — do NOT use from a phone.
+ * The object store is MinIO on the backend's private network, so the signed
+ * URL names `http://minio:9000`, which no phone can resolve. It only works
+ * once storage has a public endpoint (e.g. Cloudflare R2).
+ *   1. POST /api/v1/compliance/me/documents/upload-url  → { upload_url, s3_key, upload_headers }
+ *   2. PUT  <upload_url>  with raw file bytes
+ *   3. POST /api/v1/compliance/me/documents/confirm     → DriverDocument record created
  *
  * Other endpoints:
  *   GET  /api/v1/compliance/me/documents/:id
@@ -135,7 +138,7 @@ export const complianceApi = {
     return data.data;
   },
 
-  /** Legacy base64-in-JSON upload (server-side). Kept for driver-app callers. */
+  /** Base64-in-JSON upload — the service stores the bytes. Used by the KYC screen. */
   async uploadDocument(payload: UploadDocumentPayload): Promise<DriverDocument> {
     const { data } = await getComplianceClient().post<{ data: DriverDocument }>(
       '/api/v1/compliance/me/documents/upload',

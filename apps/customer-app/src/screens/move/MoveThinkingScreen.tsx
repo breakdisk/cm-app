@@ -16,6 +16,15 @@ import { classifyIntent, describeParse, parsePrompt } from './parsePrompt';
 import { classifyPrompt, route as routePrompt, type Classification, type Routed } from '../../services/api/classify';
 import { isHomeMove, readChips, readHome, sizeFromRead, SIZES_BY_TYPE, type HomeRead } from '../../services/api/homeMove';
 import { resetDraft, emptyDraft } from './home/homeDraft';
+import { describeParcel, parcelKind, parcelPrefill, stillNeeded, type ParcelKind } from './parcelIntent';
+import { describeParty, describePhotoKind, routePhoto, takePhoto } from './photoIntent';
+import { readShipmentPhoto, type PhotoReading } from '../../services/api/photoRead';
+
+const SERVICE_LINE: Record<ParcelKind, string> = {
+  parcel: 'Parcel courier, door to door — no vehicle to hire',
+  document: 'Documents courier, door to door',
+  balikbayan: 'Balikbayan box — sea or air freight to the Philippines',
+};
 
 /** The design's floor for trusting the server's reading of a home sentence. */
 const HOME_CONFIDENCE = 0.6;
@@ -73,27 +82,108 @@ function StepRow({ title, meta, done, active, visible }: { title: string; meta: 
   );
 }
 
-export function MoveThinkingScreen({ navigation, route }: { navigation: any; route: any }) {
+export function MoveThinkingScreen(props: { navigation: any; route: any }) {
+  return props.route.params?.mode === 'photo' ? <PhotoThinking {...props} /> : <PromptThinking {...props} />;
+}
+
+/**
+ * A photo from the prompt box: the AI layer reads the kind, the pieces and
+ * both parties off it. When it cannot (down, no signal, a blurry shot) the
+ * steps say so and the booking form opens empty — the photo is the shortcut,
+ * never the only way in.
+ */
+function PhotoThinking({ navigation, route }: { navigation: any; route: any }) {
+  const insets = useSafeAreaInsets();
+  const note: string = route.params?.prompt ?? '';
+  const photoUri: string = route.params?.photoUri ?? '';
+  const photo = useRef(takePhoto()).current;
+  // undefined while reading; null when it could not be read.
+  const [reading, setReading] = useState<PhotoReading | null | undefined>(undefined);
+
+  useEffect(() => {
+    let live = true;
+    if (!photo) { setReading(null); return; }
+    readShipmentPhoto(photo.base64, photo.mediaType, note).then((r) => { if (live) setReading(r); });
+    return () => { live = false; };
+  }, [photo, note]);
+
+  const readable = reading && reading.kind !== 'unclear' ? reading : null;
+  const steps = useMemo(() => reading === undefined ? [
+    { title: 'Reading the photo', meta: 'The kind of shipment, the pieces, the label' },
+    { title: 'Finding the sender', meta: 'From the label or note' },
+    { title: 'Finding the receiver', meta: 'From the label or note' },
+    { title: 'Ready for your check', meta: 'Nothing is booked until you confirm' },
+  ] : readable ? [
+    { title: 'Read the photo', meta: describePhotoKind(readable) },
+    { title: 'Found the sender', meta: describeParty(readable.sender) },
+    { title: 'Found the receiver', meta: describeParty(readable.receiver) },
+    { title: 'Ready for your check', meta: 'Check the names and numbers. Nothing is booked until you confirm' },
+  ] : [
+    { title: "Couldn't read the photo", meta: reading ? 'No shipment could be made out in it' : 'The reader is not answering right now' },
+    { title: 'Opening the form', meta: 'You fill in the details — nothing is guessed' },
+  ], [reading, readable]);
+
+  const [step, setStep] = useState(0);
+  useEffect(() => {
+    if (step === 0 && reading === undefined) return;
+    if (step < steps.length) {
+      const t = setTimeout(() => setStep((n) => n + 1), STEP_MS);
+      return () => clearTimeout(t);
+    }
+    const t = setTimeout(() => {
+      const next = routePhoto(reading ?? null, note);
+      if (next.to === 'plan') {
+        navigation.replace('MovePlan', { parsed: next.parsed });
+      } else {
+        navigation.replace('Booking', {
+          prefill: next.prefill, fromMove: true,
+          photo: { uri: photoUri, status: next.read ? 'read' : 'unread' },
+        });
+      }
+    }, LAND_MS);
+    return () => clearTimeout(t);
+  }, [step, steps.length, reading, note, photoUri, navigation]);
+
+  return (
+    <View style={[s.root, { paddingTop: insets.top + 16, paddingBottom: insets.bottom + 40 }]}>
+      <Ambient />
+      <View style={s.working}>
+        <View style={s.spinner} />
+        <Text style={s.workingText}>Working</Text>
+      </View>
+      <View style={s.list}>
+        {steps.map((st, i) => (
+          <StepRow key={st.title} title={st.title} meta={st.meta} done={i < step} active={i === step} visible={i <= step} />
+        ))}
+      </View>
+    </View>
+  );
+}
+
+function PromptThinking({ navigation, route }: { navigation: any; route: any }) {
   const insets = useSafeAreaInsets();
   const prompt: string = route.params?.prompt ?? '';
   const mode: 'prompt' | 'voice' = route.params?.mode === 'voice' ? 'voice' : 'prompt';
   const hasActiveJob = !!route.params?.hasActiveJob;
   const regex = useMemo(() => parsePrompt(prompt), [prompt]);
+  // Offline, the handoff's home rules come first: a whole home is never
+  // priced as a single load.
+  const offline = useMemo(
+    () => (isHomeMove(prompt) ? 'home_move' : classifyIntent(prompt, hasActiveJob)),
+    [prompt, hasActiveJob],
+  );
 
   const [routed, setRouted] = useState<Routed | null>(null);
   const [ai, setAi] = useState<Classification | null>(null);
   useEffect(() => {
     let live = true;
-    // Offline, the handoff's home rules come first: a whole home is never
-    // priced as a single load.
-    const offline = isHomeMove(prompt) ? 'home_move' : classifyIntent(prompt, hasActiveJob);
     classifyPrompt(prompt, hasActiveJob).then((answer) => {
       if (!live) return;
       setAi(answer);
       setRouted(routePrompt(answer, regex, offline, mode));
     });
     return () => { live = false; };
-  }, [prompt, hasActiveJob, regex, mode]);
+  }, [prompt, hasActiveJob, regex, mode, offline]);
 
   const home = useMemo(() => {
     if (routed?.intent !== 'home_move') return null;
@@ -108,9 +198,28 @@ export function MoveThinkingScreen({ navigation, route }: { navigation: any; rou
     if (routed?.intent === 'support') navigation.replace('Support', { initialMessage: prompt });
   }, [routed, navigation, prompt]);
 
-  const parsed = routed?.parsed ?? regex;
+  // The server reads items and the route but not a weight; a stated weight
+  // comes from the on-device reading either way.
+  const parsed = useMemo(() => {
+    const base = routed?.parsed ?? regex;
+    return base.weightKg === undefined && regex.weightKg !== undefined ? { ...base, weightKg: regex.weightKg } : base;
+  }, [routed, regex]);
 
-  const steps = useMemo(() => home ? [
+  // A parcel, documents or a balikbayan box: the parcel booking, not a
+  // vehicle. Decided on-device, so it holds with the AI layer down, and it
+  // shows while the server is still answering instead of a vehicle plan.
+  const parcel = useMemo(() => {
+    if ((routed?.intent ?? offline) !== 'book') return null;
+    const kind = parcelKind(prompt, parsed.items.map((i) => i.name), parsed.weightKg);
+    return kind ? parcelPrefill(kind, parsed) : null;
+  }, [routed, offline, prompt, parsed]);
+
+  const steps = useMemo(() => parcel ? [
+    { title: 'Read your message', meta: describeParcel(parcel) },
+    { title: 'Picked the service', meta: SERVICE_LINE[parcel.kind] },
+    { title: 'Checked what is missing', meta: `Still needed: ${stillNeeded(parcel).join(', ')}` },
+    { title: 'Ready for your check', meta: 'You fill in the rest next. Nothing is booked until you confirm' },
+  ] : home ? [
     { title: 'Read your message', meta: 'Whole-home relocation — not a single load' },
     { title: 'Matched the property', meta: readChips(home.read, home.size).join(' · ') || 'Property type still needed' },
     { title: 'Loaded the room list', meta: 'Rooms with a preset inventory each' },
@@ -130,7 +239,7 @@ export function MoveThinkingScreen({ navigation, route }: { navigation: any; rou
     { title: 'Sized the vehicle', meta: 'From the weight and size of the load' },
     { title: 'Priced it off the rate card', meta: 'Base + per km + per kg, on billable weight' },
     { title: 'Ready for your check', meta: 'Nothing is booked until you lock it in' },
-  ], [parsed, home]);
+  ], [parsed, home, parcel]);
 
   const [step, setStep] = useState(0);
   useEffect(() => {
@@ -143,7 +252,9 @@ export function MoveThinkingScreen({ navigation, route }: { navigation: any; rou
       return () => clearTimeout(t);
     }
     const t = setTimeout(() => {
-      if (home) {
+      if (parcel) {
+        navigation.replace('Booking', { prefill: parcel, fromMove: true });
+      } else if (home) {
         // Type and size both read, confidently: straight to the rooms.
         // Anything less: the property step, with what was read filled in.
         const base = emptyDraft().property;
@@ -166,7 +277,7 @@ export function MoveThinkingScreen({ navigation, route }: { navigation: any; rou
       }
     }, LAND_MS);
     return () => clearTimeout(t);
-  }, [step, steps.length, navigation, parsed, routed, home, prompt]);
+  }, [step, steps.length, navigation, parsed, routed, home, prompt, parcel]);
 
   return (
     <View style={[s.root, { paddingTop: insets.top + 16, paddingBottom: insets.bottom + 40 }]}>
