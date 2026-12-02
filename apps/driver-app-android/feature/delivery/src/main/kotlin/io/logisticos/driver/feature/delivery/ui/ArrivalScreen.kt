@@ -3,6 +3,10 @@ package io.logisticos.driver.feature.delivery.ui
 import android.content.Intent
 import android.net.Uri
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -72,8 +76,13 @@ fun ArrivalScreen(
         modifier = Modifier
             .fillMaxSize()
             .background(c.ground)
-            .verticalScroll(rememberScrollState())
     ) {
+      Column(
+        modifier = Modifier
+            .weight(1f)
+            .fillMaxWidth()
+            .verticalScroll(rememberScrollState())
+      ) {
         // Back affordance — drivers who tap the wrong stop must always have
         // a way out.
         MoveScreenHeader(
@@ -101,96 +110,134 @@ fun ArrivalScreen(
             TaskType.RETURN, TaskType.HUB_DROP -> MoveTone.Amber
             else -> MoveTone.Accent
         }
+        val typeLabel = when (task.taskType) {
+            TaskType.PICKUP   -> "Pickup"
+            TaskType.RETURN   -> "Return"
+            TaskType.HUB_DROP -> "Hub drop"
+            else              -> "Delivery"
+        }
+        val address = remember(task.address) { splitAddress(task.address) }
 
         Column(
             modifier = Modifier.padding(horizontal = 16.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
-            MovePill(
-                text = when (task.taskType) {
-                    TaskType.PICKUP   -> "Pickup"
-                    TaskType.RETURN   -> "Return"
-                    TaskType.HUB_DROP -> "Hub drop"
-                    else              -> "Delivery"
-                },
-                fg = c.tone(tone),
-                bg = c.tonePanel(tone),
-            )
+            // Kicker + address headline: the house number is what the driver
+            // reads from the cab, so it is the biggest thing on the screen.
+            Column {
+                Text(
+                    when (task.taskType) {
+                        TaskType.PICKUP   -> "STOP · PICKUP"
+                        TaskType.RETURN,
+                        TaskType.HUB_DROP -> "STOP · HUB DROP"
+                        else              -> "STOP · DROP-OFF"
+                    },
+                    color = c.tone(tone), fontSize = 13.sp, fontWeight = FontWeight.Bold, letterSpacing = 2.4.sp,
+                )
+                address.number?.let { number ->
+                    Text(
+                        number,
+                        color = c.ink, fontFamily = Condensed, fontWeight = FontWeight.Bold,
+                        fontSize = 88.sp, lineHeight = 84.sp, maxLines = 1,
+                        modifier = Modifier.padding(top = 6.dp),
+                    )
+                }
+                Text(
+                    address.headline,
+                    color = c.ink, fontFamily = Condensed, fontWeight = FontWeight.Bold,
+                    fontSize = 30.sp, lineHeight = 34.sp,
+                    modifier = Modifier.padding(top = if (address.number == null) 6.dp else 0.dp),
+                )
+                val detail = task.notes?.takeIf { it.isNotBlank() }
+                    ?: address.rest?.takeIf { it.isNotBlank() }
+                    ?: task.recipientName.takeIf { it.isNotBlank() }
+                detail?.let {
+                    Text(it, color = c.muted, fontSize = 17.sp, lineHeight = 24.sp, modifier = Modifier.padding(top = 8.dp))
+                }
+            }
 
-            MovePanel {
-                Text("AWB", color = c.muted, fontSize = 12.sp, letterSpacing = 2.4.sp)
-                Text(task.awb, color = c.ink, fontSize = 20.sp, fontWeight = FontWeight.Medium, fontFamily = FontFamily.Monospace, modifier = Modifier.padding(top = 4.dp))
-                MoveDivider(Modifier.padding(vertical = 14.dp))
-                Text("ADDRESS", color = c.muted, fontSize = 12.sp, letterSpacing = 2.4.sp)
-                Text(task.address, color = c.ink, fontSize = 17.sp, lineHeight = 24.sp, modifier = Modifier.padding(top = 4.dp))
+            // Real fields only.
+            MoveStatTile(label = "AWB", value = task.awb, modifier = Modifier.fillMaxWidth())
+            val tiles = buildList<@Composable (Modifier) -> Unit> {
+                if (task.taskType == TaskType.DELIVERY) {
+                    add { m ->
+                        if (task.isCod) MoveStatTile("Collect", "₱${"%,.2f".format(task.codAmount)}", m, valueColor = c.amber)
+                        else MoveStatTile("Collect", "None", m)
+                    }
+                }
+                add { m -> MoveStatTile("Type", typeLabel, m) }
+                val proof = buildList {
+                    if (task.requiresOtp) add("PIN")
+                    if (task.requiresPhoto) add("Photo")
+                    if (task.requiresSignature) add("Signature")
+                }
+                if (proof.isNotEmpty()) add { m -> MoveStatTile("Proof", proof.joinToString(" + "), m) }
+                if (task.stopOrder > 0) add { m -> MoveStatTile("Stop", "#${task.stopOrder}", m) }
+            }
+            tiles.chunked(2).forEach { pair ->
+                Row(
+                    Modifier.fillMaxWidth().height(IntrinsicSize.Min),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    pair.forEach { tile -> tile(Modifier.weight(1f).fillMaxHeight()) }
+                    if (pair.size == 1) Spacer(Modifier.weight(1f))
+                }
             }
 
             state.leave?.let { quote ->
                 GracePanel(quote = quote, onExpired = { viewModel.arrive(taskId) })
             }
 
-            // The thread with the customer. Both sides keep it on the job.
-            if (onOpenChat != null && task.shipmentId.isNotBlank()) {
-                MoveBigButton(
-                    label = "MESSAGE THE CUSTOMER",
-                    onClick = { onOpenChat(task.shipmentId, task.recipientName, task.recipientPhone) },
-                    filled = false,
-                    icon = Icons.AutoMirrored.Filled.Chat,
-                    height = 60.dp,
-                )
-            }
-
-            // Phone — calls the recipient directly from this screen.
-            if (task.recipientPhone.isNotBlank()) {
-                MoveBigButton(
-                    label = "CALL ${task.recipientPhone}",
-                    onClick = {
-                        context.startActivity(Intent(Intent.ACTION_DIAL, Uri.parse("tel:${task.recipientPhone}")))
-                    },
-                    filled = false,
-                    icon = Icons.Filled.Phone,
-                    height = 60.dp,
-                )
-            }
-
-            // COD (only for deliveries with COD)
-            if (task.isCod && task.taskType == TaskType.DELIVERY) {
-                MovePanel(tone = MoveTone.Amber) {
-                    Text("CASH TO COLLECT", color = c.amber, fontSize = 12.sp, letterSpacing = 2.4.sp)
-                    Text("₱${"%,.2f".format(task.codAmount)}", color = c.amber, fontFamily = Condensed, fontWeight = FontWeight.Bold, fontSize = 36.sp)
-                }
-            }
-
-            task.notes?.takeIf { it.isNotBlank() }?.let { notes ->
-                MovePanel {
-                    Text("NOTES", color = c.muted, fontSize = 12.sp, letterSpacing = 2.4.sp)
-                    Text(notes, color = c.ink, fontSize = 15.sp, lineHeight = 21.sp, modifier = Modifier.padding(top = 4.dp))
-                }
-            }
-
-            MoveBigButton(
-                label = when (task.taskType) {
-                    TaskType.PICKUP   -> "START PICKUP"
-                    TaskType.RETURN,
-                    TaskType.HUB_DROP -> "START HUB DROP-OFF"
-                    else              -> "START DELIVERY"
-                },
-                onClick = {
-                    viewModel.startTask(taskId) {
-                        onStartTask(
-                            taskId,
-                            task.taskType,
-                            task.requiresPhoto,
-                            task.requiresSignature,
-                            task.requiresOtp,
-                            task.isCod,
-                            task.codAmount
+            // Contact card: who to reach, and the two ways to do it. Chat keeps
+            // the thread on the job; call dials the recipient directly.
+            val canChat = onOpenChat != null && task.shipmentId.isNotBlank()
+            val canCall = task.recipientPhone.isNotBlank()
+            MovePanel {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                    Box(
+                        Modifier.size(52.dp).clip(CircleShape).background(c.accentPanel).border(1.dp, c.accentBorder, CircleShape),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(initialsOf(task.recipientName), color = c.accent, fontFamily = Condensed, fontWeight = FontWeight.Bold, fontSize = 20.sp)
+                    }
+                    Column(Modifier.weight(1f)) {
+                        Text(task.recipientName, color = c.ink, fontFamily = Condensed, fontWeight = FontWeight.Bold, fontSize = 22.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        Text(
+                            when (task.taskType) {
+                                TaskType.PICKUP -> "Pickup contact"
+                                TaskType.RETURN, TaskType.HUB_DROP -> "Hub contact"
+                                else -> "Customer"
+                            },
+                            color = c.muted, fontSize = 14.sp,
                         )
                     }
-                },
-                tone = tone,
-                loading = state.isTransitioning,
-            )
+                }
+                if (canChat || canCall) {
+                    Row(Modifier.fillMaxWidth().padding(top = 14.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        if (canCall) {
+                            MoveBigButton(
+                                label = "CALL",
+                                onClick = {
+                                    context.startActivity(Intent(Intent.ACTION_DIAL, Uri.parse("tel:${task.recipientPhone}")))
+                                },
+                                modifier = Modifier.weight(1f),
+                                filled = false,
+                                icon = Icons.Filled.Phone,
+                                height = 68.dp,
+                            )
+                        }
+                        if (canChat) {
+                            MoveBigButton(
+                                label = "CHAT",
+                                onClick = { onOpenChat?.invoke(task.shipmentId, task.recipientName, task.recipientPhone) },
+                                modifier = Modifier.weight(1f),
+                                icon = Icons.AutoMirrored.Filled.Chat,
+                                height = 68.dp,
+                            )
+                        }
+                    }
+                }
+            }
 
             // Leaving: the server has already said whether it is a drop or a
             // release. Nothing shows when it says neither (the load is aboard
@@ -206,8 +253,69 @@ fun ArrivalScreen(
                 )
             }
         }
+        // Clear of the swipe bar pinned below.
+        Spacer(Modifier.height(16.dp))
+      }
 
-        Spacer(Modifier.navigationBarsPadding().height(24.dp))
+      // The one action that starts the handover — pinned, outside the scroll.
+      if (task != null) {
+        MoveSwipeToConfirm(
+            label = when (task.taskType) {
+                TaskType.PICKUP   -> "SWIPE TO START THE PICKUP"
+                TaskType.RETURN,
+                TaskType.HUB_DROP -> "SWIPE TO START THE HUB DROP"
+                else              -> "SWIPE WHEN UNLOADED"
+            },
+            idleLabel = "STARTING…",
+            enabled = !state.isTransitioning,
+            onConfirm = {
+                viewModel.startTask(taskId) {
+                    onStartTask(
+                        taskId,
+                        task.taskType,
+                        task.requiresPhoto,
+                        task.requiresSignature,
+                        task.requiresOtp,
+                        task.isCod,
+                        task.codAmount
+                    )
+                }
+            },
+            modifier = Modifier
+                .padding(horizontal = 16.dp)
+                .padding(top = 8.dp)
+                .navigationBarsPadding()
+                .padding(bottom = 12.dp),
+        )
+      }
+    }
+}
+
+/** An address split for the headline: the house/building number apart from the street. */
+internal data class AddressParts(val number: String?, val headline: String, val rest: String?)
+
+private val HOUSE_NUMBER = Regex("""^(\d{1,5}[A-Za-z]?)[\s,]+(\S.*)$""")
+
+/**
+ * "12B Rizal St, Makati" -> number "12B", headline "Rizal St, Makati".
+ * Without a leading house number the first line is the headline and later
+ * lines become [AddressParts.rest].
+ */
+internal fun splitAddress(raw: String): AddressParts {
+    val lines = raw.trim().lines().map { it.trim() }.filter { it.isNotEmpty() }
+    val first = lines.firstOrNull() ?: return AddressParts(null, raw.trim(), null)
+    val rest = lines.drop(1).joinToString("\n").ifBlank { null }
+    val m = HOUSE_NUMBER.matchEntire(first)
+    return if (m != null) AddressParts(m.groupValues[1], m.groupValues[2], rest)
+    else AddressParts(null, first, rest)
+}
+
+internal fun initialsOf(name: String): String {
+    val parts = name.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
+    return when {
+        parts.isEmpty() -> "?"
+        parts.size == 1 -> parts[0].take(1).uppercase()
+        else -> (parts.first().take(1) + parts.last().take(1)).uppercase()
     }
 }
 

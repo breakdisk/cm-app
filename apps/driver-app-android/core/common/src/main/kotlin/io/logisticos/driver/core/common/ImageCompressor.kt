@@ -2,6 +2,8 @@ package io.logisticos.driver.core.common
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Matrix
+import android.media.ExifInterface
 import java.io.ByteArrayOutputStream
 import java.io.File
 
@@ -40,9 +42,19 @@ object ImageCompressor {
 
     // ── Public API ────────────────────────────────────────────────────────────
 
-    /** Compress an existing file in-place. No-op if the file cannot be decoded. */
+    /**
+     * Compress an existing file in-place. No-op if the file cannot be decoded.
+     *
+     * The camera app saves the sensor's pixels plus an EXIF orientation tag.
+     * Decoding ignores the tag and re-encoding drops it, so a portrait photo
+     * came out on its side — in the on-screen preview and in the uploaded
+     * proof. The rotation is applied to the pixels first. Running it twice is
+     * safe: the re-encoded file has no tag, so the second pass rotates nothing.
+     */
     fun compressToFile(file: File) {
-        val original = BitmapFactory.decodeFile(file.absolutePath) ?: return
+        val decoded = BitmapFactory.decodeFile(file.absolutePath) ?: return
+        val original = uprightFor(decoded, exifOrientation(file))
+        if (original !== decoded) decoded.recycle()
         val scaled = scaleDown(original)
         if (scaled !== original) original.recycle()
         val bytes = encode(scaled)
@@ -71,6 +83,27 @@ object ImageCompressor {
     }
 
     // ── Internals ─────────────────────────────────────────────────────────────
+
+    private fun exifOrientation(file: File): Int =
+        runCatching {
+            ExifInterface(file.absolutePath)
+                .getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
+        }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+
+    /** Degrees to turn the decoded pixels so they stand upright. */
+    internal fun rotationFor(orientation: Int): Int = when (orientation) {
+        ExifInterface.ORIENTATION_ROTATE_90  -> 90
+        ExifInterface.ORIENTATION_ROTATE_180 -> 180
+        ExifInterface.ORIENTATION_ROTATE_270 -> 270
+        else -> 0   // mirrored variants only come from front cameras; left as shot
+    }
+
+    private fun uprightFor(src: Bitmap, orientation: Int): Bitmap {
+        val degrees = rotationFor(orientation)
+        if (degrees == 0) return src
+        val m = Matrix().apply { postRotate(degrees.toFloat()) }
+        return Bitmap.createBitmap(src, 0, 0, src.width, src.height, m, true)
+    }
 
     private fun scaleDown(src: Bitmap): Bitmap {
         val longEdge = maxOf(src.width, src.height)

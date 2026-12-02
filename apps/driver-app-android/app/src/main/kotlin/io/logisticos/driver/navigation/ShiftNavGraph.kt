@@ -2,6 +2,7 @@ package io.logisticos.driver.navigation
 
 import android.app.Activity
 import android.content.Intent
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Scaffold
 import androidx.compose.runtime.*
@@ -61,6 +62,8 @@ private const val NOTIFICATIONS_ROUTE    = "notifications"
 private const val PROFILE_ROUTE          = "profile"
 private const val COMPLIANCE_ROUTE       = "compliance"
 private const val EARNINGS_ROUTE         = "earnings"
+/** Move build: where a closed stop lands (the design's wallet, with a way back to the board). */
+private const val WALLET_CLOSED_ROUTE    = "wallet_closed"
 // Whole-home moves — the lead's reservations, the survey, working days.
 private const val HOME_MOVES_ROUTE       = "home_moves"
 private const val HOME_SURVEY_ROUTE      = "home_survey/{shipmentId}"
@@ -140,7 +143,13 @@ fun ShiftScaffold(rootNavController: NavHostController) {
         NavHost(
             navController = shiftNavController,
             startDestination = HOME_ROUTE,
-            modifier = Modifier.padding(innerPadding)
+            // The scaffold's bottom bar already sits above the system nav bar.
+            // Consuming its padding makes the screens' own navigationBarsPadding()
+            // zero here, instead of a second, empty nav-bar-high band above the
+            // tab bar; outside this scaffold those calls still pad.
+            modifier = Modifier
+                .padding(innerPadding)
+                .consumeWindowInsets(innerPadding)
         ) {
 
             // ── Bottom tab destinations ───────────────────────────────────
@@ -154,6 +163,8 @@ fun ShiftScaffold(rootNavController: NavHostController) {
                         },
                         onOpenNotifications = { shiftNavController.navigate(NOTIFICATIONS_ROUTE) },
                         onOpenProfile = { shiftNavController.navigate(PROFILE_ROUTE) },
+                        // A won claim: "REVIEW THE ROUTE" opens the Route tab.
+                        onOpenRoute = { shiftNavController.navigateToMoveTab(ROUTE_ROUTE) },
                     )
                 } else {
                     HomeScreen(
@@ -261,6 +272,14 @@ fun ShiftScaffold(rootNavController: NavHostController) {
             // ── Earnings & COD cash history (Profile → Earnings) ──────────
             composable(EARNINGS_ROUTE) {
                 EarningsScreen(onBack = if (BuildConfig.MOVE_UI) null else ({ shiftNavController.popBackStack() }))
+            }
+
+            // Move build: the end of a delivery (design: pin → wallet → board).
+            composable(WALLET_CLOSED_ROUTE) {
+                EarningsScreen(
+                    onBack = null,
+                    onBackToBoard = { shiftNavController.navigateToMoveTab(HOME_ROUTE) },
+                )
             }
 
             // ── Whole-home moves (Profile → Whole-home moves) ─────────────
@@ -383,8 +402,13 @@ fun ShiftScaffold(rootNavController: NavHostController) {
                     taskId = taskId,
                     auditDims = BoxAuditDims.fromEncoded(dimsRaw.value),
                     onCompleted = {
-                        shiftNavController.navigate(HOME_ROUTE) {
-                            popUpTo(HOME_ROUTE) { inclusive = true }
+                        if (BuildConfig.MOVE_UI) {
+                            // Custody taken: back to the route for the next stop.
+                            shiftNavController.navigateToMoveTab(ROUTE_ROUTE)
+                        } else {
+                            shiftNavController.navigate(HOME_ROUTE) {
+                                popUpTo(HOME_ROUTE) { inclusive = true }
+                            }
                         }
                     },
                     onBack = { shiftNavController.popBackStack() },
@@ -508,8 +532,13 @@ fun ShiftScaffold(rootNavController: NavHostController) {
                     isCod             = isCod,
                     codAmount         = codAmount,
                     onCompleted = {
-                        shiftNavController.navigate(HOME_ROUTE) {
-                            popUpTo(HOME_ROUTE) { inclusive = true }
+                        if (BuildConfig.MOVE_UI) {
+                            // The design closes a stop onto the wallet, then the board.
+                            shiftNavController.navigateToMoveTab(WALLET_CLOSED_ROUTE)
+                        } else {
+                            shiftNavController.navigate(HOME_ROUTE) {
+                                popUpTo(HOME_ROUTE) { inclusive = true }
+                            }
                         }
                     },
                     onFailed = {
@@ -540,6 +569,18 @@ fun ShiftScaffold(rootNavController: NavHostController) {
                 )
             }
         }
+    }
+}
+
+/**
+ * Move build: go to a top-level destination the way the bottom bar does —
+ * clear the job's screens (stop, proof) off the stack so back from there does
+ * not return to a closed stop.
+ */
+private fun androidx.navigation.NavController.navigateToMoveTab(route: String) {
+    navigate(route) {
+        popUpTo(graph.startDestinationId) { inclusive = false }
+        launchSingleTop = true
     }
 }
 

@@ -79,7 +79,7 @@ fun RouteScreen(
         )
 
         LazyColumn(
-            modifier = Modifier.fillMaxSize(),
+            modifier = Modifier.weight(1f).fillMaxWidth(),
             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 24.dp),
             verticalArrangement = Arrangement.spacedBy(CardGap)
         ) {
@@ -121,6 +121,19 @@ fun RouteScreen(
                     CompletedStopRow(task = task, onClick = { selectedCompletedTask = task })
                 }
             }
+        }
+
+        // Pinned dock: swipe to roll to the first stop still open. Active tasks
+        // are already in stop order, so the head of the list is the next stop.
+        val nextStop = active.firstOrNull()
+        if (nextStop != null) {
+            MoveSwipeToConfirm(
+                label = routeSwipeLabel(done.isNotEmpty() || active.any { it.status != TaskStatus.ASSIGNED }),
+                onConfirm = { onNavigateToStop(nextStop.id) },
+                modifier = Modifier
+                    .navigationBarsPadding()
+                    .padding(start = 16.dp, end = 16.dp, top = 10.dp, bottom = 12.dp),
+            )
         }
     }
 
@@ -369,5 +382,9 @@ private fun outcomeOf(status: TaskStatus, c: MoveColors): Pair<String, Color> = 
     TaskStatus.RETURNED -> "Returned" to c.amber
     else -> "Stop details" to c.muted
 }
+
+/** Swipe label: "start" until any stop has been touched, then "next stop". */
+internal fun routeSwipeLabel(started: Boolean): String =
+    if (started) "SWIPE TO THE NEXT STOP" else "SWIPE TO START THE ROUTE"
 
 private fun plural(n: Int, word: String): String = "$n $word" + if (n == 1) "" else "s"

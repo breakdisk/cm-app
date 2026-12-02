@@ -94,7 +94,8 @@ fun MoveScreenHeader(
         if (onBack != null) MoveSquareButton(Icons.AutoMirrored.Filled.ArrowBack, "Back", onBack)
         Column(Modifier.weight(1f)) {
             Text(label.uppercase(), color = c.muted, fontSize = 12.sp, letterSpacing = 2.6.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Text(title, color = c.ink, fontFamily = Condensed, fontWeight = FontWeight.Bold, fontSize = 22.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            // Three 56 dp actions leave a 360 dp phone ~125 dp of title: shrink before cutting.
+            MoveFitText(title, maxSp = 22f, minSp = 14f, color = c.ink, fontFamily = Condensed, fontWeight = FontWeight.Bold)
         }
         actions()
         MoveSunToggle()
@@ -232,8 +233,10 @@ fun MoveStatTile(label: String, value: String, modifier: Modifier = Modifier, me
     val c = LocalMoveColors.current
     val shape = RoundedCornerShape(18.dp)
     Column(modifier.clip(shape).background(c.panel).border(1.dp, c.hairline, shape).padding(16.dp)) {
-        Text(label.uppercase(), color = c.muted, fontSize = 11.sp, letterSpacing = 2.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-        Text(value, color = valueColor ?: c.ink, fontFamily = Condensed, fontWeight = FontWeight.Bold, fontSize = 28.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        // Three tiles across a 360 dp phone at a raised font scale cut "DISTANCE"
+        // and a clock value: shrink both to fit rather than ellipsize.
+        MoveFitText(label.uppercase(), maxSp = 11f, minSp = 8f, color = c.muted, letterSpacingEm = 0.18f)
+        MoveFitText(value, maxSp = 28f, minSp = 18f, color = valueColor ?: c.ink, fontFamily = Condensed, fontWeight = FontWeight.Bold)
         if (meta != null) Text(meta, color = c.muted, fontSize = 12.sp)
     }
 }

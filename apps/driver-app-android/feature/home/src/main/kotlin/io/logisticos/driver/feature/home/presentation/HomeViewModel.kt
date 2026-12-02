@@ -93,6 +93,11 @@ data class HomeUiState(
     val reservedMoveDate: String? = null,
     /** The part of it this driver took: sole | captain | support | emergency. */
     val reservedRole: String? = null,
+    /**
+     * A load this driver just won (non-reserved claim): its tracking number, or
+     * "" when the offer carried none. Null when there is nothing to acknowledge.
+     */
+    val claimedLoad: String? = null,
     /** Seconds remaining on the grab offer's TTL (countdown ring). Null when
      *  the pending offer is a 1:1 assignment (no deadline). */
     val offerSecondsLeft: Int? = null,
@@ -375,6 +380,7 @@ class HomeViewModel @Inject constructor(
                         // twelve hours before it. Today's stops are unchanged.
                         _uiState.update { it.copy(reservedMoveDate = won.data.moveDate.orEmpty(), reservedRole = won.data.role) }
                     } else {
+                        _uiState.update { it.copy(claimedLoad = offer.trackingNumber) }
                         syncShift()
                         loadTasks()
                     }
@@ -389,6 +395,10 @@ class HomeViewModel @Inject constructor(
                 }
             _uiState.update { it.copy(isActingOnOffer = false) }
         }
+    }
+
+    fun acknowledgeClaim() {
+        _uiState.update { it.copy(claimedLoad = null) }
     }
 
     fun dismissReservation() {
