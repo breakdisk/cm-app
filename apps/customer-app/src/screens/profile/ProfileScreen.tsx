@@ -18,23 +18,25 @@ import type { KycStatus } from "../../store";
 import { unregisterPushToken } from "../../services/notifications";
 import { logout as logoutApi } from "../../services/api/auth";
 import { complianceApi, backendStatusToKyc } from "../../services/api/compliance";
+import { T } from "../shared/screenTheme";
+import { MoveBack } from "../shared/MoveBack";
 import { getTier, getNextTier, ptsToNextTier, tierProgress, ptsToPhp, REDEMPTION_MIN } from "../../utils/loyalty";
 
-const CANVAS  = "#050810";
-const CYAN    = "#00E5FF";
-const GREEN   = "#00FF88";
-const PURPLE  = "#A855F7";
-const AMBER   = "#FFAB00";
-const RED     = "#FF3B5C";
-const GLASS   = "rgba(255,255,255,0.04)";
-const BORDER  = "rgba(255,255,255,0.08)";
+const CANVAS  = T.canvas;
+const CYAN    = T.accent;
+const GREEN   = T.local;
+const PURPLE  = T.intl;
+const AMBER   = T.amber;
+const RED     = T.danger;
+const GLASS   = T.glass;
+const BORDER  = T.border;
 
 // ── KYC badge ─────────────────────────────────────────────────────────────────
 
 const KYC_CONFIG: Record<KycStatus, { label: string; color: string; icon: string }> = {
   none:     { label: "Not Verified",         color: "rgba(255,255,255,0.3)", icon: "shield-outline"            },
   pending:  { label: "Verification Pending", color: AMBER,                  icon: "time-outline"              },
-  verified: { label: "Identity Verified",    color: GREEN,                  icon: "shield-checkmark-outline"  },
+  verified: { label: "Identity Verified",    color: T.success,              icon: "shield-checkmark-outline"  },
   rejected: { label: "Verification Failed",  color: RED,                    icon: "shield-outline"            },
 };
 
@@ -169,23 +171,23 @@ function TermsPanel({ visible, onClose }: { visible: boolean; onClose: () => voi
 const tm = StyleSheet.create({
   overlay:        { position: "absolute", top: 0, left: 0, right: 0, bottom: 0, justifyContent: "flex-end", zIndex: 100 },
   backdrop:       { position: "absolute", top: 0, left: 0, right: 0, bottom: 0, backgroundColor: "rgba(0,0,0,0.75)" },
-  sheet:          { backgroundColor: "#0A0E1A", borderTopLeftRadius: 24, borderTopRightRadius: 24, borderWidth: 1, borderColor: "rgba(255,255,255,0.08)", maxHeight: "88%", flexShrink: 1 },
+  sheet:          { backgroundColor: T.sheet, borderTopLeftRadius: 24, borderTopRightRadius: 24, borderWidth: 1, borderColor: "rgba(255,255,255,0.08)", maxHeight: "88%", flexShrink: 1 },
   header:         { flexDirection: "row", alignItems: "center", paddingHorizontal: 20, paddingTop: 20, paddingBottom: 12, borderBottomWidth: 1, borderBottomColor: "rgba(255,255,255,0.06)" },
-  headerTitle:    { flex: 1, fontSize: 17, fontWeight: "700", color: "#FFF", fontFamily: "SpaceGrotesk-Bold" },
+  headerTitle:    { flex: 1, fontSize: 17, fontWeight: "700", color: T.ink, ...T.heading },
   closeBtn:       { width: 32, height: 32, borderRadius: 16, backgroundColor: "rgba(255,255,255,0.06)", alignItems: "center", justifyContent: "center" },
   tabRow:         { flexDirection: "row", marginHorizontal: 20, marginTop: 12, backgroundColor: "rgba(255,255,255,0.04)", borderRadius: 10, padding: 3 },
   tabBtn:         { flex: 1, paddingVertical: 8, alignItems: "center", borderRadius: 8 },
-  tabActive:      { backgroundColor: "rgba(0,229,255,0.10)", borderWidth: 1, borderColor: "rgba(0,229,255,0.2)" },
-  tabText:        { fontSize: 12, fontFamily: "SpaceGrotesk-SemiBold", color: "rgba(255,255,255,0.4)" },
-  effectiveDate:  { fontSize: 10, fontFamily: "JetBrainsMono-Regular", color: "rgba(255,255,255,0.25)", marginBottom: 4 },
-  secTitle:       { fontSize: 13, fontWeight: "700", color: "#FFF", fontFamily: "SpaceGrotesk-SemiBold", marginBottom: 6 },
+  tabActive:      { backgroundColor: T.accentA(0.10), borderWidth: 1, borderColor: T.accentA(0.2) },
+  tabText:        { fontSize: 12, ...T.headingSemi, color: "rgba(255,255,255,0.4)" },
+  effectiveDate:  { fontSize: 10, ...T.mono, color: "rgba(255,255,255,0.25)", marginBottom: 4 },
+  secTitle:       { fontSize: 13, fontWeight: "700", color: T.ink, ...T.headingSemi, marginBottom: 6 },
   secBody:        { fontSize: 13, color: "rgba(255,255,255,0.5)", lineHeight: 21 },
-  rightsCard:     { backgroundColor: "rgba(0,229,255,0.05)", borderWidth: 1, borderColor: "rgba(0,229,255,0.15)", borderRadius: 14, padding: 16, gap: 12 },
-  rightsTitle:    { fontSize: 13, fontWeight: "700", color: CYAN, fontFamily: "SpaceGrotesk-SemiBold", marginBottom: 4 },
+  rightsCard:     { backgroundColor: T.accentA(0.05), borderWidth: 1, borderColor: T.accentA(0.15), borderRadius: 14, padding: 16, gap: 12 },
+  rightsTitle:    { fontSize: 13, fontWeight: "700", color: CYAN, ...T.headingSemi, marginBottom: 4 },
   rightRow:       { flexDirection: "row", alignItems: "flex-start", gap: 10 },
-  rightIcon:      { width: 28, height: 28, borderRadius: 8, backgroundColor: "rgba(0,229,255,0.1)", alignItems: "center", justifyContent: "center" },
-  rightLabel:     { fontSize: 12, fontWeight: "600", color: "#FFF", fontFamily: "SpaceGrotesk-SemiBold" },
-  rightDesc:      { fontSize: 11, color: "rgba(255,255,255,0.4)", fontFamily: "JetBrainsMono-Regular", marginTop: 1 },
+  rightIcon:      { width: 28, height: 28, borderRadius: 8, backgroundColor: T.accentA(0.1), alignItems: "center", justifyContent: "center" },
+  rightLabel:     { fontSize: 12, fontWeight: "600", color: T.ink, ...T.headingSemi },
+  rightDesc:      { fontSize: 11, color: "rgba(255,255,255,0.4)", ...T.mono, marginTop: 1 },
 });
 
 // ── Main screen ────────────────────────────────────────────────────────────────
@@ -269,9 +271,10 @@ export function ProfileScreen() {
     <ScrollView style={s.container} contentContainerStyle={{ paddingBottom: 40 }}>
 
       {/* Hero / Avatar */}
-      <LinearGradient colors={["rgba(168,85,247,0.12)", "transparent"]} style={s.hero}>
+      <LinearGradient colors={[T.intlA(0.12), "transparent"]} style={s.hero}>
+        <MoveBack />
         <FadeInView fromY={-16} style={s.avatarRow}>
-          <LinearGradient colors={[PURPLE, CYAN]} style={s.avatar}>
+          <LinearGradient colors={T.isMove ? T.grad : [PURPLE, CYAN]} style={s.avatar}>
             <Text style={s.avatarInitial}>{name ? name[0].toUpperCase() : "?"}</Text>
           </LinearGradient>
           <View style={{ flex: 1 }}>
@@ -353,7 +356,7 @@ export function ProfileScreen() {
             { value: trackHistory.length, label: "Tracked",   color: PURPLE },
           ].map((st) => (
             <View key={st.label} style={s.statCard}>
-              <Text style={[s.statValue, { color: st.color }]}>{st.value}</Text>
+              <Text style={[s.statValue, { color: T.tone(st.color) }]}>{st.value}</Text>
               <Text style={s.statLabel}>{st.label}</Text>
             </View>
           ))}
@@ -367,7 +370,7 @@ export function ProfileScreen() {
             <View style={[s.menuIcon, { backgroundColor: CYAN + "20" }]}>
               <Ionicons name="person-outline" size={16} color={CYAN} />
             </View>
-            <Text style={s.menuLabel}>Personal Info</Text>
+            <Text style={[s.menuLabel, { flex: 1 }]}>Personal Info</Text>
             <Ionicons name={showPersonalInfo ? "chevron-up" : "chevron-down"} size={14} color="rgba(255,255,255,0.25)" />
           </Pressable>
           {showPersonalInfo && (
@@ -407,7 +410,7 @@ export function ProfileScreen() {
               <Text style={[s.menuSub, { color: kycCfg.color }]}>{kycCfg.label}</Text>
             </View>
             {kycStatus === "verified" && (
-              <Ionicons name="checkmark-circle" size={18} color={GREEN} />
+              <Ionicons name="checkmark-circle" size={18} color={T.success} />
             )}
             {kycStatus === "pending" && (
               <Ionicons name="time-outline" size={16} color={AMBER} />
@@ -450,8 +453,8 @@ export function ProfileScreen() {
           { icon: "shield-checkmark-outline", label: "Security",         sub: `Tier: ${verificationTier.replace("_"," ")}`, color: AMBER, onPress: undefined },
         ].map((item) => (
           <Pressable key={item.label} onPress={item.onPress} style={({ pressed }) => [s.menuRow, { opacity: pressed ? 0.7 : 1 }]}>
-            <View style={[s.menuIcon, { backgroundColor: item.color + "20" }]}>
-              <Ionicons name={item.icon as any} size={16} color={item.color} />
+            <View style={[s.menuIcon, { backgroundColor: T.tone(item.color) + "20" }]}>
+              <Ionicons name={item.icon as any} size={16} color={T.tone(item.color)} />
             </View>
             <View style={{ flex: 1 }}>
               <Text style={s.menuLabel}>{item.label}</Text>
@@ -480,8 +483,8 @@ export function ProfileScreen() {
           },
         ].map((item) => (
           <Pressable key={item.label} onPress={item.onPress} style={({ pressed }) => [s.menuRow, { opacity: pressed ? 0.7 : 1 }]}>
-            <View style={[s.menuIcon, { backgroundColor: item.color + "20" }]}>
-              <Ionicons name={item.icon as any} size={16} color={item.color} />
+            <View style={[s.menuIcon, { backgroundColor: T.tone(item.color) + "20" }]}>
+              <Ionicons name={item.icon as any} size={16} color={T.tone(item.color)} />
             </View>
             <View style={{ flex: 1 }}>
               <Text style={s.menuLabel}>{item.label}</Text>
@@ -511,51 +514,51 @@ const s = StyleSheet.create({
   hero:           { paddingHorizontal: 20, paddingTop: 52, paddingBottom: 20 },
   avatarRow:      { flexDirection: "row", alignItems: "center", gap: 14 },
   avatar:         { width: 58, height: 58, borderRadius: 29, alignItems: "center", justifyContent: "center" },
-  avatarInitial:  { fontSize: 22, fontWeight: "700", color: "#FFF" },
-  nameText:       { fontSize: 17, fontWeight: "700", color: "#FFF", fontFamily: "SpaceGrotesk-Bold" },
-  phoneText:      { fontSize: 12, color: "rgba(255,255,255,0.4)", fontFamily: "JetBrainsMono-Regular", marginTop: 2 },
-  emailText:      { fontSize: 11, color: "rgba(255,255,255,0.3)", fontFamily: "JetBrainsMono-Regular", marginTop: 1 },
+  avatarInitial:  { fontSize: 22, fontWeight: "700", color: T.ink },
+  nameText:       { fontSize: 17, fontWeight: "700", color: T.ink, ...T.heading },
+  phoneText:      { fontSize: 12, color: "rgba(255,255,255,0.4)", ...T.mono, marginTop: 2 },
+  emailText:      { fontSize: 11, color: "rgba(255,255,255,0.3)", ...T.mono, marginTop: 1 },
   kycBadge:       { flexDirection: "row", alignItems: "center", gap: 4, paddingHorizontal: 7, paddingVertical: 4, borderRadius: 8, borderWidth: 1, backgroundColor: GLASS },
-  kycBadgeText:   { fontSize: 9, fontFamily: "JetBrainsMono-Regular" },
+  kycBadgeText:   { fontSize: 9, ...T.mono },
 
   loyaltyCard:    { marginHorizontal: 16, marginBottom: 12, borderRadius: 16, overflow: "hidden", borderWidth: 1, borderColor: BORDER },
   loyaltyGrad:    { padding: 16, gap: 10 },
   loyaltyRow:     { flexDirection: "row", justifyContent: "space-between", alignItems: "flex-start" },
-  loyaltyLabel:   { fontSize: 10, color: "rgba(255,255,255,0.4)", fontFamily: "JetBrainsMono-Regular", textTransform: "uppercase", letterSpacing: 1, marginBottom: 2 },
-  loyaltyPts:     { fontSize: 26, fontWeight: "700", color: "#FFF", fontFamily: "SpaceGrotesk-Bold" },
-  loyaltyPhpValue:{ fontSize: 10, fontFamily: "JetBrainsMono-Regular", marginTop: 2 },
+  loyaltyLabel:   { fontSize: 10, color: "rgba(255,255,255,0.4)", ...T.mono, textTransform: "uppercase", letterSpacing: 1, marginBottom: 2, ...T.kicker },
+  loyaltyPts:     { fontSize: 26, fontWeight: "700", color: T.ink, ...T.heading },
+  loyaltyPhpValue:{ fontSize: 10, ...T.mono, marginTop: 2 },
   tierBadge:      { flexDirection: "row", alignItems: "center", gap: 5, paddingHorizontal: 10, paddingVertical: 5, borderRadius: 20 },
   tierText:       { fontSize: 12, fontWeight: "600" },
   progressBar:    { height: 4, borderRadius: 2, backgroundColor: "rgba(255,255,255,0.08)" },
   progressFill:   { height: "100%", borderRadius: 2 },
-  progressLabel:  { fontSize: 10, color: "rgba(255,255,255,0.3)", fontFamily: "JetBrainsMono-Regular" },
+  progressLabel:  { fontSize: 10, color: "rgba(255,255,255,0.3)", ...T.mono },
   perksRow:       { flexDirection: "row", flexWrap: "wrap", gap: 6, marginTop: 2 },
   perkPill:       { flexDirection: "row", alignItems: "center", gap: 4, backgroundColor: "rgba(255,255,255,0.05)", borderRadius: 6, paddingHorizontal: 7, paddingVertical: 3 },
-  perkText:       { fontSize: 9, fontFamily: "JetBrainsMono-Regular" },
-  redeemNote:     { flexDirection: "row", alignItems: "center", gap: 6, backgroundColor: "rgba(0,255,136,0.07)", borderWidth: 1, borderColor: "rgba(0,255,136,0.15)", borderRadius: 8, paddingHorizontal: 10, paddingVertical: 7 },
-  redeemNoteText: { flex: 1, fontSize: 10, fontFamily: "JetBrainsMono-Regular", color: "rgba(0,255,136,0.7)" },
+  perkText:       { fontSize: 9, ...T.mono },
+  redeemNote:     { flexDirection: "row", alignItems: "center", gap: 6, backgroundColor: T.isMove ? T.accentA(0.07) : "rgba(0,255,136,0.07)", borderWidth: 1, borderColor: T.isMove ? T.accentA(0.15) : "rgba(0,255,136,0.15)", borderRadius: 8, paddingHorizontal: 10, paddingVertical: 7 },
+  redeemNoteText: { flex: 1, fontSize: 10, ...T.mono, color: T.isMove ? T.accent : "rgba(0,255,136,0.7)" },
 
   statsRow:       { flexDirection: "row", marginHorizontal: 16, marginBottom: 12, gap: 8 },
   statCard:       { flex: 1, backgroundColor: GLASS, borderWidth: 1, borderColor: BORDER, borderRadius: 12, padding: 12, alignItems: "center", gap: 4 },
-  statValue:      { fontSize: 20, fontWeight: "700", fontFamily: "SpaceGrotesk-Bold" },
-  statLabel:      { fontSize: 10, color: "rgba(255,255,255,0.35)", fontFamily: "JetBrainsMono-Regular" },
+  statValue:      { fontSize: 20, fontWeight: "700", ...T.heading },
+  statLabel:      { fontSize: 10, color: "rgba(255,255,255,0.35)", ...T.mono },
 
   section:        { paddingHorizontal: 16, marginBottom: 12 },
-  sectionTitle:   { fontSize: 10, color: "rgba(255,255,255,0.3)", fontFamily: "JetBrainsMono-Regular", textTransform: "uppercase", letterSpacing: 1.5, marginBottom: 8 },
+  sectionTitle:   { fontSize: 10, color: "rgba(255,255,255,0.3)", ...T.mono, textTransform: "uppercase", letterSpacing: 1.5, marginBottom: 8, ...T.kicker },
 
   menuRow:        { flexDirection: "row", alignItems: "center", gap: 12, backgroundColor: GLASS, borderWidth: 1, borderColor: BORDER, borderRadius: 12, padding: 14, marginBottom: 8 },
   menuIcon:       { width: 32, height: 32, borderRadius: 10, alignItems: "center", justifyContent: "center" },
-  menuLabel:      { fontSize: 13, color: "#FFF", fontFamily: "SpaceGrotesk-SemiBold" },
-  menuSub:        { fontSize: 10, color: "rgba(255,255,255,0.35)", fontFamily: "JetBrainsMono-Regular", marginTop: 1 },
+  menuLabel:      { fontSize: 13, color: T.ink, ...T.headingSemi },
+  menuSub:        { fontSize: 10, color: "rgba(255,255,255,0.35)", ...T.mono, marginTop: 1 },
 
-  infoBlock:      { backgroundColor: "rgba(0,229,255,0.04)", borderWidth: 1, borderColor: "rgba(0,229,255,0.12)", borderRadius: 12, padding: 14, marginBottom: 8, gap: 10 },
+  infoBlock:      { backgroundColor: T.accentA(0.04), borderWidth: 1, borderColor: T.accentA(0.12), borderRadius: 12, padding: 14, marginBottom: 8, gap: 10 },
   infoRow:        { flexDirection: "row", justifyContent: "space-between", alignItems: "center" },
-  infoLabel:      { fontSize: 10, color: "rgba(255,255,255,0.35)", fontFamily: "JetBrainsMono-Regular", textTransform: "uppercase", letterSpacing: 0.8 },
-  infoValue:      { fontSize: 12, color: "#FFF", fontFamily: "JetBrainsMono-Regular" },
+  infoLabel:      { fontSize: 10, color: "rgba(255,255,255,0.35)", ...T.mono, textTransform: "uppercase", letterSpacing: 0.8, ...T.kicker },
+  infoValue:      { fontSize: 12, color: T.ink, ...T.mono },
 
   toggleRow:      { flexDirection: "row", alignItems: "center", backgroundColor: GLASS, borderWidth: 1, borderColor: BORDER, borderRadius: 12, paddingHorizontal: 14, paddingVertical: 12, marginBottom: 8 },
-  toggleLabel:    { fontSize: 13, color: "#FFF", fontFamily: "SpaceGrotesk-SemiBold" },
-  toggleSub:      { fontSize: 10, color: "rgba(255,255,255,0.3)", fontFamily: "JetBrainsMono-Regular", marginTop: 2 },
+  toggleLabel:    { fontSize: 13, color: T.ink, ...T.headingSemi },
+  toggleSub:      { fontSize: 10, color: "rgba(255,255,255,0.3)", ...T.mono, marginTop: 2 },
 
   signOutBtn:     { flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 8, backgroundColor: "rgba(255,59,92,0.08)", borderWidth: 1, borderColor: "rgba(255,59,92,0.2)", borderRadius: 12, padding: 14 },
   signOutText:    { fontSize: 14, fontWeight: "600", color: RED },

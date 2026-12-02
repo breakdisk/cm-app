@@ -31,6 +31,7 @@ import { useDispatch, useSelector } from "react-redux";
 import { authActions } from "../../store";
 import type { RootState, AppDispatch, IdType } from "../../store";
 import { A } from "./authTheme";
+import { keyboardOpen, useKeyboardHeight } from "../../hooks/useKeyboardHeight";
 import { complianceApi } from "../../services/api/compliance";
 import { getStoredToken, logout } from "../../services/api/auth";
 import DocumentScanner from "react-native-document-scanner-plugin";
@@ -85,6 +86,7 @@ function discardTempFile(file: File | null) {
 }
 
 export function KYCScreen() {
+  const keyboard = useKeyboardHeight();
   const dispatch = useDispatch<AppDispatch>();
   const name     = useSelector((s: RootState) => s.auth.name);
 
@@ -312,7 +314,13 @@ export function KYCScreen() {
       {/* Off-screen grayscale processor — must stay mounted for the JS context */}
       <GrayscaleProcessor ref={grayscaleRef} />
 
-      <ScrollView style={{ flex: 1, backgroundColor: CANVAS }} contentContainerStyle={{ paddingBottom: 48 }}>
+      {/* The list ends at the keyboard (Android draws edge-to-edge), so the
+          ID number field scrolls into view instead of sitting under the keys. */}
+      <ScrollView
+        style={{ flex: 1, backgroundColor: CANVAS, marginBottom: keyboard }}
+        contentContainerStyle={{ paddingBottom: keyboardOpen(keyboard) ? 24 : 48 }}
+        keyboardShouldPersistTaps="handled"
+      >
 
         <LinearGradient colors={A.wash.kyc} style={s.hero}>
           <FadeInView fromY={-16}>

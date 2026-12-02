@@ -18,6 +18,7 @@ import {
 import { getMyTenant } from '../../services/api/tenant';
 import { formatMoney } from './format';
 import { HEADING, M } from './theme';
+import { keyboardOpen, useKeyboardHeight } from '../../hooks/useKeyboardHeight';
 import { Ambient, Field, GhostButton, Label, Panel, TopBar } from './ui';
 import { CorporatePanel, LoyaltyPanel, ReferralPanel } from './RewardsPanels';
 
@@ -35,6 +36,7 @@ function apiMessage(err: any): string {
 
 export function MoveOffersScreen({ navigation, route }: { navigation: any; route: any }) {
   const insets = useSafeAreaInsets();
+  const keyboard = useKeyboardHeight();
   // Codes are in the move's own currency; the tenant bills in it.
   const [currency, setCurrency] = useState<string | undefined>(undefined);
   useEffect(() => {
@@ -86,8 +88,12 @@ export function MoveOffersScreen({ navigation, route }: { navigation: any; route
     <View style={s.root}>
       <Ambient />
       <TopBar label="Offers" onBack={() => navigation.goBack()} />
+      {/* While typing a code the list ends at the keyboard (Android draws
+          edge-to-edge), so the code field scrolls into view above it. */}
       <ScrollView
-        contentContainerStyle={[s.content, { paddingBottom: insets.bottom + 32 }]}
+        style={{ marginBottom: keyboard }}
+        contentContainerStyle={[s.content, { paddingBottom: keyboardOpen(keyboard) ? 24 : insets.bottom + 32 }]}
+        keyboardShouldPersistTaps="handled"
         refreshControl={<RefreshControl refreshing={refreshing} tintColor={M.accent} onRefresh={async () => { setRefreshing(true); setRefreshKey((k) => k + 1); await load(); setRefreshing(false); }} />}
       >
         {feed === undefined && !error && <ActivityIndicator color={M.accent} style={{ marginTop: 48 }} />}

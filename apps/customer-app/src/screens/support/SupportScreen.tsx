@@ -30,15 +30,20 @@ import {
   clearChatSession,
   type ChatShipmentContext,
 } from "../../services/api/ai";
+import { T } from "../shared/screenTheme";
+import { MoveBack } from "../shared/MoveBack";
+import { keyboardOpen, useKeyboardHeight } from "../../hooks/useKeyboardHeight";
 
-const CANVAS  = "#050810";
-const CYAN    = "#00E5FF";
-const GREEN   = "#00FF88";
-const AMBER   = "#FFAB00";
-const PURPLE  = "#A855F7";
-const RED     = "#FF3B5C";
-const GLASS   = "rgba(255,255,255,0.04)";
-const BORDER  = "rgba(255,255,255,0.08)";
+const CANVAS  = T.canvas;
+const CYAN    = T.accent;
+const GREEN   = T.local;
+const AMBER   = T.amber;
+const PURPLE  = T.intl;
+const RED     = T.danger;
+const GLASS   = T.glass;
+const BORDER  = T.border;
+/** The FAQ tab: amber by default, the one accent in Move. */
+const FAQ_TONE = T.tone(AMBER);
 
 // ── FAQ data ─────────────────────────────────────────────────────────────────
 
@@ -129,10 +134,10 @@ function getAiReply(msg: string): string {
 function FaqCard({ item }: { item: FaqItem }) {
   const [open, setOpen] = useState(false);
   return (
-    <Pressable onPress={() => setOpen(v => !v)} style={[s.faqCard, open && { borderColor: item.color + "40" }]}>
+    <Pressable onPress={() => setOpen(v => !v)} style={[s.faqCard, open && { borderColor: T.tone(item.color) + "40" }]}>
       <View style={s.faqHeader}>
-        <View style={[s.faqIcon, { backgroundColor: item.color + "15" }]}>
-          <Ionicons name={item.icon as any} size={16} color={item.color} />
+        <View style={[s.faqIcon, { backgroundColor: T.tone(item.color) + "15" }]}>
+          <Ionicons name={item.icon as any} size={16} color={T.tone(item.color)} />
         </View>
         <Text style={s.faqQ}>{item.q}</Text>
         <Ionicons name={open ? "chevron-up" : "chevron-down"} size={14} color="rgba(255,255,255,0.3)" />
@@ -162,6 +167,11 @@ interface ChatMsg {
 export function SupportScreen() {
   const insets     = useSafeAreaInsets();
   const navigation = useNavigation<any>();
+  const keyboard   = useKeyboardHeight();
+  // The list got shorter: keep the latest message in view above the keys.
+  useEffect(() => {
+    if (keyboardOpen(keyboard)) setTimeout(() => scrollRef.current?.scrollToEnd({ animated: true }), 50);
+  }, [keyboard]);
   const name       = useSelector((s: RootState) => s.auth.name);
   const shipments  = useSelector((s: RootState) => s.shipments.list);
 
@@ -334,13 +344,17 @@ export function SupportScreen() {
   ];
 
   return (
+    // Android draws edge-to-edge, so the window no longer shrinks for the
+    // keyboard and "height" mis-measured it: the chat box sat under the keys.
+    // The screen ends at the keyboard's top instead (0 on iOS, which pads).
     <KeyboardAvoidingView
-      style={{ flex: 1, backgroundColor: CANVAS }}
-      behavior={Platform.OS === "ios" ? "padding" : "height"}
+      style={{ flex: 1, backgroundColor: CANVAS, paddingBottom: keyboard }}
+      behavior={Platform.OS === "ios" ? "padding" : undefined}
       keyboardVerticalOffset={Platform.OS === "ios" ? insets.top + 8 : 0}
     >
       {/* Hero */}
-      <LinearGradient colors={["rgba(255,171,0,0.09)", "transparent"]} style={s.hero}>
+      <LinearGradient colors={[T.isMove ? T.accentA(0.08) : "rgba(255,171,0,0.09)", "transparent"]} style={s.hero}>
+        <MoveBack />
         <FadeInView fromY={-16}>
           <Text style={s.heroTitle}>Help & Support</Text>
           <Text style={s.heroSub}>FAQ or chat with our AI agent</Text>
@@ -350,8 +364,8 @@ export function SupportScreen() {
       {/* Tab switcher */}
       <FadeInView delay={60} fromY={-16} style={s.tabRow}>
         <Pressable onPress={() => setTab("faq")} style={[s.tabBtn, tab === "faq" && s.tabBtnActive]}>
-          <Ionicons name="help-circle-outline" size={15} color={tab === "faq" ? AMBER : "rgba(255,255,255,0.35)"} />
-          <Text style={[s.tabBtnText, { color: tab === "faq" ? AMBER : "rgba(255,255,255,0.35)" }]}>FAQ</Text>
+          <Ionicons name="help-circle-outline" size={15} color={tab === "faq" ? FAQ_TONE : "rgba(255,255,255,0.35)"} />
+          <Text style={[s.tabBtnText, { color: tab === "faq" ? FAQ_TONE : "rgba(255,255,255,0.35)" }]}>FAQ</Text>
         </Pressable>
         <Pressable onPress={() => setTab("chat")} style={[s.tabBtn, tab === "chat" && s.tabBtnActiveChat]}>
           <Ionicons name="chatbubble-ellipses-outline" size={15} color={tab === "chat" ? CYAN : "rgba(255,255,255,0.35)"} />
@@ -388,8 +402,8 @@ export function SupportScreen() {
                 onPress={q.onPress}
                 style={({ pressed }) => [s.quickLink, { opacity: pressed ? 0.7 : 1 }]}
               >
-                <View style={[s.quickLinkIcon, { backgroundColor: q.color + "18" }]}>
-                  <Ionicons name={q.icon as any} size={18} color={q.color} />
+                <View style={[s.quickLinkIcon, { backgroundColor: T.tone(q.color) + "18" }]}>
+                  <Ionicons name={q.icon as any} size={18} color={T.tone(q.color)} />
                 </View>
                 <Text style={s.quickLinkText}>{q.label}</Text>
               </Pressable>
@@ -450,16 +464,16 @@ export function SupportScreen() {
             {msgs.map((m, i) => (
               <FadeInView key={i} style={[s.msgRow, m.role === "user" ? s.msgRowUser : s.msgRowAi]}>
                 {m.role === "ai" && (
-                  <View style={[s.aiBubbleIcon, m.fromOperator && { backgroundColor: GREEN + "18" }]}>
+                  <View style={[s.aiBubbleIcon, m.fromOperator && { backgroundColor: T.success + "18" }]}>
                     <Ionicons
                       name={m.fromOperator ? "person" : "logo-electron"}
                       size={14}
-                      color={m.fromOperator ? GREEN : CYAN}
+                      color={m.fromOperator ? T.success : CYAN}
                     />
                   </View>
                 )}
                 {m.role === "user" ? (
-                  <LinearGradient colors={[CYAN, PURPLE]} start={{ x: 0, y: 0 }} end={{ x: 1, y: 1 }} style={[s.bubble, s.bubbleUser]}>
+                  <LinearGradient colors={T.grad} start={{ x: 0, y: 0 }} end={{ x: 1, y: 1 }} style={[s.bubble, s.bubbleUser]}>
                     <Text style={[s.bubbleText, { color: CANVAS }]}>{m.text}</Text>
                   </LinearGradient>
                 ) : (
@@ -502,7 +516,9 @@ export function SupportScreen() {
           </ScrollView>
 
           {/* Quick prompt chips */}
-          <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={s.promptChips}>
+          {/* flexGrow 0: a horizontal ScrollView grows by default, and with the
+              keyboard up it stretched the chips to fill the space. */}
+          <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ flexGrow: 0, flexShrink: 0 }} contentContainerStyle={s.promptChips}>
             {QUICK_PROMPTS.map((p) => (
               <Pressable
                 key={p.label}
@@ -516,7 +532,7 @@ export function SupportScreen() {
           </ScrollView>
 
           {/* Input bar — extra bottom padding for Android gesture nav bar */}
-          <View style={[s.inputBar, { paddingBottom: Math.max(12, insets.bottom + 4) }]}>
+          <View style={[s.inputBar, { paddingBottom: keyboardOpen(keyboard) ? 12 : Math.max(12, insets.bottom + 4) }]}>
             <TextInput
               value={input}
               onChangeText={setInput}
@@ -532,7 +548,7 @@ export function SupportScreen() {
               disabled={!input.trim() || typing}
               style={({ pressed }) => [s.sendBtn, { opacity: pressed || !input.trim() ? 0.5 : 1 }]}
             >
-              <LinearGradient colors={[CYAN, PURPLE]} start={{ x: 0, y: 0 }} end={{ x: 1, y: 1 }} style={s.sendBtnGrad}>
+              <LinearGradient colors={T.grad} start={{ x: 0, y: 0 }} end={{ x: 1, y: 1 }} style={s.sendBtnGrad}>
                 <Ionicons name="send" size={16} color={CANVAS} />
               </LinearGradient>
             </Pressable>
@@ -545,35 +561,37 @@ export function SupportScreen() {
 
 const s = StyleSheet.create({
   hero:           { paddingHorizontal: 20, paddingTop: 52, paddingBottom: 16 },
-  heroTitle:      { fontSize: 26, fontWeight: "700", color: "#FFF", fontFamily: "SpaceGrotesk-Bold" },
+  heroTitle:      { fontSize: 26, fontWeight: "700", color: T.ink, ...T.heading },
   heroSub:        { fontSize: 13, color: "rgba(255,255,255,0.4)", marginTop: 4 },
 
   tabRow:         { flexDirection: "row", marginHorizontal: 16, marginBottom: 16, backgroundColor: GLASS, borderWidth: 1, borderColor: BORDER, borderRadius: 12, padding: 4, gap: 4 },
   tabBtn:         { flex: 1, flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 6, paddingVertical: 9, borderRadius: 8 },
-  tabBtnActive:   { backgroundColor: "rgba(255,171,0,0.10)", borderWidth: 1, borderColor: "rgba(255,171,0,0.25)" },
-  tabBtnActiveChat:{ backgroundColor: "rgba(0,229,255,0.08)", borderWidth: 1, borderColor: "rgba(0,229,255,0.2)" },
-  tabBtnText:     { fontSize: 13, fontFamily: "SpaceGrotesk-SemiBold" },
+  tabBtnActive:   T.isMove
+    ? { backgroundColor: T.accentA(0.08), borderWidth: 1, borderColor: T.accentA(0.2) }
+    : { backgroundColor: "rgba(255,171,0,0.10)", borderWidth: 1, borderColor: "rgba(255,171,0,0.25)" },
+  tabBtnActiveChat:{ backgroundColor: T.accentA(0.08), borderWidth: 1, borderColor: T.accentA(0.2) },
+  tabBtnText:     { fontSize: 13, ...T.headingSemi },
   aiBadge:        { paddingHorizontal: 5, paddingVertical: 1, borderRadius: 4, backgroundColor: CYAN + "25" },
-  aiBadgeText:    { fontSize: 8, fontFamily: "JetBrainsMono-Regular", color: CYAN, letterSpacing: 0.5 },
+  aiBadgeText:    { fontSize: 8, ...T.mono, color: CYAN, letterSpacing: 0.5 },
 
   quickLinks:     { flexDirection: "row", gap: 10, marginBottom: 8 },
   quickLink:      { flex: 1, alignItems: "center", gap: 6 },
   quickLinkIcon:  { width: 48, height: 48, borderRadius: 14, alignItems: "center", justifyContent: "center", borderWidth: 1, borderColor: BORDER },
-  quickLinkText:  { fontSize: 10, color: "rgba(255,255,255,0.5)", fontFamily: "JetBrainsMono-Regular", textAlign: "center" },
+  quickLinkText:  { fontSize: 10, color: "rgba(255,255,255,0.5)", ...T.mono, textAlign: "center" },
 
-  sectionLabel:   { fontSize: 10, fontFamily: "JetBrainsMono-Regular", color: "rgba(255,255,255,0.3)", textTransform: "uppercase", letterSpacing: 1, marginBottom: 4, marginTop: 4 },
+  sectionLabel:   { fontSize: 10, ...T.mono, color: "rgba(255,255,255,0.3)", textTransform: "uppercase", letterSpacing: 1, marginBottom: 4, marginTop: 4, ...T.kicker },
 
   faqCard:        { backgroundColor: GLASS, borderWidth: 1, borderColor: BORDER, borderRadius: 14, padding: 14, gap: 0 },
   faqHeader:      { flexDirection: "row", alignItems: "center", gap: 10 },
   faqIcon:        { width: 32, height: 32, borderRadius: 9, alignItems: "center", justifyContent: "center" },
-  faqQ:           { flex: 1, fontSize: 13, color: "#FFF", fontFamily: "SpaceGrotesk-SemiBold", lineHeight: 18 },
+  faqQ:           { flex: 1, fontSize: 13, color: T.ink, ...T.headingSemi, lineHeight: 18 },
   faqBody:        { marginTop: 10, paddingTop: 10, borderTopWidth: 1, borderTopColor: BORDER },
   faqA:           { fontSize: 13, color: "rgba(255,255,255,0.5)", lineHeight: 20 },
 
   contactRow:     { flexDirection: "row", backgroundColor: GLASS, borderWidth: 1, borderColor: BORDER, borderRadius: 14, marginTop: 8 },
   contactItem:    { flex: 1, alignItems: "center", gap: 4, padding: 16 },
-  contactLabel:   { fontSize: 13, fontFamily: "SpaceGrotesk-SemiBold", color: "#FFF" },
-  contactSub:     { fontSize: 10, fontFamily: "JetBrainsMono-Regular", color: "rgba(255,255,255,0.3)" },
+  contactLabel:   { fontSize: 13, ...T.headingSemi, color: T.ink },
+  contactSub:     { fontSize: 10, ...T.mono, color: "rgba(255,255,255,0.3)" },
   contactDivider: { width: 1, backgroundColor: BORDER, marginVertical: 12 },
 
   msgRow:         { flexDirection: "row", alignItems: "flex-end", gap: 8 },
@@ -584,19 +602,19 @@ const s = StyleSheet.create({
   bubbleAi:       { backgroundColor: GLASS, borderWidth: 1, borderColor: BORDER, borderBottomLeftRadius: 4 },
   bubbleUser:     { borderBottomRightRadius: 4 },
   bubbleEscalated:{ borderColor: "rgba(255,171,0,0.35)", backgroundColor: "rgba(255,171,0,0.06)" },
-  bubbleOperator: { borderColor: "rgba(0,255,136,0.30)", backgroundColor: "rgba(0,255,136,0.05)" },
-  operatorLabel:  { fontSize: 9, fontFamily: "JetBrainsMono-Regular", color: GREEN, letterSpacing: 0.5, marginBottom: 4, textTransform: "uppercase" },
+  bubbleOperator: { borderColor: T.successA(0.30), backgroundColor: T.successA(0.05) },
+  operatorLabel:  { fontSize: 9, ...T.mono, color: T.success, letterSpacing: 0.5, marginBottom: 4, textTransform: "uppercase" },
   bubbleText:     { fontSize: 13, color: "rgba(255,255,255,0.8)", lineHeight: 19 },
   bubbleTag:      { flexDirection: "row", alignItems: "center", gap: 4, marginTop: 8, paddingTop: 6, borderTopWidth: 1, borderTopColor: BORDER },
-  bubbleTagText:  { fontSize: 9, fontFamily: "JetBrainsMono-Regular", color: "rgba(255,255,255,0.3)", letterSpacing: 0.3 },
+  bubbleTagText:  { fontSize: 9, ...T.mono, color: "rgba(255,255,255,0.3)", letterSpacing: 0.3 },
   typingDots:     { fontSize: 18, color: CYAN, letterSpacing: 3 },
 
   promptChips:    { paddingHorizontal: 16, paddingVertical: 8, gap: 8 },
   promptChip:     { paddingHorizontal: 12, paddingVertical: 6, borderRadius: 16, borderWidth: 1, borderColor: BORDER, backgroundColor: GLASS },
-  promptChipText: { fontSize: 11, fontFamily: "JetBrainsMono-Regular", color: "rgba(255,255,255,0.5)" },
+  promptChipText: { fontSize: 11, ...T.mono, color: "rgba(255,255,255,0.5)" },
 
   inputBar:       { flexDirection: "row", gap: 10, paddingHorizontal: 16, paddingVertical: 12, borderTopWidth: 1, borderTopColor: BORDER },
-  chatInput:      { flex: 1, backgroundColor: GLASS, borderWidth: 1, borderColor: BORDER, borderRadius: 12, paddingHorizontal: 14, paddingVertical: 10, fontSize: 13, color: "#FFF", fontFamily: "JetBrainsMono-Regular", maxHeight: 80 },
+  chatInput:      { flex: 1, backgroundColor: GLASS, borderWidth: 1, borderColor: BORDER, borderRadius: 12, paddingHorizontal: 14, paddingVertical: 10, fontSize: 13, color: T.ink, ...T.mono, maxHeight: 80 },
   sendBtn:        { alignSelf: "flex-end" },
   sendBtnGrad:    { width: 42, height: 42, borderRadius: 12, alignItems: "center", justifyContent: "center" },
 });
