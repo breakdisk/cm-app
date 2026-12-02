@@ -1,4 +1,4 @@
-import { parsePrompt, readWeightKg } from '../parsePrompt';
+import { classifyIntent, parsePrompt, readWeightKg } from '../parsePrompt';
 import { describeParcel, parcelKind, parcelPrefill, stillNeeded, PARCEL_MAX_KG } from '../parcelIntent';
 import { quoteProblem } from '../quoteError';
 
@@ -16,6 +16,10 @@ describe('the field sentence: "I want to send parcel 1 kg going to Dubai from Ab
     expect(p.items).toEqual([{ name: 'parcel', qty: 1 }]);
   });
 
+  test('offline, it reads as a booking, so the parcel steps show before the server answers', () => {
+    expect(classifyIntent(sentence, false)).toBe('book');
+  });
+
   test('it is a parcel, so it goes to the parcel booking', () => {
     expect(parcelKind(sentence, p.items.map((i) => i.name), p.weightKg)).toBe('parcel');
   });
@@ -25,6 +29,19 @@ describe('the field sentence: "I want to send parcel 1 kg going to Dubai from Ab
     expect(prefill).toEqual({ kind: 'parcel', from_city: 'Abudhabi', to_city: 'Dubai', weight_kg: 1 });
     expect(describeParcel(prefill)).toBe('Parcel · 1 kg · Abudhabi → Dubai');
     expect(stillNeeded(prefill)).toEqual(['pickup street', 'drop-off street', 'who receives it']);
+  });
+});
+
+describe('noise before the request phrase', () => {
+  test('a stray keystroke does not turn the request into the destination', () => {
+    const p = parsePrompt('GI want to send parcel 1 kg going to Dubai from Abudhabi');
+    expect(p.to).toBe('Dubai');
+    expect(p.from).toBe('Abudhabi');
+    expect(p.weightKg).toBe(1);
+  });
+
+  test('the last "to" is the destination when no origin is given', () => {
+    expect(parsePrompt('pls i want to send a parcel to Dubai').to).toBe('Dubai');
   });
 });
 

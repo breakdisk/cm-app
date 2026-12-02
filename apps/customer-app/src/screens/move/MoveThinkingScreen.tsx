@@ -86,21 +86,24 @@ export function MoveThinkingScreen({ navigation, route }: { navigation: any; rou
   const mode: 'prompt' | 'voice' = route.params?.mode === 'voice' ? 'voice' : 'prompt';
   const hasActiveJob = !!route.params?.hasActiveJob;
   const regex = useMemo(() => parsePrompt(prompt), [prompt]);
+  // Offline, the handoff's home rules come first: a whole home is never
+  // priced as a single load.
+  const offline = useMemo(
+    () => (isHomeMove(prompt) ? 'home_move' : classifyIntent(prompt, hasActiveJob)),
+    [prompt, hasActiveJob],
+  );
 
   const [routed, setRouted] = useState<Routed | null>(null);
   const [ai, setAi] = useState<Classification | null>(null);
   useEffect(() => {
     let live = true;
-    // Offline, the handoff's home rules come first: a whole home is never
-    // priced as a single load.
-    const offline = isHomeMove(prompt) ? 'home_move' : classifyIntent(prompt, hasActiveJob);
     classifyPrompt(prompt, hasActiveJob).then((answer) => {
       if (!live) return;
       setAi(answer);
       setRouted(routePrompt(answer, regex, offline, mode));
     });
     return () => { live = false; };
-  }, [prompt, hasActiveJob, regex, mode]);
+  }, [prompt, hasActiveJob, regex, mode, offline]);
 
   const home = useMemo(() => {
     if (routed?.intent !== 'home_move') return null;
@@ -123,12 +126,13 @@ export function MoveThinkingScreen({ navigation, route }: { navigation: any; rou
   }, [routed, regex]);
 
   // A parcel, documents or a balikbayan box: the parcel booking, not a
-  // vehicle. Decided on-device, so it holds with the AI layer down.
+  // vehicle. Decided on-device, so it holds with the AI layer down, and it
+  // shows while the server is still answering instead of a vehicle plan.
   const parcel = useMemo(() => {
-    if (routed?.intent !== 'book') return null;
+    if ((routed?.intent ?? offline) !== 'book') return null;
     const kind = parcelKind(prompt, parsed.items.map((i) => i.name), parsed.weightKg);
     return kind ? parcelPrefill(kind, parsed) : null;
-  }, [routed, prompt, parsed]);
+  }, [routed, offline, prompt, parsed]);
 
   const steps = useMemo(() => parcel ? [
     { title: 'Read your message', meta: describeParcel(parcel) },

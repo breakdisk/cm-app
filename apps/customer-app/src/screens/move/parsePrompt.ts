@@ -99,9 +99,11 @@ export function parsePrompt(input: string): ParsedMove {
   let from = '';
   let to = '';
   const fromTo = text.match(/\bfrom\s+(.+?)\s+to\s+(.+)$/i);
-  // "… going to Dubai from Abu Dhabi": the destination named first.
-  const toFrom = text.match(/\s+to\s+(.+?)\s+from\s+(.+)$/i);
-  const toOnly = text.match(/\s+to\s+(.+)$/i);
+  // "… going to Dubai from Abu Dhabi": the destination named first. The
+  // destination is after the LAST "to", so a request phrase the verb strip
+  // missed ("pls i want to send …", a stray keystroke) never becomes it.
+  const toFrom = text.match(/\s+to\s+((?:(?!\s+to\s).)+?)\s+from\s+(.+)$/i);
+  const toOnly = text.match(/\s+to\s+((?:(?!\s+to\s).)+)$/i);
   if (fromTo && fromTo.index !== undefined) {
     from = tidy(fromTo[1]);
     to = tidy(fromTo[2]);

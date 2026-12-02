@@ -21,10 +21,12 @@ import { Ambient, IconButton, Label, PrimaryButton } from './ui';
 
 /** The courier's everyday jobs, one tap from Home. Each opens the parcel
  *  booking (courier, rate card), never the vehicle planner. */
-const SEND_TILES: { kind: ParcelKind; icon: React.ComponentProps<typeof Ionicons>['name']; meta: string }[] = [
-  { kind: 'parcel',     icon: 'cube-outline',          meta: 'Boxes and packages' },
-  { kind: 'document',   icon: 'document-text-outline', meta: 'Envelopes and papers' },
-  { kind: 'balikbayan', icon: 'archive-outline',       meta: 'Sea or air to the Philippines' },
+// One word per title: a third of a 360dp phone at large text has no room
+// for two, and a long word shrinks to fit rather than breaking mid-word.
+const SEND_TILES: { kind: ParcelKind; icon: React.ComponentProps<typeof Ionicons>['name']; title: string; meta: string }[] = [
+  { kind: 'parcel',     icon: 'cube-outline',          title: 'Parcel',     meta: 'Boxes and packages' },
+  { kind: 'document',   icon: 'document-text-outline', title: 'Documents',  meta: 'Envelopes and papers' },
+  { kind: 'balikbayan', icon: 'archive-outline',       title: 'Balikbayan', meta: 'Box by sea or air to the Philippines' },
 ];
 
 const SUGGESTIONS = [
@@ -130,7 +132,7 @@ export function MoveHomeScreen({ navigation }: { navigation: any }) {
               style={({ pressed }) => [s.sendTile, pressed && { transform: [{ scale: 0.97 }] }]}
             >
               <View style={s.sendIcon}><Ionicons name={t.icon} size={19} color={M.accent} /></View>
-              <Text style={s.sendTitle}>{KIND_LABEL[t.kind]}</Text>
+              <Text style={s.sendTitle} numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.7}>{t.title}</Text>
               <Text style={s.sendMeta}>{t.meta}</Text>
             </Pressable>
           ))}
@@ -216,7 +218,7 @@ const s = StyleSheet.create({
   chip:           { paddingHorizontal: 14, paddingVertical: 11, borderRadius: 999, backgroundColor: 'rgba(255,255,255,0.04)', borderWidth: 1, borderColor: M.hairline },
   chipText:       { fontSize: 13, color: 'rgba(242,246,250,0.75)' },
   sendRow:        { flexDirection: 'row', gap: 8 },
-  sendTile:       { flex: 1, minHeight: 112, padding: 12, borderRadius: 18, backgroundColor: 'rgba(255,255,255,0.04)', borderWidth: 1, borderColor: M.hairlineStrong },
+  sendTile:       { flex: 1, minHeight: 112, padding: 10, borderRadius: 18, backgroundColor: 'rgba(255,255,255,0.04)', borderWidth: 1, borderColor: M.hairlineStrong },
   sendIcon:       { width: 34, height: 34, borderRadius: 11, alignItems: 'center', justifyContent: 'center', backgroundColor: M.accentTint, borderWidth: 1, borderColor: M.accentBorder, marginBottom: 10 },
   sendTitle:      { fontSize: 14, lineHeight: 18, color: M.ink },
   sendMeta:       { fontSize: 11, lineHeight: 15, color: M.faint, marginTop: 3 },
