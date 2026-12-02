@@ -14,7 +14,8 @@ import { ACTIVE_STATUSES } from './MoveHomeScreen';
 import { HEADING_LIGHT, M } from './theme';
 import { Ambient, PrimaryButton } from './ui';
 import {
-  addVoiceListener, mergeTranscript, requestVoicePermission, startListening, stopListening, voiceErrorMessage,
+  addVoiceListener, EMPTY_TRANSCRIPT, foldResult, isPause, requestVoicePermission, settle, shouldResume,
+  startListening, stopListening, transcriptText, VOICE_MAX_MS, voiceErrorMessage, type Transcript,
 } from './voice';
 
 const BARS = [0, 1, 2, 3, 4, 5, 6];
@@ -22,9 +23,26 @@ const BARS = [0, 1, 2, 3, 4, 5, 6];
 export function MoveVoiceScreen({ navigation }: { navigation: any }) {
   const insets = useSafeAreaInsets();
   const { list } = useShipments();
-  const [heard, setHeard] = useState('');
+  const [said, setSaid] = useState<Transcript>(EMPTY_TRANSCRIPT);
+  const heard = transcriptText(said);
   const [listening, setListening] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // One go at the mic can span several recogniser sessions: it stops itself
+  // at a pause on older Android, and is started again until the customer
+  // stops it or the minute is up.
+  const startedAt = useRef(0);
+  const userStopped = useRef(false);
+  const failed = useRef(false);
+  const [secondsLeft, setSecondsLeft] = useState(VOICE_MAX_MS / 1000);
+
+  /** A fresh go at the mic: the minute restarts, what was heard is kept. */
+  function begin() {
+    startedAt.current = Date.now();
+    userStopped.current = false;
+    failed.current = false;
+    setSecondsLeft(VOICE_MAX_MS / 1000);
+    startListening();
+  }
 
   const active = list.find((s) => ACTIVE_STATUSES.includes(s.status));
   const bars = useRef(BARS.map(() => new Animated.Value(0.35))).current;
@@ -32,9 +50,20 @@ export function MoveVoiceScreen({ navigation }: { navigation: any }) {
   useEffect(() => {
     const subs = [
       addVoiceListener('start', () => { setListening(true); setError(null); }),
-      addVoiceListener('end', () => setListening(false)),
-      addVoiceListener('result', (e) => setHeard((prev) => mergeTranscript(prev, e?.results?.[0]?.transcript))),
+      addVoiceListener('end', () => {
+        setSaid(settle);
+        if (shouldResume({ userStopped: userStopped.current, failed: failed.current, elapsedMs: Date.now() - startedAt.current })) {
+          startListening();
+          return;
+        }
+        setListening(false);
+      }),
+      addVoiceListener('result', (e) => setSaid((prev) => foldResult(prev, e?.results?.[0]?.transcript, !!e?.isFinal))),
       addVoiceListener('error', (e) => {
+        // A pause — before the first word or between phrases — is not a
+        // failure: the 'end' that follows listens again.
+        if (isPause(e?.error) && !userStopped.current) return;
+        failed.current = true;
         const message = voiceErrorMessage(e?.error, e?.message);
         if (message) setError(message);
         setListening(false);
@@ -50,7 +79,7 @@ export function MoveVoiceScreen({ navigation }: { navigation: any }) {
     let cancelled = false;
     requestVoicePermission().then((granted) => {
       if (cancelled) return;
-      if (granted) startListening();
+      if (granted) begin();
       else setError(voiceErrorMessage('not-allowed'));
     });
     return () => { cancelled = true; };
@@ -81,14 +110,26 @@ export function MoveVoiceScreen({ navigation }: { navigation: any }) {
     return () => loops.forEach((loop) => loop.stop());
   }, [listening, bars]);
 
+  // The minute: counted down on screen, and the recording stops at zero.
+  useEffect(() => {
+    if (!listening) return;
+    const t = setInterval(() => {
+      const left = Math.max(0, Math.ceil((VOICE_MAX_MS - (Date.now() - startedAt.current)) / 1000));
+      setSecondsLeft(left);
+      if (left === 0) { userStopped.current = true; stopListening(); }
+    }, 500);
+    return () => clearInterval(t);
+  }, [listening]);
+
   const toggle = useCallback(() => {
-    if (listening) stopListening();
-    else { setError(null); startListening(); }
+    if (listening) { userStopped.current = true; stopListening(); }
+    else { setError(null); begin(); }
   }, [listening]);
 
   const planIt = useCallback(() => {
     const text = heard.trim();
     if (!text) return;
+    userStopped.current = true;
     stopListening();
     navigation.replace('MoveThinking', { prompt: text, mode: 'voice', hasActiveJob: !!active });
   }, [heard, active, navigation]);
@@ -99,7 +140,7 @@ export function MoveVoiceScreen({ navigation }: { navigation: any }) {
 
       <View style={[s.top, { paddingTop: insets.top + 10 }]}>
         <Pressable
-          onPress={() => { stopListening(); navigation.goBack(); }}
+          onPress={() => { userStopped.current = true; stopListening(); navigation.goBack(); }}
           hitSlop={8}
           accessibilityRole="button"
           accessibilityLabel="Close"
@@ -128,7 +169,7 @@ export function MoveVoiceScreen({ navigation }: { navigation: any }) {
           {heard ? `“${heard}”` : 'Say what needs moving'}
         </Text>
         <Text style={s.state}>
-          {listening ? 'Listening · tap to stop' : error ? 'Stopped' : 'Tap to speak'}
+          {listening ? `Listening · ${secondsLeft}s left · tap to stop` : error ? 'Stopped' : heard ? 'Tap to add more' : 'Tap to speak'}
         </Text>
         {!!error && <Text style={s.error}>{error}</Text>}
       </Pressable>
