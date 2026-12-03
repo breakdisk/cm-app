@@ -142,6 +142,9 @@ export default function TableOrderPage() {
   const [menuLoading, setMenuLoading] = useState(false);
 
   const [basket, setBasket] = useState<Basket | null>(null);
+  // The polling effect reads the basket without re-subscribing to it.
+  const basketRef = useRef<Basket | null>(null);
+  basketRef.current = basket;
   const [busyItem, setBusyItem] = useState<string | null>(null);
   const [placing, setPlacing] = useState(false);
   const [payHow, setPayHow] = useState<PayHow>("cod");
@@ -288,7 +291,10 @@ export default function TableOrderPage() {
             .filter((o) => !known.has(o.order_id))
             .map((o) => ({ order_id: o.order_id, placed_at: o.placed_at, track: null }));
           commitOrders([...entriesRef.current, ...added]);
-          if (entriesRef.current.length > 0) setView("tracking");
+          // Never pull a diner off a menu they are filling in.
+          if (entriesRef.current.length > 0 && (basketRef.current?.lines.length ?? 0) === 0) {
+            setView("tracking");
+          }
         }
       } catch (e) {
         if (cancelled) return;
@@ -545,7 +551,7 @@ export default function TableOrderPage() {
               <h2 className="font-heading text-lg font-semibold text-white">
                 {i === 0 ? "Order sent to the kitchen" : "Earlier order"}
               </h2>
-              {!t ? (
+              {!t || kitchen.length === 0 ? (
                 <p className="text-sm text-white/40">Checking with the kitchen…</p>
               ) : (
                 <ul className="space-y-2">
@@ -562,7 +568,7 @@ export default function TableOrderPage() {
               {t && t.payment_method === "cod" && (
                 <div className="space-y-1 border-t border-white/10 pt-3">
                   <p className="text-lg font-semibold text-white">
-                    Pay staff {money(billCents(t))}
+                    {billCents(t) > 0 ? `Pay staff ${money(billCents(t))}` : "Nothing to pay"}
                   </p>
                   {notes.map((n, j) => (
                     <p key={j} className="break-words text-xs text-white/50">
@@ -577,7 +583,6 @@ export default function TableOrderPage() {
 
         <button
           onClick={() => {
-            setBasket(null);
             setError(null);
             setView("menu");
           }}

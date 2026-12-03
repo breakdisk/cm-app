@@ -81,10 +81,10 @@ export function kitchenLine(k: KitchenView, fmtTime: (iso: string) => string): s
   switch (k.status) {
     case "waiting":
       return `Waiting for ${name} to accept`;
-    case "preparing":
-      return k.expected_ready_at
-        ? `${name} is preparing it · ready about ${fmtTime(k.expected_ready_at)}`
-        : `${name} is preparing it`;
+    case "preparing": {
+      const at = k.expected_ready_at ? fmtTime(k.expected_ready_at) : "";
+      return at ? `${name} is preparing it · ready about ${at}` : `${name} is preparing it`;
+    }
     case "ready":
       return `Ready at ${name}`;
     case "collected":
