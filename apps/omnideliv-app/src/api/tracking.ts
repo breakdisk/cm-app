@@ -95,7 +95,11 @@ export interface TrackResponse {
 }
 
 export function trackOrder(orderId: string): Promise<TrackResponse> {
-  return apiFetch<TrackResponse>(`/v1/omnideliv/orders/${orderId}/track`);
+  // An older server omits `kitchen`; normalise once so no screen ever sees undefined.
+  return apiFetch<TrackResponse>(`/v1/omnideliv/orders/${orderId}/track`).then((r) => ({
+    ...r,
+    kitchen: r.kitchen ?? [],
+  }));
 }
 
 /**

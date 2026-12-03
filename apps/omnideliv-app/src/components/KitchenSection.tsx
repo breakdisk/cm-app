@@ -21,6 +21,9 @@ const fmtTime = (iso: string) =>
 export function KitchenSection({ kitchen }: { kitchen: KitchenView[] }) {
   return (
     <View style={{ gap: 10 }}>
+      <Text style={{ color: theme.faint, fontSize: 12, fontWeight: "700", letterSpacing: 0.5 }}>
+        Kitchen
+      </Text>
       {kitchen.map((k, i) => (
         <View key={i} style={{ flexDirection: "row", gap: 10 }}>
           <View

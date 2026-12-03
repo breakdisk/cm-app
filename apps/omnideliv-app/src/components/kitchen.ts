@@ -12,10 +12,10 @@ export function kitchenLine(k: KitchenView, fmtTime: (iso: string) => string): s
   switch (k.status) {
     case "waiting":
       return `Waiting for ${name} to accept`;
-    case "preparing":
-      return k.expected_ready_at
-        ? `${name} is preparing it · ready about ${fmtTime(k.expected_ready_at)}`
-        : `${name} is preparing it`;
+    case "preparing": {
+      const at = k.expected_ready_at ? fmtTime(k.expected_ready_at) : "";
+      return at ? `${name} is preparing it · ready about ${at}` : `${name} is preparing it`;
+    }
     case "ready":
       return `Ready at ${name}`;
     case "collected":
@@ -44,8 +44,11 @@ export function showKitchen(status: OrderStatus, kitchen: KitchenView[]): boolea
  * thing being waited on. Null leaves the screen's own line in place.
  */
 export function headlineSub(status: OrderStatus, kitchen: KitchenView[]): string | null {
-  if (kitchen.length !== 1) return null;
   if (status !== "placed" && status !== "awaiting_courier") return null;
+  if (kitchen.length > 0 && kitchen.every((k) => k.status === "refused" || k.status === "problem")) {
+    return "The restaurant couldn't take your order. We'll be in touch.";
+  }
+  if (kitchen.length !== 1) return null;
   switch (kitchen[0].status) {
     case "waiting":
       return "Waiting for the restaurant to accept";

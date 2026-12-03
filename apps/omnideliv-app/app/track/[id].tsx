@@ -211,7 +211,7 @@ export default function Track() {
           <Text style={{ color: theme.faint, fontSize: 12 }}>{error}</Text>
         )}
 
-        {showKitchen(order.status, order.kitchen) && <KitchenSection kitchen={order.kitchen} />}
+        {!awaitingPayment && showKitchen(order.status, order.kitchen) && <KitchenSection kitchen={order.kitchen} />}
 
         <View style={{ gap: 10 }}>
           {order.timeline.map((e, i) => (

@@ -94,7 +94,28 @@ describe("headlineSub", () => {
   });
 
   it("has nothing to say for statuses it does not narrate", () => {
-    expect(headlineSub("placed", [stall("refused")])).toBeNull();
+    expect(headlineSub("placed", [stall("collected")])).toBeNull();
     expect(headlineSub("placed", [])).toBeNull();
+  });
+});
+
+describe("headlineSub when the restaurants refused", () => {
+  const msg = "The restaurant couldn't take your order. We'll be in touch.";
+  it("says so for one refused stall", () => {
+    expect(headlineSub("placed", [stall("refused")])).toBe(msg);
+  });
+  it("says so when every stall refused or had a problem", () => {
+    expect(headlineSub("awaiting_courier", [stall("refused"), stall("problem")])).toBe(msg);
+    expect(headlineSub("placed", [stall("refused"), stall("refused")])).toBe(msg);
+  });
+  it("stays null for a refused stall alongside a preparing one", () => {
+    expect(headlineSub("placed", [stall("refused"), stall("preparing")])).toBeNull();
+  });
+});
+
+describe("kitchenLine with an empty formatted time", () => {
+  it("drops the ready-about suffix", () => {
+    const k = stall("preparing", { expected_ready_at: "garbage" });
+    expect(kitchenLine(k, () => "")).toBe("Jollibee is preparing it");
   });
 });
