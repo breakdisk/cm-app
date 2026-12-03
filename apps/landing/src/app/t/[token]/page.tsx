@@ -23,7 +23,7 @@
  * credential for a table someone is currently sitting at, and it should die
  * with the tab rather than linger on a phone that has left the building.
  */
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useParams } from "next/navigation";
 import {
   AlertCircle,
@@ -37,6 +37,35 @@ import {
 
 import { API_BASE } from "@/lib/api-base";
 import { MenuList, money, type MenuItem } from "@/components/menu-list";
+import {
+  SESSION_ENDED_COPY,
+  billCents,
+  billNotes,
+  isFinished,
+  kitchenLine,
+  type OrderListItem,
+  type TableTrack,
+} from "@/lib/table-tracking";
+
+/** Thrown by `call()` on a session-ended 401; the tracking loop keys off it. */
+const SESSION_ENDED_ERROR = "This table session has ended. Scan the code again.";
+const POLL_MS = 10_000;
+const MAX_BACKOFF_MS = 30_000;
+
+/** One order this table session has placed, with its latest known kitchen state. */
+interface TrackedOrder {
+  order_id: string;
+  placed_at: string;
+  /** Null until the first `track` response lands. */
+  track: TableTrack | null;
+}
+
+const fmtTime = (iso: string) => {
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime())
+    ? ""
+    : d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+};
 
 interface VendorBrief {
   vendor_id: string;
@@ -116,8 +145,29 @@ export default function TableOrderPage() {
   const [busyItem, setBusyItem] = useState<string | null>(null);
   const [placing, setPlacing] = useState(false);
   const [payHow, setPayHow] = useState<PayHow>("cod");
-  const [placed, setPlaced] = useState<PlacedOrder | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  // Tracking. `entriesRef` mirrors `orders` so the polling loop reads current
+  // data without being re-created on every update.
+  const [orders, setOrders] = useState<TrackedOrder[]>([]);
+  const entriesRef = useRef<TrackedOrder[]>([]);
+  const listedRef = useRef(false);
+  const stoppedRef = useRef(false);
+  const failuresRef = useRef(0);
+  const [view, setView] = useState<"menu" | "tracking">("menu");
+  const [booting, setBooting] = useState(true);
+  const [stopped, setStopped] = useState(false);
+  const [reconnecting, setReconnecting] = useState(false);
+  /** Bumped to restart the polling loop immediately (a new order was placed). */
+  const [kick, setKick] = useState(0);
+
+  const commitOrders = useCallback((next: TrackedOrder[]) => {
+    const sorted = [...next].sort(
+      (a, b) => Date.parse(b.placed_at) - Date.parse(a.placed_at),
+    );
+    entriesRef.current = sorted;
+    setOrders(sorted);
+  }, []);
 
   const storageKey = `omnideliv.table.${token}`;
 
@@ -137,7 +187,7 @@ export default function TableOrderPage() {
         // The session row is the record, not the JWT — an ended or expired
         // session stops ordering even while the token still verifies.
         sessionStorage.removeItem(storageKey);
-        throw new Error("This table session has ended. Scan the code again.");
+        throw new Error(SESSION_ENDED_ERROR);
       }
       if (!res.ok) {
         throw new Error((await res.text().catch(() => "")) || "Something went wrong.");
@@ -213,6 +263,103 @@ export default function TableOrderPage() {
       cancelled = true;
     };
   }, [token, storageKey]);
+
+  // --- 1b. Tracking loop --------------------------------------------------
+  // The server is the source of truth: list this session's orders once (this is
+  // what makes a refresh land back on the tracking view), then poll `track` for
+  // every order that is not finished. A table order's own status stays "placed"
+  // forever, so "finished" comes only from the stall statuses.
+  useEffect(() => {
+    if (!session || stoppedRef.current) return;
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+
+    const run = async () => {
+      let sessionEnded = false;
+      let failed = false;
+
+      try {
+        if (!listedRef.current) {
+          const list = await call<OrderListItem[]>("/v1/omnideliv/orders");
+          if (cancelled) return;
+          listedRef.current = true;
+          const known = new Set(entriesRef.current.map((e) => e.order_id));
+          const added = list
+            .filter((o) => !known.has(o.order_id))
+            .map((o) => ({ order_id: o.order_id, placed_at: o.placed_at, track: null }));
+          commitOrders([...entriesRef.current, ...added]);
+          if (entriesRef.current.length > 0) setView("tracking");
+        }
+      } catch (e) {
+        if (cancelled) return;
+        if (e instanceof Error && e.message === SESSION_ENDED_ERROR) sessionEnded = true;
+        else failed = true;
+      }
+      if (cancelled) return;
+      setBooting(false);
+
+      if (listedRef.current) {
+        const pending = entriesRef.current.filter(
+          (e) => !e.track || !isFinished(e.track.kitchen ?? []),
+        );
+        const results = await Promise.allSettled(
+          pending.map((e) =>
+            call<TableTrack>(`/v1/omnideliv/orders/${e.order_id}/track`),
+          ),
+        );
+        if (cancelled) return;
+        const fresh = new Map<string, TableTrack>();
+        results.forEach((r, i) => {
+          if (r.status === "fulfilled") {
+            fresh.set(pending[i].order_id, { ...r.value, kitchen: r.value.kitchen ?? [] });
+          } else if (
+            r.reason instanceof Error &&
+            r.reason.message === SESSION_ENDED_ERROR
+          ) {
+            sessionEnded = true;
+          } else {
+            failed = true;
+          }
+        });
+        if (fresh.size > 0) {
+          commitOrders(
+            entriesRef.current.map((e) =>
+              fresh.has(e.order_id) ? { ...e, track: fresh.get(e.order_id)! } : e,
+            ),
+          );
+        }
+      }
+
+      if (sessionEnded) {
+        // Keep the last state on screen; do not poll a dead session.
+        stoppedRef.current = true;
+        setStopped(true);
+        setReconnecting(false);
+        return;
+      }
+
+      let delay = POLL_MS;
+      if (failed) {
+        failuresRef.current += 1;
+        delay = Math.min(POLL_MS * failuresRef.current, MAX_BACKOFF_MS);
+        setReconnecting(true);
+      } else {
+        failuresRef.current = 0;
+        setReconnecting(false);
+      }
+
+      const stillPending =
+        !listedRef.current ||
+        entriesRef.current.some((e) => !e.track || !isFinished(e.track.kitchen));
+      if (stillPending) timer = setTimeout(run, delay);
+    };
+
+    void run();
+    return () => {
+      cancelled = true;
+      if (timer) clearTimeout(timer);
+    };
+  }, [session, call, kick, commitOrders]);
 
   // --- 2. Menu for the selected vendor ------------------------------------
   useEffect(() => {
@@ -304,8 +451,15 @@ export default function TableOrderPage() {
         return;
       }
 
-      setPlaced(order);
       setBasket(null);
+      if (!entriesRef.current.some((e) => e.order_id === order.order_id)) {
+        commitOrders([
+          ...entriesRef.current,
+          { order_id: order.order_id, placed_at: new Date().toISOString(), track: null },
+        ]);
+      }
+      setView("tracking");
+      setKick((k) => k + 1); // poll the new order now, not in 10 s
     } catch (e) {
       setError(e instanceof Error ? e.message : "Could not place the order");
     } finally {
@@ -339,25 +493,98 @@ export default function TableOrderPage() {
     );
   }
 
-  if (placed) {
+  if (booting) {
+    // Don't flash the menu at a diner who is about to be returned to their orders.
     return (
       <Shell>
-        <div className="flex flex-col items-center gap-4 py-20 text-center">
-          <CheckCircle2 className="h-12 w-12 text-emerald-400" />
-          <h1 className="font-heading text-2xl font-semibold text-white">
-            Order sent to the kitchen
-          </h1>
-          <p className="text-sm text-white/50">
-            {session.venue_name} · {session.table_label}
-          </p>
-          <p className="text-lg font-semibold text-white">
-            {money(placed.grand_total_cents)}
-          </p>
-          <p className="max-w-sm text-sm text-white/40">
-            Pay staff at the table when your food arrives. They can see this
-            order now.
-          </p>
+        <div className="flex justify-center py-24">
+          <Loader2 className="h-7 w-7 animate-spin text-cyan-400" />
         </div>
+      </Shell>
+    );
+  }
+
+  if (view === "tracking" && orders.length > 0) {
+    return (
+      <Shell>
+        <header className="flex items-center gap-3 border-b border-white/10 pb-4">
+          <span className="rounded-xl border border-white/10 bg-white/5 p-2.5 text-emerald-400">
+            <CheckCircle2 className="h-5 w-5" />
+          </span>
+          <div className="min-w-0">
+            <h1 className="truncate font-heading text-xl font-semibold text-white">
+              {session.venue_name}
+            </h1>
+            <p className="text-sm text-white/50">Table {session.table_label}</p>
+          </div>
+        </header>
+
+        {stopped && (
+          <p
+            role="status"
+            className="rounded-lg border border-amber-400/30 bg-amber-400/10 px-3 py-2 text-sm text-amber-300"
+          >
+            {SESSION_ENDED_COPY}
+          </p>
+        )}
+        {reconnecting && !stopped && (
+          <p role="status" className="text-xs text-white/40">
+            Reconnecting…
+          </p>
+        )}
+
+        {orders.map((o, i) => {
+          const t = o.track;
+          const kitchen = t?.kitchen ?? [];
+          const notes = t ? billNotes(t) : [];
+          return (
+            <section
+              key={o.order_id}
+              className="space-y-3 rounded-2xl border border-white/10 bg-white/5 p-4"
+            >
+              <h2 className="font-heading text-lg font-semibold text-white">
+                {i === 0 ? "Order sent to the kitchen" : "Earlier order"}
+              </h2>
+              {!t ? (
+                <p className="text-sm text-white/40">Checking with the kitchen…</p>
+              ) : (
+                <ul className="space-y-2">
+                  {kitchen.map((k, j) => (
+                    <li
+                      key={j}
+                      className="break-words text-sm text-white/80"
+                    >
+                      {kitchenLine(k, fmtTime)}
+                    </li>
+                  ))}
+                </ul>
+              )}
+              {t && t.payment_method === "cod" && (
+                <div className="space-y-1 border-t border-white/10 pt-3">
+                  <p className="text-lg font-semibold text-white">
+                    Pay staff {money(billCents(t))}
+                  </p>
+                  {notes.map((n, j) => (
+                    <p key={j} className="break-words text-xs text-white/50">
+                      {n}
+                    </p>
+                  ))}
+                </div>
+              )}
+            </section>
+          );
+        })}
+
+        <button
+          onClick={() => {
+            setBasket(null);
+            setError(null);
+            setView("menu");
+          }}
+          className="w-full rounded-xl border border-cyan-400/40 bg-cyan-400/10 py-3 font-semibold text-cyan-300 transition active:scale-[0.99]"
+        >
+          Order more
+        </button>
       </Shell>
     );
   }
@@ -376,6 +603,14 @@ export default function TableOrderPage() {
           </h1>
           <p className="text-sm text-white/50">Table {session.table_label}</p>
         </div>
+        {orders.length > 0 && (
+          <button
+            onClick={() => setView("tracking")}
+            className="ml-auto shrink-0 rounded-full border border-white/10 bg-white/5 px-3 py-1.5 text-xs text-white/70"
+          >
+            Your orders
+          </button>
+        )}
       </header>
 
       {session.vendors.length === 0 ? (
