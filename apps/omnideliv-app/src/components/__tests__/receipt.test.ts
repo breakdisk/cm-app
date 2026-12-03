@@ -64,3 +64,31 @@ describe("settlementLine", () => {
     expect(l.owed).toBe(false);
   });
 });
+
+/**
+ * Every restaurant refused: nothing is coming to the door, so nobody should be
+ * told to find cash for it.
+ */
+describe("settlementLine when every restaurant refused", () => {
+  it("does not ask for cash", () => {
+    const l = settlementLine({
+      cod_amount_cents: 4200,
+      payment_status: "pending",
+      settled: false,
+      refused: true,
+    });
+    expect(l.owed).toBe(false);
+    expect(l.text).not.toContain("cash ready");
+    expect(l.text).toBe("Nothing to pay. The restaurant couldn't take your order.");
+  });
+
+  it("still asks for cash when only some restaurants refused", () => {
+    const l = settlementLine({
+      cod_amount_cents: 4200,
+      payment_status: "pending",
+      settled: false,
+      refused: false,
+    });
+    expect(l.owed).toBe(true);
+  });
+});

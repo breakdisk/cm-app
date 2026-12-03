@@ -12,18 +12,26 @@ import { Pressable, Text, View } from "react-native";
 import { router } from "expo-router";
 
 import { listMyOrders, type OrderListItem } from "@/api/orders";
-import { cashDue, monthToDate, peso } from "@/money";
+import { trackOrder } from "@/api/tracking";
+import { kitchenRefused } from "@/components/kitchen";
+import { findCashDue, monthToDate, peso } from "@/money";
 import { theme } from "@/theme";
 
 export function MoneyPanel() {
   const [orders, setOrders] = useState<OrderListItem[] | null>(null);
+  const [due, setDue] = useState<OrderListItem | null>(null);
 
   const load = useCallback(async () => {
     try {
-      setOrders(await listMyOrders());
+      const list = await listMyOrders();
+      // An order every restaurant refused stays `placed` on the server, but
+      // nothing is coming and no cash is owed for it.
+      setDue(await findCashDue(list, async (id) => kitchenRefused((await trackOrder(id)).kitchen)));
+      setOrders(list);
     } catch {
       // Silent. This panel is context on a screen whose job is taking an
       // order; a failed rollup must not put an error in front of that.
+      setDue(null);
       setOrders([]);
     }
   }, []);
@@ -34,7 +42,6 @@ export function MoneyPanel() {
 
   if (orders === null) return null;
 
-  const due = cashDue(orders);
   const month = monthToDate(orders);
 
   // Nothing owed and nothing spent yet — say nothing rather than showing a

@@ -30,6 +30,8 @@ export interface ReceiptProps {
   payment_status: PaymentStatus;
   /** Cash is only still owed while the order is in flight. */
   settled: boolean;
+  /** Every restaurant refused, so nothing is coming to the door. */
+  refused?: boolean;
 }
 
 /**
@@ -41,6 +43,7 @@ export function settlementLine(p: {
   cod_amount_cents: number;
   payment_status: PaymentStatus;
   settled: boolean;
+  refused?: boolean;
 }): { text: string; owed: boolean } {
   if (p.cod_amount_cents === 0) {
     // Fully prepaid. `captured` is money actually taken; `authorized` is a hold
@@ -52,6 +55,10 @@ export function settlementLine(p: {
     return { text: "Nothing to pay at the door", owed: false };
   }
   if (p.settled) return { text: "Paid in cash on delivery", owed: false };
+  // No food is coming, so no courier is coming to collect cash for it.
+  if (p.refused) {
+    return { text: "Nothing to pay. The restaurant couldn't take your order.", owed: false };
+  }
   return {
     text: `Please have ${peso(p.cod_amount_cents)} in cash ready.`,
     owed: true,

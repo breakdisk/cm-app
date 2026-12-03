@@ -1,4 +1,4 @@
-import { headlineSub, kitchenLine, showKitchen } from "../kitchen";
+import { headlineSub, kitchenLine, kitchenRefused, showKitchen } from "../kitchen";
 import type { KitchenStatus, KitchenView } from "@/api/tracking";
 
 const fmt = () => "12:20";
@@ -117,5 +117,18 @@ describe("kitchenLine with an empty formatted time", () => {
   it("drops the ready-about suffix", () => {
     const k = stall("preparing", { expected_ready_at: "garbage" });
     expect(kitchenLine(k, () => "")).toBe("Jollibee is preparing it");
+  });
+});
+
+describe("kitchenRefused", () => {
+  it("is true only when every stall refused or had a problem", () => {
+    expect(kitchenRefused([stall("refused")])).toBe(true);
+    expect(kitchenRefused([stall("refused"), stall("problem")])).toBe(true);
+    expect(kitchenRefused([stall("refused"), stall("preparing")])).toBe(false);
+    expect(kitchenRefused([stall("waiting")])).toBe(false);
+  });
+
+  it("is false with no kitchen at all (an older server)", () => {
+    expect(kitchenRefused([])).toBe(false);
   });
 });

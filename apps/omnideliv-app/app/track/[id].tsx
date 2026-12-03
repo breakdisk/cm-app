@@ -17,7 +17,8 @@ import { useLocalSearchParams } from "expo-router";
 import { openHostedCheckout } from "@/api/payment";
 import { trackOrder, pollIntervalMs, type TrackResponse } from "@/api/tracking";
 import { KitchenSection } from "@/components/KitchenSection";
-import { headlineSub, showKitchen } from "@/components/kitchen";
+import { headlineSub, kitchenRefused, showKitchen } from "@/components/kitchen";
+import { eventLabel } from "@/components/timeline";
 import { MapSurface } from "@/components/map/MapSurface";
 import { Receipt } from "@/components/Receipt";
 import { theme } from "@/theme";
@@ -31,18 +32,6 @@ const SAY: Record<TrackResponse["status"], { title: string; sub: string; tone: s
   delivered:        { title: "Delivered",        sub: "Enjoy.",                              tone: theme.green },
   cancelled:        { title: "Cancelled",        sub: "This order was cancelled.",           tone: theme.red },
   failed:           { title: "Order failed",     sub: "Something went wrong with this order. We'll be in touch.", tone: theme.red },
-};
-
-/** Timeline event types are machine names; nobody waiting wants to read them. */
-const EVENT_LABEL: Record<string, string> = {
-  "order.placed":        "Order placed",
-  "courier.claimed":     "Courier accepted",
-  "courier.reoffered":   "Looking again for a courier",
-  "vendor_leg.picked_up": "Picked up",
-  "vendor_leg.failed":   "A shop couldn't fulfil their part",
-  "order.delivered":     "Delivered",
-  "order.cancelled":     "Cancelled",
-  "order.escalated":     "We're looking into a delay",
 };
 
 /** The steps every order passes through, so the list shows what is still to come. */
@@ -102,6 +91,10 @@ export default function Track() {
     order.payment_method === "online" && order.payment_status === "pending" &&
     order.status !== "delivered" && order.status !== "cancelled" &&
     order.status !== "failed";
+
+  // Every restaurant refused. The server leaves the order `placed`, but
+  // nothing is being cooked: no cash to find and no courier steps to come.
+  const refused = kitchenRefused(order.kitchen);
 
   const say = awaitingPayment
     ? {
@@ -205,6 +198,7 @@ export default function Track() {
           cod_amount_cents={order.cod_amount_cents}
           payment_status={order.payment_status}
           settled={order.status === "delivered"}
+          refused={refused}
         />
 
         {error && (
@@ -214,7 +208,10 @@ export default function Track() {
         {!awaitingPayment && showKitchen(order.status, order.kitchen) && <KitchenSection kitchen={order.kitchen} />}
 
         <View style={{ gap: 10 }}>
-          {order.timeline.map((e, i) => (
+          {order.timeline.flatMap((e) => {
+            const label = eventLabel(e.event_type);
+            return label ? [{ ...e, label }] : [];
+          }).map((e, i) => (
             <View key={i} style={{ flexDirection: "row", gap: 10 }}>
               <View
                 style={{
@@ -227,7 +224,7 @@ export default function Track() {
               />
               <View style={{ flex: 1 }}>
                 <Text style={{ color: theme.text, fontSize: 13 }}>
-                  {EVENT_LABEL[e.event_type] ?? e.event_type}
+                  {e.label}
                 </Text>
                 <Text style={{ color: theme.faint, fontSize: 11 }}>
                   {new Date(e.at).toLocaleTimeString()}
@@ -236,7 +233,7 @@ export default function Track() {
             </View>
           ))}
 
-          {order.status !== "cancelled" && order.status !== "failed" &&
+          {order.status !== "cancelled" && order.status !== "failed" && !refused &&
             FUTURE_STEPS.filter((s) => s.key.includes(order.status)).map((s) => (
               <View key={s.label} style={{ flexDirection: "row", gap: 10 }}>
                 <View

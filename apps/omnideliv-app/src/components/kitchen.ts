@@ -29,6 +29,14 @@ export function kitchenLine(k: KitchenView, fmtTime: (iso: string) => string): s
   }
 }
 
+/**
+ * Every restaurant refused or had a problem, so nothing is coming. False with
+ * no kitchen at all: an older server says nothing, and nothing is not a refusal.
+ */
+export function kitchenRefused(kitchen: KitchenView[]): boolean {
+  return kitchen.length > 0 && kitchen.every((k) => k.status === "refused" || k.status === "problem");
+}
+
 /** The kitchen matters while food is being made, and afterwards only to explain a failure. */
 export function showKitchen(status: OrderStatus, kitchen: KitchenView[]): boolean {
   if (kitchen.length === 0) return false;
@@ -45,7 +53,7 @@ export function showKitchen(status: OrderStatus, kitchen: KitchenView[]): boolea
  */
 export function headlineSub(status: OrderStatus, kitchen: KitchenView[]): string | null {
   if (status !== "placed" && status !== "awaiting_courier") return null;
-  if (kitchen.length > 0 && kitchen.every((k) => k.status === "refused" || k.status === "problem")) {
+  if (kitchenRefused(kitchen)) {
     return "The restaurant couldn't take your order. We'll be in touch.";
   }
   if (kitchen.length !== 1) return null;
