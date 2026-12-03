@@ -119,7 +119,7 @@ impl FieldOpsDispatch {
 
     /// A single-purpose token scoped to one tenant.
     ///
-    /// No roles, and exactly one permission. The offer route reads `tenant_id`
+    /// No roles, and exactly two permissions. The offer route reads `tenant_id`
     /// and nothing else, but the assignment-position route is no longer open to
     /// any tenant token: it now admits either the courier the assignment is
     /// addressed to, or a service holding `field-ops:read-position`. OmniDeliv
@@ -137,13 +137,22 @@ impl FieldOpsDispatch {
             "internal".to_string(),
             "omnideliv@service.internal".to_string(),
             Vec::new(),
-            vec!["field-ops:read-position".to_string()],
+            vec![
+                "field-ops:read-position".to_string(),
+                // Withdrawing the open offers of a job every restaurant refused.
+                "field-ops:withdraw-offers".to_string(),
+            ],
             SERVICE_TOKEN_TTL_SECS,
         );
         self.jwt
             .issue_access_token(claims)
             .map_err(|e| anyhow::anyhow!("could not mint a field-ops service token: {e}"))
     }
+}
+
+#[derive(Debug, Deserialize)]
+struct WithdrawResponse {
+    withdrawn: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -227,6 +236,23 @@ impl CourierDispatch for FieldOpsDispatch {
         }
 
         Ok(res.json::<OfferResponse>().await?.assignment_ids)
+    }
+
+    async fn withdraw(&self, tenant_id: Uuid, order_id: Uuid) -> anyhow::Result<u64> {
+        let token = self.mint(tenant_id)?;
+        let res = self
+            .http
+            .post(format!("{}/v1/field-ops/assignments/withdraw", self.base_url))
+            .bearer_auth(token)
+            .json(&serde_json::json!({ "product": "omnideliv", "external_ref": order_id }))
+            .send()
+            .await?;
+        if !res.status().is_success() {
+            let status = res.status();
+            let body = res.text().await.unwrap_or_default();
+            anyhow::bail!("field-ops withdraw failed: {status} {body}");
+        }
+        Ok(res.json::<WithdrawResponse>().await?.withdrawn)
     }
 }
 
@@ -364,18 +390,22 @@ mod tests {
     }
 
     /// The token's authority is exactly what the callees read: `tenant_id` for
-    /// the offer route, plus one permission for the position route.
+    /// the offer route, plus one permission each for the position and
+    /// withdraw routes.
     ///
     /// Asserted as an **exact set**, never merely non-empty — "not empty" would
     /// stop guarding anything the moment a second permission is added for an
     /// unrelated reason. A future reviewer widening this has to change a test.
     #[test]
-    fn the_service_token_grants_no_roles_and_exactly_one_permission() {
+    fn the_service_token_grants_no_roles_and_exactly_two_permissions() {
         let d = dispatch();
         let c = d.jwt.validate_access_token(&d.mint(Uuid::new_v4()).unwrap()).unwrap().claims;
 
         assert!(c.roles.is_empty());
-        assert_eq!(c.permissions, vec!["field-ops:read-position".to_string()]);
+        assert_eq!(
+            c.permissions,
+            vec!["field-ops:read-position".to_string(), "field-ops:withdraw-offers".to_string()],
+        );
         assert_eq!(c.user_id, OMNIDELIV_SERVICE_USER);
     }
 }

@@ -184,6 +184,32 @@ async fn act(
                 });
             }
 
+            // Delivery: a refusal may have been the last word. If every
+            // restaurant has now said no, void the hold (online), cancel the
+            // order and withdraw its courier offers before a courier can
+            // claim a job with nothing to collect. Best-effort for the same
+            // reason as above; the recovery sweep is the backstop. A table
+            // order is `table_settlement`'s and returns at once.
+            if to == LegStatus::Rejected {
+                let (orders, payments, events, telemetry, dispatch) = (
+                    st.orders.clone(), st.payments.clone(), st.order_events.clone(),
+                    st.telemetry.clone(), st.dispatch.clone(),
+                );
+                let tenant_id = claims.tenant_id;
+                tokio::spawn(async move {
+                    let deps = crate::application::services::refused_delivery::Deps {
+                        orders: &*orders, payments: &*payments, events: &*events,
+                        telemetry: &*telemetry, dispatch: Some(&*dispatch),
+                    };
+                    if let Err(e) = crate::application::services::refused_delivery::resolve_by_id(
+                        &deps, tenant_id, order_id,
+                    ).await {
+                        tracing::warn!(err = %e, %order_id,
+                            "refused-delivery check after a rejection failed — the sweep retries");
+                    }
+                });
+            }
+
             TransitionResponse { leg_id, status: to.as_str().to_owned(), changed: true }
         }
 

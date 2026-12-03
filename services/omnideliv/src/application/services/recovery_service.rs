@@ -281,6 +281,16 @@ impl RecoveryService {
     /// One pass. Returns how many orders were escalated, so the caller can log
     /// a number that means something rather than "sweep ran".
     pub async fn sweep(&self) -> anyhow::Result<usize> {
+        // First, so an order every restaurant refused is cancelled rather than
+        // re-offered or escalated below as if it were only short of a courier.
+        let refused = crate::application::services::refused_delivery::Deps {
+            orders: &*self.orders, payments: &*self.payments, events: &*self.events,
+            telemetry: &*self.telemetry, dispatch: Some(&*self.dispatch),
+        };
+        if let Err(e) = crate::application::services::refused_delivery::sweep(&refused).await {
+            tracing::error!(err = %e, "refused-delivery sweep failed — the next tick retries");
+        }
+
         let now = Utc::now();
         let stuck = self.orders.find_awaiting_courier().await?;
         let mut escalated = 0;

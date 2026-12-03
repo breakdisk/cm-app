@@ -1097,6 +1097,17 @@ impl Order {
         Ok(())
     }
 
+    /// Every vendor leg has answered and none of them survived: each one was
+    /// refused (or failed). Nothing is being made, so nothing can be collected.
+    ///
+    /// False for an order with no legs at all. `acceptance_state` would call
+    /// that resolved with nothing accepted, and an order nobody was asked
+    /// about has not been refused.
+    pub fn every_leg_declined(&self) -> bool {
+        !self.legs.is_empty()
+            && matches!(self.acceptance_state(), AcceptanceState::Resolved { accepted: 0, .. })
+    }
+
     /// How far this order has got through asking its vendors, derived from the
     /// legs and stored nowhere. See `AcceptanceState`.
     ///

@@ -92,3 +92,10 @@ describe("settlementLine when every restaurant refused", () => {
     expect(l.owed).toBe(true);
   });
 });
+
+describe("settlementLine after a hold was released", () => {
+  it("says the customer was not charged", () => {
+    const l = settlementLine({ cod_amount_cents: 0, payment_status: "voided", settled: false });
+    expect(l).toEqual({ text: "Hold released. You weren't charged.", owed: false });
+  });
+});

@@ -50,6 +50,8 @@ export function settlementLine(p: {
     // that becomes a charge when a courier accepts. Neither leaves anything to
     // find at the door, and saying so is the point.
     if (p.payment_status === "captured") return { text: "Paid by card", owed: false };
+    if (p.payment_status === "voided")
+      return { text: "Hold released. You weren't charged.", owed: false };
     if (p.payment_status === "authorized")
       return { text: "Held on your card — charged when a courier accepts", owed: false };
     return { text: "Nothing to pay at the door", owed: false };

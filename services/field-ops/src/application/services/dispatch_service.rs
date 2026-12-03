@@ -614,6 +614,22 @@ impl DispatchService {
         Ok(true)
     }
 
+    /// Take back every still-open offer for one job: the offering product says
+    /// the job is gone (OmniDeliv: every restaurant refused). Only `offered`
+    /// rows move; a courier who already claimed the job is not touched, so the
+    /// product must handle a claim that raced the withdrawal.
+    ///
+    /// Reuses the claim path's expiry with no winner: `Uuid::nil()` is never an
+    /// assignment id. Returns how many offers were withdrawn.
+    pub async fn withdraw_offers(
+        &self,
+        tenant_id: Uuid,
+        product: &ProductKey,
+        external_ref: Uuid,
+    ) -> anyhow::Result<u64> {
+        self.assignments.expire_other_offers(tenant_id, product, external_ref, Uuid::nil()).await
+    }
+
     /// A courier starts or ends their shift.
     ///
     /// This is the write that `find_available_near` reads. Without it a courier
@@ -3416,6 +3432,45 @@ mod losing_offers {
                 "a losing offer must not stay in its courier's inbox",
             );
         }
+    }
+
+    /// A withdrawn job leaves every inbox, and touches no other job.
+    #[tokio::test]
+    async fn withdrawing_a_job_expires_every_open_offer_for_it() {
+        let (svc, rows, ids) = fanout();
+        let (user, _) = ids[0];
+        let job = rows.0.lock().unwrap()[0].external_ref;
+        let courier = rows.0.lock().unwrap()[0].courier_id;
+        let other = CourierAssignment::offer_with_earnings(
+            TENANT, courier, ProductKey::new("omnideliv"), Uuid::new_v4(), 4_000, 0, 0,
+        );
+        rows.0.lock().unwrap().push(other.clone());
+
+        let n = svc.withdraw_offers(TENANT, &ProductKey::new("omnideliv"), job).await.unwrap();
+
+        assert_eq!(n, 5);
+        let remaining = svc.offers_for_user(TENANT, user).await.unwrap();
+        assert_eq!(remaining.len(), 1, "only the unrelated job is left");
+        assert_eq!(remaining[0].id, other.id);
+    }
+
+    /// A courier who already won the job keeps it: withdrawing is for offers,
+    /// and recalling a courier is a person's job.
+    #[tokio::test]
+    async fn withdrawing_leaves_a_claimed_job_alone() {
+        let (svc, rows, ids) = fanout();
+        let (winner_user, winner_id) = ids[0];
+        svc.claim(TENANT, winner_user, winner_id).await.unwrap();
+        let job = rows.0.lock().unwrap()[0].external_ref;
+
+        let n = svc.withdraw_offers(TENANT, &ProductKey::new("omnideliv"), job).await.unwrap();
+
+        assert_eq!(n, 0, "the losers were already expired by the claim");
+        let stored = rows.0.lock().unwrap();
+        assert_eq!(
+            stored.iter().find(|r| r.id == winner_id).unwrap().status,
+            AssignmentStatus::Claimed,
+        );
     }
 
     /// The inbox is what a courier actually sees.

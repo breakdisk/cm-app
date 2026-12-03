@@ -52,6 +52,10 @@ export function showKitchen(status: OrderStatus, kitchen: KitchenView[]): boolea
  * thing being waited on. Null leaves the screen's own line in place.
  */
 export function headlineSub(status: OrderStatus, kitchen: KitchenView[]): string | null {
+  // The server cancels a delivery order every restaurant refused.
+  if (status === "cancelled") {
+    return kitchenRefused(kitchen) ? "The restaurant couldn't take your order." : null;
+  }
   if (status !== "placed" && status !== "awaiting_courier") return null;
   if (kitchenRefused(kitchen)) {
     return "The restaurant couldn't take your order. We'll be in touch.";

@@ -306,6 +306,37 @@ impl CourierMilestoneHandler {
 
         match event {
             CourierEvent::Assigned { assignment_id, courier_user_id, .. } => {
+                // A claim that lost the race with a cancel: the order is over
+                // (every restaurant refused, or ops cancelled it), so there is
+                // nothing to capture and nothing to collect. Not an error to
+                // redeliver forever, but a courier now holds a dead job and
+                // only a person can tell them.
+                if order.status == crate::domain::entities::OrderStatus::Cancelled {
+                    tracing::error!(%order_id, %assignment_id, ?courier_user_id,
+                        "a courier claimed an order that is already cancelled — nothing captured;                          ops must tell the courier the job is off");
+                    return Ok(());
+                }
+
+                // Every restaurant refused before the cancel landed. Capturing
+                // here would charge the customer in full for food nobody is
+                // making, so the claim cancels the order instead. No offers to
+                // withdraw: this claim already expired the others.
+                {
+                    use crate::application::services::refused_delivery as refused;
+                    if refused::decide_refused_delivery(&order) != refused::RefusedDelivery::Nothing {
+                        let deps = refused::Deps {
+                            orders: &*self.orders, payments: &*self.payments,
+                            events: &*self.events, telemetry: &*self.telemetry, dispatch: None,
+                        };
+                        // An error is returned so the event is redelivered and
+                        // the void retried; nothing was captured either way.
+                        refused::resolve(&deps, &order).await?;
+                        tracing::error!(%order_id, %assignment_id, ?courier_user_id,
+                            "a courier claimed an order every restaurant refused — cancelled,                              nothing captured; ops must tell the courier the job is off");
+                        return Ok(());
+                    }
+                }
+
                 order.courier_claimed(assignment_id, courier_user_id)?;
 
                 // The "capture" half of authorize-then-capture-or-void: a
@@ -720,6 +751,18 @@ mod capture_on_acceptance {
         async fn list_escalated(&self, _: Uuid) -> anyhow::Result<Vec<crate::domain::repositories::EscalatedOrder>> { Ok(vec![]) }
         async fn list_summaries_for_customer(&self, _t: Uuid, _c: Uuid, _l: i64)
             -> anyhow::Result<Vec<crate::domain::repositories::OrderSummary>> { Ok(vec![]) }
+        async fn cancel_refused_delivery(&self, _t: Uuid, id: Uuid, voided: bool) -> anyhow::Result<bool> {
+            let mut list = self.0.lock().unwrap();
+            let Some(o) = list.iter_mut().find(|o| o.id == id) else { return Ok(false) };
+            if !matches!(o.status, OrderStatus::Placed | OrderStatus::AwaitingCourier) {
+                return Ok(false);
+            }
+            o.status = OrderStatus::Cancelled;
+            if voided {
+                o.payment_status = PaymentStatus::Voided;
+            }
+            Ok(true)
+        }
     }
 
     struct NoopLedgers;
@@ -871,6 +914,53 @@ mod capture_on_acceptance {
         let saved = orders.0.lock().unwrap().iter().find(|o| o.id == order_id).cloned().unwrap();
         assert_eq!(saved.payment_status, PaymentStatus::Captured);
         assert_eq!(saved.status, OrderStatus::Collecting);
+    }
+
+    /// The money bug option A closes: a courier claiming an online order every
+    /// restaurant refused used to capture the whole basket for food nobody was
+    /// making. Now the claim captures nothing, voids the hold and cancels.
+    #[tokio::test]
+    async fn a_claim_on_an_order_every_restaurant_refused_captures_nothing_and_cancels() {
+        let (mut order, _intent_id) = authorized_online_order();
+        for l in &mut order.legs {
+            l.status = LegStatus::Rejected;
+        }
+        let order_id = order.id;
+        let orders = Arc::new(Orders(Mutex::new(vec![order])));
+        let payments = Arc::new(Payments::default());
+        let h = handler(orders.clone(), payments.clone());
+
+        h.handle(CourierEvent::Assigned {
+            tenant_id: TENANT, product: "omnideliv".into(), external_ref: order_id,
+            courier_id: Uuid::new_v4(), assignment_id: Uuid::new_v4(), courier_user_id: None,
+        }).await.unwrap();
+
+        assert!(payments.capture_calls.lock().unwrap().is_empty(), "never charge for refused food");
+        assert_eq!(payments.void_calls.lock().unwrap().len(), 1);
+        let saved = orders.0.lock().unwrap().iter().find(|o| o.id == order_id).cloned().unwrap();
+        assert_eq!(saved.status, OrderStatus::Cancelled);
+        assert_eq!(saved.payment_status, PaymentStatus::Voided);
+    }
+
+    /// A claim landing after the order was already cancelled is acknowledged,
+    /// not redelivered forever, and moves no money.
+    #[tokio::test]
+    async fn a_claim_on_a_cancelled_order_is_acknowledged_without_capturing() {
+        let (mut order, _intent_id) = authorized_online_order();
+        order.cancel().unwrap();
+        let order_id = order.id;
+        let orders = Arc::new(Orders(Mutex::new(vec![order])));
+        let payments = Arc::new(Payments::default());
+        let h = handler(orders.clone(), payments.clone());
+
+        h.handle(CourierEvent::Assigned {
+            tenant_id: TENANT, product: "omnideliv".into(), external_ref: order_id,
+            courier_id: Uuid::new_v4(), assignment_id: Uuid::new_v4(), courier_user_id: None,
+        }).await.unwrap();
+
+        assert!(payments.capture_calls.lock().unwrap().is_empty());
+        let saved = orders.0.lock().unwrap().iter().find(|o| o.id == order_id).cloned().unwrap();
+        assert_eq!(saved.status, OrderStatus::Cancelled);
     }
 
     /// Kafka redelivers `Assigned` at least once — a second delivery for the

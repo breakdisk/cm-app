@@ -5,6 +5,7 @@ pub mod order_payments;
 pub mod order_refunds;
 pub mod leg_recovery;
 pub mod recovery_service;
+pub mod refused_delivery;
 pub mod table_settlement;
 pub mod catalog_service;
 pub mod telemetry;
@@ -17,6 +18,7 @@ pub use checkout_service::{
 pub use order_payments::{AuthorizedIntent, OrderPayments};
 pub use leg_recovery::{LegRecovery, LegRecoveryService};
 pub use recovery_service::{Recovery, RecoveryService};
+pub use refused_delivery::{decide_refused_delivery, RefusedDelivery};
 pub use table_settlement::{decide_table_payment, TablePayment, TableSettlementService};
 pub use catalog_service::{
     CatalogService, IngestReport, ItemDraft, ItemPatch, OwnVendorError, ScoredItem,

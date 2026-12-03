@@ -1,6 +1,6 @@
 # OmniDeliv: a delivery order every restaurant refused
 
-Status: **options. The owner has not picked one.** Nothing server-side is implemented on this branch.
+Status: **decided 2026-12-03: the owner picked option A.** Implemented on `fix/omnideliv/all-refused-delivery`; see "What was built" at the end.
 
 ## What happens today (traced 2026-12-03)
 
@@ -36,3 +36,19 @@ Mixed (some accepted, some refused) is unchanged: today's full capture on claim 
 ## Recommendation
 
 A. It closes the money bug, it mirrors a rule the platform already applies to tables (ADR-0017 §"all declined → void and cancel"), and it changes nothing for mixed baskets. The capture-on-claim guard is the part that must not slip, even if offer withdrawal lands later.
+
+## What was built (option A)
+
+- `services/omnideliv/src/application/services/refused_delivery.rs` holds the pure `decide_refused_delivery` (`Cancel` for COD, `VoidAndCancel` for online `authorized`, `Nothing` for everything else) and `resolve`. `resolve` voids first, then makes a guarded `cancel_refused_delivery` write, then withdraws the courier offers, publishes `order.cancelled` (reason `every_restaurant_refused`, never what a vendor typed) and appends `payment.voided` / `order.cancelled` to the timeline. Only the call that actually moved the row publishes anything.
+- It runs from three places:
+  - the vendor reject route (fast path, spawned);
+  - `RecoveryService::sweep`, which now runs it first so a refused order is cancelled rather than re-offered or escalated;
+  - the courier `Assigned` consumer. A claim on a refused order captures nothing, voids, cancels and logs for ops. A claim on an already-cancelled order is acknowledged without capturing.
+- In field-ops, `POST /v1/field-ops/assignments/withdraw` (permission `field-ops:withdraw-offers`, granted to the omnideliv service token) expires the job's `offered` rows. Claimed rows are untouched.
+- In the app, the headline on a cancelled order explains the refusal, and the receipt says "Hold released. You weren't charged." for a voided hold.
+
+### Not covered
+
+- **A courier who already claimed the job keeps it.** Field-ops has no way to recall a claimed assignment. The claim path logs an error for ops to tell the courier, and no money moves. Recalling a claimed job needs a new assignment status and courier-app UI.
+- **Mixed baskets** still capture in full on claim (option B, blocked on NI partial capture).
+- **Not run against live Kafka, NI or field-ops.** Unit tests only.

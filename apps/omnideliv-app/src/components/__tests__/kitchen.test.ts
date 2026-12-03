@@ -132,3 +132,16 @@ describe("kitchenRefused", () => {
     expect(kitchenRefused([])).toBe(false);
   });
 });
+
+describe("headlineSub once the server has cancelled a refused order", () => {
+  it("says why, without any reason the restaurant gave", () => {
+    expect(headlineSub("cancelled", [stall("refused")])).toBe(
+      "The restaurant couldn't take your order.",
+    );
+  });
+
+  it("leaves an ordinary cancellation to the screen's own line", () => {
+    expect(headlineSub("cancelled", [stall("waiting")])).toBeNull();
+    expect(headlineSub("cancelled", [])).toBeNull();
+  });
+});
