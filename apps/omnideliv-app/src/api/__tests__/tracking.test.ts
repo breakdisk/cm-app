@@ -4,6 +4,7 @@ describe("pollIntervalMs", () => {
   it("stops polling once nothing more can change", () => {
     expect(pollIntervalMs("delivered")).toBeNull();
     expect(pollIntervalMs("cancelled")).toBeNull();
+    expect(pollIntervalMs("failed")).toBeNull();
   });
 
   it("polls fastest while the courier is moving", () => {

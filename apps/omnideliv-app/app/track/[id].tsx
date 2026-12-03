@@ -16,6 +16,8 @@ import { useLocalSearchParams } from "expo-router";
 
 import { openHostedCheckout } from "@/api/payment";
 import { trackOrder, pollIntervalMs, type TrackResponse } from "@/api/tracking";
+import { KitchenSection } from "@/components/KitchenSection";
+import { headlineSub, showKitchen } from "@/components/kitchen";
 import { MapSurface } from "@/components/map/MapSurface";
 import { Receipt } from "@/components/Receipt";
 import { theme } from "@/theme";
@@ -28,6 +30,7 @@ const SAY: Record<TrackResponse["status"], { title: string; sub: string; tone: s
   delivering:       { title: "On the way",       sub: "Everything is collected.",            tone: theme.cyan },
   delivered:        { title: "Delivered",        sub: "Enjoy.",                              tone: theme.green },
   cancelled:        { title: "Cancelled",        sub: "This order was cancelled.",           tone: theme.red },
+  failed:           { title: "Order failed",     sub: "Something went wrong with this order. We'll be in touch.", tone: theme.red },
 };
 
 /** Timeline event types are machine names; nobody waiting wants to read them. */
@@ -97,7 +100,8 @@ export default function Track() {
   // courier" would be a promise nothing is working on.
   const awaitingPayment =
     order.payment_method === "online" && order.payment_status === "pending" &&
-    order.status !== "delivered" && order.status !== "cancelled";
+    order.status !== "delivered" && order.status !== "cancelled" &&
+    order.status !== "failed";
 
   const say = awaitingPayment
     ? {
@@ -105,7 +109,10 @@ export default function Track() {
         sub: "We look for a courier as soon as your card goes through.",
         tone: theme.amber,
       }
-    : SAY[order.status];
+    : {
+        ...SAY[order.status],
+        sub: headlineSub(order.status, order.kitchen) ?? SAY[order.status].sub,
+      };
 
   return (
     <SafeAreaView style={{ flex: 1, backgroundColor: theme.canvas }}>
@@ -126,7 +133,8 @@ export default function Track() {
             the backend returns no position for one anyway. */}
         {order.destination &&
           order.status !== "delivered" &&
-          order.status !== "cancelled" && (
+          order.status !== "cancelled" &&
+          order.status !== "failed" && (
             <View style={{ gap: 6 }}>
               <MapSurface
                 courier={order.courier}
@@ -203,6 +211,8 @@ export default function Track() {
           <Text style={{ color: theme.faint, fontSize: 12 }}>{error}</Text>
         )}
 
+        {showKitchen(order.status, order.kitchen) && <KitchenSection kitchen={order.kitchen} />}
+
         <View style={{ gap: 10 }}>
           {order.timeline.map((e, i) => (
             <View key={i} style={{ flexDirection: "row", gap: 10 }}>
@@ -226,7 +236,7 @@ export default function Track() {
             </View>
           ))}
 
-          {order.status !== "cancelled" &&
+          {order.status !== "cancelled" && order.status !== "failed" &&
             FUTURE_STEPS.filter((s) => s.key.includes(order.status)).map((s) => (
               <View key={s.label} style={{ flexDirection: "row", gap: 10 }}>
                 <View
