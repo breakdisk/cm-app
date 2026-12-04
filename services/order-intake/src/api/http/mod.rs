@@ -671,8 +671,10 @@ async fn get_shipment_billing(
 /// driver reads the shipments it carries by id and order-intake does not know
 /// who carries what. The *list* is different. It enumerates every customer's
 /// shipment, no driver app calls it, and a neighbourhood rider is a plain
-/// `driver` token, so the list is refused to field workers outright. A user who
-/// also holds a staff role (dispatcher, readonly, ...) is judged by that role.
+/// `driver` token, so the list is refused to field workers with no partner
+/// scope. A rider bound to a partner (`pid`) keeps it, narrowed to that
+/// partner's linked shipments. A user who also holds a staff role (dispatcher,
+/// readonly, ...) is judged by that role.
 fn field_worker_only(roles: &[String]) -> bool {
     !roles.is_empty() && roles.iter().all(|r| matches!(r.as_str(), "driver" | "courier"))
 }
@@ -683,10 +685,12 @@ async fn list_shipments(
     Query(q): Query<crate::application::queries::ListShipmentsQuery>,
 ) -> impl IntoResponse {
     claims.require_permission(permissions::SHIPMENT_READ)?;
-    if field_worker_only(&claims.roles) {
+    let partner = partner_access(&claims)?;
+    // A rider bound to a partner is already narrowed to that partner's linked
+    // shipments by `partner`; only an unbound field worker would see the tenant.
+    if field_worker_only(&claims.roles) && matches!(partner, logisticos_auth::partner::PartnerAccess::Unscoped) {
         return Err(AppError::Forbidden { resource: "shipment list".into() });
     }
-    let partner = partner_access(&claims)?;
     let (shipments, total) = s.query.list(&actor_of(&claims), partner, q).await?;
     Ok::<_, AppError>((StatusCode::OK, Json(serde_json::json!({
         "shipments": shipments,
