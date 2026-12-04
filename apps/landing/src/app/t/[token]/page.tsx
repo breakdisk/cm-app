@@ -49,6 +49,14 @@ import {
 
 /** Thrown by `call()` on a session-ended 401; the tracking loop keys off it. */
 const SESSION_ENDED_ERROR = "This table session has ended. Scan the code again.";
+
+/** A refusal the page can act on, rather than only show. */
+class HttpError extends Error {
+  constructor(public status: number, message: string) {
+    super(message);
+    this.name = "HttpError";
+  }
+}
 const POLL_MS = 10_000;
 const MAX_BACKOFF_MS = 30_000;
 
@@ -193,7 +201,10 @@ export default function TableOrderPage() {
         throw new Error(SESSION_ENDED_ERROR);
       }
       if (!res.ok) {
-        throw new Error((await res.text().catch(() => "")) || "Something went wrong.");
+        throw new HttpError(
+          res.status,
+          (await res.text().catch(() => "")) || "Something went wrong.",
+        );
       }
       return res.status === 204 ? (undefined as T) : ((await res.json()) as T);
     },
@@ -394,14 +405,24 @@ export default function TableOrderPage() {
     try {
       // Created lazily on the first add, so a diner who only browses never
       // leaves an empty basket behind.
-      let id = basket?.id;
-      if (!id) {
-        id = (await call<Basket>("/v1/omnideliv/baskets", { method: "POST" })).id;
+      const open = async () =>
+        (await call<Basket>("/v1/omnideliv/baskets", { method: "POST" })).id;
+      const add = (id: string) =>
+        call<Basket>(`/v1/omnideliv/baskets/${id}/lines`, {
+          method: "POST",
+          body: JSON.stringify({ vendor_id: vendorId, item_id: item.item_id, qty: 1 }),
+        });
+      const held = basket?.id;
+      let updated: Basket;
+      try {
+        updated = await add(held ?? (await open()));
+      } catch (e) {
+        // 409: the basket held here was already ordered (a second tab, or a
+        // checkout whose answer never arrived). Ordered baskets are closed, so
+        // start the next one -- once. A 409 on a basket just opened is real.
+        if (!(held && e instanceof HttpError && e.status === 409)) throw e;
+        updated = await add(await open());
       }
-      const updated = await call<Basket>(`/v1/omnideliv/baskets/${id}/lines`, {
-        method: "POST",
-        body: JSON.stringify({ vendor_id: vendorId, item_id: item.item_id, qty: 1 }),
-      });
       setBasket(updated);
     } catch (e) {
       setError(e instanceof Error ? e.message : "Could not add that");

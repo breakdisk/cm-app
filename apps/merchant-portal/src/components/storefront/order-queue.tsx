@@ -12,7 +12,9 @@
  */
 import { useState } from "react";
 import { motion } from "framer-motion";
-import { AlarmClock, Bell, BellOff, Check, ChefHat, Clock, PackageCheck, Utensils, X } from "lucide-react";
+import {
+  AlarmClock, Bell, BellOff, Bike, Check, ChefHat, Clock, PackageCheck, Utensils, X,
+} from "lucide-react";
 
 import { GlassCard } from "@/components/ui/glass-card";
 import { variants } from "@/lib/design-system/tokens";
@@ -45,8 +47,11 @@ const STATUS_LABEL: Record<LegStatus, string> = {
   pending: "Needs an answer",
   accepted: "Accepted",
   preparing: "Preparing",
-  ready: "Ready for pickup",
+  ready: "Ready",
 };
+
+/** A dine-in order is carried to a table; anything else waits for a courier. */
+const isDineIn = (leg: VendorLegRow) => leg.fulfilment === "dine_in";
 
 /** Sorts unanswered first, then oldest first inside each group. */
 function queueOrder(a: VendorLegRow, b: VendorLegRow): number {
@@ -158,7 +163,17 @@ export function OrderQueue({
               <GlassCard glow={waiting ? "amber" : "none"} accent={waiting}>
                 <div className="flex flex-wrap items-start justify-between gap-4">
                   <div className="min-w-0">
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      {isDineIn(leg) ? (
+                        <span className="rounded-md bg-purple-plasma/15 px-2 py-0.5 font-heading text-sm font-semibold text-purple-plasma">
+                          {leg.table_label ? `Table ${leg.table_label}` : "Dine-in"}
+                        </span>
+                      ) : (
+                        <span className="flex items-center gap-1 rounded-md bg-white/5 px-2 py-0.5 text-xs text-white/60">
+                          <Bike className="h-3 w-3" aria-hidden />
+                          Delivery
+                        </span>
+                      )}
                       <span className="font-mono text-xs uppercase tracking-wider text-white/40">
                         #{leg.order_id.slice(0, 8)}
                       </span>
@@ -185,6 +200,23 @@ export function OrderQueue({
                         </span>
                       )}
                     </p>
+                    {leg.lines && leg.lines.length > 0 && (
+                      <ul className="mt-3 space-y-1" aria-label="Items">
+                        {leg.lines.map((line, i) => (
+                          <li key={i} className="text-sm text-white/85">
+                            <span className="font-mono font-semibold text-cyan-neon">
+                              {line.qty}×
+                            </span>{" "}
+                            <span className="break-words">{line.name}</span>
+                            {line.modifiers.length > 0 && (
+                              <span className="block pl-6 text-xs text-white/45">
+                                {line.modifiers.join(" · ")}
+                              </span>
+                            )}
+                          </li>
+                        ))}
+                      </ul>
+                    )}
                   </div>
 
                   <div className="flex flex-wrap items-center gap-2">
@@ -253,7 +285,20 @@ export function OrderQueue({
                       </button>
                     )}
 
-                    {leg.status === "ready" && (
+                    {/*
+                      Only a dine-in leg is handed over here. A delivery leg in
+                      Ready is the courier's to collect; marking it served would
+                      close it before anyone picked it up (the server refuses
+                      that with a 409 too).
+                    */}
+                    {leg.status === "ready" && !isDineIn(leg) && (
+                      <span className="flex items-center gap-2 rounded-lg border border-white/10 bg-white/5 px-3 py-2 text-sm text-white/55">
+                        <Bike className="h-4 w-4" aria-hidden />
+                        Waiting for courier
+                      </span>
+                    )}
+
+                    {leg.status === "ready" && isDineIn(leg) && (
                       <button
                         type="button"
                         disabled={isBusy}
@@ -261,7 +306,7 @@ export function OrderQueue({
                         className="flex items-center gap-2 rounded-lg border border-green-signal/40 bg-green-signal/10 px-4 py-2 text-sm font-medium text-green-signal transition hover:bg-green-signal/20 disabled:opacity-40"
                       >
                         <PackageCheck className="h-4 w-4" />
-                        Handed over
+                        Served to table
                       </button>
                     )}
 

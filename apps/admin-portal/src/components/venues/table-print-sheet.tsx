@@ -17,7 +17,7 @@
  */
 import { useState } from "react";
 import QRCodeSVG from "react-qr-code";
-import { Ban, Check, Copy, Loader2, Printer, RotateCw, Trash2, Undo2 } from "lucide-react";
+import { Ban, Brush, Check, Copy, Loader2, Printer, RotateCw, Trash2, Undo2 } from "lucide-react";
 
 import { venuesApi, type TableRow } from "@/lib/api/venues";
 
@@ -57,6 +57,7 @@ export function TablePrintSheet({
   const [busy, setBusy] = useState<string | null>(null);
   const [copied, setCopied] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
 
   const rotate = async (t: TableRow) => {
     // Rotation kills the sticker currently on that table. Cheap to do and
@@ -96,6 +97,39 @@ export function TablePrintSheet({
       onChanged();
     } catch (e) {
       setError(e instanceof Error ? e.message : "Could not change that table");
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  /**
+   * The party has left: end the diner sessions open at this table, so the
+   * phones still holding them can no longer add to a tab and the next party's
+   * scan is not refused. Orders already placed are untouched.
+   */
+  const clearTable = async (t: TableRow) => {
+    if (
+      !window.confirm(
+        `Clear table ${t.label}?
+
+Anyone still on this table's order page will need to scan again to order more. Orders already placed are not affected.`,
+      )
+    ) {
+      return;
+    }
+    setBusy(t.table_id);
+    setError(null);
+    setNotice(null);
+    try {
+      const { ended } = await venuesApi.clearTable(t.table_id);
+      setNotice(
+        ended === 0
+          ? `${t.label} had no open sessions.`
+          : `${t.label} cleared — ${ended} ${ended === 1 ? "session" : "sessions"} ended.`,
+      );
+      onChanged();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Could not clear that table");
     } finally {
       setBusy(null);
     }
@@ -188,6 +222,14 @@ export function TablePrintSheet({
         </button>
       </div>
 
+      {notice && (
+        <p
+          role="status"
+          className="no-print rounded-lg border border-green-signal/30 bg-green-signal/10 px-3 py-2 text-sm text-green-signal"
+        >
+          {notice}
+        </p>
+      )}
       {error && (
         <p className="no-print rounded-lg border border-amber-signal/30 bg-amber-signal/10 px-3 py-2 text-sm text-amber-signal">
           {error}
@@ -272,6 +314,15 @@ export function TablePrintSheet({
                 ) : (
                   <Undo2 className="h-3.5 w-3.5" />
                 )}
+              </button>
+              <button
+                onClick={() => clearTable(t)}
+                disabled={busy === t.table_id}
+                title="Clear table — the party has left. Ends open diner sessions."
+                aria-label={`Clear ${t.label}`}
+                className="rounded-md border border-white/10 bg-white/5 p-1.5 text-white/60 transition hover:bg-white/10 hover:text-cyan-neon disabled:opacity-40"
+              >
+                <Brush className="h-3.5 w-3.5" />
               </button>
               <button
                 onClick={() => rotate(t)}

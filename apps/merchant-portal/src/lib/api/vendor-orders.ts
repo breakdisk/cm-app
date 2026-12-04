@@ -12,10 +12,24 @@ import { API_BASE } from "@/lib/api/endpoints";
 /** Mirrors `LegStatus` in services/omnideliv. Only the live ones reach here. */
 export type LegStatus = "pending" | "accepted" | "preparing" | "ready";
 
+/** One line of a kitchen ticket. Rejected lines are already left out. */
+export interface TicketLine {
+  name: string;
+  qty: number;
+  /** Pre-formatted "Group: Option", e.g. "Size: Large". */
+  modifiers: string[];
+}
+
 export interface VendorLegRow {
   leg_id: string;
   order_id: string;
   status: LegStatus;
+  /** `dine_in` is served at the table; `delivery` waits for a courier. */
+  fulfilment: "dine_in" | "delivery";
+  /** The table's label for a dine-in order, e.g. "T12". Null for delivery. */
+  table_label: string | null;
+  /** What to cook. Optional only so an older backend still renders. */
+  lines?: TicketLine[];
   goods_subtotal_cents: number;
   ready_in_minutes: number | null;
   accepted_at: string | null;

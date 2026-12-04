@@ -94,16 +94,47 @@ async fn fetch(
     claims: AuthClaims,
     Path(id): Path<Uuid>,
 ) -> Result<Json<BasketResponse>, StatusCode> {
-    // Tenant scoping happens in the repository query, so a basket belonging to
-    // another tenant reads as 404 rather than leaking its existence.
+    let b = owned(&st, &claims, id).await?;
+    Ok(Json(basket_view(&st, claims.tenant_id, &b).await))
+}
+
+/// The basket, if it is the caller's own.
+///
+/// Tenant scoping happens in the repository query, so another tenant's basket
+/// reads as absent. That alone let any principal in the tenant — including a
+/// stranger at the next table holding a diner token — read, edit or check out
+/// a basket whose id they had seen. Every basket is created with the caller's
+/// own `user_id` (`create` above), so requiring it costs legitimate use
+/// nothing. Someone else's basket is a 404, not a 403: the response must not
+/// confirm the id is real.
+pub(crate) async fn owned(
+    st: &AppState,
+    claims: &AuthClaims,
+    id: Uuid,
+) -> Result<crate::domain::entities::Basket, StatusCode> {
     let b = st
         .baskets
         .get(claims.tenant_id, id)
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .map_err(|e| {
+            tracing::error!(err = %e, "basket read failed");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?
         .ok_or(StatusCode::NOT_FOUND)?;
+    if b.customer_id != claims.user_id {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    Ok(b)
+}
 
-    Ok(Json(basket_view(&st, claims.tenant_id, &b).await))
+/// A checked-out basket is closed to edits: 409, the client's cue to start a
+/// fresh basket. Anything else is ours.
+fn edit_error(e: &anyhow::Error, what: &str) -> (StatusCode, String) {
+    if let Some(c) = e.downcast_ref::<crate::application::services::BasketClosed>() {
+        return (StatusCode::CONFLICT, c.to_string());
+    }
+    tracing::error!(err = %e, "{what} failed");
+    (StatusCode::INTERNAL_SERVER_ERROR, format!("could not {what}"))
 }
 
 /// Build the wire view of a basket, resolving item names.
@@ -176,6 +207,7 @@ async fn add_line(
     if req.qty < 1 {
         return Err((StatusCode::BAD_REQUEST, "qty must be at least 1".into()));
     }
+    owned(&st, &claims, basket_id).await.map_err(|s| (s, "basket not found".to_string()))?;
 
     // What makes a table order a VENUE order.
     //
@@ -239,8 +271,7 @@ async fn add_line(
             if let Some(me) = e.downcast_ref::<ModifierError>() {
                 return (StatusCode::BAD_REQUEST, me.to_string());
             }
-            tracing::error!(err = %e, "add line failed");
-            (StatusCode::INTERNAL_SERVER_ERROR, "could not add the item".into())
+            edit_error(&e, "add the item")
         })?;
 
     Ok(Json(basket_view(&st, claims.tenant_id, &basket).await))
@@ -251,14 +282,12 @@ async fn remove_line(
     claims: AuthClaims,
     Path((basket_id, line_id)): Path<(Uuid, Uuid)>,
 ) -> Result<Json<BasketResponse>, (StatusCode, String)> {
+    owned(&st, &claims, basket_id).await.map_err(|s| (s, "basket not found".to_string()))?;
     let (basket, removed) = st
         .baskets
         .remove_item(claims.tenant_id, basket_id, line_id)
         .await
-        .map_err(|e| {
-            tracing::error!(err = %e, "remove line failed");
-            (StatusCode::INTERNAL_SERVER_ERROR, "could not remove the item".into())
-        })?;
+        .map_err(|e| edit_error(&e, "remove the item"))?;
 
     // 404 rather than a cheerful 200: reporting success for a line that was
     // never there hides a client bug and confuses a retry.

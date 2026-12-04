@@ -72,13 +72,20 @@ pub struct Config {
     #[serde(default = "default_table_session_mins")]
     pub table_session_mins: i64,
 
-    /// How many parties may hold a live session at one table at once.
+    /// How many sessions one table may START within
+    /// `table_session_cap_window_mins`.
     ///
     /// A four-top does not need fifty. Without a cap, one photographed code is
     /// an unbounded session factory. Above one so a table of friends can each
     /// order from their own phone, which is the normal case this exists for.
     #[serde(default = "default_table_session_cap")]
     pub table_session_cap: i64,
+
+    /// The window the cap counts over. It used to count live sessions, which
+    /// last `table_session_mins`; nothing else ended one, so a busy table
+    /// filled up and refused every scan until the oldest expired.
+    #[serde(default = "default_table_session_cap_window_mins")]
+    pub table_session_cap_window_mins: i64,
 
     /// Base URL the printed QR code points at, e.g. `https://eat.example.com`.
     /// The code encodes `{base}/t/{token}`.
@@ -201,6 +208,7 @@ fn default_stock_freshness_mins() -> i64 { 30 }
 
 fn default_table_session_mins() -> i64 { 120 }
 fn default_table_session_cap() -> i64 { 8 }
+fn default_table_session_cap_window_mins() -> i64 { 30 }
 /// The landing app's dev origin, because that app serves `/t/:token`.
 ///
 /// Deliberately a localhost default. The previous one --

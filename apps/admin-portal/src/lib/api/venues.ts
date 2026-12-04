@@ -160,6 +160,19 @@ export const venuesApi = {
       json("POST", { labels }),
     ),
 
+  /**
+   * End every diner session open at this table — the party has left.
+   *
+   * Sessions otherwise run to their expiry, and a busy table can hit the cap on
+   * sessions started in the window and refuse the next party's scan. The
+   * printed code is untouched; the next scan starts a fresh session.
+   */
+  clearTable: (tableId: string) =>
+    req<{ table_id: string; ended: number }>(
+      `/v1/omnideliv/venues/tables/${tableId}/clear`,
+      { method: "POST" },
+    ),
+
   /** Replaces the code on the wall. The old one stops working immediately. */
   rotate: (tableId: string) =>
     req<{ table_id: string; scan_url: string }>(

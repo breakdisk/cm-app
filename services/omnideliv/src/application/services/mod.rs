@@ -10,7 +10,7 @@ pub mod table_settlement;
 pub mod catalog_service;
 pub mod telemetry;
 
-pub use basket_service::BasketService;
+pub use basket_service::{BasketClosed, BasketService};
 pub use checkout_service::{
     CheckoutError, CheckoutService, CourierDispatch, CourierSupply, PlaceOutcome,
     FIRST_OFFER_RADIUS_KM,

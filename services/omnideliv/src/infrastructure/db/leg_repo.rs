@@ -18,8 +18,9 @@ use uuid::Uuid;
 
 use crate::domain::entities::LegStatus;
 use crate::domain::repositories::{
-    AwaitingLeg, LegTransition, TransitionResponse, VendorLegRepository, VendorLegRow,
+    AwaitingLeg, LegTransition, TicketLine, TransitionResponse, VendorLegRepository, VendorLegRow,
 };
+use crate::domain::entities::SelectedModifier;
 
 /// The statuses a queue read returns. A leg outside this set is history: the
 /// courier has it, the store refused it, or it is settled.
@@ -83,6 +84,15 @@ impl VendorLegRepository for PgVendorLegRepository {
                AND tenant_id = $2
                AND vendor_id = $3
                AND status    = ANY($4)
+               -- `served` means handed to a diner at a table. A delivery leg
+               -- is handed to a courier, who moves it to `picked_up`; a
+               -- delivery leg marked `served` could never be collected
+               -- (`served` -> `picked_up` is not a move), stranding the order
+               -- with food on the counter and a courier refused at the pass.
+               AND ($5 <> 'served' OR EXISTS (
+                     SELECT 1 FROM omnideliv.orders o
+                      WHERE o.id = order_vendor_legs.order_id
+                        AND o.fulfilment = 'dine_in'))
          RETURNING order_id, goods_subtotal_cents
             "#,
         )
@@ -137,15 +147,26 @@ impl VendorLegRepository for PgVendorLegRepository {
         tenant_id: Uuid,
         vendor_id: Uuid,
     ) -> anyhow::Result<Vec<VendorLegRow>> {
+        // The table label comes through the diner's session: a dine-in order's
+        // `customer_id` IS the table session id (`Claims::for_table_session`).
+        // LEFT JOINs, so a table deleted since still shows its order — without
+        // a label rather than not at all.
         let rows = sqlx::query(
             r#"
-            SELECT id, order_id, status, goods_subtotal_cents,
-                   ready_in_minutes, accepted_at, created_at
-              FROM omnideliv.order_vendor_legs
-             WHERE tenant_id = $1
-               AND vendor_id = $2
-               AND status    = ANY($3)
-             ORDER BY created_at ASC
+            SELECT l.id, l.order_id, l.status, l.goods_subtotal_cents,
+                   l.ready_in_minutes, l.accepted_at, l.created_at,
+                   o.fulfilment, o.basket_id, t.label AS table_label
+              FROM omnideliv.order_vendor_legs l
+              JOIN omnideliv.orders o
+                ON o.id = l.order_id AND o.tenant_id = l.tenant_id
+              LEFT JOIN omnideliv.table_sessions ts
+                ON o.fulfilment = 'dine_in'
+               AND ts.id = o.customer_id AND ts.tenant_id = o.tenant_id
+              LEFT JOIN omnideliv.tables t ON t.id = ts.table_id
+             WHERE l.tenant_id = $1
+               AND l.vendor_id = $2
+               AND l.status    = ANY($3)
+             ORDER BY l.created_at ASC
             "#,
         )
         .bind(tenant_id)
@@ -154,16 +175,69 @@ impl VendorLegRepository for PgVendorLegRepository {
         .fetch_all(&self.pool)
         .await?;
 
+        // One query for every ticket's lines rather than one per leg: a lunch
+        // rush is exactly when the queue is long. Only this store's lines, and
+        // only chargeable ones — the same filter the leg subtotal was built
+        // from (`is_chargeable`), so the ticket and the money agree. Safe to
+        // read from the basket because checkout freezes it
+        // (`claim_for_checkout`): it cannot change after its order exists.
+        let basket_ids: Vec<Uuid> = rows.iter().map(|r| r.get::<Uuid, _>("basket_id")).collect();
+        let line_rows = if basket_ids.is_empty() {
+            Vec::new()
+        } else {
+            sqlx::query(
+                r#"
+                SELECT bl.basket_id, bl.qty, bl.modifiers,
+                       COALESCE(ci.name, 'Item') AS name
+                  FROM omnideliv.basket_lines bl
+                  LEFT JOIN omnideliv.catalog_items ci
+                    ON ci.id = bl.item_id AND ci.tenant_id = bl.tenant_id
+                 WHERE bl.tenant_id = $1
+                   AND bl.vendor_id = $2
+                   AND bl.basket_id = ANY($3)
+                   AND bl.state    <> 'rejected'
+                 ORDER BY bl.created_at ASC, bl.id ASC
+                "#,
+            )
+            .bind(tenant_id)
+            .bind(vendor_id)
+            .bind(&basket_ids)
+            .fetch_all(&self.pool)
+            .await?
+        };
+
+        let mut lines_by_basket: std::collections::HashMap<Uuid, Vec<TicketLine>> =
+            std::collections::HashMap::new();
+        for r in line_rows {
+            let modifiers = r
+                .get::<sqlx::types::Json<Vec<SelectedModifier>>, _>("modifiers")
+                .0
+                .into_iter()
+                .map(|m| format!("{}: {}", m.group_name, m.option_name))
+                .collect();
+            lines_by_basket.entry(r.get("basket_id")).or_default().push(TicketLine {
+                name: r.get("name"),
+                qty: r.get("qty"),
+                modifiers,
+            });
+        }
+
         Ok(rows
             .into_iter()
-            .map(|r| VendorLegRow {
-                leg_id:               r.get("id"),
-                order_id:             r.get("order_id"),
-                status:               r.get("status"),
-                goods_subtotal_cents: r.get("goods_subtotal_cents"),
-                ready_in_minutes:     r.get("ready_in_minutes"),
-                accepted_at:          r.get("accepted_at"),
-                created_at:           r.get("created_at"),
+            .map(|r| {
+                let basket_id: Uuid = r.get("basket_id");
+                VendorLegRow {
+                    leg_id:               r.get("id"),
+                    order_id:             r.get("order_id"),
+                    status:               r.get("status"),
+                    goods_subtotal_cents: r.get("goods_subtotal_cents"),
+                    ready_in_minutes:     r.get("ready_in_minutes"),
+                    accepted_at:          r.get("accepted_at"),
+                    created_at:           r.get("created_at"),
+                    fulfilment:           r.get("fulfilment"),
+                    table_label:          r.get("table_label"),
+                    lines:                lines_by_basket.get(&basket_id).cloned().unwrap_or_default(),
+                }
             })
             .collect())
     }

@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 use crate::application::services::order_payments::OrderPayments;
 use crate::domain::entities::{Fulfilment, 
-    Basket, ConsolidationPlan, Order, PaymentMethod, PendingStop, TemperatureClass, VendorLeg,
+    Basket, BasketStatus, ConsolidationPlan, Order, PaymentMethod, PendingStop, TemperatureClass, VendorLeg,
 };
 use crate::domain::repositories::{BasketRepository, VendorRepository};
 
@@ -26,6 +26,10 @@ pub enum CheckoutError {
     VendorUnavailable(Uuid),
     #[error("no courier available")]
     NoCourier,
+    /// This basket already has its order. A retried or double-tapped checkout
+    /// lands here instead of placing a second order and a second charge.
+    #[error("this basket has already been ordered")]
+    AlreadyPlaced,
     #[error(transparent)]
     Other(#[from] anyhow::Error),
 }
@@ -208,10 +212,50 @@ impl CheckoutService {
     /// — see the module doc comment on `infrastructure::messaging::payment_consumer`
     /// for why that has to be a separate, asynchronous step rather than
     /// something this method can simply wait for.
+    ///
+    /// `customer_id` is the caller (from the token): a basket that is not
+    /// theirs reads as not found. The basket is claimed (`draft` ->
+    /// `confirmed`) once it has passed every check and before anything
+    /// irreversible, and handed back only if this checkout fails before money
+    /// or a courier moved — never when another checkout holds it.
     #[allow(clippy::too_many_arguments)]
     pub async fn place(
         &self,
         tenant_id: Uuid,
+        customer_id: Uuid,
+        basket_id: Uuid,
+        tip_cents: i64,
+        delivery_lat: f64,
+        delivery_lng: f64,
+        customer_login: &str,
+        customer_phone_claim: Option<&str>,
+        delivery_note: Option<&str>,
+        payment_method: PaymentMethod,
+        fulfilment: Fulfilment,
+    ) -> Result<PlaceOutcome, CheckoutError> {
+        let mut claimed = false;
+        let result = self
+            .place_claimed(
+                &mut claimed, tenant_id, customer_id, basket_id, tip_cents, delivery_lat,
+                delivery_lng, customer_login, customer_phone_claim, delivery_note,
+                payment_method, fulfilment,
+            )
+            .await;
+        if result.is_err() && claimed {
+            if let Err(e) = self.baskets.release_checkout(tenant_id, basket_id).await {
+                tracing::error!(err = %e, %basket_id,
+                    "could not release a basket after a failed checkout — it stays closed");
+            }
+        }
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn place_claimed(
+        &self,
+        claimed: &mut bool,
+        tenant_id: Uuid,
+        customer_id: Uuid,
         basket_id: Uuid,
         tip_cents: i64,
         delivery_lat: f64,
@@ -227,7 +271,12 @@ impl CheckoutService {
             .find_by_id(tenant_id, basket_id)
             .await
             .map_err(CheckoutError::Other)?
+            .filter(|b| b.customer_id == customer_id)
             .ok_or(CheckoutError::BasketNotFound(basket_id))?;
+
+        if basket.status != BasketStatus::Draft {
+            return Err(CheckoutError::AlreadyPlaced);
+        }
 
         // The customer must resolve every substitution first — Screen C exists
         // precisely so this cannot be silently skipped.
@@ -321,6 +370,15 @@ impl CheckoutService {
         if !fulfilment.needs_a_courier() {
             order = order.for_dine_in();
         }
+
+        // Claimed here: after every check that can refuse the basket (so a
+        // refused one stays editable) and before anything irreversible. Losing
+        // the race means another checkout of this basket is already placing
+        // its order.
+        if !self.baskets.claim_for_checkout(tenant_id, basket_id).await.map_err(CheckoutError::Other)? {
+            return Err(CheckoutError::AlreadyPlaced);
+        }
+        *claimed = true;
 
         // Only now does anything irreversible happen.
         // The longest prep time is the earliest the courier can expect to leave
@@ -554,16 +612,35 @@ mod place_tests {
         b
     }
 
-    struct FakeBaskets(Basket);
+    struct FakeBaskets {
+        basket:   Basket,
+        /// What `claim_for_checkout` answers: false = another checkout won.
+        claim_ok: bool,
+        claimed:  Mutex<usize>,
+        released: Mutex<usize>,
+    }
+    impl FakeBaskets {
+        fn of(basket: Basket) -> Self {
+            Self { basket, claim_ok: true, claimed: Mutex::new(0), released: Mutex::new(0) }
+        }
+    }
     #[async_trait::async_trait]
     impl BasketRepository for FakeBaskets {
         async fn find_by_id(&self, _t: Uuid, _id: Uuid) -> anyhow::Result<Option<Basket>> {
-            Ok(Some(self.0.clone()))
+            Ok(Some(self.basket.clone()))
         }
         async fn set_conflicts(
             &self, _t: Uuid, _id: Uuid, _c: &[crate::domain::entities::BasketConflict],
         ) -> anyhow::Result<()> { Ok(()) }
         async fn save(&self, _b: &Basket) -> anyhow::Result<()> { Ok(()) }
+        async fn claim_for_checkout(&self, _t: Uuid, _id: Uuid) -> anyhow::Result<bool> {
+            *self.claimed.lock().unwrap() += 1;
+            Ok(self.claim_ok)
+        }
+        async fn release_checkout(&self, _t: Uuid, _id: Uuid) -> anyhow::Result<()> {
+            *self.released.lock().unwrap() += 1;
+            Ok(())
+        }
     }
 
     struct FakeVendors(Vendor);
@@ -645,8 +722,15 @@ mod place_tests {
     fn service(
         dispatch: Arc<FakeDispatch>, payments: Arc<FakePayments>, vendor: Vendor, basket: Basket,
     ) -> CheckoutService {
+        service_with(dispatch, payments, vendor, Arc::new(FakeBaskets::of(basket)))
+    }
+
+    fn service_with(
+        dispatch: Arc<FakeDispatch>, payments: Arc<FakePayments>, vendor: Vendor,
+        baskets: Arc<FakeBaskets>,
+    ) -> CheckoutService {
         CheckoutService::new(
-            Arc::new(FakeBaskets(basket)),
+            baskets,
             Arc::new(FakeVendors(vendor)),
             dispatch,
             payments,
@@ -668,7 +752,7 @@ mod place_tests {
         let svc = service(dispatch.clone(), payments.clone(), v, b.clone());
 
         let outcome = svc
-            .place(tenant_id, b.id, 4_000, 14.5995, 120.9842, "customer@demo.com", None, None,
+            .place(tenant_id, b.customer_id, b.id, 4_000, 14.5995, 120.9842, "customer@demo.com", None, None,
                    PaymentMethod::Cod, Fulfilment::Delivery)
             .await
             .expect("cod checkout succeeds");
@@ -706,7 +790,7 @@ mod place_tests {
         let svc = service(dispatch.clone(), payments.clone(), v, b.clone());
 
         let outcome = svc
-            .place(tenant_id, b.id, 0, 0.0, 0.0, "diner@table", None, None,
+            .place(tenant_id, b.customer_id, b.id, 0, 0.0, 0.0, "diner@table", None, None,
                    PaymentMethod::Online, Fulfilment::DineIn)
             .await
             .expect("a diner may pay online");
@@ -741,7 +825,7 @@ mod place_tests {
         let svc = service(dispatch.clone(), payments.clone(), v, b.clone());
 
         let outcome = svc
-            .place(tenant_id, b.id, 0, 0.0, 0.0, "diner@table", None, None,
+            .place(tenant_id, b.customer_id, b.id, 0, 0.0, 0.0, "diner@table", None, None,
                    PaymentMethod::Cod, Fulfilment::DineIn)
             .await
             .expect("paying at the table succeeds");
@@ -765,7 +849,7 @@ mod place_tests {
         let svc = service(dispatch.clone(), payments.clone(), v, b.clone());
 
         let outcome = svc
-            .place(tenant_id, b.id, 4_000, 14.5995, 120.9842, "customer@demo.com", None, None,
+            .place(tenant_id, b.customer_id, b.id, 4_000, 14.5995, 120.9842, "customer@demo.com", None, None,
                    PaymentMethod::Online, Fulfilment::Delivery)
             .await
             .expect("online checkout succeeds");
@@ -785,5 +869,97 @@ mod place_tests {
             outcome.order.pending_offer_card.is_some(),
             "the card must be held for the authorized-payment consumer to replay later",
         );
+    }
+
+    // ---- Basket ownership and the one-order-per-basket claim ----
+
+    #[tokio::test]
+    async fn someone_elses_basket_reads_as_not_found() {
+        let tenant_id = tenant();
+        let v = a_vendor(tenant_id);
+        let b = a_basket(tenant_id, &v);
+        let baskets = Arc::new(FakeBaskets::of(b.clone()));
+        let svc = service_with(Arc::new(FakeDispatch::default()), Arc::new(FakePayments::default()),
+                               v, baskets.clone());
+
+        let Err(err) = svc
+            .place(tenant_id, Uuid::new_v4(), b.id, 0, 0.0, 0.0, "diner@table", None, None,
+                   PaymentMethod::Cod, Fulfilment::DineIn)
+            .await else { panic!("a stranger cannot check out this basket") };
+        assert!(matches!(err, CheckoutError::BasketNotFound(_)), "got {err:?}");
+        assert_eq!(*baskets.claimed.lock().unwrap(), 0, "nothing is claimed for a stranger");
+    }
+
+    #[tokio::test]
+    async fn an_already_ordered_basket_cannot_be_ordered_again() {
+        let tenant_id = tenant();
+        let v = a_vendor(tenant_id);
+        let mut b = a_basket(tenant_id, &v);
+        b.status = BasketStatus::Confirmed;
+        let dispatch = Arc::new(FakeDispatch::default());
+        let svc = service(dispatch.clone(), Arc::new(FakePayments::default()), v, b.clone());
+
+        let Err(err) = svc
+            .place(tenant_id, b.customer_id, b.id, 0, 14.5995, 120.9842, "c@d", None, None,
+                   PaymentMethod::Cod, Fulfilment::Delivery)
+            .await else { panic!("a second order from one basket is refused") };
+        assert!(matches!(err, CheckoutError::AlreadyPlaced), "got {err:?}");
+        assert!(dispatch.cod_offered.lock().unwrap().is_empty(), "no second courier offer");
+    }
+
+    #[tokio::test]
+    async fn losing_the_claim_race_places_nothing_and_releases_nothing() {
+        let tenant_id = tenant();
+        let v = a_vendor(tenant_id);
+        let b = a_basket(tenant_id, &v);
+        let baskets = Arc::new(FakeBaskets { claim_ok: false, ..FakeBaskets::of(b.clone()) });
+        let dispatch = Arc::new(FakeDispatch::default());
+        let payments = Arc::new(FakePayments::default());
+        let svc = service_with(dispatch.clone(), payments.clone(), v, baskets.clone());
+
+        let Err(err) = svc
+            .place(tenant_id, b.customer_id, b.id, 0, 0.0, 0.0, "c@d", None, None,
+                   PaymentMethod::Online, Fulfilment::DineIn)
+            .await else { panic!("the other checkout holds the basket") };
+        assert!(matches!(err, CheckoutError::AlreadyPlaced), "got {err:?}");
+        assert_eq!(*payments.authorize_calls.lock().unwrap(), 0, "no second hold");
+        assert_eq!(*baskets.released.lock().unwrap(), 0,
+                   "the winner's claim must never be handed back by the loser");
+    }
+
+    #[tokio::test]
+    async fn a_checkout_that_fails_before_anything_moved_gives_the_basket_back() {
+        let tenant_id = tenant();
+        let v = a_vendor(tenant_id);
+        let b = a_basket(tenant_id, &v);
+        let baskets = Arc::new(FakeBaskets::of(b.clone()));
+        let dispatch = Arc::new(FakeDispatch { respond_empty: true, ..Default::default() });
+        let svc = service_with(dispatch, Arc::new(FakePayments::default()), v, baskets.clone());
+
+        let Err(err) = svc
+            .place(tenant_id, b.customer_id, b.id, 0, 14.5995, 120.9842, "c@d", None, None,
+                   PaymentMethod::Cod, Fulfilment::Delivery)
+            .await else { panic!("no courier") };
+        assert!(matches!(err, CheckoutError::NoCourier), "got {err:?}");
+        assert_eq!(*baskets.claimed.lock().unwrap(), 1);
+        assert_eq!(*baskets.released.lock().unwrap(), 1,
+                   "the customer must be able to retry the same basket");
+    }
+
+    #[tokio::test]
+    async fn a_successful_checkout_keeps_the_basket_closed() {
+        let tenant_id = tenant();
+        let v = a_vendor(tenant_id);
+        let b = a_basket(tenant_id, &v);
+        let baskets = Arc::new(FakeBaskets::of(b.clone()));
+        let svc = service_with(Arc::new(FakeDispatch::default()), Arc::new(FakePayments::default()),
+                               v, baskets.clone());
+
+        svc.place(tenant_id, b.customer_id, b.id, 0, 0.0, 0.0, "diner@table", None, None,
+                  PaymentMethod::Cod, Fulfilment::DineIn)
+            .await
+            .expect("placed");
+        assert_eq!(*baskets.claimed.lock().unwrap(), 1);
+        assert_eq!(*baskets.released.lock().unwrap(), 0);
     }
 }

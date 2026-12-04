@@ -159,6 +159,41 @@ impl BasketRepository for PgBasketRepository {
         Ok(())
     }
 
+    async fn claim_for_checkout(&self, tenant_id: Uuid, basket_id: Uuid) -> anyhow::Result<bool> {
+        // One conditional UPDATE is the whole lock: of two concurrent
+        // checkouts exactly one sees a row. The version bump makes any edit
+        // that loaded the basket before this lose its optimistic lock in
+        // `save`, rather than landing on a basket whose order already exists.
+        let r = sqlx::query(
+            r#"
+            UPDATE omnideliv.baskets
+               SET status = 'confirmed', version = version + 1, updated_at = NOW()
+             WHERE id = $1 AND tenant_id = $2
+               AND status NOT IN ('confirmed', 'abandoned')
+            "#,
+        )
+        .bind(basket_id)
+        .bind(tenant_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(r.rows_affected() == 1)
+    }
+
+    async fn release_checkout(&self, tenant_id: Uuid, basket_id: Uuid) -> anyhow::Result<()> {
+        sqlx::query(
+            r#"
+            UPDATE omnideliv.baskets
+               SET status = 'draft', version = version + 1, updated_at = NOW()
+             WHERE id = $1 AND tenant_id = $2 AND status = 'confirmed'
+            "#,
+        )
+        .bind(basket_id)
+        .bind(tenant_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
     async fn save(&self, basket: &Basket) -> anyhow::Result<()> {
         // One transaction for the whole aggregate. `apply` replaces a
         // sub-intent's lines in memory, so persistence must mirror that: delete
