@@ -199,9 +199,14 @@ async fn a_basket_can_be_claimed_for_checkout_once() {
     let f = Fixture::new(&url).await;
     let b = f.basket(Uuid::new_v4()).await;
 
+    let v = f.baskets.find_by_id(f.tenant, b.id).await.expect("q").expect("exists").version;
+
+    // A checkout priced at an older version loses to the edit that moved it.
+    assert!(!f.baskets.claim_for_checkout(f.tenant, b.id, v - 1).await.expect("stale"));
+
     let (a, c) = tokio::join!(
-        f.baskets.claim_for_checkout(f.tenant, b.id),
-        f.baskets.claim_for_checkout(f.tenant, b.id),
+        f.baskets.claim_for_checkout(f.tenant, b.id, v),
+        f.baskets.claim_for_checkout(f.tenant, b.id, v),
     );
     let wins = [a.expect("claim a"), c.expect("claim b")].iter().filter(|w| **w).count();
     assert_eq!(wins, 1, "exactly one concurrent checkout may win");
@@ -213,10 +218,10 @@ async fn a_basket_can_be_claimed_for_checkout_once() {
     f.baskets.release_checkout(f.tenant, b.id).await.expect("release");
     let loaded = f.baskets.find_by_id(f.tenant, b.id).await.expect("q").expect("exists");
     assert_eq!(loaded.status, BasketStatus::Draft);
-    assert!(f.baskets.claim_for_checkout(f.tenant, b.id).await.expect("reclaim"));
+    assert!(f.baskets.claim_for_checkout(f.tenant, b.id, loaded.version).await.expect("reclaim"));
 
     // Another tenant cannot claim it at all.
-    assert!(!f.baskets.claim_for_checkout(Uuid::new_v4(), b.id).await.expect("foreign"));
+    assert!(!f.baskets.claim_for_checkout(Uuid::new_v4(), b.id, loaded.version + 1).await.expect("foreign"));
 }
 
 #[tokio::test]

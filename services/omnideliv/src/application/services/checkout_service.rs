@@ -30,6 +30,10 @@ pub enum CheckoutError {
     /// lands here instead of placing a second order and a second charge.
     #[error("this basket has already been ordered")]
     AlreadyPlaced,
+    /// The basket was edited while this checkout was pricing it. Nothing was
+    /// placed; the customer should look at the basket again and retry.
+    #[error("your basket changed while checking out — review it and try again")]
+    BasketChanged,
     #[error(transparent)]
     Other(#[from] anyhow::Error),
 }
@@ -241,7 +245,13 @@ impl CheckoutService {
                 payment_method, fulfilment,
             )
             .await;
-        if result.is_err() && claimed {
+        // Handed back ONLY when nothing left this service. `NoCourier` is an
+        // empty offer: no task, no hold. Any other error after the claim came
+        // from dispatch or the payment gateway and is ambiguous — a timeout
+        // can follow a real offer or a real authorization hold — so the
+        // basket stays closed rather than invite a second order and a second
+        // hold on retry. Such an order is the recovery sweep's to reconcile.
+        if claimed && matches!(result, Err(CheckoutError::NoCourier)) {
             if let Err(e) = self.baskets.release_checkout(tenant_id, basket_id).await {
                 tracing::error!(err = %e, %basket_id,
                     "could not release a basket after a failed checkout — it stays closed");
@@ -375,8 +385,23 @@ impl CheckoutService {
         // refused one stays editable) and before anything irreversible. Losing
         // the race means another checkout of this basket is already placing
         // its order.
-        if !self.baskets.claim_for_checkout(tenant_id, basket_id).await.map_err(CheckoutError::Other)? {
-            return Err(CheckoutError::AlreadyPlaced);
+        if !self
+            .baskets
+            .claim_for_checkout(tenant_id, basket_id, basket.version)
+            .await
+            .map_err(CheckoutError::Other)?
+        {
+            // Lost: either another checkout holds it, or an edit moved the
+            // version under us. Only the second is worth retrying.
+            let now = self
+                .baskets
+                .find_by_id(tenant_id, basket_id)
+                .await
+                .map_err(CheckoutError::Other)?;
+            return Err(match now {
+                Some(b) if b.status == BasketStatus::Draft => CheckoutError::BasketChanged,
+                _ => CheckoutError::AlreadyPlaced,
+            });
         }
         *claimed = true;
 
@@ -614,27 +639,40 @@ mod place_tests {
 
     struct FakeBaskets {
         basket:   Basket,
-        /// What `claim_for_checkout` answers: false = another checkout won.
+        /// What `claim_for_checkout` answers: false = it lost.
         claim_ok: bool,
-        claimed:  Mutex<usize>,
+        /// What a re-read after a lost claim sees: Confirmed = another
+        /// checkout won; Draft = an edit moved the version.
+        after_claim: BasketStatus,
+        reads:    Mutex<usize>,
+        claimed:  Mutex<Vec<i64>>,
         released: Mutex<usize>,
     }
     impl FakeBaskets {
         fn of(basket: Basket) -> Self {
-            Self { basket, claim_ok: true, claimed: Mutex::new(0), released: Mutex::new(0) }
+            Self {
+                basket, claim_ok: true, after_claim: BasketStatus::Confirmed,
+                reads: Mutex::new(0), claimed: Mutex::new(vec![]), released: Mutex::new(0),
+            }
         }
     }
     #[async_trait::async_trait]
     impl BasketRepository for FakeBaskets {
         async fn find_by_id(&self, _t: Uuid, _id: Uuid) -> anyhow::Result<Option<Basket>> {
-            Ok(Some(self.basket.clone()))
+            let mut reads = self.reads.lock().unwrap();
+            *reads += 1;
+            let mut b = self.basket.clone();
+            if *reads > 1 {
+                b.status = self.after_claim;
+            }
+            Ok(Some(b))
         }
         async fn set_conflicts(
             &self, _t: Uuid, _id: Uuid, _c: &[crate::domain::entities::BasketConflict],
         ) -> anyhow::Result<()> { Ok(()) }
         async fn save(&self, _b: &Basket) -> anyhow::Result<()> { Ok(()) }
-        async fn claim_for_checkout(&self, _t: Uuid, _id: Uuid) -> anyhow::Result<bool> {
-            *self.claimed.lock().unwrap() += 1;
+        async fn claim_for_checkout(&self, _t: Uuid, _id: Uuid, v: i64) -> anyhow::Result<bool> {
+            self.claimed.lock().unwrap().push(v);
             Ok(self.claim_ok)
         }
         async fn release_checkout(&self, _t: Uuid, _id: Uuid) -> anyhow::Result<()> {
@@ -684,6 +722,9 @@ mod place_tests {
         /// The `cod_amount_cents` passed on every `offer` call, in order.
         cod_offered: Mutex<Vec<i64>>,
         respond_empty: bool,
+        /// The offer call errors — the ambiguous case: a timeout may follow a
+        /// real task.
+        fail: bool,
     }
     #[async_trait::async_trait]
     impl CourierDispatch for FakeDispatch {
@@ -693,6 +734,9 @@ mod place_tests {
             _trip: i64, _tip: i64, cod_amount_cents: i64, _card: Option<serde_json::Value>,
         ) -> anyhow::Result<Vec<Uuid>> {
             self.cod_offered.lock().unwrap().push(cod_amount_cents);
+            if self.fail {
+                anyhow::bail!("dispatch timed out");
+            }
             if self.respond_empty { Ok(vec![]) } else { Ok(vec![Uuid::new_v4()]) }
         }
     }
@@ -887,7 +931,7 @@ mod place_tests {
                    PaymentMethod::Cod, Fulfilment::DineIn)
             .await else { panic!("a stranger cannot check out this basket") };
         assert!(matches!(err, CheckoutError::BasketNotFound(_)), "got {err:?}");
-        assert_eq!(*baskets.claimed.lock().unwrap(), 0, "nothing is claimed for a stranger");
+        assert!(baskets.claimed.lock().unwrap().is_empty(), "nothing is claimed for a stranger");
     }
 
     #[tokio::test]
@@ -928,6 +972,44 @@ mod place_tests {
     }
 
     #[tokio::test]
+    async fn an_edit_during_checkout_is_a_retryable_conflict_not_a_second_order() {
+        let tenant_id = tenant();
+        let v = a_vendor(tenant_id);
+        let b = a_basket(tenant_id, &v);
+        let baskets = Arc::new(FakeBaskets {
+            claim_ok: false, after_claim: BasketStatus::Draft, ..FakeBaskets::of(b.clone())
+        });
+        let dispatch = Arc::new(FakeDispatch::default());
+        let svc = service_with(dispatch.clone(), Arc::new(FakePayments::default()), v, baskets.clone());
+
+        let Err(err) = svc
+            .place(tenant_id, b.customer_id, b.id, 0, 14.5995, 120.9842, "c@d", None, None,
+                   PaymentMethod::Cod, Fulfilment::Delivery)
+            .await else { panic!("the priced basket is stale") };
+        assert!(matches!(err, CheckoutError::BasketChanged), "got {err:?}");
+        assert!(dispatch.cod_offered.lock().unwrap().is_empty(), "nothing offered");
+        assert_eq!(*baskets.released.lock().unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn an_ambiguous_dispatch_failure_keeps_the_basket_closed() {
+        let tenant_id = tenant();
+        let v = a_vendor(tenant_id);
+        let b = a_basket(tenant_id, &v);
+        let baskets = Arc::new(FakeBaskets::of(b.clone()));
+        let dispatch = Arc::new(FakeDispatch { fail: true, ..Default::default() });
+        let svc = service_with(dispatch, Arc::new(FakePayments::default()), v, baskets.clone());
+
+        let Err(err) = svc
+            .place(tenant_id, b.customer_id, b.id, 0, 14.5995, 120.9842, "c@d", None, None,
+                   PaymentMethod::Cod, Fulfilment::Delivery)
+            .await else { panic!("dispatch failed") };
+        assert!(matches!(err, CheckoutError::Other(_)), "got {err:?}");
+        assert_eq!(*baskets.released.lock().unwrap(), 0,
+                   "a courier may already hold the task: a retry must not place a second order");
+    }
+
+    #[tokio::test]
     async fn a_checkout_that_fails_before_anything_moved_gives_the_basket_back() {
         let tenant_id = tenant();
         let v = a_vendor(tenant_id);
@@ -941,7 +1023,7 @@ mod place_tests {
                    PaymentMethod::Cod, Fulfilment::Delivery)
             .await else { panic!("no courier") };
         assert!(matches!(err, CheckoutError::NoCourier), "got {err:?}");
-        assert_eq!(*baskets.claimed.lock().unwrap(), 1);
+        assert_eq!(baskets.claimed.lock().unwrap().as_slice(), &[b.version], "claimed at the priced version");
         assert_eq!(*baskets.released.lock().unwrap(), 1,
                    "the customer must be able to retry the same basket");
     }
@@ -959,7 +1041,7 @@ mod place_tests {
                   PaymentMethod::Cod, Fulfilment::DineIn)
             .await
             .expect("placed");
-        assert_eq!(*baskets.claimed.lock().unwrap(), 1);
+        assert_eq!(baskets.claimed.lock().unwrap().as_slice(), &[b.version], "claimed at the priced version");
         assert_eq!(*baskets.released.lock().unwrap(), 0);
     }
 }

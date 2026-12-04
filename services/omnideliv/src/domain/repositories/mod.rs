@@ -345,7 +345,12 @@ pub trait BasketRepository: Send + Sync {
     /// stops a retried or double-tapped checkout placing a second order — and
     /// a second charge, and a second kitchen ticket — from one basket, and
     /// what stops a basket changing after its order exists.
-    async fn claim_for_checkout(&self, tenant_id: Uuid, basket_id: Uuid) -> anyhow::Result<bool>;
+    async fn claim_for_checkout(
+        &self,
+        tenant_id: Uuid,
+        basket_id: Uuid,
+        expected_version: i64,
+    ) -> anyhow::Result<bool>;
 
     /// Give a claimed basket back (`confirmed` -> `draft`) when checkout
     /// failed before anything irreversible happened, so the customer can fix

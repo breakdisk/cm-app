@@ -159,21 +159,32 @@ impl BasketRepository for PgBasketRepository {
         Ok(())
     }
 
-    async fn claim_for_checkout(&self, tenant_id: Uuid, basket_id: Uuid) -> anyhow::Result<bool> {
+    async fn claim_for_checkout(
+        &self,
+        tenant_id: Uuid,
+        basket_id: Uuid,
+        expected_version: i64,
+    ) -> anyhow::Result<bool> {
         // One conditional UPDATE is the whole lock: of two concurrent
         // checkouts exactly one sees a row. The version bump makes any edit
         // that loaded the basket before this lose its optimistic lock in
         // `save`, rather than landing on a basket whose order already exists.
+        //
+        // Conditional on the version checkout priced, too: an edit that landed
+        // between that read and this claim would otherwise reach the kitchen
+        // ticket (which reads the live lines) without being on the bill.
         let r = sqlx::query(
             r#"
             UPDATE omnideliv.baskets
                SET status = 'confirmed', version = version + 1, updated_at = NOW()
              WHERE id = $1 AND tenant_id = $2
                AND status NOT IN ('confirmed', 'abandoned')
+               AND version = $3
             "#,
         )
         .bind(basket_id)
         .bind(tenant_id)
+        .bind(expected_version)
         .execute(&self.pool)
         .await?;
         Ok(r.rows_affected() == 1)

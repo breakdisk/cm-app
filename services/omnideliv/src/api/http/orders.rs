@@ -78,6 +78,27 @@ async fn checkout(
         ));
     }
 
+    // A diner orders only while their session is live, exactly as for adding
+    // a line: "Clear table" and expiry must stop checkout too, not just new
+    // items, or a cleared phone could still place what was already in its
+    // basket. The session row is the record, not the JWT.
+    if claims.table_session {
+        let live = st
+            .venues
+            .find_live_session(claims.tenant_id, claims.user_id, chrono::Utc::now())
+            .await
+            .map_err(|e| {
+                tracing::error!(err = %e, "table session lookup failed");
+                (StatusCode::INTERNAL_SERVER_ERROR, "checkout failed".to_string())
+            })?;
+        if live.is_none() {
+            return Err((
+                StatusCode::UNAUTHORIZED,
+                "This table session has ended. Scan the code again.".into(),
+            ));
+        }
+    }
+
     // Dine-in has no destination; delivery must have one. Checked against the
     // principal, never a default, so a delivery client that omits the fields
     // gets a 400 instead of an order routed to (0, 0).
@@ -118,6 +139,7 @@ async fn checkout(
             CheckoutError::AwaitingReview(_) => (StatusCode::CONFLICT, e.to_string()),
             // Already ordered: the client should show the order, not retry.
             CheckoutError::AlreadyPlaced => (StatusCode::CONFLICT, e.to_string()),
+            CheckoutError::BasketChanged => (StatusCode::CONFLICT, e.to_string()),
             CheckoutError::BasketNotFound(_) => (StatusCode::NOT_FOUND, e.to_string()),
             CheckoutError::EmptyBasket
             | CheckoutError::VendorUnavailable(_) => (StatusCode::BAD_REQUEST, e.to_string()),
