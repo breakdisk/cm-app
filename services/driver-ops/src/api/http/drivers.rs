@@ -271,8 +271,9 @@ pub async fn go_offline(
 
 /// `GET /v1/drivers/me/hos` — the authenticated driver's hours-of-service clock:
 /// on-duty minutes in the rolling window against the configured limit
-/// (`HOS__MAX_ON_DUTY_MINUTES`, `HOS__WINDOW_HOURS`). Shown and recorded only —
-/// the body says `enforced: false` and nothing is refused on it.
+/// (`HOS__MAX_ON_DUTY_MINUTES`, `HOS__WINDOW_HOURS`). `enforced` mirrors
+/// `HOS__ENFORCE`: when true, go-online answers 422 `HOS_LIMIT_REACHED` once
+/// `remaining_minutes` is 0.
 pub async fn get_my_hos(
     AuthClaims(claims): AuthClaims,
     State(state): State<Arc<AppState>>,

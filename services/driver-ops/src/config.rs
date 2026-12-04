@@ -14,8 +14,8 @@ pub struct Config {
     /// Optional — if absent, FCM push is skipped (tasks still appear via polling).
     #[serde(default)]
     pub fcm: FcmConfig,
-    /// Hours-of-service clock — display and record only.
-    /// `HOS__MAX_ON_DUTY_MINUTES` (660) and `HOS__WINDOW_HOURS` (14).
+    /// Hours-of-service clock. `HOS__MAX_ON_DUTY_MINUTES` (660),
+    /// `HOS__WINDOW_HOURS` (14), `HOS__ENFORCE` (false: display and record only).
     #[serde(default)]
     pub hos: HosConfig,
     /// Leaving an accepted job: the grace clock, the drop fee, waiting pay.
@@ -24,7 +24,24 @@ pub struct Config {
     /// `PENALTY__DROP_COUNTS_AS_DECLINES` (1).
     #[serde(default)]
     pub penalty: PenaltyConfig,
+    /// `COMPLIANCE__DEFAULT_JURISDICTION` (PH): the jurisdiction a new
+    /// driver's compliance profile opens in. field-ops defaults the same way,
+    /// so a person onboarded on either tier lands in one jurisdiction.
+    #[serde(default)]
+    pub compliance: ComplianceConfig,
 }
+
+#[derive(Debug, Deserialize, Clone)]
+pub struct ComplianceConfig {
+    #[serde(default = "default_jurisdiction")]
+    pub default_jurisdiction: String,
+}
+
+impl Default for ComplianceConfig {
+    fn default() -> Self { Self { default_jurisdiction: default_jurisdiction() } }
+}
+
+fn default_jurisdiction() -> String { "PH".to_owned() }
 
 /// Every money figure is 0 until a rate card sets it, the precedent set by
 /// `CANCELLATION_POLICY__*`. The grace window defaults on because it protects
@@ -63,6 +80,9 @@ pub struct HosConfig {
     pub max_on_duty_minutes: i64,
     #[serde(default = "default_hos_window_hours")]
     pub window_hours: i64,
+    /// `HOS__ENFORCE` (false). See `domain::entities::duty`.
+    #[serde(default)]
+    pub enforce: bool,
 }
 
 impl Default for HosConfig {
@@ -70,6 +90,7 @@ impl Default for HosConfig {
         Self {
             max_on_duty_minutes: default_hos_max_on_duty_minutes(),
             window_hours: default_hos_window_hours(),
+            enforce: false,
         }
     }
 }

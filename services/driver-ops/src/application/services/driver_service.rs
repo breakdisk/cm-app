@@ -3,6 +3,7 @@ use logisticos_errors::{AppError, AppResult};
 use logisticos_types::{DriverId, TenantId};
 use uuid::Uuid;
 
+use crate::infrastructure::messaging::registrations::{announce, DriverRegistrations, NoopDriverRegistrations};
 use crate::{
     application::commands::{RegisterDriverCommand, UpdateDriverCommand},
     domain::{
@@ -14,11 +15,20 @@ use crate::{
 pub struct DriverService {
     driver_repo: Arc<dyn DriverRepository>,
     duty_repo: Arc<dyn DutySessionRepository>,
+    registrations: Arc<dyn DriverRegistrations>,
 }
 
 impl DriverService {
     pub fn new(driver_repo: Arc<dyn DriverRepository>, duty_repo: Arc<dyn DutySessionRepository>) -> Self {
-        Self { driver_repo, duty_repo }
+        Self { driver_repo, duty_repo, registrations: Arc::new(NoopDriverRegistrations) }
+    }
+
+    /// Announce new drivers to compliance (`driver.registered`). Without it a
+    /// driver gets a compliance profile only when their app opens the
+    /// compliance screen.
+    pub fn with_registrations(mut self, registrations: Arc<dyn DriverRegistrations>) -> Self {
+        self.registrations = registrations;
+        self
     }
 
     /// Register a new driver profile linked to an identity service user.
@@ -56,6 +66,9 @@ impl DriverService {
 
         self.driver_repo.save(&driver).await.map_err(AppError::Internal)?;
         tracing::info!(driver_id = %driver.id, user_id = %driver.user_id, "Driver registered");
+        // Only on creation: the idempotent hit above returned early, and that
+        // driver was announced when they were created (or is the backfill's job).
+        announce(self.registrations.as_ref(), driver.tenant_id.inner(), driver.user_id).await;
         Ok(driver)
     }
 
@@ -233,5 +246,93 @@ impl DriverService {
             "Admin set driver status"
         );
         Ok(driver)
+    }
+}
+
+#[cfg(test)]
+mod registration_tests {
+    use super::*;
+    use std::sync::Mutex;
+    use chrono::{DateTime, Utc};
+    use crate::domain::entities::DutySession;
+
+    #[derive(Default)]
+    struct Drivers(Mutex<Vec<Driver>>);
+
+    #[async_trait::async_trait]
+    impl DriverRepository for Drivers {
+        async fn find_by_id(&self, id: &DriverId) -> anyhow::Result<Option<Driver>> {
+            Ok(self.0.lock().unwrap().iter().find(|d| d.id == *id).cloned())
+        }
+        async fn find_by_user_id(&self, user_id: Uuid) -> anyhow::Result<Option<Driver>> {
+            Ok(self.0.lock().unwrap().iter().find(|d| d.user_id == user_id).cloned())
+        }
+        async fn list_by_tenant(&self, _t: &TenantId) -> anyhow::Result<Vec<Driver>> { Ok(vec![]) }
+        async fn save(&self, driver: &Driver) -> anyhow::Result<()> {
+            self.0.lock().unwrap().push(driver.clone());
+            Ok(())
+        }
+        async fn delete(&self, _id: &DriverId) -> anyhow::Result<bool> { Ok(false) }
+    }
+
+    struct NoDuty;
+
+    #[async_trait::async_trait]
+    impl DutySessionRepository for NoDuty {
+        async fn open(&self, _: Uuid, _: Uuid, _: DateTime<Utc>) -> anyhow::Result<bool> { Ok(false) }
+        async fn close_open(&self, _: Uuid, _: Uuid, _: DateTime<Utc>) -> anyhow::Result<bool> { Ok(false) }
+        async fn list_overlapping(&self, _: Uuid, _: Uuid, _: DateTime<Utc>) -> anyhow::Result<Vec<DutySession>> { Ok(vec![]) }
+        async fn list_on_duty_without_work(&self) -> anyhow::Result<Vec<(Uuid, Uuid)>> { Ok(vec![]) }
+    }
+
+    #[derive(Default)]
+    struct Recorded { sent: Mutex<Vec<(Uuid, Uuid)>>, fail: bool }
+
+    #[async_trait::async_trait]
+    impl DriverRegistrations for Recorded {
+        async fn publish_registered(&self, tenant_id: Uuid, user_id: Uuid) -> anyhow::Result<()> {
+            self.sent.lock().unwrap().push((tenant_id, user_id));
+            if self.fail { anyhow::bail!("broker down") }
+            Ok(())
+        }
+    }
+
+    fn cmd(user_id: Uuid) -> RegisterDriverCommand {
+        RegisterDriverCommand {
+            user_id, first_name: "Ana".into(), last_name: "Cruz".into(),
+            phone: "09171234567".into(), vehicle_id: None, carrier_id: None,
+        }
+    }
+
+    fn service(rec: Arc<Recorded>) -> DriverService {
+        DriverService::new(Arc::new(Drivers::default()), Arc::new(NoDuty)).with_registrations(rec)
+    }
+
+    /// The gap this closes: compliance hears about a driver when they are
+    /// created, with the identity user as the driver id.
+    #[tokio::test]
+    async fn a_new_driver_is_announced_once_and_a_repeat_register_is_not() {
+        let rec = Arc::new(Recorded::default());
+        let svc = service(Arc::clone(&rec));
+        let (tenant, user) = (Uuid::new_v4(), Uuid::new_v4());
+
+        svc.register(TenantId::from_uuid(tenant), cmd(user)).await.unwrap();
+        svc.register(TenantId::from_uuid(tenant), cmd(user)).await.unwrap();
+
+        assert_eq!(*rec.sent.lock().unwrap(), vec![(tenant, user)]);
+    }
+
+    /// The driver row is already saved; a broker outage must not turn that
+    /// into a failed registration.
+    #[tokio::test]
+    async fn a_failed_announcement_does_not_fail_the_registration() {
+        let rec = Arc::new(Recorded { fail: true, ..Default::default() });
+        let svc = service(Arc::clone(&rec));
+        let user = Uuid::new_v4();
+
+        let driver = svc.register(TenantId::from_uuid(Uuid::new_v4()), cmd(user)).await.unwrap();
+
+        assert_eq!(driver.user_id, user);
+        assert_eq!(rec.sent.lock().unwrap().len(), 1);
     }
 }

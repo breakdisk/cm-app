@@ -75,4 +75,26 @@ impl DutySessionRepository for PgDutySessionRepository {
             .map(|(started_at, ended_at)| DutySession { started_at, ended_at })
             .collect())
     }
+
+    async fn list_on_duty_without_work(&self) -> anyhow::Result<Vec<(Uuid, Uuid)>> {
+        // Driven from the open-session partial index (one row per on-duty
+        // driver), so it reads the on-duty set, never the whole history.
+        let rows: Vec<(Uuid, Uuid)> = sqlx::query_as(
+            r#"
+            SELECT s.tenant_id, s.driver_id
+              FROM driver_ops.duty_sessions s
+              JOIN driver_ops.drivers d ON d.id = s.driver_id
+             WHERE s.ended_at IS NULL
+               AND d.status <> 'offline'
+               AND d.active_route_id IS NULL
+               AND NOT EXISTS (
+                     SELECT 1 FROM driver_ops.tasks t
+                      WHERE t.driver_id = d.id
+                        AND t.status IN ('pending', 'in_progress'))
+            "#,
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
 }

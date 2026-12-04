@@ -479,9 +479,44 @@ mod hours_of_service {
         assert_eq!(hos_clock(&[skewed], HosPolicy::default(), now()).on_duty_minutes, 60);
     }
 
+    fn enforcing() -> HosPolicy {
+        HosPolicy { enforce: true, ..HosPolicy::default() }
+    }
+
+    #[test]
+    fn enforcement_off_never_bars_even_past_the_limit() {
+        let policy = HosPolicy::default();
+        let clock = hos_clock(&[closed(13, 1)], policy, now());
+        assert!(!policy.bars(&clock));
+    }
+
+    #[test]
+    fn enforcement_on_reports_enforced_and_bars_past_the_limit() {
+        let clock = hos_clock(&[closed(13, 1)], enforcing(), now());
+        assert!(clock.enforced);
+        assert!(enforcing().bars(&clock));
+    }
+
+    /// Exactly at the limit there is nothing left to start a stretch with.
+    #[test]
+    fn enforcement_bars_at_exactly_the_limit() {
+        let at_limit = DutySession { started_at: now() - Duration::minutes(660), ended_at: Some(now()) };
+        let clock = hos_clock(&[at_limit], enforcing(), now());
+        assert_eq!(clock.remaining_minutes, 0);
+        assert!(!clock.over_limit);
+        assert!(enforcing().bars(&clock));
+    }
+
+    #[test]
+    fn enforcement_leaves_a_driver_with_minutes_left_alone() {
+        let clock = hos_clock(&[closed(10, 1)], enforcing(), now());
+        assert_eq!(clock.remaining_minutes, 120);
+        assert!(!enforcing().bars(&clock));
+    }
+
     #[test]
     fn a_mistyped_policy_is_clamped() {
-        let policy = HosPolicy { max_on_duty_minutes: -5, window_hours: 100_000 };
+        let policy = HosPolicy { max_on_duty_minutes: -5, window_hours: 100_000, enforce: false };
         let clock = hos_clock(&[closed(2, 1)], policy, now());
         assert_eq!(clock.window_hours, 168);
         assert_eq!(clock.limit_minutes, 0);

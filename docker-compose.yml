@@ -604,6 +604,11 @@ services:
       IDENTITY__INTERNAL_URL: http://identity:8001
       FCM__PROJECT_ID: ${FCM_PROJECT_ID:-}
       FCM__SERVICE_ACCOUNT_JSON: ${FCM_SERVICE_ACCOUNT_JSON:-}
+      # Hours of service: true refuses go-online at the limit and takes idle
+      # over-limit drivers off duty. Off = display and record only.
+      HOS__ENFORCE: ${HOS_ENFORCE:-false}
+      # Jurisdiction a new driver's compliance profile opens in (driver.registered).
+      COMPLIANCE__DEFAULT_JURISDICTION: ${DRIVER_COMPLIANCE_JURISDICTION:-PH}
       RUST_LOG: info
     depends_on:
       postgres:

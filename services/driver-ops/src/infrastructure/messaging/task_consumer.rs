@@ -16,6 +16,7 @@ pub async fn start_task_consumer(
     group_id: &str,
     pool: PgPool,
     fcm: Option<Arc<FcmClient>>,
+    registrations: Arc<dyn super::registrations::DriverRegistrations>,
     mut shutdown: watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
     let consumer: StreamConsumer = ClientConfig::new()
@@ -41,7 +42,7 @@ pub async fn start_task_consumer(
                 match result {
                     Ok(msg) => {
                         if let Some(payload) = msg.payload() {
-                            if let Err(e) = handle_task_assigned(payload, &pool, fcm.clone()).await {
+                            if let Err(e) = handle_task_assigned(payload, &pool, fcm.clone(), registrations.as_ref()).await {
                                 tracing::warn!(err = %e, "task consumer: handler error (skipping)");
                             }
                         }
@@ -58,7 +59,12 @@ pub async fn start_task_consumer(
     Ok(())
 }
 
-async fn handle_task_assigned(payload: &[u8], pool: &PgPool, fcm: Option<Arc<FcmClient>>) -> anyhow::Result<()> {
+async fn handle_task_assigned(
+    payload: &[u8],
+    pool: &PgPool,
+    fcm: Option<Arc<FcmClient>>,
+    registrations: &dyn super::registrations::DriverRegistrations,
+) -> anyhow::Result<()> {
     let event: Event<TaskAssigned> = serde_json::from_slice(payload)?;
     let t = event.data;
 
@@ -88,7 +94,7 @@ async fn handle_task_assigned(payload: &[u8], pool: &PgPool, fcm: Option<Arc<Fcm
     // populated on first app login). This guard creates a stub row so the FK doesn't fail.
     // ON CONFLICT (user_id): skip if the driver row already exists. Migration 0014
     // enforces drivers.id = user_id, so this insert's id always matches.
-    sqlx::query(
+    let stub = sqlx::query(
         r#"INSERT INTO driver_ops.drivers (id, user_id, tenant_id, first_name, last_name, phone, status)
            VALUES ($1, $1, $2, 'Driver', '', '', 'offline')
            ON CONFLICT (user_id) DO NOTHING"#,
@@ -97,6 +103,11 @@ async fn handle_task_assigned(payload: &[u8], pool: &PgPool, fcm: Option<Arc<Fcm
     .bind(t.tenant_id)
     .execute(pool)
     .await?;
+    // A stub row is a driver this service is meeting for the first time, so it
+    // is a registration as far as compliance is concerned.
+    if stub.rows_affected() == 1 {
+        super::registrations::announce(registrations, t.tenant_id, t.driver_id).await;
+    }
 
     // The task FK references drivers.id; migration 0014 guarantees it equals user_id.
     // The lookup stays as an existence check on the driver row.

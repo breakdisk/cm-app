@@ -103,6 +103,21 @@ impl LocationService {
 
     pub async fn go_online(&self, driver_id: &DriverId, tenant_id: &TenantId) -> AppResult<()> {
         let mut driver = self.find_or_create_driver(driver_id, tenant_id).await?;
+
+        // HOS gate. Only on the transition onto duty: an app re-sending
+        // go-online on reconnect while already on duty (possibly mid-job) is not
+        // refused here; the sweep decides about them, and it never touches a
+        // driver holding work.
+        if self.hos_policy.enforce && driver.status == DriverStatus::Offline {
+            let clock = self.hours_of_service(driver_id, tenant_id).await?;
+            if self.hos_policy.bars(&clock) {
+                return Err(AppError::BusinessRule(format!(
+                    "HOS_LIMIT_REACHED: {} of {} on-duty minutes used in the last {} hours",
+                    clock.on_duty_minutes, clock.limit_minutes, clock.window_hours,
+                )));
+            }
+        }
+
         // Always run go_online() — never short-circuit on `status == Available`.
         // A driver row may legitimately be Available but have `is_active=false`
         // (e.g. an ops override that bulk-deactivated stale drivers). The short
@@ -157,6 +172,42 @@ impl LocationService {
             .await
             .map_err(AppError::Internal)?;
         Ok(hos_clock(&sessions, self.hos_policy, now))
+    }
+
+    /// With `HOS__ENFORCE` on: take every over-limit driver who holds no work
+    /// off duty. Returns how many were. A no-op while enforcement is off.
+    pub async fn enforce_hos(&self) -> AppResult<usize> {
+        if !self.hos_policy.enforce {
+            return Ok(0);
+        }
+        let idle = self.duty_repo.list_on_duty_without_work().await.map_err(AppError::Internal)?;
+        let mut forced = 0;
+        for (tenant_id, driver_id) in idle {
+            let (tenant, driver) = (TenantId::from_uuid(tenant_id), DriverId::from_uuid(driver_id));
+            let clock = match self.hours_of_service(&driver, &tenant).await {
+                Ok(c) => c,
+                Err(e) => {
+                    tracing::warn!(%driver_id, err = %e, "HOS sweep: could not read the clock; skipped");
+                    continue;
+                }
+            };
+            if !self.hos_policy.bars(&clock) {
+                continue;
+            }
+            // go_offline re-checks the active route, so a route assigned since
+            // the listing still keeps the driver on duty.
+            match self.go_offline(&driver).await {
+                Ok(()) => {
+                    forced += 1;
+                    tracing::info!(
+                        %driver_id, on_duty_minutes = clock.on_duty_minutes,
+                        limit_minutes = clock.limit_minutes, "HOS sweep: driver taken off duty",
+                    );
+                }
+                Err(e) => tracing::info!(%driver_id, err = %e, "HOS sweep: driver left on duty"),
+            }
+        }
+        Ok(forced)
     }
 
     // The clock is display-only, so a failed duty write is logged and never

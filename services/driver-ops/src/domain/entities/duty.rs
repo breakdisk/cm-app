@@ -1,9 +1,12 @@
 //! Hours of service: how long a driver has been on duty — go-online to
 //! go-offline — over a rolling window, against a configured limit.
 //!
-//! Display and record only. Nothing here refuses work: the limit is a figure the
-//! driver sees, not a gate, until enforcement is decided (roadmap
-//! `docs/superpowers/plans/2026-09-15-mobile-design-remaining-gaps.md`, default 2).
+//! Display and record by default. With `HOS__ENFORCE=true` the limit becomes a
+//! gate: going on duty is refused once the window is used up, and a sweep takes
+//! an over-limit driver off duty, but only one holding no open route or task
+//! (a driver is never pulled off a job half-done). Off until the owner turns it
+//! on (roadmap `docs/superpowers/plans/2026-09-15-mobile-design-remaining-gaps.md`,
+//! default 2).
 //!
 //! The clock mirrors the platform's own duty state. A driver who closes the app
 //! without going off duty is still on duty to dispatch, so they are on duty here
@@ -29,11 +32,13 @@ pub struct HosPolicy {
     pub max_on_duty_minutes: i64,
     /// Rolling window length in hours (14).
     pub window_hours: i64,
+    /// `HOS__ENFORCE`. False: the clock is shown and recorded, never a gate.
+    pub enforce: bool,
 }
 
 impl Default for HosPolicy {
     fn default() -> Self {
-        Self { max_on_duty_minutes: 660, window_hours: 14 }
+        Self { max_on_duty_minutes: 660, window_hours: 14, enforce: false }
     }
 }
 
@@ -50,6 +55,13 @@ impl HosPolicy {
     pub fn limit_minutes(&self) -> i64 {
         self.max_on_duty_minutes.max(0)
     }
+
+    /// Whether this clock bars the driver from (staying) on duty. Always false
+    /// while enforcement is off. "Used up" is no minutes left, so a driver at
+    /// exactly the limit may not start another stretch.
+    pub fn bars(&self, clock: &HosClock) -> bool {
+        self.enforce && clock.remaining_minutes == 0
+    }
 }
 
 /// What the driver app shows. Serialised as the `GET /v1/drivers/me/hos` body.
@@ -64,7 +76,7 @@ pub struct HosClock {
     pub on_duty_since: Option<DateTime<Utc>>,
     /// Minutes since `on_duty_since`; 0 when off duty.
     pub current_stretch_minutes: i64,
-    /// Always false today: the clock is shown and recorded, never enforced.
+    /// True when `HOS__ENFORCE` is on and the limit is a gate, not just a figure.
     pub enforced: bool,
 }
 
@@ -100,6 +112,6 @@ pub fn hos_clock(sessions: &[DutySession], policy: HosPolicy, now: DateTime<Utc>
         over_limit: on_duty_minutes > limit_minutes,
         on_duty_since,
         current_stretch_minutes: on_duty_since.map_or(0, |since| (now - since).num_minutes().max(0)),
-        enforced: false,
+        enforced: policy.enforce,
     }
 }

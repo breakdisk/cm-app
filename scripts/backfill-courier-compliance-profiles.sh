@@ -25,6 +25,12 @@
 # fall to zero, and only then enforce.
 #
 #   Usage: bash scripts/backfill-courier-compliance-profiles.sh [--apply]
+#          TIER=drivers bash scripts/backfill-courier-compliance-profiles.sh [--apply]
+#
+# TIER=couriers (default) replays OmniDeliv couriers from field-ops. TIER=drivers
+# replays LogisticOS drivers (full-time and gig) from driver-ops, which started
+# publishing `driver.registered` later and only for drivers it creates from then
+# on. Both carry the identity user id, so a person on both tiers gets one profile.
 #
 # Without --apply it prints what it would publish and exits (dry run).
 
@@ -82,16 +88,23 @@ echo
 # `entity_id` and sends it back on every status change, and field-ops looks a
 # courier up by `user_id` when that verdict arrives. ADR-0015 makes the two
 # equal today; depending on that here would break silently the day it changed.
-ROWS="$(docker exec -i "$PG_CONTAINER" psql -U logisticos -d svc_field_ops -At -F'|' -c \
-  "SELECT tenant_id, user_id FROM field_ops.couriers ORDER BY created_at")"
+case "${TIER:-couriers}" in
+  couriers) ROWS="$(docker exec -i "$PG_CONTAINER" psql -U logisticos -d svc_field_ops -At -F'|' -c \
+              "SELECT tenant_id, user_id FROM field_ops.couriers ORDER BY created_at")" ;;
+  # drivers.id = user_id since driver-ops migration 0014; user_id for the same
+  # reason as above.
+  drivers)  ROWS="$(docker exec -i "$PG_CONTAINER" psql -U logisticos -d svc_driver_ops -At -F'|' -c \
+              "SELECT tenant_id, user_id FROM driver_ops.drivers ORDER BY created_at")" ;;
+  *) echo "ERROR: TIER must be 'couriers' or 'drivers', got '${TIER}'."; exit 1 ;;
+esac
 
 if [ -z "$ROWS" ]; then
-  echo "No couriers found. Nothing to backfill."
+  echo "No ${TIER:-couriers} found. Nothing to backfill."
   exit 0
 fi
 
 COUNT="$(printf '%s\n' "$ROWS" | wc -l | tr -d ' ')"
-echo "$COUNT courier(s) to announce."
+echo "$COUNT ${TIER:-couriers} row(s) to announce."
 echo
 
 # Find the console producer the same way create-kafka-topics.sh finds
