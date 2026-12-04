@@ -16,15 +16,15 @@ use chrono::{Duration, Utc};
 use uuid::Uuid;
 
 use logisticos_omnideliv::domain::entities::{
-    Basket, BasketLine, BasketStatus, LegStatus, LineState, Order, SelectedModifier, Table,
+    Basket, BasketLine, BasketStatus, CatalogItem, CatalogSource, LegStatus, LineState, Order, SelectedModifier, Table,
     TableSession, Vendor, VendorLeg, Venue, VenueKind, Vertical,
 };
 use logisticos_omnideliv::domain::repositories::{
-    BasketRepository, LegTransition, OrderRepository, VendorLegRepository, VendorRepository,
+    BasketRepository, CatalogRepository, LegTransition, OrderRepository, VendorLegRepository, VendorRepository,
     VenueRepository,
 };
 use logisticos_omnideliv::infrastructure::db::{
-    PgBasketRepository, PgOrderRepository, PgVendorLegRepository, PgVendorRepository,
+    PgBasketRepository, PgCatalogRepository, PgOrderRepository, PgVendorLegRepository, PgVendorRepository,
     PgVenueRepository,
 };
 
@@ -61,6 +61,8 @@ struct Fixture {
     vendor:  Uuid,
     table:   Table,
     venue:   Uuid,
+    /// Real catalog rows: `basket_lines.item_id` is a foreign key.
+    items:   [Uuid; 3],
     baskets: PgBasketRepository,
     legs:    PgVendorLegRepository,
     venues:  PgVenueRepository,
@@ -86,7 +88,28 @@ impl Fixture {
         let table = Table::new(venue.id, tenant, "T12", now).expect("table");
         venues.create_tables(std::slice::from_ref(&table)).await.expect("create table");
 
+        let catalog = PgCatalogRepository::new(pool.clone());
+        let mut items = [Uuid::nil(); 3];
+        for (slot, (sku, name)) in items.iter_mut().zip([
+            ("adobo", "Chicken Adobo"), ("rice", "Garlic Rice"), ("halo", "Halo-Halo"),
+        ]) {
+            let item = CatalogItem {
+                id: Uuid::new_v4(), tenant_id: tenant, vendor_id: vendor.id,
+                sku: sku.into(), name: name.into(), description: None, price_cents: 10_000,
+                modifiers: Vec::new(), allergens: vec![], dietary_tags: vec![],
+                category: None,
+                allergens_declared_at: Some(now),
+                vertical_attrs: serde_json::json!({}), is_listed: true,
+                source: CatalogSource::Manual, external_id: None, synced_at: None,
+                image_key: None,
+                created_at: now, updated_at: now,
+            };
+            catalog.save_item(&item).await.expect("save item");
+            *slot = item.id;
+        }
+
         Fixture {
+            items,
             baskets: PgBasketRepository::new(pool.clone()),
             legs: PgVendorLegRepository::new(pool.clone()),
             venues,
@@ -114,14 +137,14 @@ impl Fixture {
     async fn basket(&self, customer: Uuid) -> Basket {
         let mut b = Basket::new(self.tenant, customer);
         let si = b.browse_sub_intent(Vertical::Restaurant);
-        b.add_line(BasketLine::propose(b.id, si, self.tenant, self.vendor, Uuid::new_v4(), 2, 12_000, "browse")
+        b.add_line(BasketLine::propose(b.id, si, self.tenant, self.vendor, self.items[0], 2, 12_000, "browse")
             .with_modifiers(vec![SelectedModifier {
                 group_id: Uuid::new_v4(), group_name: "Size".into(),
                 option_id: Uuid::new_v4(), option_name: "Large".into(),
                 price_delta_cents: 2_000,
             }]));
-        b.add_line(BasketLine::propose(b.id, si, self.tenant, self.vendor, Uuid::new_v4(), 1, 9_000, "browse"));
-        let mut gone = BasketLine::propose(b.id, si, self.tenant, self.vendor, Uuid::new_v4(), 5, 1_000, "browse");
+        b.add_line(BasketLine::propose(b.id, si, self.tenant, self.vendor, self.items[1], 1, 9_000, "browse"));
+        let mut gone = BasketLine::propose(b.id, si, self.tenant, self.vendor, self.items[2], 5, 1_000, "browse");
         gone.state = LineState::Rejected;
         b.add_line(gone);
         self.baskets.save(&b).await.expect("save basket");
@@ -161,7 +184,7 @@ async fn the_kitchen_ticket_carries_items_table_and_fulfilment() {
     assert_eq!(at_table.lines.len(), 2, "the rejected line is not on the ticket: {:?}", at_table.lines);
     let large = at_table.lines.iter().find(|l| l.qty == 2).expect("the 2x line");
     assert_eq!(large.modifiers, vec!["Size: Large".to_string()]);
-    assert_eq!(large.name, "Item", "no catalog row -> the plain fallback, not a failure");
+    assert_eq!(large.name, "Chicken Adobo", "the name is joined from the catalog");
 
     let courier = rows.iter().find(|r| r.order_id == delivery.id).expect("delivery leg listed");
     assert_eq!(courier.fulfilment, "delivery");
