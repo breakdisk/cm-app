@@ -171,6 +171,10 @@ pub trait DutySessionRepository: Send + Sync {
     async fn close_open(&self, tenant_id: Uuid, driver_id: Uuid, at: DateTime<Utc>) -> anyhow::Result<bool>;
     /// Sessions still open or ended after `since`, oldest first.
     async fn list_overlapping(&self, tenant_id: Uuid, driver_id: Uuid, since: DateTime<Utc>) -> anyhow::Result<Vec<DutySession>>;
+    /// `(tenant_id, driver_id)` of every driver on duty with nothing in hand:
+    /// not offline, an open duty session, no active route, no pending or
+    /// in-progress task. The only drivers the HOS sweep may take off duty.
+    async fn list_on_duty_without_work(&self) -> anyhow::Result<Vec<(Uuid, Uuid)>>;
 }
 
 /// One shipment a driver dropped. See `domain::value_objects::leave_policy`.

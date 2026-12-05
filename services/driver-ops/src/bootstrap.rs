@@ -69,6 +69,14 @@ pub async fn run() -> anyhow::Result<()> {
     let fcm_for_offers = fcm_client.clone();
     let fcm_for_cancels = fcm_client.clone();
 
+    // `driver.registered` -> compliance opens the driver's profile.
+    let registrations: Arc<dyn crate::infrastructure::messaging::registrations::DriverRegistrations> =
+        Arc::new(crate::infrastructure::messaging::registrations::KafkaDriverRegistrations::new(
+            Arc::clone(&kafka),
+            cfg.compliance.default_jurisdiction.clone(),
+        ));
+    let registrations_for_tasks = Arc::clone(&registrations);
+
     // Spawn TASK_ASSIGNED consumer — creates driver_ops.tasks rows on dispatch.
     let pool_for_tasks    = pool.clone();
     let brokers_for_tasks = cfg.kafka.brokers.clone();
@@ -80,6 +88,7 @@ pub async fn run() -> anyhow::Result<()> {
             &group_for_tasks,
             pool_for_tasks,
             fcm_client,
+            registrations_for_tasks,
             shutdown_rx_tasks,
         ).await {
             tracing::error!("Task consumer crashed: {e}");
@@ -162,10 +171,10 @@ pub async fn run() -> anyhow::Result<()> {
     let duty_repo     = Arc::new(crate::infrastructure::db::PgDutySessionRepository::new(pool.clone()));
 
     // Application services
-    let driver_service = Arc::new(DriverService::new(
-        Arc::clone(&driver_repo) as _,
-        Arc::clone(&duty_repo) as _,
-    ));
+    let driver_service = Arc::new(
+        DriverService::new(Arc::clone(&driver_repo) as _, Arc::clone(&duty_repo) as _)
+            .with_registrations(Arc::clone(&registrations)),
+    );
     let task_service = Arc::new(TaskService::new(
         Arc::clone(&task_repo) as _,
         Arc::clone(&driver_repo) as _,
@@ -187,8 +196,35 @@ pub async fn run() -> anyhow::Result<()> {
         crate::domain::entities::HosPolicy {
             max_on_duty_minutes: cfg.hos.max_on_duty_minutes,
             window_hours:        cfg.hos.window_hours,
+            enforce:             cfg.hos.enforce,
         },
     ));
+
+    // HOS sweep — only when HOS__ENFORCE is on. Once a minute is finer than the
+    // clock needs (it counts whole minutes) and costs one indexed read of the
+    // on-duty set.
+    if cfg.hos.enforce {
+        let sweep = Arc::clone(&location_service);
+        let mut shutdown_rx_hos = shutdown_rx.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
+            loop {
+                tokio::select! {
+                    _ = tick.tick() => {
+                        if let Err(e) = sweep.enforce_hos().await {
+                            tracing::warn!(err = %e, "HOS sweep failed");
+                        }
+                    }
+                    _ = shutdown_rx_hos.changed() => break,
+                }
+            }
+        });
+        tracing::info!(
+            max_on_duty_minutes = cfg.hos.max_on_duty_minutes,
+            window_hours = cfg.hos.window_hours,
+            "HOS enforcement ON: go-online refused and idle drivers taken off duty at the limit",
+        );
+    }
 
     // Broadcast channel for WebSocket roster streaming — location + status (capacity 512)
     let (roster_tx, _) = broadcast::channel::<RosterEvent>(512);

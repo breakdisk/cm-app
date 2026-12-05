@@ -665,6 +665,20 @@ async fn get_shipment_billing(
     }))))
 }
 
+/// A token that only drives: every role is a field role.
+///
+/// `shipments_tenant_wide` gives drivers the whole tenant, and it has to: a
+/// driver reads the shipments it carries by id and order-intake does not know
+/// who carries what. The *list* is different. It enumerates every customer's
+/// shipment, no driver app calls it, and a neighbourhood rider is a plain
+/// `driver` token, so the list is refused to field workers with no partner
+/// scope. A rider bound to a partner (`pid`) keeps it, narrowed to that
+/// partner's linked shipments. A user who also holds a staff role (dispatcher,
+/// readonly, ...) is judged by that role.
+fn field_worker_only(roles: &[String]) -> bool {
+    !roles.is_empty() && roles.iter().all(|r| matches!(r.as_str(), "driver" | "courier"))
+}
+
 async fn list_shipments(
     State(s): State<AppState>,
     claims: AuthClaims,
@@ -672,6 +686,11 @@ async fn list_shipments(
 ) -> impl IntoResponse {
     claims.require_permission(permissions::SHIPMENT_READ)?;
     let partner = partner_access(&claims)?;
+    // A rider bound to a partner is already narrowed to that partner's linked
+    // shipments by `partner`; only an unbound field worker would see the tenant.
+    if field_worker_only(&claims.roles) && matches!(partner, logisticos_auth::partner::PartnerAccess::Unscoped) {
+        return Err(AppError::Forbidden { resource: "shipment list".into() });
+    }
     let (shipments, total) = s.query.list(&actor_of(&claims), partner, q).await?;
     Ok::<_, AppError>((StatusCode::OK, Json(serde_json::json!({
         "shipments": shipments,
@@ -884,4 +903,31 @@ async fn run_address_lookup(
         "data":  rows,
         "total": total,
     }))))
+}
+
+#[cfg(test)]
+mod list_scope_tests {
+    use super::field_worker_only;
+
+    fn roles(r: &[&str]) -> Vec<String> { r.iter().map(|s| (*s).to_owned()).collect() }
+
+    #[test]
+    fn a_driver_or_courier_token_may_not_list_the_tenant() {
+        assert!(field_worker_only(&roles(&["driver"])));
+        assert!(field_worker_only(&roles(&["courier"])));
+        assert!(field_worker_only(&roles(&["driver", "courier"])));
+    }
+
+    #[test]
+    fn a_staff_role_keeps_the_list() {
+        for staff in ["admin", "tenant_admin", "dispatcher", "hub_scanner", "readonly", "partner", "merchant"] {
+            assert!(!field_worker_only(&roles(&[staff])), "{staff}");
+            assert!(!field_worker_only(&roles(&["driver", staff])), "driver + {staff}");
+        }
+    }
+
+    #[test]
+    fn no_roles_is_left_to_the_permission_check() {
+        assert!(!field_worker_only(&[]));
+    }
 }

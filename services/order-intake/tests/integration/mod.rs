@@ -4276,6 +4276,21 @@ mod scope_over_http {
         }
     }
 
+    /// A field worker with no partner binding would see every customer's
+    /// shipment in the tenant, so the list is refused; a staff role keeps it.
+    #[tokio::test]
+    async fn an_unbound_driver_token_may_not_list_the_tenant() {
+        let Some(pg) = pg().await else { return };
+        let tenant = Uuid::new_v4();
+        seed(&pg, tenant, Uuid::new_v4()).await;
+
+        let driver = token(&pg, tenant, Uuid::new_v4(), "driver", None);
+        get(&pg, "/v1/shipments", &driver).await.assert_status(StatusCode::FORBIDDEN);
+
+        let readonly = token(&pg, tenant, Uuid::new_v4(), "readonly", None);
+        get(&pg, "/v1/shipments", &readonly).await.assert_status(StatusCode::OK);
+    }
+
     #[tokio::test]
     async fn partner_token_gets_404_for_an_unlinked_shipment_and_200_for_a_linked_one() {
         let Some(pg) = pg().await else { return };
