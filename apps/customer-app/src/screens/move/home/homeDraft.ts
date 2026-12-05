@@ -75,6 +75,12 @@ export function setItem(room: string, key: string, patch: Partial<{ qty: number;
   });
 }
 
+/** Both ends written well enough to price: the server geocodes them. */
+export function routeReady(d: Pick<HomeDraft, 'origin' | 'destination'>): boolean {
+  return d.origin.line1.trim().length >= 5 && d.origin.city.trim().length >= 2 &&
+    d.destination.line1.trim().length >= 5 && d.destination.city.trim().length >= 2;
+}
+
 function subscribe(l: () => void) {
   listeners.add(l);
   return () => { listeners.delete(l); };

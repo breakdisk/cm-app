@@ -55,6 +55,15 @@ on:
         options:
           - release
           - debug
+      abi:
+        description: "Native ABI (x86 or x86_64 for an emulator; arm64-v8a for phones)"
+        type: choice
+        required: true
+        default: arm64-v8a
+        options:
+          - arm64-v8a
+          - x86
+          - x86_64
 
 concurrency:
   group: customer-apk-${{ github.ref }}
@@ -123,6 +132,8 @@ jobs:
       # every real test device; x86/x86_64 exist for emulators and armeabi-v7a
       # for hardware old enough not to matter here. Building one instead of
       # four is most of the remaining wall time.
+      # The `abi` input picks another one for an emulator (x86 on an API 30
+      # x86 image, which cannot run arm64 code); the default is unchanged.
       - name: Raise Gradle memory and build a single ABI
         working-directory: apps/customer-app/android
         run: |
@@ -130,7 +141,7 @@ jobs:
             echo ""
             echo "# Set by .github/workflows/build-customer-apk-github.yml"
             echo "org.gradle.jvmargs=-Xmx5g -XX:MaxMetaspaceSize=2g"
-            echo "reactNativeArchitectures=arm64-v8a"
+            echo "reactNativeArchitectures=${{ inputs.abi || 'arm64-v8a' }}"
           } >> gradle.properties
           tail -5 gradle.properties
 
