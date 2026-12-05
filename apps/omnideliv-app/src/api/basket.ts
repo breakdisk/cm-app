@@ -1,4 +1,4 @@
-import { apiFetch } from "./client";
+import { ApiError, apiFetch } from "./client";
 
 /** One thing the mesh's verification found while checking proposed lines. */
 export interface BasketConflict {
@@ -82,4 +82,30 @@ export function removeLine(basketId: string, lineId: string): Promise<BasketView
   return apiFetch<BasketView>(`/v1/omnideliv/baskets/${basketId}/lines/${lineId}`, {
     method: "DELETE",
   });
+}
+
+/**
+ * Add to the basket the customer is building, opening one if needed.
+ *
+ * A basket is closed once it has been ordered: the server answers 409 to any
+ * further add. The browse screen can still be holding that basket (the
+ * customer checked out and came back for more), so a 409 means "start a new
+ * one", not "fail". Retried once only; a second 409 on a basket made a moment
+ * ago is a real problem and surfaces as an error.
+ */
+export async function addToOpenBasket(
+  current: BasketView | null,
+  vendorId: string,
+  itemId: string,
+  qty = 1,
+  modifiers: string[] = []
+): Promise<BasketView> {
+  const b = current ?? (await createBasket());
+  try {
+    return await addLine(b.id, vendorId, itemId, qty, modifiers);
+  } catch (e) {
+    if (!(current && e instanceof ApiError && e.status === 409)) throw e;
+    const fresh = await createBasket();
+    return addLine(fresh.id, vendorId, itemId, qty, modifiers);
+  }
 }

@@ -123,6 +123,42 @@ impl VenueRepository for PgVenueRepository {
         Ok(row.get("n"))
     }
 
+    async fn count_recent_sessions(&self, table_id: Uuid, since: DateTime<Utc>) -> anyhow::Result<i64> {
+        let row = sqlx::query(
+            r#"
+            SELECT COUNT(*) AS n FROM omnideliv.table_sessions
+             WHERE table_id = $1 AND created_at > $2
+            "#,
+        )
+        .bind(table_id)
+        .bind(since)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(row.get::<i64, _>("n"))
+    }
+
+    async fn end_live_sessions(
+        &self,
+        tenant_id: Uuid,
+        table_id: Uuid,
+        now: DateTime<Utc>,
+    ) -> anyhow::Result<u64> {
+        let r = sqlx::query(
+            r#"
+            UPDATE omnideliv.table_sessions
+               SET ended_at = $3
+             WHERE table_id = $1 AND tenant_id = $2
+               AND ended_at IS NULL AND expires_at > $3
+            "#,
+        )
+        .bind(table_id)
+        .bind(tenant_id)
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+        Ok(r.rows_affected())
+    }
+
     async fn create_session(&self, s: &TableSession) -> anyhow::Result<()> {
         sqlx::query(
             r#"

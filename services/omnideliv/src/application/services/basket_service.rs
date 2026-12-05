@@ -3,9 +3,16 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 use crate::domain::entities::{
-    Basket, BasketDelta, BasketLine, SubIntent, SubIntentSource, SubIntentStatus, Vertical,
+    Basket, BasketDelta, BasketLine, BasketStatus, SubIntent, SubIntentSource, SubIntentStatus, Vertical,
 };
 use crate::domain::repositories::{BasketRepository, CatalogRepository, VendorRepository};
+
+/// The basket has already been checked out (or abandoned) and is no longer
+/// editable. Typed so the HTTP layer can answer 409 — the client's cue to
+/// start a fresh basket — rather than a 500.
+#[derive(Debug, thiserror::Error)]
+#[error("this basket has already been ordered — start a new one")]
+pub struct BasketClosed;
 
 pub struct BasketService {
     baskets: Arc<dyn BasketRepository>,
@@ -76,6 +83,14 @@ impl BasketService {
                 .find_by_id(tenant_id, basket_id)
                 .await?
                 .ok_or_else(|| anyhow::anyhow!("basket {basket_id} not found"))?;
+
+            // A basket that has been checked out is the record of what was
+            // ordered — the kitchen ticket is read from it. Editing it after
+            // the fact would change a ticket the customer already paid for
+            // (or was billed for) without changing the bill.
+            if basket.status != BasketStatus::Draft {
+                return Err(anyhow::Error::new(BasketClosed));
+            }
 
             f(&mut basket);
 

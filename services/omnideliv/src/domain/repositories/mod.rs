@@ -337,6 +337,25 @@ pub trait BasketRepository: Send + Sync {
 
     /// Persists the basket and its sub-intents and lines as one unit.
     async fn save(&self, basket: &Basket) -> anyhow::Result<()>;
+
+    /// Take the basket for one checkout: `draft` -> `confirmed`, bumping the
+    /// version so any edit already in flight loses its optimistic lock.
+    ///
+    /// Returns false when it is already confirmed (or abandoned). That is what
+    /// stops a retried or double-tapped checkout placing a second order — and
+    /// a second charge, and a second kitchen ticket — from one basket, and
+    /// what stops a basket changing after its order exists.
+    async fn claim_for_checkout(
+        &self,
+        tenant_id: Uuid,
+        basket_id: Uuid,
+        expected_version: i64,
+    ) -> anyhow::Result<bool>;
+
+    /// Give a claimed basket back (`confirmed` -> `draft`) when checkout
+    /// failed before anything irreversible happened, so the customer can fix
+    /// the problem and try again.
+    async fn release_checkout(&self, tenant_id: Uuid, basket_id: Uuid) -> anyhow::Result<()>;
 }
 
 #[async_trait]
@@ -530,6 +549,25 @@ pub struct VendorLegRow {
     pub ready_in_minutes:     Option<i32>,
     pub accepted_at:          Option<chrono::DateTime<chrono::Utc>>,
     pub created_at:           chrono::DateTime<chrono::Utc>,
+    /// `delivery` or `dine_in`. A kitchen hands a table order to a diner and a
+    /// delivery order to a courier; the tablet must know which before it
+    /// offers "Handed over".
+    pub fulfilment:           String,
+    /// The table's printed label, for a dine-in order. `None` for delivery, and
+    /// for a dine-in order whose table has since been deleted.
+    pub table_label:          Option<String>,
+    /// What to cook: this store's chargeable lines only. Never another
+    /// store's lines — a foodcourt neighbour has no reason to see them.
+    pub lines:                Vec<TicketLine>,
+}
+
+/// One line of a kitchen ticket.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct TicketLine {
+    pub name:      String,
+    pub qty:       i32,
+    /// Chosen options, already named ("Size: Large"), in the order chosen.
+    pub modifiers: Vec<String>,
 }
 
 /// A leg the sweep is considering.
@@ -637,6 +675,27 @@ pub trait VenueRepository: Send + Sync {
     /// does not need fifty, and without this a photographed code is an
     /// unbounded session factory.
     async fn count_live_sessions(&self, table_id: Uuid, now: DateTime<Utc>) -> anyhow::Result<i64>;
+
+    /// How many sessions this table has STARTED since `since`, live or not.
+    ///
+    /// What the scan cap counts. Counting live sessions let a busy table fill
+    /// up: nothing ends a session but its 120-minute expiry, so eight parties
+    /// (or one diner whose phone lost its session eight times) in two hours
+    /// locked the code for everyone with the indistinguishable 404. A window
+    /// of recent starts still bounds one photographed code as a session
+    /// factory, and lets a table turn over on its own.
+    async fn count_recent_sessions(&self, table_id: Uuid, since: DateTime<Utc>) -> anyhow::Result<i64>;
+
+    /// End every live session at a table, for staff clearing it between
+    /// parties. Returns how many ended. Scoped to the tenant, so a guessed
+    /// table id ends nothing. An ended session can still read its orders; it
+    /// can no longer add to a basket.
+    async fn end_live_sessions(
+        &self,
+        tenant_id: Uuid,
+        table_id: Uuid,
+        now: DateTime<Utc>,
+    ) -> anyhow::Result<u64>;
 
     async fn create_session(&self, session: &TableSession) -> anyhow::Result<()>;
 

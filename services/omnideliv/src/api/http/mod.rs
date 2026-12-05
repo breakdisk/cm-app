@@ -57,9 +57,11 @@ pub struct AppState {
     /// How long a scanned table session lives. Minutes, not hours — the
     /// credential that mints it is printed on vinyl in a public room.
     pub table_session_mins: i64,
-    /// Live sessions one table may hold at once, so a photographed code is not
+    /// Sessions one table may start per window, so a photographed code is not
     /// an unbounded session factory.
     pub table_session_cap:  i64,
+    /// The window `table_session_cap` counts session starts over.
+    pub table_session_cap_window_mins: i64,
     pub table_scan_base_url: String,
     /// See `Config::online_payment_enabled`. Surfaced to the diner client so a
     /// payment option that cannot work is never offered.

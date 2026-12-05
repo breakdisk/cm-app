@@ -91,6 +91,42 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/v1/omnideliv/venues/:venue_id/tables", get(list_tables))
         .route("/v1/omnideliv/venues/tables/:table_id/rotate", post(rotate))
         .route("/v1/omnideliv/venues/tables/:table_id/printed", post(mark_printed))
+        .route("/v1/omnideliv/venues/tables/:table_id/clear", post(clear))
+}
+
+#[derive(Debug, Serialize)]
+pub struct ClearResponse {
+    pub table_id: Uuid,
+    /// How many diner sessions were ended.
+    pub ended:    u64,
+}
+
+/// `POST /v1/omnideliv/venues/tables/:table_id/clear` — staff clearing a table
+/// between parties.
+///
+/// Ends every live session at the table. Those diners keep reading their own
+/// orders (the order list and tracking are keyed on the token, not the live
+/// row) but can add nothing more, so the next party starts clean. Distinct
+/// from closing the table, which refuses new scans; a cleared table is
+/// immediately scannable again.
+async fn clear(
+    State(st): State<Arc<AppState>>,
+    claims: AuthClaims,
+    Path(table_id): Path<Uuid>,
+) -> Result<Json<ClearResponse>, StatusCode> {
+    if !claims.has_permission(VENDORS_MANAGE) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let ended = st
+        .venues
+        .end_live_sessions(claims.tenant_id, table_id, Utc::now())
+        .await
+        .map_err(|e| {
+            tracing::error!(err = %e, %table_id, "clear table failed");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
+    tracing::info!(%table_id, ended, actor = %claims.user_id, "table cleared");
+    Ok(Json(ClearResponse { table_id, ended }))
 }
 
 /// `POST /v1/omnideliv/tables/:token/session` — a diner scanned the code.
@@ -156,10 +192,13 @@ async fn scan(
 
     // The cap is what stops one photographed code being an unbounded session
     // factory. Checked after `orderable_now` because a closed table should not
-    // even be counted.
+    // even be counted. It counts sessions STARTED in a recent window, not
+    // sessions still live: nothing ends a session but its expiry, so counting
+    // live ones let a busy table fill up and refuse every new party.
+    let since = now - Duration::minutes(st.table_session_cap_window_mins);
     let live = st
         .venues
-        .count_live_sessions(table.id, now)
+        .count_recent_sessions(table.id, since)
         .await
         .map_err(|e| {
             tracing::error!(err = %e, "live session count failed");
@@ -169,7 +208,8 @@ async fn scan(
         tracing::warn!(
             venue_id = %venue.id, table_id = %table.id, live,
             cap = st.table_session_cap,
-            "scan refused — this table already holds its cap of live sessions",
+            window_mins = st.table_session_cap_window_mins,
+            "scan refused — this table already started its cap of sessions in the window",
         );
         return Err(StatusCode::NOT_FOUND);
     }

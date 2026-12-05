@@ -10,7 +10,7 @@ import { ActivityIndicator, FlatList, Image, Pressable, Text, View } from "react
 import { SafeAreaView } from "react-native-safe-area-context";
 import { useLocalSearchParams, useRouter } from "expo-router";
 
-import { addLine, createBasket, type BasketView } from "@/api/basket";
+import { addToOpenBasket, type BasketView } from "@/api/basket";
 import { ModifierPicker } from "@/components/ModifierPicker";
 import {
   itemPhotoUrl,
@@ -117,9 +117,9 @@ export default function Browse() {
       if (!resolvedVendorId) return;
       try {
         // The basket is created lazily on the first add, so browsing without
-        // buying leaves no empty baskets behind.
-        const b = basket ?? (await createBasket());
-        setBasket(await addLine(b.id, resolvedVendorId, item.item_id, 1, modifiers));
+        // buying leaves no empty baskets behind -- and replaced if the one held
+        // here has already been ordered.
+        setBasket(await addToOpenBasket(basket, resolvedVendorId, item.item_id, 1, modifiers));
       } catch (e) {
         // A rejected selection comes back as a 400 with the server's own words
         // ("Size needs at least 1 selection"), which is more use than a generic
