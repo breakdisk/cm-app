@@ -20,3 +20,4 @@ chrono.workspace     = true
 tracing.workspace    = true
 rdkafka = { workspace = true }
 tokio   = { workspace = true }
+base64.workspace = true

@@ -53,6 +53,10 @@ pub struct PaymentConsumer {
 
 impl PaymentConsumer {
     pub fn new(brokers: &str, group_id: &str, svc: Arc<ShipmentService>) -> anyhow::Result<Self> {
+        // Not retried (ADR-0020): `handle_failed` cancels, saves, and then
+        // publishes `shipment.cancelled`. A retry after a failed publish finds
+        // the shipment already cancelled and reports success, so the event is
+        // lost with nothing on the dead-letter topic to say so.
         let inner = KafkaConsumer::new(
             brokers,
             &format!("{group_id}-payment"),
@@ -216,9 +220,10 @@ pub async fn handle_captured(shipment_id: Uuid, event_tenant: Uuid, svc: &Shipme
     }
 
     if !failures.is_empty() {
-        // Leave `pending_dispatch_events` in place and fail the message, so
-        // Kafka redelivers and the block above retries the publish. The
-        // `Paid` state is already saved, so nothing is charged twice.
+        // Leave `pending_dispatch_events` in place and fail the message, which
+        // puts it on the dead-letter topic. Running it again resumes at the
+        // publish. The `Paid` state is already saved, so nothing is charged
+        // twice.
         anyhow::bail!(
             "shipment {shipment_id}: {} of 3 held dispatch events failed to republish ({:?}) —              retained for redelivery",
             failures.len(),

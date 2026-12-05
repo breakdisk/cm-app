@@ -19,7 +19,11 @@
 use std::sync::Arc;
 
 use anyhow::Context;
-use logisticos_events::{consumer::KafkaConsumer, topics};
+use logisticos_events::{
+    consumer::KafkaConsumer,
+    retry::{Permanent, RetryPolicy},
+    topics,
+};
 use uuid::Uuid;
 
 use crate::application::services::subscription_service::SUBSCRIPTION_PURPOSE;
@@ -41,7 +45,10 @@ impl SubscriptionPaymentConsumer {
             &format!("{group_id}-subscription-payments"),
             &[topics::PAYMENT_INTENT_CAPTURED],
         )
-        .context("Failed to create SubscriptionPaymentConsumer Kafka client")?;
+        .context("Failed to create SubscriptionPaymentConsumer Kafka client")?
+        // Safe to run again: the period is keyed on the intent id and saved in
+        // one statement, and nothing after that save can fail the handler.
+        .with_retry(RetryPolicy::idempotent());
         Ok(Self { inner, svc })
     }
 
@@ -72,13 +79,13 @@ async fn handle(json: serde_json::Value, svc: &SubscriptionService) -> anyhow::R
         .get("reference_id")
         .and_then(|v| v.as_str())
         .and_then(|s| s.parse().ok())
-        .ok_or_else(|| anyhow::anyhow!("subscription capture event missing/invalid reference_id"))?;
+        .ok_or_else(|| Permanent(anyhow::anyhow!("subscription capture event missing/invalid reference_id")))?;
 
     let intent_id: Uuid = data
         .get("intent_id")
         .and_then(|v| v.as_str())
         .and_then(|s| s.parse().ok())
-        .ok_or_else(|| anyhow::anyhow!("subscription capture event missing/invalid intent_id"))?;
+        .ok_or_else(|| Permanent(anyhow::anyhow!("subscription capture event missing/invalid intent_id")))?;
 
     svc.apply_captured_payment(subscription_id, intent_id).await
 }

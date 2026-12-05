@@ -197,8 +197,8 @@ async fn concurrent_credits_for_the_same_leg_land_once() {
 
 /// First credit of the period, racing: each writer mints its own ledger row and
 /// `(tenant, vendor, period)` lets one in. The others must post into the winner's
-/// ledger rather than fail: the courier consumer does not redeliver an event
-/// whose handler failed, so an error here is a store that is never paid.
+/// ledger rather than fail: an error here spends the courier event's retries
+/// and, once they run out, is a store that is not paid until someone replays it.
 #[tokio::test]
 async fn a_race_to_open_the_period_loses_no_credit() {
     let Some(f) = Fixture::new().await else { return };

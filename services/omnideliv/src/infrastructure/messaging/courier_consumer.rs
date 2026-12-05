@@ -125,6 +125,20 @@ impl CourierEvent {
     }
 }
 
+/// What to publish for a milestone, once the order is saved.
+enum Announce {
+    LegPickedUp { vendor_id: Uuid, period: String, payout_cents: i64 },
+    Delivered,
+}
+
+/// A timeline entry to write once the order is saved.
+struct TimelineEntry {
+    kind:             &'static str,
+    device_timestamp: Option<chrono::DateTime<chrono::Utc>>,
+    actor_id:         Option<Uuid>,
+    payload:          serde_json::Value,
+}
+
 pub struct CourierMilestoneHandler {
     orders:    Arc<dyn OrderRepository>,
     ledgers:   Arc<dyn VendorLedgerRepository>,
@@ -260,9 +274,15 @@ impl CourierMilestoneHandler {
 
     /// Handle one milestone.
     ///
-    /// Every path is idempotent, because Kafka is at-least-once: the state
-    /// machine treats a repeat of the current transition as a no-op, and a leg
-    /// already marked picked up is not credited twice.
+    /// Every path is idempotent, because the consumer retries a failure and
+    /// Kafka is at-least-once: the state machine treats a repeat of the current
+    /// transition as a no-op, and a leg is credited once however often it is
+    /// asked (the ledger refuses the second).
+    ///
+    /// Nothing is announced before the order is saved. A failed save runs this
+    /// again from the top, and a customer must not hear twice that their order
+    /// arrived. A crash between the save and the announcement loses it, which
+    /// is the smaller harm.
     pub async fn handle(&self, event: CourierEvent) -> anyhow::Result<()> {
         // field-ops publishes for every product on one topic. Anything not ours
         // is another product's business and is skipped without complaint.
@@ -304,6 +324,9 @@ impl CourierMilestoneHandler {
             return Ok(());
         };
 
+        let mut timeline: Vec<TimelineEntry> = Vec::new();
+        let mut announce: Option<Announce> = None;
+
         match event {
             CourierEvent::Assigned { assignment_id, courier_user_id, .. } => {
                 order.courier_claimed(assignment_id, courier_user_id)?;
@@ -318,8 +341,8 @@ impl CourierMilestoneHandler {
                 // Deliberately BEFORE `self.orders.save` below, mirroring the
                 // `Collected` arm's credit-before-advance rule: if the
                 // gateway call fails, bail out of `handle` before saving so
-                // this whole `Assigned` event is redelivered and retried,
-                // rather than persisting a `Collecting` order whose money is
+                // this whole `Assigned` event is retried, rather than
+                // persisting a `Collecting` order whose money is
                 // still merely ring-fenced.
                 if order.payment_method == PaymentMethod::Online
                     && order.payment_status == PaymentStatus::Authorized
@@ -333,12 +356,16 @@ impl CourierMilestoneHandler {
                     // the partial path is the acceptance barrier, not this one.
                     self.payments.capture(intent_id, None).await?;
                     order.payment_captured()?;
-                    self.append(tenant_id, order_id, event_type::PAYMENT_CAPTURED, None, None,
-                                serde_json::json!({ "intent_id": intent_id })).await;
+                    timeline.push(TimelineEntry {
+                        kind: event_type::PAYMENT_CAPTURED, device_timestamp: None, actor_id: None,
+                        payload: serde_json::json!({ "intent_id": intent_id }),
+                    });
                 }
 
-                self.append(tenant_id, order_id, event_type::COURIER_CLAIMED, None, None,
-                            serde_json::json!({ "assignment_id": assignment_id })).await;
+                timeline.push(TimelineEntry {
+                    kind: event_type::COURIER_CLAIMED, device_timestamp: None, actor_id: None,
+                    payload: serde_json::json!({ "assignment_id": assignment_id }),
+                });
             }
 
             CourierEvent::Arrived { stop_ref, courier_id, device_timestamp, .. } => {
@@ -346,9 +373,10 @@ impl CourierMilestoneHandler {
                 // well and a lifecycle transition would show badly — a courier
                 // parked outside is not a collection. Recorded so the timeline
                 // can render it and so SLA maths has the device clock.
-                self.append(tenant_id, order_id, event_type::COURIER_ARRIVED,
-                            device_timestamp, Some(courier_id),
-                            serde_json::json!({ "stop_ref": stop_ref })).await;
+                timeline.push(TimelineEntry {
+                    kind: event_type::COURIER_ARRIVED, device_timestamp, actor_id: Some(courier_id),
+                    payload: serde_json::json!({ "stop_ref": stop_ref }),
+                });
             }
 
             CourierEvent::Collected { vendor_id, courier_id, device_timestamp, .. } => {
@@ -379,30 +407,18 @@ impl CourierMilestoneHandler {
                     (leg.goods_subtotal_cents, leg.commission_cents, leg.id);
 
                 // Credit before advancing the order: if the ledger write fails,
-                // the order stays in Collecting and the event will be retried.
-                // Advancing first would leave a delivered order whose vendor was
+                // the order stays in Collecting and the event is retried. If the
+                // save below fails instead, the retry credits again and the
+                // ledger refuses it: one credit per leg. Advancing first would leave a delivered order whose vendor was
                 // never paid, which no later replay would fix.
                 let (period, payout_cents) =
                     self.credit_vendor(tenant_id, vendor_id, goods, commission, order_id, leg_id).await?;
 
-                // Only reachable on a first collection: a replay returned at the
-                // `PickedUp` guard above, so neither event can double-publish.
-                // Publish failures are logged, never propagated: the vendor is
-                // already credited and the order must still advance.
-                if let Err(e) = self.events
-                    .vendor_leg_picked_up(tenant_id, order_id, vendor_id, payout_cents).await
-                {
-                    tracing::error!(err = %e, %order_id, %vendor_id, "vendor.leg.picked_up publish failed");
-                }
-                if let Err(e) = self.events
-                    .vendor_payout_accrued(tenant_id, vendor_id, &period, payout_cents).await
-                {
-                    tracing::error!(err = %e, %order_id, %vendor_id, "vendor.payout.accrued publish failed");
-                }
-
-                self.append(tenant_id, order_id, event_type::LEG_PICKED_UP,
-                            device_timestamp, Some(courier_id),
-                            serde_json::json!({ "vendor_id": vendor_id, "leg_id": leg_id })).await;
+                announce = Some(Announce::LegPickedUp { vendor_id, period, payout_cents });
+                timeline.push(TimelineEntry {
+                    kind: event_type::LEG_PICKED_UP, device_timestamp, actor_id: Some(courier_id),
+                    payload: serde_json::json!({ "vendor_id": vendor_id, "leg_id": leg_id }),
+                });
 
                 // Only advances once every leg is resolved; still-pending legs
                 // leave the order in Collecting, which is correct.
@@ -417,16 +433,11 @@ impl CourierMilestoneHandler {
                     return Ok(());
                 }
 
-                self.append(tenant_id, order_id, event_type::ORDER_DELIVERED,
-                            device_timestamp, Some(courier_id), serde_json::json!({})).await;
-
-                // After the state change, before the save below. A publish
-                // failure must not stop the order being recorded as delivered:
-                // the courier is already paid and the customer already has their
-                // food, so losing the notification is the smaller loss.
-                if let Err(e) = self.events.order_delivered(&order).await {
-                    tracing::error!(err = %e, %order_id, "order.delivered publish failed");
-                }
+                announce = Some(Announce::Delivered);
+                timeline.push(TimelineEntry {
+                    kind: event_type::ORDER_DELIVERED, device_timestamp, actor_id: Some(courier_id),
+                    payload: serde_json::json!({}),
+                });
             }
             // Returned early above, before the order is even loaded.
             CourierEvent::ExceptionRaised { .. }
@@ -435,6 +446,32 @@ impl CourierMilestoneHandler {
         }
 
         self.orders.save(&order).await?;
+
+        // From here on nothing may return an error: the order is saved, and a
+        // retry would find its work done and announce nothing.
+        for e in timeline {
+            self.append(tenant_id, order_id, e.kind, e.device_timestamp, e.actor_id, e.payload).await;
+        }
+        match announce {
+            Some(Announce::LegPickedUp { vendor_id, period, payout_cents }) => {
+                if let Err(e) = self.events
+                    .vendor_leg_picked_up(tenant_id, order_id, vendor_id, payout_cents).await
+                {
+                    tracing::error!(err = %e, %order_id, %vendor_id, "vendor.leg.picked_up publish failed");
+                }
+                if let Err(e) = self.events
+                    .vendor_payout_accrued(tenant_id, vendor_id, &period, payout_cents).await
+                {
+                    tracing::error!(err = %e, %order_id, %vendor_id, "vendor.payout.accrued publish failed");
+                }
+            }
+            Some(Announce::Delivered) => {
+                if let Err(e) = self.events.order_delivered(&order).await {
+                    tracing::error!(err = %e, %order_id, "order.delivered publish failed");
+                }
+            }
+            None => {}
+        }
         Ok(())
     }
 
@@ -700,10 +737,17 @@ mod capture_on_acceptance {
     const TENANT: Uuid = Uuid::from_u128(1);
 
     #[derive(Default)]
-    struct Orders(Mutex<Vec<Order>>);
+    struct Orders(Mutex<Vec<Order>>, std::sync::atomic::AtomicBool);
+    impl Orders {
+        /// The next save fails, once: a database blip.
+        fn fail_next_save(&self) { self.1.store(true, std::sync::atomic::Ordering::SeqCst); }
+    }
     #[async_trait::async_trait]
     impl OrderRepository for Orders {
         async fn save(&self, o: &Order) -> anyhow::Result<()> {
+            if self.1.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                anyhow::bail!("connection reset");
+            }
             let mut list = self.0.lock().unwrap();
             if let Some(existing) = list.iter_mut().find(|e| e.id == o.id) {
                 *existing = o.clone();
@@ -774,7 +818,9 @@ mod capture_on_acceptance {
     #[async_trait::async_trait]
     impl crate::infrastructure::messaging::OrderEvents for RecEvents {
         async fn order_placed(&self, _o: &Order) -> anyhow::Result<()> { Ok(()) }
-        async fn order_delivered(&self, _o: &Order) -> anyhow::Result<()> { Ok(()) }
+        async fn order_delivered(&self, _o: &Order) -> anyhow::Result<()> {
+            self.0.lock().unwrap().push("delivered"); Ok(())
+        }
         async fn order_cancelled(&self, _o: &Order, _r: &str) -> anyhow::Result<()> {
             self.0.lock().unwrap().push("cancelled"); Ok(())
         }
@@ -858,7 +904,7 @@ mod capture_on_acceptance {
     async fn a_courier_accepting_an_authorized_order_captures_the_hold_exactly_once() {
         let (order, intent_id) = authorized_online_order();
         let order_id = order.id;
-        let orders = Arc::new(Orders(Mutex::new(vec![order])));
+        let orders = Arc::new(Orders(Mutex::new(vec![order]), Default::default()));
         let payments = Arc::new(Payments::default());
         let h = handler(orders.clone(), payments.clone());
 
@@ -881,7 +927,7 @@ mod capture_on_acceptance {
         let (order, _intent_id) = authorized_online_order();
         let order_id = order.id;
         let assignment_id = Uuid::new_v4();
-        let orders = Arc::new(Orders(Mutex::new(vec![order])));
+        let orders = Arc::new(Orders(Mutex::new(vec![order]), Default::default()));
         let payments = Arc::new(Payments::default());
         let h = handler(orders.clone(), payments.clone());
 
@@ -906,7 +952,7 @@ mod capture_on_acceptance {
             vec![leg], 7_900, 4_000, 5_800, 14.5995, 120.9842,
         );
         let order_id = order.id;
-        let orders = Arc::new(Orders(Mutex::new(vec![order])));
+        let orders = Arc::new(Orders(Mutex::new(vec![order]), Default::default()));
         let payments = Arc::new(Payments::default());
         let h = handler(orders.clone(), payments.clone());
 
@@ -935,7 +981,7 @@ mod capture_on_acceptance {
             vec![leg], 0, 0, 0, 14.5995, 120.9842,
         );
         let order_id = order.id;
-        let orders = Arc::new(Orders(Mutex::new(vec![order])));
+        let orders = Arc::new(Orders(Mutex::new(vec![order]), Default::default()));
         let ledgers = Arc::new(Ledgers::default());
         let h = CourierMilestoneHandler::new(
             orders.clone(), ledgers.clone(), Arc::new(NoopTelemetry),
@@ -969,7 +1015,7 @@ mod capture_on_acceptance {
             vec![leg], 7_900, 4_000, 5_800, 14.5995, 120.9842,
         );
         let order_id = order.id;
-        let orders = Arc::new(Orders(Mutex::new(vec![order])));
+        let orders = Arc::new(Orders(Mutex::new(vec![order]), Default::default()));
         let events = Arc::new(RecEvents::default());
         let h = CourierMilestoneHandler::new(
             orders.clone(), Arc::new(NoopLedgers), Arc::new(NoopTelemetry),
@@ -987,6 +1033,81 @@ mod capture_on_acceptance {
             events.1.lock().unwrap().as_slice(),
             &[("leg_picked_up", vendor_id, 28_900), ("payout_accrued", vendor_id, 28_900)],
         );
+    }
+
+    // ── a failed save, then the consumer's retry ────────────────────────────
+
+    #[tokio::test]
+    async fn a_delivery_whose_save_failed_is_announced_once_by_the_retry() {
+        let mut order = captured_order();
+        order.status = OrderStatus::Delivering;
+        let rig = Rig::new(order);
+        let event = || CourierEvent::Delivered {
+            tenant_id: TENANT, product: "omnideliv".into(), external_ref: rig.order_id,
+            courier_id: Uuid::new_v4(), device_timestamp: None,
+        };
+
+        rig.orders.fail_next_save();
+        rig.handler.handle(event()).await.expect_err("the save failed");
+        assert!(rig.events.0.lock().unwrap().is_empty(), "announced before it was saved");
+        assert_eq!(rig.timeline.count(event_type::ORDER_DELIVERED), 0);
+
+        rig.handler.handle(event()).await.unwrap();
+        assert_eq!(rig.order().status, OrderStatus::Delivered);
+        assert_eq!(rig.events.0.lock().unwrap().as_slice(), &["delivered"]);
+        assert_eq!(rig.timeline.count(event_type::ORDER_DELIVERED), 1);
+    }
+
+    /// The retry asks the ledger to credit the same leg again. Refusing that is
+    /// `PgVendorLedgerRepository::save`'s job (tests/vendor_ledger_save.rs).
+    #[tokio::test]
+    async fn a_collection_whose_save_failed_is_finished_by_the_retry() {
+        let order = captured_order();
+        let vendor_id = order.legs[0].vendor_id;
+        let rig = Rig::new(order);
+        let event = || CourierEvent::Collected {
+            tenant_id: TENANT, product: "omnideliv".into(), external_ref: rig.order_id,
+            courier_id: Uuid::new_v4(), vendor_id, device_timestamp: None,
+        };
+
+        rig.orders.fail_next_save();
+        rig.handler.handle(event()).await.expect_err("the save failed");
+        assert!(rig.events.1.lock().unwrap().is_empty(), "announced before it was saved");
+
+        rig.handler.handle(event()).await.unwrap();
+        assert_eq!(rig.order().legs[0].status, LegStatus::PickedUp);
+        assert_eq!(rig.order().status, OrderStatus::Delivering);
+        assert_eq!(
+            rig.events.1.lock().unwrap().iter().map(|e| e.0).collect::<Vec<_>>(),
+            ["leg_picked_up", "payout_accrued"],
+        );
+        assert_eq!(rig.timeline.count(event_type::LEG_PICKED_UP), 1);
+    }
+
+    /// Payments treats the second capture as already done.
+    #[tokio::test]
+    async fn an_assignment_whose_save_failed_is_finished_by_the_retry() {
+        let (order, intent_id) = authorized_online_order();
+        let rig = Rig::new(order);
+        let assignment_id = Uuid::new_v4();
+        let event = || CourierEvent::Assigned {
+            tenant_id: TENANT, product: "omnideliv".into(), external_ref: rig.order_id,
+            courier_id: Uuid::new_v4(), assignment_id, courier_user_id: None,
+        };
+
+        rig.orders.fail_next_save();
+        rig.handler.handle(event()).await.expect_err("the save failed");
+        assert_eq!(rig.timeline.count(event_type::PAYMENT_CAPTURED), 0);
+
+        rig.handler.handle(event()).await.unwrap();
+        assert_eq!(rig.order().payment_status, PaymentStatus::Captured);
+        assert_eq!(rig.order().courier_task_id, Some(assignment_id));
+        assert_eq!(
+            rig.payments.capture_calls.lock().unwrap().as_slice(), &[intent_id, intent_id],
+            "the same intent, which is what makes the repeat harmless",
+        );
+        assert_eq!(rig.timeline.count(event_type::PAYMENT_CAPTURED), 1);
+        assert_eq!(rig.timeline.count(event_type::COURIER_CLAIMED), 1);
     }
 
     // ── courier exceptions: flag, resolve, refund ───────────────────────────
@@ -1018,7 +1139,7 @@ mod capture_on_acceptance {
     impl Rig {
         fn new(order: Order) -> Self {
             let order_id = order.id;
-            let orders = Arc::new(Orders(Mutex::new(vec![order])));
+            let orders = Arc::new(Orders(Mutex::new(vec![order]), Default::default()));
             let payments = Arc::new(Payments::default());
             let events = Arc::new(RecEvents::default());
             let timeline = Arc::new(RecTelemetry::default());

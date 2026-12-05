@@ -10,23 +10,15 @@
 //! # Refund-failure handling
 //!
 //! A refund failure is logged and swallowed (the handler still returns
-//! `Ok(())`, so the Kafka offset commits) rather than propagated to force
-//! redelivery. Two things make that the right call here, not just the
-//! easier one:
+//! `Ok(())`, so the Kafka offset commits) rather than propagated:
 //!
 //! 1. The shipment cancellation itself is already durable in order-intake
 //!    regardless of what this consumer does — there is nothing to roll back.
-//! 2. `KafkaConsumer::run` (`libs/events/src/consumer.rs`) commits via
-//!    `commit_message` per successfully-handled message, not a running
-//!    low-water mark. On a single partition, if this event fails and is left
-//!    uncommitted, the *next* `shipment.cancelled` event that succeeds will
-//!    commit an offset past this one — silently and permanently skipping
-//!    redelivery of the failed refund. Leaving the offset uncommitted here
-//!    does not purchase a reliable retry; it only guarantees this consumer
-//!    re-attempts the very same failing gateway call on every process
-//!    restart until it happens to be overtaken, which is worse (repeated
-//!    calls against a possibly-permanently-broken reference) for no
-//!    compensating benefit.
+//! 2. The refund has its own durable retry, below, which outlasts the consumer's
+//!    few seconds of it (ADR-0020).
+//!
+//! Failures before the obligation is recorded (a database error) do propagate,
+//! and are retried: nothing has happened yet that a second run could repeat.
 //!
 //! `PaymentIntentService::refund` marks the intent `Refunded` locally only
 //! *after* the gateway call succeeds, so a failed refund leaves the intent
@@ -44,7 +36,11 @@
 
 use std::sync::Arc;
 use anyhow::Context;
-use logisticos_events::{consumer::KafkaConsumer, topics};
+use logisticos_events::{
+    consumer::KafkaConsumer,
+    retry::{Permanent, RetryPolicy},
+    topics,
+};
 use uuid::Uuid;
 
 use crate::application::services::PaymentIntentService;
@@ -69,7 +65,8 @@ impl ShipmentCancelledConsumer {
             &format!("{group_id}-shipment-cancelled"),
             &[topics::SHIPMENT_CANCELLED],
         )
-        .context("Failed to create ShipmentCancelledConsumer Kafka client")?;
+        .context("Failed to create ShipmentCancelledConsumer Kafka client")?
+        .with_retry(RetryPolicy::idempotent());
         Ok(Self { inner, intent_repo, intent_service })
     }
 
@@ -99,7 +96,7 @@ async fn handle(
         .get("shipment_id")
         .and_then(|v| v.as_str())
         .and_then(|s| s.parse().ok())
-        .ok_or_else(|| anyhow::anyhow!("shipment.cancelled event missing/invalid shipment_id"))?;
+        .ok_or_else(|| Permanent(anyhow::anyhow!("shipment.cancelled event missing/invalid shipment_id")))?;
 
     let Some(intent) = intent_repo
         .find_captured_by_reference("shipping_fee", "shipment", shipment_id)
@@ -117,12 +114,12 @@ async fn handle(
     let retention_bps = match data.get("retention_bps") {
         None | Some(serde_json::Value::Null) => None,
         Some(v) => Some(v.as_i64().ok_or_else(|| {
-            anyhow::anyhow!("shipment.cancelled for {shipment_id} has a non-integer retention_bps: {v}")
+            Permanent(anyhow::anyhow!("shipment.cancelled for {shipment_id} has a non-integer retention_bps: {v}"))
         })?),
     };
 
     let owed = match refund_decision(intent.captured_or_full(), retention_bps)
-        .map_err(|e| anyhow::anyhow!("shipment.cancelled for {shipment_id}: {e}"))?
+        .map_err(|e| Permanent(anyhow::anyhow!("shipment.cancelled for {shipment_id}: {e}")))?
     {
         RefundDecision::None => {
             tracing::info!(
@@ -150,10 +147,9 @@ async fn handle(
             error = %e,
             "refund failed after shipment cancellation — needs manual follow-up",
         );
-        // Deliberately Ok(()) here — see the module doc comment for why this
-        // is not a shortcut: propagating would not give a reliable retry
-        // given how offsets commit in this consumer group, and the intent
-        // stays Captured for a future reconciliation pass to pick up.
+        // Deliberately Ok(()) here — see the module doc comment. The obligation
+        // is recorded and the intent stays Captured, so the pending-refund
+        // sweep picks it up.
     } else {
         tracing::info!(shipment_id = %shipment_id, intent_id = %intent.id, "refunded captured shipping_fee intent for cancelled shipment");
     }

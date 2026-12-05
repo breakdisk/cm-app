@@ -260,11 +260,11 @@ pub async fn run() -> anyhow::Result<()> {
     // up regardless: a broker outage must not take down checkout and browse,
     // which do not need it.
     //
-    // The consumer commits only after the handler returns Ok, but a failed
-    // message is NOT redelivered in-process: the loop moves on, and the next
-    // successful commit on the partition skips it. It comes back only if the
-    // service restarts first. So a ledger credit must not fail for a reason a
-    // retry would fix — see `PgVendorLedgerRepository::save`.
+    // A failed milestone is retried, then goes to `fieldops.courier.dlq` and the
+    // partition moves on (ADR-0020). Retrying is safe because the ledger refuses
+    // a second credit for a leg (`PgVendorLedgerRepository::save`), payments
+    // treats a repeated capture as done, and nothing is announced before the
+    // order is saved. Keep all three true.
     let milestones = Arc::new(CourierMilestoneHandler::new(
         orders.clone(),
         ledgers,
@@ -279,23 +279,22 @@ pub async fn run() -> anyhow::Result<()> {
         &[TOPIC_COURIER],
     ) {
         Ok(consumer) => {
+            let consumer = consumer.with_retry(logisticos_events::retry::RetryPolicy::idempotent());
             tokio::spawn(async move {
                 let r = consumer
                     .run(|_topic, payload| {
                         let h = milestones.clone();
                         async move {
                             // A payload this service cannot parse is another
-                            // product's shape or a version skew. Log and commit
-                            // rather than looping on it forever — the
-                            // alternative is one poison message blocking every
-                            // later milestone on the partition.
+                            // product's shape or a version skew. Kept on the
+                            // dead-letter topic, and never retried, so it does
+                            // not hold up later milestones.
                             match serde_json::from_value(payload.clone()) {
                                 Ok(event) => h.handle(event).await,
-                                Err(e) => {
-                                    tracing::error!(err = %e, %payload,
-                                        "unparseable courier milestone, skipping");
-                                    Ok(())
-                                }
+                                Err(e) => Err(logisticos_events::retry::Permanent(
+                                    anyhow::Error::from(e).context("unparseable courier milestone"),
+                                )
+                                .into()),
                             }
                         }
                     })
@@ -317,6 +316,9 @@ pub async fn run() -> anyhow::Result<()> {
     // opens an authorization hold and then sits forever: no courier is ever
     // offered, and a declined/expired payment never cancels the order. See
     // `infrastructure::messaging::payment_consumer`'s module doc comment.
+    //
+    // Not retried (ADR-0020): `handle_authorized` offers the job before it saves
+    // the order, so a retry after a failed save offers the job a second time.
     match logisticos_events::consumer::KafkaConsumer::new(
         &cfg.kafka.brokers,
         "omnideliv-payment-intents",

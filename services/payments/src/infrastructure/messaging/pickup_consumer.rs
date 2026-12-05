@@ -27,6 +27,7 @@ use anyhow::Context;
 use logisticos_events::{
     consumer::KafkaConsumer,
     payloads::PickupCaptured,
+    retry::{Permanent, RetryPolicy},
     topics::PICKUP_CAPTURED,
 };
 use logisticos_types::TenantId;
@@ -45,7 +46,10 @@ impl PickupCapturedConsumer {
         ledger_repo:  Arc<dyn DriverLedgerRepository>,
     ) -> anyhow::Result<Self> {
         let inner = KafkaConsumer::new(brokers, group_id, &[PICKUP_CAPTURED])
-            .context("Failed to create PickupCapturedConsumer Kafka client")?;
+            .context("Failed to create PickupCapturedConsumer Kafka client")?
+            // Safe to run again: the debit is one transaction, version-guarded,
+            // and skipped when an entry for the pop_id exists.
+            .with_retry(RetryPolicy::idempotent());
         Ok(Self { inner, ledger_repo })
     }
 
@@ -70,7 +74,8 @@ async fn handle_pickup_captured(
     let payload: PickupCaptured = serde_json::from_value(
         json.get("data").cloned().unwrap_or(json.clone()),
     )
-    .context("Failed to deserialise PickupCaptured payload")?;
+    .context("Failed to deserialise PickupCaptured payload")
+    .map_err(Permanent)?;
 
     // ── Only Track A (Balikbayan) triggers a driver ledger debit ──────────────
     // Standard / express pickups are weight-billed at hub — no pre-debit needed.

@@ -53,10 +53,17 @@ consts=$(grep -oE 'pub const [A-Z_0-9]+: *&str = "[a-z0-9._]+"' "$TOPICS_RS" \
 # the argument lists and keep the ones topics.rs actually defines. A fourth
 # spelling is then already covered, because the constant name is the thing that
 # cannot change. `-z` on both arms so `[^]]*` may cross newlines.
+#
+# Match the wrapper call up to the topic list's closing bracket, not up to the
+# first `)`: a group id written `&format!("{group_id}-x")` closed the match
+# before the topics were reached.
 known_names=$(echo "$consts" | awk '{print $1}' | sort -u)
+wrapper_calls() {
+  grep -rhzoE 'KafkaConsumer::new\([^]]*\]' services/*/src --include='*.rs' 2>/dev/null | tr '\0' '\n'
+}
 subscribed=$( { \
     grep -rhzoE 'subscribe\(&\[[^]]*\]' services/*/src --include='*.rs' 2>/dev/null | tr '\0' '\n'; \
-    grep -rhzoE 'KafkaConsumer::new\([^)]*\)' services/*/src --include='*.rs' 2>/dev/null | tr '\0' '\n'; \
+    wrapper_calls; \
   } | grep -oE '[A-Z][A-Z_0-9]{2,}' | sort -u \
     | grep -Fx "$known_names" | sort -u)
 
@@ -78,12 +85,37 @@ done <<EOF
 $subscribed
 EOF
 
+# A topic read through the wrapper also needs its dead-letter topic (ADR-0020).
+# Names are resolved against topics.rs and against a service's own constants:
+# `fieldops.courier` is not in topics.rs, and it carries vendor money.
+service_consts=$(grep -rhoE 'pub const [A-Z_0-9]+: *&str *= *"[a-z0-9._]+"' services/*/src --include='*.rs' \
+                 | sed 's/pub const //; s/: *&str *= *"/ /; s/"$//')
+all_consts=$(printf '%s\n%s\n' "$consts" "$service_consts")
+dlq_seen=0
+while read -r name; do
+  [ -n "$name" ] || continue
+  for topic in $(echo "$all_consts" | awk -v n="$name" '$1 == n {print $2}' | sort -u); do
+    dlq_seen=$((dlq_seen + 1))
+    if ! grep -qE "^create_dlq_topic +\"$(echo "$topic" | sed 's/\./\\./g')\"" "$CREATE_SH"; then
+      echo "MISSING  $topic.dlq  ($name)"
+      missing=$((missing + 1))
+    fi
+  done
+done <<EOF
+$(wrapper_calls | grep -oE '\[[^]]*\]' -z | tr '\0' '\n' | grep -oE '[A-Z][A-Z_0-9]{2,}' | sort -u)
+EOF
+# The guard has silently matched nothing before. There are consumers.
+if [ "$dlq_seen" -eq 0 ]; then
+  echo "No KafkaConsumer topic was found at all: this check is broken, not satisfied."
+  exit 1
+fi
+
 if [ "$missing" -gt 0 ]; then
   echo ""
-  echo "$missing subscribed topic(s) are not created by $CREATE_SH."
+  echo "$missing topic(s) are not created by $CREATE_SH."
   echo "A consumer subscribing before the first publish gets UnknownTopicOrPartition"
   echo "and stays broken until it is restarted. Add a create_topic line for each."
   exit 1
 fi
 
-echo "All subscribed topics are created by $CREATE_SH."
+echo "All subscribed topics are created by $CREATE_SH, and $dlq_seen have a dead-letter topic."

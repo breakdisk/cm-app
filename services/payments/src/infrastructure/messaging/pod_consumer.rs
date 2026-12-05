@@ -33,6 +33,9 @@ impl PodConsumer {
         cod_service:     Arc<CodService>,
         invoice_service: Arc<InvoiceService>,
     ) -> anyhow::Result<Self> {
+        // Not retried (ADR-0020): `issue_payment_receipt` saves the invoice and
+        // then publishes, so a retry after a failed publish issues a second
+        // receipt under a new number.
         let inner = KafkaConsumer::new(brokers, group_id, &[POD_CAPTURED])
             .context("Failed to create PodConsumer Kafka client")?;
         Ok(Self { inner, cod_service, invoice_service })
