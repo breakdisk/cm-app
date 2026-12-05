@@ -1,9 +1,27 @@
-import { pollIntervalMs } from "../tracking";
+import { apiFetch } from "../client";
+import { pollIntervalMs, trackOrder } from "../tracking";
+
+jest.mock("../client", () => ({ apiFetch: jest.fn() }));
+
+describe("trackOrder", () => {
+  it("yields an empty kitchen list when the server sends no kitchen field", async () => {
+    (apiFetch as jest.Mock).mockResolvedValueOnce({ order_id: "o1", status: "placed" });
+    const r = await trackOrder("o1");
+    expect(r.kitchen).toEqual([]);
+  });
+
+  it("keeps a kitchen list the server did send", async () => {
+    const k = [{ vendor_name: "A", status: "ready" }];
+    (apiFetch as jest.Mock).mockResolvedValueOnce({ order_id: "o1", kitchen: k });
+    expect((await trackOrder("o1")).kitchen).toEqual(k);
+  });
+});
 
 describe("pollIntervalMs", () => {
   it("stops polling once nothing more can change", () => {
     expect(pollIntervalMs("delivered")).toBeNull();
     expect(pollIntervalMs("cancelled")).toBeNull();
+    expect(pollIntervalMs("failed")).toBeNull();
   });
 
   it("polls fastest while the courier is moving", () => {

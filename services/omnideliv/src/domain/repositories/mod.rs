@@ -407,6 +407,37 @@ pub trait OrderRepository: Send + Sync {
         anyhow::bail!("settle_table_payment is not implemented by this repository")
     }
 
+    /// Delivery orders still `placed`/`awaiting_courier` whose every leg was
+    /// refused (or failed), as `(tenant_id, order_id)`, oldest first.
+    ///
+    /// Only orders the refusal path can act on: cash orders, and online orders
+    /// whose hold is `authorized`. An online order still `pending` never had a
+    /// kitchen told about it, so it is left to payments' own expiry rather than
+    /// returned here on every tick.
+    ///
+    /// Across all tenants, because it feeds a sweep. Defaulted to empty so a
+    /// test double with no opinion about refusals need not implement it.
+    async fn find_delivery_all_refused(&self, _limit: i64) -> anyhow::Result<Vec<(Uuid, Uuid)>> {
+        Ok(Vec::new())
+    }
+
+    /// Cancels a delivery order every restaurant refused, and when `voided`
+    /// also records its hold as voided. Guarded: the order must still be a
+    /// delivery order in `placed`/`awaiting_courier`, and for `voided` its hold
+    /// must still be `authorized`. Returns whether this call made the change,
+    /// so a second resolver that lost the race publishes nothing.
+    ///
+    /// Defaulted to an error so a test double that forgets it fails loudly
+    /// rather than pretending an order was cancelled.
+    async fn cancel_refused_delivery(
+        &self,
+        _tenant_id: Uuid,
+        _order_id:  Uuid,
+        _voided:    bool,
+    ) -> anyhow::Result<bool> {
+        anyhow::bail!("cancel_refused_delivery is not implemented by this repository")
+    }
+
     /// A customer's own orders, newest first.
     ///
     /// Returns summaries rather than `Order`, because an `Order` carries its

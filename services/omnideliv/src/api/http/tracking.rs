@@ -29,6 +29,63 @@ pub struct StopView {
     pub picked_up:   bool,
 }
 
+/// One restaurant's progress on this order, for the customer's kitchen view.
+///
+/// Deliberately carries no refusal reason: that is the vendor's private note,
+/// and the customer is only told the restaurant refused.
+#[derive(Debug, Serialize)]
+pub struct KitchenView {
+    /// `""` when the vendor lookup failed. The leg still appears — unlike
+    /// `stops`, which needs coordinates — because a nameless row is still the
+    /// truth about progress and dropping it would hide a refusal.
+    pub vendor_name:          String,
+    pub status:               &'static str,
+    pub accepted_at:          Option<chrono::DateTime<chrono::Utc>>,
+    pub ready_in_minutes:     Option<i32>,
+    /// `accepted_at + ready_in_minutes`, only while `preparing`.
+    pub expected_ready_at:    Option<chrono::DateTime<chrono::Utc>>,
+    pub ready_at:             Option<chrono::DateTime<chrono::Utc>>,
+    pub goods_subtotal_cents: i64,
+}
+
+/// The customer-facing word for a leg's state. Fewer than `LegStatus`: the
+/// customer does not care that acceptance and preparation are separate steps.
+///
+/// `Settled` reads by fulfilment — a dine-in leg was served at the table, a
+/// delivery leg was collected by the courier.
+fn kitchen_status(
+    s: crate::domain::entities::LegStatus,
+    f: crate::domain::entities::Fulfilment,
+) -> &'static str {
+    use crate::domain::entities::{Fulfilment, LegStatus};
+    match s {
+        LegStatus::Pending => "waiting",
+        LegStatus::Accepted | LegStatus::Preparing => "preparing",
+        LegStatus::Ready => "ready",
+        LegStatus::PickedUp => "collected",
+        LegStatus::Served => "served",
+        LegStatus::Settled => match f {
+            Fulfilment::DineIn => "served",
+            Fulfilment::Delivery => "collected",
+        },
+        LegStatus::Rejected => "refused",
+        LegStatus::Failed => "problem",
+    }
+}
+
+/// The restaurant's promise as a clock time. Only while `preparing`: once it is
+/// ready the promise is spent, and a stale "ready by" would read as lateness.
+fn expected_ready_at(
+    status: &str,
+    accepted_at: Option<chrono::DateTime<chrono::Utc>>,
+    ready_in_minutes: Option<i32>,
+) -> Option<chrono::DateTime<chrono::Utc>> {
+    if status != "preparing" {
+        return None;
+    }
+    Some(accepted_at? + chrono::Duration::minutes(i64::from(ready_in_minutes?)))
+}
+
 #[derive(Debug, Serialize)]
 pub struct TrackResponse {
     pub order_id:          Uuid,
@@ -71,6 +128,8 @@ pub struct TrackResponse {
     /// destination. Those degrade to a timeline rather than a guessed point.
     pub destination: Option<crate::domain::entities::eta::LatLng>,
     pub stops:       Vec<StopView>,
+    /// One per leg, in `order.legs` order.
+    pub kitchen:     Vec<KitchenView>,
 }
 
 /// Whether a live courier position may be disclosed for an order in this state.
@@ -196,6 +255,27 @@ async fn track(
         })
         .collect();
 
+    let kitchen: Vec<KitchenView> = order
+        .legs
+        .iter()
+        .map(|l| {
+            let status = kitchen_status(l.status, order.fulfilment);
+            KitchenView {
+                vendor_name: vendors
+                    .iter()
+                    .find(|v| v.id == l.vendor_id)
+                    .map(|v| v.name.clone())
+                    .unwrap_or_default(),
+                status,
+                accepted_at: l.accepted_at,
+                ready_in_minutes: l.ready_in_minutes,
+                expected_ready_at: expected_ready_at(status, l.accepted_at, l.ready_in_minutes),
+                ready_at: l.ready_at,
+                goods_subtotal_cents: l.goods_subtotal_cents,
+            }
+        })
+        .collect();
+
     let destination = match (order.delivery_lat, order.delivery_lng) {
         (Some(lat), Some(lng)) => Some(crate::domain::entities::eta::LatLng { lat, lng }),
         _ => None,
@@ -245,6 +325,7 @@ async fn track(
         eta,
         destination,
         stops,
+        kitchen,
     }))
 }
 
@@ -325,6 +406,62 @@ async fn my_orders(
 mod tests {
     use super::*;
     use crate::domain::entities::OrderStatus::*;
+
+    #[test]
+    fn kitchen_status_maps_every_leg_status() {
+        use crate::domain::entities::{Fulfilment, LegStatus};
+        for s in LegStatus::ALL {
+            let delivery = kitchen_status(s, Fulfilment::Delivery);
+            let dine_in = kitchen_status(s, Fulfilment::DineIn);
+            let (want_delivery, want_dine_in) = match s {
+                LegStatus::Pending => ("waiting", "waiting"),
+                LegStatus::Accepted | LegStatus::Preparing => ("preparing", "preparing"),
+                LegStatus::Ready => ("ready", "ready"),
+                LegStatus::PickedUp => ("collected", "collected"),
+                LegStatus::Served => ("served", "served"),
+                LegStatus::Settled => ("collected", "served"),
+                LegStatus::Rejected => ("refused", "refused"),
+                LegStatus::Failed => ("problem", "problem"),
+            };
+            assert_eq!(delivery, want_delivery, "{s:?} delivery");
+            assert_eq!(dine_in, want_dine_in, "{s:?} dine-in");
+        }
+    }
+
+    #[test]
+    fn expected_ready_at_is_accept_plus_promise_only_while_preparing() {
+        use chrono::TimeZone;
+        let t = chrono::Utc.with_ymd_and_hms(2026, 12, 3, 12, 0, 0).unwrap();
+        let want = chrono::Utc.with_ymd_and_hms(2026, 12, 3, 12, 20, 0).unwrap();
+        assert_eq!(expected_ready_at("preparing", Some(t), Some(20)), Some(want));
+        assert_eq!(expected_ready_at("ready", Some(t), Some(20)), None);
+        assert_eq!(expected_ready_at("preparing", None, Some(20)), None);
+        assert_eq!(expected_ready_at("preparing", Some(t), None), None);
+    }
+
+    /// A refusal's reason is the vendor's private note; the customer is told
+    /// only that the restaurant refused.
+    #[test]
+    fn a_refused_leg_serialises_no_reason() {
+        let v = KitchenView {
+            vendor_name: "Lola's".into(),
+            status: "refused",
+            accepted_at: None,
+            ready_in_minutes: None,
+            expected_ready_at: None,
+            ready_at: None,
+            goods_subtotal_cents: 12_000,
+        };
+        let json = serde_json::to_value(&v).unwrap();
+        let obj = json.as_object().unwrap();
+        let mut keys: Vec<&str> = obj.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, vec![
+            "accepted_at", "expected_ready_at", "goods_subtotal_cents",
+            "ready_at", "ready_in_minutes", "status", "vendor_name",
+        ]);
+        assert!(keys.iter().all(|k| !k.contains("reason")));
+    }
 
     #[test]
     fn position_is_disclosed_only_while_the_order_is_in_motion() {

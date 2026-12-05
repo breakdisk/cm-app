@@ -270,6 +270,57 @@ impl OrderRepository for PgOrderRepository {
         Ok(r.rows_affected() == 1)
     }
 
+    async fn find_delivery_all_refused(&self, limit: i64) -> anyhow::Result<Vec<(Uuid, Uuid)>> {
+        // "Every leg refused" is: at least one leg, and no leg that is not
+        // rejected or failed. Statuses match `LegStatus::declined`.
+        let rows = sqlx::query(
+            r#"
+            SELECT o.tenant_id, o.id
+              FROM omnideliv.orders o
+             WHERE o.fulfilment = 'delivery'
+               AND o.status IN ('placed', 'awaiting_courier')
+               AND (o.payment_method = 'cod' OR o.payment_status = 'authorized')
+               AND EXISTS (SELECT 1 FROM omnideliv.order_vendor_legs l
+                            WHERE l.order_id = o.id)
+               AND NOT EXISTS (SELECT 1 FROM omnideliv.order_vendor_legs l
+                                WHERE l.order_id = o.id
+                                  AND l.status NOT IN ('rejected', 'failed'))
+             ORDER BY o.placed_at ASC
+             LIMIT $1
+            "#,
+        )
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.iter().map(|r| (r.get("tenant_id"), r.get("id"))).collect())
+    }
+
+    async fn cancel_refused_delivery(
+        &self,
+        tenant_id: Uuid,
+        order_id:  Uuid,
+        voided:    bool,
+    ) -> anyhow::Result<bool> {
+        let r = sqlx::query(
+            r#"
+            UPDATE omnideliv.orders
+               SET status         = 'cancelled',
+                   payment_status = CASE WHEN $3 THEN 'voided' ELSE payment_status END
+             WHERE id         = $1
+               AND tenant_id  = $2
+               AND fulfilment = 'delivery'
+               AND status IN ('placed', 'awaiting_courier')
+               AND (NOT $3 OR payment_status = 'authorized')
+            "#,
+        )
+        .bind(order_id)
+        .bind(tenant_id)
+        .bind(voided)
+        .execute(&self.pool)
+        .await?;
+        Ok(r.rows_affected() == 1)
+    }
+
     async fn list_summaries_for_customer(
         &self,
         tenant_id:   Uuid,

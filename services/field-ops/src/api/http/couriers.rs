@@ -192,6 +192,7 @@ pub struct PositionRequest {
 pub fn routes() -> Router<Arc<AppState>> {
     Router::new()
         .route("/v1/field-ops/assignments/offer", post(offer))
+        .route("/v1/field-ops/assignments/withdraw", post(withdraw))
         .route("/v1/field-ops/assignments/mine", get(my_offers))
         .route("/v1/field-ops/assignments/:id/claim", post(claim))
         .route("/v1/field-ops/assignments/:id/arrived", post(arrived))
@@ -241,6 +242,43 @@ async fn offer(
         })?;
 
     Ok(Json(OfferResponse { assignment_ids: offers.iter().map(|a| a.id).collect() }))
+}
+
+/// Permission a product service needs to withdraw offers. Couriers never hold
+/// it: a courier able to withdraw a job could empty other couriers' inboxes.
+pub const WITHDRAW_OFFERS: &str = "field-ops:withdraw-offers";
+
+#[derive(Debug, Deserialize)]
+pub struct WithdrawRequest {
+    pub product:      ProductKey,
+    pub external_ref: Uuid,
+}
+
+#[derive(Debug, Serialize)]
+pub struct WithdrawResponse {
+    pub withdrawn: u64,
+}
+
+/// `POST /v1/field-ops/assignments/withdraw` — the offering product says the
+/// job is gone. Expires its still-open offers; a claimed one is left alone.
+/// Tenant from the token, like every route here.
+async fn withdraw(
+    State(st): State<Arc<AppState>>,
+    claims: AuthClaims,
+    Json(req): Json<WithdrawRequest>,
+) -> Result<Json<WithdrawResponse>, StatusCode> {
+    if !claims.has_permission(WITHDRAW_OFFERS) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let withdrawn = st
+        .dispatch
+        .withdraw_offers(claims.tenant_id, &req.product, req.external_ref)
+        .await
+        .map_err(|e| {
+            tracing::error!(err = %e, "withdraw failed");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
+    Ok(Json(WithdrawResponse { withdrawn }))
 }
 
 /// `POST /v1/field-ops/couriers/me/status` — go on or off duty.

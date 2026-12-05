@@ -60,3 +60,29 @@ export function cashDue(orders: OrderListItem[]): OrderListItem | null {
     orders.find((o) => IN_FLIGHT.includes(o.status) && o.cod_amount_cents > 0) ?? null
   );
 }
+
+/**
+ * `cashDue`, skipping orders that every restaurant refused.
+ *
+ * The order list carries no kitchen state, so `isRefused` asks per order (the
+ * panel uses the tracking endpoint). Only orders `cashDue` would pick are asked
+ * about, newest first, and the first one still live wins. A check that fails
+ * keeps the order: showing cash owed that might not be is the safer mistake
+ * than hiding cash that is.
+ */
+export async function findCashDue(
+  orders: OrderListItem[],
+  isRefused: (orderId: string) => Promise<boolean>,
+): Promise<OrderListItem | null> {
+  for (const o of orders) {
+    if (!IN_FLIGHT.includes(o.status) || o.cod_amount_cents <= 0) continue;
+    let refused = false;
+    try {
+      refused = await isRefused(o.order_id);
+    } catch {
+      refused = false;
+    }
+    if (!refused) return o;
+  }
+  return null;
+}

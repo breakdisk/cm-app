@@ -135,6 +135,17 @@ pub trait CourierDispatch: Send + Sync {
         cod_amount_cents: i64,
         offer_card: Option<serde_json::Value>,
     ) -> anyhow::Result<Vec<Uuid>>;
+
+    /// Take back every still-open offer for this order: the job is gone (every
+    /// restaurant refused). A courier who already claimed it is not touched;
+    /// claiming expires the other offers on its own. Returns how many offers
+    /// were withdrawn.
+    ///
+    /// Defaulted to a no-op so a test double with no opinion need not
+    /// implement it. The field-ops client overrides it.
+    async fn withdraw(&self, _tenant_id: Uuid, _order_id: Uuid) -> anyhow::Result<u64> {
+        Ok(0)
+    }
 }
 
 /// What `place` hands back: the order it built, plus — for `PaymentMethod::Online`

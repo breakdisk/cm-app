@@ -29,6 +29,28 @@ export interface StopView extends LatLng {
   picked_up: boolean;
 }
 
+export type KitchenStatus =
+  | "waiting"
+  | "preparing"
+  | "ready"
+  | "collected"
+  | "served"
+  | "refused"
+  | "problem";
+
+/** One restaurant's part of the order, in leg order. */
+export interface KitchenView {
+  /** Empty when the server could not look the vendor up. */
+  vendor_name: string;
+  status: KitchenStatus;
+  accepted_at: string | null;
+  ready_in_minutes: number | null;
+  /** The store's own promise, only while preparing. */
+  expected_ready_at: string | null;
+  ready_at: string | null;
+  goods_subtotal_cents: number;
+}
+
 export interface TrackResponse {
   order_id: string;
   status:
@@ -37,7 +59,8 @@ export interface TrackResponse {
     | "collecting"
     | "delivering"
     | "delivered"
-    | "cancelled";
+    | "cancelled"
+    | "failed";
   grand_total_cents: number;
   goods_total_cents: number;
   delivery_fee_cents: number;
@@ -68,10 +91,15 @@ export interface TrackResponse {
   /** Null for orders placed before the destination was recorded. */
   destination: LatLng | null;
   stops: StopView[];
+  kitchen: KitchenView[];
 }
 
 export function trackOrder(orderId: string): Promise<TrackResponse> {
-  return apiFetch<TrackResponse>(`/v1/omnideliv/orders/${orderId}/track`);
+  // An older server omits `kitchen`; normalise once so no screen ever sees undefined.
+  return apiFetch<TrackResponse>(`/v1/omnideliv/orders/${orderId}/track`).then((r) => ({
+    ...r,
+    kitchen: r.kitchen ?? [],
+  }));
 }
 
 /**
@@ -89,11 +117,12 @@ export function pollIntervalMs(
   // what turns this screen from "pay for this" into "finding a courier". At 15s
   // that transition reads as the app having missed the payment.
   if (payment && payment.payment_method === "online" && payment.payment_status === "pending") {
-    if (status !== "delivered" && status !== "cancelled") return 3_000;
+    if (status !== "delivered" && status !== "cancelled" && status !== "failed") return 3_000;
   }
   switch (status) {
     case "delivered":
     case "cancelled":
+    case "failed":
       return null; // terminal — stop
     case "delivering":
       return 5_000; // the courier is moving; the map wants freshness

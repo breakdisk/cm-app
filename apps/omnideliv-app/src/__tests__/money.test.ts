@@ -1,4 +1,4 @@
-import { peso, monthToDate, cashDue } from "../money";
+import { peso, monthToDate, cashDue, findCashDue } from "../money";
 import type { OrderListItem } from "../api/orders";
 
 function order(p: Partial<OrderListItem>): OrderListItem {
@@ -103,5 +103,40 @@ describe("cashDue", () => {
       cod_amount_cents: 200,
     });
     expect(cashDue([mixed])?.cod_amount_cents).toBe(200);
+  });
+});
+
+describe("findCashDue", () => {
+  const a = order({ order_id: "a", status: "placed", vendor_names: "Refused Diner" });
+  const b = order({ order_id: "b", status: "collecting", vendor_names: "Kuya's" });
+
+  it("skips an order every restaurant refused and falls back to the next", async () => {
+    const asked: string[] = [];
+    const due = await findCashDue([a, b], async (id) => {
+      asked.push(id);
+      return id === "a";
+    });
+    expect(due?.order_id).toBe("b");
+    expect(asked).toEqual(["a", "b"]);
+  });
+
+  it("is null when the only in-flight cash order was refused", async () => {
+    expect(await findCashDue([a], async () => true)).toBeNull();
+  });
+
+  it("keeps the order when the refusal check fails, rather than hiding cash owed", async () => {
+    const due = await findCashDue([a], async () => {
+      throw new Error("offline");
+    });
+    expect(due?.order_id).toBe("a");
+  });
+
+  it("never asks about an order with nothing owed", async () => {
+    const asked: string[] = [];
+    await findCashDue([order({ status: "delivered" })], async (id) => {
+      asked.push(id);
+      return false;
+    });
+    expect(asked).toEqual([]);
   });
 });
