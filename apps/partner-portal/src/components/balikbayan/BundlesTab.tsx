@@ -198,7 +198,7 @@ export function BundlesTab({ bundles, boxSizes, editing, onChange }: Props) {
                       {b.notes && <p className="text-2xs font-mono text-white/30 mt-1.5">{b.notes}</p>}
                     </div>
                   </div>
-                  <div className="flex-shrink-0 text-right">
+                  <div className="flex-shrink-0 text-end">
                     <p className="text-xl font-bold font-mono text-cyan-neon">{fmtCurrency(b.price_usd, cur)}</p>
                     <p className="text-2xs font-mono text-white/30">per bundle</p>
                   </div>

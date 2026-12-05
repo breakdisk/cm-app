@@ -240,7 +240,7 @@ function EditDrawer({
               >
                 {type === "part_time" ? <Clock className="h-4 w-4" /> : <Briefcase className="h-4 w-4" />}
                 {type === "part_time" ? "Part-Time" : "Full-Time"}
-                {driverType === type && <Check className="h-3.5 w-3.5 ml-auto" />}
+                {driverType === type && <Check className="h-3.5 w-3.5 ms-auto" />}
               </button>
             ))}
           </div>
@@ -260,7 +260,7 @@ function EditDrawer({
                 Base Rate per Delivery (PHP)
               </label>
               <div className="relative">
-                <span className="absolute left-3 top-1/2 -translate-y-1/2 font-mono text-sm text-white/40">₱</span>
+                <span className="absolute start-3 top-1/2 -translate-y-1/2 font-mono text-sm text-white/40">₱</span>
                 <input
                   type="number"
                   min="0"
@@ -268,7 +268,7 @@ function EditDrawer({
                   value={commissionRate}
                   onChange={(e) => setCommissionRate(e.target.value)}
                   className={cn(
-                    "w-full rounded-xl border border-glass-border bg-glass-100 pl-7 pr-4 py-2.5",
+                    "w-full rounded-xl border border-glass-border bg-glass-100 ps-7 pe-4 py-2.5",
                     "font-mono text-sm text-white placeholder-white/20",
                     "focus:outline-none focus:border-cyan-signal/50 focus:bg-glass-200 transition-all"
                   )}
@@ -289,13 +289,13 @@ function EditDrawer({
                   value={codCommissionRate}
                   onChange={(e) => setCodCommissionRate(e.target.value)}
                   className={cn(
-                    "w-full rounded-xl border border-glass-border bg-glass-100 px-4 py-2.5 pr-8",
+                    "w-full rounded-xl border border-glass-border bg-glass-100 px-4 py-2.5 pe-8",
                     "font-mono text-sm text-white placeholder-white/20",
                     "focus:outline-none focus:border-amber-400/50 focus:bg-glass-200 transition-all"
                   )}
                   placeholder="2.0"
                 />
-                <span className="absolute right-3 top-1/2 -translate-y-1/2 font-mono text-sm text-white/40">%</span>
+                <span className="absolute end-3 top-1/2 -translate-y-1/2 font-mono text-sm text-white/40">%</span>
               </div>
               <p className="mt-1.5 text-xs text-white/30 font-mono">Applied on top of base rate for COD deliveries</p>
             </div>
@@ -342,7 +342,7 @@ function DriverRow({ driver, onEdit, onAssign, onLink }: { driver: Driver; onEdi
 
   return (
     <tr className="group border-b border-glass-border transition-colors hover:bg-glass-100/60">
-      <td className="py-3.5 pl-4 pr-3">
+      <td className="py-3.5 ps-4 pe-3">
         <div className="flex items-center gap-3">
           <div
             className="flex h-9 w-9 flex-shrink-0 items-center justify-center rounded-full text-xs font-bold text-canvas"
@@ -403,7 +403,7 @@ function DriverRow({ driver, onEdit, onAssign, onLink }: { driver: Driver; onEdi
       <td className="py-3.5 px-3">
         <ComplianceBadge status={driver.compliance_status} expiryDetail={driver.compliance_detail} />
       </td>
-      <td className="py-3.5 pl-3 pr-4 text-right">
+      <td className="py-3.5 ps-3 pe-4 text-end">
         <div className="flex items-center justify-end gap-2 opacity-0 transition-all group-hover:opacity-100">
           <button
             disabled={!canAssign(driver.compliance_status)}
@@ -754,14 +754,14 @@ function DriversPageInner() {
             <div className="flex items-center gap-2">
               {/* Search */}
               <div className="relative">
-                <Search className="absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-white/30" />
+                <Search className="absolute start-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-white/30" />
                 <input
                   type="text"
                   placeholder="Search drivers..."
                   value={search}
                   onChange={(e) => setSearch(e.target.value)}
                   className={cn(
-                    "w-44 rounded-lg border border-glass-border bg-glass-100 py-1.5 pl-8 pr-3",
+                    "w-44 rounded-lg border border-glass-border bg-glass-100 py-1.5 ps-8 pe-3",
                     "text-xs text-white placeholder-white/25 font-mono",
                     "focus:outline-none focus:border-cyan-signal/40 focus:bg-glass-200 transition-all"
                   )}
@@ -801,7 +801,7 @@ function DriversPageInner() {
 
           {/* Table */}
           <div className="overflow-x-auto">
-            <table className="w-full text-left">
+            <table className="w-full text-start">
               <thead>
                 <tr className="border-b border-glass-border">
                   {["Driver", "Zone", "Type", "Commission", "Deliveries", "Today's Earnings", "Status", "Compliance", ""].map((h) => (
@@ -809,7 +809,7 @@ function DriversPageInner() {
                       key={h}
                       className={cn(
                         "py-3 text-xs font-mono font-medium uppercase tracking-wider text-white/30",
-                        h === "" ? "pl-3 pr-4 text-right" : h === "Driver" ? "pl-4 pr-3" : "px-3"
+                        h === "" ? "ps-3 pe-4 text-end" : h === "Driver" ? "ps-4 pe-3" : "px-3"
                       )}
                       style={h === "Compliance" ? { minWidth: 130 } : undefined}
                     >

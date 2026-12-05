@@ -178,6 +178,20 @@ mod tests {
         assert!(!should_fallback_to_carrier(0));
     }
 
+    /// `fallback_event` itself never looks at the window; `handle` gates it via
+    /// `should_fallback_to_carrier`. Pin both halves so the gate cannot be dropped
+    /// unnoticed: a carrier-bearing request with a non-positive window still builds
+    /// an event, and the gate is what refuses it.
+    #[test]
+    fn out_of_window_request_is_refused_by_the_gate_not_by_fallback_event() {
+        let mut d = request(Some(uuid::Uuid::new_v4()));
+        for window in [0, -1, i32::MIN] {
+            d.auto_fallback_window_mins = window;
+            assert!(!should_fallback_to_carrier(window));
+            assert!(fallback_event(&d).is_some(), "fallback_event is window-agnostic");
+        }
+    }
+
     fn request(fallback_carrier_id: Option<uuid::Uuid>) -> HubDispatchRequested {
         HubDispatchRequested {
             shipment_id:               uuid::Uuid::new_v4(),
@@ -206,7 +220,7 @@ mod tests {
     }
 
     #[test]
-    fn auto_without_a_carrier_stays_queued_and_logs() {
+    fn auto_without_a_carrier_yields_no_fallback_event() {
         assert!(fallback_event(&request(None)).is_none());
     }
 

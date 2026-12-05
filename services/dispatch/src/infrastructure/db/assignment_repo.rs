@@ -343,6 +343,49 @@ mod assignment_status_tests {
         assert_eq!(parse_status("completed"), AssignmentStatus::Completed);
     }
 
+    /// Exhaustive on purpose: adding an `AssignmentStatus` variant breaks this
+    /// `match` at compile time, forcing the new variant into `ALL` below (and
+    /// therefore into the round-trip) rather than silently reading back as Cancelled.
+    fn all_assignment_statuses() -> [AssignmentStatus; 5] {
+        fn witness(s: AssignmentStatus) {
+            match s {
+                AssignmentStatus::Pending
+                | AssignmentStatus::Accepted
+                | AssignmentStatus::Rejected
+                | AssignmentStatus::Cancelled
+                | AssignmentStatus::Completed => {}
+            }
+        }
+        let all = [
+            AssignmentStatus::Pending,
+            AssignmentStatus::Accepted,
+            AssignmentStatus::Rejected,
+            AssignmentStatus::Cancelled,
+            AssignmentStatus::Completed,
+        ];
+        all.into_iter().for_each(witness);
+        all
+    }
+
+    #[test]
+    fn every_status_round_trips() {
+        let expected = [
+            (AssignmentStatus::Pending, "pending"),
+            (AssignmentStatus::Accepted, "accepted"),
+            (AssignmentStatus::Rejected, "rejected"),
+            (AssignmentStatus::Cancelled, "cancelled"),
+            (AssignmentStatus::Completed, "completed"),
+        ];
+        assert_eq!(expected.len(), all_assignment_statuses().len());
+        for (status, text) in expected {
+            assert_eq!(status_str(status), text);
+            assert_eq!(parse_status(text), status, "{text} must parse back to itself");
+        }
+        for status in all_assignment_statuses() {
+            assert_eq!(parse_status(status_str(status)), status);
+        }
+    }
+
     #[test]
     fn unknown_status_is_not_silently_active() {
         // An unrecognised value must never read as an active (Pending) assignment:

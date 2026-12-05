@@ -83,8 +83,7 @@ export default function UserDataDeletionPage() {
             Legal · Meta Platform
           </div>
           <h1
-            className="text-4xl lg:text-5xl font-bold text-white mb-4"
-            style={{ fontFamily: "'Space Grotesk', sans-serif" }}
+            className="text-4xl lg:text-5xl font-bold text-white mb-4 font-heading"
           >
             User Data Deletion
           </h1>
@@ -114,8 +113,7 @@ export default function UserDataDeletionPage() {
           {/* What data we collect via Meta */}
           <article id="what-we-collect">
             <h2
-              className="text-xl font-bold text-white mb-4 pb-2 border-b border-white/[0.06]"
-              style={{ fontFamily: "'Space Grotesk', sans-serif" }}
+              className="text-xl font-bold text-white mb-4 pb-2 border-b border-white/[0.06] font-heading"
             >
               1. What Data We Receive from Meta
             </h2>
@@ -144,8 +142,7 @@ export default function UserDataDeletionPage() {
           {/* How to request deletion */}
           <article id="how-to-delete">
             <h2
-              className="text-xl font-bold text-white mb-6 pb-2 border-b border-white/[0.06]"
-              style={{ fontFamily: "'Space Grotesk', sans-serif" }}
+              className="text-xl font-bold text-white mb-6 pb-2 border-b border-white/[0.06] font-heading"
             >
               2. How to Request Deletion
             </h2>
@@ -194,8 +191,7 @@ export default function UserDataDeletionPage() {
           {/* Step by step */}
           <article id="process">
             <h2
-              className="text-xl font-bold text-white mb-6 pb-2 border-b border-white/[0.06]"
-              style={{ fontFamily: "'Space Grotesk', sans-serif" }}
+              className="text-xl font-bold text-white mb-6 pb-2 border-b border-white/[0.06] font-heading"
             >
               3. Deletion Process
             </h2>
@@ -206,14 +202,12 @@ export default function UserDataDeletionPage() {
                   className="bg-white/[0.03] border border-white/[0.08] rounded-xl p-5 relative overflow-hidden"
                 >
                   <span
-                    className="text-5xl font-black text-white/[0.04] absolute top-2 right-4 select-none"
-                    style={{ fontFamily: "'JetBrains Mono', monospace" }}
+                    className="text-5xl font-black text-white/[0.04] absolute top-2 right-4 select-none font-mono"
                   >
                     {step.number}
                   </span>
                   <p
-                    className="text-xs font-semibold text-cyan-400 uppercase tracking-wider mb-1"
-                    style={{ fontFamily: "'JetBrains Mono', monospace" }}
+                    className="text-xs font-semibold text-cyan-400 uppercase tracking-wider mb-1 font-mono"
                   >
                     Step {step.number}
                   </p>
@@ -227,8 +221,7 @@ export default function UserDataDeletionPage() {
           {/* What gets deleted */}
           <article id="what-gets-deleted">
             <h2
-              className="text-xl font-bold text-white mb-4 pb-2 border-b border-white/[0.06]"
-              style={{ fontFamily: "'Space Grotesk', sans-serif" }}
+              className="text-xl font-bold text-white mb-4 pb-2 border-b border-white/[0.06] font-heading"
             >
               4. What Gets Deleted vs. Retained
             </h2>
@@ -275,8 +268,7 @@ export default function UserDataDeletionPage() {
           {/* Check status */}
           <article id="check-status">
             <h2
-              className="text-xl font-bold text-white mb-4 pb-2 border-b border-white/[0.06]"
-              style={{ fontFamily: "'Space Grotesk', sans-serif" }}
+              className="text-xl font-bold text-white mb-4 pb-2 border-b border-white/[0.06] font-heading"
             >
               5. Check Deletion Request Status
             </h2>
@@ -292,7 +284,6 @@ export default function UserDataDeletionPage() {
               with your confirmation code and subject line{" "}
               <span
                 className="font-mono text-xs bg-white/[0.07] px-2 py-0.5 rounded text-slate-300"
-                style={{ fontFamily: "'JetBrains Mono', monospace" }}
               >
                 Deletion Status Check
               </span>
@@ -312,8 +303,7 @@ export default function UserDataDeletionPage() {
           {/* Contact */}
           <article id="contact">
             <h2
-              className="text-xl font-bold text-white mb-4 pb-2 border-b border-white/[0.06]"
-              style={{ fontFamily: "'Space Grotesk', sans-serif" }}
+              className="text-xl font-bold text-white mb-4 pb-2 border-b border-white/[0.06] font-heading"
             >
               6. Contact
             </h2>
@@ -339,7 +329,6 @@ export default function UserDataDeletionPage() {
               API endpoint at{" "}
               <span
                 className="font-mono bg-white/[0.07] px-1.5 py-0.5 rounded text-slate-400"
-                style={{ fontFamily: "'JetBrains Mono', monospace" }}
               >
                 POST /api/user-data-deletion
               </span>

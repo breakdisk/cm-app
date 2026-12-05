@@ -325,8 +325,8 @@ export default function PartnerOverviewPage() {
               </p>
             </div>
 
-            <div className="flex items-center gap-5 border-l border-glass-border pl-5">
-              <div className="text-right">
+            <div className="flex items-center gap-5 border-s border-glass-border ps-5">
+              <div className="text-end">
                 <p className="font-mono text-2xs uppercase tracking-wider text-white/40">Idle &lt; 6h</p>
                 <p
                   className="mt-0.5 font-mono text-lg font-bold text-amber-signal"
@@ -335,7 +335,7 @@ export default function PartnerOverviewPage() {
                   {marketStats.idleCount}
                 </p>
               </div>
-              <div className="text-right">
+              <div className="text-end">
                 <p className="font-mono text-2xs uppercase tracking-wider text-white/40">Revenue Today</p>
                 <p
                   className="mt-0.5 font-mono text-lg font-bold text-green-signal"
@@ -360,7 +360,7 @@ export default function PartnerOverviewPage() {
               >
                 <Clock className="h-3 w-3" />
                 View
-                <ArrowRight className="h-3 w-3" />
+                <ArrowRight className="h-3 w-3 rtl:rotate-180" />
               </Link>
             </div>
           </div>
@@ -441,7 +441,7 @@ export default function PartnerOverviewPage() {
                 href="/sla"
                 className="flex items-center gap-1 text-xs text-green-signal/70 transition-colors hover:text-green-signal"
               >
-                All zones <ArrowRight className="h-3 w-3" />
+                All zones <ArrowRight className="h-3 w-3 rtl:rotate-180" />
               </Link>
             </div>
             <div className="space-y-2">
@@ -453,7 +453,7 @@ export default function PartnerOverviewPage() {
                   key={zone.zone}
                   className="flex items-center gap-3 rounded-lg px-3 py-2 transition-colors hover:bg-glass-100"
                 >
-                  <span className="font-mono text-xs text-white/30 w-4 text-right flex-shrink-0">
+                  <span className="font-mono text-xs text-white/30 w-4 text-end flex-shrink-0">
                     {zone.rank}
                   </span>
                   <div className="min-w-0 flex-1">

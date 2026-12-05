@@ -81,8 +81,7 @@ export default function PlatformTiers() {
             One platform, every scale
           </div>
           <h2
-            className="text-4xl lg:text-5xl font-bold text-white mb-4 leading-tight"
-            style={{ fontFamily: "'Space Grotesk', sans-serif" }}
+            className="text-4xl lg:text-5xl font-bold text-white mb-4 leading-tight font-heading"
           >
             Built for Every Business{" "}
             <span className="text-gradient-brand">Size</span>
@@ -120,8 +119,7 @@ export default function PlatformTiers() {
               </div>
 
               <h3
-                className={`text-2xl font-bold ${tier.accent} mb-1`}
-                style={{ fontFamily: "'Space Grotesk', sans-serif" }}
+                className={`text-2xl font-bold ${tier.accent} mb-1 font-heading`}
               >
                 {tier.tagline}
               </h3>

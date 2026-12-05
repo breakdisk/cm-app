@@ -418,14 +418,14 @@ function SLADashboardPageInner() {
                 onClick={() => setHistoryPage((p) => Math.max(0, p - 1))}
                 className="inline-flex h-7 w-7 items-center justify-center rounded-md border border-glass-border text-white/40 hover:text-white disabled:opacity-30 transition-colors"
               >
-                <ChevronLeft size={13} />
+                <ChevronLeft size={13} className="rtl:rotate-180" />
               </button>
               <button
                 disabled={(historyPage + 1) * HISTORY_PAGE_SIZE >= historyTotal}
                 onClick={() => setHistoryPage((p) => p + 1)}
                 className="inline-flex h-7 w-7 items-center justify-center rounded-md border border-glass-border text-white/40 hover:text-white disabled:opacity-30 transition-colors"
               >
-                <ChevronRight size={13} />
+                <ChevronRight size={13} className="rtl:rotate-180" />
               </button>
             </div>
           </div>

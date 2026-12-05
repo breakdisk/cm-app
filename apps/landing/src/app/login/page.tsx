@@ -261,14 +261,14 @@ function LoginPageInner() {
             <div className="absolute inset-0 rounded-lg bg-gradient-to-br from-cyan-neon/30 to-purple-plasma/30" />
             <Zap className="w-4 h-4 text-cyan-neon relative z-10" strokeWidth={2.5} />
           </div>
-          <span className="text-lg font-bold tracking-tight" style={{ fontFamily: "'Space Grotesk', sans-serif" }}>
+          <span className="text-lg font-bold tracking-tight font-heading">
             <span className="bg-gradient-to-r from-cyan-neon via-purple-plasma to-green-signal bg-clip-text text-transparent">Cargo</span>
             <span className="text-white">Market</span>
           </span>
         </a>
 
         <div className="rounded-2xl border border-white/[0.08] bg-white/[0.03] backdrop-blur-xl p-8 shadow-glass-lg">
-          <h1 className="text-2xl font-bold text-white mb-1" style={{ fontFamily: "'Space Grotesk', sans-serif" }}>
+          <h1 className="text-2xl font-bold text-white mb-1 font-heading">
             {needsEmailConfirm ? "Confirm your email" : "Sign in"}
           </h1>
           <p className="text-sm text-white/40 mb-6">

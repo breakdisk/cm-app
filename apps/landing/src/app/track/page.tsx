@@ -106,13 +106,13 @@ export default function TrackPage() {
             <div className="absolute inset-0 rounded-lg bg-gradient-to-br from-cyan-neon/30 to-purple-plasma/30" />
             <Zap className="w-3.5 h-3.5 text-cyan-neon relative z-10" strokeWidth={2.5} />
           </div>
-          <span className="text-base font-bold tracking-tight" style={{ fontFamily: "'Space Grotesk', sans-serif" }}>
+          <span className="text-base font-bold tracking-tight font-heading">
             <span className="bg-gradient-to-r from-cyan-neon to-purple-plasma bg-clip-text text-transparent">Cargo</span>
             <span className="text-white">Market</span>
           </span>
         </a>
 
-        <h1 className="text-3xl font-bold text-white mb-2" style={{ fontFamily: "'Space Grotesk', sans-serif" }}>
+        <h1 className="text-3xl font-bold text-white mb-2 font-heading">
           Track Shipment
         </h1>
         <p className="text-white/40 mb-8">Enter your AWB number to see real-time status</p>

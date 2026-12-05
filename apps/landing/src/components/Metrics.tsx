@@ -46,8 +46,7 @@ function MetricCard({ value, suffix, label, color, decimals, divisor, unit }: ty
       className="text-center glass-panel rounded-2xl border border-white/[0.06] p-6 hover:border-white/[0.12] transition-all duration-300"
     >
       <div
-        className={`text-4xl lg:text-5xl font-bold ${color} mb-1`}
-        style={{ fontFamily: "'Space Grotesk', sans-serif" }}
+        className={`text-4xl lg:text-5xl font-bold ${color} mb-1 font-heading`}
       >
         {display}{suffix}
       </div>
@@ -65,8 +64,7 @@ export default function Metrics() {
       <div className="max-w-6xl mx-auto px-6 lg:px-8">
         <div className="text-center mb-12">
           <h2
-            className="text-3xl lg:text-4xl font-bold text-white"
-            style={{ fontFamily: "'Space Grotesk', sans-serif" }}
+            className="text-3xl lg:text-4xl font-bold text-white font-heading"
           >
             Numbers That{" "}
             <span className="text-gradient-brand">Speak</span>

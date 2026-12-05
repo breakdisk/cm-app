@@ -466,8 +466,7 @@ export default function TermsOfServicePage() {
             Legal
           </div>
           <h1
-            className="text-4xl lg:text-5xl font-bold text-white mb-4"
-            style={{ fontFamily: "'Space Grotesk', sans-serif" }}
+            className="text-4xl lg:text-5xl font-bold text-white mb-4 font-heading"
           >
             Terms of Service
           </h1>
@@ -511,8 +510,7 @@ export default function TermsOfServicePage() {
             {sections.map((section) => (
               <article key={section.id} id={section.id} className="scroll-mt-24">
                 <h2
-                  className="text-xl font-bold text-white mb-4 pb-2 border-b border-white/[0.06]"
-                  style={{ fontFamily: "'Space Grotesk', sans-serif" }}
+                  className="text-xl font-bold text-white mb-4 pb-2 border-b border-white/[0.06] font-heading"
                 >
                   {section.title}
                 </h2>

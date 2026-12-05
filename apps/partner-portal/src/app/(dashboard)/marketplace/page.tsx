@@ -285,6 +285,10 @@ function ListingDrawer({
     }
   }
 
+  // Slide in from the inline-end edge: right in LTR, left in RTL (Arabic).
+  const offscreenX =
+    typeof document !== "undefined" && document.documentElement.dir === "rtl" ? "-100%" : "100%";
+
   return (
     <AnimatePresence>
       {mode.kind !== "closed" && (
@@ -300,11 +304,11 @@ function ListingDrawer({
           />
           <motion.aside
             key="panel"
-            initial={{ x: "100%" }}
+            initial={{ x: offscreenX }}
             animate={{ x: 0 }}
-            exit={{ x: "100%" }}
+            exit={{ x: offscreenX }}
             transition={{ duration: 0.35, ease: [0.16, 1, 0.3, 1] }}
-            className="fixed inset-y-0 right-0 z-50 flex w-full max-w-xl flex-col overflow-hidden border-l border-glass-border bg-canvas"
+            className="fixed inset-y-0 end-0 z-50 flex w-full max-w-xl flex-col overflow-hidden border-s border-glass-border bg-canvas"
           >
             <header className="flex h-16 flex-shrink-0 items-center justify-between border-b border-glass-border px-6">
               <div>
@@ -770,7 +774,7 @@ function MarketplacePageInner() {
           <a
             href="/partner/marketplace"
             title="Clear filter"
-            className="ml-auto inline-flex h-5 w-5 items-center justify-center rounded-md text-white/40 transition-colors hover:text-white"
+            className="ms-auto inline-flex h-5 w-5 items-center justify-center rounded-md text-white/40 transition-colors hover:text-white"
           >
             <X className="h-3 w-3" />
           </a>
@@ -835,13 +839,13 @@ function MarketplacePageInner() {
             Vehicle Listings
           </div>
 
-          <div className="relative ml-auto">
-            <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-white/40" />
+          <div className="relative ms-auto">
+            <Search className="pointer-events-none absolute start-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-white/40" />
             <input
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               placeholder="Search plate, size, area…"
-              className="w-56 rounded-lg border border-glass-border bg-glass-100 py-1.5 pl-9 pr-3 text-xs text-white/80 outline-none transition-colors focus:border-green-signal/40 focus:bg-glass-200"
+              className="w-56 rounded-lg border border-glass-border bg-glass-100 py-1.5 ps-9 pe-3 text-xs text-white/80 outline-none transition-colors focus:border-green-signal/40 focus:bg-glass-200"
             />
           </div>
 
@@ -859,7 +863,7 @@ function MarketplacePageInner() {
         </div>
 
         <div className="overflow-x-auto">
-          <table className="w-full min-w-[980px] text-left text-sm">
+          <table className="w-full min-w-[980px] text-start text-sm">
             <thead>
               <tr className="border-b border-glass-border text-2xs font-mono uppercase tracking-wider text-white/40">
                 <th className="px-5 py-3 font-medium">Vehicle</th>
@@ -868,7 +872,7 @@ function MarketplacePageInner() {
                 <th className="px-5 py-3 font-medium">Availability</th>
                 <th className="px-5 py-3 font-medium">Today</th>
                 <th className="px-5 py-3 font-medium">Status</th>
-                <th className="px-5 py-3 font-medium text-right">Actions</th>
+                <th className="px-5 py-3 font-medium text-end">Actions</th>
               </tr>
             </thead>
             <tbody>
@@ -1004,7 +1008,7 @@ function MarketplacePageInner() {
         </div>
 
         <div className="overflow-x-auto">
-          <table className="w-full min-w-[760px] text-left text-sm">
+          <table className="w-full min-w-[760px] text-start text-sm">
             <thead>
               <tr className="border-b border-glass-border text-2xs font-mono uppercase tracking-wider text-white/40">
                 <th className="px-5 py-3 font-medium">AWB</th>

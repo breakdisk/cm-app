@@ -97,14 +97,9 @@ function NavLink({
         "group relative flex items-center gap-3 rounded-lg px-3 py-2.5 transition-all duration-200",
         "text-sm font-medium",
         isActive
-          ? "text-green-signal bg-green-surface"
+          ? "text-green-signal bg-green-surface shadow-[inset_3px_0_0_#00FF88,0_0_12px_rgba(0,255,136,0.08)] rtl:shadow-[inset_-3px_0_0_#00FF88,0_0_12px_rgba(0,255,136,0.08)]"
           : "text-white/50 hover:text-white/80 hover:bg-glass-200"
       )}
-      style={
-        isActive
-          ? { boxShadow: "inset 3px 0 0 #00FF88, 0 0 12px rgba(0,255,136,0.08)" }
-          : undefined
-      }
     >
       <Icon
         className={cn(
@@ -130,7 +125,7 @@ function NavLink({
       {collapsed && (
         <div
           className={cn(
-            "pointer-events-none absolute left-full ml-3 z-50",
+            "pointer-events-none absolute start-full ms-3 z-50",
             "rounded-md border border-glass-border bg-canvas-100 px-2.5 py-1.5",
             "text-xs font-medium text-white/80 whitespace-nowrap",
             "opacity-0 group-hover:opacity-100 transition-opacity duration-150",
@@ -172,7 +167,7 @@ function PendingVerificationScreen() {
         </div>
 
         <div
-          className="rounded-xl border border-amber-signal/20 p-4 text-left"
+          className="rounded-xl border border-amber-signal/20 p-4 text-start"
           style={{ background: "rgba(255,171,0,0.04)" }}
         >
           <p className="text-xs font-semibold text-amber-signal uppercase tracking-wider mb-2">
@@ -279,15 +274,14 @@ function DashboardLayoutInner({ children }: DashboardLayoutProps) {
           "flex flex-shrink-0 flex-col overflow-hidden",
           "transition-all duration-[250ms] ease-[cubic-bezier(0.16,1,0.3,1)]",
           collapsed ? "w-16" : "w-60",
-          "fixed inset-y-0 left-0 z-50",
-          mobileOpen ? "translate-x-0" : "-translate-x-full",
-          "md:relative md:inset-auto md:z-auto md:translate-x-0",
+          "fixed inset-y-0 start-0 z-50 border-e border-[rgba(255,255,255,0.06)]",
+          mobileOpen ? "translate-x-0" : "-translate-x-full rtl:translate-x-full",
+          "md:relative md:inset-auto md:z-auto md:translate-x-0 md:rtl:translate-x-0",
         )}
         style={{
           background: "rgba(5, 8, 16, 0.97)",
           backdropFilter: "blur(24px)",
           WebkitBackdropFilter: "blur(24px)",
-          borderRight: "1px solid rgba(255, 255, 255, 0.06)",
         }}
       >
         {/* ── Carrier name + portal badge ────────────────────────────── */}
@@ -429,7 +423,7 @@ function DashboardLayoutInner({ children }: DashboardLayoutProps) {
         <button
           onClick={() => setCollapsed((c) => !c)}
           className={cn(
-            "absolute -right-3 top-[4.5rem] z-20 hidden md:flex",
+            "absolute -end-3 top-[4.5rem] z-20 hidden md:flex",
             "h-6 w-6 items-center justify-center rounded-full",
             "border border-glass-border-bright bg-canvas-100 text-white/60",
             "transition-all hover:border-green-signal/50 hover:text-green-signal",
@@ -437,7 +431,7 @@ function DashboardLayoutInner({ children }: DashboardLayoutProps) {
           )}
           aria-label={collapsed ? "Expand sidebar" : "Collapse sidebar"}
         >
-          {collapsed ? <ChevronRight className="h-3 w-3" /> : <ChevronLeft className="h-3 w-3" />}
+          {collapsed ? <ChevronRight className="h-3 w-3 rtl:rotate-180" /> : <ChevronLeft className="h-3 w-3 rtl:rotate-180" />}
         </button>
       </aside>
 

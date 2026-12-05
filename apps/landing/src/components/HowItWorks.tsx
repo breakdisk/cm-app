@@ -65,8 +65,7 @@ export default function HowItWorks() {
             End-to-end automation
           </div>
           <h2
-            className="text-4xl lg:text-5xl font-bold text-white mb-4"
-            style={{ fontFamily: "'Space Grotesk', sans-serif" }}
+            className="text-4xl lg:text-5xl font-bold text-white mb-4 font-heading"
           >
             From Order to{" "}
             <span className="text-gradient-brand">Delivered</span>
@@ -89,8 +88,7 @@ export default function HowItWorks() {
                 {/* Step number */}
                 <div className="flex items-center justify-between mb-5">
                   <span
-                    className={`text-4xl font-bold opacity-20 ${c.text}`}
-                    style={{ fontFamily: "'JetBrains Mono', monospace" }}
+                    className={`text-4xl font-bold opacity-20 ${c.text} font-mono`}
                   >
                     {s.step}
                   </span>
@@ -100,8 +98,7 @@ export default function HowItWorks() {
                 </div>
 
                 <h3
-                  className={`text-base font-semibold ${c.text} mb-2`}
-                  style={{ fontFamily: "'Space Grotesk', sans-serif" }}
+                  className={`text-base font-semibold ${c.text} mb-2 font-heading`}
                 >
                   {s.title}
                 </h3>

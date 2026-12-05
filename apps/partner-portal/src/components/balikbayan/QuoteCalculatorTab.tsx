@@ -460,10 +460,10 @@ export function QuoteCalculatorTab({ rates }: Props) {
                         type="button"
                         onMouseDown={(e) => e.preventDefault()}
                         onClick={() => { setProvince(s.state_province ?? s.city); setProvinceSuggestions([]); }}
-                        className="w-full px-3 py-1.5 text-left text-xs font-mono text-white/80 hover:bg-cyan-neon/10 hover:text-cyan-neon transition-colors"
+                        className="w-full px-3 py-1.5 text-start text-xs font-mono text-white/80 hover:bg-cyan-neon/10 hover:text-cyan-neon transition-colors"
                       >
                         {s.state_province ?? s.city}
-                        {s.state_province && <span className="ml-2 text-white/30">{s.city}</span>}
+                        {s.state_province && <span className="ms-2 text-white/30">{s.city}</span>}
                       </button>
                     </li>
                   ))}

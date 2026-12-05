@@ -60,7 +60,7 @@ export function BoxSizesManager({ sizes, onSizesChange }: Props) {
       {/* Header — collapsible toggle */}
       <button
         onClick={() => setOpen(!open)}
-        className="flex w-full items-center justify-between px-5 py-3 text-left"
+        className="flex w-full items-center justify-between px-5 py-3 text-start"
       >
         <div className="flex items-center gap-2.5">
           <span className="text-xs font-semibold font-heading text-purple-plasma">Box Sizes Configuration</span>
