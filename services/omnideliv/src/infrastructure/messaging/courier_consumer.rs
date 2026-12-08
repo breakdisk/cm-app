@@ -972,7 +972,7 @@ mod capture_on_acceptance {
             l.status = LegStatus::Rejected;
         }
         let order_id = order.id;
-        let orders = Arc::new(Orders(Mutex::new(vec![order])));
+        let orders = Arc::new(Orders(Mutex::new(vec![order]), Default::default()));
         let payments = Arc::new(Payments::default());
         let h = handler(orders.clone(), payments.clone());
 
@@ -995,7 +995,7 @@ mod capture_on_acceptance {
         let (mut order, _intent_id) = authorized_online_order();
         order.cancel().unwrap();
         let order_id = order.id;
-        let orders = Arc::new(Orders(Mutex::new(vec![order])));
+        let orders = Arc::new(Orders(Mutex::new(vec![order]), Default::default()));
         let payments = Arc::new(Payments::default());
         let h = handler(orders.clone(), payments.clone());
 
