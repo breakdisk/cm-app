@@ -103,7 +103,7 @@ function PhotoThinking({ navigation, route }: { navigation: any; route: any }) {
   useEffect(() => {
     let live = true;
     if (!photo) { setReading(null); return; }
-    readShipmentPhoto(photo.base64, photo.mediaType, note).then((r) => { if (live) setReading(r); });
+    readShipmentPhoto(photo.base64, photo.mediaType, note).then((o) => { if (live) setReading(o.reading); });
     return () => { live = false; };
   }, [photo, note]);
 

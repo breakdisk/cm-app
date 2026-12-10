@@ -110,7 +110,12 @@ pub async fn run() -> anyhow::Result<()> {
     };
 
     // One structured answer of a few hundred tokens — no agent loop.
-    let classifier = Arc::new(ClaudeClient::new(cfg.anthropic.api_key.clone(), cfg.anthropic.classify_model.clone(), 512));
+    // One tool per call (route a prompt, read a photo or a message), always
+    // answered through that tool. 1024: a label with both parties, phones and
+    // a size runs past 512.
+    let classifier = Arc::new(
+        ClaudeClient::new(cfg.anthropic.api_key.clone(), cfg.anthropic.classify_model.clone(), 1024).forcing_tool(),
+    );
     let state = AppState { runner, classifier, session_repo, tools, jwt: Arc::clone(&jwt), kafka };
 
     // Outside the auth layer: a probe cannot present a JWT, so /health inside
@@ -131,7 +136,12 @@ pub async fn run() -> anyhow::Result<()> {
         .nest_service("/mcp", mcp_service)
         .layer(axum::middleware::from_fn_with_state(jwt, logisticos_auth::middleware::require_auth))
         .merge(observability)
-        .layer(tower_http::trace::TraceLayer::new_for_http())
+        .layer(
+            // Every response is logged with its status, so a refused request
+            // (401, 413, 422) is visible, not only a 5xx.
+            tower_http::trace::TraceLayer::new_for_http()
+                .on_response(tower_http::trace::DefaultOnResponse::new().level(tracing::Level::INFO)),
+        )
         .with_state(state);
 
     let addr: SocketAddr = format!("{}:{}", cfg.app.host, cfg.app.port).parse()?;

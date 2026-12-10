@@ -120,10 +120,72 @@ function join(a: string, b: string): string {
   return [a.trim(), b.trim()].filter(Boolean).join(' ');
 }
 
+/** Words as spoken, each with the form used to compare them (case and punctuation ignored). */
+type Word = { said: string; key: string };
+
+function words(s: string): Word[] {
+  return s.trim().split(/\s+/)
+    .map((said) => ({ said, key: said.toLowerCase().replace(/[.,!?;:"'()\-]/g, '') }))
+    .filter((w) => w.key.length > 0);
+}
+
+/** `a` begins with every word of `b`. */
+function startsWith(a: Word[], b: Word[]): boolean {
+  return b.length > 0 && b.length <= a.length && b.every((w, i) => a[i]!.key === w.key);
+}
+
+/** `b`'s words appear together, in order, somewhere in `a`. */
+function contains(a: Word[], b: Word[]): boolean {
+  const hay = ` ${a.map((w) => w.key).join(' ')} `;
+  return b.length > 0 && hay.includes(` ${b.map((w) => w.key).join(' ')} `);
+}
+
+/**
+ * The partial result started a new phrase rather than revising the one in
+ * progress. A phrase being spoken grows, or loses a word or two as the
+ * recogniser changes its mind; it never drops to a fraction of itself.
+ */
+function startsNewPhrase(prev: Word[], next: Word[]): boolean {
+  if (next.length >= prev.length) return false;
+  if (next.length < prev.length - 2) return true;
+  return prev.length >= 2 && prev[0]!.key !== next[0]!.key;
+}
+
+/**
+ * Fold one recogniser result into what has been heard. Android 13+ splits a
+ * long request into segments, and phones disagree on how: some restart the
+ * partial result with no final, some send partials that repeat the whole
+ * session, some send a final holding only the last phrase. Each of those
+ * used to replace words already heard; here none of them can.
+ */
 export function foldResult(t: Transcript, transcript: string | undefined | null, isFinal: boolean): Transcript {
   const text = (transcript ?? '').trim();
-  if (isFinal) return { committed: join(t.committed, text || t.interim), interim: '' };
-  return text ? { ...t, interim: text } : t;
+  const kept = words(t.committed);
+
+  if (isFinal) {
+    let piece = text || t.interim;
+    // The final is only the tail of the phrase shown so far: keep the phrase.
+    if (text && t.interim && words(t.interim).length > words(text).length && contains(words(t.interim), words(text))) {
+      piece = t.interim;
+    }
+    const all = words(piece);
+    // A final that repeats the whole session replaces what is kept, not doubles it.
+    const committed = startsWith(all, kept) ? piece.trim() : join(t.committed, piece);
+    return { committed, interim: '' };
+  }
+
+  if (!text) return t;
+  let next = words(text);
+  // A partial repeating what is already kept: only its new words are in progress.
+  if (startsWith(next, kept)) {
+    next = next.slice(kept.length);
+    if (next.length === 0) return t;
+  }
+  const interim = next.map((w) => w.said).join(' ');
+  if (t.interim && startsNewPhrase(words(t.interim), next)) {
+    return { committed: join(t.committed, t.interim), interim };
+  }
+  return { ...t, interim };
 }
 
 /** A session ended: whatever was mid-phrase is kept, not dropped. */

@@ -175,8 +175,15 @@ export function toPrefill(d: ShipmentDetails): ParcelPrefill {
 /**
  * A spoken request that is not a parcel, documents or a box — furniture, a
  * whole home, a question about a delivery — goes the existing way, through
- * the planner, not this card.
+ * the planner, not this card. A half-heard request ("unclear") that still
+ * named a person or a place is a shipment being described: the card shows
+ * what was caught and the customer fills the rest.
  */
 export function spokenGoesToCard(reading: PhotoReading | null): boolean {
-  return !!reading && (reading.kind === 'parcel' || reading.kind === 'document' || reading.kind === 'balikbayan');
+  if (!reading) return false;
+  if (reading.kind === 'parcel' || reading.kind === 'document' || reading.kind === 'balikbayan') return true;
+  if (reading.kind !== 'unclear') return false;
+  const named = (p: PhotoReading['sender']) =>
+    [p.name, p.phone, p.address, p.city, p.country, p.postal_code].some((v) => !!v && v.trim().length > 0);
+  return named(reading.sender) || named(reading.receiver);
 }

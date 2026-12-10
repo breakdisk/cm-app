@@ -56,6 +56,49 @@ describe('a long request across pauses', () => {
     expect(transcriptText(t)).toBe('a sofa');
   });
 
+  // Android 13+ segmented sessions differ by phone: some restart the partial
+  // with no final, some send cumulative partials, some send a final holding
+  // only the last phrase. None of them may cost words already heard.
+  test('a partial that starts a new phrase without a final keeps the old one', () => {
+    let t = EMPTY_TRANSCRIPT;
+    t = foldResult(t, 'from Maria Santos', false);
+    t = foldResult(t, 'from Maria Santos 88 Ayala Avenue Makati', false);
+    t = foldResult(t, 'to Jose', false);
+    t = foldResult(t, 'to Jose Dela Cruz in Cebu', false);
+    expect(transcriptText(t)).toBe('from Maria Santos 88 Ayala Avenue Makati to Jose Dela Cruz in Cebu');
+  });
+
+  test('a new phrase that starts with the same words still keeps the old one', () => {
+    let t = EMPTY_TRANSCRIPT;
+    t = foldResult(t, 'going to can you help me on this chat', false);
+    t = foldResult(t, 'going to Dubai', false);
+    expect(transcriptText(t)).toBe('going to can you help me on this chat going to Dubai');
+  });
+
+  test('a final holding only the last words does not replace the whole phrase', () => {
+    let t = EMPTY_TRANSCRIPT;
+    t = foldResult(t, 'one box 3 kilos going to Dubai', false);
+    t = foldResult(t, 'going to Dubai', true);
+    expect(transcriptText(t)).toBe('one box 3 kilos going to Dubai');
+  });
+
+  test('cumulative results repeat nothing already kept', () => {
+    let t = EMPTY_TRANSCRIPT;
+    t = foldResult(t, 'one box', true);
+    t = foldResult(t, 'one box to Cebu', false);
+    expect(transcriptText(t)).toBe('one box to Cebu');
+    t = foldResult(t, 'One box to Cebu.', true);
+    expect(transcriptText(t)).toBe('One box to Cebu.');
+  });
+
+  test('a recogniser revising its words while you speak is not a new phrase', () => {
+    let t = EMPTY_TRANSCRIPT;
+    t = foldResult(t, 'send to', false);
+    t = foldResult(t, 'send two boxes', false);
+    t = foldResult(t, 'send two boxes to Makati', false);
+    expect(transcriptText(t)).toBe('send two boxes to Makati');
+  });
+
   test('it listens again after a pause, until stopped, failed or out of time', () => {
     expect(shouldResume({ userStopped: false, failed: false, elapsedMs: 5_000 })).toBe(true);
     expect(shouldResume({ userStopped: true, failed: false, elapsedMs: 5_000 })).toBe(false);

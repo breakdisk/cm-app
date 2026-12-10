@@ -59,6 +59,8 @@ export function AgentIntakePanel({ start, note, hasActiveJob, navigation, onClos
   const heard = transcriptText(voice.said);
   const [spoken, setSpoken] = useState('');
   const [reading, setReading] = useState<PhotoReading | null>(null);
+  // Why the read failed, said in the agent's line so a tester can report it.
+  const [failure, setFailure] = useState<string | null>(null);
   const [details, setDetails] = useState<ShipmentDetails | null>(null);
 
   // Grows out of the composer: up from the bottom, settling with the
@@ -80,8 +82,9 @@ export function AgentIntakePanel({ start, note, hasActiveJob, navigation, onClos
   useEffect(() => {
     if (!photo) return;
     let live = true;
-    readShipmentPhoto(photo.base64, photo.mediaType, note).then((r) => {
+    readShipmentPhoto(photo.base64, photo.mediaType, note).then(({ reading: r, failure: why }) => {
       if (!live) return;
+      setFailure(why);
       if (r && r.kind === 'load') {
         // Furniture or a pallet: a vehicle, not a courier. The planner sizes it.
         const next = routePhoto(r, note);
@@ -100,7 +103,7 @@ export function AgentIntakePanel({ start, note, hasActiveJob, navigation, onClos
     voice.stop();
     setSpoken(text);
     setPhase('reading');
-    const r = await readShipmentMessage(text);
+    const { reading: r } = await readShipmentMessage(text);
     if (!spokenGoesToCard(r)) {
       // Not a parcel — furniture, a whole home, a question about a delivery —
       // or the AI is not answering: the planner reads it, as before.
@@ -144,7 +147,9 @@ export function AgentIntakePanel({ start, note, hasActiveJob, navigation, onClos
       : reading && reading.kind !== 'unclear'
         ? 'Here is what I got. Check it and fix anything — then I fill in the booking form.'
         : photo
-          ? (reading ? "I couldn't make out a shipment in that photo. Fill in the details and I'll take it from there." : "I can't read photos right now. Fill in the details and I'll take it from there.")
+          ? (reading
+            ? "I couldn't make out a shipment in that photo. Fill in the details and I'll take it from there."
+            : `I couldn't read the photo: ${failure ?? 'no answer'}. Fill in the details and I'll take it from there.`)
           : 'Fill in the details below.';
 
   const kb = keyboardOpen(keyboard);
