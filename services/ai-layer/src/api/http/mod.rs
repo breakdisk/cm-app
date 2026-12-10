@@ -128,8 +128,14 @@ async fn read_photo(
     if !claims.can_use_ai() {
         return Err(AppError::Forbidden { resource: "ai_features".into() });
     }
-    crate::application::photo_read::check_image(&req.image_base64, &req.media_type)
-        .map_err(AppError::Validation)?;
+    crate::application::photo_read::check_image(&req.image_base64, &req.media_type).map_err(|why| {
+        // Shape only, never the image: enough to tell a format from a size problem.
+        tracing::warn!(
+            tenant_id = %claims.tenant_id, media_type = %req.media_type,
+            base64_len = req.image_base64.len(), %why, "photo refused before reading"
+        );
+        AppError::Validation(why)
+    })?;
     let reading = crate::application::photo_read::read_photo(
         state.classifier.as_ref(), &req.image_base64, &req.media_type, &req.note,
     )

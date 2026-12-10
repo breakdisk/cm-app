@@ -119,7 +119,9 @@ fn text_field(v: &Value, key: &str) -> String {
     v.get(key)
         .and_then(Value::as_str)
         .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
-        .map(|s| s.chars().take(MAX_FIELD_CHARS).collect())
+        .map(|s| s.chars().take(MAX_FIELD_CHARS).collect::<String>())
+        // Now that the tool is forced, a stand-in can fill a field nobody said.
+        .filter(|s| !crate::application::photo_read::is_placeholder(s))
         .unwrap_or_default()
 }
 

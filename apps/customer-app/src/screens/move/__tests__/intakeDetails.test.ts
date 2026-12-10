@@ -82,4 +82,10 @@ describe('spokenGoesToCard', () => {
     expect(spokenGoesToCard(reading({ kind: 'unclear' }))).toBe(false);
     expect(spokenGoesToCard(null)).toBe(false);
   });
+
+  it('shows the card for a half-heard request that named a person or a place', () => {
+    expect(spokenGoesToCard(reading({ kind: 'unclear', receiver: { ...blank, city: 'Dubai' } }))).toBe(true);
+    expect(spokenGoesToCard(reading({ kind: 'unclear', sender: { ...blank, name: 'Ana' } }))).toBe(true);
+    expect(spokenGoesToCard(reading({ kind: 'load', receiver: { ...blank, city: 'Dubai' } }))).toBe(false);
+  });
 });

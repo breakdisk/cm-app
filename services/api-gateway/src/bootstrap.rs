@@ -265,7 +265,9 @@ async fn proxy_handler(
     let headers = req.headers().clone();
     let body_bytes = match axum::body::to_bytes(req.into_body(), 16 * 1024 * 1024).await {
         Ok(b) => b,
-        Err(_) => {
+        Err(e) => {
+            // Was silent: a too-large or cut-off upload left no trace anywhere.
+            tracing::warn!(err = %e, upstream = %upstream_url, "request body could not be read");
             return (StatusCode::BAD_REQUEST, Json(json!({"error": "Failed to read request body"}))).into_response();
         }
     };

@@ -79,6 +79,8 @@ struct MessagesRequest<'a> {
     system:     &'a str,
     messages:   Vec<ClaudeMessage>,
     tools:      Vec<ClaudeTool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_choice: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Serialize)]
@@ -99,6 +101,9 @@ pub struct ClaudeClient {
     api_key:    String,
     model:      String,
     max_tokens: u32,
+    /// Make the model call the one tool it is given instead of answering in
+    /// prose. See [`ClaudeClient::forcing_tool`].
+    force_tool: bool,
 }
 
 impl ClaudeClient {
@@ -107,7 +112,25 @@ impl ClaudeClient {
             .timeout(std::time::Duration::from_secs(120))
             .build()
             .expect("Failed to build Claude HTTP client");
-        Self { http, api_key, model: model.into(), max_tokens }
+        Self { http, api_key, model: model.into(), max_tokens, force_tool: false }
+    }
+
+    /// For extraction calls that hand the model exactly one tool: the model
+    /// must answer through it. Without this a vague or half-heard request
+    /// gets a chatty list of questions back instead of the structured
+    /// reading, and the caller has nothing to parse. Has no effect on a call
+    /// with zero or several tools, so the agent loop is never constrained.
+    pub fn forcing_tool(mut self) -> Self {
+        self.force_tool = true;
+        self
+    }
+}
+
+/// `tool_choice` for a request: the single tool when forcing, else none.
+fn tool_choice(force: bool, tools: &[ToolDefinition]) -> Option<serde_json::Value> {
+    match tools {
+        [only] if force => Some(serde_json::json!({ "type": "tool", "name": only.name })),
+        _ => None,
     }
 }
 
@@ -148,6 +171,7 @@ impl ClaudeApi for ClaudeClient {
             system,
             messages:   claude_messages,
             tools:      claude_tools,
+            tool_choice: tool_choice(self.force_tool, tools),
         };
 
         let resp = self
@@ -181,6 +205,21 @@ mod tests {
             content: vec![ContentBlock::Text { text: text.into() }],
             usage: Usage { input_tokens: 1, output_tokens: 1 },
         }
+    }
+
+    fn def(name: &str) -> ToolDefinition {
+        ToolDefinition { name: name.into(), description: String::new(), input_schema: serde_json::json!({}) }
+    }
+
+    #[test]
+    fn a_forced_single_tool_is_required_and_nothing_else_is() {
+        assert_eq!(
+            tool_choice(true, &[def("read")]),
+            Some(serde_json::json!({ "type": "tool", "name": "read" })),
+        );
+        assert_eq!(tool_choice(false, &[def("read")]), None);
+        assert_eq!(tool_choice(true, &[def("a"), def("b")]), None);
+        assert_eq!(tool_choice(true, &[]), None);
     }
 
     #[test]

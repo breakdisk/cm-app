@@ -91,10 +91,10 @@ many separate pieces there are ('1 of 3' means 3). \
 Sender is the FROM / shipper / return address; receiver is the TO / consignee / deliver-to. When \
 only one address is given with no marking, it is the receiver. \
 Copy only what is actually there: never invent or complete a name, phone number, street, city or \
-postal code. Leave a field empty when it is not there. weight_kg only when a weight is stated; never \
+postal code. Leave a field out when it is not there; never write a stand-in such as UNKNOWN or N/A. weight_kg only when a weight is stated; never \
 estimate one. dimensions_cm only when a size is stated, converted to centimetres (inches x 2.54); \
 never estimate one. country is a two-letter ISO code only when the address makes it plain. \
-postal_code is the ZIP or postal code exactly as written.";
+postal_code is the ZIP or postal code exactly as written. Split an address line into its parts: the postal code goes in postal_code and the town or city in city, not left inside address (in 'PUROK 4 BRGY TIMMAGUAB STA. IGNACIA 2303 TARLAC', city is Sta. Ignacia, postal_code is 2303, the province Tarlac stays in address). Phones keep their country code.";
 
 const SYSTEM_PHOTO: &str = "You read one photo taken in a delivery app. It may show a parcel, a \
 shipping label or airway bill, a handwritten note with addresses, a document or envelope, a \
@@ -103,7 +103,9 @@ once. Copy only what is legible in the photo or written in the customer's note."
 
 const SYSTEM_MESSAGE: &str = "You read one message a customer typed or said aloud in a delivery app, \
 describing something to send. Speech-to-text may have mangled spelling: fix obvious transcription \
-slips in place names, but never guess a name, number or street that was not said. Call \
+slips in place names, but never guess a name, number or street that was not said. A place the \
+shipment is going to ('going to Dubai', 'send it to Cebu') is the receiver's city, with its country \
+when plain, even when nothing else is said; a place it comes from is the sender's. Call \
 read_shipment_photo exactly once with what the message states.";
 
 fn system(lead: &str) -> String {
@@ -166,7 +168,20 @@ fn clip(s: &str, max: usize) -> String {
 }
 
 fn text_field(v: &Value, key: &str) -> String {
-    v.get(key).and_then(Value::as_str).map(|s| clip(s, MAX_FIELD_CHARS)).unwrap_or_default()
+    let s = v.get(key).and_then(Value::as_str).map(|s| clip(s, MAX_FIELD_CHARS)).unwrap_or_default();
+    if is_placeholder(&s) { String::new() } else { s }
+}
+
+/// A model made to answer through the tool fills a field it could not read
+/// with a stand-in ("<UNKNOWN>", "N/A", "not provided"). That is a blank, not
+/// a value: shown on the card it would look read, and it would reach the form.
+pub(crate) fn is_placeholder(s: &str) -> bool {
+    let k: String = s.chars().filter(|c| c.is_alphanumeric() || *c == ' ').collect::<String>().trim().to_lowercase();
+    matches!(
+        k.as_str(),
+        "unknown" | "na" | "n a" | "none" | "null" | "nil" | "not provided" | "not given" | "not stated"
+            | "not visible" | "not legible" | "illegible" | "unreadable" | "tbd" | "blank" | "empty" | ""
+    )
 }
 
 /// Digits, spaces, dashes, brackets and a leading plus — nothing else is a
@@ -336,6 +351,21 @@ pub fn check_image(image_base64: &str, media_type: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stand_in_for_a_missing_field_is_a_blank() {
+        let r = normalise(&json!({
+            "kind": "parcel", "confidence": 0.9, "pieces": 1,
+            "sender": { "name": "<UNKNOWN>", "city": "N/A", "address": "RM.109 A3 BLDG", "postal_code": "<UNKNOWN>" },
+            "receiver": { "name": "Maribel De Leon", "city": "not provided" }
+        }));
+        assert_eq!(r.sender.name, "");
+        assert_eq!(r.sender.city, "");
+        assert_eq!(r.sender.postal_code, "");
+        assert_eq!(r.sender.address, "RM.109 A3 BLDG");
+        assert_eq!(r.receiver.name, "Maribel De Leon");
+        assert_eq!(r.receiver.city, "");
+    }
 
     #[test]
     fn a_label_reads_into_both_parties() {
