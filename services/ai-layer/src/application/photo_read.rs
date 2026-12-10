@@ -19,6 +19,8 @@ const MAX_ITEMS: usize = 30;
 const MAX_FIELD_CHARS: usize = 200;
 const MAX_PHONE_CHARS: usize = 24;
 const MAX_NOTE_CHARS: usize = 500;
+/// A minute of speech is well under this.
+pub const MAX_MESSAGE_CHARS: usize = 2000;
 
 /// Anthropic's per-image ceiling is 5 MB of image data.
 pub const MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;
@@ -45,6 +47,16 @@ pub struct Party {
     pub city: String,
     /// ISO 3166-1 alpha-2 when the photo makes it plain, else empty.
     pub country: String,
+    /// ZIP or postal code exactly as written, else empty.
+    pub postal_code: String,
+}
+
+/// Outer size of one piece, in centimetres, only when stated.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct Dimensions {
+    pub length: f64,
+    pub width: f64,
+    pub height: f64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -64,23 +76,39 @@ pub struct PhotoReading {
     pub description: String,
     /// Only when a weight is printed or written; never estimated.
     pub weight_kg: Option<f64>,
+    /// Only when a size is printed, written or said; never estimated.
+    pub dimensions_cm: Option<Dimensions>,
     pub sender: Party,
     pub receiver: Party,
 }
 
-const SYSTEM: &str = "You read one photo taken in a delivery app. It may show a parcel, a shipping \
-label or airway bill, a handwritten note with addresses, a document or envelope, a balikbayan box, \
-or goods to move (furniture, appliances, pallets). Call read_shipment_photo exactly once. \
-kind: balikbayan for a balikbayan box; document for papers, envelopes, letters; parcel for boxes, \
-packages and pouches a courier carries; load for furniture, appliances, pallets or anything needing \
-a vehicle; unclear when nothing shippable can be made out. pieces is how many separate pieces are \
-visible or stated on the label ('1 of 3' means 3). \
+/// The rules both readings share: what each field means and that nothing is
+/// ever invented.
+const RULES: &str = "kind: balikbayan for a balikbayan box; document for papers, envelopes, \
+letters; parcel for boxes, packages and pouches a courier carries; load for furniture, appliances, \
+pallets or anything needing a vehicle; unclear when nothing shippable can be made out. pieces is how \
+many separate pieces there are ('1 of 3' means 3). \
 Sender is the FROM / shipper / return address; receiver is the TO / consignee / deliver-to. When \
-only one address is shown with no marking, it is the receiver. \
-Copy only what is legible in the photo or written in the customer's note: never invent or complete \
-a name, phone number, street or city. Leave a field empty when it is not there. weight_kg only when \
-a weight is printed or written on it; never estimate one. country is a two-letter ISO code only \
-when the address makes it plain.";
+only one address is given with no marking, it is the receiver. \
+Copy only what is actually there: never invent or complete a name, phone number, street, city or \
+postal code. Leave a field empty when it is not there. weight_kg only when a weight is stated; never \
+estimate one. dimensions_cm only when a size is stated, converted to centimetres (inches x 2.54); \
+never estimate one. country is a two-letter ISO code only when the address makes it plain. \
+postal_code is the ZIP or postal code exactly as written.";
+
+const SYSTEM_PHOTO: &str = "You read one photo taken in a delivery app. It may show a parcel, a \
+shipping label or airway bill, a handwritten note with addresses, a document or envelope, a \
+balikbayan box, or goods to move (furniture, appliances, pallets). Call read_shipment_photo exactly \
+once. Copy only what is legible in the photo or written in the customer's note.";
+
+const SYSTEM_MESSAGE: &str = "You read one message a customer typed or said aloud in a delivery app, \
+describing something to send. Speech-to-text may have mangled spelling: fix obvious transcription \
+slips in place names, but never guess a name, number or street that was not said. Call \
+read_shipment_photo exactly once with what the message states.";
+
+fn system(lead: &str) -> String {
+    format!("{lead} {RULES}")
+}
 
 fn party_schema() -> Value {
     json!({
@@ -90,7 +118,8 @@ fn party_schema() -> Value {
             "phone": { "type": "string" },
             "address": { "type": "string" },
             "city": { "type": "string" },
-            "country": { "type": "string" }
+            "country": { "type": "string" },
+            "postal_code": { "type": "string" }
         }
     })
 }
@@ -115,6 +144,15 @@ pub fn tool() -> ToolDefinition {
                 },
                 "description": { "type": "string" },
                 "weight_kg": { "type": "number", "exclusiveMinimum": 0 },
+                "dimensions_cm": {
+                    "type": "object",
+                    "properties": {
+                        "length": { "type": "number", "exclusiveMinimum": 0 },
+                        "width": { "type": "number", "exclusiveMinimum": 0 },
+                        "height": { "type": "number", "exclusiveMinimum": 0 }
+                    },
+                    "required": ["length", "width", "height"]
+                },
                 "sender": party_schema(),
                 "receiver": party_schema()
             },
@@ -145,6 +183,27 @@ fn country_field(v: &Value) -> String {
     if c.len() == 2 && c.chars().all(|ch| ch.is_ascii_alphabetic()) { c.to_ascii_uppercase() } else { String::new() }
 }
 
+/// Letters, digits, spaces and dashes, at most 12 — every postal format fits.
+fn postal_field(v: &Value) -> String {
+    let raw = clip(v.get("postal_code").and_then(Value::as_str).unwrap_or_default(), 16);
+    let ok = raw.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '-'));
+    let has_digit = raw.chars().any(|c| c.is_ascii_digit());
+    if ok && has_digit && raw.len() <= 12 { raw.to_ascii_uppercase() } else { String::new() }
+}
+
+/// All three sides, each above 0 and at most 3 m; else nothing — a size
+/// with a missing side is no size.
+fn dimensions(input: &Value) -> Option<Dimensions> {
+    let d = input.get("dimensions_cm")?;
+    let side = |k: &str| {
+        d.get(k)
+            .and_then(Value::as_f64)
+            .filter(|n| n.is_finite() && *n > 0.0 && *n <= 300.0)
+            .map(|n| (n * 10.0).round() / 10.0)
+    };
+    Some(Dimensions { length: side("length")?, width: side("width")?, height: side("height")? })
+}
+
 fn party(input: &Value, key: &str) -> Party {
     let Some(v) = input.get(key) else { return Party::default() };
     Party {
@@ -153,6 +212,7 @@ fn party(input: &Value, key: &str) -> Party {
         address: text_field(v, "address"),
         city: text_field(v, "city"),
         country: country_field(v),
+        postal_code: postal_field(v),
     }
 }
 
@@ -200,6 +260,7 @@ pub fn normalise(input: &Value) -> PhotoReading {
         items,
         description: text_field(input, "description"),
         weight_kg,
+        dimensions_cm: dimensions(input),
         sender: party(input, "sender"),
         receiver: party(input, "receiver"),
     }
@@ -225,15 +286,29 @@ pub async fn read_photo(
             format!("Read this photo. The customer also wrote: {note}")
         }
     }));
-    let messages = [AgentMessage { role: MessageRole::User, content: Value::Array(content) }];
-    let response = api.send(SYSTEM, &messages, &[tool()]).await?;
+    ask(api, &system(SYSTEM_PHOTO), Value::Array(content)).await
+}
+
+/// A spoken or typed request with no photo: the same answer, read from words.
+pub async fn read_message(api: &dyn ClaudeApi, text: &str) -> anyhow::Result<PhotoReading> {
+    let text = clip(text, MAX_MESSAGE_CHARS);
+    if text.is_empty() {
+        anyhow::bail!("an empty message has nothing to read");
+    }
+    let content = Value::Array(vec![json!({ "type": "text", "text": format!("The customer said: {text}") })]);
+    ask(api, &system(SYSTEM_MESSAGE), content).await
+}
+
+async fn ask(api: &dyn ClaudeApi, system: &str, content: Value) -> anyhow::Result<PhotoReading> {
+    let messages = [AgentMessage { role: MessageRole::User, content }];
+    let response = api.send(system, &messages, &[tool()]).await?;
     let answer = response.content.iter().find_map(|b| match b {
         ContentBlock::ToolUse { name, input, .. } if name == TOOL => Some(input),
         _ => None,
     });
     match answer {
         Some(input) => Ok(normalise(input)),
-        None => anyhow::bail!("the model answered without reading the photo"),
+        None => anyhow::bail!("the model answered without the reading"),
     }
 }
 
@@ -308,6 +383,31 @@ mod tests {
         assert_eq!(ok.weight_kg, Some(1.23));
         let bad = normalise(&json!({ "kind": "parcel", "confidence": 1, "pieces": 1, "weight_kg": 50_000 }));
         assert_eq!(bad.weight_kg, None);
+    }
+
+    #[test]
+    fn a_postal_code_is_kept_as_written_and_junk_is_dropped() {
+        let r = normalise(&json!({ "kind": "parcel", "confidence": 1, "pieces": 1,
+            "sender": { "postal_code": " 1630 " }, "receiver": { "postal_code": "sw1a 1aa" } }));
+        assert_eq!(r.sender.postal_code, "1630");
+        assert_eq!(r.receiver.postal_code, "SW1A 1AA");
+        let bad = normalise(&json!({ "kind": "parcel", "confidence": 1, "pieces": 1,
+            "sender": { "postal_code": "near the mall" }, "receiver": { "postal_code": "1234567890123" } }));
+        assert_eq!(bad.sender.postal_code, "");
+        assert_eq!(bad.receiver.postal_code, "");
+    }
+
+    #[test]
+    fn dimensions_need_all_three_plausible_sides() {
+        let ok = normalise(&json!({ "kind": "parcel", "confidence": 1, "pieces": 1,
+            "dimensions_cm": { "length": 40.04, "width": 30, "height": 20 } }));
+        assert_eq!(ok.dimensions_cm, Some(Dimensions { length: 40.0, width: 30.0, height: 20.0 }));
+        let missing = normalise(&json!({ "kind": "parcel", "confidence": 1, "pieces": 1,
+            "dimensions_cm": { "length": 40, "width": 30 } }));
+        assert_eq!(missing.dimensions_cm, None);
+        let huge = normalise(&json!({ "kind": "parcel", "confidence": 1, "pieces": 1,
+            "dimensions_cm": { "length": 4000, "width": 30, "height": 20 } }));
+        assert_eq!(huge.dimensions_cm, None);
     }
 
     #[test]

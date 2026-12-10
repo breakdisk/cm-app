@@ -16,7 +16,7 @@ import { useShipments } from '../../hooks/useShipments';
 import { speechAvailable } from './voice';
 import * as ImagePicker from 'expo-image-picker';
 import { processKycImage } from '../../utils/imageProcessing';
-import { handOffPhoto } from './photoIntent';
+import { AgentIntakePanel, type IntakeStart } from './AgentIntakePanel';
 import { unreadCount } from '../../services/api/inbox';
 import { resetDraft } from './home/homeDraft';
 import { KIND_LABEL, parcelPrefill, type ParcelKind } from './parcelIntent';
@@ -66,6 +66,8 @@ export function MoveHomeScreen({ navigation }: { navigation: any }) {
   // The inbox dot: refreshed each time home comes back into view.
   const [unread, setUnread] = useState(0);
   const [menuOpen, setMenuOpen] = useState(false);
+  // The camera and the mic open the prompt box up into the agent panel.
+  const [intake, setIntake] = useState<IntakeStart | null>(null);
   useFocusEffect(useCallback(() => {
     refetch();
     unreadCount().then(setUnread);
@@ -103,9 +105,7 @@ export function MoveHomeScreen({ navigation }: { navigation: any }) {
       const uri = result.assets[0]!.uri;
       // Down to 1280px: a label stays legible and the upload stays small.
       const { base64, contentType } = await processKycImage(uri);
-      handOffPhoto({ uri, base64, mediaType: contentType });
-      navigation.navigate('MoveThinking', { prompt: prompt.trim(), mode: 'photo', photoUri: uri, hasActiveJob: !!active });
-      setPrompt('');
+      setIntake({ mode: 'photo', photo: { uri, base64, mediaType: contentType } });
     } catch {
       Alert.alert('Photo', "Couldn't open that photo. Try again, or type it instead.");
     } finally {
@@ -240,7 +240,7 @@ export function MoveHomeScreen({ navigation }: { navigation: any }) {
           </Pressable>
           {canSpeak && (
             <Pressable
-              onPress={() => navigation.navigate('MoveVoice')}
+              onPress={() => setIntake({ mode: 'voice' })}
               accessibilityRole="button"
               accessibilityLabel="Say what needs moving"
               style={({ pressed }) => [s.mic, pressed && { transform: [{ scale: 0.92 }] }]}
@@ -251,6 +251,15 @@ export function MoveHomeScreen({ navigation }: { navigation: any }) {
           <PrimaryButton label="PLAN IT  →" onPress={send} disabled={!prompt.trim()} style={{ flex: 1 }} />
         </View>
       </View>
+      {intake && (
+        <AgentIntakePanel
+          start={intake}
+          note={prompt}
+          hasActiveJob={!!active}
+          navigation={navigation}
+          onClose={(sent) => { setIntake(null); if (sent) setPrompt(''); }}
+        />
+      )}
       <MoveMenuSheet visible={menuOpen} onClose={() => setMenuOpen(false)} onOpen={(route) => navigation.navigate(route)} />
     </KeyboardAvoidingView>
   );

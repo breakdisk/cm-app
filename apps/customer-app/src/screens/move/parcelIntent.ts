@@ -49,6 +49,13 @@ export interface ParcelPrefill {
   to_country?: string;
   /** More than one piece in the photo. */
   pieces?: number;
+  /** ZIP or postal code, from a label or what was said. */
+  from_zip?: string;
+  to_zip?: string;
+  /** One piece's outer size, when stated. */
+  length_cm?: number;
+  width_cm?: number;
+  height_cm?: number;
 }
 
 /**
