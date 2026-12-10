@@ -291,6 +291,8 @@ export function BookingScreen({ route }: { route?: any }) {
     // A country written on the label wins over every default below.
     if (prefill.from_country) setSenderCountry(prefill.from_country);
     if (prefill.to_country)   setReceiverCountry(prefill.to_country);
+    if (prefill.from_zip)     setSenderZip(prefill.from_zip);
+    if (prefill.to_zip)       setReceiverZip(prefill.to_zip);
     // A parcel stays in the tenant's own country unless the customer says
     // otherwise: "Abu Dhabi to Dubai" for a UAE tenant is local, not PH → AE.
     let cancelled = false;

@@ -28,6 +28,7 @@ pub fn router() -> Router<AppState> {
         .route("/v1/agents/classify",                  post(classify_prompt))
         // A phone photo is up to 5 MB of image, about 6.7 MB as base64.
         .route("/v1/agents/read-photo",                post(read_photo).layer(DefaultBodyLimit::max(8 * 1024 * 1024)))
+        .route("/v1/agents/read-message",              post(read_message))
         .route("/v1/agents/chat",                      post(chat))
         .route("/v1/agents/chat/:id",                  get(get_chat))
         .route("/v1/agents/run",                       post(run_agent))
@@ -141,6 +142,47 @@ async fn read_photo(
     tracing::info!(
         tenant_id = %claims.tenant_id, kind = ?reading.kind, confidence = reading.confidence,
         pieces = reading.pieces, "photo read"
+    );
+    Ok((StatusCode::OK, Json(serde_json::json!({ "data": reading }))))
+}
+
+// ---------------------------------------------------------------------------
+// POST /v1/agents/read-message — the same reading, from words
+//
+// What the customer said into the mic (or typed): the sender, the receiver,
+// the pieces, the weight and the size, for the app to show back for a check
+// before it fills the booking form. Nothing is booked from it.
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+struct ReadMessageRequest {
+    text: String,
+}
+
+async fn read_message(
+    State(state): State<AppState>,
+    claims: AuthClaims,
+    Json(req): Json<ReadMessageRequest>,
+) -> impl IntoResponse {
+    if !claims.can_use_ai() {
+        return Err(AppError::Forbidden { resource: "ai_features".into() });
+    }
+    let chars = req.text.trim().chars().count();
+    if chars == 0 || chars > crate::application::photo_read::MAX_MESSAGE_CHARS {
+        return Err(AppError::Validation(format!(
+            "text is 1 to {} characters", crate::application::photo_read::MAX_MESSAGE_CHARS
+        )));
+    }
+    let reading = crate::application::photo_read::read_message(state.classifier.as_ref(), &req.text)
+        .await
+        .map_err(|e| {
+            tracing::warn!(tenant_id = %claims.tenant_id, err = %e, "message reading failed — the app falls back to its own parse");
+            AppError::ServiceUnavailable("Couldn't read that right now".into())
+        })?;
+    // Counts only: names, phones and addresses stay out of the logs.
+    tracing::info!(
+        tenant_id = %claims.tenant_id, kind = ?reading.kind, confidence = reading.confidence,
+        pieces = reading.pieces, "message read"
     );
     Ok((StatusCode::OK, Json(serde_json::json!({ "data": reading }))))
 }
