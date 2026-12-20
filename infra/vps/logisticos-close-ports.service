@@ -1,0 +1,13 @@
+[Unit]
+Description=Close LogisticOS service ports to the internet
+After=docker.service ufw.service
+Wants=docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/logisticos-close-ports.sh apply
+ExecStop=/usr/local/sbin/logisticos-close-ports.sh remove
+
+[Install]
+WantedBy=multi-user.target

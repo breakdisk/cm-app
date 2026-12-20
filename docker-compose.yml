@@ -170,7 +170,7 @@ services:
     container_name: logisticos-api-gateway
     restart: unless-stopped
     ports:
-      - 8000:8000
+      - 127.0.0.1:8000:8000
     environment:
       APP__HOST: "0.0.0.0"
       APP__PORT: "8000"
@@ -230,7 +230,7 @@ services:
     container_name: logisticos-identity
     restart: unless-stopped
     ports:
-      - 8001:8001
+      - 127.0.0.1:8001:8001
     environment:
       APP__HOST: "0.0.0.0"
       APP__PORT: "8001"
@@ -296,7 +296,7 @@ services:
     container_name: logisticos-cdp
     restart: unless-stopped
     ports:
-      - 8002:8002
+      - 127.0.0.1:8002:8002
     environment:
       APP__HOST: "0.0.0.0"
       APP__PORT: "8002"
@@ -348,7 +348,7 @@ services:
     container_name: logisticos-engagement
     restart: unless-stopped
     ports:
-      - 8003:8003
+      - 127.0.0.1:8003:8003
     environment:
       APP__HOST: "0.0.0.0"
       APP__PORT: "8003"
@@ -415,7 +415,7 @@ services:
     container_name: logisticos-order-intake
     restart: unless-stopped
     ports:
-      - 8004:8004
+      - 127.0.0.1:8004:8004
     environment:
       # Phase 0 partner scope. On since 2026-11-30; set AUTH__ENFORCE_PARTNER_SCOPE=false in the
       # deploy env to roll back (all eight services; docs/runbooks/neighborhood-phase-0-rollout.md).
@@ -504,7 +504,7 @@ services:
     container_name: logisticos-dispatch
     restart: unless-stopped
     ports:
-      - 8005:8005
+      - 127.0.0.1:8005:8005
     environment:
       # Phase 0 partner scope. On since 2026-11-30; set AUTH__ENFORCE_PARTNER_SCOPE=false in the
       # deploy env to roll back (all eight services; docs/runbooks/neighborhood-phase-0-rollout.md).
@@ -563,7 +563,7 @@ services:
     container_name: logisticos-driver-ops
     restart: unless-stopped
     ports:
-      - 8006:8006
+      - 127.0.0.1:8006:8006
     environment:
       # Phase 0 partner scope. On since 2026-11-30; set AUTH__ENFORCE_PARTNER_SCOPE=false in the
       # deploy env to roll back (all eight services; docs/runbooks/neighborhood-phase-0-rollout.md).
@@ -630,7 +630,7 @@ services:
     container_name: logisticos-delivery-experience
     restart: unless-stopped
     ports:
-      - 8007:8007
+      - 127.0.0.1:8007:8007
     environment:
       # Phase 0 partner scope. On since 2026-11-30; set AUTH__ENFORCE_PARTNER_SCOPE=false in the
       # deploy env to roll back (all eight services; docs/runbooks/neighborhood-phase-0-rollout.md).
@@ -688,7 +688,7 @@ services:
     container_name: logisticos-fleet
     restart: unless-stopped
     ports:
-      - 8008:8008
+      - 127.0.0.1:8008:8008
     environment:
       APP__HOST: "0.0.0.0"
       APP__PORT: "8008"
@@ -740,7 +740,7 @@ services:
     container_name: logisticos-hub-ops
     restart: unless-stopped
     ports:
-      - 8009:8009
+      - 127.0.0.1:8009:8009
     environment:
       # Phase 0 partner scope. On since 2026-11-30; set AUTH__ENFORCE_PARTNER_SCOPE=false in the
       # deploy env to roll back (all eight services; docs/runbooks/neighborhood-phase-0-rollout.md).
@@ -795,7 +795,7 @@ services:
     container_name: logisticos-carrier
     restart: unless-stopped
     ports:
-      - 8010:8010
+      - 127.0.0.1:8010:8010
     environment:
       APP__HOST: "0.0.0.0"
       APP__PORT: "8010"
@@ -847,7 +847,7 @@ services:
     container_name: logisticos-pod
     restart: unless-stopped
     ports:
-      - 8011:8011
+      - 127.0.0.1:8011:8011
     environment:
       # Phase 0 partner scope. On since 2026-11-30; set AUTH__ENFORCE_PARTNER_SCOPE=false in the
       # deploy env to roll back (all eight services; docs/runbooks/neighborhood-phase-0-rollout.md).
@@ -922,7 +922,7 @@ services:
     container_name: logisticos-payments
     restart: unless-stopped
     ports:
-      - 8012:8012
+      - 127.0.0.1:8012:8012
     environment:
       # Phase 0 partner scope. On since 2026-11-30; set AUTH__ENFORCE_PARTNER_SCOPE=false in the
       # deploy env to roll back (all eight services; docs/runbooks/neighborhood-phase-0-rollout.md).
@@ -1011,7 +1011,7 @@ services:
     container_name: logisticos-analytics
     restart: unless-stopped
     ports:
-      - 8013:8013
+      - 127.0.0.1:8013:8013
     environment:
       # Phase 0 partner scope. On since 2026-11-30; set AUTH__ENFORCE_PARTNER_SCOPE=false in the
       # deploy env to roll back (all eight services; docs/runbooks/neighborhood-phase-0-rollout.md).
@@ -1070,7 +1070,7 @@ services:
     container_name: logisticos-marketing
     restart: unless-stopped
     ports:
-      - 8014:8014
+      - 127.0.0.1:8014:8014
     environment:
       APP__HOST: "0.0.0.0"
       APP__PORT: "8014"
@@ -1122,7 +1122,7 @@ services:
     container_name: logisticos-business-logic
     restart: unless-stopped
     ports:
-      - 8015:8015
+      - 127.0.0.1:8015:8015
     environment:
       APP__HOST: "0.0.0.0"
       APP__PORT: "8015"
@@ -1174,7 +1174,7 @@ services:
     container_name: logisticos-ai-layer
     restart: unless-stopped
     ports:
-      - 8016:8016
+      - 127.0.0.1:8016:8016
     environment:
       APP__HOST: "0.0.0.0"
       APP__PORT: "8016"
@@ -1236,7 +1236,7 @@ services:
     container_name: logisticos-compliance
     restart: unless-stopped
     ports:
-      - 8017:8017
+      - 127.0.0.1:8017:8017
     environment:
       APP__HOST: 0.0.0.0
       APP__PORT: "8017"
@@ -1281,7 +1281,7 @@ services:
     container_name: logisticos-webhooks
     restart: unless-stopped
     ports:
-      - 8018:8018
+      - 127.0.0.1:8018:8018
     environment:
       APP__HOST: "0.0.0.0"
       APP__PORT: "8018"
@@ -1313,7 +1313,7 @@ services:
     container_name: logisticos-connectors
     restart: unless-stopped
     ports:
-      - 8021:8021
+      - 127.0.0.1:8021:8021
     environment:
       APP__HOST: "0.0.0.0"
       APP__PORT: "8021"
@@ -1363,7 +1363,7 @@ services:
     profiles:
       - tools
     ports:
-      - 5050:80
+      - 127.0.0.1:5050:80
     environment:
       PGADMIN_DEFAULT_EMAIL: admin@logisticos.dev
       PGADMIN_DEFAULT_PASSWORD: admin
@@ -1375,7 +1375,7 @@ services:
     profiles:
       - tools
     ports:
-      - 5540:5540
+      - 127.0.0.1:5540:5540
     networks:
       - logisticos
 
@@ -1385,7 +1385,7 @@ services:
     container_name: logisticos-promotions
     restart: unless-stopped
     ports:
-      - 8022:8022
+      - 127.0.0.1:8022:8022
     environment:
       APP__HOST: "0.0.0.0"
       APP__PORT: "8022"
@@ -1417,7 +1417,7 @@ services:
     container_name: logisticos-field-ops
     restart: unless-stopped
     ports:
-      - 8090:8090
+      - 127.0.0.1:8090:8090
     environment:
       APP__HOST: "0.0.0.0"
       APP__PORT: "8090"
@@ -1461,7 +1461,7 @@ services:
     container_name: logisticos-omnideliv
     restart: unless-stopped
     ports:
-      - 8091:8091
+      - 127.0.0.1:8091:8091
     environment:
       APP__HOST: "0.0.0.0"
       APP__PORT: "8091"
