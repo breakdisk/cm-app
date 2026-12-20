@@ -533,48 +533,70 @@ impl DriverAssignmentService {
             });
 
         // 4. Create a minimal single-stop route (vehicle_id = nil, stop added by driver-ops)
-        let route_id = RouteId::new();
-        let route = Route {
-            id: route_id.clone(),
-            tenant_id: tenant_id.clone(),
-            driver_id: driver_id.clone(),
-            vehicle_id: VehicleId::from_uuid(Uuid::nil()),
-            stops: vec![],
-            status: RouteStatus::Planned,
-            total_distance_km: 0.0,
-            estimated_duration_minutes: 0,
-            created_at: chrono::Utc::now(),
-            started_at: None,
-            completed_at: None,
+        // Win the row BEFORE saving a route or emitting anything: a marketplace
+        // hold (or another dispatcher) may have taken it since the check above.
+        // The claim is a conditional pending->dispatched UPDATE.
+        if !self.queue_repo.claim_for_dispatch(cmd.shipment_id).await.map_err(AppError::Internal)? {
+            return Err(AppError::BusinessRule(format!(
+                "Shipment {} is no longer pending — cannot dispatch",
+                cmd.shipment_id
+            )));
+        }
+
+        // If a later step fails, put the row back to pending so it is not
+        // stranded as 'dispatched' with no assignment (best effort).
+        let built = async {
+            let route_id = RouteId::new();
+            let route = Route {
+                id: route_id.clone(),
+                tenant_id: tenant_id.clone(),
+                driver_id: driver_id.clone(),
+                vehicle_id: VehicleId::from_uuid(Uuid::nil()),
+                stops: vec![],
+                status: RouteStatus::Planned,
+                total_distance_km: 0.0,
+                estimated_duration_minutes: 0,
+                created_at: chrono::Utc::now(),
+                started_at: None,
+                completed_at: None,
+            };
+            self.route_repo.save(&route).await.map_err(AppError::Internal)?;
+
+            // 5. Create assignment
+            let assignment = DriverAssignment::new(tenant_id.clone(), driver_id.clone(), route_id.clone());
+            // The leg count is recorded in the same INSERT as the assignment.
+            self.assignment_repo
+                .save_with_expected_tasks(&assignment, super::assignment_events::expected_leg_count(&queue_item))
+                .await
+                .map_err(AppError::Internal)?;
+
+            // 6+7. Emit TASK_ASSIGNED (per leg) + DRIVER_ASSIGNED via the shared
+            //      helper — the same emission the gig offer claim path uses, so
+            //      the two assignment flows can never drift.
+            super::assignment_events::emit_assignment_events(
+                &self.kafka,
+                &queue_item,
+                tenant_id.inner(),
+                driver_id.inner(),
+                assignment.id,
+                route_id.inner(),
+                cmd.shipment_id,
+                payout_cents,
+                driver_carrier_id,
+            ).await.map_err(AppError::Internal)?;
+            Ok::<DriverAssignment, AppError>(assignment)
+
+        }
+        .await;
+        let assignment = match built {
+            Ok(a) => a,
+            Err(e) => {
+                if let Err(re) = self.queue_repo.cancel_dispatch(cmd.shipment_id, tenant_id.inner()).await {
+                    tracing::warn!(shipment_id = %cmd.shipment_id, err = %re, "could not revert claim after failed dispatch");
+                }
+                return Err(e);
+            }
         };
-        self.route_repo.save(&route).await.map_err(AppError::Internal)?;
-
-        // 5. Create assignment
-        let assignment = DriverAssignment::new(tenant_id.clone(), driver_id.clone(), route_id.clone());
-        // The leg count is recorded in the same INSERT as the assignment.
-        self.assignment_repo
-            .save_with_expected_tasks(&assignment, super::assignment_events::expected_leg_count(&queue_item))
-            .await
-            .map_err(AppError::Internal)?;
-
-        // 6+7. Emit TASK_ASSIGNED (per leg) + DRIVER_ASSIGNED via the shared
-        //      helper — the same emission the gig offer claim path uses, so
-        //      the two assignment flows can never drift.
-        super::assignment_events::emit_assignment_events(
-            &self.kafka,
-            &queue_item,
-            tenant_id.inner(),
-            driver_id.inner(),
-            assignment.id,
-            route_id.inner(),
-            cmd.shipment_id,
-            payout_cents,
-            driver_carrier_id,
-        ).await.map_err(AppError::Internal)?;
-
-        // 8. Mark queue item as dispatched
-        self.queue_repo.mark_dispatched(cmd.shipment_id).await
-            .map_err(AppError::Internal)?;
 
         tracing::info!(
             shipment_id = %cmd.shipment_id,

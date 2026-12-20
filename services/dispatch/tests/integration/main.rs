@@ -295,6 +295,17 @@ impl DispatchQueueRepository for MockDispatchQueueRepo {
         }
     }
 
+    async fn claim_for_dispatch(&self, shipment_id: Uuid) -> anyhow::Result<bool> {
+        let mut guard = self.store.lock().unwrap();
+        match guard.get_mut(&shipment_id) {
+            Some(row) if row.status == "pending" => {
+                row.status = "dispatched".to_string();
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
     async fn record_failed_attempt(&self, shipment_id: Uuid, error: &str) -> anyhow::Result<()> {
         let mut guard = self.store.lock().unwrap();
         if let Some(row) = guard.get_mut(&shipment_id) {

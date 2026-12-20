@@ -11,7 +11,8 @@ use sqlx::{ConnectOptions, PgPool};
 use uuid::Uuid;
 
 use logisticos_dispatch::infrastructure::db::{
-    DispatchQueueRepository, DispatchQueueRow, HoldOutcome, PgDispatchQueueRepository,
+    ClaimOutcome, DispatchQueueRepository, DispatchQueueRow, HoldOutcome, PgDispatchQueueRepository,
+    PgTaskOfferRepository,
 };
 
 fn database_url() -> Option<String> {
@@ -282,4 +283,45 @@ db_test!(hold_cancels_open_offers, |pool, repo| {
     .await
     .unwrap();
     assert_eq!(open, 0);
+});
+
+db_test!(claim_for_dispatch_refuses_a_held_row, |_pool, repo| {
+    let (t, s) = queued(&repo).await;
+    let b = Uuid::new_v4();
+    repo.place_marketplace_hold(t, s, b).await.unwrap();
+    assert!(!repo.claim_for_dispatch(s).await.unwrap());
+    assert_eq!(state(&repo, s).await, ("held".into(), Some(b)));
+
+    let (_t2, s2) = queued(&repo).await;
+    assert!(repo.claim_for_dispatch(s2).await.unwrap());
+    assert!(!repo.claim_for_dispatch(s2).await.unwrap());
+    assert_eq!(state(&repo, s2).await.0, "dispatched");
+});
+
+db_test!(offer_claim_fails_when_the_row_was_held, |pool, repo| {
+    let (t, s) = queued(&repo).await;
+    let queue_id = repo.find_by_shipment(s).await.unwrap().unwrap().id;
+    let (offer, driver, b) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+    sqlx::query(
+        "INSERT INTO dispatch.task_offers (id, tenant_id, shipment_id, queue_id, expires_at)
+         VALUES ($1, $2, $3, $4, NOW() + INTERVAL '5 minutes')",
+    )
+    .bind(offer).bind(t).bind(s).bind(queue_id)
+    .execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO dispatch.task_offer_candidates (offer_id, driver_id) VALUES ($1, $2)")
+        .bind(offer).bind(driver)
+        .execute(&pool).await.unwrap();
+    // The race: the hold lands after the grab started. Force the held state
+    // directly (a real hold would also close the offer).
+    sqlx::query("UPDATE dispatch.dispatch_queue SET status = 'held', marketplace_booking_id = $2 WHERE shipment_id = $1")
+        .bind(s).bind(b)
+        .execute(&pool).await.unwrap();
+
+    let offers = PgTaskOfferRepository::new(pool.clone());
+    let outcome = offers.claim(offer, driver).await.unwrap();
+    assert!(!matches!(outcome, ClaimOutcome::Won { .. }));
+    assert_eq!(state(&repo, s).await, ("held".into(), Some(b)));
+    let assignments: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM dispatch.driver_assignments WHERE driver_id = $1")
+        .bind(driver).fetch_one(&pool).await.unwrap();
+    assert_eq!(assignments, 0);
 });

@@ -80,6 +80,10 @@ pub trait DispatchQueueRepository: Send + Sync {
         status: Option<&str>,
     ) -> anyhow::Result<Vec<DispatchQueueRow>>;
     async fn mark_dispatched(&self, shipment_id: Uuid) -> anyhow::Result<()>;
+    /// Atomically take a `pending` row to `dispatched`. True iff this call won
+    /// it; false when the row is held, already dispatched, cancelled or absent.
+    /// Platform dispatch paths must win this before emitting any event.
+    async fn claim_for_dispatch(&self, shipment_id: Uuid) -> anyhow::Result<bool>;
     /// Increment attempt counter and record the reason. Called by the
     /// shipment consumer when quick_dispatch fails so the admin console
     /// can visually flag shipments needing manual intervention.
@@ -513,6 +517,18 @@ impl DispatchQueueRepository for PgDispatchQueueRepository {
         Ok(())
     }
 
+    async fn claim_for_dispatch(&self, shipment_id: Uuid) -> anyhow::Result<bool> {
+        let result = sqlx::query(
+            "UPDATE dispatch.dispatch_queue
+             SET status = 'dispatched', dispatched_at = NOW()
+             WHERE shipment_id = $1 AND status = 'pending'",
+        )
+        .bind(shipment_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() == 1)
+    }
+
     async fn record_failed_attempt(&self, shipment_id: Uuid, error: &str) -> anyhow::Result<()> {
         sqlx::query(
             "UPDATE dispatch.dispatch_queue
@@ -645,8 +661,8 @@ impl DispatchQueueRepository for PgDispatchQueueRepository {
         tx.commit().await?;
 
         Ok(match current {
+            _ if cancelled => HoldOutcome::ShipmentCancelled,
             None => HoldOutcome::NotInDispatch,
-            Some(_) if cancelled => HoldOutcome::ShipmentCancelled,
             Some((status, owner)) => match status.as_str() {
                 "held" if owner == Some(booking_id) => HoldOutcome::Held,
                 "held" => HoldOutcome::AlreadyBooked,

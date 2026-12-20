@@ -283,14 +283,21 @@ impl PgTaskOfferRepository {
             return Err(e.into());
         }
 
-        sqlx::query(
+        // A broadcast parks the row as 'dispatched' while the offer is live, so
+        // 'pending' or 'dispatched' is expected here. 'held' (a marketplace
+        // booking took the shipment) or 'cancelled' means the grab must fail.
+        let queued = sqlx::query(
             "UPDATE dispatch.dispatch_queue
              SET status = 'dispatched', dispatched_at = NOW()
-             WHERE shipment_id = $1",
+             WHERE shipment_id = $1 AND status IN ('pending', 'dispatched')",
         )
         .bind(shipment_id)
         .execute(&mut *tx)
         .await?;
+        if queued.rows_affected() == 0 {
+            tx.rollback().await?;
+            return Ok(ClaimOutcome::Expired);
+        }
 
         tx.commit().await?;
 
