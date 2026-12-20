@@ -316,10 +316,30 @@ mod tests {
         })
     }
 
+    const TEST_SECRET: &str = "payments-test-internal-secret";
+
+    /// The router reads the secret once, when it is built.
+    fn internal_app() -> axum::Router {
+        std::env::set_var(logisticos_auth::internal::SECRET_ENV, TEST_SECRET);
+        router(test_state_with_payment_disabled())
+    }
+
+    #[tokio::test]
+    async fn moving_money_without_the_internal_secret_is_refused() {
+        for action in ["capture", "void", "refund"] {
+            let req = Request::builder()
+                .method("POST")
+                .uri(format!("/v1/internal/payments/intents/{}/{action}", uuid::Uuid::new_v4()))
+                .body(Body::empty())
+                .expect("build request");
+            let resp = internal_app().oneshot(req).await.expect("oneshot request");
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "{action}");
+        }
+    }
+
     #[tokio::test]
     async fn create_intent_returns_503_when_network_international_is_unconfigured() {
-        let state = test_state_with_payment_disabled();
-        let app = router(state);
+        let app = internal_app();
 
         let body = serde_json::json!({
             "tenant_id": uuid::Uuid::new_v4(),
@@ -334,6 +354,7 @@ mod tests {
         let req = Request::builder()
             .method("POST")
             .uri("/v1/internal/payments/intents")
+            .header(logisticos_auth::internal::HEADER, TEST_SECRET)
             .header("content-type", "application/json")
             .body(Body::from(serde_json::to_vec(&body).expect("serialize body")))
             .expect("build request");
@@ -348,12 +369,12 @@ mod tests {
 
     #[tokio::test]
     async fn capture_intent_returns_503_when_network_international_is_unconfigured() {
-        let state = test_state_with_payment_disabled();
-        let app = router(state);
+        let app = internal_app();
 
         let req = Request::builder()
             .method("POST")
             .uri(format!("/v1/internal/payments/intents/{}/capture", uuid::Uuid::new_v4()))
+            .header(logisticos_auth::internal::HEADER, TEST_SECRET)
             .body(Body::empty())
             .expect("build request");
 
@@ -363,12 +384,12 @@ mod tests {
 
     #[tokio::test]
     async fn void_intent_returns_503_when_network_international_is_unconfigured() {
-        let state = test_state_with_payment_disabled();
-        let app = router(state);
+        let app = internal_app();
 
         let req = Request::builder()
             .method("POST")
             .uri(format!("/v1/internal/payments/intents/{}/void", uuid::Uuid::new_v4()))
+            .header(logisticos_auth::internal::HEADER, TEST_SECRET)
             .body(Body::empty())
             .expect("build request");
 
@@ -378,12 +399,12 @@ mod tests {
 
     #[tokio::test]
     async fn refund_intent_returns_503_when_network_international_is_unconfigured() {
-        let state = test_state_with_payment_disabled();
-        let app = router(state);
+        let app = internal_app();
 
         let req = Request::builder()
             .method("POST")
             .uri(format!("/v1/internal/payments/intents/{}/refund", uuid::Uuid::new_v4()))
+            .header(logisticos_auth::internal::HEADER, TEST_SECRET)
             .header("content-type", "application/json")
             .body(Body::from(r#"{"reason":"failed_delivery"}"#))
             .expect("build request");

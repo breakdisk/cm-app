@@ -256,6 +256,7 @@ services:
       AUTH__JWT_EXPIRY_SECONDS: "3600"
       AUTH__REFRESH_TOKEN_EXPIRY_SECONDS: "86400"
       LOGISTICOS_INTERNAL_SECRET: ${INTERNAL_SECRET:-dev-internal-secret-CHANGE-IN-PRODUCTION}
+      INTERNAL_AUTH_MODE: ${INTERNAL_AUTH_MODE:-enforce}
       REDIS__URL: redis://redis:6379
       SERVICES__IDENTITY_URL: http://identity:8001
       SERVICES__CDP_URL: http://cdp:8002
@@ -350,6 +351,8 @@ services:
     ports:
       - 8003:8003
     environment:
+      LOGISTICOS_INTERNAL_SECRET: ${INTERNAL_SECRET:-dev-internal-secret-CHANGE-IN-PRODUCTION}
+      INTERNAL_AUTH_MODE: ${INTERNAL_AUTH_MODE:-enforce}
       APP__HOST: "0.0.0.0"
       APP__PORT: "8003"
       APP__ENV: development
@@ -417,6 +420,8 @@ services:
     ports:
       - 8004:8004
     environment:
+      LOGISTICOS_INTERNAL_SECRET: ${INTERNAL_SECRET:-dev-internal-secret-CHANGE-IN-PRODUCTION}
+      INTERNAL_AUTH_MODE: ${INTERNAL_AUTH_MODE:-enforce}
       # Phase 0 partner scope. On since 2026-11-30; set AUTH__ENFORCE_PARTNER_SCOPE=false in the
       # deploy env to roll back (all eight services; docs/runbooks/neighborhood-phase-0-rollout.md).
       AUTH__ENFORCE_PARTNER_SCOPE: "${AUTH__ENFORCE_PARTNER_SCOPE:-true}"
@@ -506,6 +511,8 @@ services:
     ports:
       - 8005:8005
     environment:
+      LOGISTICOS_INTERNAL_SECRET: ${INTERNAL_SECRET:-dev-internal-secret-CHANGE-IN-PRODUCTION}
+      INTERNAL_AUTH_MODE: ${INTERNAL_AUTH_MODE:-enforce}
       # Phase 0 partner scope. On since 2026-11-30; set AUTH__ENFORCE_PARTNER_SCOPE=false in the
       # deploy env to roll back (all eight services; docs/runbooks/neighborhood-phase-0-rollout.md).
       AUTH__ENFORCE_PARTNER_SCOPE: "${AUTH__ENFORCE_PARTNER_SCOPE:-true}"
@@ -565,6 +572,8 @@ services:
     ports:
       - 8006:8006
     environment:
+      LOGISTICOS_INTERNAL_SECRET: ${INTERNAL_SECRET:-dev-internal-secret-CHANGE-IN-PRODUCTION}
+      INTERNAL_AUTH_MODE: ${INTERNAL_AUTH_MODE:-enforce}
       # Phase 0 partner scope. On since 2026-11-30; set AUTH__ENFORCE_PARTNER_SCOPE=false in the
       # deploy env to roll back (all eight services; docs/runbooks/neighborhood-phase-0-rollout.md).
       AUTH__ENFORCE_PARTNER_SCOPE: "${AUTH__ENFORCE_PARTNER_SCOPE:-true}"
@@ -632,6 +641,8 @@ services:
     ports:
       - 8007:8007
     environment:
+      LOGISTICOS_INTERNAL_SECRET: ${INTERNAL_SECRET:-dev-internal-secret-CHANGE-IN-PRODUCTION}
+      INTERNAL_AUTH_MODE: ${INTERNAL_AUTH_MODE:-enforce}
       # Phase 0 partner scope. On since 2026-11-30; set AUTH__ENFORCE_PARTNER_SCOPE=false in the
       # deploy env to roll back (all eight services; docs/runbooks/neighborhood-phase-0-rollout.md).
       AUTH__ENFORCE_PARTNER_SCOPE: "${AUTH__ENFORCE_PARTNER_SCOPE:-true}"
@@ -742,6 +753,8 @@ services:
     ports:
       - 8009:8009
     environment:
+      LOGISTICOS_INTERNAL_SECRET: ${INTERNAL_SECRET:-dev-internal-secret-CHANGE-IN-PRODUCTION}
+      INTERNAL_AUTH_MODE: ${INTERNAL_AUTH_MODE:-enforce}
       # Phase 0 partner scope. On since 2026-11-30; set AUTH__ENFORCE_PARTNER_SCOPE=false in the
       # deploy env to roll back (all eight services; docs/runbooks/neighborhood-phase-0-rollout.md).
       AUTH__ENFORCE_PARTNER_SCOPE: "${AUTH__ENFORCE_PARTNER_SCOPE:-true}"
@@ -797,6 +810,8 @@ services:
     ports:
       - 8010:8010
     environment:
+      LOGISTICOS_INTERNAL_SECRET: ${INTERNAL_SECRET:-dev-internal-secret-CHANGE-IN-PRODUCTION}
+      INTERNAL_AUTH_MODE: ${INTERNAL_AUTH_MODE:-enforce}
       APP__HOST: "0.0.0.0"
       APP__PORT: "8010"
       APP__ENV: development
@@ -849,6 +864,8 @@ services:
     ports:
       - 8011:8011
     environment:
+      LOGISTICOS_INTERNAL_SECRET: ${INTERNAL_SECRET:-dev-internal-secret-CHANGE-IN-PRODUCTION}
+      INTERNAL_AUTH_MODE: ${INTERNAL_AUTH_MODE:-enforce}
       # Phase 0 partner scope. On since 2026-11-30; set AUTH__ENFORCE_PARTNER_SCOPE=false in the
       # deploy env to roll back (all eight services; docs/runbooks/neighborhood-phase-0-rollout.md).
       AUTH__ENFORCE_PARTNER_SCOPE: "${AUTH__ENFORCE_PARTNER_SCOPE:-true}"
@@ -924,6 +941,8 @@ services:
     ports:
       - 8012:8012
     environment:
+      LOGISTICOS_INTERNAL_SECRET: ${INTERNAL_SECRET:-dev-internal-secret-CHANGE-IN-PRODUCTION}
+      INTERNAL_AUTH_MODE: ${INTERNAL_AUTH_MODE:-enforce}
       # Phase 0 partner scope. On since 2026-11-30; set AUTH__ENFORCE_PARTNER_SCOPE=false in the
       # deploy env to roll back (all eight services; docs/runbooks/neighborhood-phase-0-rollout.md).
       AUTH__ENFORCE_PARTNER_SCOPE: "${AUTH__ENFORCE_PARTNER_SCOPE:-true}"
@@ -1072,6 +1091,8 @@ services:
     ports:
       - 8014:8014
     environment:
+      LOGISTICOS_INTERNAL_SECRET: ${INTERNAL_SECRET:-dev-internal-secret-CHANGE-IN-PRODUCTION}
+      INTERNAL_AUTH_MODE: ${INTERNAL_AUTH_MODE:-enforce}
       APP__HOST: "0.0.0.0"
       APP__PORT: "8014"
       APP__ENV: development
@@ -1124,6 +1145,8 @@ services:
     ports:
       - 8015:8015
     environment:
+      LOGISTICOS_INTERNAL_SECRET: ${INTERNAL_SECRET:-dev-internal-secret-CHANGE-IN-PRODUCTION}
+      INTERNAL_AUTH_MODE: ${INTERNAL_AUTH_MODE:-enforce}
       APP__HOST: "0.0.0.0"
       APP__PORT: "8015"
       APP__ENV: development
@@ -1176,6 +1199,8 @@ services:
     ports:
       - 8016:8016
     environment:
+      LOGISTICOS_INTERNAL_SECRET: ${INTERNAL_SECRET:-dev-internal-secret-CHANGE-IN-PRODUCTION}
+      INTERNAL_AUTH_MODE: ${INTERNAL_AUTH_MODE:-enforce}
       APP__HOST: "0.0.0.0"
       APP__PORT: "8016"
       APP__ENV: development
@@ -1315,6 +1340,8 @@ services:
     ports:
       - 8021:8021
     environment:
+      LOGISTICOS_INTERNAL_SECRET: ${INTERNAL_SECRET:-dev-internal-secret-CHANGE-IN-PRODUCTION}
+      INTERNAL_AUTH_MODE: ${INTERNAL_AUTH_MODE:-enforce}
       APP__HOST: "0.0.0.0"
       APP__PORT: "8021"
       APP__ENV: development
@@ -1387,6 +1414,8 @@ services:
     ports:
       - 8022:8022
     environment:
+      LOGISTICOS_INTERNAL_SECRET: ${INTERNAL_SECRET:-dev-internal-secret-CHANGE-IN-PRODUCTION}
+      INTERNAL_AUTH_MODE: ${INTERNAL_AUTH_MODE:-enforce}
       APP__HOST: "0.0.0.0"
       APP__PORT: "8022"
       APP__ENV: development
@@ -1463,6 +1492,8 @@ services:
     ports:
       - 8091:8091
     environment:
+      LOGISTICOS_INTERNAL_SECRET: ${INTERNAL_SECRET:-dev-internal-secret-CHANGE-IN-PRODUCTION}
+      INTERNAL_AUTH_MODE: ${INTERNAL_AUTH_MODE:-enforce}
       APP__HOST: "0.0.0.0"
       APP__PORT: "8091"
       APP__ENV: development

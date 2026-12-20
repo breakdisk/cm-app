@@ -209,6 +209,7 @@ impl ToolRegistry {
                     Box::pin(async move {
                         let resp = http
                             .get(format!("{}/v1/internal/drivers/available", url))
+                            .header(logisticos_auth::internal::HEADER, logisticos_auth::internal::secret())
                             .query(&[
                                 ("lat",       input["lat"].to_string()),
                                 ("lng",       input["lng"].to_string()),
@@ -247,6 +248,7 @@ impl ToolRegistry {
                         let shipment_id = path_uuid(&input, "shipment_id")?;
                         let resp = http
                             .post(format!("{}/v1/internal/shipments/{}/assign", url, shipment_id))
+                            .header(logisticos_auth::internal::HEADER, logisticos_auth::internal::secret())
                             .json(&input)
                             .send_json().await?;
                         Ok(resp)
@@ -599,6 +601,7 @@ impl ToolRegistry {
                         let tenant_id   = input["tenant_id"].as_str().unwrap_or("");
                         let resp = http
                             .get(format!("{}/v1/internal/cod/balance/{}", url, merchant_id))
+                            .header(logisticos_auth::internal::HEADER, logisticos_auth::internal::secret())
                             .query(&[("tenant_id", tenant_id)])
                             .send_json().await?;
                         Ok(resp)

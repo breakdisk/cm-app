@@ -59,6 +59,7 @@ impl OrderPayments for OmniPaymentsClient {
         let url = format!("{}/v1/internal/payments/intents", self.base_url.trim_end_matches('/'));
         let resp = self.http
             .post(&url)
+            .header(logisticos_auth::internal::HEADER, logisticos_auth::internal::secret())
             .json(&CreateIntentRequest {
                 tenant_id,
                 // Lets `services/payments`' own `payment.intent.*` consumers
@@ -95,7 +96,7 @@ impl OrderPayments for OmniPaymentsClient {
         // A bodyless POST still means "take it all", so the delivery path's
         // request is byte-identical to what it sent before partial capture
         // existed.
-        let req = self.http.post(&url);
+        let req = self.http.post(&url).header(logisticos_auth::internal::HEADER, logisticos_auth::internal::secret());
         let req = match amount_cents {
             Some(n) => req.json(&serde_json::json!({ "amount_cents": n })),
             None => req,
@@ -114,7 +115,7 @@ impl OrderPayments for OmniPaymentsClient {
             "{}/v1/internal/payments/intents/{intent_id}/void",
             self.base_url.trim_end_matches('/'),
         );
-        let resp = self.http.post(&url).send().await?;
+        let resp = self.http.post(&url).header(logisticos_auth::internal::HEADER, logisticos_auth::internal::secret()).send().await?;
 
         if let Err(e) = resp.error_for_status_ref() {
             let body_text = resp.text().await.unwrap_or_default();
@@ -130,6 +131,7 @@ impl OrderPayments for OmniPaymentsClient {
         );
         let resp = self.http
             .post(&url)
+            .header(logisticos_auth::internal::HEADER, logisticos_auth::internal::secret())
             .json(&RefundRequest { amount_cents, reason })
             .send()
             .await?;

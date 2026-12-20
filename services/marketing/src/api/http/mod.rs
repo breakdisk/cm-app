@@ -39,12 +39,10 @@ pub fn router() -> Router<AppState> {
         .route("/mcp",                                                 post(mcp_handler))
 }
 
-/// Internal routes — no user auth required. API gateway blocks /v1/internal/* from
-/// public traffic; network-level isolation (K8s NetworkPolicy) restricts callers to
-/// peer services within the cluster.
+/// Service-to-service routes: no user JWT, the shared internal secret instead.
 pub fn internal_router() -> Router<AppState> {
-    Router::new()
-        .route("/v1/internal/campaigns/:id/trigger-for-recipient", post(trigger_for_recipient))
+    logisticos_auth::internal::protect(Router::new()
+        .route("/v1/internal/campaigns/:id/trigger-for-recipient", post(trigger_for_recipient)))
 }
 
 // ---------------------------------------------------------------------------

@@ -158,7 +158,8 @@ pub fn router() -> Router<AppState> {
         .route("/v1/internal/sla-records",                     post(create_sla_record))
 }
 
-/// Mesh-internal routes, mounted *outside* the JWT layer in bootstrap.
+/// Service-to-service routes, mounted *outside* the JWT layer in bootstrap and
+/// requiring the shared internal secret instead.
 ///
 /// Note the asymmetry with `/v1/internal/sla-records` above, which sits inside
 /// `router()` and therefore requires a JWT — carrier layers `require_auth` over
@@ -166,10 +167,10 @@ pub fn router() -> Router<AppState> {
 /// sub-router and nests `/v1/internal` outside it. The api-gateway refuses
 /// `/v1/internal` paths, and the handler binds the body's tenant to the JWT's.
 pub fn internal_router() -> Router<AppState> {
-    Router::new()
+    logisticos_auth::internal::protect(Router::new()
         // Called by order-intake to price a consumer move off a carrier rate
         // card, so the consumer never needs marketplace:book.
-        .route("/v1/internal/quote-breakdown", post(internal_quote::internal_quote_breakdown))
+        .route("/v1/internal/quote-breakdown", post(internal_quote::internal_quote_breakdown)))
 }
 
 /// Unauthenticated webhook routes — 3PL systems authenticate with a per-carrier

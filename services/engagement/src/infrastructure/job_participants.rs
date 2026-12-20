@@ -129,6 +129,7 @@ impl JobParticipants {
         let response = self
             .client
             .get(url)
+            .header(logisticos_auth::internal::HEADER, logisticos_auth::internal::secret())
             .send()
             .await
             .map_err(|e| AppError::Internal(anyhow::anyhow!("{url} unreachable: {e}")))?;

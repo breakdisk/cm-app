@@ -63,6 +63,7 @@ impl ShipmentBillingContextSource for OrderIntakeClient {
 
         let resp = self.http
             .get(&url)
+            .header(logisticos_auth::internal::HEADER, logisticos_auth::internal::secret())
             .send()
             .await?;
         // An explicit 404 is the one answer that says the shipment does not

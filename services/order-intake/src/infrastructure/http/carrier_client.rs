@@ -65,6 +65,7 @@ impl CarrierClient {
         let resp = self
             .http
             .post(&url)
+            .header(logisticos_auth::internal::HEADER, logisticos_auth::internal::secret())
             .json(&QuoteBreakdownRequest { tenant_id, distance_km, billable_kg })
             .send()
             .await

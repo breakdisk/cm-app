@@ -527,21 +527,21 @@ pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/health", get(|| async { axum::Json(serde_json::json!({"status":"ok","service":"order-intake"})) }))
         .nest("/v1", authed)
-        // Internal service-to-service endpoints — no JWT auth required (Istio mTLS enforces caller identity).
-        .nest("/v1/internal", Router::new()
+        // Service-to-service endpoints: no JWT, the shared internal secret instead.
+        .nest("/v1/internal", logisticos_auth::internal::protect(Router::new()
             .route("/shipments",             post(internal_create_shipment))
             .route("/shipments/dims",        get(batch_shipment_dims))
             .route("/shipments/:id/billing", get(get_shipment_billing))
             .route("/shipments/:id/status",  put(internal_override_status))
             .route("/billing/shipments",     get(list_billing_shipments))
             .route("/address/lookup",        get(internal_lookup_address))
-        )
+        ))
         .with_state(state)
 }
 
 
 /// Internal endpoint called by the connectors service after verifying platform HMAC.
-/// No JWT required — Istio mTLS enforces that only internal services can reach this.
+/// No JWT: the router requires the shared internal secret.
 async fn internal_create_shipment(
     State(s): State<AppState>,
     Json(cmd): Json<InternalCreateShipmentCommand>,

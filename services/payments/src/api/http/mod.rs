@@ -58,7 +58,7 @@ pub fn router(state: Arc<AppState>) -> Router {
             "/v1/payments/webhooks/network-international",
             post(payment_webhooks::network_international_webhook),
         )
-        // Internal service-to-service endpoints — no JWT (Istio mTLS gates caller identity).
+        // Service-to-service endpoints: no JWT, the shared internal secret instead.
         .nest("/v1/internal", internal_router(state.clone()))
         .nest("/v1", protected_router(state.clone()))
         .with_state(state)
@@ -110,24 +110,22 @@ fn protected_router(state: Arc<AppState>) -> Router<Arc<AppState>> {
 }
 
 fn internal_router(_state: Arc<AppState>) -> Router<Arc<AppState>> {
-    Router::new()
+    logisticos_auth::internal::protect(Router::new()
         .route("/billing/run",                  post(billing::run_billing))
         .route("/cod/batches",                  post(cod_batches::create_batch))
         .route("/cod/batches/:id/confirm",      post(cod_batches::confirm_batch))
         .route("/cod/balance/:merchant_id",     get(wallet::get_cod_balance_internal))
         // Billing clearance — called by hub-ops before container departure.
-        // No JWT: Istio mTLS gates caller identity on /v1/internal/*.
         .route("/billing-clearance",            get(billing_clearance::get_billing_clearance))
         // Payment intent creation — called by order-intake for an amount it
-        // has already priced and verified. No JWT: Istio mTLS gates caller
-        // identity on /v1/internal/*.
+        // has already priced and verified.
         .route("/payments/intents",             post(payment_intents::create_intent))
         // Authorize-then-capture, with void: capture funds ring-fenced by an
         // action:"authorize" intent, or release the hold if nothing should
-        // be charged. No JWT: Istio mTLS gates caller identity on /v1/internal/*.
+        // be charged.
         .route("/payments/intents/:id/capture", post(payment_intents::capture_intent))
         .route("/payments/intents/:id/void",    post(payment_intents::void_intent))
         // Refund a captured intent (a failed delivery, an ops cancel). Idempotent;
         // 409 unless the intent is captured/refunding/refunded.
-        .route("/payments/intents/:id/refund",  post(payment_intents::refund_intent))
+        .route("/payments/intents/:id/refund",  post(payment_intents::refund_intent)))
 }

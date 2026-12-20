@@ -467,7 +467,8 @@ async fn evaluate_journey_condition(
             };
 
             let url = format!("{}/v1/internal/campaign-sends/{}/{}", engagement_url, campaign_id, customer_id);
-            let resp = match http.get(&url).send().await {
+            let req = http.get(&url).header(logisticos_auth::internal::HEADER, logisticos_auth::internal::secret());
+            let resp = match req.send().await {
                 Ok(r) if r.status().is_success() => r.json::<serde_json::Value>().await.ok(),
                 Ok(r) => {
                     tracing::warn!(status = %r.status(), "engagement campaign-sends lookup failed");
@@ -549,7 +550,8 @@ async fn execute_due_journeys(
                         "rule_name":   format!("journey:{}", journey.name),
                         "shipment_id": null,
                     });
-                    if let Err(e) = http.post(&url).json(&body).send().await {
+                    let req = http.post(&url).header(logisticos_auth::internal::HEADER, logisticos_auth::internal::secret()).json(&body);
+                    if let Err(e) = req.send().await {
                         tracing::warn!(err = %e, campaign_id = %campaign_id, "Journey send_campaign step failed");
                     }
                 }

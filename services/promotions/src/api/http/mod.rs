@@ -62,10 +62,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/v1/promotions/admin/offers/:id/activate", post(admin_activate))
         .layer(auth_layer);
 
-    let internal = Router::new()
+    let internal = logisticos_auth::internal::protect(Router::new()
         .route("/v1/internal/promotions/price", post(internal_price))
         .route("/v1/internal/promotions/redeem", post(internal_redeem))
-        .route("/v1/internal/promotions/release", post(internal_release));
+        .route("/v1/internal/promotions/release", post(internal_release)));
 
     Router::new()
         .merge(health::routes())
