@@ -17,6 +17,10 @@ pub const MARKETPLACE_BOOKING_REQUESTED:   &str = "logisticos.carrier.marketplac
 pub const MARKETPLACE_BOOKING_ACCEPTED:    &str = "logisticos.carrier.marketplace.booking.accepted";
 pub const MARKETPLACE_BOOKING_REJECTED:    &str = "logisticos.carrier.marketplace.booking.rejected";
 pub const MARKETPLACE_PICKUP_RECORDED:     &str = "logisticos.carrier.marketplace.pickup.recorded";
+pub const MARKETPLACE_BOOKING_DELIVERED:   &str = "logisticos.carrier.marketplace.booking.delivered";
+pub const MARKETPLACE_BOOKING_CANCELLED:   &str = "logisticos.carrier.marketplace.booking.cancelled";
+pub const MARKETPLACE_BOOKING_DISPUTED:    &str = "logisticos.carrier.marketplace.booking.disputed";
+pub const MARKETPLACE_BOOKING_DISPUTE_RESOLVED: &str = "logisticos.carrier.marketplace.booking.dispute_resolved";
 
 // Identity
 pub const TENANT_CREATED:            &str = "logisticos.identity.tenant.created";
@@ -236,6 +240,8 @@ mod tests {
             SUBSCRIPTION_PAST_DUE, SUBSCRIPTION_LAPSED,
             MARKETPLACE_BOOKING_REQUESTED, MARKETPLACE_BOOKING_ACCEPTED,
             MARKETPLACE_BOOKING_REJECTED, MARKETPLACE_PICKUP_RECORDED,
+            MARKETPLACE_BOOKING_DELIVERED, MARKETPLACE_BOOKING_CANCELLED,
+            MARKETPLACE_BOOKING_DISPUTED, MARKETPLACE_BOOKING_DISPUTE_RESOLVED,
             TENANT_CREATED, TENANT_FINALIZED, USER_CREATED, USER_INVITED, OTP_REQUESTED,
             SHIPMENT_CREATED, SHIPMENT_CONFIRMED, SHIPMENT_CANCELLED, SHIPMENT_RESCHEDULED,
             AWB_ISSUED, PIECE_SCANNED, WEIGHT_DISCREPANCY_FOUND,

@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
-use logisticos_events::{envelope::Event, producer::KafkaProducer, topics};
+use logisticos_events::{envelope::Event, payloads::MarketplaceBookingRef, producer::KafkaProducer, topics};
 use serde::Deserialize;
 use uuid::Uuid;
 
@@ -47,6 +47,25 @@ pub trait BookingPayments: Send + Sync {
 
     /// Rejected, or the response window ran out -- release it.
     async fn void(&self, intent_id: Uuid) -> anyhow::Result<()>;
+}
+
+/// Identity/contact block shared by every marketplace booking event.
+/// `merchant_email` is filled once bookings record it (Task 4); `carrier_email`
+/// by the caller that has it.
+fn booking_ref(b: &MarketplaceBooking, carrier_email: Option<String>) -> MarketplaceBookingRef {
+    MarketplaceBookingRef {
+        booking_id:       b.id,
+        listing_id:       b.listing_id,
+        carrier_id:       b.carrier_id,
+        tenant_id:        b.tenant_id,
+        shipment_id:      b.shipment_id,
+        awb:              b.awb.clone(),
+        pickup_label:     b.pickup_label.clone(),
+        dropoff_label:    b.dropoff_label.clone(),
+        merchant_user_id: b.booked_by_user_id,
+        merchant_email:   None,
+        carrier_email,
+    }
 }
 
 /// The compare-and-set lost: the booking moved (accepted, rejected, cancelled,
@@ -702,10 +721,8 @@ impl MarketplaceService {
         }
 
         let payload = logisticos_events::payloads::MarketplaceBookingAccepted {
-            booking_id:  booking.id,
-            listing_id:  booking.listing_id,
-            carrier_id:  booking.carrier_id,
-            tenant_id:   booking.tenant_id,
+            booking:     booking_ref(&booking, None),
+            driver_id:   None,
             accepted_at: Utc::now().to_rfc3339(),
         };
         let ev = Event::new("logisticos/carrier", "marketplace.booking.accepted", booking.tenant_id, payload);
@@ -758,10 +775,7 @@ impl MarketplaceService {
         }
 
         let payload = logisticos_events::payloads::MarketplaceBookingRejected {
-            booking_id:  booking.id,
-            listing_id:  booking.listing_id,
-            carrier_id:  booking.carrier_id,
-            tenant_id:   booking.tenant_id,
+            booking:     booking_ref(&booking, None),
             rejected_at: Utc::now().to_rfc3339(),
         };
         let ev = Event::new("logisticos/carrier", "marketplace.booking.rejected", booking.tenant_id, payload);
@@ -785,10 +799,8 @@ impl MarketplaceService {
         self.repo.save_booking(&booking).await.map_err(AppError::internal)?;
 
         let payload = logisticos_events::payloads::MarketplacePickupRecorded {
-            booking_id:   booking.id,
-            listing_id:   booking.listing_id,
-            carrier_id:   booking.carrier_id,
-            tenant_id:    booking.tenant_id,
+            booking:      booking_ref(&booking, None),
+            source:       "portal".to_string(),
             picked_up_by: input.picked_up_by,
             pickup_notes: input.pickup_notes,
             picked_up_at: Utc::now().to_rfc3339(),
