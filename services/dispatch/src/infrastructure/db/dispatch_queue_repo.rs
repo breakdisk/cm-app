@@ -135,6 +135,40 @@ pub trait DispatchQueueRepository: Send + Sync {
     ) -> anyhow::Result<bool> {
         Ok(false)
     }
+
+    /// Take a `held` row owned by `booking_id` to `dispatched`, recording the
+    /// assignment id it is being dispatched under. True iff this call won the
+    /// row; false for a pending, other-booking, other-tenant or absent row.
+    async fn claim_held_for_marketplace(
+        &self,
+        _tenant_id: Uuid,
+        _shipment_id: Uuid,
+        _booking_id: Uuid,
+        _assignment_id: Uuid,
+    ) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+
+    /// Undo `claim_held_for_marketplace` after a failed assign: back to `held`
+    /// (never `pending`, so platform auto-dispatch cannot take it).
+    async fn revert_marketplace_claim(
+        &self,
+        _tenant_id: Uuid,
+        _shipment_id: Uuid,
+        _booking_id: Uuid,
+    ) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+
+    /// The assignment a booking's shipment was dispatched under, if any.
+    async fn marketplace_assignment_id(
+        &self,
+        _tenant_id: Uuid,
+        _shipment_id: Uuid,
+        _booking_id: Uuid,
+    ) -> anyhow::Result<Option<Uuid>> {
+        Ok(None)
+    }
 }
 
 pub struct PgDispatchQueueRepository {
@@ -692,5 +726,66 @@ impl DispatchQueueRepository for PgDispatchQueueRepository {
         .execute(&self.pool)
         .await?;
         Ok(result.rows_affected() > 0)
+    }
+    async fn claim_held_for_marketplace(
+        &self,
+        tenant_id: Uuid,
+        shipment_id: Uuid,
+        booking_id: Uuid,
+        assignment_id: Uuid,
+    ) -> anyhow::Result<bool> {
+        let result = sqlx::query(
+            "UPDATE dispatch.dispatch_queue
+                SET status = 'dispatched', dispatched_at = NOW(),
+                    marketplace_assignment_id = $4
+              WHERE shipment_id = $1 AND tenant_id = $2
+                AND status = 'held' AND marketplace_booking_id = $3",
+        )
+        .bind(shipment_id)
+        .bind(tenant_id)
+        .bind(booking_id)
+        .bind(assignment_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    async fn revert_marketplace_claim(
+        &self,
+        tenant_id: Uuid,
+        shipment_id: Uuid,
+        booking_id: Uuid,
+    ) -> anyhow::Result<bool> {
+        let result = sqlx::query(
+            "UPDATE dispatch.dispatch_queue
+                SET status = 'held', dispatched_at = NULL, marketplace_assignment_id = NULL
+              WHERE shipment_id = $1 AND tenant_id = $2
+                AND status = 'dispatched' AND marketplace_booking_id = $3",
+        )
+        .bind(shipment_id)
+        .bind(tenant_id)
+        .bind(booking_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    async fn marketplace_assignment_id(
+        &self,
+        tenant_id: Uuid,
+        shipment_id: Uuid,
+        booking_id: Uuid,
+    ) -> anyhow::Result<Option<Uuid>> {
+        let id: Option<Option<Uuid>> = sqlx::query_scalar(
+            "SELECT marketplace_assignment_id FROM dispatch.dispatch_queue
+              WHERE shipment_id = $1 AND tenant_id = $2
+                AND status = 'dispatched' AND marketplace_booking_id = $3",
+        )
+        .bind(shipment_id)
+        .bind(tenant_id)
+        .bind(booking_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(id.flatten())
     }
 }

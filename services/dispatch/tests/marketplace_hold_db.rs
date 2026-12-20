@@ -325,3 +325,40 @@ db_test!(offer_claim_fails_when_the_row_was_held, |pool, repo| {
         .bind(driver).fetch_one(&pool).await.unwrap();
     assert_eq!(assignments, 0);
 });
+
+db_test!(claim_held_takes_only_this_bookings_held_row, |_pool, repo| {
+    let (t, s) = queued(&repo).await;
+    let (a, other, asg) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+
+    // A pending row is never claimable by the marketplace path.
+    assert!(!repo.claim_held_for_marketplace(t, s, a, asg).await.unwrap());
+    assert_eq!(state(&repo, s).await.0, "pending");
+
+    repo.place_marketplace_hold(t, s, a).await.unwrap();
+    // Another booking, or another tenant, cannot take it.
+    assert!(!repo.claim_held_for_marketplace(t, s, other, asg).await.unwrap());
+    assert!(!repo.claim_held_for_marketplace(Uuid::new_v4(), s, a, asg).await.unwrap());
+    assert_eq!(state(&repo, s).await, ("held".into(), Some(a)));
+    assert_eq!(repo.marketplace_assignment_id(t, s, a).await.unwrap(), None);
+
+    // The owner takes it exactly once and the assignment id is recorded.
+    assert!(repo.claim_held_for_marketplace(t, s, a, asg).await.unwrap());
+    assert!(!repo.claim_held_for_marketplace(t, s, a, Uuid::new_v4()).await.unwrap());
+    assert_eq!(state(&repo, s).await, ("dispatched".into(), Some(a)));
+    assert_eq!(repo.marketplace_assignment_id(t, s, a).await.unwrap(), Some(asg));
+    assert_eq!(repo.marketplace_assignment_id(t, s, other).await.unwrap(), None);
+});
+
+db_test!(revert_marketplace_claim_returns_to_held_never_pending, |_pool, repo| {
+    let (t, s) = queued(&repo).await;
+    let (a, asg) = (Uuid::new_v4(), Uuid::new_v4());
+    repo.place_marketplace_hold(t, s, a).await.unwrap();
+    repo.claim_held_for_marketplace(t, s, a, asg).await.unwrap();
+
+    assert!(!repo.revert_marketplace_claim(t, s, Uuid::new_v4()).await.unwrap());
+    assert!(repo.revert_marketplace_claim(t, s, a).await.unwrap());
+    assert_eq!(state(&repo, s).await, ("held".into(), Some(a)));
+    assert_eq!(repo.marketplace_assignment_id(t, s, a).await.unwrap(), None);
+    // And it can be claimed again.
+    assert!(repo.claim_held_for_marketplace(t, s, a, Uuid::new_v4()).await.unwrap());
+});
