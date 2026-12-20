@@ -52,6 +52,19 @@ pub struct DispatchQueueRow {
     /// shipment is auto-assigned or manually dispatched. Surfaced so the
     /// admin console can show "Dispatched" rows distinct from pending.
     pub dispatched_at:          Option<chrono::DateTime<chrono::Utc>>,
+    /// Set while the row is `held` for a marketplace (spot truck) booking.
+    #[serde(default)]
+    pub marketplace_booking_id: Option<Uuid>,
+}
+
+/// Result of trying to reserve a shipment for a marketplace booking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HoldOutcome {
+    Held,
+    AlreadyBooked,
+    AlreadyDispatched,
+    ShipmentCancelled,
+    NotInDispatch,
 }
 
 #[async_trait]
@@ -97,6 +110,27 @@ pub trait DispatchQueueRepository: Send + Sync {
     /// Cross-tenant pending list for the periodic dispatch-sweep background task.
     /// Returns all `status='pending'` rows across ALL tenants, oldest-first.
     async fn list_all_pending(&self) -> anyhow::Result<Vec<DispatchQueueRow>>;
+
+    /// Reserve a pending shipment for a marketplace booking (status `held`).
+    /// Idempotent for the same booking; a different booking is `AlreadyBooked`.
+    async fn place_marketplace_hold(
+        &self,
+        _tenant_id: Uuid,
+        _shipment_id: Uuid,
+        _booking_id: Uuid,
+    ) -> anyhow::Result<HoldOutcome> {
+        Ok(HoldOutcome::NotInDispatch)
+    }
+
+    /// Return a shipment held by `booking_id` to `pending`. True = released.
+    async fn release_marketplace_hold(
+        &self,
+        _tenant_id: Uuid,
+        _shipment_id: Uuid,
+        _booking_id: Uuid,
+    ) -> anyhow::Result<bool> {
+        Ok(false)
+    }
 }
 
 pub struct PgDispatchQueueRepository {
@@ -359,7 +393,7 @@ impl DispatchQueueRepository for PgDispatchQueueRepository {
                 cod_amount_cents, special_instructions, service_type, status,
                 merchant_name, delivery_category, weight_grams
             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27)
-            ON CONFLICT (shipment_id) DO NOTHING
+            ON CONFLICT (shipment_id) DO NOTHING -- a held row stays held with its booking
             "#,
         )
         .bind(row.id)
@@ -405,7 +439,7 @@ impl DispatchQueueRepository for PgDispatchQueueRepository {
                     cod_amount_cents, special_instructions, service_type, status,
                     merchant_name, delivery_category, weight_grams,
                     auto_dispatch_attempts, last_dispatch_error, last_attempt_at,
-                    queued_at, dispatched_at
+                    queued_at, dispatched_at, marketplace_booking_id
              FROM dispatch.dispatch_queue WHERE shipment_id = $1",
         )
         .bind(shipment_id)
@@ -432,7 +466,7 @@ impl DispatchQueueRepository for PgDispatchQueueRepository {
                            cod_amount_cents, special_instructions, service_type, status,
                            merchant_name, delivery_category, weight_grams,
                            auto_dispatch_attempts, last_dispatch_error, last_attempt_at,
-                           queued_at, dispatched_at
+                           queued_at, dispatched_at, marketplace_booking_id
                     FROM dispatch.dispatch_queue
                     WHERE tenant_id = $1";
         // Pending stays FIFO (oldest first) so dispatchers naturally work
@@ -506,7 +540,7 @@ impl DispatchQueueRepository for PgDispatchQueueRepository {
                  last_dispatch_error    = 'delivery failed — requeued for retry',
                  last_attempt_at        = NOW()
              WHERE shipment_id = $1
-               AND status <> 'cancelled'",
+               AND status NOT IN ('cancelled', 'held')",
         )
         .bind(shipment_id)
         .execute(&self.pool)
@@ -545,7 +579,7 @@ impl DispatchQueueRepository for PgDispatchQueueRepository {
                     cod_amount_cents, special_instructions, service_type, status,
                     merchant_name, delivery_category, weight_grams,
                     auto_dispatch_attempts, last_dispatch_error, last_attempt_at,
-                    queued_at, dispatched_at
+                    queued_at, dispatched_at, marketplace_booking_id
              FROM dispatch.dispatch_queue
              WHERE status = 'pending'
                -- A home move goes to a lead who claims it, then is activated
@@ -556,5 +590,91 @@ impl DispatchQueueRepository for PgDispatchQueueRepository {
         .fetch_all(&self.pool)
         .await?;
         Ok(rows)
+    }
+
+    async fn place_marketplace_hold(
+        &self,
+        tenant_id: Uuid,
+        shipment_id: Uuid,
+        booking_id: Uuid,
+    ) -> anyhow::Result<HoldOutcome> {
+        let mut tx = self.pool.begin().await?;
+
+        let updated: Option<Uuid> = sqlx::query_scalar(
+            "UPDATE dispatch.dispatch_queue
+                SET status = 'held', marketplace_booking_id = $3
+              WHERE shipment_id = $2 AND tenant_id = $1 AND status = 'pending'
+              RETURNING id",
+        )
+        .bind(tenant_id)
+        .bind(shipment_id)
+        .bind(booking_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+
+        if updated.is_some() {
+            // Same statement the cancel path uses: no gig offer may outlive the hold.
+            sqlx::query(
+                "UPDATE dispatch.task_offers SET status = 'cancelled'
+                  WHERE shipment_id = $1 AND tenant_id = $2 AND status = 'open'",
+            )
+            .bind(shipment_id)
+            .bind(tenant_id)
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            return Ok(HoldOutcome::Held);
+        }
+
+        let current: Option<(String, Option<Uuid>)> = sqlx::query_as(
+            "SELECT status, marketplace_booking_id FROM dispatch.dispatch_queue
+              WHERE shipment_id = $1 AND tenant_id = $2",
+        )
+        .bind(shipment_id)
+        .bind(tenant_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let cancelled: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM dispatch.shipment_cancellations
+                             WHERE shipment_id = $1 AND tenant_id = $2)",
+        )
+        .bind(shipment_id)
+        .bind(tenant_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.commit().await?;
+
+        Ok(match current {
+            None => HoldOutcome::NotInDispatch,
+            Some(_) if cancelled => HoldOutcome::ShipmentCancelled,
+            Some((status, owner)) => match status.as_str() {
+                "held" if owner == Some(booking_id) => HoldOutcome::Held,
+                "held" => HoldOutcome::AlreadyBooked,
+                "dispatched" => HoldOutcome::AlreadyDispatched,
+                "cancelled" => HoldOutcome::ShipmentCancelled,
+                // 'pending' cannot reach here except by a concurrent release; treat as taken.
+                _ => HoldOutcome::AlreadyBooked,
+            },
+        })
+    }
+
+    async fn release_marketplace_hold(
+        &self,
+        tenant_id: Uuid,
+        shipment_id: Uuid,
+        booking_id: Uuid,
+    ) -> anyhow::Result<bool> {
+        let result = sqlx::query(
+            "UPDATE dispatch.dispatch_queue
+                SET status = 'pending', marketplace_booking_id = NULL
+              WHERE shipment_id = $2 AND tenant_id = $1
+                AND status = 'held' AND marketplace_booking_id = $3",
+        )
+        .bind(tenant_id)
+        .bind(shipment_id)
+        .bind(booking_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
     }
 }

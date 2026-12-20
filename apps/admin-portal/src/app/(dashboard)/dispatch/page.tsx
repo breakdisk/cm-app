@@ -647,6 +647,9 @@ function DispatchPageInner() {
                       {item.status === "dispatched" && (
                         <NeonBadge variant="green">Dispatched</NeonBadge>
                       )}
+                      {item.status === "held" && (
+                        <NeonBadge variant="amber">Held for truck booking</NeonBadge>
+                      )}
                       {item.cod_amount_cents && (
                         <NeonBadge variant="amber">COD</NeonBadge>
                       )}
@@ -668,7 +671,11 @@ function DispatchPageInner() {
                     </p>
                   )}
                   <div className="flex items-center gap-2">
-                    {canAssign ? (
+                    {item.status === "held" ? (
+                      <span className="flex-1 text-center text-2xs font-mono text-white/40 py-1.5">
+                        Held for truck booking
+                      </span>
+                    ) : canAssign ? (
                       item.status !== "dispatched" ? (
                         <>
                           <button

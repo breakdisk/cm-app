@@ -1,0 +1,285 @@
+//! Proves, against a real database, that a marketplace booking's hold keeps a
+//! shipment out of platform dispatch: only a pending row can be held, a second
+//! booking is refused, redelivered SHIPMENT_CREATED / reset / the sweeper never
+//! un-hold it, and the hold closes open gig offers.
+//!
+//! Requires Postgres with PostGIS. Skipped locally when DATABASE_URL is unset;
+//! fatal in CI, where a missing database means the harness broke.
+
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use sqlx::{ConnectOptions, PgPool};
+use uuid::Uuid;
+
+use logisticos_dispatch::infrastructure::db::{
+    DispatchQueueRepository, DispatchQueueRow, HoldOutcome, PgDispatchQueueRepository,
+};
+
+fn database_url() -> Option<String> {
+    match std::env::var("DATABASE_URL") {
+        Ok(url) => Some(url),
+        Err(_) => {
+            assert!(
+                std::env::var("CI").is_err(),
+                "DATABASE_URL is unset while CI is set — Postgres provisioning failed. \
+                 These tests prove a held shipment is never auto-dispatched; they must not be skipped here."
+            );
+            eprintln!("skipping: DATABASE_URL not set (this is fatal when CI is set)");
+            None
+        }
+    }
+}
+
+static MIGRATE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+struct Scratch {
+    admin: PgPool,
+    name: String,
+    pool: PgPool,
+}
+
+impl Scratch {
+    async fn create(url: &str) -> Self {
+        let base: PgConnectOptions = url.parse().expect("DATABASE_URL parses");
+        let admin = PgPoolOptions::new()
+            .max_connections(1)
+            .connect_with(base.clone())
+            .await
+            .expect("connect admin");
+        let name = format!("dispatch_hold_{}", Uuid::new_v4().simple());
+        sqlx::query(&format!(r#"CREATE DATABASE "{name}""#))
+            .execute(&admin)
+            .await
+            .expect("create scratch database");
+
+        let opts = base.database(&name).disable_statement_logging();
+        let pool = PgPoolOptions::new()
+            .max_connections(8)
+            .after_connect(|c, _| {
+                Box::pin(async move {
+                    // Same search_path the service uses.
+                    sqlx::query("SET search_path TO dispatch, driver_ops, public")
+                        .execute(&mut *c)
+                        .await?;
+                    Ok(())
+                })
+            })
+            .connect_with(opts)
+            .await
+            .expect("connect scratch");
+
+        sqlx::query(r#"CREATE EXTENSION IF NOT EXISTS "uuid-ossp""#).execute(&pool).await.expect("uuid-ossp");
+        sqlx::query("CREATE EXTENSION IF NOT EXISTS postgis").execute(&pool).await.expect("postgis");
+        sqlx::query("CREATE SCHEMA IF NOT EXISTS dispatch").execute(&pool).await.expect("schema");
+        // Migration 0009 runs ALTER ROLE, which is cluster-global: parallel
+        // scratch databases race on the role row ("tuple concurrently updated").
+        let _serial = MIGRATE_LOCK.lock().await;
+        logisticos_common::migrations::run(&pool, "dispatch", &sqlx::migrate!("./migrations"))
+            .await
+            .expect("migrate dispatch");
+
+        // CI migrates only dispatch's own schema, so driver-ops' table is a
+        // minimal fixture with just the columns the queries read.
+        sqlx::query("CREATE SCHEMA IF NOT EXISTS driver_ops").execute(&pool).await.expect("driver_ops");
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS driver_ops.tasks (
+                id          UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                route_id    UUID NOT NULL,
+                shipment_id UUID NOT NULL,
+                status      TEXT NOT NULL DEFAULT 'pending'
+             )",
+        )
+        .execute(&pool)
+        .await
+        .expect("tasks fixture");
+
+        Self { admin, name, pool }
+    }
+
+    async fn drop_db(self) {
+        self.pool.close().await;
+        let _ = sqlx::query(&format!(r#"DROP DATABASE IF EXISTS "{}" WITH (FORCE)"#, self.name))
+            .execute(&self.admin)
+            .await;
+    }
+}
+
+
+fn row(tenant: Uuid, shipment: Uuid) -> DispatchQueueRow {
+    DispatchQueueRow {
+        id: Uuid::new_v4(),
+        tenant_id: tenant,
+        shipment_id: shipment,
+        customer_id: Uuid::new_v4(),
+        customer_name: "Cust".into(),
+        customer_phone: "+639000000000".into(),
+        customer_email: None,
+        tracking_number: None,
+        dest_address_line1: "1 Dest".into(),
+        dest_city: "Manila".into(),
+        dest_province: "NCR".into(),
+        dest_postal_code: "1000".into(),
+        dest_lat: Some(14.6),
+        dest_lng: Some(121.0),
+        origin_address_line1: "1 Origin".into(),
+        origin_city: "Manila".into(),
+        origin_province: "NCR".into(),
+        origin_postal_code: "1000".into(),
+        origin_lat: Some(14.5),
+        origin_lng: Some(121.0),
+        cod_amount_cents: None,
+        special_instructions: None,
+        service_type: "standard".into(),
+        merchant_name: "M".into(),
+        delivery_category: "heavy".into(),
+        weight_grams: 5000,
+        status: "pending".into(),
+        auto_dispatch_attempts: 0,
+        last_dispatch_error: None,
+        last_attempt_at: None,
+        queued_at: None,
+        dispatched_at: None,
+        marketplace_booking_id: None,
+    }
+}
+
+async fn queued(repo: &PgDispatchQueueRepository) -> (Uuid, Uuid) {
+    let (t, s) = (Uuid::new_v4(), Uuid::new_v4());
+    repo.upsert(&row(t, s)).await.expect("upsert");
+    (t, s)
+}
+
+async fn state(repo: &PgDispatchQueueRepository, s: Uuid) -> (String, Option<Uuid>) {
+    let r = repo.find_by_shipment(s).await.expect("find").expect("row");
+    (r.status, r.marketplace_booking_id)
+}
+
+macro_rules! db_test {
+    ($name:ident, |$pool:ident, $repo:ident| $body:block) => {
+        #[tokio::test]
+        async fn $name() {
+            let Some(url) = database_url() else { return };
+            let scratch = Scratch::create(&url).await;
+            {
+                let $pool = scratch.pool.clone();
+                let $repo = PgDispatchQueueRepository::new($pool.clone());
+                let _ = &$pool;
+                $body
+            }
+            scratch.drop_db().await;
+        }
+    };
+}
+
+db_test!(hold_moves_pending_to_held, |_pool, repo| {
+    let (t, s) = queued(&repo).await;
+    let b = Uuid::new_v4();
+    assert_eq!(repo.place_marketplace_hold(t, s, b).await.unwrap(), HoldOutcome::Held);
+    assert_eq!(state(&repo, s).await, ("held".into(), Some(b)));
+});
+
+db_test!(hold_is_idempotent_for_the_same_booking, |_pool, repo| {
+    let (t, s) = queued(&repo).await;
+    let b = Uuid::new_v4();
+    assert_eq!(repo.place_marketplace_hold(t, s, b).await.unwrap(), HoldOutcome::Held);
+    assert_eq!(repo.place_marketplace_hold(t, s, b).await.unwrap(), HoldOutcome::Held);
+});
+
+db_test!(second_hold_for_another_booking_is_refused, |_pool, repo| {
+    let (t, s) = queued(&repo).await;
+    let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+    assert_eq!(repo.place_marketplace_hold(t, s, a).await.unwrap(), HoldOutcome::Held);
+    assert_eq!(repo.place_marketplace_hold(t, s, b).await.unwrap(), HoldOutcome::AlreadyBooked);
+    assert_eq!(state(&repo, s).await, ("held".into(), Some(a)));
+});
+
+db_test!(hold_refuses_dispatched_and_cancelled_and_missing, |pool, repo| {
+    let b = Uuid::new_v4();
+    let (t, s) = queued(&repo).await;
+    repo.mark_dispatched(s).await.unwrap();
+    assert_eq!(repo.place_marketplace_hold(t, s, b).await.unwrap(), HoldOutcome::AlreadyDispatched);
+
+    let (t2, s2) = queued(&repo).await;
+    repo.cancel_for_shipment(t2, s2).await.unwrap();
+    assert_eq!(repo.place_marketplace_hold(t2, s2, b).await.unwrap(), HoldOutcome::ShipmentCancelled);
+
+    // Cancelled upstream before it ever reached the queue.
+    let (t3, s3) = (Uuid::new_v4(), Uuid::new_v4());
+    sqlx::query("INSERT INTO dispatch.shipment_cancellations (shipment_id, tenant_id) VALUES ($1, $2)")
+        .bind(s3)
+        .bind(t3)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(repo.place_marketplace_hold(t3, s3, b).await.unwrap(), HoldOutcome::ShipmentCancelled);
+
+    assert_eq!(
+        repo.place_marketplace_hold(Uuid::new_v4(), Uuid::new_v4(), b).await.unwrap(),
+        HoldOutcome::NotInDispatch
+    );
+});
+
+db_test!(hold_for_wrong_tenant_is_not_in_dispatch, |_pool, repo| {
+    let (_t, s) = queued(&repo).await;
+    assert_eq!(
+        repo.place_marketplace_hold(Uuid::new_v4(), s, Uuid::new_v4()).await.unwrap(),
+        HoldOutcome::NotInDispatch
+    );
+    assert_eq!(state(&repo, s).await.0, "pending");
+});
+
+db_test!(upsert_keeps_a_held_row_held, |_pool, repo| {
+    let (t, s) = queued(&repo).await;
+    let b = Uuid::new_v4();
+    repo.place_marketplace_hold(t, s, b).await.unwrap();
+    repo.upsert(&row(t, s)).await.unwrap(); // redelivered SHIPMENT_CREATED
+    assert_eq!(state(&repo, s).await, ("held".into(), Some(b)));
+});
+
+db_test!(reset_to_pending_does_not_unhold, |_pool, repo| {
+    let (t, s) = queued(&repo).await;
+    let b = Uuid::new_v4();
+    repo.place_marketplace_hold(t, s, b).await.unwrap();
+    repo.reset_to_pending(s).await.unwrap();
+    assert_eq!(state(&repo, s).await, ("held".into(), Some(b)));
+});
+
+db_test!(list_all_pending_skips_held, |_pool, repo| {
+    let (t, s) = queued(&repo).await;
+    repo.place_marketplace_hold(t, s, Uuid::new_v4()).await.unwrap();
+    let pending = repo.list_all_pending().await.unwrap();
+    assert!(pending.iter().all(|r| r.shipment_id != s));
+});
+
+db_test!(release_returns_held_row_to_pending, |_pool, repo| {
+    let (t, s) = queued(&repo).await;
+    let b = Uuid::new_v4();
+    repo.place_marketplace_hold(t, s, b).await.unwrap();
+    assert!(!repo.release_marketplace_hold(t, s, Uuid::new_v4()).await.unwrap());
+    assert_eq!(state(&repo, s).await, ("held".into(), Some(b)));
+    assert!(repo.release_marketplace_hold(t, s, b).await.unwrap());
+    assert_eq!(state(&repo, s).await, ("pending".into(), None));
+});
+
+db_test!(hold_cancels_open_offers, |pool, repo| {
+    let (t, s) = queued(&repo).await;
+    let queue_id = repo.find_by_shipment(s).await.unwrap().unwrap().id;
+    sqlx::query(
+        "INSERT INTO dispatch.task_offers (tenant_id, shipment_id, queue_id, expires_at)
+         VALUES ($1, $2, $3, NOW() + INTERVAL '5 minutes')",
+    )
+    .bind(t)
+    .bind(s)
+    .bind(queue_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    repo.place_marketplace_hold(t, s, Uuid::new_v4()).await.unwrap();
+    let open: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM dispatch.task_offers WHERE shipment_id = $1 AND status = 'open'",
+    )
+    .bind(s)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(open, 0);
+});

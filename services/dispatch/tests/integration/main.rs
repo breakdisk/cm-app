@@ -1390,6 +1390,7 @@ mod quick_dispatch {
             last_attempt_at:        None,
             queued_at:              None,
             dispatched_at:          None,
+            marketplace_booking_id: None,
         }
     }
 
