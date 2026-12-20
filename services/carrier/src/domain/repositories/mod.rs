@@ -124,6 +124,18 @@ pub trait MarketplaceRepository: Send + Sync {
     /// window itself is per-booking, so this returns candidates and
     /// `MarketplaceBooking::response_window_expired` makes the decision.
     async fn list_pending_bookings(&self, limit: i64) -> anyhow::Result<Vec<MarketplaceBooking>>;
+
+    /// The booking a driver-ops completion event for `shipment_id` belongs to:
+    /// one with a driver assigned, in a status that can still receive driver
+    /// events, most recent first. `None` for an ordinary (non-marketplace)
+    /// shipment.
+    async fn find_booking_for_driver_event(&self, shipment_id: Uuid) -> anyhow::Result<Option<MarketplaceBooking>>;
+    /// Accepted bookings with a driver chosen that dispatch has not taken yet.
+    /// Refusal codes in `dispatch_error` stop retries; `DISPATCH_UNAVAILABLE`
+    /// keeps retrying.
+    async fn list_bookings_awaiting_dispatch(&self, limit: i64) -> anyhow::Result<Vec<MarketplaceBooking>>;
+    /// Rejected/cancelled bookings whose dispatch hold was placed and never released.
+    async fn list_bookings_awaiting_hold_release(&self, limit: i64) -> anyhow::Result<Vec<MarketplaceBooking>>;
     async fn find_booking_by_id(&self, id: Uuid) -> anyhow::Result<Option<MarketplaceBooking>>;
     async fn list_bookings_by_carrier(
         &self,

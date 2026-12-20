@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 use crate::application::services::{CarrierService, MarketplaceService};
 use crate::domain::entities::{
-    Carrier, CarrierId, MarketplaceBooking, SlaRecord, VehicleListing, ZoneSlaRow,
+    BookingStatus, Carrier, CarrierId, MarketplaceBooking, SlaRecord, VehicleListing, ZoneSlaRow,
 };
 use crate::domain::repositories::{
     BreachReasonRow, CarrierRepository, MarketplaceRepository, SlaRecordRepository,
@@ -93,8 +93,34 @@ impl MarketplaceRepository for Market {
     }
     async fn save_booking_payment_reference(&self, _b: &MarketplaceBooking) -> anyhow::Result<()> { Ok(()) }
     async fn list_bookings_by_booker(&self, _t: Uuid, _u: Uuid, _l: i64, _o: i64) -> anyhow::Result<Vec<MarketplaceBooking>> { Ok(vec![]) }
-    async fn list_pending_bookings(&self, _l: i64) -> anyhow::Result<Vec<MarketplaceBooking>> { Ok(vec![]) }
-    async fn find_booking_by_id(&self, _id: Uuid) -> anyhow::Result<Option<MarketplaceBooking>> { Ok(None) }
+    async fn list_pending_bookings(&self, l: i64) -> anyhow::Result<Vec<MarketplaceBooking>> {
+        Ok(page(self.bookings.lock().unwrap().iter()
+            .filter(|b| b.status == BookingStatus::Pending).cloned().collect(), l, 0))
+    }
+    async fn find_booking_by_id(&self, id: Uuid) -> anyhow::Result<Option<MarketplaceBooking>> {
+        Ok(self.bookings.lock().unwrap().iter().find(|b| b.id == id).cloned())
+    }
+    async fn find_booking_for_driver_event(&self, shipment_id: Uuid) -> anyhow::Result<Option<MarketplaceBooking>> {
+        Ok(self.bookings.lock().unwrap().iter()
+            .filter(|b| b.shipment_id == shipment_id && b.driver_id.is_some() && matches!(
+                b.status,
+                BookingStatus::Accepted | BookingStatus::InTransit | BookingStatus::Disputed
+                    | BookingStatus::Delivered | BookingStatus::Cancelled))
+            .max_by_key(|b| b.created_at).cloned())
+    }
+    async fn list_bookings_awaiting_dispatch(&self, limit: i64) -> anyhow::Result<Vec<MarketplaceBooking>> {
+        Ok(page(self.bookings.lock().unwrap().iter()
+            .filter(|b| b.status == BookingStatus::Accepted && b.driver_id.is_some()
+                && b.dispatched_at.is_none()
+                && b.dispatch_error.as_deref().is_none_or(|e| e == "DISPATCH_UNAVAILABLE"))
+            .cloned().collect(), limit, 0))
+    }
+    async fn list_bookings_awaiting_hold_release(&self, limit: i64) -> anyhow::Result<Vec<MarketplaceBooking>> {
+        Ok(page(self.bookings.lock().unwrap().iter()
+            .filter(|b| matches!(b.status, BookingStatus::Rejected | BookingStatus::Cancelled)
+                && b.hold_placed_at.is_some() && b.hold_released_at.is_none())
+            .cloned().collect(), limit, 0))
+    }
     async fn list_bookings_by_carrier(&self, _c: Uuid, _l: i64, _o: i64) -> anyhow::Result<Vec<MarketplaceBooking>> { Ok(vec![]) }
     async fn list_bookings_by_tenant(&self, t: Uuid, l: i64, o: i64) -> anyhow::Result<Vec<MarketplaceBooking>> {
         let all = self.bookings.lock().unwrap().iter()
@@ -106,7 +132,11 @@ impl MarketplaceRepository for Market {
             .filter(|x| x.tenant_id == t && x.is_offered_to_carrier()).count();
         Ok(i64::try_from(n).unwrap_or(i64::MAX))
     }
-    async fn save_booking(&self, _b: &MarketplaceBooking) -> anyhow::Result<()> { Ok(()) }
+    async fn save_booking(&self, b: &MarketplaceBooking) -> anyhow::Result<()> {
+        let mut all = self.bookings.lock().unwrap();
+        if let Some(e) = all.iter_mut().find(|x| x.id == b.id) { *e = b.clone(); }
+        Ok(())
+    }
     async fn transition_booking(
         &self,
         b: &MarketplaceBooking,

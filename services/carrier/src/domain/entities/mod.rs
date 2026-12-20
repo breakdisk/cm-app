@@ -626,8 +626,74 @@ pub struct MarketplaceBooking {
     /// the listing is mutable, so the quote cannot be re-derived later from the
     /// listing alone.
     pub distance_km:        f32,
+    /// The carrier's own driver the job is dispatched to. `None` for a booking
+    /// the carrier completes by hand from the portal.
+    pub driver_id:          Option<Uuid>,
+    /// Last dispatch refusal code, e.g. `DRIVER_BUSY`. Cleared on a driver change.
+    pub dispatch_error:     Option<String>,
+    pub dispatch_assignment_id: Option<Uuid>,
+    pub dispatched_at:      Option<DateTime<Utc>>,
+    pub hold_placed_at:     Option<DateTime<Utc>>,
+    pub hold_released_at:   Option<DateTime<Utc>>,
+    pub delivered_at:       Option<DateTime<Utc>>,
+    pub delivered_by:       Option<String>,
+    pub delivery_notes:     Option<String>,
+    pub pop_id:             Option<Uuid>,
+    pub pod_id:             Option<Uuid>,
+    pub booked_by_email:    Option<String>,
+    pub dispute_reason:     Option<String>,
+    pub disputed_at:        Option<DateTime<Utc>>,
+    pub disputed_by:        Option<Uuid>,
+    pub dispute_outcome:    Option<DisputeOutcome>,
+    pub dispute_resolution_notes: Option<String>,
+    pub dispute_resolved_at: Option<DateTime<Utc>>,
+    pub dispute_resolved_by: Option<Uuid>,
     pub created_at:         DateTime<Utc>,
     pub updated_at:         DateTime<Utc>,
+}
+
+/// How an admin resolved a disputed booking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DisputeOutcome {
+    Delivered,
+    Cancelled,
+}
+
+impl DisputeOutcome {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Delivered => "delivered",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    #[allow(clippy::should_implement_trait)]
+    pub fn from_str(s: &str) -> anyhow::Result<Self> {
+        match s {
+            "delivered" => Ok(Self::Delivered),
+            "cancelled" => Ok(Self::Cancelled),
+            other       => anyhow::bail!("Unknown dispute outcome: {other}"),
+        }
+    }
+}
+
+/// Who reported a pickup or delivery: the driver's app (via driver-ops events)
+/// or the carrier's portal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompletionSource {
+    DriverApp,
+    Portal,
+}
+
+impl CompletionSource {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::DriverApp => "driver_app",
+            Self::Portal    => "portal",
+        }
+    }
 }
 
 /// What a booking costs, from a listing's rate card and the job's quantities.
@@ -697,6 +763,25 @@ impl MarketplaceBooking {
             payment_authorized_at: None,
             response_window_mins: listing.carrier_response_window_mins,
             distance_km,
+            driver_id: None,
+            dispatch_error: None,
+            dispatch_assignment_id: None,
+            dispatched_at: None,
+            hold_placed_at: None,
+            hold_released_at: None,
+            delivered_at: None,
+            delivered_by: None,
+            delivery_notes: None,
+            pop_id: None,
+            pod_id: None,
+            booked_by_email: None,
+            dispute_reason: None,
+            disputed_at: None,
+            disputed_by: None,
+            dispute_outcome: None,
+            dispute_resolution_notes: None,
+            dispute_resolved_at: None,
+            dispute_resolved_by: None,
             created_at: now,
             updated_at: now,
         }
@@ -853,11 +938,14 @@ impl MarketplaceBooking {
         Ok(())
     }
 
-    pub fn accept(&mut self) -> anyhow::Result<()> {
+    /// `driver_id` is the carrier's own driver to dispatch to, or `None` when
+    /// the carrier will complete the job by hand from the portal.
+    pub fn accept(&mut self, driver_id: Option<Uuid>) -> anyhow::Result<()> {
         if self.status != BookingStatus::Pending {
             anyhow::bail!("Booking can only be accepted when pending, current status: {}", self.status.as_str());
         }
         self.status = BookingStatus::Accepted;
+        self.driver_id = driver_id;
         self.updated_at = Utc::now();
         Ok(())
     }
@@ -871,14 +959,136 @@ impl MarketplaceBooking {
         Ok(())
     }
 
-    pub fn record_pickup(&mut self, picked_up_by: Option<String>, notes: Option<String>) -> anyhow::Result<()> {
+    /// True when a driver owns this job, so the carrier's portal may not
+    /// report pickup or delivery on the driver's behalf.
+    pub fn is_refused_for_portal(&self) -> bool { self.driver_id.is_some() }
+
+    fn guard_source(&self, source: CompletionSource) -> anyhow::Result<()> {
+        if source == CompletionSource::Portal && self.is_refused_for_portal() {
+            anyhow::bail!("This booking is assigned to a driver; pickup and delivery are reported from the driver app");
+        }
+        Ok(())
+    }
+
+    pub fn record_pickup(
+        &mut self,
+        source:       CompletionSource,
+        picked_up_by: Option<String>,
+        notes:        Option<String>,
+        at:           DateTime<Utc>,
+        pop_id:       Option<Uuid>,
+    ) -> anyhow::Result<()> {
         if self.status != BookingStatus::Accepted {
             anyhow::bail!("Pickup can only be recorded for accepted bookings, current status: {}", self.status.as_str());
         }
+        self.guard_source(source)?;
         self.status = BookingStatus::InTransit;
-        self.picked_up_at = Some(Utc::now());
+        self.picked_up_at = Some(at);
         self.picked_up_by = picked_up_by;
         self.pickup_notes = notes;
+        if pop_id.is_some() { self.pop_id = pop_id; }
+        self.updated_at = Utc::now();
+        Ok(())
+    }
+
+    /// `InTransit -> Delivered`. The driver app may also deliver straight from
+    /// `Accepted` (its pickup event was lost); the portal may not.
+    pub fn mark_delivered(
+        &mut self,
+        source:       CompletionSource,
+        at:           DateTime<Utc>,
+        pod_id:       Option<Uuid>,
+        delivered_by: Option<String>,
+        notes:        Option<String>,
+    ) -> anyhow::Result<()> {
+        match (&self.status, source) {
+            (BookingStatus::InTransit, _) => {}
+            (BookingStatus::Accepted, CompletionSource::DriverApp) => {
+                if self.picked_up_at.is_none() { self.picked_up_at = Some(at); }
+            }
+            _ => anyhow::bail!(
+                "Delivery can only be recorded for in-transit bookings, current status: {}",
+                self.status.as_str()
+            ),
+        }
+        self.guard_source(source)?;
+        self.status = BookingStatus::Delivered;
+        self.delivered_at = Some(at);
+        if pod_id.is_some() { self.pod_id = pod_id; }
+        self.delivered_by = delivered_by;
+        self.delivery_notes = notes;
+        self.updated_at = Utc::now();
+        Ok(())
+    }
+
+    /// The merchant disputes a job in transit, or a delivery within
+    /// `window_hours` of `delivered_at` (inclusive). One dispute per booking.
+    pub fn dispute(&mut self, by: Uuid, reason: String, now: DateTime<Utc>, window_hours: i64) -> anyhow::Result<()> {
+        if self.disputed_at.is_some() {
+            anyhow::bail!("This booking has already been disputed");
+        }
+        match self.status {
+            BookingStatus::InTransit => {}
+            BookingStatus::Delivered => {
+                let delivered_at = self.delivered_at
+                    .ok_or_else(|| anyhow::anyhow!("Delivered booking has no delivery time to measure the dispute window from"))?;
+                if now > delivered_at + chrono::Duration::hours(window_hours) {
+                    anyhow::bail!("The {window_hours}-hour dispute window has closed");
+                }
+            }
+            _ => anyhow::bail!(
+                "Only an in-transit or delivered booking can be disputed, current status: {}",
+                self.status.as_str()
+            ),
+        }
+        self.status = BookingStatus::Disputed;
+        self.dispute_reason = Some(reason);
+        self.disputed_at = Some(now);
+        self.disputed_by = Some(by);
+        self.updated_at = Utc::now();
+        Ok(())
+    }
+
+    /// `Disputed -> Delivered | Cancelled`. Payment is deliberately untouched:
+    /// money movement after a dispute is a separate, human decision.
+    pub fn resolve_dispute(&mut self, by: Uuid, outcome: DisputeOutcome, notes: String, now: DateTime<Utc>) -> anyhow::Result<()> {
+        if self.status != BookingStatus::Disputed {
+            anyhow::bail!("Only a disputed booking can be resolved, current status: {}", self.status.as_str());
+        }
+        match outcome {
+            DisputeOutcome::Delivered => {
+                self.status = BookingStatus::Delivered;
+                if self.delivered_at.is_none() { self.delivered_at = Some(now); }
+            }
+            DisputeOutcome::Cancelled => self.status = BookingStatus::Cancelled,
+        }
+        self.dispute_outcome = Some(outcome);
+        self.dispute_resolution_notes = Some(notes);
+        self.dispute_resolved_at = Some(now);
+        self.dispute_resolved_by = Some(by);
+        self.updated_at = Utc::now();
+        Ok(())
+    }
+
+    /// A driver event that arrives after the booking has already moved on
+    /// (disputed, cancelled, ...). Fills evidence gaps only; never changes
+    /// status. Returns whether anything changed.
+    pub fn record_late_evidence(&mut self, pop_id: Option<Uuid>, pod_id: Option<Uuid>, at: DateTime<Utc>) -> bool {
+        let mut changed = false;
+        if self.pop_id.is_none() && pop_id.is_some() { self.pop_id = pop_id; changed = true; }
+        if self.pod_id.is_none() && pod_id.is_some() { self.pod_id = pod_id; changed = true; }
+        if self.delivered_at.is_none() { self.delivered_at = Some(at); changed = true; }
+        if changed { self.updated_at = Utc::now(); }
+        changed
+    }
+
+    /// Swap the assigned driver. Only while the job has not been dispatched.
+    pub fn change_driver(&mut self, driver_id: Option<Uuid>) -> anyhow::Result<()> {
+        if self.status != BookingStatus::Accepted || self.dispatched_at.is_some() {
+            anyhow::bail!("The driver can only be changed on an accepted booking that has not been dispatched");
+        }
+        self.driver_id = driver_id;
+        self.dispatch_error = None;
         self.updated_at = Utc::now();
         Ok(())
     }
@@ -886,3 +1096,171 @@ impl MarketplaceBooking {
 
 pub mod quote_breakdown;
 pub use quote_breakdown::{quote_breakdown_cents, QuoteBreakdown};
+
+#[cfg(test)]
+mod booking_lifecycle_tests {
+    use super::*;
+    use chrono::Duration;
+
+    fn booking() -> MarketplaceBooking {
+        let l = VehicleListing::new(
+            Uuid::new_v4(), Uuid::new_v4(), "ABC-1234".into(), SizeClass::L300,
+            1_500.0, Some(12.0), 5_000, 200, Some(10), "Metro Manila".into(),
+            Utc::now() - Duration::hours(1), Utc::now() + Duration::hours(6), 15,
+        );
+        MarketplaceBooking::place(
+            &l, Uuid::new_v4(), Uuid::new_v4(), "AWB".into(), "N".into(), None,
+            "p".into(), "d".into(), 100.0, None, 5.0, Utc::now(),
+        )
+    }
+
+    fn in_transit() -> MarketplaceBooking {
+        let mut b = booking();
+        b.accept(None).unwrap();
+        b.record_pickup(CompletionSource::Portal, None, None, Utc::now(), None).unwrap();
+        b
+    }
+
+    fn delivered_at(t: DateTime<Utc>) -> MarketplaceBooking {
+        let mut b = in_transit();
+        b.mark_delivered(CompletionSource::Portal, t, None, None, None).unwrap();
+        b
+    }
+
+    #[test]
+    fn accept_with_driver_stores_it() {
+        let d = Uuid::new_v4();
+        let mut b = booking();
+        b.accept(Some(d)).unwrap();
+        assert_eq!(b.status, BookingStatus::Accepted);
+        assert_eq!(b.driver_id, Some(d));
+    }
+
+    #[test]
+    fn portal_pickup_and_delivery_are_refused_when_a_driver_is_assigned() {
+        let mut b = booking();
+        b.accept(Some(Uuid::new_v4())).unwrap();
+        assert!(b.is_refused_for_portal());
+        assert!(b.record_pickup(CompletionSource::Portal, None, None, Utc::now(), None).is_err());
+        assert!(b.mark_delivered(CompletionSource::Portal, Utc::now(), None, None, None).is_err());
+        assert_eq!(b.status, BookingStatus::Accepted);
+        b.record_pickup(CompletionSource::DriverApp, None, None, Utc::now(), None).unwrap();
+        assert!(b.mark_delivered(CompletionSource::Portal, Utc::now(), None, None, None).is_err());
+        b.mark_delivered(CompletionSource::DriverApp, Utc::now(), None, None, None).unwrap();
+        assert_eq!(b.status, BookingStatus::Delivered);
+    }
+
+    #[test]
+    fn driver_app_delivery_may_skip_a_lost_pickup() {
+        let mut b = booking();
+        b.accept(Some(Uuid::new_v4())).unwrap();
+        let t = Utc::now();
+        b.mark_delivered(CompletionSource::DriverApp, t, Some(Uuid::new_v4()), None, None).unwrap();
+        assert_eq!(b.status, BookingStatus::Delivered);
+        assert_eq!(b.picked_up_at, Some(t));
+        assert_eq!(b.delivered_at, Some(t));
+    }
+
+    #[test]
+    fn portal_delivery_requires_in_transit() {
+        let mut b = booking();
+        b.accept(None).unwrap();
+        assert!(b.mark_delivered(CompletionSource::Portal, Utc::now(), None, None, None).is_err());
+        b.record_pickup(CompletionSource::Portal, Some("Ana".into()), None, Utc::now(), None).unwrap();
+        b.mark_delivered(CompletionSource::Portal, Utc::now(), None, Some("Ben".into()), None).unwrap();
+        assert_eq!(b.status, BookingStatus::Delivered);
+        assert_eq!(b.delivered_by.as_deref(), Some("Ben"));
+    }
+
+    #[test]
+    fn dispute_window_edges() {
+        let t = Utc::now() - Duration::hours(100);
+        let b = delivered_at(t);
+        let mut ok = b.clone();
+        ok.dispute(Uuid::new_v4(), "damaged".into(), t + Duration::hours(48), 48).unwrap();
+        assert_eq!(ok.status, BookingStatus::Disputed);
+        assert_eq!(ok.dispute_reason.as_deref(), Some("damaged"));
+        let mut late = b.clone();
+        assert!(late.dispute(Uuid::new_v4(), "damaged".into(), t + Duration::hours(48) + Duration::seconds(1), 48).is_err());
+        assert_eq!(late.status, BookingStatus::Delivered);
+    }
+
+    #[test]
+    fn dispute_from_in_transit_is_allowed() {
+        let mut b = in_transit();
+        b.dispute(Uuid::new_v4(), "never arrived".into(), Utc::now(), 48).unwrap();
+        assert_eq!(b.status, BookingStatus::Disputed);
+    }
+
+    #[test]
+    fn dispute_from_accepted_is_refused() {
+        let mut b = booking();
+        b.accept(None).unwrap();
+        assert!(b.dispute(Uuid::new_v4(), "x".into(), Utc::now(), 48).is_err());
+    }
+
+    #[test]
+    fn a_resolved_booking_cannot_be_disputed_again() {
+        let mut b = delivered_at(Utc::now());
+        let admin = Uuid::new_v4();
+        b.dispute(Uuid::new_v4(), "damaged".into(), Utc::now(), 48).unwrap();
+        b.resolve_dispute(admin, DisputeOutcome::Delivered, "checked".into(), Utc::now()).unwrap();
+        assert_eq!(b.status, BookingStatus::Delivered);
+        assert_eq!(b.dispute_outcome, Some(DisputeOutcome::Delivered));
+        assert!(b.dispute(Uuid::new_v4(), "again".into(), Utc::now(), 48).is_err());
+    }
+
+    #[test]
+    fn resolve_as_cancelled_keeps_payment_untouched() {
+        let mut b = in_transit();
+        b.payment_status = BookingPaymentStatus::Captured;
+        b.dispute(Uuid::new_v4(), "lost".into(), Utc::now(), 48).unwrap();
+        b.resolve_dispute(Uuid::new_v4(), DisputeOutcome::Cancelled, "refund offline".into(), Utc::now()).unwrap();
+        assert_eq!(b.status, BookingStatus::Cancelled);
+        assert_eq!(b.payment_status, BookingPaymentStatus::Captured);
+        assert!(b.resolve_dispute(Uuid::new_v4(), DisputeOutcome::Delivered, "n".into(), Utc::now()).is_err());
+    }
+
+    #[test]
+    fn resolve_as_delivered_sets_delivered_at_when_missing() {
+        let mut b = in_transit();
+        b.dispute(Uuid::new_v4(), "late".into(), Utc::now(), 48).unwrap();
+        let now = Utc::now();
+        b.resolve_dispute(Uuid::new_v4(), DisputeOutcome::Delivered, "ok".into(), now).unwrap();
+        assert_eq!(b.delivered_at, Some(now));
+    }
+
+    #[test]
+    fn late_evidence_never_changes_status() {
+        let (pop, pod) = (Uuid::new_v4(), Uuid::new_v4());
+        let t = Utc::now();
+        let mut d = in_transit();
+        d.dispute(Uuid::new_v4(), "x".into(), Utc::now(), 48).unwrap();
+        assert!(d.record_late_evidence(Some(pop), Some(pod), t));
+        assert_eq!(d.status, BookingStatus::Disputed);
+        assert_eq!((d.pop_id, d.pod_id, d.delivered_at), (Some(pop), Some(pod), Some(t)));
+        assert!(!d.record_late_evidence(Some(Uuid::new_v4()), Some(Uuid::new_v4()), Utc::now()));
+        assert_eq!((d.pop_id, d.pod_id, d.delivered_at), (Some(pop), Some(pod), Some(t)));
+
+        let mut c = in_transit();
+        c.dispute(Uuid::new_v4(), "x".into(), Utc::now(), 48).unwrap();
+        c.resolve_dispute(Uuid::new_v4(), DisputeOutcome::Cancelled, "n".into(), Utc::now()).unwrap();
+        assert!(c.record_late_evidence(None, Some(pod), t));
+        assert_eq!(c.status, BookingStatus::Cancelled);
+    }
+
+    #[test]
+    fn driver_can_change_only_before_dispatch() {
+        let (d1, d2) = (Uuid::new_v4(), Uuid::new_v4());
+        let mut b = booking();
+        assert!(b.change_driver(Some(d1)).is_err(), "pending");
+        b.accept(Some(d1)).unwrap();
+        b.dispatch_error = Some("DRIVER_BUSY".into());
+        b.change_driver(Some(d2)).unwrap();
+        assert_eq!(b.driver_id, Some(d2));
+        assert!(b.dispatch_error.is_none());
+        b.dispatched_at = Some(Utc::now());
+        assert!(b.change_driver(Some(d1)).is_err());
+        assert_eq!(b.driver_id, Some(d2));
+    }
+}

@@ -9,7 +9,7 @@ use logisticos_errors::{AppError, AppResult};
 
 use crate::domain::{
     entities::{
-        BookingPaymentMethod, BookingPaymentStatus, BookingStatus, ListingStatus,
+        BookingPaymentMethod, BookingPaymentStatus, BookingStatus, CompletionSource, ListingStatus,
         MarketplaceBooking, SizeClass, VehicleListing,
     },
     repositories::MarketplaceRepository,
@@ -50,8 +50,7 @@ pub trait BookingPayments: Send + Sync {
 }
 
 /// Identity/contact block shared by every marketplace booking event.
-/// `merchant_email` is filled once bookings record it (Task 4); `carrier_email`
-/// by the caller that has it.
+/// `merchant_email` comes from the booking; `carrier_email` from the caller that has it.
 fn booking_ref(b: &MarketplaceBooking, carrier_email: Option<String>) -> MarketplaceBookingRef {
     MarketplaceBookingRef {
         booking_id:       b.id,
@@ -63,7 +62,7 @@ fn booking_ref(b: &MarketplaceBooking, carrier_email: Option<String>) -> Marketp
         pickup_label:     b.pickup_label.clone(),
         dropoff_label:    b.dropoff_label.clone(),
         merchant_user_id: b.booked_by_user_id,
-        merchant_email:   None,
+        merchant_email:   b.booked_by_email.clone(),
         carrier_email,
     }
 }
@@ -693,7 +692,7 @@ impl MarketplaceService {
 
         let expected_status  = booking.status.clone();
         let expected_payment = booking.payment_status;
-        booking.accept().map_err(|e| AppError::BusinessRule(e.to_string()))?;
+        booking.accept(None).map_err(|e| AppError::BusinessRule(e.to_string()))?;
 
         // Capture BEFORE persisting the acceptance, mirroring the
         // credit-before-advance rule OmniDeliv's courier consumer uses: if the
@@ -794,7 +793,7 @@ impl MarketplaceService {
     ) -> AppResult<MarketplaceBooking> {
         let mut booking = self.load_owned_booking(booking_id, carrier_id).await?;
         booking
-            .record_pickup(input.picked_up_by.clone(), input.pickup_notes.clone())
+            .record_pickup(CompletionSource::Portal, input.picked_up_by.clone(), input.pickup_notes.clone(), Utc::now(), None)
             .map_err(|e| AppError::BusinessRule(e.to_string()))?;
         self.repo.save_booking(&booking).await.map_err(AppError::internal)?;
 
@@ -980,6 +979,27 @@ mod booking_tests {
             Ok(self.bookings.lock().unwrap().iter()
                 .filter(|b| b.status == BookingStatus::Pending).cloned().collect())
         }
+    async fn find_booking_for_driver_event(&self, shipment_id: Uuid) -> anyhow::Result<Option<MarketplaceBooking>> {
+        Ok(self.bookings.lock().unwrap().iter()
+            .filter(|b| b.shipment_id == shipment_id && b.driver_id.is_some() && matches!(
+                b.status,
+                BookingStatus::Accepted | BookingStatus::InTransit | BookingStatus::Disputed
+                    | BookingStatus::Delivered | BookingStatus::Cancelled))
+            .max_by_key(|b| b.created_at).cloned())
+    }
+    async fn list_bookings_awaiting_dispatch(&self, limit: i64) -> anyhow::Result<Vec<MarketplaceBooking>> {
+        Ok(self.bookings.lock().unwrap().iter()
+            .filter(|b| b.status == BookingStatus::Accepted && b.driver_id.is_some()
+                && b.dispatched_at.is_none()
+                && b.dispatch_error.as_deref().is_none_or(|e| e == "DISPATCH_UNAVAILABLE"))
+            .take(usize::try_from(limit).unwrap_or(0)).cloned().collect())
+    }
+    async fn list_bookings_awaiting_hold_release(&self, limit: i64) -> anyhow::Result<Vec<MarketplaceBooking>> {
+        Ok(self.bookings.lock().unwrap().iter()
+            .filter(|b| matches!(b.status, BookingStatus::Rejected | BookingStatus::Cancelled)
+                && b.hold_placed_at.is_some() && b.hold_released_at.is_none())
+            .take(usize::try_from(limit).unwrap_or(0)).cloned().collect())
+    }
         async fn save_booking(&self, b: &MarketplaceBooking) -> anyhow::Result<()> {
             let mut all = self.bookings.lock().unwrap();
             if let Some(e) = all.iter_mut().find(|x| x.id == b.id) { *e = b.clone(); }
@@ -1368,7 +1388,7 @@ mod booking_tests {
             "p".into(), "d".into(), 100.0, None, 5.0, Utc::now(),
         );
         b.created_at = Utc::now() - Duration::days(3);
-        b.accept().unwrap();
+        b.accept(None).unwrap();
         assert!(!b.response_window_expired(Utc::now()));
     }
 
@@ -1385,7 +1405,7 @@ mod booking_tests {
         b.cancel_by_consumer().unwrap();
         assert_eq!(b.status, BookingStatus::Cancelled);
 
-        accepted.accept().unwrap();
+        accepted.accept(None).unwrap();
         accepted.cancel_by_consumer().expect_err("accepted cannot be cancelled");
         assert_eq!(accepted.status, BookingStatus::Accepted);
     }
@@ -1486,7 +1506,7 @@ mod booking_tests {
         let r = repo.clone();
         *pay.during_call.lock().unwrap() = Some(Box::new(move || {
             let mut won = r.booking(b.id);
-            won.accept().unwrap();
+            won.accept(None).unwrap();
             won.payment_captured().unwrap();
             r.bookings.lock().unwrap().iter_mut().find(|x| x.id == b.id).into_iter().for_each(|x| *x = won.clone());
         }));
@@ -1511,7 +1531,7 @@ mod booking_tests {
         let r = repo.clone();
         *pay.during_call.lock().unwrap() = Some(Box::new(move || {
             let mut won = r.booking(b.id);
-            won.accept().unwrap();
+            won.accept(None).unwrap();
             won.payment_captured().unwrap();
             r.bookings.lock().unwrap().iter_mut().find(|x| x.id == b.id).into_iter().for_each(|x| *x = won.clone());
         }));
@@ -1570,7 +1590,7 @@ mod booking_tests {
         let r = repo.clone();
         *pay.during_call.lock().unwrap() = Some(Box::new(move || {
             let mut won = r.booking(b.id);
-            won.accept().unwrap();
+            won.accept(None).unwrap();
             won.payment_captured().unwrap();
             r.bookings.lock().unwrap().iter_mut().find(|x| x.id == b.id).into_iter().for_each(|x| *x = won.clone());
         }));
