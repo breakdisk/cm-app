@@ -1073,11 +1073,11 @@ impl MarketplaceBooking {
     /// A driver event that arrives after the booking has already moved on
     /// (disputed, cancelled, ...). Fills evidence gaps only; never changes
     /// status. Returns whether anything changed.
-    pub fn record_late_evidence(&mut self, pop_id: Option<Uuid>, pod_id: Option<Uuid>, at: DateTime<Utc>) -> bool {
+    pub fn record_late_evidence(&mut self, pop_id: Option<Uuid>, pod_id: Option<Uuid>, delivered_at: Option<DateTime<Utc>>) -> bool {
         let mut changed = false;
         if self.pop_id.is_none() && pop_id.is_some() { self.pop_id = pop_id; changed = true; }
         if self.pod_id.is_none() && pod_id.is_some() { self.pod_id = pod_id; changed = true; }
-        if self.delivered_at.is_none() { self.delivered_at = Some(at); changed = true; }
+        if self.delivered_at.is_none() && delivered_at.is_some() { self.delivered_at = delivered_at; changed = true; }
         if changed { self.updated_at = Utc::now(); }
         changed
     }
@@ -1236,17 +1236,28 @@ mod booking_lifecycle_tests {
         let t = Utc::now();
         let mut d = in_transit();
         d.dispute(Uuid::new_v4(), "x".into(), Utc::now(), 48).unwrap();
-        assert!(d.record_late_evidence(Some(pop), Some(pod), t));
+        assert!(d.record_late_evidence(Some(pop), Some(pod), Some(t)));
         assert_eq!(d.status, BookingStatus::Disputed);
         assert_eq!((d.pop_id, d.pod_id, d.delivered_at), (Some(pop), Some(pod), Some(t)));
-        assert!(!d.record_late_evidence(Some(Uuid::new_v4()), Some(Uuid::new_v4()), Utc::now()));
+        assert!(!d.record_late_evidence(Some(Uuid::new_v4()), Some(Uuid::new_v4()), Some(Utc::now())));
         assert_eq!((d.pop_id, d.pod_id, d.delivered_at), (Some(pop), Some(pod), Some(t)));
 
         let mut c = in_transit();
         c.dispute(Uuid::new_v4(), "x".into(), Utc::now(), 48).unwrap();
         c.resolve_dispute(Uuid::new_v4(), DisputeOutcome::Cancelled, "n".into(), Utc::now()).unwrap();
-        assert!(c.record_late_evidence(None, Some(pod), t));
+        assert!(c.record_late_evidence(None, Some(pod), Some(t)));
         assert_eq!(c.status, BookingStatus::Cancelled);
+    }
+
+    #[test]
+    fn late_pickup_evidence_leaves_delivered_at_unset() {
+        let pop = Uuid::new_v4();
+        let mut b = in_transit();
+        assert!(b.record_late_evidence(Some(pop), None, None));
+        assert_eq!(b.pop_id, Some(pop));
+        assert_eq!(b.delivered_at, None);
+        assert_eq!(b.status, BookingStatus::InTransit);
+        assert!(!b.record_late_evidence(Some(Uuid::new_v4()), None, None));
     }
 
     #[test]
