@@ -23,18 +23,24 @@ both modes. Their callers have always sent the secret.
 
 ## Roll
 
-1. Pull the images, then recreate the services with
-   `INTERNAL_AUTH_MODE=report docker compose -p <project> up -d --no-deps <services>`.
-2. Check each container: healthy, `INTERNAL_AUTH_MODE` is `report`, and the hash
+A merge to master makes Dokploy run `up -d` with the new compose file at once,
+using the images already on the server. New images need a separate pull. That is
+why the compose default is `report` during the rollout.
+
+1. Merge. Wait for the image build to finish for every service.
+2. Pull the images and run `docker compose -p <project> up -d --no-deps <services>`.
+3. Check each container: healthy, `INTERNAL_AUTH_MODE` is `report`, and the hash
    of `LOGISTICOS_INTERNAL_SECRET` is the same everywhere.
-3. Watch every service for at least a day, including one booking, one driver
+4. Watch every service for at least a day, including one booking, one driver
    assignment and one OmniDeliv order:
    `docker logs <container> 2>&1 | grep "internal route called without"`.
    Each line names the route. Find the caller and fix it before going on.
-4. When there are none, recreate with `INTERNAL_AUTH_MODE` unset.
-5. Confirm: from the server, `GET /v1/internal/drivers/idle` on driver-ops
+5. When there are none, change every compose default to `enforce` in a PR. Its
+   merge deploys it.
+6. Confirm: from the server, `GET /v1/internal/drivers/idle` on driver-ops
    without the header is 401.
 
 ## Undo
 
-Recreate the affected service with `INTERNAL_AUTH_MODE=report`.
+Set the compose default back to `report`, or recreate the affected service with
+`INTERNAL_AUTH_MODE=report` in the shell.
