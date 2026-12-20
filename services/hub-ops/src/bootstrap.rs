@@ -794,7 +794,9 @@ async fn check_billing_clearance(
 
     let url = format!("{payments_url}/v1/internal/billing-clearance?{qs}");
 
-    let resp = client.get(&url).send().await
+    let resp = client.get(&url)
+        .header(logisticos_auth::internal::HEADER, logisticos_auth::internal::secret())
+        .send().await
         .map_err(|e| anyhow::anyhow!("Failed to call payments billing-clearance: {e}"))?;
 
     if !resp.status().is_success() {
@@ -858,7 +860,9 @@ async fn check_pop_status(
 
     let url = format!("{pod_url}/v1/internal/pop-status?tenant_id={tenant_id}&{qs}");
 
-    let resp = client.get(&url).send().await
+    let resp = client.get(&url)
+        .header(logisticos_auth::internal::HEADER, logisticos_auth::internal::secret())
+        .send().await
         .map_err(|e| anyhow::anyhow!("Failed to call pod pop-status: {e}"))?;
 
     let status = resp.status();
@@ -933,7 +937,10 @@ async fn fetch_shipment_dims(
         .join("&");
     let url = format!("{order_intake_url}/v1/internal/shipments/dims?{qs}");
 
-    let resp = match client.get(&url).send().await {
+    let resp = match client.get(&url)
+        .header(logisticos_auth::internal::HEADER, logisticos_auth::internal::secret())
+        .send().await
+    {
         Ok(r)  => r,
         Err(e) => {
             tracing::warn!(err = %e, "fetch_shipment_dims: request failed — using DIM estimation");

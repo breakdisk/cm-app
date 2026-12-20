@@ -74,6 +74,7 @@ impl ExpoPushAdapter {
         };
         let response = self.client
             .get(&url)
+            .header(logisticos_auth::internal::HEADER, logisticos_auth::internal::secret())
             .query(&query)
             .send()
             .await

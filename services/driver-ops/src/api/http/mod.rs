@@ -77,14 +77,18 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/ready",  get(health::ready))
         // WebSocket for live driver tracking — no auth middleware (uses token query param)
         .route("/ws/locations", get(ws::handle_ws_upgrade))
-        // Internal service-to-service — no JWT. The gateway refuses every
-        // `/internal/` path; Istio mTLS gates the caller inside the mesh.
+        .merge(internal_router())
+        .nest("/v1", protected_router(state.clone()))
+        .with_state(state)
+}
+
+/// Service-to-service routes: no JWT, the shared internal secret instead.
+fn internal_router() -> Router<Arc<AppState>> {
+    logisticos_auth::internal::protect(Router::new()
         .route("/v1/internal/shipments/:shipment_id/driver-contact", get(tasks::internal_driver_contact))
         .route("/v1/internal/home-leads/capacity", get(provider::internal_home_capacity))
         .route("/v1/internal/earnings/credits", post(credits::internal_credit))
-        .route("/v1/internal/drivers/idle", get(idle::internal_idle_drivers))
-        .nest("/v1", protected_router(state.clone()))
-        .with_state(state)
+        .route("/v1/internal/drivers/idle", get(idle::internal_idle_drivers)))
 }
 
 fn protected_router(state: Arc<AppState>) -> Router<Arc<AppState>> {

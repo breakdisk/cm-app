@@ -728,14 +728,13 @@ pub fn router(state: AppState) -> Router {
         .with_state(state)
 }
 
-/// Internal service-to-service routes — no JWT auth required (Istio mTLS enforces
-/// caller identity), mirroring the `/v1/internal/*` convention used by other services.
+/// Service-to-service routes: no JWT, the shared internal secret instead.
 pub fn internal_router(state: AppState) -> Router {
-    Router::new()
+    logisticos_auth::internal::protect(Router::new()
         .route(
             "/v1/internal/campaign-sends/:campaign_id/:customer_id",
             get(internal_campaign_engagement),
-        )
+        ))
         .with_state(state)
 }
 

@@ -293,7 +293,9 @@ impl FcmClient {
             self.identity_base_url.trim_end_matches('/'),
             user_id
         );
-        let resp = self.http.get(&url).send().await
+        let resp = self.http.get(&url)
+            .header(logisticos_auth::internal::HEADER, logisticos_auth::internal::secret())
+            .send().await
             .map_err(|e| format!("identity request: {e}"))?;
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();

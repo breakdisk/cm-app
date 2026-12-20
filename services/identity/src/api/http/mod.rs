@@ -12,7 +12,6 @@ pub mod push_tokens;
 
 use axum::{Router, routing::{delete, get, patch, post, put}};
 use std::sync::Arc;
-use crate::api::middleware::{require_internal_secret, InternalSecret};
 use crate::application::services::{auth_service::AuthService, tenant_service::TenantService, api_key_service::ApiKeyService};
 
 pub struct AppState {
@@ -31,14 +30,6 @@ pub struct AppState {
 }
 
 pub fn router(state: Arc<AppState>) -> Router {
-    let internal_secret_value = std::env::var("LOGISTICOS_INTERNAL_SECRET").unwrap_or_default();
-    if internal_secret_value.is_empty() {
-        tracing::warn!(
-            "LOGISTICOS_INTERNAL_SECRET is not set — /v1/internal/* endpoints will reject every request"
-        );
-    }
-    let internal_secret = InternalSecret(internal_secret_value);
-
     Router::new()
         // Health
         .route("/health", get(health::health))
@@ -59,9 +50,9 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/v1/tenants", post(tenants::create_tenant))
         // White-label brand resolution (public — pre-login screens, subdomain/host routing)
         .route("/v1/public/branding", get(branding::get_public_branding))
-        // Internal endpoints (protected by Docker network isolation, NOT exposed via api-gateway)
-        .route("/internal/push-tokens", get(push_tokens::list_push_tokens_internal))
-        .merge(internal_router(internal_secret))
+        .merge(logisticos_auth::internal::protect(Router::new()
+            .route("/internal/push-tokens", get(push_tokens::list_push_tokens_internal))))
+        .merge(internal_router())
         // Protected routes
         .nest("/v1", protected_router(state.clone()))
         .with_state(state)
@@ -72,17 +63,20 @@ pub fn router(state: Arc<AppState>) -> Router {
 /// verified Firebase ID token for a LogisticOS JWT. The api-gateway must
 /// strip `X-Internal-Secret` on ingress so the header can never reach this
 /// scope from the public internet.
-fn internal_router(secret: InternalSecret) -> Router<Arc<AppState>> {
-    let guard = axum::middleware::from_fn_with_state(secret, require_internal_secret);
-    Router::new()
+///
+/// Always enforced: these mint sessions and grant tiers, and their callers have
+/// always sent the secret, so `INTERNAL_AUTH_MODE=report` must not open them.
+fn internal_router() -> Router<Arc<AppState>> {
+    use logisticos_auth::internal::{protect_with, secret, InternalGuard};
+    protect_with(Router::new()
         .route("/v1/internal/auth/exchange-firebase", post(auth::exchange_firebase))
         // Granted by services/payments once a subscription payment is captured.
         // Not the tenant-facing `PUT /v1/tenants/:id/tier`, which requires a
         // permission no role holds -- see `tenants::set_tier_internal`.
         .route("/v1/internal/tenants/:id/tier", put(tenants::set_tier_internal))
         // Created by carrier when it approves a store, and by the backfill.
-        .route("/v1/internal/partner-memberships", post(partner_memberships::upsert_internal))
-        .layer(guard)
+        .route("/v1/internal/partner-memberships", post(partner_memberships::upsert_internal)),
+        InternalGuard::new(secret(), false))
 }
 
 fn protected_router(state: Arc<AppState>) -> Router<Arc<AppState>> {

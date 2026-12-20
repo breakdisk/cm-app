@@ -19,12 +19,12 @@ pub fn router(state: Arc<AppState>) -> Router {
         .with_state(state)
 }
 
-/// Internal service-to-service routes — no JWT, protected by Istio mTLS in production.
+/// Service-to-service routes: no JWT, the shared internal secret instead.
 fn internal_router() -> Router<Arc<AppState>> {
-    Router::new()
+    logisticos_auth::internal::protect(Router::new()
         .route("/internal/pop-status",           get(pod::pop_status_internal))
         .route("/internal/pop-evidence/:shipment_id", get(pod::get_evidence_internal))
-        .route("/internal/media/urls",           post(pod::internal_media_urls))
+        .route("/internal/media/urls",           post(pod::internal_media_urls)))
 }
 
 fn protected_router(state: Arc<AppState>) -> Router<Arc<AppState>> {

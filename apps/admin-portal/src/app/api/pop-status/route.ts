@@ -7,8 +7,8 @@ import { COOKIE_LOS_ACCESS } from "@/lib/auth/los-cookies";
  * Why this route exists
  * ─────────────────────
  * The pod service exposes GET /v1/internal/pop-status — a no-JWT
- * service-to-service endpoint protected by Istio mTLS in production.
- * Browser code cannot call it directly (wrong network, no mTLS). This BFF
+ * service-to-service endpoint that requires the shared internal secret
+ * (LOGISTICOS_INTERNAL_SECRET), which browser code must never hold. This BFF
  * runs inside the Docker/Istio network and can reach the pod container
  * directly without going through the public gateway.
  *
@@ -59,9 +59,9 @@ async function verifiedTenant(request: NextRequest): Promise<string | null> {
   }
 }
 
-async function tryFetch(url: string): Promise<Response | null> {
+async function tryFetch(url: string, headers?: HeadersInit): Promise<Response | null> {
   try {
-    return await fetch(url, { cache: "no-store" });
+    return await fetch(url, { cache: "no-store", headers });
   } catch {
     return null;
   }
@@ -82,7 +82,9 @@ export async function GET(request: NextRequest) {
   const qs = `tenant_id=${encodeURIComponent(tenantId)}&` + ids.map((id) => `shipment_ids=${encodeURIComponent(id)}`).join("&");
 
   // Try pod service directly first (fastest; no gateway hop)
-  let res = await tryFetch(`${POD_INTERNAL_URL}/v1/internal/pop-status?${qs}`);
+  let res = await tryFetch(`${POD_INTERNAL_URL}/v1/internal/pop-status?${qs}`, {
+    "X-Internal-Secret": process.env.LOGISTICOS_INTERNAL_SECRET ?? "",
+  });
 
   // Fall through to gateway if pod direct failed or returned non-2xx
   if (!res || !res.ok) {

@@ -62,6 +62,7 @@ impl BookingPayments for CarrierPaymentsClient {
         let url = format!("{}/v1/internal/payments/intents", self.base_url.trim_end_matches('/'));
         let resp = self.http
             .post(&url)
+            .header(logisticos_auth::internal::HEADER, logisticos_auth::internal::secret())
             .json(&CreateIntentRequest {
                 tenant_id,
                 // What tells a marketplace booking apart from an OmniDeliv
@@ -102,7 +103,9 @@ impl CarrierPaymentsClient {
             "{}/v1/internal/payments/{suffix}",
             self.base_url.trim_end_matches('/'),
         );
-        let resp = self.http.post(&url).send().await?;
+        let resp = self.http.post(&url)
+            .header(logisticos_auth::internal::HEADER, logisticos_auth::internal::secret())
+            .send().await?;
         if let Err(e) = resp.error_for_status_ref() {
             let body_text = resp.text().await.unwrap_or_default();
             anyhow::bail!("payments {suffix} failed: {e} — body: {body_text}");

@@ -416,7 +416,10 @@ mod http {
     use axum::{body::Body, http::{Request, StatusCode}};
     use tower::ServiceExt;
 
+    const SECRET: &str = "pod-test-internal-secret";
+
     fn app(pool: &PgPool) -> axum::Router {
+        std::env::set_var(logisticos_auth::internal::SECRET_ENV, SECRET);
         logisticos_pod::api::http::router(Arc::new(logisticos_pod::api::http::AppState {
             pod_service: Arc::new(service(pool)),
             jwt: Arc::new(logisticos_auth::jwt::JwtService::new("pod-test-secret-long-enough-for-hs256", 3600, 86400)),
@@ -424,10 +427,18 @@ mod http {
     }
 
     async fn get(app: axum::Router, uri: String) -> (StatusCode, serde_json::Value) {
-        let r = app.oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap()).await.unwrap();
+        let r = app.oneshot(Request::builder().uri(uri).header(logisticos_auth::internal::HEADER, SECRET).body(Body::empty()).unwrap()).await.unwrap();
         let st = r.status();
         let b = axum::body::to_bytes(r.into_body(), usize::MAX).await.unwrap();
         (st, serde_json::from_slice(&b).unwrap_or(serde_json::Value::Null))
+    }
+
+    #[tokio::test]
+    async fn internal_read_without_the_secret_is_refused() {
+        let Some(pool) = pool().await else { return };
+        let uri = format!("/v1/internal/pop-evidence/{}?tenant_id={}", Uuid::new_v4(), Uuid::new_v4());
+        let r = app(&pool).oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
     }
 
     #[tokio::test]

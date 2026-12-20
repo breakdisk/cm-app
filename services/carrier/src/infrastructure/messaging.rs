@@ -329,7 +329,9 @@ async fn handle_carrier_allocated(
 
     // Fetch shipment details from order-intake to build the BookingRequest.
     let shipment_url = format!("{}/v1/internal/shipments/{}", order_intake_url, alloc.shipment_id);
-    let shipment_resp = http.get(&shipment_url).send().await?;
+    let shipment_resp = http.get(&shipment_url)
+        .header(logisticos_auth::internal::HEADER, logisticos_auth::internal::secret())
+        .send().await?;
     if !shipment_resp.status().is_success() {
         anyhow::bail!(
             "order-intake returned {} for shipment {}",

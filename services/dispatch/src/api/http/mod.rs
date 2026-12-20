@@ -24,15 +24,19 @@ pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/health", get(health::health))
         .route("/ready",  get(health::ready))
-        // Internal service-to-service endpoints — no JWT required.
-        // Istio mTLS gates caller identity within the service mesh.
+        .merge(internal_router())
+        .nest("/v1", protected_router(state.clone()))
+        .with_state(state)
+}
+
+/// Service-to-service routes: no JWT, the shared internal secret instead.
+fn internal_router() -> Router<Arc<AppState>> {
+    logisticos_auth::internal::protect(Router::new()
         .route("/v1/internal/shipments/:shipment_id/requeue", post(dispatch_ops::requeue_shipment))
         .route("/v1/internal/shipments/:shipment_id/assign",  post(dispatch_ops::internal_assign))
         .route("/v1/internal/drivers/available",              get(dispatch_ops::internal_available_drivers))
         .route("/v1/internal/home-reservations/:shipment_id", get(dispatch_ops::internal_home_reservation))
-        .route("/v1/internal/home-moves/:shipment_id/slots", post(dispatch_ops::internal_side_slots))
-        .nest("/v1", protected_router(state.clone()))
-        .with_state(state)
+        .route("/v1/internal/home-moves/:shipment_id/slots",  post(dispatch_ops::internal_side_slots)))
 }
 
 fn protected_router(state: Arc<AppState>) -> Router<Arc<AppState>> {

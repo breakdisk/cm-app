@@ -51,6 +51,7 @@ impl ShipmentBillingSource for OrderIntakeClient {
 
         let resp = self.http
             .get(&url)
+            .header(logisticos_auth::internal::HEADER, logisticos_auth::internal::secret())
             .send()
             .await?
             .error_for_status()?
@@ -105,6 +106,7 @@ impl MerchantBillingSource for OrderIntakeClient {
 
         let resp = self.http
             .get(&url)
+            .header(logisticos_auth::internal::HEADER, logisticos_auth::internal::secret())
             .query(&[
                 ("tenant_id",   tenant_id.to_string()),
                 ("merchant_id", merchant_id.to_string()),

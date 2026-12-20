@@ -472,7 +472,10 @@ const TEST_SHIPMENT_RETURN_URL_BASE: &str = "https://portal.test.local";
 /// the request bodies built by these tests set `quote_token`. Tests that
 /// need a real payment-intent round trip use
 /// `build_test_server_with_publisher_and_payments` below instead.
+const INTERNAL_SECRET: &str = "order-intake-test-internal-secret";
+
 fn build_test_server(repo: Arc<InMemoryShipmentRepository>) -> (TestServer, JwtService) {
+    std::env::set_var(logisticos_auth::internal::SECRET_ENV, INTERNAL_SECRET);
     let (server, jwt, _publisher) = build_test_server_with_publisher_and_payments(
         repo,
         Arc::new(NoOpEventPublisher),
@@ -886,7 +889,9 @@ mod create_shipment {
         body["tenant_slug"] = json!("tst");
         body["source_platform"] = json!("shopify");
         body["customer_phone"] = json!(phone);
-        let resp = server.post("/v1/internal/shipments").json(&body).await;
+        let resp = server.post("/v1/internal/shipments")
+            .add_header(axum::http::HeaderName::from_static(logisticos_auth::internal::HEADER), axum::http::HeaderValue::from_static(super::INTERNAL_SECRET))
+            .json(&body).await;
         let stored = repo.shipments.lock().unwrap();
         (resp.status_code().as_u16(), stored.len(), stored.first().map(|s| s.customer_phone.clone()))
     }
@@ -4328,7 +4333,9 @@ mod billing_names_the_tenant {
         repo.shipments.lock().unwrap().push(shipment);
 
         let (server, _jwt) = build_test_server(Arc::clone(&repo));
-        let resp = server.get(&format!("/v1/internal/shipments/{id}/billing")).await;
+        let resp = server.get(&format!("/v1/internal/shipments/{id}/billing"))
+            .add_header(axum::http::HeaderName::from_static(logisticos_auth::internal::HEADER), axum::http::HeaderValue::from_static(super::INTERNAL_SECRET))
+            .await;
         resp.assert_status(StatusCode::OK);
         let body: Value = resp.json();
         assert_eq!(body["tenant_id"], json!(tenant_id));

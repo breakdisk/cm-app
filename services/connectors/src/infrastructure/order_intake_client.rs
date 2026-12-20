@@ -76,6 +76,7 @@ impl OrderIntakeClient {
         let resp = self
             .client
             .post(&url)
+            .header(logisticos_auth::internal::HEADER, logisticos_auth::internal::secret())
             .json(req)
             .send()
             .await

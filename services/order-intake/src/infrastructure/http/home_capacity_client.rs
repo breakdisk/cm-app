@@ -84,7 +84,7 @@ impl HomeTeamsClient {
     pub async fn media_urls(&self, keys: &[String]) -> anyhow::Result<std::collections::HashMap<String, String>> {
         let Some(base) = self.pod_url.as_deref() else { return Ok(Default::default()) };
         let url = format!("{}/v1/internal/media/urls", base.trim_end_matches('/'));
-        let resp = self.http.post(url).json(&serde_json::json!({ "keys": keys })).send().await?;
+        let resp = self.http.post(url).header(logisticos_auth::internal::HEADER, logisticos_auth::internal::secret()).json(&serde_json::json!({ "keys": keys })).send().await?;
         if !resp.status().is_success() {
             anyhow::bail!("pod media urls returned {}", resp.status());
         }
@@ -98,6 +98,7 @@ impl HomeTeamsClient {
         let resp = self
             .http
             .get(url)
+            .header(logisticos_auth::internal::HEADER, logisticos_auth::internal::secret())
             .query(&[("tenant_id", tenant_id.to_string()), ("from", from.to_string()), ("to", to.to_string())])
             .send()
             .await?;
@@ -112,7 +113,7 @@ impl HomeTeamsClient {
     pub async fn credit(&self, credit: &LeadCredit) -> anyhow::Result<bool> {
         let Some(base) = self.driver_ops_url.as_deref() else { return Ok(false) };
         let url = format!("{}/v1/internal/earnings/credits", base.trim_end_matches('/'));
-        let resp = self.http.post(url).json(credit).send().await?;
+        let resp = self.http.post(url).header(logisticos_auth::internal::HEADER, logisticos_auth::internal::secret()).json(credit).send().await?;
         if !resp.status().is_success() {
             anyhow::bail!("driver-ops credit returned {}", resp.status());
         }
@@ -128,6 +129,7 @@ impl HomeTeamsClient {
         let resp = self
             .http
             .post(url)
+            .header(logisticos_auth::internal::HEADER, logisticos_auth::internal::secret())
             .json(&serde_json::json!({ "tenant_id": tenant_id, "slot": slot, "count": count, "payout_cents": payout_cents }))
             .send()
             .await?;
@@ -141,7 +143,7 @@ impl HomeTeamsClient {
     pub async fn reservation(&self, shipment_id: Uuid) -> anyhow::Result<Option<Reservation>> {
         let Some(base) = self.dispatch_url.as_deref() else { return Ok(None) };
         let url = format!("{}/v1/internal/home-reservations/{shipment_id}", base.trim_end_matches('/'));
-        let resp = self.http.get(url).send().await?;
+        let resp = self.http.get(url).header(logisticos_auth::internal::HEADER, logisticos_auth::internal::secret()).send().await?;
         if resp.status() == reqwest::StatusCode::NOT_FOUND {
             return Ok(None);
         }

@@ -37,6 +37,7 @@ impl PodClient {
 
         let resp = self.inner
             .get(&url)
+            .header(logisticos_auth::internal::HEADER, logisticos_auth::internal::secret())
             .send()
             .await
             .map_err(|e| tracing::warn!(

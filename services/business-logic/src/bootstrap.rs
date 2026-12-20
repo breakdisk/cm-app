@@ -97,6 +97,7 @@ impl ActionExecutor for HttpActionExecutor {
         // next available driver immediately; ops can add scheduling later.
         let res = self.http
             .post(format!("{}/v1/internal/shipments/{}/requeue", self.dispatch_url, shipment_id))
+            .header(logisticos_auth::internal::HEADER, logisticos_auth::internal::secret())
             .send()
             .await?;
         if !res.status().is_success() && res.status().as_u16() != 204 {
@@ -138,6 +139,7 @@ impl ActionExecutor for HttpActionExecutor {
                 "{}/v1/internal/campaigns/{}/trigger-for-recipient",
                 self.marketing_url, campaign_id
             ))
+            .header(logisticos_auth::internal::HEADER, logisticos_auth::internal::secret())
             .json(&serde_json::json!({
                 "customer_id":             customer_id,
                 "tenant_id":               ctx.tenant_id,
@@ -158,6 +160,7 @@ impl ActionExecutor for HttpActionExecutor {
     async fn assign_new_driver(&self, tenant_id: Uuid, shipment_id: Uuid) -> anyhow::Result<()> {
         let res = self.http
             .post(format!("{}/v1/internal/shipments/{}/assign", self.dispatch_url, shipment_id))
+            .header(logisticos_auth::internal::HEADER, logisticos_auth::internal::secret())
             .json(&serde_json::json!({ "tenant_id": tenant_id }))
             .send()
             .await?;
@@ -172,6 +175,7 @@ impl ActionExecutor for HttpActionExecutor {
     async fn update_shipment_status(&self, tenant_id: Uuid, shipment_id: Uuid, status: &str) -> anyhow::Result<()> {
         let res = self.http
             .put(format!("{}/v1/internal/shipments/{}/status", self.order_url, shipment_id))
+            .header(logisticos_auth::internal::HEADER, logisticos_auth::internal::secret())
             .json(&serde_json::json!({
                 "tenant_id": tenant_id,
                 "status":    status,
@@ -743,6 +747,7 @@ async fn check_idle_drivers(
         }
         let resp = http
             .get(format!("{}/v1/internal/drivers/idle", driver_ops_url))
+            .header(logisticos_auth::internal::HEADER, logisticos_auth::internal::secret())
             .query(&query)
             .send()
             .await;

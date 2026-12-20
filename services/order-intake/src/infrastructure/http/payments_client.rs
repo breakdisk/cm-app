@@ -74,6 +74,7 @@ impl PaymentsClient {
         let url = format!("{}/v1/internal/payments/intents", self.base_url.trim_end_matches('/'));
         let resp = self.http
             .post(&url)
+            .header(logisticos_auth::internal::HEADER, logisticos_auth::internal::secret())
             .json(&CreateIntentRequest {
                 tenant_id,
                 purpose: purpose.into(),

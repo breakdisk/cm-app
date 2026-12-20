@@ -89,7 +89,7 @@ pub async fn verify_otp(
 // ─── Firebase token exchange (internal only) ────────────────────────────────
 //
 // Reached via `POST /v1/internal/auth/exchange-firebase`, guarded by
-// `require_internal_secret`. The landing app's server-side route handler
+// `logisticos_auth::internal`. The landing app's server-side route handler
 // verifies the Firebase ID token against Google's JWKS, then POSTs the
 // claims here so identity mints a LogisticOS JWT.
 

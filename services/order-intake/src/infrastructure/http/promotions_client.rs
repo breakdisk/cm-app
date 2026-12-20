@@ -111,6 +111,7 @@ impl PromotionsClient {
         let resp = self
             .http
             .post(self.url("/v1/internal/promotions/price"))
+            .header(logisticos_auth::internal::HEADER, logisticos_auth::internal::secret())
             .json(&PriceRequest { tenant_id, account_id, code, currency, carriage_cents, accessorial_cents, loyalty_enabled })
             .send()
             .await
@@ -138,6 +139,7 @@ impl PromotionsClient {
         let resp = self
             .http
             .post(self.url("/v1/internal/promotions/redeem"))
+            .header(logisticos_auth::internal::HEADER, logisticos_auth::internal::secret())
             .json(&RedeemRequest { tenant_id, account_id, shipment_id, currency, code, lines })
             .send()
             .await
@@ -162,6 +164,7 @@ impl PromotionsClient {
         let sent = self
             .http
             .post(self.url("/v1/internal/promotions/release"))
+            .header(logisticos_auth::internal::HEADER, logisticos_auth::internal::secret())
             .json(&ReleaseRequest { shipment_id })
             .send()
             .await;
