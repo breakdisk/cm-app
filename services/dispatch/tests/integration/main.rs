@@ -257,6 +257,9 @@ struct MockDispatchQueueRepo {
     dropped: Arc<Mutex<HashMap<Uuid, Vec<Uuid>>>>,
     /// shipment_id → assignment id recorded by a marketplace claim.
     assignments: Arc<Mutex<HashMap<Uuid, Uuid>>>,
+    /// Test hook: when set, the next marketplace claim LOSES to a concurrent
+    /// winner that has fully finished (row dispatched, assignment saved).
+    race_winner: Arc<Mutex<Option<(MockAssignmentRepo, DriverAssignment)>>>,
 }
 
 #[async_trait]
@@ -368,6 +371,14 @@ impl DispatchQueueRepository for MockDispatchQueueRepo {
         assignment_id: Uuid,
     ) -> anyhow::Result<bool> {
         let mut guard = self.store.lock().unwrap();
+        if let Some((repo, winner)) = self.race_winner.lock().unwrap().take() {
+            if let Some(row) = guard.get_mut(&shipment_id) {
+                row.status = "dispatched".to_string();
+            }
+            self.assignments.lock().unwrap().insert(shipment_id, winner.id);
+            repo.store.lock().unwrap().insert(winner.id, winner);
+            return Ok(false);
+        }
         match guard.get_mut(&shipment_id) {
             Some(row)
                 if row.tenant_id == tenant_id
@@ -2072,5 +2083,127 @@ mod marketplace_assign {
         assert!(f.queue.assignments.lock().unwrap().is_empty());
         // And the same booking can retry successfully afterwards.
         f.svc.assign_marketplace_driver(tenant(), &f.req).await.expect("retry");
+    }
+    #[tokio::test]
+    async fn losing_the_claim_to_a_finished_concurrent_assign_returns_the_winners_id() {
+        let f = fixture();
+        let driver = DriverId::from_uuid(f.req.driver_id.unwrap());
+        let winner = DriverAssignment::new(tenant(), driver, RouteId::new());
+        let winner_id = winner.id;
+        *f.queue.race_winner.lock().unwrap() = Some((f.assignments.clone(), winner));
+        let got = f.svc.assign_marketplace_driver(tenant(), &f.req).await.expect("winner's id, not a refusal");
+        assert_eq!(got, winner_id);
+        assert_eq!(f.assignments.store.lock().unwrap().len(), 1, "the loser created nothing");
+    }
+
+    #[tokio::test]
+    async fn an_in_flight_claim_is_retryable_never_a_refusal_or_a_phantom_id() {
+        let f = fixture();
+        // Winner claimed (row dispatched, id recorded) but has not saved the assignment yet.
+        {
+            f.queue.store.lock().unwrap().get_mut(&f.req.shipment_id).unwrap().status = "dispatched".into();
+            f.queue.assignments.lock().unwrap().insert(f.req.shipment_id, Uuid::new_v4());
+        }
+        match f.svc.assign_marketplace_driver(tenant(), &f.req).await {
+            Err(MarketplaceAssignError::Other(logisticos_errors::AppError::ServiceUnavailable(_))) => {}
+            other => panic!("expected a retryable 503, got {other:?}"),
+        }
+        assert!(f.assignments.store.lock().unwrap().is_empty());
+    }
+
+    // -- internal secret on the route --------------------------------------
+
+    fn marketplace_app(f: &Fixture, secret: &str, report_only: bool) -> Router {
+        let kafka = create_noop_kafka();
+        let queue_arc: Arc<dyn DispatchQueueRepository> = Arc::new(f.queue.clone());
+        let avail_arc: Arc<dyn DriverAvailabilityRepository> = Arc::new(f.avail.clone());
+        let offer_pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://unused:unused@127.0.0.1:1/unused")
+            .expect("lazy");
+        let svc = Arc::new(DriverAssignmentService::new(
+            Arc::new(MockRouteRepo::default()) as _,
+            Arc::new(f.assignments.clone()) as _,
+            Arc::clone(&avail_arc),
+            Arc::clone(&kafka),
+            None,
+            Arc::clone(&queue_arc),
+        ));
+        let state = Arc::new(AppState {
+            home: None,
+            dispatch_service: svc,
+            offer_service: Arc::new(OfferService::new(
+                Arc::new(PgTaskOfferRepository::new(offer_pool)),
+                Arc::clone(&queue_arc),
+                avail_arc,
+                kafka,
+                None,
+            )),
+            jwt: Arc::new(JwtService::new(TEST_JWT_SECRET, 3600, 86400)),
+            queue_repo: queue_arc,
+            drivers_repo: Arc::new(MockDriverProfilesRepo),
+        });
+        logisticos_dispatch::api::http::marketplace_router(
+            logisticos_auth::internal::InternalGuard::new(secret, report_only),
+        ).with_state(state)
+    }
+
+    fn post_release(f: &Fixture, header: Option<&str>) -> Request<Body> {
+        let mut b = Request::builder()
+            .method(Method::POST)
+            .uri("/v1/internal/marketplace/holds/release")
+            .header(header::CONTENT_TYPE, "application/json");
+        if let Some(h) = header {
+            b = b.header(logisticos_auth::internal::HEADER, h);
+        }
+        b.body(Body::from(serde_json::json!({
+            "tenant_id": f.req.tenant_id, "shipment_id": f.req.shipment_id, "booking_id": f.req.booking_id,
+        }).to_string())).unwrap()
+    }
+
+    #[tokio::test]
+    async fn marketplace_routes_need_the_internal_secret_even_in_report_mode() {
+        let f = fixture();
+        // Enforced even when the guard is built report-only? No: the router is
+        // built enforcing by `router()`; here the guard itself is enforcing.
+        let app = marketplace_app(&f, "s3cret", false);
+        assert_eq!(send(app.clone(), post_release(&f, None)).await.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(send(app.clone(), post_release(&f, Some("wrong"))).await.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(send(app, post_release(&f, Some("s3cret"))).await.status(), StatusCode::OK);
+        // An unset secret refuses everyone.
+        let app = marketplace_app(&f, "", false);
+        assert_eq!(send(app.clone(), post_release(&f, None)).await.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(send(app, post_release(&f, Some(""))).await.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn the_real_router_refuses_marketplace_calls_when_report_mode_is_on() {
+        // internal_router uses InternalGuard::from_env (honours report mode);
+        // the marketplace routes must not. Report mode set, no header, no secret.
+        std::env::set_var(logisticos_auth::internal::MODE_ENV, "report");
+        std::env::remove_var(logisticos_auth::internal::SECRET_ENV);
+        let f = fixture();
+        let state_app = {
+            let jwt = Arc::new(JwtService::new(TEST_JWT_SECRET, 3600, 86400));
+            let kafka = create_noop_kafka();
+            let queue_arc: Arc<dyn DispatchQueueRepository> = Arc::new(f.queue.clone());
+            let avail_arc: Arc<dyn DriverAvailabilityRepository> = Arc::new(f.avail.clone());
+            let pool = sqlx::postgres::PgPoolOptions::new()
+                .connect_lazy("postgres://unused:unused@127.0.0.1:1/unused").expect("lazy");
+            router(Arc::new(AppState {
+                home: None,
+                dispatch_service: Arc::new(DriverAssignmentService::new(
+                    Arc::new(MockRouteRepo::default()) as _,
+                    Arc::new(f.assignments.clone()) as _,
+                    Arc::clone(&avail_arc), Arc::clone(&kafka), None, Arc::clone(&queue_arc))),
+                offer_service: Arc::new(OfferService::new(
+                    Arc::new(PgTaskOfferRepository::new(pool)), Arc::clone(&queue_arc), avail_arc, kafka, None)),
+                jwt,
+                queue_repo: queue_arc,
+                drivers_repo: Arc::new(MockDriverProfilesRepo),
+            }))
+        };
+        let status = send(state_app, post_release(&f, None)).await.status();
+        std::env::remove_var(logisticos_auth::internal::MODE_ENV);
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
     }
 }

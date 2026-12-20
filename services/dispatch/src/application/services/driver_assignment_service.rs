@@ -751,31 +751,93 @@ impl DriverAssignmentService {
         req: &MarketplaceDispatchRequest,
     ) -> Result<Uuid, MarketplaceAssignError> {
         let internal = |e: anyhow::Error| MarketplaceAssignError::Other(AppError::Internal(e));
+        let retry = || MarketplaceAssignError::Other(AppError::ServiceUnavailable(
+            "marketplace assignment for this booking is in flight — retry".into(),
+        ));
 
-        if let Some(existing) = self.queue_repo
-            .marketplace_assignment_id(tenant_id.inner(), req.shipment_id, req.booking_id)
-            .await
-            .map_err(internal)?
-        {
-            return Ok(existing);
+        // The assignment this booking already has, once it truly exists. The
+        // claim commits before route/assignment/events, so an id on the row
+        // alone is not proof; a half-done assign is "in flight", not done.
+        if let Some(id) = self.finished_marketplace_assignment(&tenant_id, req).await.map_err(internal)? {
+            return Ok(id);
+        }
+        if self.marketplace_claimed(&tenant_id, req).await.map_err(internal)? {
+            return Err(retry());
         }
 
-        self.validate_marketplace_driver(tenant_id.clone(), req).await?;
+        if let Err(e) = self.validate_marketplace_driver(tenant_id.clone(), req).await {
+            // A concurrent assign for this booking may have won between the
+            // read above and validate (row now dispatched, driver now busy).
+            if matches!(
+                e,
+                MarketplaceAssignError::Refused(MarketplaceRefusal::HoldMissing)
+                    | MarketplaceAssignError::Refused(MarketplaceRefusal::DriverBusy)
+            ) {
+                if let Some(id) = self.finished_marketplace_assignment(&tenant_id, req).await.map_err(internal)? {
+                    return Ok(id);
+                }
+                if self.marketplace_claimed(&tenant_id, req).await.map_err(internal)? {
+                    return Err(retry());
+                }
+            }
+            return Err(e);
+        }
         let driver_uuid = req.driver_id.ok_or(MarketplaceRefusal::DriverNotFound)?;
 
         let queue_item = self.queue_repo.find_by_shipment(req.shipment_id).await
             .map_err(internal)?
             .ok_or(MarketplaceRefusal::HoldMissing)?;
         // Truck job: the carrier is paid through the booking, not a gig rate.
-        let assignment = self.dispatch_to_driver(
-            tenant_id,
+        let result = self.dispatch_to_driver(
+            tenant_id.clone(),
             &queue_item,
             DriverId::from_uuid(driver_uuid),
             Some(0),
             ClaimMode::Marketplace { booking_id: req.booking_id },
-        ).await
-        .map_err(MarketplaceAssignError::Other)?;
-        Ok(assignment.id)
+        ).await;
+        match result {
+            Ok(assignment) => Ok(assignment.id),
+            Err(e) => {
+                // Lost the claim or the busy guard to a concurrent assign for
+                // this same booking: hand back the winner's id, or say retry.
+                if let Some(id) = self.finished_marketplace_assignment(&tenant_id, req).await.map_err(internal)? {
+                    return Ok(id);
+                }
+                match e {
+                    AppError::BusinessRule(_) => Err(retry()),
+                    other => Err(MarketplaceAssignError::Other(other)),
+                }
+            }
+        }
+    }
+
+    /// The booking's assignment id, only once the assignment itself is saved.
+    async fn finished_marketplace_assignment(
+        &self,
+        tenant_id: &TenantId,
+        req: &MarketplaceDispatchRequest,
+    ) -> anyhow::Result<Option<Uuid>> {
+        let Some(id) = self.queue_repo
+            .marketplace_assignment_id(tenant_id.inner(), req.shipment_id, req.booking_id)
+            .await?
+        else {
+            return Ok(None);
+        };
+        Ok(self.assignment_repo.find_by_id(id).await?.map(|a| a.id))
+    }
+
+    /// True while the row is dispatched for this booking (claim won, so an
+    /// assign is running or just finished).
+    async fn marketplace_claimed(
+        &self,
+        tenant_id: &TenantId,
+        req: &MarketplaceDispatchRequest,
+    ) -> anyhow::Result<bool> {
+        Ok(self.queue_repo.find_by_shipment(req.shipment_id).await?.is_some_and(|r| {
+            r.tenant_id == tenant_id.inner()
+                && r.status == "dispatched"
+                && r.marketplace_booking_id == Some(req.booking_id)
+        }))
     }
 
     /// Admin operation: cancel a planned or in-progress route.

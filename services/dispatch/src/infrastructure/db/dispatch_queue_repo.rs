@@ -609,7 +609,9 @@ impl DispatchQueueRepository for PgDispatchQueueRepository {
                  last_attempt_at     = NOW()
              WHERE shipment_id = $1
                AND tenant_id   = $2
-               AND status      = 'dispatched'",
+               AND status      = 'dispatched'
+               -- A truck booking owns its row; ops cannot hand it to the platform sweeper.
+               AND marketplace_booking_id IS NULL",
         )
         .bind(shipment_id)
         .bind(tenant_id)

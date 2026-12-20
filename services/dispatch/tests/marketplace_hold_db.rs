@@ -362,3 +362,20 @@ db_test!(revert_marketplace_claim_returns_to_held_never_pending, |_pool, repo| {
     // And it can be claimed again.
     assert!(repo.claim_held_for_marketplace(t, s, a, Uuid::new_v4()).await.unwrap());
 });
+
+db_test!(admin_cancel_dispatch_refuses_a_marketplace_row, |_pool, repo| {
+    let (t, s) = queued(&repo).await;
+    let (a, asg) = (Uuid::new_v4(), Uuid::new_v4());
+    repo.place_marketplace_hold(t, s, a).await.unwrap();
+    repo.claim_held_for_marketplace(t, s, a, asg).await.unwrap();
+
+    // Ops' cancel-dispatch must not hand a truck booking to the platform sweeper.
+    assert!(!repo.cancel_dispatch(s, t).await.unwrap());
+    assert_eq!(state(&repo, s).await, ("dispatched".into(), Some(a)));
+
+    // An ordinary dispatched row is still cancellable.
+    let (t2, s2) = queued(&repo).await;
+    repo.mark_dispatched(s2).await.unwrap();
+    assert!(repo.cancel_dispatch(s2, t2).await.unwrap());
+    assert_eq!(state(&repo, s2).await.0, "pending");
+});
