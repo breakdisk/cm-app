@@ -30,6 +30,10 @@ import {
   computeMarketplaceStats,
   createBooking,
   cancelBooking,
+  disputeBooking,
+  canDispute,
+  bookingRefusalMessage,
+  MarketplaceApiError,
   SIZE_CLASS_LABEL,
   formatCentsPhp,
   type VehicleListing,
@@ -43,6 +47,7 @@ import {
 import { safeCheckoutUrl } from "@/lib/api/checkout-url";
 import { useDialogA11y } from "@/lib/hooks/use-dialog-a11y";
 import { ReceiptModal } from "@/components/marketplace/ReceiptModal";
+import { DisputeModal } from "@/components/marketplace/DisputeModal";
 
 // ── Status → badge mapping ────────────────────────────────────────────────────
 
@@ -125,6 +130,7 @@ function MarketplacePageInner() {
   const [cancelling, setCancelling] = useState<string | null>(null);   // booking id mid-request
   const [confirmCancel, setConfirmCancel] = useState<string | null>(null);
   const [receiptFor, setReceiptFor] = useState<MarketplaceBooking | null>(null);
+  const [disputeFor, setDisputeFor] = useState<MarketplaceBooking | null>(null);
 
   const stats = useMemo(() => computeMarketplaceStats(listings, bookings), [listings, bookings]);
 
@@ -197,6 +203,25 @@ function MarketplacePageInner() {
         );
       }
     }
+  }
+
+  async function handleDispute(reason: string) {
+    if (!disputeFor) return;
+    try {
+      await disputeBooking(disputeFor.id, reason);
+    } catch (e) {
+      if (e instanceof MarketplaceApiError && e.status === 409) {
+        // Window closed, already disputed, or state moved on: show it and re-sync the list.
+        setDisputeFor(null);
+        setActionError("This booking can no longer be disputed.");
+        await refresh();
+        return;
+      }
+      throw e;   // the dialog shows the message and stays open
+    }
+    setDisputeFor(null);
+    setActionError(null);
+    await refresh();
   }
 
   async function handleCancel(id: string) {
@@ -526,6 +551,15 @@ function MarketplacePageInner() {
                                   </button>
                                 )
                               )}
+                              {canDispute(b, new Date()) && (
+                                <button
+                                  onClick={() => setDisputeFor(b)}
+                                  className="rounded-md border border-red-signal/40 px-2 py-0.5 text-2xs font-mono text-red-signal hover:bg-red-signal/10"
+                                  aria-label={`Raise dispute for ${b.awb}`}
+                                >
+                                  Raise dispute
+                                </button>
+                              )}
                               {b.status === "disputed" && (
                                 // Plain <a> crosses the /merchant → /admin basePath boundary.
                                 // Ops-escalation path: tenant-admin session required to load.
@@ -558,6 +592,13 @@ function MarketplacePageInner() {
           onSubmit={handleBook}
         />
       )}
+
+      <DisputeModal
+        open={disputeFor !== null}
+        onClose={() => setDisputeFor(null)}
+        booking={disputeFor}
+        onSubmit={handleDispute}
+      />
 
       {/* Booking receipt (read-only summary of the booking) */}
       <ReceiptModal
@@ -677,7 +718,7 @@ function BookingDialog({
         payment_method:  payment,
       });
     } catch (e) {
-      setError(errMsg(e, "Booking failed. Please try again."));
+      setError(bookingRefusalMessage(e) ?? errMsg(e, "Booking failed. Please try again."));
     } finally {
       setBusy(false);
     }
