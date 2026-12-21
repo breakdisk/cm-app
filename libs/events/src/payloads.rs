@@ -802,6 +802,25 @@ pub struct CarrierStatusChanged {
     pub reason:      String,
 }
 
+/// The part of driver-ops' `TaskCompleted` (published on
+/// `logisticos.driver.pickup.completed` and `logisticos.driver.delivery.completed`)
+/// that other services read. Lenient on purpose: driver-ops owns the full shape
+/// and this reader ignores the customer fields it has no use for.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskCompleted {
+    pub task_id:      Uuid,
+    pub driver_id:    Uuid,
+    pub shipment_id:  Uuid,
+    pub tenant_id:    Uuid,
+    /// Set on delivery tasks.
+    #[serde(default)]
+    pub pod_id:       Option<Uuid>,
+    /// Set on pickup tasks.
+    #[serde(default)]
+    pub pop_id:       Option<Uuid>,
+    pub completed_at: DateTime<Utc>,
+}
+
 // ── Marketplace events ────────────────────────────────────────────────────────
 
 /// Identity and contact data shared by every marketplace booking event.

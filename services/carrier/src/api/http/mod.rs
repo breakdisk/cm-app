@@ -18,7 +18,7 @@ use crate::application::authz::{
     authorize_carrier_read, authorize_carrier_target, CarrierAuthority,
 };
 use crate::application::services::{
-    AcceptBookingInput, CreateBookingCommand, CreateListingCommand, OnboardCarrierCommand, PlacedBooking,
+    parse_accept_body, DeliverBookingInput, CreateBookingCommand, CreateListingCommand, OnboardCarrierCommand, PlacedBooking,
     RecordPickupInput, UpdateCarrierCommand, UpdateListingPatch,
 };
 use crate::domain::entities::{Carrier, SlaRecord};
@@ -154,6 +154,7 @@ pub fn router() -> Router<AppState> {
         .route("/v1/marketplace/bookings/:booking_id/driver",  post(change_booking_driver))
         .route("/v1/marketplace/bookings/:booking_id/reject",  post(reject_booking))
         .route("/v1/marketplace/bookings/:booking_id/pickup",  post(record_pickup))
+        .route("/v1/marketplace/bookings/:booking_id/deliver", post(deliver_booking))
         // Internal — called by dispatch when allocating a carrier to a shipment.
         // JWT-protected like the rest of router(); body tenant_id must match it.
         .route("/v1/internal/sla-records",                     post(create_sla_record))
@@ -753,19 +754,15 @@ async fn accept_booking(
     let tenant_id = TenantId::from_uuid(claims.tenant_id);
     let carrier   = state.carrier_svc.get_by_email(&tenant_id, &claims.email).await?;
     // An empty body means "outside driver": the carrier completes it by hand.
-    // A malformed body is refused, never read as "no driver": this call
-    // takes the merchant's money.
-    let input: AcceptBookingInput = if body.iter().all(u8::is_ascii_whitespace) {
-        AcceptBookingInput::default()
-    } else {
-        serde_json::from_slice(&body)
-            .map_err(|e| AppError::Validation(format!("invalid accept body: {e}")))?
-    };
+    // A malformed or misspelled body is refused, never read as "no driver":
+    // this call takes the merchant's money.
+    let input = parse_accept_body(&body)?;
     let booking   = state.marketplace_svc.accept_booking(booking_id, carrier.id.inner(), input).await?;
     Ok::<_, AppError>((StatusCode::OK, Json(booking)))
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ChangeDriverBody {
     /// `null` / absent switches the booking to an outside driver.
     #[serde(default)]
@@ -813,6 +810,21 @@ async fn record_pickup(
     let tenant_id = TenantId::from_uuid(claims.tenant_id);
     let carrier   = state.carrier_svc.get_by_email(&tenant_id, &claims.email).await?;
     let booking   = state.marketplace_svc.record_pickup(booking_id, carrier.id.inner(), body).await?;
+    Ok::<_, AppError>((StatusCode::OK, Json(booking)))
+}
+
+/// POST /v1/marketplace/bookings/:booking_id/deliver
+async fn deliver_booking(
+    State(state): State<AppState>,
+    claims: AuthClaims,
+    Path(booking_id): Path<Uuid>,
+    Json(body): Json<DeliverBookingInput>,
+) -> impl IntoResponse {
+    use logisticos_types::TenantId;
+    claims.require_permission(permissions::CARRIERS_READ)?;
+    let tenant_id = TenantId::from_uuid(claims.tenant_id);
+    let carrier   = state.carrier_svc.get_by_email(&tenant_id, &claims.email).await?;
+    let booking   = state.marketplace_svc.deliver_by_portal(booking_id, carrier.id.inner(), body).await?;
     Ok::<_, AppError>((StatusCode::OK, Json(booking)))
 }
 

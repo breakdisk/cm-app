@@ -211,6 +211,20 @@ pub async fn run() -> anyhow::Result<()> {
         });
     }
 
+    // Driver-ops pickup/delivery completions -> marketplace booking transitions.
+    {
+        let brokers  = cfg.kafka.brokers.clone();
+        let group_id = cfg.kafka.group_id.clone();
+        let svc      = Arc::clone(&marketplace_svc);
+        tokio::spawn(async move {
+            if let Err(e) = crate::infrastructure::booking_task_consumer::start_booking_task_consumer(
+                &brokers, &group_id, svc,
+            ).await {
+                tracing::error!("Booking-task consumer exited with error: {e}");
+            }
+        });
+    }
+
     // The carrier-response window. `carrier_response_window_mins` has been a
     // field on every listing since the marketplace tables landed and nothing
     // has ever enforced it; with money attached, an unanswered booking now

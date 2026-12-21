@@ -162,6 +162,25 @@ pub trait MarketplaceRepository: Send + Sync {
     /// not-yet-dispatched booking. Clears `dispatch_error`. Returns whether a
     /// row was updated.
     async fn set_booking_driver(&self, tenant_id: Uuid, booking_id: Uuid, driver_id: Option<Uuid>) -> anyhow::Result<bool>;
+    /// Narrow compare-and-set for a pickup / delivery transition: writes ONLY
+    /// the lifecycle and evidence columns of `b` (status, pickup and delivery
+    /// stamps, `pop_id`, `pod_id`, `updated_at`), and only while the stored row
+    /// is still at `expected_status`. Evidence columns never overwrite an
+    /// existing value with NULL. Dispatch, payment and dispute columns are not
+    /// touched, so a concurrent dispatch-sweeper or change-of-driver write
+    /// cannot be clobbered. Returns whether a row was updated.
+    async fn transition_lifecycle(&self, b: &MarketplaceBooking, expected_status: &BookingStatus) -> anyhow::Result<bool>;
+    /// Narrow write for a driver event that arrives after the booking moved on:
+    /// fills `pop_id` / `pod_id` / `delivered_at` only where they are still NULL,
+    /// whatever the status. Returns whether the booking exists.
+    async fn fill_late_evidence(
+        &self,
+        tenant_id: Uuid,
+        booking_id: Uuid,
+        pop_id: Option<Uuid>,
+        pod_id: Option<Uuid>,
+        delivered_at: Option<DateTime<Utc>>,
+    ) -> anyhow::Result<bool>;
     async fn find_booking_by_id(&self, id: Uuid) -> anyhow::Result<Option<MarketplaceBooking>>;
     async fn list_bookings_by_carrier(
         &self,

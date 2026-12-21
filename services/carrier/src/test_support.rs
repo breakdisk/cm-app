@@ -218,6 +218,40 @@ impl MarketplaceRepository for Market {
             None => Ok(false),
         }
     }
+    async fn transition_lifecycle(&self, b: &MarketplaceBooking, expected: &BookingStatus) -> anyhow::Result<bool> {
+        let mut all = self.bookings.lock().unwrap();
+        match all.iter_mut().find(|x| x.id == b.id && x.tenant_id == b.tenant_id && x.status == *expected) {
+            Some(e) => {
+                e.status = b.status.clone();
+                if b.picked_up_at.is_some() { e.picked_up_at = b.picked_up_at; }
+                if b.picked_up_by.is_some() { e.picked_up_by = b.picked_up_by.clone(); }
+                if b.pickup_notes.is_some() { e.pickup_notes = b.pickup_notes.clone(); }
+                if b.delivered_at.is_some() { e.delivered_at = b.delivered_at; }
+                if b.delivered_by.is_some() { e.delivered_by = b.delivered_by.clone(); }
+                if b.delivery_notes.is_some() { e.delivery_notes = b.delivery_notes.clone(); }
+                if b.pop_id.is_some() { e.pop_id = b.pop_id; }
+                if b.pod_id.is_some() { e.pod_id = b.pod_id; }
+                e.updated_at = b.updated_at;
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+    async fn fill_late_evidence(
+        &self, t: Uuid, id: Uuid, pop: Option<Uuid>, pod: Option<Uuid>, at: Option<chrono::DateTime<Utc>>,
+    ) -> anyhow::Result<bool> {
+        let mut all = self.bookings.lock().unwrap();
+        match all.iter_mut().find(|b| b.id == id && b.tenant_id == t) {
+            Some(b) => {
+                if b.pop_id.is_none() { b.pop_id = pop; }
+                if b.pod_id.is_none() { b.pod_id = pod; }
+                if b.delivered_at.is_none() { b.delivered_at = at; }
+                b.updated_at = Utc::now();
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
     async fn list_bookings_awaiting_hold_release(&self, limit: i64) -> anyhow::Result<Vec<MarketplaceBooking>> {
         Ok(page(self.bookings.lock().unwrap().iter()
             .filter(|b| matches!(b.status, BookingStatus::Rejected | BookingStatus::Cancelled)

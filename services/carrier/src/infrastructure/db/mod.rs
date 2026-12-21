@@ -912,6 +912,49 @@ impl MarketplaceRepository for PgMarketplaceRepository {
         Ok(r.rows_affected() == 1)
     }
 
+    async fn transition_lifecycle(
+        &self,
+        b: &MarketplaceBooking,
+        expected_status: &crate::domain::entities::BookingStatus,
+    ) -> anyhow::Result<bool> {
+        let r = sqlx::query(
+            "UPDATE carrier.marketplace_bookings SET \
+             status = $1, \
+             picked_up_at = COALESCE($2, picked_up_at), picked_up_by = COALESCE($3, picked_up_by), \
+             pickup_notes = COALESCE($4, pickup_notes), \
+             delivered_at = COALESCE($5, delivered_at), delivered_by = COALESCE($6, delivered_by), \
+             delivery_notes = COALESCE($7, delivery_notes), \
+             pop_id = COALESCE($8, pop_id), pod_id = COALESCE($9, pod_id), \
+             updated_at = $10 \
+             WHERE id = $11 AND tenant_id = $12 AND status = $13",
+        )
+        .bind(b.status.as_str()).bind(b.picked_up_at).bind(&b.picked_up_by).bind(&b.pickup_notes)
+        .bind(b.delivered_at).bind(&b.delivered_by).bind(&b.delivery_notes)
+        .bind(b.pop_id).bind(b.pod_id).bind(b.updated_at)
+        .bind(b.id).bind(b.tenant_id).bind(expected_status.as_str())
+        .execute(&self.pool).await?;
+        Ok(r.rows_affected() == 1)
+    }
+
+    async fn fill_late_evidence(
+        &self,
+        tenant_id: Uuid,
+        booking_id: Uuid,
+        pop_id: Option<Uuid>,
+        pod_id: Option<Uuid>,
+        delivered_at: Option<DateTime<Utc>>,
+    ) -> anyhow::Result<bool> {
+        let r = sqlx::query(
+            "UPDATE carrier.marketplace_bookings SET \
+             pop_id = COALESCE(pop_id, $3), pod_id = COALESCE(pod_id, $4), \
+             delivered_at = COALESCE(delivered_at, $5), updated_at = NOW() \
+             WHERE id = $1 AND tenant_id = $2",
+        )
+        .bind(booking_id).bind(tenant_id).bind(pop_id).bind(pod_id).bind(delivered_at)
+        .execute(&self.pool).await?;
+        Ok(r.rows_affected() == 1)
+    }
+
     async fn list_bookings_awaiting_hold_release(&self, limit: i64) -> anyhow::Result<Vec<MarketplaceBooking>> {
         let rows = sqlx::query_as::<_, MarketplaceBookingRow>(
             &format!(
