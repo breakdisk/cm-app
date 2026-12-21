@@ -40,7 +40,7 @@ use rdkafka::{
 use tokio::sync::watch;
 use uuid::Uuid;
 
-use crate::application::services::BookingPayments;
+use crate::application::services::{BookingPayments, MarketplaceService};
 use crate::domain::entities::BookingStatus;
 use crate::domain::repositories::MarketplaceRepository;
 
@@ -53,6 +53,7 @@ pub async fn start_booking_payment_consumer(
     group_id: &str,
     repo: Arc<dyn MarketplaceRepository>,
     payments: Option<Arc<dyn BookingPayments>>,
+    svc: Arc<MarketplaceService>,
     mut shutdown: watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
     let consumer: StreamConsumer = ClientConfig::new()
@@ -79,7 +80,7 @@ pub async fn start_booking_payment_consumer(
                         if let Some(payload) = msg.payload() {
                             match serde_json::from_slice::<serde_json::Value>(payload) {
                                 Ok(json) => {
-                                    if let Err(e) = handle(&topic, json, &repo, payments.as_ref()).await {
+                                    if let Err(e) = handle(&topic, json, &repo, payments.as_ref(), Some(&svc)).await {
                                         // The commit below is unconditional:
                                         // withholding it would block the
                                         // partition on a poison message and
@@ -110,6 +111,7 @@ pub async fn handle(
     json: serde_json::Value,
     repo: &Arc<dyn MarketplaceRepository>,
     payments: Option<&Arc<dyn BookingPayments>>,
+    svc: Option<&Arc<MarketplaceService>>,
 ) -> anyhow::Result<()> {
     match topic {
         topics::PAYMENT_INTENT_AUTHORIZED => {
@@ -119,7 +121,7 @@ pub async fn handle(
                 return Ok(());
             }
             handle_authorized(
-                evt.data.reference_id, evt.data.intent_id, repo, payments, &LATE_HOLD_VOID_BACKOFF,
+                evt.data.reference_id, evt.data.intent_id, repo, payments, svc, &LATE_HOLD_VOID_BACKOFF,
             ).await
         }
         topics::PAYMENT_INTENT_FAILED => {
@@ -128,7 +130,7 @@ pub async fn handle(
             if evt.data.purpose != MARKETPLACE_BOOKING_PURPOSE {
                 return Ok(());
             }
-            handle_failed(evt.data.reference_id, &evt.data.reason, repo).await
+            handle_failed(evt.data.reference_id, &evt.data.reason, repo, svc).await
         }
         _ => Ok(()),
     }
@@ -185,9 +187,10 @@ pub(crate) async fn handle_authorized(
     intent_id: Uuid,
     repo: &Arc<dyn MarketplaceRepository>,
     payments: Option<&Arc<dyn BookingPayments>>,
+    svc: Option<&Arc<MarketplaceService>>,
     void_backoff: &[std::time::Duration],
 ) -> anyhow::Result<()> {
-    match handle_authorized_inner(booking_id, intent_id, repo, payments, void_backoff).await {
+    match handle_authorized_inner(booking_id, intent_id, repo, payments, svc, void_backoff).await {
         Ok(()) => Ok(()),
         Err(e) => {
             tracing::error!(%booking_id, %intent_id, err = %format!("{e:#}"),
@@ -204,6 +207,7 @@ async fn handle_authorized_inner(
     intent_id: Uuid,
     repo: &Arc<dyn MarketplaceRepository>,
     payments: Option<&Arc<dyn BookingPayments>>,
+    svc: Option<&Arc<MarketplaceService>>,
     void_backoff: &[std::time::Duration],
 ) -> anyhow::Result<()> {
     // Compare-and-set with a short retry: a merchant cancel or a carrier
@@ -262,6 +266,11 @@ async fn handle_authorized_inner(
         if repo.transition_booking(&booking, &expected_status, expected_payment).await? {
             tracing::info!(%booking_id, %intent_id, carrier_id = %booking.carrier_id,
                 "booking funded — now offered to the carrier");
+            // An online booking is only an offer from this moment, so this is
+            // when the carrier is told (the Invoice path announces at create).
+            if let Some(svc) = svc {
+                svc.publish_requested(&booking).await;
+            }
             return Ok(());
         }
     }
@@ -279,10 +288,11 @@ async fn handle_authorized_inner(
 
 /// The hold never landed, or expired unused — cancel the booking. Nothing to
 /// void: there is no hold, which is exactly what "failed" means here.
-async fn handle_failed(
+pub(crate) async fn handle_failed(
     booking_id: Uuid,
     reason: &str,
     repo: &Arc<dyn MarketplaceRepository>,
+    svc: Option<&Arc<MarketplaceService>>,
 ) -> anyhow::Result<()> {
     let Some(mut booking) = repo.find_booking_by_id(booking_id).await? else {
         tracing::warn!(%booking_id, "payment.intent.failed for an unknown booking");
@@ -301,6 +311,12 @@ async fn handle_failed(
     // have left Pending — the carrier was never shown it.
     let _ = booking.expire();
     repo.save_booking(&booking).await?;
+
+    // The shipment was held for this booking at create time; free it so the
+    // merchant can book again and dispatch can serve it.
+    if let Some(svc) = svc {
+        svc.after_payment_failed(&mut booking).await;
+    }
 
     tracing::warn!(%booking_id, %reason, "booking payment failed — booking cancelled");
     Ok(())

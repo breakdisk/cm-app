@@ -93,6 +93,18 @@ pub async fn run() -> anyhow::Result<()> {
     // refuses `payment_method: "online"` with a clear business-rule error and
     // leaves the `invoice` path -- the only one that existed before -- exactly
     // as it was.
+    let marketplace_svc_inner = {
+        let mut m = marketplace_svc_inner
+            .with_carriers(Arc::clone(&carrier_repo) as Arc<dyn crate::domain::repositories::CarrierRepository>);
+        if cfg.services.dispatch_url.is_empty() {
+            tracing::warn!("SERVICES__DISPATCH_URL unset — marketplace booking fails closed (503)");
+        } else {
+            m = m.with_dispatch(Arc::new(
+                crate::infrastructure::dispatch_client::DispatchClient::new(cfg.services.dispatch_url.clone()),
+            ));
+        }
+        m
+    };
     let marketplace_svc = Arc::new(if cfg.services.payments_url.is_empty() {
         tracing::info!("SERVICES__PAYMENTS_URL unset — marketplace bookings are invoice-only");
         marketplace_svc_inner
@@ -176,6 +188,7 @@ pub async fn run() -> anyhow::Result<()> {
         let repo     = Arc::clone(&marketplace_repo)
             as Arc<dyn crate::domain::repositories::MarketplaceRepository>;
         let rx       = shutdown_rx.clone();
+        let svc_for_consumer = Arc::clone(&marketplace_svc);
         // The same provider client the service uses, so a hold that lands on an
         // already-cancelled booking can be voided. Unset leaves online booking
         // off entirely, so there is nothing to void.
@@ -190,7 +203,7 @@ pub async fn run() -> anyhow::Result<()> {
         tokio::spawn(async move {
             if let Err(e) =
                 crate::infrastructure::booking_payment_consumer::start_booking_payment_consumer(
-                    &brokers, &group_id, repo, payments, rx,
+                    &brokers, &group_id, repo, payments, svc_for_consumer, rx,
                 ).await
             {
                 tracing::error!("Booking-payment consumer exited with error: {e}");
@@ -217,6 +230,11 @@ pub async fn run() -> anyhow::Result<()> {
                             Ok(n) if n > 0 => tracing::info!(expired = n, "marketplace booking sweep"),
                             Ok(_) => {}
                             Err(e) => tracing::error!(err = %e, "marketplace booking sweep failed"),
+                        }
+                        match svc.sweep_hold_releases().await {
+                            Ok(n) if n > 0 => tracing::info!(released = n, "marketplace hold release sweep"),
+                            Ok(_) => {}
+                            Err(e) => tracing::error!(err = %e, "marketplace hold release sweep failed"),
                         }
                     }
                 }

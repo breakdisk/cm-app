@@ -667,7 +667,7 @@ async fn create_booking(
     // booking under a colleague's name.
     let PlacedBooking { booking, checkout_url } = state
         .marketplace_svc
-        .create_booking(claims.tenant_id, claims.user_id, cmd)
+        .create_booking(claims.tenant_id, claims.user_id, Some(claims.email.clone()), cmd)
         .await?;
 
     Ok::<_, AppError>((

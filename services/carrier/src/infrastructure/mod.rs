@@ -2,6 +2,7 @@ pub mod adapters;
 pub mod booking_payment_consumer;
 pub mod cache;
 pub mod db;
+pub mod dispatch_client;
 pub mod external;
 pub mod hub_carrier_consumer;
 pub mod messaging;

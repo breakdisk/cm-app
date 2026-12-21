@@ -42,6 +42,11 @@ pub struct ServicesConfig {
     #[serde(default)]
     pub payments_url: String,
 
+    /// `services/dispatch`, for holding a booked shipment. Empty = not
+    /// configured, and marketplace booking then fails closed (503).
+    #[serde(default)]
+    pub dispatch_url: String,
+
     /// The currency every booking hold is opened in.
     #[serde(default = "default_booking_currency")]
     pub booking_currency: String,

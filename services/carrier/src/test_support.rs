@@ -40,6 +40,43 @@ impl CarrierRepository for Carriers {
     }
 }
 
+/// Records every call and answers from a script; permissive by default.
+#[derive(Default)]
+pub struct FakeDispatch {
+    pub holds:        Mutex<Vec<(Uuid, Uuid, Uuid)>>,
+    pub releases:     Mutex<Vec<(Uuid, Uuid, Uuid)>>,
+    /// `Some(code)` -> `place_hold` is refused with that code.
+    pub refuse_hold:  Mutex<Option<String>>,
+    pub hold_down:    std::sync::atomic::AtomicBool,
+    /// Fail this many `release_hold` calls (as unavailable), then succeed.
+    pub release_fail_first: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait]
+impl crate::application::services::MarketplaceDispatch for FakeDispatch {
+    async fn place_hold(&self, t: Uuid, s: Uuid, b: Uuid) -> Result<(), crate::application::services::DispatchCallError> {
+        use crate::application::services::DispatchCallError as E;
+        if self.hold_down.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(E::Unavailable(anyhow::anyhow!("dispatch down")));
+        }
+        if let Some(code) = self.refuse_hold.lock().unwrap().clone() { return Err(E::Refused(code)); }
+        self.holds.lock().unwrap().push((t, s, b));
+        Ok(())
+    }
+    async fn release_hold(&self, t: Uuid, s: Uuid, b: Uuid) -> Result<(), crate::application::services::DispatchCallError> {
+        use std::sync::atomic::Ordering::SeqCst;
+        let left = self.release_fail_first.load(SeqCst);
+        if left > 0 {
+            self.release_fail_first.store(left - 1, SeqCst);
+            return Err(crate::application::services::DispatchCallError::Unavailable(anyhow::anyhow!("dispatch down")));
+        }
+        self.releases.lock().unwrap().push((t, s, b));
+        Ok(())
+    }
+    async fn validate_driver(&self, _t: Uuid, _s: Uuid, _b: Uuid, _c: Uuid, _d: Uuid) -> Result<(), crate::application::services::DispatchCallError> { Ok(()) }
+    async fn assign_driver(&self, _t: Uuid, _s: Uuid, _b: Uuid, _c: Uuid, _d: Uuid) -> Result<Uuid, crate::application::services::DispatchCallError> { Ok(Uuid::new_v4()) }
+}
+
 pub struct NoSla;
 
 #[async_trait]
@@ -210,7 +247,7 @@ pub fn app_state(
             Arc::new(CarrierPublisher::new(kafka.clone())),
             Arc::new(ExternalCarrierClient::new(None)),
         )),
-        marketplace_svc:  Arc::new(MarketplaceService::new(market, kafka)),
+        marketplace_svc:  Arc::new(MarketplaceService::new(market, kafka).with_dispatch(Arc::new(FakeDispatch::default()))),
         jwt:              Arc::new(JwtService::new(secret, 300, 600)),
         adapter_registry: Arc::new(adapters),
         storage:          None,

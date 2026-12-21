@@ -2,7 +2,7 @@ pub mod marketplace;
 
 pub use marketplace::{
     AuthorizedIntent, BookingError, BookingPayments, CreateBookingCommand, CreateListingCommand,
-    MarketplaceService, PlacedBooking, RecordPickupInput, UpdateListingPatch,
+    DispatchCallError, MarketplaceDispatch, MarketplaceService, PlacedBooking, RecordPickupInput, UpdateListingPatch,
 };
 
 use std::sync::Arc;
