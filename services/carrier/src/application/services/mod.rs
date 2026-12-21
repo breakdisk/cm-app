@@ -1,7 +1,7 @@
 pub mod marketplace;
 
 pub use marketplace::{
-    AuthorizedIntent, BookingError, BookingPayments, CreateBookingCommand, CreateListingCommand,
+    AcceptBookingInput, AcceptedBooking, AssignedDispatch, AuthorizedIntent, BookingError, BookingPayments, CreateBookingCommand, CreateListingCommand,
     DispatchCallError, MarketplaceDispatch, MarketplaceService, PlacedBooking, RecordPickupInput, UpdateListingPatch,
 };
 

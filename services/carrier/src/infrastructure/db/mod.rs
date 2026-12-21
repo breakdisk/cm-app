@@ -880,6 +880,38 @@ impl MarketplaceRepository for PgMarketplaceRepository {
         Ok(r.rows_affected() == 1)
     }
 
+    async fn record_dispatch_outcome(
+        &self,
+        tenant_id: Uuid,
+        booking_id: Uuid,
+        expected_driver_id: Uuid,
+        actual_driver_id: Uuid,
+        assignment_id: Option<Uuid>,
+        dispatched_at: Option<DateTime<Utc>>,
+        dispatch_error: Option<String>,
+    ) -> anyhow::Result<bool> {
+        let r = sqlx::query(
+            "UPDATE carrier.marketplace_bookings SET \
+                driver_id = $4, \
+                dispatch_assignment_id = COALESCE($5, dispatch_assignment_id), \
+                dispatched_at = COALESCE($6, dispatched_at), \
+                dispatch_error = $7, updated_at = NOW() \
+             WHERE id = $1 AND tenant_id = $2 AND driver_id = $3 AND dispatched_at IS NULL",
+        )
+        .bind(booking_id).bind(tenant_id).bind(expected_driver_id).bind(actual_driver_id)
+        .bind(assignment_id).bind(dispatched_at).bind(dispatch_error)
+        .execute(&self.pool).await?;
+        Ok(r.rows_affected() == 1)
+    }
+
+    async fn set_booking_driver(&self, tenant_id: Uuid, booking_id: Uuid, driver_id: Option<Uuid>) -> anyhow::Result<bool> {
+        let r = sqlx::query(
+            "UPDATE carrier.marketplace_bookings SET driver_id = $3, dispatch_error = NULL, updated_at = NOW() \
+             WHERE id = $1 AND tenant_id = $2 AND status = 'accepted' AND dispatched_at IS NULL",
+        ).bind(booking_id).bind(tenant_id).bind(driver_id).execute(&self.pool).await?;
+        Ok(r.rows_affected() == 1)
+    }
+
     async fn list_bookings_awaiting_hold_release(&self, limit: i64) -> anyhow::Result<Vec<MarketplaceBooking>> {
         let rows = sqlx::query_as::<_, MarketplaceBookingRow>(
             &format!(

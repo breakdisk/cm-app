@@ -10,7 +10,7 @@ use serde::Deserialize;
 use serde_json::json;
 use uuid::Uuid;
 
-use crate::application::services::{DispatchCallError, MarketplaceDispatch};
+use crate::application::services::{AssignedDispatch, DispatchCallError, MarketplaceDispatch};
 
 pub struct DispatchClient {
     base_url: String,
@@ -80,9 +80,9 @@ impl MarketplaceDispatch for DispatchClient {
 
     async fn assign_driver(
         &self, tenant_id: Uuid, shipment_id: Uuid, booking_id: Uuid, carrier_id: Uuid, driver_id: Uuid,
-    ) -> Result<Uuid, DispatchCallError> {
+    ) -> Result<AssignedDispatch, DispatchCallError> {
         #[derive(Deserialize)]
-        struct Data { assignment_id: Uuid }
+        struct Data { assignment_id: Uuid, driver_id: Uuid }
         #[derive(Deserialize)]
         struct Env { data: Data }
         let v = self.post("assignments", json!({
@@ -90,7 +90,7 @@ impl MarketplaceDispatch for DispatchClient {
             "carrier_id": carrier_id, "driver_id": driver_id,
         })).await?;
         serde_json::from_value::<Env>(v)
-            .map(|e| e.data.assignment_id)
+            .map(|e| AssignedDispatch { assignment_id: e.data.assignment_id, driver_id: e.data.driver_id })
             .map_err(|e| DispatchCallError::Unavailable(e.into()))
     }
 }
@@ -107,5 +107,18 @@ mod tests {
         );
         assert_eq!(parse_error_code("not json"), None);
         assert_eq!(parse_error_code(r#"{"error":{"message":"x"}}"#), None);
+    }
+
+    #[test]
+    fn assign_body_carries_the_driver_actually_assigned() {
+        #[derive(serde::Deserialize)]
+        struct Data { assignment_id: uuid::Uuid, driver_id: uuid::Uuid }
+        #[derive(serde::Deserialize)]
+        struct Env { data: Data }
+        let a = uuid::Uuid::new_v4();
+        let d = uuid::Uuid::new_v4();
+        let body = format!(r#"{{"data":{{"assignment_id":"{a}","driver_id":"{d}"}}}}"#);
+        let e: Env = serde_json::from_str(&body).unwrap();
+        assert_eq!((e.data.assignment_id, e.data.driver_id), (a, d));
     }
 }

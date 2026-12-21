@@ -236,6 +236,11 @@ pub async fn run() -> anyhow::Result<()> {
                             Ok(_) => {}
                             Err(e) => tracing::error!(err = %e, "marketplace hold release sweep failed"),
                         }
+                        match svc.sweep_pending_dispatch().await {
+                            Ok(n) if n > 0 => tracing::info!(dispatched = n, "marketplace dispatch sweep"),
+                            Ok(_) => {}
+                            Err(e) => tracing::error!(err = %e, "marketplace dispatch sweep failed"),
+                        }
                     }
                 }
             }

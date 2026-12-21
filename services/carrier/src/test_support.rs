@@ -40,6 +40,9 @@ impl CarrierRepository for Carriers {
     }
 }
 
+/// `(tenant, shipment, booking, carrier, driver)`.
+pub type DispatchCall = (Uuid, Uuid, Uuid, Uuid, Uuid);
+
 /// Records every call and answers from a script; permissive by default.
 #[derive(Default)]
 pub struct FakeDispatch {
@@ -50,6 +53,17 @@ pub struct FakeDispatch {
     pub hold_down:    std::sync::atomic::AtomicBool,
     /// Fail this many `release_hold` calls (as unavailable), then succeed.
     pub release_fail_first: std::sync::atomic::AtomicUsize,
+    /// `(tenant, shipment, booking, carrier, driver)` of every validate / assign call.
+    pub validates:    Mutex<Vec<DispatchCall>>,
+    pub assigns:      Mutex<Vec<DispatchCall>>,
+    /// `Some(code)` -> validate / assign is refused with that code.
+    pub refuse_validate: Mutex<Option<String>>,
+    pub refuse_assign:   Mutex<Option<String>>,
+    pub validate_down:   std::sync::atomic::AtomicBool,
+    pub assign_down:     std::sync::atomic::AtomicBool,
+    /// `Some(d)` -> assign answers that the assignment is on driver `d`
+    /// (dispatch's idempotent repeat for a booking it already assigned).
+    pub assign_reports_driver: Mutex<Option<Uuid>>,
 }
 
 #[async_trait]
@@ -73,8 +87,25 @@ impl crate::application::services::MarketplaceDispatch for FakeDispatch {
         self.releases.lock().unwrap().push((t, s, b));
         Ok(())
     }
-    async fn validate_driver(&self, _t: Uuid, _s: Uuid, _b: Uuid, _c: Uuid, _d: Uuid) -> Result<(), crate::application::services::DispatchCallError> { Ok(()) }
-    async fn assign_driver(&self, _t: Uuid, _s: Uuid, _b: Uuid, _c: Uuid, _d: Uuid) -> Result<Uuid, crate::application::services::DispatchCallError> { Ok(Uuid::new_v4()) }
+    async fn validate_driver(&self, t: Uuid, s: Uuid, b: Uuid, c: Uuid, d: Uuid) -> Result<(), crate::application::services::DispatchCallError> {
+        use crate::application::services::DispatchCallError as E;
+        self.validates.lock().unwrap().push((t, s, b, c, d));
+        if self.validate_down.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(E::Unavailable(anyhow::anyhow!("dispatch down")));
+        }
+        if let Some(code) = self.refuse_validate.lock().unwrap().clone() { return Err(E::Refused(code)); }
+        Ok(())
+    }
+    async fn assign_driver(&self, t: Uuid, s: Uuid, b: Uuid, c: Uuid, d: Uuid) -> Result<crate::application::services::AssignedDispatch, crate::application::services::DispatchCallError> {
+        use crate::application::services::DispatchCallError as E;
+        self.assigns.lock().unwrap().push((t, s, b, c, d));
+        if self.assign_down.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(E::Unavailable(anyhow::anyhow!("dispatch down")));
+        }
+        if let Some(code) = self.refuse_assign.lock().unwrap().clone() { return Err(E::Refused(code)); }
+        let driver_id = self.assign_reports_driver.lock().unwrap().unwrap_or(d);
+        Ok(crate::application::services::AssignedDispatch { assignment_id: Uuid::new_v4(), driver_id })
+    }
 }
 
 pub struct NoSla;
@@ -156,6 +187,34 @@ impl MarketplaceRepository for Market {
         let mut all = self.bookings.lock().unwrap();
         match all.iter_mut().find(|b| b.id == id && b.tenant_id == t && b.hold_released_at.is_none()) {
             Some(b) => { b.hold_released_at = Some(at); Ok(true) }
+            None => Ok(false),
+        }
+    }
+    async fn record_dispatch_outcome(
+        &self, t: Uuid, id: Uuid, expected: Uuid, actual: Uuid,
+        assignment: Option<Uuid>, at: Option<chrono::DateTime<Utc>>, err: Option<String>,
+    ) -> anyhow::Result<bool> {
+        let mut all = self.bookings.lock().unwrap();
+        match all.iter_mut().find(|b| b.id == id && b.tenant_id == t
+            && b.driver_id == Some(expected) && b.dispatched_at.is_none())
+        {
+            Some(b) => {
+                b.driver_id = Some(actual);
+                if assignment.is_some() { b.dispatch_assignment_id = assignment; }
+                if at.is_some() { b.dispatched_at = at; }
+                b.dispatch_error = err;
+                b.updated_at = Utc::now();
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+    async fn set_booking_driver(&self, t: Uuid, id: Uuid, driver: Option<Uuid>) -> anyhow::Result<bool> {
+        let mut all = self.bookings.lock().unwrap();
+        match all.iter_mut().find(|b| b.id == id && b.tenant_id == t
+            && b.status == BookingStatus::Accepted && b.dispatched_at.is_none())
+        {
+            Some(b) => { b.driver_id = driver; b.dispatch_error = None; b.updated_at = Utc::now(); Ok(true) }
             None => Ok(false),
         }
     }

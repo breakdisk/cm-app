@@ -53,6 +53,15 @@ impl MarketplaceRefusal {
     }
 }
 
+/// What a marketplace assign produced: the assignment and the driver actually
+/// on it. The driver can differ from the one in the request on an idempotent
+/// repeat, and the caller must record the one dispatch really used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MarketplaceAssignment {
+    pub assignment_id: Uuid,
+    pub driver_id:     Uuid,
+}
+
 /// A marketplace validate/assign either refuses with a reason code or fails.
 #[derive(Debug)]
 pub enum MarketplaceAssignError {
@@ -749,7 +758,7 @@ impl DriverAssignmentService {
         &self,
         tenant_id: TenantId,
         req: &MarketplaceDispatchRequest,
-    ) -> Result<Uuid, MarketplaceAssignError> {
+    ) -> Result<MarketplaceAssignment, MarketplaceAssignError> {
         let internal = |e: anyhow::Error| MarketplaceAssignError::Other(AppError::Internal(e));
         let retry = || MarketplaceAssignError::Other(AppError::ServiceUnavailable(
             "marketplace assignment for this booking is in flight — retry".into(),
@@ -758,8 +767,8 @@ impl DriverAssignmentService {
         // The assignment this booking already has, once it truly exists. The
         // claim commits before route/assignment/events, so an id on the row
         // alone is not proof; a half-done assign is "in flight", not done.
-        if let Some(id) = self.finished_marketplace_assignment(&tenant_id, req).await.map_err(internal)? {
-            return Ok(id);
+        if let Some(done) = self.finished_marketplace_assignment(&tenant_id, req).await.map_err(internal)? {
+            return Ok(done);
         }
         if self.marketplace_claimed(&tenant_id, req).await.map_err(internal)? {
             return Err(retry());
@@ -773,8 +782,8 @@ impl DriverAssignmentService {
                 MarketplaceAssignError::Refused(MarketplaceRefusal::HoldMissing)
                     | MarketplaceAssignError::Refused(MarketplaceRefusal::DriverBusy)
             ) {
-                if let Some(id) = self.finished_marketplace_assignment(&tenant_id, req).await.map_err(internal)? {
-                    return Ok(id);
+                if let Some(done) = self.finished_marketplace_assignment(&tenant_id, req).await.map_err(internal)? {
+                    return Ok(done);
                 }
                 if self.marketplace_claimed(&tenant_id, req).await.map_err(internal)? {
                     return Err(retry());
@@ -796,12 +805,15 @@ impl DriverAssignmentService {
             ClaimMode::Marketplace { booking_id: req.booking_id },
         ).await;
         match result {
-            Ok(assignment) => Ok(assignment.id),
+            Ok(assignment) => Ok(MarketplaceAssignment {
+                assignment_id: assignment.id,
+                driver_id:     assignment.driver_id.inner(),
+            }),
             Err(e) => {
                 // Lost the claim or the busy guard to a concurrent assign for
                 // this same booking: hand back the winner's id, or say retry.
-                if let Some(id) = self.finished_marketplace_assignment(&tenant_id, req).await.map_err(internal)? {
-                    return Ok(id);
+                if let Some(done) = self.finished_marketplace_assignment(&tenant_id, req).await.map_err(internal)? {
+                    return Ok(done);
                 }
                 match e {
                     AppError::BusinessRule(_) => Err(retry()),
@@ -816,14 +828,17 @@ impl DriverAssignmentService {
         &self,
         tenant_id: &TenantId,
         req: &MarketplaceDispatchRequest,
-    ) -> anyhow::Result<Option<Uuid>> {
+    ) -> anyhow::Result<Option<MarketplaceAssignment>> {
         let Some(id) = self.queue_repo
             .marketplace_assignment_id(tenant_id.inner(), req.shipment_id, req.booking_id)
             .await?
         else {
             return Ok(None);
         };
-        Ok(self.assignment_repo.find_by_id(id).await?.map(|a| a.id))
+        Ok(self.assignment_repo.find_by_id(id).await?.map(|a| MarketplaceAssignment {
+            assignment_id: a.id,
+            driver_id:     a.driver_id.inner(),
+        }))
     }
 
     /// True while the row is dispatched for this booking (claim won, so an

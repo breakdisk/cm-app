@@ -140,6 +140,28 @@ pub trait MarketplaceRepository: Send + Sync {
     /// other columns, so it cannot clobber a concurrent compare-and-set write.
     /// Returns whether a row was updated.
     async fn mark_hold_released(&self, tenant_id: Uuid, booking_id: Uuid, at: DateTime<Utc>) -> anyhow::Result<bool>;
+    /// Narrow write after the dispatch network call. Only touches the dispatch
+    /// columns (and `driver_id`, to the driver dispatch actually assigned), and
+    /// only while the booking still has `expected_driver_id` and has not been
+    /// dispatched, so it can never clobber a concurrent change of driver or any
+    /// other compare-and-set write. `dispatch_error` is always written (NULL
+    /// clears it); the other dispatch fields keep their value when `None`.
+    /// Returns whether a row was updated.
+    #[allow(clippy::too_many_arguments)]
+    async fn record_dispatch_outcome(
+        &self,
+        tenant_id: Uuid,
+        booking_id: Uuid,
+        expected_driver_id: Uuid,
+        actual_driver_id: Uuid,
+        assignment_id: Option<Uuid>,
+        dispatched_at: Option<DateTime<Utc>>,
+        dispatch_error: Option<String>,
+    ) -> anyhow::Result<bool>;
+    /// Narrow compare-and-set for a change of driver: only an `accepted`,
+    /// not-yet-dispatched booking. Clears `dispatch_error`. Returns whether a
+    /// row was updated.
+    async fn set_booking_driver(&self, tenant_id: Uuid, booking_id: Uuid, driver_id: Option<Uuid>) -> anyhow::Result<bool>;
     async fn find_booking_by_id(&self, id: Uuid) -> anyhow::Result<Option<MarketplaceBooking>>;
     async fn list_bookings_by_carrier(
         &self,

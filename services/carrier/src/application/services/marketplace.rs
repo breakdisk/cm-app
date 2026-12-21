@@ -34,6 +34,15 @@ impl std::fmt::Display for DispatchCallError {
     }
 }
 
+/// What dispatch says it assigned. `driver_id` is the driver actually on the
+/// assignment, which differs from the one asked for when dispatch's idempotent
+/// assign returned an assignment made earlier for another driver.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AssignedDispatch {
+    pub assignment_id: Uuid,
+    pub driver_id:     Uuid,
+}
+
 /// The shipment side of a marketplace booking. Dispatch owns the shipment; the
 /// carrier asks it to hold, validate and assign.
 #[async_trait::async_trait]
@@ -41,7 +50,7 @@ pub trait MarketplaceDispatch: Send + Sync {
     async fn place_hold(&self, tenant_id: Uuid, shipment_id: Uuid, booking_id: Uuid) -> Result<(), DispatchCallError>;
     async fn release_hold(&self, tenant_id: Uuid, shipment_id: Uuid, booking_id: Uuid) -> Result<(), DispatchCallError>;
     async fn validate_driver(&self, tenant_id: Uuid, shipment_id: Uuid, booking_id: Uuid, carrier_id: Uuid, driver_id: Uuid) -> Result<(), DispatchCallError>;
-    async fn assign_driver(&self, tenant_id: Uuid, shipment_id: Uuid, booking_id: Uuid, carrier_id: Uuid, driver_id: Uuid) -> Result<Uuid, DispatchCallError>;
+    async fn assign_driver(&self, tenant_id: Uuid, shipment_id: Uuid, booking_id: Uuid, carrier_id: Uuid, driver_id: Uuid) -> Result<AssignedDispatch, DispatchCallError>;
 }
 
 /// A hold opened at `services/payments`, and where to send the merchant to
@@ -267,6 +276,29 @@ pub struct RecordPickupInput {
     pub picked_up_by:  Option<String>,
     pub pickup_notes:  Option<String>,
 }
+
+/// Body of `POST .../accept`. No driver means the carrier completes the job
+/// from the portal ("outside driver").
+#[derive(Debug, Default, Clone, Deserialize)]
+pub struct AcceptBookingInput {
+    #[serde(default)]
+    pub driver_id: Option<Uuid>,
+}
+
+/// The booking after an accept / change of driver. `dispatch_pending` is true
+/// while the assignment is still being retried because dispatch was unreachable.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct AcceptedBooking {
+    #[serde(flatten)]
+    pub booking: MarketplaceBooking,
+    pub dispatch_pending: bool,
+}
+
+/// A booking accepted but not dispatched for this long is flagged
+/// `DISPATCH_UNAVAILABLE` (and keeps being retried).
+const DISPATCH_UNAVAILABLE_AFTER_MINS: i64 = 30;
+/// Bookings handled per sweeper tick.
+const DISPATCH_SWEEP_BATCH: i64 = 50;
 
 // ── Service ───────────────────────────────────────────────────────────────────
 
@@ -906,7 +938,8 @@ impl MarketplaceService {
         &self,
         booking_id: Uuid,
         carrier_id: Uuid,
-    ) -> AppResult<MarketplaceBooking> {
+        input: AcceptBookingInput,
+    ) -> AppResult<AcceptedBooking> {
         let mut booking = self.load_owned_booking(booking_id, carrier_id).await?;
 
         // A carrier must not be able to see, let alone accept, an online
@@ -920,7 +953,14 @@ impl MarketplaceService {
 
         let expected_status  = booking.status.clone();
         let expected_payment = booking.payment_status;
-        booking.accept(None).map_err(|e| AppError::BusinessRule(e.to_string()))?;
+        booking.accept(input.driver_id).map_err(|e| AppError::BusinessRule(e.to_string()))?;
+
+        // Validate BEFORE taking the merchant's money: a driver dispatch will
+        // refuse must not cost a capture. If dispatch cannot answer we refuse
+        // rather than accept blind.
+        if let Some(driver_id) = input.driver_id {
+            self.validate_driver_for(&booking, driver_id).await?;
+        }
 
         // Capture BEFORE persisting the acceptance, mirroring the
         // credit-before-advance rule OmniDeliv's courier consumer uses: if the
@@ -947,14 +987,176 @@ impl MarketplaceService {
             return Err(AppError::BusinessRule(CONFLICT_MESSAGE.into()));
         }
 
+        let dispatch_pending = self.dispatch_booking(&mut booking).await;
+
         let payload = logisticos_events::payloads::MarketplaceBookingAccepted {
             booking:     booking_ref(&booking, self.carrier_email(booking.carrier_id).await),
-            driver_id:   None,
+            driver_id:   booking.driver_id,
             accepted_at: Utc::now().to_rfc3339(),
         };
         self.emit(topics::MARKETPLACE_BOOKING_ACCEPTED, "marketplace.booking.accepted", booking.tenant_id, payload).await;
 
-        Ok(booking)
+        Ok(AcceptedBooking { booking, dispatch_pending })
+    }
+
+    /// Switch an accepted, not-yet-dispatched booking to another of the
+    /// carrier's drivers, or to `None` (the carrier completes it by hand).
+    pub async fn change_driver(
+        &self,
+        booking_id: Uuid,
+        carrier_id: Uuid,
+        driver_id: Option<Uuid>,
+    ) -> AppResult<AcceptedBooking> {
+        let mut booking = self.load_owned_booking(booking_id, carrier_id).await?;
+        booking.change_driver(driver_id).map_err(|e| AppError::BusinessRule(e.to_string()))?;
+
+        if let Some(driver_id) = driver_id {
+            self.validate_driver_for(&booking, driver_id).await?;
+        }
+
+        // Narrow CAS: only an accepted booking dispatch has not taken yet.
+        if !self
+            .repo
+            .set_booking_driver(booking.tenant_id, booking.id, driver_id)
+            .await
+            .map_err(AppError::internal)?
+        {
+            return Err(AppError::BusinessRule(CONFLICT_MESSAGE.into()));
+        }
+
+        let dispatch_pending = self.dispatch_booking(&mut booking).await;
+        Ok(AcceptedBooking { booking, dispatch_pending })
+    }
+
+    /// Asks dispatch whether `driver_id` can take this booking's held shipment.
+    /// A refusal is a 422 carrying dispatch's code; dispatch being unreachable
+    /// (or unconfigured) is a 503 -- never "accept blind".
+    async fn validate_driver_for(&self, booking: &MarketplaceBooking, driver_id: Uuid) -> AppResult<()> {
+        let dispatch = self.dispatch.as_ref().ok_or_else(|| {
+            AppError::ServiceUnavailable("dispatch is not configured; cannot assign a driver".into())
+        })?;
+        match dispatch
+            .validate_driver(booking.tenant_id, booking.shipment_id, booking.id, booking.carrier_id, driver_id)
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(DispatchCallError::Refused(code)) => Err(AppError::Validation(code)),
+            Err(DispatchCallError::Unavailable(e)) => {
+                tracing::error!(booking_id = %booking.id, err = %e, "dispatch validate unavailable");
+                Err(AppError::ServiceUnavailable("dispatch is unavailable; try again shortly".into()))
+            }
+        }
+    }
+
+    /// Hands the booking to dispatch under its current driver and records the
+    /// answer, in `booking` and in the database. Returns `dispatch_pending`:
+    /// true when dispatch could not be reached and the sweeper will retry.
+    /// Never fails -- the booking is already accepted and money already taken.
+    async fn dispatch_booking(&self, booking: &mut MarketplaceBooking) -> bool {
+        let (Some(driver_id), Some(dispatch)) = (booking.driver_id, self.dispatch.as_ref()) else {
+            return false;
+        };
+        let result = dispatch
+            .assign_driver(booking.tenant_id, booking.shipment_id, booking.id, booking.carrier_id, driver_id)
+            .await;
+        match result {
+            Ok(assigned) => {
+                if assigned.driver_id != driver_id {
+                    tracing::warn!(booking_id = %booking.id, asked = %driver_id, actual = %assigned.driver_id,
+                        "dispatch had already assigned this booking to a different driver; recording that one");
+                }
+                let at = Utc::now();
+                self.record_outcome(booking, driver_id, assigned.driver_id, Some(assigned.assignment_id), Some(at), None).await;
+                false
+            }
+            Err(DispatchCallError::Refused(code)) => {
+                tracing::warn!(booking_id = %booking.id, %code, "dispatch refused the assignment");
+                self.record_outcome(booking, driver_id, driver_id, None, None, Some(code)).await;
+                false
+            }
+            Err(DispatchCallError::Unavailable(e)) => {
+                tracing::warn!(booking_id = %booking.id, err = %e, "dispatch assign unavailable; the sweeper will retry");
+                true
+            }
+        }
+    }
+
+    /// Persists a dispatch outcome with the narrow write and mirrors it onto
+    /// `booking` when it applied. A lost write (the driver changed or the
+    /// booking was dispatched meanwhile) leaves `booking` untouched.
+    async fn record_outcome(
+        &self,
+        booking: &mut MarketplaceBooking,
+        expected_driver: Uuid,
+        actual_driver: Uuid,
+        assignment_id: Option<Uuid>,
+        dispatched_at: Option<DateTime<Utc>>,
+        dispatch_error: Option<String>,
+    ) {
+        match self
+            .repo
+            .record_dispatch_outcome(
+                booking.tenant_id, booking.id, expected_driver, actual_driver,
+                assignment_id, dispatched_at, dispatch_error.clone(),
+            )
+            .await
+        {
+            Ok(true) => {
+                booking.driver_id = Some(actual_driver);
+                if assignment_id.is_some() { booking.dispatch_assignment_id = assignment_id; }
+                if dispatched_at.is_some() { booking.dispatched_at = dispatched_at; }
+                booking.dispatch_error = dispatch_error;
+            }
+            Ok(false) => tracing::warn!(booking_id = %booking.id,
+                "dispatch outcome not recorded: the booking changed driver or was already dispatched"),
+            Err(e) => tracing::error!(booking_id = %booking.id, err = %e,
+                "dispatch outcome not recorded; the sweeper will converge it"),
+        }
+    }
+
+    /// Retries the dispatch of accepted bookings whose assign never landed.
+    /// Unreachable dispatch keeps retrying (flagged `DISPATCH_UNAVAILABLE` once
+    /// the booking has waited 30 minutes -- measured from `updated_at`, which
+    /// the accept stamped and no failed retry touches); a refusal stores its
+    /// code and stops. Returns how many bookings were dispatched this tick.
+    pub async fn sweep_pending_dispatch(&self) -> anyhow::Result<usize> {
+        let Some(dispatch) = self.dispatch.as_ref() else { return Ok(0) };
+        let mut dispatched = 0;
+        for mut booking in self.repo.list_bookings_awaiting_dispatch(DISPATCH_SWEEP_BATCH).await? {
+            let Some(driver_id) = booking.driver_id else { continue };
+            let result = dispatch
+                .assign_driver(booking.tenant_id, booking.shipment_id, booking.id, booking.carrier_id, driver_id)
+                .await;
+            match result {
+                Ok(assigned) => {
+                    if assigned.driver_id != driver_id {
+                        tracing::warn!(booking_id = %booking.id, asked = %driver_id, actual = %assigned.driver_id,
+                            "dispatch had already assigned this booking to a different driver; recording that one");
+                    }
+                    self.record_outcome(
+                        &mut booking, driver_id, assigned.driver_id,
+                        Some(assigned.assignment_id), Some(Utc::now()), None,
+                    ).await;
+                    if booking.dispatched_at.is_some() { dispatched += 1; }
+                }
+                Err(DispatchCallError::Refused(code)) => {
+                    tracing::warn!(booking_id = %booking.id, %code, "dispatch refused the assignment");
+                    self.record_outcome(&mut booking, driver_id, driver_id, None, None, Some(code)).await;
+                }
+                Err(DispatchCallError::Unavailable(e)) => {
+                    tracing::warn!(booking_id = %booking.id, err = %e, "dispatch assign still unavailable");
+                    let waited = Utc::now() - booking.updated_at;
+                    if booking.dispatch_error.is_none()
+                        && waited >= chrono::Duration::minutes(DISPATCH_UNAVAILABLE_AFTER_MINS)
+                    {
+                        self.record_outcome(
+                            &mut booking, driver_id, driver_id, None, None, Some("DISPATCH_UNAVAILABLE".into()),
+                        ).await;
+                    }
+                }
+            }
+        }
+        Ok(dispatched)
     }
 
     pub async fn reject_booking(
@@ -1228,6 +1430,34 @@ mod booking_tests {
         let mut all = self.bookings.lock().unwrap();
         match all.iter_mut().find(|b| b.id == id && b.tenant_id == t && b.hold_released_at.is_none()) {
             Some(b) => { b.hold_released_at = Some(at); Ok(true) }
+            None => Ok(false),
+        }
+    }
+    async fn record_dispatch_outcome(
+        &self, t: Uuid, id: Uuid, expected: Uuid, actual: Uuid,
+        assignment: Option<Uuid>, at: Option<DateTime<Utc>>, err: Option<String>,
+    ) -> anyhow::Result<bool> {
+        let mut all = self.bookings.lock().unwrap();
+        match all.iter_mut().find(|b| b.id == id && b.tenant_id == t
+            && b.driver_id == Some(expected) && b.dispatched_at.is_none())
+        {
+            Some(b) => {
+                b.driver_id = Some(actual);
+                if assignment.is_some() { b.dispatch_assignment_id = assignment; }
+                if at.is_some() { b.dispatched_at = at; }
+                b.dispatch_error = err;
+                b.updated_at = Utc::now();
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+    async fn set_booking_driver(&self, t: Uuid, id: Uuid, driver: Option<Uuid>) -> anyhow::Result<bool> {
+        let mut all = self.bookings.lock().unwrap();
+        match all.iter_mut().find(|b| b.id == id && b.tenant_id == t
+            && b.status == BookingStatus::Accepted && b.dispatched_at.is_none())
+        {
+            Some(b) => { b.driver_id = driver; b.dispatch_error = None; b.updated_at = Utc::now(); Ok(true) }
             None => Ok(false),
         }
     }
@@ -1758,12 +1988,309 @@ mod booking_tests {
         (repo, svc, b)
     }
 
+    // ── Accept with a driver / change driver / dispatch sweeper ───────────
+
+    /// A funded online booking (so capture is observable) with a scriptable dispatch.
+    async fn funded_with_dispatch() -> (Arc<FakeRepo>, MarketplaceService, Arc<FakePayments>, Arc<FakeDispatch>, MarketplaceBooking) {
+        let tenant = Uuid::new_v4();
+        let l = listing(tenant);
+        let repo = FakeRepo::with_listing(l.clone());
+        let pay = Arc::new(FakePayments::default());
+        let d = Arc::new(FakeDispatch::default());
+        let svc = service_d(repo.clone(), Some(pay.clone()), Some(d.clone()));
+        let placed = svc
+            .create_booking(tenant, Uuid::new_v4(), None, cmd(l.id, BookingPaymentMethod::Online))
+            .await
+            .unwrap();
+        let mut b = repo.booking(placed.booking.id);
+        b.payment_authorized(b.payment_intent_id.unwrap()).unwrap();
+        repo.save_booking(&b).await.unwrap();
+        (repo, svc, pay, d, b)
+    }
+
+    fn with_driver(d: Uuid) -> AcceptBookingInput { AcceptBookingInput { driver_id: Some(d) } }
+
+    #[tokio::test]
+    async fn accept_with_driver_validates_before_capturing() {
+        let (repo, svc, pay, d, b) = funded_with_dispatch().await;
+        *d.refuse_validate.lock().unwrap() = Some("DRIVER_NOT_CARRIERS".into());
+
+        let err = svc.accept_booking(b.id, b.carrier_id, with_driver(Uuid::new_v4())).await.unwrap_err();
+
+        match &err {
+            AppError::Validation(code) => assert_eq!(code, "DRIVER_NOT_CARRIERS"),
+            other => panic!("expected Validation, got {other:?}"),
+        }
+        assert!(pay.captures.lock().unwrap().is_empty(), "no money taken for a refused driver");
+        assert!(d.assigns.lock().unwrap().is_empty());
+        assert_eq!(repo.booking(b.id).status, BookingStatus::Pending);
+    }
+
+    #[tokio::test]
+    async fn accept_with_driver_refuses_503_when_validate_is_unavailable() {
+        let (repo, svc, pay, d, b) = funded_with_dispatch().await;
+        d.validate_down.store(true, std::sync::atomic::Ordering::SeqCst);
+
+        let err = svc.accept_booking(b.id, b.carrier_id, with_driver(Uuid::new_v4())).await.unwrap_err();
+
+        assert!(matches!(err, AppError::ServiceUnavailable(_)), "{err:?}");
+        assert!(pay.captures.lock().unwrap().is_empty());
+        assert_eq!(repo.booking(b.id).status, BookingStatus::Pending);
+    }
+
+    #[tokio::test]
+    async fn accept_with_driver_assigns_and_records_it() {
+        let (repo, svc, pay, d, b) = funded_with_dispatch().await;
+        let driver = Uuid::new_v4();
+
+        let out = svc.accept_booking(b.id, b.carrier_id, with_driver(driver)).await.unwrap();
+
+        assert!(!out.dispatch_pending);
+        assert_eq!(pay.captures.lock().unwrap().len(), 1);
+        let saved = repo.booking(b.id);
+        assert_eq!(saved.status, BookingStatus::Accepted);
+        assert_eq!(saved.driver_id, Some(driver));
+        assert!(saved.dispatch_assignment_id.is_some());
+        assert!(saved.dispatched_at.is_some());
+        assert!(saved.dispatch_error.is_none());
+        assert_eq!(out.booking.dispatch_assignment_id, saved.dispatch_assignment_id);
+        assert_eq!(
+            d.assigns.lock().unwrap().as_slice(),
+            &[(b.tenant_id, b.shipment_id, b.id, b.carrier_id, driver)]
+        );
+        let accepted = published(&svc, topics::MARKETPLACE_BOOKING_ACCEPTED);
+        assert_eq!(accepted[0]["driver_id"], serde_json::json!(driver.to_string()));
+    }
+
+    #[tokio::test]
+    async fn accept_succeeds_when_assign_is_unavailable() {
+        let (repo, svc, _pay, d, b) = funded_with_dispatch().await;
+        d.assign_down.store(true, std::sync::atomic::Ordering::SeqCst);
+        let driver = Uuid::new_v4();
+
+        let out = svc.accept_booking(b.id, b.carrier_id, with_driver(driver)).await.unwrap();
+
+        assert!(out.dispatch_pending);
+        let saved = repo.booking(b.id);
+        assert_eq!(saved.status, BookingStatus::Accepted);
+        assert_eq!(saved.driver_id, Some(driver));
+        assert!(saved.dispatched_at.is_none());
+        assert!(saved.dispatch_error.is_none(), "still retrying, nothing stored");
+    }
+
+    #[tokio::test]
+    async fn accept_stores_a_refused_assign_and_stops() {
+        let (repo, svc, _pay, d, b) = funded_with_dispatch().await;
+        *d.refuse_assign.lock().unwrap() = Some("DRIVER_BUSY".into());
+
+        let out = svc.accept_booking(b.id, b.carrier_id, with_driver(Uuid::new_v4())).await.unwrap();
+
+        assert!(!out.dispatch_pending);
+        let saved = repo.booking(b.id);
+        assert_eq!(saved.status, BookingStatus::Accepted);
+        assert_eq!(saved.dispatch_error.as_deref(), Some("DRIVER_BUSY"));
+        assert!(saved.dispatched_at.is_none());
+    }
+
+    #[tokio::test]
+    async fn accept_without_driver_calls_no_dispatch() {
+        let (repo, svc, _pay, d, b) = funded_with_dispatch().await;
+
+        let out = svc.accept_booking(b.id, b.carrier_id, AcceptBookingInput::default()).await.unwrap();
+
+        assert!(!out.dispatch_pending);
+        assert!(d.validates.lock().unwrap().is_empty());
+        assert!(d.assigns.lock().unwrap().is_empty());
+        assert_eq!(repo.booking(b.id).driver_id, None);
+        let accepted = published(&svc, topics::MARKETPLACE_BOOKING_ACCEPTED);
+        assert!(accepted[0]["driver_id"].is_null());
+    }
+
+    #[tokio::test]
+    async fn accept_twice_does_not_assign_twice() {
+        let (_repo, svc, pay, d, b) = funded_with_dispatch().await;
+        let driver = Uuid::new_v4();
+        svc.accept_booking(b.id, b.carrier_id, with_driver(driver)).await.unwrap();
+
+        let err = svc.accept_booking(b.id, b.carrier_id, with_driver(driver)).await.unwrap_err();
+
+        assert!(matches!(err, AppError::BusinessRule(_)), "{err:?}");
+        assert_eq!(d.assigns.lock().unwrap().len(), 1);
+        assert_eq!(pay.captures.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn assign_reporting_a_different_driver_records_the_actual_driver() {
+        let (repo, svc, _pay, d, b) = funded_with_dispatch().await;
+        let asked = Uuid::new_v4();
+        let actual = Uuid::new_v4();
+        *d.assign_reports_driver.lock().unwrap() = Some(actual);
+
+        let out = svc.accept_booking(b.id, b.carrier_id, with_driver(asked)).await.unwrap();
+
+        assert!(!out.dispatch_pending);
+        let saved = repo.booking(b.id);
+        assert_eq!(saved.driver_id, Some(actual), "carrier follows dispatch's truth");
+        assert!(saved.dispatched_at.is_some());
+        assert_eq!(out.booking.driver_id, Some(actual));
+        let accepted = published(&svc, topics::MARKETPLACE_BOOKING_ACCEPTED);
+        assert_eq!(accepted[0]["driver_id"], serde_json::json!(actual.to_string()));
+    }
+
+    #[tokio::test]
+    async fn recording_a_dispatch_outcome_never_overwrites_a_concurrent_change() {
+        let (repo, svc, _pay, d, b) = funded_with_dispatch().await;
+        d.assign_down.store(true, std::sync::atomic::Ordering::SeqCst);
+        let first = Uuid::new_v4();
+        svc.accept_booking(b.id, b.carrier_id, with_driver(first)).await.unwrap();
+        // The carrier moves the job to another driver; a stale outcome for the old one must lose.
+        let second = Uuid::new_v4();
+        assert!(repo.set_booking_driver(b.tenant_id, b.id, Some(second)).await.unwrap());
+        let applied = repo
+            .record_dispatch_outcome(b.tenant_id, b.id, first, first, Some(Uuid::new_v4()), Some(Utc::now()), None)
+            .await.unwrap();
+        assert!(!applied);
+        let saved = repo.booking(b.id);
+        assert_eq!(saved.driver_id, Some(second));
+        assert!(saved.dispatched_at.is_none());
+    }
+
+    /// An accepted booking with a driver that dispatch has not taken.
+    async fn pending_dispatch() -> (Arc<FakeRepo>, MarketplaceService, Arc<FakeDispatch>, MarketplaceBooking, Uuid) {
+        let (repo, svc, _pay, d, b) = funded_with_dispatch().await;
+        d.assign_down.store(true, std::sync::atomic::Ordering::SeqCst);
+        let driver = Uuid::new_v4();
+        svc.accept_booking(b.id, b.carrier_id, with_driver(driver)).await.unwrap();
+        (repo, svc, d, b, driver)
+    }
+
+    #[tokio::test]
+    async fn sweeper_retries_assign_and_stores_refusal() {
+        let (repo, svc, d, b, driver) = pending_dispatch().await;
+        let before = d.assigns.lock().unwrap().len();
+
+        // Still down: retried, nothing stored.
+        assert_eq!(svc.sweep_pending_dispatch().await.unwrap(), 0);
+        assert_eq!(d.assigns.lock().unwrap().len(), before + 1);
+        assert!(repo.booking(b.id).dispatch_error.is_none());
+
+        // Dispatch now refuses: the code is stored, and the next tick leaves it alone.
+        d.assign_down.store(false, std::sync::atomic::Ordering::SeqCst);
+        *d.refuse_assign.lock().unwrap() = Some("DRIVER_INACTIVE".into());
+        svc.sweep_pending_dispatch().await.unwrap();
+        assert_eq!(repo.booking(b.id).dispatch_error.as_deref(), Some("DRIVER_INACTIVE"));
+        let calls = d.assigns.lock().unwrap().len();
+        svc.sweep_pending_dispatch().await.unwrap();
+        assert_eq!(d.assigns.lock().unwrap().len(), calls, "a refusal is not retried");
+        assert_eq!(repo.booking(b.id).driver_id, Some(driver));
+    }
+
+    #[tokio::test]
+    async fn sweeper_assigns_once_dispatch_recovers() {
+        let (repo, svc, d, b, _driver) = pending_dispatch().await;
+        d.assign_down.store(false, std::sync::atomic::Ordering::SeqCst);
+
+        assert_eq!(svc.sweep_pending_dispatch().await.unwrap(), 1);
+
+        let saved = repo.booking(b.id);
+        assert!(saved.dispatched_at.is_some());
+        assert!(saved.dispatch_assignment_id.is_some());
+        assert_eq!(svc.sweep_pending_dispatch().await.unwrap(), 0, "dispatched rows are not picked up");
+    }
+
+    #[tokio::test]
+    async fn sweeper_marks_dispatch_unavailable_after_30_minutes() {
+        let (repo, svc, d, b, _driver) = pending_dispatch().await;
+        // Accepted 31 minutes ago.
+        {
+            let mut all = repo.bookings.lock().unwrap();
+            let r = all.iter_mut().find(|x| x.id == b.id).unwrap();
+            r.updated_at = Utc::now() - Duration::minutes(31);
+        }
+
+        svc.sweep_pending_dispatch().await.unwrap();
+        assert_eq!(repo.booking(b.id).dispatch_error.as_deref(), Some("DISPATCH_UNAVAILABLE"));
+
+        // Ruling 1: still retried, and a recovery clears the marker.
+        d.assign_down.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(svc.sweep_pending_dispatch().await.unwrap(), 1);
+        let saved = repo.booking(b.id);
+        assert!(saved.dispatched_at.is_some());
+        assert!(saved.dispatch_error.is_none());
+    }
+
+    #[tokio::test]
+    async fn change_driver_revalidates_and_assigns() {
+        let (repo, svc, d, b, _first) = pending_dispatch().await;
+        d.assign_down.store(false, std::sync::atomic::Ordering::SeqCst);
+        let second = Uuid::new_v4();
+
+        let out = svc.change_driver(b.id, b.carrier_id, Some(second)).await.unwrap();
+
+        assert!(!out.dispatch_pending);
+        assert_eq!(d.validates.lock().unwrap().last().map(|v| v.4), Some(second));
+        let saved = repo.booking(b.id);
+        assert_eq!(saved.driver_id, Some(second));
+        assert!(saved.dispatched_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn change_driver_with_a_refused_validate_changes_nothing() {
+        let (repo, svc, d, b, first) = pending_dispatch().await;
+        *d.refuse_validate.lock().unwrap() = Some("DRIVER_BUSY".into());
+
+        let err = svc.change_driver(b.id, b.carrier_id, Some(Uuid::new_v4())).await.unwrap_err();
+
+        assert!(matches!(err, AppError::Validation(ref c) if c == "DRIVER_BUSY"), "{err:?}");
+        assert_eq!(repo.booking(b.id).driver_id, Some(first));
+    }
+
+    #[tokio::test]
+    async fn change_driver_to_none_switches_to_outside_driver() {
+        let (repo, svc, d, b, _first) = pending_dispatch().await;
+        let calls = d.assigns.lock().unwrap().len();
+
+        let out = svc.change_driver(b.id, b.carrier_id, None).await.unwrap();
+
+        assert!(!out.dispatch_pending);
+        let saved = repo.booking(b.id);
+        assert_eq!(saved.driver_id, None);
+        assert!(saved.dispatch_error.is_none());
+        assert_eq!(d.assigns.lock().unwrap().len(), calls, "nothing to assign");
+        assert_eq!(svc.sweep_pending_dispatch().await.unwrap(), 0, "no driver, nothing to sweep");
+    }
+
+    #[tokio::test]
+    async fn change_driver_after_dispatch_is_refused() {
+        let (repo, svc, _pay, _d, b) = funded_with_dispatch().await;
+        svc.accept_booking(b.id, b.carrier_id, with_driver(Uuid::new_v4())).await.unwrap();
+        assert!(repo.booking(b.id).dispatched_at.is_some());
+
+        let err = svc.change_driver(b.id, b.carrier_id, Some(Uuid::new_v4())).await.unwrap_err();
+
+        assert!(matches!(err, AppError::BusinessRule(_)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn change_driver_that_loses_the_race_is_a_conflict() {
+        let (repo, svc, _d, b, first) = pending_dispatch().await;
+        // The sweeper (or another request) dispatched it between our read and our write.
+        {
+            let mut all = repo.bookings.lock().unwrap();
+            let r = all.iter_mut().find(|x| x.id == b.id).unwrap();
+            r.status = BookingStatus::Cancelled;
+        }
+        let err = svc.change_driver(b.id, b.carrier_id, Some(Uuid::new_v4())).await.unwrap_err();
+        assert!(matches!(err, AppError::BusinessRule(_)), "{err:?}");
+        assert_eq!(repo.booking(b.id).driver_id, Some(first));
+    }
+
     #[tokio::test]
     async fn accepting_captures_the_hold() {
         let pay = Arc::new(FakePayments::default());
         let (repo, svc, b) = funded_booking(pay.clone()).await;
 
-        svc.accept_booking(b.id, b.carrier_id).await.unwrap();
+        svc.accept_booking(b.id, b.carrier_id, AcceptBookingInput::default()).await.unwrap();
 
         assert_eq!(pay.captures.lock().unwrap().as_slice(), &[b.payment_intent_id.unwrap()]);
         assert!(pay.voids.lock().unwrap().is_empty());
@@ -1780,7 +2307,7 @@ mod booking_tests {
         let pay = Arc::new(FakePayments { capture_fails: true, ..Default::default() });
         let (repo, svc, b) = funded_booking(pay.clone()).await;
 
-        svc.accept_booking(b.id, b.carrier_id).await.expect_err("capture failed");
+        svc.accept_booking(b.id, b.carrier_id, AcceptBookingInput::default()).await.expect_err("capture failed");
 
         let saved = repo.booking(b.id);
         assert_eq!(saved.status, BookingStatus::Pending, "must stay acceptable");
@@ -1830,7 +2357,7 @@ mod booking_tests {
             .await
             .unwrap();
 
-        let err = svc.accept_booking(placed.booking.id, l.carrier_id).await.unwrap_err();
+        let err = svc.accept_booking(placed.booking.id, l.carrier_id, AcceptBookingInput::default()).await.unwrap_err();
         assert!(matches!(err, AppError::NotFound { .. }), "got {err:?}");
         assert_eq!(repo.booking(placed.booking.id).status, BookingStatus::Pending);
     }
@@ -1993,7 +2520,7 @@ mod booking_tests {
     async fn merchant_cannot_cancel_an_accepted_booking() {
         let pay = Arc::new(FakePayments::default());
         let (repo, svc, b) = funded_booking(pay.clone()).await;
-        svc.accept_booking(b.id, b.carrier_id).await.unwrap();
+        svc.accept_booking(b.id, b.carrier_id, AcceptBookingInput::default()).await.unwrap();
 
         let err = svc
             .cancel_booking_by_merchant(b.id, b.tenant_id, b.booked_by_user_id.unwrap())
@@ -2080,7 +2607,7 @@ mod booking_tests {
             r.bookings.lock().unwrap().iter_mut().find(|x| x.id == b.id).into_iter().for_each(|x| *x = won.clone());
         }));
 
-        let err = svc.accept_booking(b.id, b.carrier_id).await.unwrap_err();
+        let err = svc.accept_booking(b.id, b.carrier_id, AcceptBookingInput::default()).await.unwrap_err();
 
         assert!(matches!(err, AppError::BusinessRule(_)), "got {err:?}");
         let saved = repo.booking(b.id);

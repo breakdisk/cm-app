@@ -1988,7 +1988,7 @@ mod marketplace_assign {
     #[tokio::test]
     async fn assign_creates_one_assignment_with_zero_payout() {
         let f = fixture();
-        let id = f.svc.assign_marketplace_driver(tenant(), &f.req).await.expect("assigned");
+        let id = f.svc.assign_marketplace_driver(tenant(), &f.req).await.expect("assigned").assignment_id;
 
         assert_eq!(status(&f), "dispatched");
         let stored = f.assignments.store.lock().unwrap().clone();
@@ -2018,6 +2018,18 @@ mod marketplace_assign {
         assert_eq!(tasks.len(), 2, "the repeat emitted nothing new");
         let assigned = read_topic(&f.brokers, logisticos_events::topics::DRIVER_ASSIGNED);
         assert_eq!(assigned.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_idempotent_repeat_with_another_driver_reports_the_original_driver() {
+        let mut f = fixture();
+        let first = f.svc.assign_marketplace_driver(tenant(), &f.req).await.expect("first");
+        assert_eq!(first.driver_id, f.req.driver_id.unwrap());
+        f.req.driver_id = Some(Uuid::new_v4());
+        let repeat = f.svc.assign_marketplace_driver(tenant(), &f.req).await.expect("repeat");
+        assert_eq!(repeat.assignment_id, first.assignment_id);
+        assert_eq!(repeat.driver_id, first.driver_id, "the driver actually on the assignment");
+        assert_eq!(f.assignments.store.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]
@@ -2092,7 +2104,7 @@ mod marketplace_assign {
         let winner_id = winner.id;
         *f.queue.race_winner.lock().unwrap() = Some((f.assignments.clone(), winner));
         let got = f.svc.assign_marketplace_driver(tenant(), &f.req).await.expect("winner's id, not a refusal");
-        assert_eq!(got, winner_id);
+        assert_eq!(got.assignment_id, winner_id);
         assert_eq!(f.assignments.store.lock().unwrap().len(), 1, "the loser created nothing");
     }
 

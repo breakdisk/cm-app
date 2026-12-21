@@ -102,7 +102,9 @@ pub async fn assign(
         .assign_marketplace_driver(TenantId::from_uuid(req.tenant_id), &req)
         .await
     {
-        Ok(assignment_id) => Ok(Json(json!({ "data": { "assignment_id": assignment_id } })).into_response()),
+        Ok(a) => Ok(Json(json!({
+            "data": { "assignment_id": a.assignment_id, "driver_id": a.driver_id }
+        })).into_response()),
         Err(e) => Ok(assign_error(e)),
     }
 }
