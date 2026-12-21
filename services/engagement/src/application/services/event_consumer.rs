@@ -339,7 +339,34 @@ fn marketplace_vars(event_type: &str, data: &serde_json::Value) -> Option<serde_
         }
         _ => {}
     }
+    // The email body is sent as HTML and the renderer does a plain, multi-pass
+    // string replace, so every value is escaped here — including `{`/`}` so a
+    // value can never form a `{{placeholder}}`.
+    if let Some(obj) = vars.as_object_mut() {
+        for v in obj.values_mut() {
+            if let Some(t) = v.as_str() {
+                *v = serde_json::Value::from(escape_for_email(t));
+            }
+        }
+    }
     Some(vars)
+}
+
+fn escape_for_email(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            '{' => out.push_str("&#123;"),
+            '}' => out.push_str("&#125;"),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// Fan-out handler for container milestone events. A container covers many
@@ -424,13 +451,13 @@ pub async fn notify_for_event(
     // Marketplace bookings: one email per recipient. Validate once, then
     // re-enter with `_recipient` set so each send goes through the common path.
     if is_marketplace_event(event_type) && data.get("_recipient").is_none() {
-        if marketplace_vars(event_type, data).is_none() {
-            warn!(event_type, "marketplace event missing a field its email needs — skipping");
-            return;
-        }
         let recipients = marketplace_recipients(event_type, data);
         if recipients.is_empty() {
             info!(event_type, "marketplace event has no recipient to email — skipping");
+            return;
+        }
+        if marketplace_vars(event_type, data).is_none() {
+            warn!(event_type, "marketplace event missing a field its email needs — skipping");
             return;
         }
         for recipient in recipients {
@@ -1755,5 +1782,42 @@ mod marketplace_tests {
         d.as_object_mut().unwrap().remove("reason");
         assert!(marketplace_vars(topics::MARKETPLACE_BOOKING_DISPUTED, &d).is_none());
         assert!(marketplace_vars(topics::MARKETPLACE_BOOKING_CANCELLED, &d).is_none());
+    }
+
+    #[test]
+    fn marketplace_vars_escape_user_text() {
+        let evil = r#"<a href="x">click</a> & {{awb}}"#;
+        let mut d = base();
+        d["reason"] = json!(evil);
+        d["resolution_notes"] = json!(evil);
+        d["pickup_label"] = json!(evil);
+        d["dropoff_label"] = json!(evil);
+        d["awb"] = json!(evil);
+        for topic in [topics::MARKETPLACE_BOOKING_DISPUTED, topics::MARKETPLACE_BOOKING_DISPUTE_RESOLVED] {
+            let vars = marketplace_vars(topic, &d).unwrap();
+            for (k, v) in vars.as_object().unwrap() {
+                let v = v.as_str().unwrap();
+                assert!(!v.contains('<') && !v.contains('>') && !v.contains('"')
+                        && !v.contains('{') && !v.contains('}'), "{topic} {k}: {v}");
+            }
+        }
+        let vars = marketplace_vars(topics::MARKETPLACE_BOOKING_DISPUTED, &d).unwrap();
+        assert!(vars["reason"].as_str().unwrap().contains("&amp;"));
+    }
+
+    #[test]
+    fn a_rendered_disputed_body_has_no_raw_markup() {
+        use crate::domain::entities::template::{NotificationChannel, NotificationTemplate};
+        let mut d = base();
+        d["reason"] = json!(r#"<a href="http://evil">click</a> {{awb}}"#);
+        let vars = marketplace_vars(topics::MARKETPLACE_BOOKING_DISPUTED, &d).unwrap();
+        let t = NotificationTemplate {
+            id: uuid::Uuid::new_v4(), tenant_id: None, template_id: "t".into(),
+            channel: NotificationChannel::Email, language: "en".into(), subject: None,
+            body: "Booking {{awb}}\nReason given: {{reason}}".into(),
+            variables: vars.as_object().unwrap().keys().cloned().collect(), is_active: true,
+        };
+        let out = t.render(&vars).unwrap();
+        assert!(!out.contains("<a") && !out.contains("{{"), "{out}");
     }
 }
