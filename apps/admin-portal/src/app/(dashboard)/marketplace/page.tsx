@@ -34,7 +34,6 @@ import {
   X,
   Receipt as ReceiptIcon,
   AlertTriangle,
-  CheckCircle2,
   MessageSquare,
 } from "lucide-react";
 
@@ -47,6 +46,9 @@ import {
   fetchListingsPage,
   fetchBookingsPage,
   fetchMarketplaceStats,
+  resolveBookingDispute,
+  DisputeResolveError,
+  type DisputeOutcome,
   ADMIN_PAGE_SIZE,
   formatCentsPhp,
   SIZE_CLASS_LABEL,
@@ -190,6 +192,7 @@ function AdminMarketplacePageInner() {
   // Oversight view — read-only receipt rendered from the booking itself.
   const [receiptBooking, setReceiptBooking] = useState<AdminBooking | null>(null);
   const [disputeBooking, setDisputeBooking] = useState<AdminBooking | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
   const [tab, setTab]           = useState<Tab>(qpAwb || qpStatus ? "bookings" : "listings");
   const [search, setSearch]     = useState(qpAwb ?? "");
   const [partnerFilter, setPartnerFilter]     = useState<string>(qpPartner ?? "all");
@@ -535,6 +538,23 @@ function AdminMarketplacePageInner() {
           the real marketplace service will replace in Phase 2. */}
       {tab === "listings" && <ShadowMarketplacePanel listings={listings} />}
 
+      {notice && (
+        <div
+          role="status"
+          className="flex items-start justify-between gap-3 rounded-lg border border-green-signal/30 bg-green-surface px-4 py-2.5 text-xs text-white"
+        >
+          <span className="min-w-0 break-words">{notice}</span>
+          <button
+            type="button"
+            onClick={() => setNotice(null)}
+            aria-label="Dismiss"
+            className="shrink-0 text-white/50 hover:text-white"
+          >
+            <X size={14} />
+          </button>
+        </div>
+      )}
+
       {loadError && (
         <div
           role="alert"
@@ -581,7 +601,12 @@ function AdminMarketplacePageInner() {
       {/* Dispute resolution modal */}
       <DisputeResolutionModal
         booking={disputeBooking}
-        onClose={() => { setDisputeBooking(null); void refresh(); }}
+        onClose={(changed) => { setDisputeBooking(null); if (changed) void refresh(); }}
+        onResolved={(outcome) => setNotice(
+          outcome === "cancelled"
+            ? "Dispute resolved as cancelled. The shipment stays held in dispatch. Re-dispatch or cancel it from the Dispatch console."
+            : "Dispute resolved as delivered.",
+        )}
       />
     </div>
   );
@@ -608,147 +633,219 @@ function dispatchDeepLink(shipmentId: string): string {
 
 // ── Dispute Resolution Modal ──────────────────────────────────────────────────
 
+const MAX_NOTES = 2000;
+
 function DisputeResolutionModal({
   booking,
   onClose,
+  onResolved,
 }: {
   booking: AdminBooking | null;
-  onClose: () => void;
+  /** Closes the modal; `changed` is true when the booking was resolved or found already changed. */
+  onClose: (changed: boolean) => void;
+  onResolved: (outcome: DisputeOutcome) => void;
 }) {
+  const [outcome, setOutcome]   = useState<DisputeOutcome | null>(null);
   const [notes, setNotes]       = useState("");
-  const [submitting, setSubmitting] = useState(false);
+  const [busy, setBusy]         = useState(false);
   const [error, setError]       = useState<string | null>(null);
-  const [done, setDone]         = useState(false);
+  const inFlight                = useRef(false);
+  const triggerRef              = useRef<HTMLElement | null>(null);
+  const closeRef                = useRef(onClose);
+  closeRef.current              = onClose;
 
   const open = booking !== null;
 
-  function reset() {
+  useEffect(() => {
+    if (!open) return;
+    setOutcome(null);
     setNotes("");
     setError(null);
-    setDone(false);
-    setSubmitting(false);
-  }
+    triggerRef.current = document.activeElement as HTMLElement | null;
+    const t = window.setTimeout(() => document.getElementById("dispute-outcome-delivered")?.focus(), 0);
+    function onKey(e: KeyboardEvent) {
+      if (e.key === "Escape" && !inFlight.current) closeRef.current(false);
+    }
+    document.addEventListener("keydown", onKey);
+    return () => {
+      window.clearTimeout(t);
+      document.removeEventListener("keydown", onKey);
+      triggerRef.current?.focus?.();
+    };
+  }, [open]);
+
+  const trimmed   = notes.trim();
+  const canSubmit = outcome !== null && trimmed.length > 0 && !busy;
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
-    if (!booking) return;
-    setSubmitting(true);
+    if (inFlight.current) return;
+    if (!booking || outcome === null || trimmed.length === 0) return;
+    inFlight.current = true;
+    setBusy(true);
     setError(null);
     try {
-      const res = await authFetch(
-        `${API_BASE}/v1/marketplace/bookings/${booking.id}/resolve-dispute`,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ resolution_notes: notes.trim() || "Resolved via admin portal" }),
-        },
-      );
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      setDone(true);
-    } catch (e) {
-      const err = e as { message?: string };
-      setError(err?.message ?? "Failed to submit resolution");
+      await resolveBookingDispute(booking.id, outcome, trimmed);
+      onResolved(outcome);
+      closeRef.current(true);
+    } catch (err) {
+      if (err instanceof DisputeResolveError && err.status === 409) {
+        setError(err.message);
+        window.setTimeout(() => closeRef.current(true), 1200);
+      } else {
+        setError(err instanceof Error ? err.message : "Could not resolve the dispute.");
+      }
     } finally {
-      setSubmitting(false);
+      inFlight.current = false;
+      setBusy(false);
     }
   }
 
+  const optionClass = (selected: boolean) => cn(
+    "flex cursor-pointer items-start gap-3 rounded-lg border px-3 py-2.5 transition-colors",
+    selected ? "border-purple-plasma/50 bg-glass-200" : "border-glass-border bg-glass-100 hover:bg-glass-200",
+  );
+
   return (
     <AnimatePresence>
-      {open && (
+      {open && booking && (
         <motion.div
           initial={{ opacity: 0 }}
           animate={{ opacity: 1 }}
           exit={{ opacity: 0 }}
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4"
-          onClick={(e) => { if (e.target === e.currentTarget) { reset(); onClose(); } }}
+          className="fixed inset-0 z-50 flex items-end justify-center bg-black/60 p-3 backdrop-blur-sm sm:items-center sm:p-4"
+          onClick={(e) => { if (e.target === e.currentTarget && !inFlight.current) onClose(false); }}
         >
           <motion.div
-            initial={{ opacity: 0, scale: 0.95, y: 10 }}
+            initial={{ opacity: 0, scale: 0.96, y: 8 }}
             animate={{ opacity: 1, scale: 1, y: 0 }}
-            exit={{ opacity: 0, scale: 0.95, y: 10 }}
-            transition={{ type: "spring", stiffness: 360, damping: 30 }}
-            className="w-full max-w-md rounded-2xl border border-glass-border bg-canvas-100 p-6 shadow-2xl"
+            exit={{ opacity: 0, scale: 0.96, y: 8 }}
+            transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="dispute-resolution-title"
+            className="max-h-[92vh] w-full max-w-md overflow-y-auto rounded-2xl border border-glass-border bg-canvas-100 p-4 shadow-2xl sm:p-6"
           >
-            <div className="flex items-center justify-between mb-5">
-              <div className="flex items-center gap-2">
-                <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-red-surface border border-red-signal/30">
+            <div className="mb-5 flex items-center justify-between gap-2">
+              <div className="flex min-w-0 items-center gap-2">
+                <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-red-signal/30 bg-red-surface">
                   <AlertTriangle size={14} className="text-red-signal" />
                 </div>
-                <h2 className="font-heading text-base font-semibold text-white">Resolve Dispute</h2>
+                <h2 id="dispute-resolution-title" className="font-heading text-base font-semibold text-white">
+                  Resolve Dispute
+                </h2>
               </div>
-              <button onClick={() => { reset(); onClose(); }} className="text-white/30 hover:text-white/70 transition-colors">
+              <button
+                type="button"
+                onClick={() => { if (!inFlight.current) onClose(false); }}
+                disabled={busy}
+                aria-label="Close"
+                className="rounded-md p-1 text-white/30 transition-colors hover:text-white/70 disabled:opacity-50"
+              >
                 <X size={16} />
               </button>
             </div>
 
-            {booking && (
-              <div className="mb-4 rounded-lg bg-glass-100 border border-glass-border px-3 py-2.5">
-                <p className="text-2xs font-mono text-white/40 mb-0.5">Booking</p>
-                <p className="text-xs font-mono text-white">{booking.awb}</p>
-                <p className="text-2xs text-white/50 mt-0.5">
-                  {booking.partner_display_name} · {booking.consumer_name}
+            <div className="mb-4 rounded-lg border border-glass-border bg-glass-100 px-3 py-2.5">
+              <p className="mb-0.5 font-mono text-2xs text-white/40">Booking</p>
+              <p className="break-all font-mono text-xs text-white">{booking.awb}</p>
+              <p className="mt-0.5 break-words text-2xs text-white/50">
+                {booking.partner_display_name} · {booking.consumer_name}
+              </p>
+              {booking.dispute_reason && (
+                <p className="mt-2 break-words border-t border-glass-border pt-2 text-2xs text-white/60">
+                  <span className="font-mono uppercase tracking-wider text-white/40">Merchant&apos;s reason: </span>
+                  {booking.dispute_reason}
+                </p>
+              )}
+            </div>
+
+            <form onSubmit={handleSubmit} className="space-y-4">
+              <fieldset className="space-y-2" disabled={busy}>
+                <legend className="mb-1.5 font-mono text-2xs uppercase tracking-wider text-white/40">
+                  Outcome
+                </legend>
+                <label className={optionClass(outcome === "delivered")}>
+                  <input
+                    id="dispute-outcome-delivered"
+                    type="radio"
+                    name="dispute-outcome"
+                    value="delivered"
+                    required
+                    checked={outcome === "delivered"}
+                    onChange={() => setOutcome("delivered")}
+                    className="mt-0.5"
+                  />
+                  <span>
+                    <span className="block text-xs font-semibold text-white">Delivered</span>
+                    <span className="block text-2xs text-white/50">The delivery stands; the booking closes as delivered.</span>
+                  </span>
+                </label>
+                <label className={optionClass(outcome === "cancelled")}>
+                  <input
+                    type="radio"
+                    name="dispute-outcome"
+                    value="cancelled"
+                    checked={outcome === "cancelled"}
+                    onChange={() => setOutcome("cancelled")}
+                    className="mt-0.5"
+                  />
+                  <span>
+                    <span className="block text-xs font-semibold text-white">Cancelled</span>
+                    <span className="block text-2xs text-white/50">The booking is cancelled; refund handled separately.</span>
+                  </span>
+                </label>
+                {outcome === "cancelled" && (
+                  <p className="rounded-lg border border-amber-signal/30 bg-amber-surface px-3 py-2 text-2xs text-amber-signal">
+                    The shipment stays held in dispatch. Re-dispatch or cancel it from the Dispatch console.
+                  </p>
+                )}
+              </fieldset>
+
+              <div>
+                <label
+                  htmlFor="dispute-resolution-notes"
+                  className="mb-1.5 block font-mono text-2xs uppercase tracking-wider text-white/40"
+                >
+                  Resolution notes
+                </label>
+                <textarea
+                  id="dispute-resolution-notes"
+                  value={notes}
+                  onChange={(e) => setNotes(e.target.value)}
+                  maxLength={MAX_NOTES}
+                  rows={3}
+                  disabled={busy}
+                  placeholder="Describe the resolution or action taken…"
+                  className="w-full resize-none rounded-lg border border-glass-border bg-glass-100 px-3 py-2 font-mono text-xs text-white/80 outline-none placeholder:text-white/20 focus:border-red-signal/40"
+                />
+                <p className="mt-1 text-right font-mono text-2xs text-white/40" aria-live="polite">
+                  {notes.length} / {MAX_NOTES}
                 </p>
               </div>
-            )}
 
-            {done ? (
-              <div className="space-y-4">
-                <div className="flex items-center gap-3 rounded-xl border border-green-signal/30 bg-green-surface p-3">
-                  <CheckCircle2 size={16} className="text-green-signal flex-shrink-0" />
-                  <div>
-                    <p className="text-xs font-semibold text-white">Dispute flagged for ops review</p>
-                    <p className="text-2xs font-mono text-white/50 mt-0.5">
-                      Resolution notes submitted to the partner portal.
-                    </p>
-                  </div>
-                </div>
+              {error && (
+                <p role="alert" className="break-words font-mono text-xs text-red-signal">{error}</p>
+              )}
+
+              <div className="flex gap-2 pt-1">
                 <button
-                  onClick={() => { reset(); onClose(); }}
-                  className="w-full rounded-xl border border-glass-border bg-glass-100 py-2.5 text-xs text-white/70 hover:text-white transition-colors"
+                  type="button"
+                  onClick={() => { if (!inFlight.current) onClose(false); }}
+                  disabled={busy}
+                  className="flex-1 rounded-xl border border-glass-border bg-glass-100 py-2.5 text-xs text-white/60 transition-colors hover:text-white disabled:opacity-50"
                 >
-                  Close
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={!canSubmit}
+                  className="flex flex-1 items-center justify-center gap-2 rounded-xl bg-red-signal/80 py-2.5 text-xs font-semibold text-white transition-all hover:bg-red-signal disabled:opacity-40"
+                >
+                  {busy ? <>Submitting…</> : <><MessageSquare size={11} /> Submit Resolution</>}
                 </button>
               </div>
-            ) : (
-              <form onSubmit={handleSubmit} className="space-y-4">
-                <div>
-                  <label className="block text-2xs font-mono text-white/40 uppercase tracking-wider mb-1.5">
-                    Resolution notes
-                  </label>
-                  <textarea
-                    value={notes}
-                    onChange={(e) => setNotes(e.target.value)}
-                    rows={3}
-                    placeholder="Describe the resolution or action taken…"
-                    className="w-full rounded-lg border border-glass-border bg-glass-100 px-3 py-2 text-xs text-white/80 outline-none focus:border-red-signal/40 resize-none placeholder:text-white/20 font-mono"
-                  />
-                </div>
-                {error && (
-                  <p className="text-xs text-red-signal font-mono">{error}</p>
-                )}
-                <div className="flex gap-2 pt-1">
-                  <button
-                    type="button"
-                    onClick={() => { reset(); onClose(); }}
-                    className="flex-1 rounded-xl border border-glass-border bg-glass-100 py-2.5 text-xs text-white/60 hover:text-white transition-colors"
-                  >
-                    Cancel
-                  </button>
-                  <button
-                    type="submit"
-                    disabled={submitting}
-                    className="flex-1 flex items-center justify-center gap-2 rounded-xl bg-red-signal/80 py-2.5 text-xs font-semibold text-white hover:bg-red-signal disabled:opacity-40 transition-all"
-                  >
-                    {submitting ? (
-                      <>Submitting…</>
-                    ) : (
-                      <><MessageSquare size={11} /> Submit Resolution</>
-                    )}
-                  </button>
-                </div>
-              </form>
-            )}
+            </form>
           </motion.div>
         </motion.div>
       )}

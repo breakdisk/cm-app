@@ -59,6 +59,11 @@ export interface MarketplaceBooking {
   cargo_volume_m3:       number | null;
   quoted_price_cents:    number;
   status:                BookingStatus;
+  disputed_at?:                  string | null;
+  dispute_reason?:               string | null;
+  dispute_outcome?:              "delivered" | "cancelled" | null;
+  dispute_resolution_notes?:     string | null;
+  dispute_resolved_at?:          string | null;
   pickup_at:             string;
   picked_up_at:          string | null;
   picked_up_by:          string | null;
@@ -295,6 +300,44 @@ export async function createVehicleListing(payload: CreateListingPayload): Promi
     const body = (await res.json().catch(() => null)) as { error?: { message?: string } } | null;
     throw new Error(body?.error?.message ?? `Marketplace listing failed (HTTP ${res.status})`);
   }
+}
+
+export type DisputeOutcome = "delivered" | "cancelled";
+
+/** A refused resolution; `status` lets the caller react (409 = refresh). */
+export class DisputeResolveError extends Error {
+  constructor(message: string, readonly status: number) {
+    super(message);
+    this.name = "DisputeResolveError";
+  }
+}
+
+/**
+ * Resolves a disputed truck booking. The carrier service answers `{ booking }`
+ * (admin_marketplace.rs `admin_resolve_dispute`), so the booking is unwrapped.
+ */
+export async function resolveBookingDispute(
+  id: string, outcome: DisputeOutcome, resolutionNotes: string,
+): Promise<MarketplaceBooking> {
+  const res = await authFetch(`${API_BASE}/v1/marketplace/bookings/${encodeURIComponent(id)}/resolve-dispute`, {
+    method:  "POST",
+    headers: { "Content-Type": "application/json" },
+    body:    JSON.stringify({ outcome, resolution_notes: resolutionNotes.trim() }),
+  });
+  if (!res.ok) {
+    const body = (await res.json().catch(() => null)) as { error?: { message?: string } } | null;
+    if (res.status === 409) {
+      throw new DisputeResolveError("This dispute was already resolved or changed. Refreshing.", 409);
+    }
+    if (res.status === 403) {
+      throw new DisputeResolveError("You need carrier-management permission to resolve disputes.", 403);
+    }
+    throw new DisputeResolveError(
+      body?.error?.message ?? `Could not resolve the dispute (HTTP ${res.status})`, res.status,
+    );
+  }
+  const json = (await res.json()) as { booking: MarketplaceBooking };
+  return json.booking;
 }
 
 export interface CarrierOption { id: string; name: string }
