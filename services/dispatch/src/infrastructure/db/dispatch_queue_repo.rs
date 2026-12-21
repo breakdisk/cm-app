@@ -253,7 +253,9 @@ impl PgDispatchQueueRepository {
                    last_attempt_at     = NOW()
                WHERE shipment_id = ANY($1)
                  AND tenant_id   = $2
-                 AND status      = 'dispatched'"#,
+                 AND status      = 'dispatched'
+                 -- A booked truck shipment is owned by its booking, never re-queued.
+                 AND marketplace_booking_id IS NULL"#,
         )
         .bind(&fresh)
         .bind(tenant_id)
@@ -555,7 +557,8 @@ impl DispatchQueueRepository for PgDispatchQueueRepository {
         let result = sqlx::query(
             "UPDATE dispatch.dispatch_queue
              SET status = 'dispatched', dispatched_at = NOW()
-             WHERE shipment_id = $1 AND status = 'pending'",
+             WHERE shipment_id = $1 AND status = 'pending'
+               AND marketplace_booking_id IS NULL",
         )
         .bind(shipment_id)
         .execute(&self.pool)
@@ -590,7 +593,9 @@ impl DispatchQueueRepository for PgDispatchQueueRepository {
                  last_dispatch_error    = 'delivery failed — requeued for retry',
                  last_attempt_at        = NOW()
              WHERE shipment_id = $1
-               AND status NOT IN ('cancelled', 'held')",
+               AND status NOT IN ('cancelled', 'held')
+               -- A booked truck shipment never re-enters platform auto-dispatch.
+               AND marketplace_booking_id IS NULL",
         )
         .bind(shipment_id)
         .execute(&self.pool)

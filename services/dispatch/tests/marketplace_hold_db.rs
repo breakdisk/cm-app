@@ -379,3 +379,46 @@ db_test!(admin_cancel_dispatch_refuses_a_marketplace_row, |_pool, repo| {
     assert!(repo.cancel_dispatch(s2, t2).await.unwrap());
     assert_eq!(state(&repo, s2).await.0, "pending");
 });
+
+/// A booked truck row: held, then claimed by its own booking (status dispatched).
+async fn booked(repo: &PgDispatchQueueRepository) -> (Uuid, Uuid, Uuid) {
+    let (t, s) = queued(repo).await;
+    let b = Uuid::new_v4();
+    repo.place_marketplace_hold(t, s, b).await.unwrap();
+    assert!(repo.claim_held_for_marketplace(t, s, b, Uuid::new_v4()).await.unwrap());
+    (t, s, b)
+}
+
+db_test!(requeue_leaves_a_marketplace_row_alone, |_pool, repo| {
+    let (_t, s, b) = booked(&repo).await;
+    // The delivery-failed requeue (internal route / offer expiry) must not
+    // hand a booked truck shipment back to platform auto-dispatch.
+    repo.reset_to_pending(s).await.unwrap();
+    assert_eq!(state(&repo, s).await, ("dispatched".into(), Some(b)));
+
+    // An ordinary dispatched row is still requeued.
+    let (_t2, s2) = queued(&repo).await;
+    repo.mark_dispatched(s2).await.unwrap();
+    repo.reset_to_pending(s2).await.unwrap();
+    assert_eq!(state(&repo, s2).await.0, "pending");
+});
+
+db_test!(drop_requeue_leaves_a_marketplace_row_alone, |pool, repo| {
+    let (t, s, b) = booked(&repo).await;
+    let (driver, route) = (Uuid::new_v4(), Uuid::new_v4());
+    let _ = &pool;
+    repo.requeue_after_drop(t, driver, route, &[s], chrono::Utc::now()).await.unwrap();
+    assert_eq!(state(&repo, s).await, ("dispatched".into(), Some(b)));
+});
+
+db_test!(claim_for_dispatch_refuses_a_marketplace_row, |pool, repo| {
+    // Second line of defence: even a pending row that carries a booking id
+    // (an inconsistent state) is never claimable by the platform path.
+    let (t, s) = queued(&repo).await;
+    let b = Uuid::new_v4();
+    sqlx::query("UPDATE dispatch.dispatch_queue SET marketplace_booking_id = $2 WHERE shipment_id = $1 AND tenant_id = $3")
+        .bind(s).bind(b).bind(t)
+        .execute(&pool).await.unwrap();
+    assert!(!repo.claim_for_dispatch(s).await.unwrap());
+    assert_eq!(state(&repo, s).await, ("pending".into(), Some(b)));
+});
