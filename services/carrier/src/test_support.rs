@@ -237,6 +237,25 @@ impl MarketplaceRepository for Market {
             None => Ok(false),
         }
     }
+    async fn transition_dispute(&self, b: &MarketplaceBooking, expected: &BookingStatus) -> anyhow::Result<bool> {
+        let mut all = self.bookings.lock().unwrap();
+        match all.iter_mut().find(|x| x.id == b.id && x.tenant_id == b.tenant_id && x.status == *expected) {
+            Some(e) => {
+                e.status = b.status.clone();
+                e.dispute_reason = b.dispute_reason.clone();
+                e.disputed_at = b.disputed_at;
+                e.disputed_by = b.disputed_by;
+                e.dispute_outcome = b.dispute_outcome;
+                e.dispute_resolution_notes = b.dispute_resolution_notes.clone();
+                e.dispute_resolved_at = b.dispute_resolved_at;
+                e.dispute_resolved_by = b.dispute_resolved_by;
+                if e.delivered_at.is_none() { e.delivered_at = b.delivered_at; }
+                e.updated_at = b.updated_at;
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
     async fn fill_late_evidence(
         &self, t: Uuid, id: Uuid, pop: Option<Uuid>, pod: Option<Uuid>, at: Option<chrono::DateTime<Utc>>,
     ) -> anyhow::Result<bool> {

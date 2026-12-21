@@ -170,6 +170,13 @@ pub trait MarketplaceRepository: Send + Sync {
     /// touched, so a concurrent dispatch-sweeper or change-of-driver write
     /// cannot be clobbered. Returns whether a row was updated.
     async fn transition_lifecycle(&self, b: &MarketplaceBooking, expected_status: &BookingStatus) -> anyhow::Result<bool>;
+    /// Narrow compare-and-set for a dispute or its resolution: writes ONLY
+    /// `status`, the dispute / resolution columns, `delivered_at` (never over an
+    /// existing value: a resolution as delivered stamps it only when NULL) and
+    /// `updated_at`, and only while the stored row is still at
+    /// `expected_status`. Dispatch, payment, pickup and evidence columns are not
+    /// touched. Returns whether a row was updated.
+    async fn transition_dispute(&self, b: &MarketplaceBooking, expected_status: &BookingStatus) -> anyhow::Result<bool>;
     /// Narrow write for a driver event that arrives after the booking moved on:
     /// fills `pop_id` / `pod_id` / `delivered_at` only where they are still NULL,
     /// whatever the status. Returns whether the booking exists.

@@ -9,7 +9,7 @@ use logisticos_errors::{AppError, AppResult};
 
 use crate::domain::{
     entities::{
-        BookingPaymentMethod, BookingPaymentStatus, BookingStatus, CompletionSource, ListingStatus,
+        BookingPaymentMethod, BookingPaymentStatus, BookingStatus, CompletionSource, DisputeOutcome, ListingStatus,
         MarketplaceBooking, SizeClass, VehicleListing,
     },
     repositories::{CarrierRepository, MarketplaceRepository},
@@ -350,6 +350,34 @@ pub struct AcceptedBooking {
     pub dispatch_pending: bool,
 }
 
+/// Body of `POST .../dispute`. `reason` is 1..=1000 chars after trimming.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DisputeBookingInput {
+    pub reason: String,
+}
+
+/// Body of `POST .../resolve-dispute`. `resolution_notes` is 1..=2000 chars
+/// after trimming.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResolveDisputeInput {
+    pub outcome:          DisputeOutcome,
+    pub resolution_notes: String,
+}
+
+/// Trim; empty after trim or longer than `max` chars is a validation error.
+fn required_text(field: &str, v: String, max: usize) -> AppResult<String> {
+    let v = v.trim();
+    if v.is_empty() {
+        return Err(AppError::Validation(format!("{field} is required")));
+    }
+    if v.chars().count() > max {
+        return Err(AppError::Validation(format!("{field} must be at most {max} characters")));
+    }
+    Ok(v.to_string())
+}
+
 /// A booking accepted but not dispatched for this long is flagged
 /// `DISPATCH_UNAVAILABLE` (and keeps being retried).
 const DISPATCH_UNAVAILABLE_AFTER_MINS: i64 = 30;
@@ -373,6 +401,9 @@ pub struct MarketplaceService {
     dispatch: Option<Arc<dyn MarketplaceDispatch>>,
     /// Source of the carrier's `contact_email` for event refs.
     carriers: Option<Arc<dyn CarrierRepository>>,
+    /// Hours after delivery a merchant may still dispute. Always within the
+    /// bound `sanitize_dispute_window_hours` enforces.
+    dispute_window_hours: i64,
     #[cfg(test)]
     pub(crate) published: std::sync::Mutex<Vec<(String, serde_json::Value)>>,
 }
@@ -387,6 +418,7 @@ impl MarketplaceService {
             payment_return_url_base: String::new(),
             dispatch: None,
             carriers: None,
+            dispute_window_hours: crate::config::DEFAULT_DISPUTE_WINDOW_HOURS,
             #[cfg(test)]
             published: std::sync::Mutex::new(Vec::new()),
         }
@@ -399,6 +431,13 @@ impl MarketplaceService {
 
     pub fn with_carriers(mut self, repo: Arc<dyn CarrierRepository>) -> Self {
         self.carriers = Some(repo);
+        self
+    }
+
+    /// Sets the post-delivery dispute window. A value outside `1..=720` falls
+    /// back to the default (`Duration::hours` panics on overflow).
+    pub fn with_dispute_window(mut self, hours: i64) -> Self {
+        self.dispute_window_hours = crate::config::sanitize_dispute_window_hours(hours);
         self
     }
 
@@ -963,6 +1002,97 @@ impl MarketplaceService {
         }
     }
 
+    /// The merchant who placed a booking reports that it was not delivered
+    /// properly: while it is in transit, or within the dispute window after
+    /// delivery. Once ever. A booking that is not the caller's answers 404 like
+    /// a missing one.
+    pub async fn dispute_booking(
+        &self,
+        booking_id: Uuid,
+        tenant_id:  Uuid,
+        user_id:    Uuid,
+        input:      DisputeBookingInput,
+    ) -> AppResult<MarketplaceBooking> {
+        let reason = required_text("reason", input.reason, 1000)?;
+        let not_found = || AppError::NotFound { resource: "MarketplaceBooking", id: booking_id.to_string() };
+        let mut booking = self
+            .repo
+            .find_booking_by_id(booking_id)
+            .await
+            .map_err(AppError::internal)?
+            .ok_or_else(not_found)?;
+        if booking.tenant_id != tenant_id || booking.booked_by_user_id != Some(user_id) {
+            return Err(not_found());
+        }
+
+        let expected = booking.status.clone();
+        booking
+            .dispute(user_id, reason.clone(), Utc::now(), self.dispute_window_hours)
+            .map_err(|e| AppError::BusinessRule(e.to_string()))?;
+        // Status and dispute columns only: never a whole-row write.
+        if !self.repo.transition_dispute(&booking, &expected).await.map_err(AppError::internal)? {
+            return Err(AppError::Conflict(CONFLICT_MESSAGE.into()));
+        }
+
+        let payload = logisticos_events::payloads::MarketplaceBookingDisputed {
+            booking:     booking_ref(&booking, self.carrier_email(booking.carrier_id).await),
+            reason,
+            disputed_at: booking.disputed_at.unwrap_or_else(Utc::now).to_rfc3339(),
+        };
+        self.emit(topics::MARKETPLACE_BOOKING_DISPUTED, "marketplace.booking.disputed", booking.tenant_id, payload).await;
+        Ok(booking)
+    }
+
+    /// An operator settles a disputed booking as delivered or cancelled. No
+    /// payment is moved here: a cancelled outcome carries `refund_due` on the
+    /// event for operations to act on, and frees the shipment (hold release).
+    /// A booking in another tenant answers 404 like a missing one.
+    pub async fn resolve_dispute(
+        &self,
+        booking_id:    Uuid,
+        tenant_id:     Uuid,
+        admin_user_id: Uuid,
+        input:         ResolveDisputeInput,
+    ) -> AppResult<MarketplaceBooking> {
+        let notes = required_text("resolution_notes", input.resolution_notes, 2000)?;
+        let not_found = || AppError::NotFound { resource: "MarketplaceBooking", id: booking_id.to_string() };
+        let mut booking = self
+            .repo
+            .find_booking_by_id(booking_id)
+            .await
+            .map_err(AppError::internal)?
+            .ok_or_else(not_found)?;
+        if booking.tenant_id != tenant_id {
+            return Err(not_found());
+        }
+
+        let expected = booking.status.clone();
+        booking
+            .resolve_dispute(admin_user_id, input.outcome, notes.clone(), Utc::now())
+            .map_err(|e| AppError::BusinessRule(e.to_string()))?;
+        if !self.repo.transition_dispute(&booking, &expected).await.map_err(AppError::internal)? {
+            return Err(AppError::Conflict(CONFLICT_MESSAGE.into()));
+        }
+
+        let refund_due = input.outcome == DisputeOutcome::Cancelled;
+        let payload = logisticos_events::payloads::MarketplaceBookingDisputeResolved {
+            booking:          booking_ref(&booking, self.carrier_email(booking.carrier_id).await),
+            outcome:          input.outcome.as_str().to_string(),
+            refund_due,
+            resolution_notes: notes,
+            resolved_at:      booking.dispute_resolved_at.unwrap_or_else(Utc::now).to_rfc3339(),
+        };
+        self.emit(topics::MARKETPLACE_BOOKING_DISPUTE_RESOLVED, "marketplace.booking.dispute_resolved", booking.tenant_id, payload).await;
+
+        match input.outcome {
+            DisputeOutcome::Delivered => self.publish_delivered(&booking, CompletionSource::Portal).await,
+            // The booking is over: free the shipment. Best effort -- a failure
+            // leaves hold_released_at NULL for the sweeper.
+            DisputeOutcome::Cancelled => self.release_hold_for(&mut booking).await,
+        }
+        Ok(booking)
+    }
+
     pub(crate) async fn publish_requested(&self, booking: &MarketplaceBooking) {
         let payload = logisticos_events::payloads::MarketplaceBookingRequested {
             booking:            booking_ref(booking, self.carrier_email(booking.carrier_id).await),
@@ -1356,6 +1486,17 @@ impl MarketplaceService {
             return Ok(DriverEventOutcome::NotMarketplace);
         }
 
+        // The booking's own driver only. After a dispute resolves as cancelled
+        // and the hold is released, the shipment can go to a platform driver
+        // whose proof must not land on this booking. Both ids are the driver's
+        // user id: dispatch's assignment driver -> TaskAssigned.driver_id ->
+        // driver-ops task.driver_id -> TaskCompleted.driver_id.
+        if booking.driver_id != Some(ev.driver_id) {
+            tracing::warn!(shipment_id = %ev.shipment_id, booking_id = %booking.id, event_driver_id = %ev.driver_id,
+                "driver event is from a driver other than the booking's; ignored");
+            return Ok(DriverEventOutcome::NotMarketplace);
+        }
+
         let expected = booking.status.clone();
         let applied = match (kind, &expected) {
             (DriverEventKind::Pickup, BookingStatus::Accepted) => {
@@ -1387,6 +1528,10 @@ impl MarketplaceService {
         // The booking has moved on (in transit, delivered, disputed, cancelled):
         // keep the proof, never the status. Pickup evidence is the POP only --
         // it says nothing about when the cargo was delivered.
+        if kind == DriverEventKind::Delivery && booking.status == BookingStatus::Cancelled {
+            tracing::warn!(booking_id = %booking.id, shipment_id = %ev.shipment_id,
+                "delivery proof arrived for a cancelled booking; kept as evidence only");
+        }
         let (pop, pod, at) = match kind {
             DriverEventKind::Pickup   => (ev.pop_id, None, None),
             DriverEventKind::Delivery => (None, ev.pod_id, Some(ev.completed_at)),
@@ -1643,6 +1788,30 @@ mod booking_tests {
                 if b.delivery_notes.is_some() { e.delivery_notes = b.delivery_notes.clone(); }
                 if b.pop_id.is_some() { e.pop_id = b.pop_id; }
                 if b.pod_id.is_some() { e.pod_id = b.pod_id; }
+                e.updated_at = b.updated_at;
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+    async fn transition_dispute(&self, b: &MarketplaceBooking, expected: &BookingStatus) -> anyhow::Result<bool> {
+        let lose = self.lose_transitions.load(std::sync::atomic::Ordering::SeqCst);
+        if lose > 0 {
+            self.lose_transitions.store(lose - 1, std::sync::atomic::Ordering::SeqCst);
+            return Ok(false);
+        }
+        let mut all = self.bookings.lock().unwrap();
+        match all.iter_mut().find(|x| x.id == b.id && x.tenant_id == b.tenant_id && x.status == *expected) {
+            Some(e) => {
+                e.status = b.status.clone();
+                e.dispute_reason = b.dispute_reason.clone();
+                e.disputed_at = b.disputed_at;
+                e.disputed_by = b.disputed_by;
+                e.dispute_outcome = b.dispute_outcome;
+                e.dispute_resolution_notes = b.dispute_resolution_notes.clone();
+                e.dispute_resolved_at = b.dispute_resolved_at;
+                e.dispute_resolved_by = b.dispute_resolved_by;
+                if e.delivered_at.is_none() { e.delivered_at = b.delivered_at; }
                 e.updated_at = b.updated_at;
                 Ok(true)
             }
@@ -3362,5 +3531,271 @@ mod booking_tests {
     fn deliver_body_rejects_unknown_keys() {
         assert!(serde_json::from_str::<DeliverBookingInput>(r#"{"receivedBy": "x"}"#).is_err());
         assert!(serde_json::from_str::<DeliverBookingInput>(r#"{"received_by": "x"}"#).is_ok());
+    }
+    // ── Disputes and admin resolution ─────────────────────────────────────
+
+    /// A delivered booking (driver app), ready to be disputed, with the
+    /// carrier's email resolvable for event refs.
+    async fn delivered_booking() -> (Arc<FakeRepo>, MarketplaceService, MarketplaceBooking, Arc<FakeDispatch>, Uuid) {
+        let (repo, svc, _pay, d, b) = funded_with_dispatch().await;
+        let driver = Uuid::new_v4();
+        svc.accept_booking(b.id, b.carrier_id, with_driver(driver)).await.unwrap();
+        let b = repo.booking(b.id);
+        svc.apply_driver_event(DriverEventKind::Pickup, &task_event(&b, driver, Some(Uuid::new_v4()), None)).await.unwrap();
+        svc.apply_driver_event(DriverEventKind::Delivery, &task_event(&b, driver, None, Some(Uuid::new_v4()))).await.unwrap();
+
+        let carriers = Arc::new(crate::test_support::Carriers::default());
+        let mut c = crate::domain::entities::Carrier::new(
+            logisticos_types::TenantId::from_uuid(b.tenant_id), "Acme".into(), "ACME".into(), "ops@carrier.test".into(),
+            crate::domain::entities::SlaCommitment { on_time_target_pct: 90.0, max_delivery_days: 2, penalty_per_breach: 100 },
+        );
+        c.id = crate::domain::entities::CarrierId::from_uuid(b.carrier_id);
+        carriers.0.lock().unwrap().push(c);
+        let svc = svc.with_carriers(carriers);
+        (repo.clone(), svc, repo.booking(b.id), d, driver)
+    }
+
+    fn dispute_input(reason: &str) -> DisputeBookingInput { DisputeBookingInput { reason: reason.into() } }
+    fn resolve_input(outcome: DisputeOutcome, notes: &str) -> ResolveDisputeInput {
+        ResolveDisputeInput { outcome, resolution_notes: notes.into() }
+    }
+
+    async fn disputed_booking() -> (Arc<FakeRepo>, MarketplaceService, MarketplaceBooking, Arc<FakeDispatch>, Uuid) {
+        let (repo, svc, b, d, driver) = delivered_booking().await;
+        svc.dispute_booking(b.id, b.tenant_id, b.booked_by_user_id.unwrap(), dispute_input("box was empty")).await.unwrap();
+        (repo.clone(), svc, repo.booking(b.id), d, driver)
+    }
+
+    #[tokio::test]
+    async fn merchant_disputes_a_delivered_booking() {
+        let (repo, svc, b, _d, _driver) = delivered_booking().await;
+        let user = b.booked_by_user_id.unwrap();
+
+        let out = svc.dispute_booking(b.id, b.tenant_id, user, dispute_input("  box was empty  ")).await.unwrap();
+
+        assert_eq!(out.status, BookingStatus::Disputed);
+        let saved = repo.booking(b.id);
+        assert_eq!(saved.status, BookingStatus::Disputed);
+        assert_eq!(saved.dispute_reason.as_deref(), Some("box was empty"));
+        assert_eq!(saved.disputed_by, Some(user));
+        assert!(saved.disputed_at.is_some());
+        let evs = published(&svc, topics::MARKETPLACE_BOOKING_DISPUTED);
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0]["reason"], "box was empty");
+        assert_eq!(evs[0]["carrier_email"], "ops@carrier.test");
+    }
+
+    #[tokio::test]
+    async fn dispute_by_another_user_is_not_found() {
+        let (repo, svc, b, _d, _driver) = delivered_booking().await;
+        let user = b.booked_by_user_id.unwrap();
+
+        let other_user = svc.dispute_booking(b.id, b.tenant_id, Uuid::new_v4(), dispute_input("x")).await.unwrap_err();
+        let other_tenant = svc.dispute_booking(b.id, Uuid::new_v4(), user, dispute_input("x")).await.unwrap_err();
+        let missing = svc.dispute_booking(Uuid::new_v4(), b.tenant_id, user, dispute_input("x")).await.unwrap_err();
+
+        for e in [other_user, other_tenant, missing] {
+            assert!(matches!(e, AppError::NotFound { .. }), "{e:?}");
+        }
+        assert_eq!(repo.booking(b.id).status, BookingStatus::Delivered);
+        assert!(published(&svc, topics::MARKETPLACE_BOOKING_DISPUTED).is_empty());
+    }
+
+    #[tokio::test]
+    async fn dispute_reason_is_bounded() {
+        let (repo, svc, b, _d, _driver) = delivered_booking().await;
+        let user = b.booked_by_user_id.unwrap();
+        for bad in ["".to_string(), "   \n ".to_string(), "x".repeat(1001)] {
+            let e = svc.dispute_booking(b.id, b.tenant_id, user, DisputeBookingInput { reason: bad }).await.unwrap_err();
+            assert!(matches!(e, AppError::Validation(_)), "{e:?}");
+        }
+        assert_eq!(repo.booking(b.id).status, BookingStatus::Delivered);
+        // The bound is on the trimmed text, inclusive.
+        let padded = format!("  {}  ", "x".repeat(1000));
+        svc.dispute_booking(b.id, b.tenant_id, user, DisputeBookingInput { reason: padded }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn dispute_after_the_window_closes_is_refused() {
+        let (repo, svc, b, _d, _driver) = delivered_booking().await;
+        let svc = svc.with_dispute_window(1);
+        let mut old = repo.booking(b.id);
+        old.delivered_at = Some(Utc::now() - Duration::hours(2));
+        repo.save_booking(&old).await.unwrap();
+
+        let e = svc.dispute_booking(b.id, b.tenant_id, b.booked_by_user_id.unwrap(), dispute_input("late")).await.unwrap_err();
+
+        assert!(matches!(e, AppError::BusinessRule(_)), "{e:?}");
+        assert_eq!(repo.booking(b.id).status, BookingStatus::Delivered);
+    }
+
+    #[test]
+    fn an_out_of_range_window_falls_back_to_the_default() {
+        let repo = Arc::new(FakeRepo::default());
+        for bad in [0, -5, 721, i64::MAX] {
+            assert_eq!(service(repo.clone(), None).with_dispute_window(bad).dispute_window_hours, 48, "{bad}");
+        }
+        assert_eq!(service(repo.clone(), None).with_dispute_window(72).dispute_window_hours, 72);
+    }
+
+    #[tokio::test]
+    async fn a_lost_dispute_cas_is_a_conflict_and_publishes_nothing() {
+        let (repo, svc, b, _d, _driver) = delivered_booking().await;
+        repo.lose_transitions.store(1, std::sync::atomic::Ordering::SeqCst);
+
+        let e = svc.dispute_booking(b.id, b.tenant_id, b.booked_by_user_id.unwrap(), dispute_input("x")).await.unwrap_err();
+
+        assert!(matches!(e, AppError::Conflict(_)), "{e:?}");
+        assert_eq!(repo.booking(b.id).status, BookingStatus::Delivered);
+        assert!(published(&svc, topics::MARKETPLACE_BOOKING_DISPUTED).is_empty());
+    }
+
+    #[tokio::test]
+    async fn dispute_and_resolution_never_rewrite_the_whole_row() {
+        let (repo, svc, b, _d, _driver) = delivered_booking().await;
+        let saves = repo.saves.load(std::sync::atomic::Ordering::SeqCst);
+        svc.dispute_booking(b.id, b.tenant_id, b.booked_by_user_id.unwrap(), dispute_input("x")).await.unwrap();
+        svc.resolve_dispute(b.id, b.tenant_id, Uuid::new_v4(), resolve_input(DisputeOutcome::Delivered, "ok")).await.unwrap();
+        assert_eq!(repo.saves.load(std::sync::atomic::Ordering::SeqCst), saves, "save_booking / transition_booking were used");
+        let after = repo.booking(b.id);
+        assert_eq!(after.driver_id, b.driver_id);
+        assert_eq!(after.dispatch_assignment_id, b.dispatch_assignment_id);
+        assert_eq!(after.payment_status, b.payment_status);
+    }
+
+    #[tokio::test]
+    async fn admin_resolves_as_delivered() {
+        let (repo, svc, b, d, _driver) = disputed_booking().await;
+        let admin = Uuid::new_v4();
+        let releases_before = d.releases.lock().unwrap().len();
+
+        let out = svc.resolve_dispute(b.id, b.tenant_id, admin, resolve_input(DisputeOutcome::Delivered, "  POD checks out  ")).await.unwrap();
+
+        assert_eq!(out.status, BookingStatus::Delivered);
+        let saved = repo.booking(b.id);
+        assert_eq!(saved.status, BookingStatus::Delivered);
+        assert_eq!(saved.dispute_outcome, Some(DisputeOutcome::Delivered));
+        assert_eq!(saved.dispute_resolution_notes.as_deref(), Some("POD checks out"));
+        assert_eq!(saved.dispute_resolved_by, Some(admin));
+        assert!(saved.dispute_resolved_at.is_some());
+        let resolved = published(&svc, topics::MARKETPLACE_BOOKING_DISPUTE_RESOLVED);
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0]["outcome"], "delivered");
+        assert_eq!(resolved[0]["refund_due"], false);
+        assert_eq!(resolved[0]["carrier_email"], "ops@carrier.test");
+        // The delivery itself now stands: delivered is published again.
+        assert_eq!(published(&svc, topics::MARKETPLACE_BOOKING_DELIVERED).len(), 2);
+        assert_eq!(d.releases.lock().unwrap().len(), releases_before, "a delivered outcome does not release the hold");
+    }
+
+    #[tokio::test]
+    async fn admin_resolves_as_cancelled_with_refund_due() {
+        let (repo, svc, b, _d, _driver) = disputed_booking().await;
+
+        let out = svc.resolve_dispute(b.id, b.tenant_id, Uuid::new_v4(), resolve_input(DisputeOutcome::Cancelled, "never arrived")).await.unwrap();
+
+        assert_eq!(out.status, BookingStatus::Cancelled);
+        let saved = repo.booking(b.id);
+        assert_eq!(saved.status, BookingStatus::Cancelled);
+        assert_eq!(saved.dispute_outcome, Some(DisputeOutcome::Cancelled));
+        let resolved = published(&svc, topics::MARKETPLACE_BOOKING_DISPUTE_RESOLVED);
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0]["outcome"], "cancelled");
+        assert_eq!(resolved[0]["refund_due"], true);
+        assert_eq!(published(&svc, topics::MARKETPLACE_BOOKING_DELIVERED).len(), 1, "only the original delivery");
+    }
+
+    #[tokio::test]
+    async fn resolving_as_cancelled_releases_the_hold() {
+        let (repo, svc, b, d, _driver) = disputed_booking().await;
+        assert!(repo.booking(b.id).hold_placed_at.is_some());
+        let before = d.releases.lock().unwrap().len();
+
+        svc.resolve_dispute(b.id, b.tenant_id, Uuid::new_v4(), resolve_input(DisputeOutcome::Cancelled, "never arrived")).await.unwrap();
+
+        let releases = d.releases.lock().unwrap().clone();
+        assert_eq!(releases.len(), before + 1);
+        assert_eq!(releases.last().copied(), Some((b.tenant_id, b.shipment_id, b.id)));
+        assert!(repo.booking(b.id).hold_released_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_failed_hold_release_after_cancelling_is_left_for_the_sweeper() {
+        let (repo, svc, b, d, _driver) = disputed_booking().await;
+        d.release_fail_first.store(1, std::sync::atomic::Ordering::SeqCst);
+
+        svc.resolve_dispute(b.id, b.tenant_id, Uuid::new_v4(), resolve_input(DisputeOutcome::Cancelled, "never arrived")).await.unwrap();
+        assert_eq!(repo.booking(b.id).status, BookingStatus::Cancelled);
+        assert!(repo.booking(b.id).hold_released_at.is_none());
+
+        svc.sweep_hold_releases().await.unwrap();
+        assert!(repo.booking(b.id).hold_released_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn resolve_for_another_tenant_is_not_found() {
+        let (repo, svc, b, _d, _driver) = disputed_booking().await;
+        let e = svc.resolve_dispute(b.id, Uuid::new_v4(), Uuid::new_v4(), resolve_input(DisputeOutcome::Delivered, "x")).await.unwrap_err();
+        assert!(matches!(e, AppError::NotFound { .. }), "{e:?}");
+        let e = svc.resolve_dispute(Uuid::new_v4(), b.tenant_id, Uuid::new_v4(), resolve_input(DisputeOutcome::Delivered, "x")).await.unwrap_err();
+        assert!(matches!(e, AppError::NotFound { .. }), "{e:?}");
+        assert_eq!(repo.booking(b.id).status, BookingStatus::Disputed);
+    }
+
+    #[tokio::test]
+    async fn resolution_notes_are_bounded_and_only_a_disputed_booking_resolves() {
+        let (repo, svc, b, _d, _driver) = disputed_booking().await;
+        for bad in ["".to_string(), "  ".to_string(), "x".repeat(2001)] {
+            let e = svc.resolve_dispute(b.id, b.tenant_id, Uuid::new_v4(), ResolveDisputeInput { outcome: DisputeOutcome::Delivered, resolution_notes: bad }).await.unwrap_err();
+            assert!(matches!(e, AppError::Validation(_)), "{e:?}");
+        }
+        assert_eq!(repo.booking(b.id).status, BookingStatus::Disputed);
+
+        svc.resolve_dispute(b.id, b.tenant_id, Uuid::new_v4(), resolve_input(DisputeOutcome::Delivered, "ok")).await.unwrap();
+        let again = svc.resolve_dispute(b.id, b.tenant_id, Uuid::new_v4(), resolve_input(DisputeOutcome::Cancelled, "changed my mind")).await.unwrap_err();
+        assert!(matches!(again, AppError::BusinessRule(_)), "{again:?}");
+        let redispute = svc.dispute_booking(b.id, b.tenant_id, b.booked_by_user_id.unwrap(), dispute_input("again")).await.unwrap_err();
+        assert!(matches!(redispute, AppError::BusinessRule(_)), "{redispute:?}");
+    }
+
+    #[test]
+    fn dispute_bodies_reject_unknown_keys_and_unknown_outcomes() {
+        assert!(serde_json::from_str::<DisputeBookingInput>(r#"{"reason":"x","extra":1}"#).is_err());
+        assert!(serde_json::from_str::<DisputeBookingInput>(r#"{"reason":"x"}"#).is_ok());
+        assert!(serde_json::from_str::<ResolveDisputeInput>(r#"{"outcome":"delivered","resolution_notes":"x","extra":1}"#).is_err());
+        assert!(serde_json::from_str::<ResolveDisputeInput>(r#"{"outcome":"refunded","resolution_notes":"x"}"#).is_err());
+        let ok: ResolveDisputeInput = serde_json::from_str(r#"{"outcome":"cancelled","resolution_notes":"x"}"#).unwrap();
+        assert_eq!(ok.outcome, DisputeOutcome::Cancelled);
+    }
+
+    #[tokio::test]
+    async fn event_from_another_driver_is_ignored() {
+        let (repo, svc, b, driver) = dispatched_booking().await;
+        let stranger = Uuid::new_v4();
+        let before = repo.booking(b.id);
+
+        // Applied path.
+        let pickup = task_event(&b, stranger, Some(Uuid::new_v4()), None);
+        assert_eq!(svc.apply_driver_event(DriverEventKind::Pickup, &pickup).await.unwrap(), DriverEventOutcome::NotMarketplace);
+        let delivery = task_event(&b, stranger, None, Some(Uuid::new_v4()));
+        assert_eq!(svc.apply_driver_event(DriverEventKind::Delivery, &delivery).await.unwrap(), DriverEventOutcome::NotMarketplace);
+        let after = repo.booking(b.id);
+        assert_eq!(after.status, BookingStatus::Accepted);
+        assert_eq!(after.updated_at, before.updated_at);
+        assert!(after.pop_id.is_none() && after.pod_id.is_none());
+
+        // Evidence path: a cancelled booking whose shipment went to someone else.
+        let mut cancelled = repo.booking(b.id);
+        cancelled.status = BookingStatus::Cancelled;
+        repo.save_booking(&cancelled).await.unwrap();
+        assert_eq!(svc.apply_driver_event(DriverEventKind::Delivery, &delivery).await.unwrap(), DriverEventOutcome::NotMarketplace);
+        let after = repo.booking(b.id);
+        assert!(after.pod_id.is_none() && after.delivered_at.is_none());
+
+        // The booking's own driver still lands.
+        let own = task_event(&b, driver, None, Some(Uuid::new_v4()));
+        assert_eq!(svc.apply_driver_event(DriverEventKind::Delivery, &own).await.unwrap(), DriverEventOutcome::Evidence);
+        assert!(published(&svc, topics::MARKETPLACE_PICKUP_RECORDED).is_empty());
+        assert!(published(&svc, topics::MARKETPLACE_BOOKING_DELIVERED).is_empty());
     }
 }

@@ -936,6 +936,31 @@ impl MarketplaceRepository for PgMarketplaceRepository {
         Ok(r.rows_affected() == 1)
     }
 
+    async fn transition_dispute(
+        &self,
+        b: &MarketplaceBooking,
+        expected_status: &crate::domain::entities::BookingStatus,
+    ) -> anyhow::Result<bool> {
+        let r = sqlx::query(
+            "UPDATE carrier.marketplace_bookings SET \
+             status = $1, \
+             dispute_reason = $2, disputed_at = $3, disputed_by = $4, \
+             dispute_outcome = $5, dispute_resolution_notes = $6, \
+             dispute_resolved_at = $7, dispute_resolved_by = $8, \
+             delivered_at = COALESCE(delivered_at, $9), \
+             updated_at = $10 \
+             WHERE id = $11 AND tenant_id = $12 AND status = $13",
+        )
+        .bind(b.status.as_str())
+        .bind(&b.dispute_reason).bind(b.disputed_at).bind(b.disputed_by)
+        .bind(b.dispute_outcome.map(|o| o.as_str())).bind(&b.dispute_resolution_notes)
+        .bind(b.dispute_resolved_at).bind(b.dispute_resolved_by)
+        .bind(b.delivered_at).bind(b.updated_at)
+        .bind(b.id).bind(b.tenant_id).bind(expected_status.as_str())
+        .execute(&self.pool).await?;
+        Ok(r.rows_affected() == 1)
+    }
+
     async fn fill_late_evidence(
         &self,
         tenant_id: Uuid,

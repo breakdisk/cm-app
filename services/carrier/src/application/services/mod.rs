@@ -2,7 +2,7 @@ pub mod marketplace;
 
 pub use marketplace::{
     AcceptBookingInput, AcceptedBooking, AssignedDispatch, AuthorizedIntent, BookingError, BookingPayments, CreateBookingCommand, CreateListingCommand,
-    DeliverBookingInput, DispatchCallError, DriverEventKind, DriverEventOutcome, MarketplaceDispatch, MarketplaceService, PlacedBooking, parse_accept_body, RecordPickupInput, UpdateListingPatch,
+    DeliverBookingInput, DisputeBookingInput, DispatchCallError, DriverEventKind, DriverEventOutcome, MarketplaceDispatch, MarketplaceService, PlacedBooking, parse_accept_body, RecordPickupInput, ResolveDisputeInput, UpdateListingPatch,
 };
 
 use std::sync::Arc;

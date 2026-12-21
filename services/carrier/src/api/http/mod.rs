@@ -150,6 +150,8 @@ pub fn router() -> Router<AppState> {
         .route("/v1/marketplace/bookings",                     get(list_bookings).post(create_booking))
         .route("/v1/marketplace/my-bookings",                  get(list_my_bookings))
         .route("/v1/marketplace/bookings/:booking_id/cancel",  post(cancel_booking))
+        .route("/v1/marketplace/bookings/:booking_id/dispute", post(dispute_booking))
+        .route("/v1/marketplace/bookings/:booking_id/resolve-dispute", post(admin_marketplace::admin_resolve_dispute))
         .route("/v1/marketplace/bookings/:booking_id/accept",  post(accept_booking))
         .route("/v1/marketplace/bookings/:booking_id/driver",  post(change_booking_driver))
         .route("/v1/marketplace/bookings/:booking_id/reject",  post(reject_booking))
@@ -696,6 +698,23 @@ async fn cancel_booking(
     let booking = state
         .marketplace_svc
         .cancel_booking_by_merchant(booking_id, claims.tenant_id, claims.user_id)
+        .await?;
+    Ok::<_, AppError>((StatusCode::OK, Json(serde_json::json!({ "booking": booking }))))
+}
+
+/// POST /v1/marketplace/bookings/:booking_id/dispute
+/// The merchant who placed a booking disputes it (in transit, or inside the
+/// post-delivery window). Not the booker -> 404, like a missing booking.
+async fn dispute_booking(
+    State(state): State<AppState>,
+    claims: AuthClaims,
+    Path(booking_id): Path<Uuid>,
+    Json(input): Json<crate::application::services::DisputeBookingInput>,
+) -> impl IntoResponse {
+    claims.require_permission(permissions::MARKETPLACE_BOOK)?;
+    let booking = state
+        .marketplace_svc
+        .dispute_booking(booking_id, claims.tenant_id, claims.user_id, input)
         .await?;
     Ok::<_, AppError>((StatusCode::OK, Json(serde_json::json!({ "booking": booking }))))
 }
