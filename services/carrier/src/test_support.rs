@@ -152,6 +152,13 @@ impl MarketplaceRepository for Market {
                 && b.dispatch_error.as_deref().is_none_or(|e| e == "DISPATCH_UNAVAILABLE"))
             .cloned().collect(), limit, 0))
     }
+    async fn mark_hold_released(&self, t: Uuid, id: Uuid, at: chrono::DateTime<Utc>) -> anyhow::Result<bool> {
+        let mut all = self.bookings.lock().unwrap();
+        match all.iter_mut().find(|b| b.id == id && b.tenant_id == t && b.hold_released_at.is_none()) {
+            Some(b) => { b.hold_released_at = Some(at); Ok(true) }
+            None => Ok(false),
+        }
+    }
     async fn list_bookings_awaiting_hold_release(&self, limit: i64) -> anyhow::Result<Vec<MarketplaceBooking>> {
         Ok(page(self.bookings.lock().unwrap().iter()
             .filter(|b| matches!(b.status, BookingStatus::Rejected | BookingStatus::Cancelled)

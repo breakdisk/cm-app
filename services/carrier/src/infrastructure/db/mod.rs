@@ -872,6 +872,14 @@ impl MarketplaceRepository for PgMarketplaceRepository {
         rows.into_iter().map(MarketplaceBooking::try_from).collect()
     }
 
+    async fn mark_hold_released(&self, tenant_id: Uuid, booking_id: Uuid, at: DateTime<Utc>) -> anyhow::Result<bool> {
+        let r = sqlx::query(
+            "UPDATE carrier.marketplace_bookings SET hold_released_at = $1, updated_at = $1 \
+             WHERE id = $2 AND tenant_id = $3 AND hold_released_at IS NULL",
+        ).bind(at).bind(booking_id).bind(tenant_id).execute(&self.pool).await?;
+        Ok(r.rows_affected() == 1)
+    }
+
     async fn list_bookings_awaiting_hold_release(&self, limit: i64) -> anyhow::Result<Vec<MarketplaceBooking>> {
         let rows = sqlx::query_as::<_, MarketplaceBookingRow>(
             &format!(

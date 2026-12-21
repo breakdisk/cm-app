@@ -136,6 +136,10 @@ pub trait MarketplaceRepository: Send + Sync {
     async fn list_bookings_awaiting_dispatch(&self, limit: i64) -> anyhow::Result<Vec<MarketplaceBooking>>;
     /// Rejected/cancelled bookings whose dispatch hold was placed and never released.
     async fn list_bookings_awaiting_hold_release(&self, limit: i64) -> anyhow::Result<Vec<MarketplaceBooking>>;
+    /// Narrow write: stamp `hold_released_at` only if still NULL. Never touches
+    /// other columns, so it cannot clobber a concurrent compare-and-set write.
+    /// Returns whether a row was updated.
+    async fn mark_hold_released(&self, tenant_id: Uuid, booking_id: Uuid, at: DateTime<Utc>) -> anyhow::Result<bool>;
     async fn find_booking_by_id(&self, id: Uuid) -> anyhow::Result<Option<MarketplaceBooking>>;
     async fn list_bookings_by_carrier(
         &self,

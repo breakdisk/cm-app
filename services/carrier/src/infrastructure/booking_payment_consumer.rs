@@ -309,13 +309,13 @@ pub(crate) async fn handle_failed(
     booking.payment_failed().map_err(|e| anyhow::anyhow!("{e}"))?;
     // Infallible from Pending, and a booking whose payment never landed cannot
     // have left Pending — the carrier was never shown it.
-    let _ = booking.expire();
+    let newly_cancelled = booking.expire().is_ok();
     repo.save_booking(&booking).await?;
 
     // The shipment was held for this booking at create time; free it so the
     // merchant can book again and dispatch can serve it.
     if let Some(svc) = svc {
-        svc.after_payment_failed(&mut booking).await;
+        svc.after_payment_failed(&mut booking, newly_cancelled).await;
     }
 
     tracing::warn!(%booking_id, %reason, "booking payment failed — booking cancelled");
