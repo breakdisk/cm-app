@@ -7,7 +7,7 @@
  * dispute window.
  */
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { motion, AnimatePresence } from "framer-motion";
 import { X, PackageCheck, Loader2 } from "lucide-react";
 import { cn } from "@/lib/design-system/cn";
@@ -31,9 +31,31 @@ export function DeliverModal({ open, onClose, booking, onConfirm }: Props) {
   const [receivedBy, setReceivedBy] = useState("");
   const [notes, setNotes]           = useState("");
   const [busy, setBusy]             = useState(false);
+  const inFlight                    = useRef(false);
+  const dialogRef                   = useRef<HTMLDivElement>(null);
+  const triggerRef                  = useRef<HTMLElement | null>(null);
   const [error, setError]           = useState<string | null>(null);
 
+  // Focus moves into the dialog on open and back to the trigger on close; Escape closes unless saving.
+  useEffect(() => {
+    if (!open) return;
+    triggerRef.current = document.activeElement as HTMLElement | null;
+    const t = window.setTimeout(() => document.getElementById("deliver-received-by")?.focus(), 0);
+    function onKey(e: KeyboardEvent) {
+      if (e.key === "Escape" && !inFlight.current) onClose();
+    }
+    document.addEventListener("keydown", onKey);
+    return () => {
+      window.clearTimeout(t);
+      document.removeEventListener("keydown", onKey);
+      triggerRef.current?.focus?.();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open]);
+
   async function handleConfirm() {
+    if (inFlight.current) return;
+    inFlight.current = true;
     setBusy(true);
     setError(null);
     try {
@@ -46,6 +68,7 @@ export function DeliverModal({ open, onClose, booking, onConfirm }: Props) {
     } catch (e) {
       setError(e instanceof Error ? e.message : "Could not mark the booking delivered.");
     } finally {
+      inFlight.current = false;
       setBusy(false);
     }
   }
@@ -57,7 +80,7 @@ export function DeliverModal({ open, onClose, booking, onConfirm }: Props) {
           initial={{ opacity: 0 }}
           animate={{ opacity: 1 }}
           exit={{ opacity: 0 }}
-          onClick={onClose}
+          onClick={() => { if (!inFlight.current) onClose(); }}
           className="fixed inset-0 z-50 flex items-end justify-center bg-black/70 p-3 backdrop-blur-sm sm:items-center sm:p-4"
         >
           <motion.div
@@ -65,6 +88,10 @@ export function DeliverModal({ open, onClose, booking, onConfirm }: Props) {
             animate={{ opacity: 1, scale: 1,    y: 0 }}
             exit={{    opacity: 0, scale: 0.96, y: 8 }}
             transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
+            ref={dialogRef}
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="deliver-booking-title"
             onClick={(e) => e.stopPropagation()}
             className="max-h-[92vh] w-full max-w-md overflow-y-auto rounded-2xl border border-glass-border bg-canvas-100/95 shadow-2xl"
           >
@@ -74,13 +101,15 @@ export function DeliverModal({ open, onClose, booking, onConfirm }: Props) {
                   <PackageCheck className="h-4 w-4 text-green-signal" />
                 </div>
                 <div className="min-w-0">
-                  <p className="font-heading text-sm font-semibold text-white">Mark Delivered</p>
+                  <p id="deliver-booking-title" className="font-heading text-sm font-semibold text-white">Mark Delivered</p>
                   <p className="truncate font-mono text-2xs text-white/40">{booking.awb}</p>
                 </div>
               </div>
               <button
                 onClick={onClose}
-                className="rounded-md p-1 text-white/40 transition-colors hover:bg-glass-100 hover:text-white"
+                disabled={busy}
+                aria-label="Close"
+                className="rounded-md p-1 text-white/40 transition-colors hover:bg-glass-100 hover:text-white disabled:opacity-50"
                 title="Close"
               >
                 <X className="h-4 w-4" />

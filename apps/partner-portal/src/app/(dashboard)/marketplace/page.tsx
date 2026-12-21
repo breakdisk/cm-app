@@ -49,6 +49,7 @@ import {
   updateListing,
   deleteListing,
   acceptBooking,
+  canChangeDriver,
   changeBookingDriver,
   deliverBooking,
   describeDispatchError,
@@ -1171,7 +1172,7 @@ function MarketplacePageInner() {
                             </button>
                           </div>
                         )}
-                        {b.status === "accepted" && b.driver_id && !b.dispatched_at && (
+                        {canChangeDriver(b) && (
                           <button
                             onClick={() => openAcceptFor(b, "change")}
                             className="flex h-7 items-center gap-1 rounded-md border border-amber-400/40 px-2 text-2xs font-mono text-amber-400 transition-all hover:bg-amber-400/10"

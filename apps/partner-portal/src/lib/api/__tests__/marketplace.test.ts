@@ -8,6 +8,7 @@ let changeBookingDriver: Api["changeBookingDriver"];
 let deliverBooking: Api["deliverBooking"];
 let fetchCarrierDrivers: Api["fetchCarrierDrivers"];
 let describeDispatchError: Api["describeDispatchError"];
+let canChangeDriver: Api["canChangeDriver"];
 
 // doMock + a late import: the import must see the mock, and a hoisted jest.mock
 // is not applied under next/jest's SWC transform with @jest/globals.
@@ -15,7 +16,7 @@ beforeAll(async () => {
   jest.doMock("@/lib/auth/auth-fetch", () => ({
     authFetch: (url: string, init?: RequestInit) => authFetch(url, init),
   }));
-  ({ acceptBooking, changeBookingDriver, deliverBooking, fetchCarrierDrivers, describeDispatchError } =
+  ({ acceptBooking, changeBookingDriver, deliverBooking, fetchCarrierDrivers, describeDispatchError, canChangeDriver } =
     await import("../marketplace"));
 });
 
@@ -84,5 +85,15 @@ describe("marketplace api", () => {
     const ds = await fetchCarrierDrivers();
     expect(ds.map((d) => d.id)).toEqual(["1"]);
     expect(ds[0].name).toBe("A B");
+  });
+
+  it("canChangeDriver only for a stored refusal on an undispatched accepted booking", () => {
+    const base = { status: "accepted" as const, driver_id: "d", dispatched_at: null, dispatch_error: null as string | null };
+    expect(canChangeDriver(base)).toBe(false);
+    expect(canChangeDriver({ ...base, dispatch_error: "DISPATCH_UNAVAILABLE" })).toBe(false);
+    expect(canChangeDriver({ ...base, dispatch_error: "DRIVER_BUSY" })).toBe(true);
+    expect(canChangeDriver({ ...base, dispatch_error: "DRIVER_BUSY", driver_id: null })).toBe(false);
+    expect(canChangeDriver({ ...base, dispatch_error: "DRIVER_BUSY", dispatched_at: "x" })).toBe(false);
+    expect(canChangeDriver({ ...base, dispatch_error: "DRIVER_BUSY", status: "in_transit" })).toBe(false);
   });
 });

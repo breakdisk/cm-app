@@ -240,6 +240,19 @@ async function bookingPost(path: string, body: unknown): Promise<MarketplaceBook
   throw new Error(message || `POST ${path} failed (HTTP ${res.status})`);
 }
 
+/** True only for a stored dispatch refusal (not "still retrying") on an accepted, driver-assigned, undispatched booking. */
+export function canChangeDriver(
+  b: Pick<MarketplaceBooking, "status" | "driver_id" | "dispatched_at" | "dispatch_error">,
+): boolean {
+  return (
+    b.status === "accepted" &&
+    b.driver_id !== null &&
+    !b.dispatched_at &&
+    !!b.dispatch_error &&
+    b.dispatch_error !== "DISPATCH_UNAVAILABLE"
+  );
+}
+
 /** Accept a booking. `driverId` null = an outside driver who is not on the app. */
 export async function acceptBooking(id: string, driverId: string | null): Promise<MarketplaceBooking> {
   return bookingPost(`/v1/marketplace/bookings/${id}/accept`, { driver_id: driverId });
