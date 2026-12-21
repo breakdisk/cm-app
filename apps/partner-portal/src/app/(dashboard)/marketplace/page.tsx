@@ -35,6 +35,8 @@ import {
   Check,
   XCircle,
   Receipt as ReceiptIcon,
+  PackageCheck,
+  UserRound,
 } from "lucide-react";
 
 import { GlassCard } from "@/components/ui/glass-card";
@@ -47,6 +49,9 @@ import {
   updateListing,
   deleteListing,
   acceptBooking,
+  changeBookingDriver,
+  deliverBooking,
+  describeDispatchError,
   rejectBooking,
   recordPickup,
   formatCentsPhp,
@@ -60,6 +65,8 @@ import {
 } from "@/lib/api/marketplace";
 import { ReceiptModal } from "@/components/marketplace/ReceiptModal";
 import { PickupModal, type PickupModalBooking } from "@/components/marketplace/PickupModal";
+import { AcceptBookingModal, type AcceptModalBooking } from "@/components/marketplace/AcceptBookingModal";
+import { DeliverModal, type DeliverModalBooking } from "@/components/marketplace/DeliverModal";
 import { useCarrier } from "@/contexts/carrier-context";
 
 // ── Status styling ────────────────────────────────────────────────────────────
@@ -542,6 +549,43 @@ function Field({ label, children }: { label: string; children: React.ReactNode }
 
 // ── Main page ─────────────────────────────────────────────────────────────────
 
+/** Driver / dispatch / dispute lines under a booking's status. */
+function BookingDriverNote({ b }: { b: MarketplaceBooking }) {
+  const lines: Array<{ text: string; tone: "muted" | "amber" | "red" | "green" }> = [];
+  if (b.status === "accepted" || b.status === "in_transit" || b.status === "delivered" || b.status === "disputed") {
+    if (!b.driver_id) {
+      lines.push({ text: "Outside driver", tone: "muted" });
+    } else if (b.dispatched_at) {
+      lines.push({ text: "Dispatched to your driver", tone: "green" });
+    } else if (b.status === "accepted") {
+      if (!b.dispatch_error || b.dispatch_error === "DISPATCH_UNAVAILABLE") {
+        lines.push({
+          text: b.dispatch_error ? "Dispatch delayed, still retrying" : "Dispatch pending",
+          tone: "amber",
+        });
+      } else {
+        lines.push({ text: describeDispatchError(b.dispatch_error), tone: "red" });
+      }
+    }
+  }
+  if (b.status === "disputed" && b.dispute_reason) {
+    lines.push({ text: `Disputed: ${b.dispute_reason}`, tone: "red" });
+  } else if (b.dispute_outcome) {
+    lines.push({ text: `Dispute ${b.dispute_outcome.replace(/_/g, " ")}`, tone: "muted" });
+  }
+  if (lines.length === 0) return null;
+  const TONE = { muted: "text-white/40", amber: "text-amber-400", red: "text-red-signal", green: "text-green-signal" };
+  return (
+    <div className="mt-1.5 space-y-0.5">
+      {lines.map((l) => (
+        <p key={l.text} className={cn("max-w-[260px] break-words text-2xs", TONE[l.tone])}>
+          {l.text}
+        </p>
+      ))}
+    </div>
+  );
+}
+
 function MarketplacePageInner() {
   const searchParams = useSearchParams();
   // Deep-link params (from /admin/marketplace, /partner/orders reverse link):
@@ -643,17 +687,45 @@ function MarketplacePageInner() {
     }
   }
 
-  async function handleAccept(b: MarketplaceBooking) {
-    setRespondingTo(b.id);
-    setActionError(null);
+  // Accept / change-driver share one modal; the modal shows refusals inline.
+  const [acceptModal, setAcceptModal] = useState<
+    { booking: AcceptModalBooking; mode: "accept" | "change"; currentDriverId: string | null } | null
+  >(null);
+  const [deliverModal, setDeliverModal] = useState<DeliverModalBooking | null>(null);
+
+  function openAcceptFor(b: MarketplaceBooking, mode: "accept" | "change") {
+    setAcceptModal({
+      mode,
+      currentDriverId: b.driver_id,
+      booking: { id: b.id, awb: b.awb, pickup_label: b.pickup_label, dropoff_label: b.dropoff_label },
+    });
+  }
+
+  async function handleAcceptSubmit(driverId: string | null) {
+    if (!acceptModal) return;
+    const { booking, mode } = acceptModal;
     try {
-      await acceptBooking(b.id);
+      if (mode === "accept") await acceptBooking(booking.id, driverId);
+      else await changeBookingDriver(booking.id, driverId);
     } catch (e) {
-      if (mountedRef.current) setActionError(e instanceof Error ? e.message : "Could not accept the booking.");
-    } finally {
+      // A 409 means the booking moved on under us; show the state as it is now.
       await refresh();
-      setRespondingTo(null);
+      throw e;
     }
+    setAcceptModal(null);
+    await refresh();
+  }
+
+  async function handleDeliver(input: { received_by?: string; notes?: string }) {
+    if (!deliverModal) return;
+    try {
+      await deliverBooking(deliverModal.id, input);
+    } catch (e) {
+      await refresh();
+      throw e;
+    }
+    setDeliverModal(null);
+    await refresh();
   }
 
   async function handleReject(b: MarketplaceBooking) {
@@ -1071,7 +1143,7 @@ function MarketplacePageInner() {
                       )}
                     </td>
                     <td className="px-5 py-3">
-                      <div className="flex items-center gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
                         <NeonBadge variant={BOOKING_STATUS_VARIANT[b.status]} dot>
                           {b.status.replace("_", " ")}
                         </NeonBadge>
@@ -1080,10 +1152,10 @@ function MarketplacePageInner() {
                           // downstream dispatch enqueue (ADR-0013 §Booking flow).
                           <div className="flex items-center gap-1">
                             <button
-                              onClick={() => handleAccept(b)}
+                              onClick={() => openAcceptFor(b, "accept")}
                               disabled={respondingTo === b.id}
                               className="flex h-7 items-center gap-1 rounded-md border border-green-signal/40 bg-green-surface px-2 text-2xs font-mono text-green-signal transition-all hover:shadow-[0_0_8px_rgba(0,255,136,0.4)] disabled:opacity-50"
-                              title="Accept booking"
+                              title="Accept booking and choose a driver"
                             >
                               <Check className="h-3 w-3" />
                               Accept
@@ -1099,7 +1171,17 @@ function MarketplacePageInner() {
                             </button>
                           </div>
                         )}
-                        {b.status === "accepted" && !b.picked_up_at && (
+                        {b.status === "accepted" && b.driver_id && !b.dispatched_at && (
+                          <button
+                            onClick={() => openAcceptFor(b, "change")}
+                            className="flex h-7 items-center gap-1 rounded-md border border-amber-400/40 px-2 text-2xs font-mono text-amber-400 transition-all hover:bg-amber-400/10"
+                            title="Choose a different driver"
+                          >
+                            <UserRound className="h-3 w-3" />
+                            Change driver
+                          </button>
+                        )}
+                        {b.status === "accepted" && !b.driver_id && !b.picked_up_at && (
                           <button
                             onClick={() => openPickupFor(b)}
                             className="flex h-7 items-center gap-1 rounded-md border border-green-signal/40 bg-green-surface px-2 text-2xs font-mono text-green-signal transition-all hover:shadow-[0_0_8px_rgba(0,255,136,0.4)]"
@@ -1107,6 +1189,20 @@ function MarketplacePageInner() {
                           >
                             <Truck className="h-3 w-3" />
                             Record Pickup
+                          </button>
+                        )}
+                        {b.status === "in_transit" && !b.driver_id && (
+                          <button
+                            onClick={() =>
+                              setDeliverModal({
+                                id: b.id, awb: b.awb, pickup_label: b.pickup_label, dropoff_label: b.dropoff_label,
+                              })
+                            }
+                            className="flex h-7 items-center gap-1 rounded-md border border-green-signal/40 bg-green-surface px-2 text-2xs font-mono text-green-signal transition-all hover:shadow-[0_0_8px_rgba(0,255,136,0.4)]"
+                            title="Record that the cargo was delivered"
+                          >
+                            <PackageCheck className="h-3 w-3" />
+                            Mark delivered
                           </button>
                         )}
                         {b.status !== "pending" && b.status !== "rejected" && b.status !== "cancelled" && (
@@ -1120,6 +1216,7 @@ function MarketplacePageInner() {
                           </button>
                         )}
                       </div>
+                      <BookingDriverNote b={b} />
                     </td>
                   </tr>
                 ))
@@ -1141,6 +1238,22 @@ function MarketplacePageInner() {
         open={receiptBooking !== null}
         onClose={() => setReceiptBooking(null)}
         booking={receiptBooking}
+      />
+
+      <AcceptBookingModal
+        open={acceptModal !== null}
+        onClose={() => setAcceptModal(null)}
+        booking={acceptModal?.booking ?? null}
+        mode={acceptModal?.mode ?? "accept"}
+        currentDriverId={acceptModal?.currentDriverId ?? null}
+        onSubmit={handleAcceptSubmit}
+      />
+
+      <DeliverModal
+        open={deliverModal !== null}
+        onClose={() => setDeliverModal(null)}
+        booking={deliverModal}
+        onConfirm={handleDeliver}
       />
 
       {/* ── Pickup transition modal ──────────────────────────────────────── */}

@@ -82,6 +82,20 @@ export interface MarketplaceBooking {
   picked_up_at:          string | null;
   picked_up_by:          string | null;
   pickup_notes:          string | null;
+  /** Driver on the booking (a carrier's own driver on the app); null = outside driver. */
+  driver_id:             string | null;
+  dispatch_assignment_id: string | null;
+  dispatched_at:         string | null;
+  /** 'DISPATCH_UNAVAILABLE' = still retrying; any other code is a stored refusal. */
+  dispatch_error:        string | null;
+  /** Present on accept / change-driver responses only. */
+  dispatch_pending?:     boolean;
+  delivered_at:          string | null;
+  disputed_at:           string | null;
+  dispute_reason:        string | null;
+  dispute_outcome:       string | null;
+  pop_id:                string | null;
+  pod_id:                string | null;
   booked_by_user_id:     string | null;
   payment_method:        BookingPaymentMethod;
   payment_status:        BookingPaymentStatus;
@@ -186,8 +200,82 @@ export async function fetchBookings(): Promise<MarketplaceBooking[]> {
   return data.bookings;
 }
 
-export async function acceptBooking(id: string): Promise<MarketplaceBooking | null> {
-  return apiPost<MarketplaceBooking>(`/v1/marketplace/bookings/${id}/accept`);
+/** Plain-English text for a dispatch refusal code. Unknown codes are returned as-is. */
+export function describeDispatchError(code: string): string {
+  switch (code) {
+    case "DRIVER_NOT_FOUND":     return "That driver could not be found. Pick another driver.";
+    case "DRIVER_NOT_CARRIERS":  return "That driver does not belong to your fleet. Pick another driver.";
+    case "DRIVER_INACTIVE":      return "That driver is inactive. Pick another driver.";
+    case "DRIVER_NOT_COMPLIANT": return "That driver is not compliant yet \u2014 finish their documents or pick another driver.";
+    case "DRIVER_BUSY":          return "That driver is busy with another job. Pick another driver.";
+    case "HOLD_MISSING":         return "This booking's shipment hold is missing. Refresh and try again.";
+    default:                     return code;
+  }
+}
+
+const DISPATCH_CODES = [
+  "DRIVER_NOT_FOUND", "DRIVER_NOT_CARRIERS", "DRIVER_INACTIVE",
+  "DRIVER_NOT_COMPLIANT", "DRIVER_BUSY", "HOLD_MISSING",
+];
+
+/** POST that turns dispatch refusals, 503 and 409 into readable errors. */
+async function bookingPost(path: string, body: unknown): Promise<MarketplaceBooking> {
+  const res = await authFetch(`${API_BASE}${path}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  if (res.ok) return res.json() as Promise<MarketplaceBooking>;
+  const parsed = (await res.json().catch(() => null)) as { error?: { code?: string; message?: string } } | null;
+  const code = parsed?.error?.code ?? "";
+  const message = parsed?.error?.message ?? "";
+  if (res.status === 503) {
+    throw new Error("Dispatch is unavailable right now. Nothing was charged \u2014 try again in a minute.");
+  }
+  const dispatchCode = DISPATCH_CODES.find((c) => code.includes(c) || message.includes(c));
+  if (dispatchCode) throw new Error(describeDispatchError(dispatchCode));
+  if (res.status === 409) {
+    throw new Error(message || "This booking was already answered or has moved on. Refresh to see its current state.");
+  }
+  throw new Error(message || `POST ${path} failed (HTTP ${res.status})`);
+}
+
+/** Accept a booking. `driverId` null = an outside driver who is not on the app. */
+export async function acceptBooking(id: string, driverId: string | null): Promise<MarketplaceBooking> {
+  return bookingPost(`/v1/marketplace/bookings/${id}/accept`, { driver_id: driverId });
+}
+
+/** Change the driver while the booking is accepted and not yet dispatched. */
+export async function changeBookingDriver(id: string, driverId: string | null): Promise<MarketplaceBooking> {
+  return bookingPost(`/v1/marketplace/bookings/${id}/driver`, { driver_id: driverId });
+}
+
+/** Mark an outside-driver booking delivered. The JSON body is required, even when empty. */
+export async function deliverBooking(
+  id: string,
+  input: { received_by?: string; notes?: string },
+): Promise<MarketplaceBooking> {
+  return bookingPost(`/v1/marketplace/bookings/${id}/deliver`, input);
+}
+
+export interface CarrierDriver {
+  id:                string;
+  name:              string;
+  compliance_status: string;
+}
+
+/** Active drivers this partner can see (driver-ops scopes the list server-side). */
+export async function fetchCarrierDrivers(): Promise<CarrierDriver[]> {
+  const res = await authFetch(`${API_BASE}/v1/drivers`);
+  if (!res.ok) throw new Error(`Could not load drivers (HTTP ${res.status})`);
+  const json = (await res.json()) as { data?: Array<Record<string, unknown>> };
+  return (json.data ?? [])
+    .filter((d) => d.is_active !== false)
+    .map((d) => ({
+      id:   String(d.id),
+      name: `${d.first_name ?? ""} ${d.last_name ?? ""}`.trim() || "Unnamed driver",
+      compliance_status: String(d.compliance_status ?? "compliant"),
+    }));
 }
 
 export async function rejectBooking(id: string): Promise<MarketplaceBooking | null> {
