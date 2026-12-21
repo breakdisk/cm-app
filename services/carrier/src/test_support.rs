@@ -274,7 +274,8 @@ impl MarketplaceRepository for Market {
     async fn list_bookings_awaiting_hold_release(&self, limit: i64) -> anyhow::Result<Vec<MarketplaceBooking>> {
         Ok(page(self.bookings.lock().unwrap().iter()
             .filter(|b| matches!(b.status, BookingStatus::Rejected | BookingStatus::Cancelled)
-                && b.hold_placed_at.is_some() && b.hold_released_at.is_none())
+                && b.hold_placed_at.is_some() && b.hold_released_at.is_none()
+                && b.dispute_outcome.is_none())
             .cloned().collect(), limit, 0))
     }
     async fn list_bookings_by_carrier(&self, _c: Uuid, _l: i64, _o: i64) -> anyhow::Result<Vec<MarketplaceBooking>> { Ok(vec![]) }

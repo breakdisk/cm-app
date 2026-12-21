@@ -1028,7 +1028,7 @@ impl MarketplaceService {
         let expected = booking.status.clone();
         booking
             .dispute(user_id, reason.clone(), Utc::now(), self.dispute_window_hours)
-            .map_err(|e| AppError::BusinessRule(e.to_string()))?;
+            .map_err(|e| AppError::Conflict(e.to_string()))?;
         // Status and dispute columns only: never a whole-row write.
         if !self.repo.transition_dispute(&booking, &expected).await.map_err(AppError::internal)? {
             return Err(AppError::Conflict(CONFLICT_MESSAGE.into()));
@@ -1085,10 +1085,12 @@ impl MarketplaceService {
         self.emit(topics::MARKETPLACE_BOOKING_DISPUTE_RESOLVED, "marketplace.booking.dispute_resolved", booking.tenant_id, payload).await;
 
         match input.outcome {
-            DisputeOutcome::Delivered => self.publish_delivered(&booking, CompletionSource::Portal).await,
-            // The booking is over: free the shipment. Best effort -- a failure
-            // leaves hold_released_at NULL for the sweeper.
-            DisputeOutcome::Cancelled => self.release_hold_for(&mut booking).await,
+            DisputeOutcome::Delivered => self.publish_delivered(&booking, CompletionSource::Portal, true).await,
+            // A disputed booking was picked up, and an outside-driver job's
+            // dispatch row is still `held`: releasing it would send a platform
+            // driver to an empty origin. The shipment stays held for ops.
+            DisputeOutcome::Cancelled => tracing::info!(booking_id = %booking.id, shipment_id = %booking.shipment_id,
+                "dispute resolved as cancelled; the shipment stays held in dispatch for operations"),
         }
         Ok(booking)
     }
@@ -1438,7 +1440,7 @@ impl MarketplaceService {
         if !self.repo.transition_lifecycle(&booking, &expected).await.map_err(AppError::internal)? {
             return Err(AppError::Conflict(CONFLICT_MESSAGE.into()));
         }
-        self.publish_delivered(&booking, CompletionSource::Portal).await;
+        self.publish_delivered(&booking, CompletionSource::Portal, false).await;
         Ok(booking)
     }
 
@@ -1454,13 +1456,14 @@ impl MarketplaceService {
         self.emit(topics::MARKETPLACE_PICKUP_RECORDED, "marketplace.pickup.recorded", booking.tenant_id, payload).await;
     }
 
-    async fn publish_delivered(&self, booking: &MarketplaceBooking, source: CompletionSource) {
+    async fn publish_delivered(&self, booking: &MarketplaceBooking, source: CompletionSource, via_dispute_resolution: bool) {
         let at = booking.delivered_at.unwrap_or_else(Utc::now);
         let payload = logisticos_events::payloads::MarketplaceBookingDelivered {
             booking:      booking_ref(booking, self.carrier_email(booking.carrier_id).await),
             source:       source.as_str().to_string(),
             delivered_at: at.to_rfc3339(),
             pod_id:       booking.pod_id,
+            via_dispute_resolution,
         };
         self.emit(topics::MARKETPLACE_BOOKING_DELIVERED, "marketplace.booking.delivered", booking.tenant_id, payload).await;
     }
@@ -1520,7 +1523,7 @@ impl MarketplaceService {
             }
             match kind {
                 DriverEventKind::Pickup   => self.publish_pickup(&booking, CompletionSource::DriverApp).await,
-                DriverEventKind::Delivery => self.publish_delivered(&booking, CompletionSource::DriverApp).await,
+                DriverEventKind::Delivery => self.publish_delivered(&booking, CompletionSource::DriverApp, false).await,
             }
             return Ok(DriverEventOutcome::Applied);
         }
@@ -1836,7 +1839,8 @@ mod booking_tests {
     async fn list_bookings_awaiting_hold_release(&self, limit: i64) -> anyhow::Result<Vec<MarketplaceBooking>> {
         Ok(self.bookings.lock().unwrap().iter()
             .filter(|b| matches!(b.status, BookingStatus::Rejected | BookingStatus::Cancelled)
-                && b.hold_placed_at.is_some() && b.hold_released_at.is_none())
+                && b.hold_placed_at.is_some() && b.hold_released_at.is_none()
+                && b.dispute_outcome.is_none())
             .take(usize::try_from(limit).unwrap_or(0)).cloned().collect())
     }
         async fn save_booking(&self, b: &MarketplaceBooking) -> anyhow::Result<()> {
@@ -3625,7 +3629,7 @@ mod booking_tests {
 
         let e = svc.dispute_booking(b.id, b.tenant_id, b.booked_by_user_id.unwrap(), dispute_input("late")).await.unwrap_err();
 
-        assert!(matches!(e, AppError::BusinessRule(_)), "{e:?}");
+        assert!(matches!(e, AppError::Conflict(_)), "{e:?}");
         assert_eq!(repo.booking(b.id).status, BookingStatus::Delivered);
     }
 
@@ -3683,8 +3687,11 @@ mod booking_tests {
         assert_eq!(resolved[0]["outcome"], "delivered");
         assert_eq!(resolved[0]["refund_due"], false);
         assert_eq!(resolved[0]["carrier_email"], "ops@carrier.test");
-        // The delivery itself now stands: delivered is published again.
-        assert_eq!(published(&svc, topics::MARKETPLACE_BOOKING_DELIVERED).len(), 2);
+        // The delivery itself now stands: delivered is published again, flagged.
+        let delivered = published(&svc, topics::MARKETPLACE_BOOKING_DELIVERED);
+        assert_eq!(delivered.len(), 2);
+        assert_eq!(delivered[0]["via_dispute_resolution"], false);
+        assert_eq!(delivered[1]["via_dispute_resolution"], true);
         assert_eq!(d.releases.lock().unwrap().len(), releases_before, "a delivered outcome does not release the hold");
     }
 
@@ -3706,30 +3713,44 @@ mod booking_tests {
     }
 
     #[tokio::test]
-    async fn resolving_as_cancelled_releases_the_hold() {
+    async fn resolving_as_cancelled_keeps_the_hold() {
         let (repo, svc, b, d, _driver) = disputed_booking().await;
         assert!(repo.booking(b.id).hold_placed_at.is_some());
         let before = d.releases.lock().unwrap().len();
 
         svc.resolve_dispute(b.id, b.tenant_id, Uuid::new_v4(), resolve_input(DisputeOutcome::Cancelled, "never arrived")).await.unwrap();
 
-        let releases = d.releases.lock().unwrap().clone();
-        assert_eq!(releases.len(), before + 1);
-        assert_eq!(releases.last().copied(), Some((b.tenant_id, b.shipment_id, b.id)));
-        assert!(repo.booking(b.id).hold_released_at.is_some());
+        assert_eq!(d.releases.lock().unwrap().len(), before, "no release call");
+        assert!(repo.booking(b.id).hold_released_at.is_none());
     }
 
     #[tokio::test]
-    async fn a_failed_hold_release_after_cancelling_is_left_for_the_sweeper() {
+    async fn the_release_sweeper_skips_dispute_cancelled_bookings() {
         let (repo, svc, b, d, _driver) = disputed_booking().await;
-        d.release_fail_first.store(1, std::sync::atomic::Ordering::SeqCst);
-
         svc.resolve_dispute(b.id, b.tenant_id, Uuid::new_v4(), resolve_input(DisputeOutcome::Cancelled, "never arrived")).await.unwrap();
-        assert_eq!(repo.booking(b.id).status, BookingStatus::Cancelled);
-        assert!(repo.booking(b.id).hold_released_at.is_none());
+        let before = d.releases.lock().unwrap().len();
 
-        svc.sweep_hold_releases().await.unwrap();
-        assert!(repo.booking(b.id).hold_released_at.is_some());
+        let released = svc.sweep_hold_releases().await.unwrap();
+
+        assert_eq!(released, 0);
+        assert_eq!(d.releases.lock().unwrap().len(), before);
+        assert!(repo.booking(b.id).hold_released_at.is_none());
+    }
+
+    #[tokio::test]
+    async fn dispute_from_in_transit_then_resolve_delivered_fills_delivered_at() {
+        let (repo, svc, b, driver) = dispatched_booking().await;
+        svc.apply_driver_event(DriverEventKind::Pickup, &task_event(&b, driver, Some(Uuid::new_v4()), None)).await.unwrap();
+        let in_transit = repo.booking(b.id);
+        assert_eq!(in_transit.status, BookingStatus::InTransit);
+        assert!(in_transit.delivered_at.is_none());
+
+        svc.dispute_booking(b.id, b.tenant_id, b.booked_by_user_id.unwrap(), dispute_input("driver unreachable")).await.unwrap();
+        svc.resolve_dispute(b.id, b.tenant_id, Uuid::new_v4(), resolve_input(DisputeOutcome::Delivered, "confirmed by call")).await.unwrap();
+
+        let saved = repo.booking(b.id);
+        assert_eq!(saved.status, BookingStatus::Delivered);
+        assert!(saved.delivered_at.is_some());
     }
 
     #[tokio::test]
@@ -3755,7 +3776,7 @@ mod booking_tests {
         let again = svc.resolve_dispute(b.id, b.tenant_id, Uuid::new_v4(), resolve_input(DisputeOutcome::Cancelled, "changed my mind")).await.unwrap_err();
         assert!(matches!(again, AppError::BusinessRule(_)), "{again:?}");
         let redispute = svc.dispute_booking(b.id, b.tenant_id, b.booked_by_user_id.unwrap(), dispute_input("again")).await.unwrap_err();
-        assert!(matches!(redispute, AppError::BusinessRule(_)), "{redispute:?}");
+        assert!(matches!(redispute, AppError::Conflict(_)), "{redispute:?}");
     }
 
     #[test]

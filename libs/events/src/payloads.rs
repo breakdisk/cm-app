@@ -893,6 +893,10 @@ pub struct MarketplaceBookingDelivered {
     pub delivered_at: String,
     #[serde(default)]
     pub pod_id:       Option<Uuid>,
+    /// True when an admin resolved a dispute as delivered (the delivery was
+    /// already disputed, so consumers must not invite another dispute).
+    #[serde(default)]
+    pub via_dispute_resolution: bool,
 }
 
 /// Emitted when a booking is cancelled.
@@ -1298,7 +1302,7 @@ mod marketplace_event_tests {
     fn marketplace_ref_is_flattened_into_the_event() {
         let ev = MarketplaceBookingDelivered {
             booking: booking_ref(), source: "portal".into(),
-            delivered_at: "t".into(), pod_id: None,
+            delivered_at: "t".into(), pod_id: None, via_dispute_resolution: false,
         };
         let v = serde_json::to_value(&ev).expect("serializes");
         assert_eq!(v["merchant_email"], "m@example.com");

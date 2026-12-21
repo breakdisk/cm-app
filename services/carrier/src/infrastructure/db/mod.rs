@@ -986,6 +986,7 @@ impl MarketplaceRepository for PgMarketplaceRepository {
                 "SELECT {BOOKING_COLS} FROM carrier.marketplace_bookings \
                  WHERE status IN ('rejected','cancelled') \
                    AND hold_placed_at IS NOT NULL AND hold_released_at IS NULL \
+                   AND dispute_outcome IS NULL \
                  ORDER BY updated_at ASC LIMIT $1"
             ),
         ).bind(limit).fetch_all(&self.pool).await?;
