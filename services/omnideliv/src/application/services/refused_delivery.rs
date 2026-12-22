@@ -28,6 +28,7 @@
 //! The customer is told nothing about *why* a restaurant refused. The reason a
 //! vendor typed (`rejected_reason`) never leaves the vendor and ops surfaces.
 
+use crate::application::services::offer_withdrawal;
 use uuid::Uuid;
 
 use crate::application::services::order_payments::OrderPayments;
@@ -123,14 +124,9 @@ pub async fn resolve(deps: &Deps<'_>, order: &Order) -> anyhow::Result<bool> {
     tracing::warn!(order_id = %order.id, voided, "every restaurant refused — order cancelled");
 
     if let Some(dispatch) = deps.dispatch {
-        // Best effort. A courier who still sees the offer and claims it lands
-        // in the `Assigned` arm, which finds the order cancelled and captures
-        // nothing.
-        match dispatch.withdraw(order.tenant_id, order.id).await {
-            Ok(n) => tracing::info!(order_id = %order.id, withdrawn = n, "courier offers withdrawn"),
-            Err(e) => tracing::error!(order_id = %order.id, err = %e,
-                "could not withdraw the courier offers — a courier may still see the job"),
-        }
+        // A courier who claims before this lands is handled by the `Assigned`
+        // arm, which finds the order cancelled and captures nothing.
+        offer_withdrawal::withdraw_or_queue(deps.orders, dispatch, order.tenant_id, order.id).await;
     }
 
     // The stored row is cancelled; the copy we publish should say so.

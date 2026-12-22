@@ -227,3 +227,18 @@ async fn the_cancel_is_guarded_on_tenant_status_and_fulfilment() {
     assert!(!f.repo.cancel_refused_delivery(f.tenant, table.id, false).await.unwrap(),
             "a table is table_settlement's");
 }
+
+#[tokio::test]
+async fn a_queued_offer_withdrawal_survives_a_save_and_is_listed_until_cleared() {
+    let Some(url) = database_url() else { return };
+    let f = Fixture::new(&url).await;
+    let o = f.order(&[Pending], PaymentMethod::Cod, false).await;
+    let queued = |all: Vec<(Uuid, Uuid)>| all.contains(&(f.tenant, o.id));
+
+    f.repo.set_offer_withdrawal_pending(f.tenant, o.id, true).await.unwrap();
+    f.repo.save(&f.load(o.id).await).await.unwrap();
+    assert!(queued(f.repo.find_offer_withdrawals_pending().await.unwrap()));
+
+    f.repo.set_offer_withdrawal_pending(f.tenant, o.id, false).await.unwrap();
+    assert!(!queued(f.repo.find_offer_withdrawals_pending().await.unwrap()));
+}

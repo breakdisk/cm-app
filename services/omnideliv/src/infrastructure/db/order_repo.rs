@@ -199,6 +199,36 @@ impl OrderRepository for PgOrderRepository {
         Ok(out)
     }
 
+    async fn set_offer_withdrawal_pending(
+        &self,
+        tenant_id: Uuid,
+        order_id:  Uuid,
+        pending:   bool,
+    ) -> anyhow::Result<()> {
+        sqlx::query(
+            "UPDATE omnideliv.orders SET offer_withdrawal_pending = $3
+              WHERE tenant_id = $1 AND id = $2",
+        )
+        .bind(tenant_id)
+        .bind(order_id)
+        .bind(pending)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn find_offer_withdrawals_pending(&self) -> anyhow::Result<Vec<(Uuid, Uuid)>> {
+        let rows = sqlx::query_as(
+            "SELECT tenant_id, id FROM omnideliv.orders
+              WHERE offer_withdrawal_pending
+              ORDER BY placed_at ASC
+              LIMIT 200",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
     async fn find_dine_in_unsettled(
         &self,
         after: Option<(chrono::DateTime<chrono::Utc>, Uuid)>,

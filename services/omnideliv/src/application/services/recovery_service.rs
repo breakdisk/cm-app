@@ -11,7 +11,7 @@ use chrono::{DateTime, Duration, Utc};
 
 use crate::application::services::order_payments::OrderPayments;
 use crate::application::services::order_refunds::{request_refund, RefundPolicy};
-use crate::application::services::CourierDispatch;
+use crate::application::services::{offer_withdrawal, CourierDispatch};
 use crate::infrastructure::messaging::{NoopOrderEvents, OrderEvents};
 use crate::domain::entities::{
     telemetry::event_type, Order, OrderStatus, PaymentMethod, PaymentStatus, TelemetryEvent,
@@ -410,6 +410,7 @@ impl RecoveryService {
         }
 
         self.retry_refunds().await;
+        offer_withdrawal::retry_pending(&*self.orders, &*self.dispatch).await;
 
         Ok(escalated)
     }
@@ -472,6 +473,10 @@ impl RecoveryService {
                  will retry next sweep tick");
             return;
         }
+
+        offer_withdrawal::withdraw_or_queue(
+            &*self.orders, &*self.dispatch, order.tenant_id, order_id,
+        ).await;
 
         if let Err(e) = order.payment_voided() {
             tracing::error!(err = %e, order_id = %order_id,
@@ -600,11 +605,11 @@ mod sweep_tests {
     const TEST_TIMEOUT_MINS: i64 = 30;
 
     #[derive(Default)]
-    struct Orders(Mutex<Vec<Order>>, bool);
+    struct Orders(Mutex<Vec<Order>>, bool, Mutex<Vec<(Uuid, Uuid)>>);
     impl Orders {
-        fn seeded(orders: Vec<Order>) -> Self { Self(Mutex::new(orders), false) }
+        fn seeded(orders: Vec<Order>) -> Self { Self(Mutex::new(orders), false, Mutex::default()) }
         /// A double whose `mark_escalated` always errors.
-        fn with_failing_stamp(orders: Vec<Order>) -> Self { Self(Mutex::new(orders), true) }
+        fn with_failing_stamp(orders: Vec<Order>) -> Self { Self(Mutex::new(orders), true, Mutex::default()) }
         fn get(&self, id: Uuid) -> Order {
             self.0.lock().unwrap().iter().find(|o| o.id == id).cloned().unwrap()
         }
@@ -625,6 +630,15 @@ mod sweep_tests {
         }
         async fn find_awaiting_courier(&self) -> anyhow::Result<Vec<Order>> {
             Ok(self.0.lock().unwrap().clone())
+        }
+        async fn set_offer_withdrawal_pending(&self, tenant: Uuid, id: Uuid, pending: bool) -> anyhow::Result<()> {
+            let mut list = self.2.lock().unwrap();
+            list.retain(|x| x.1 != id);
+            if pending { list.push((tenant, id)) }
+            Ok(())
+        }
+        async fn find_offer_withdrawals_pending(&self) -> anyhow::Result<Vec<(Uuid, Uuid)>> {
+            Ok(self.2.lock().unwrap().clone())
         }
         async fn find_refund_outstanding(&self) -> anyhow::Result<Vec<Order>> {
             Ok(self.0.lock().unwrap().iter()
@@ -663,6 +677,8 @@ mod sweep_tests {
         calls: Mutex<Vec<(Uuid, f64, f64, f64)>>,
         cod:   Mutex<Vec<i64>>,
         fail:  bool,
+        withdrawn: Mutex<Vec<Uuid>>,
+        withdraw_fails: std::sync::atomic::AtomicBool,
         /// What each re-offer told the courier about the job.
         cards: std::sync::Mutex<Vec<Option<serde_json::Value>>>,
     }
@@ -677,6 +693,13 @@ mod sweep_tests {
             self.cards.lock().unwrap().push(card);
             if self.fail { anyhow::bail!("field-ops unreachable") }
             Ok(vec![Uuid::new_v4()])
+        }
+        async fn withdraw(&self, _t: Uuid, order_id: Uuid) -> anyhow::Result<u64> {
+            if self.withdraw_fails.load(std::sync::atomic::Ordering::SeqCst) {
+                anyhow::bail!("field-ops unreachable")
+            }
+            self.withdrawn.lock().unwrap().push(order_id);
+            Ok(1)
         }
     }
 
@@ -874,6 +897,28 @@ mod sweep_tests {
         let saved = orders.0.lock().unwrap().iter().find(|o| o.id == order_id).cloned().unwrap();
         assert_eq!(saved.payment_status, PaymentStatus::Voided);
         assert_eq!(saved.status, OrderStatus::Cancelled);
+    }
+
+    #[tokio::test]
+    async fn a_timed_out_order_has_its_offers_withdrawn_and_a_failure_is_retried() {
+        let (order, _) = authorized_online_order(TEST_TIMEOUT_MINS + 1);
+        let id = order.id;
+        let dispatch = Arc::new(Dispatch::default());
+        dispatch.withdraw_fails.store(true, std::sync::atomic::Ordering::SeqCst);
+        let orders = Arc::new(Orders::seeded(vec![order]));
+        let svc = RecoveryService::new(
+            orders.clone(), Arc::new(Telemetry::default()), dispatch.clone(),
+            Arc::new(Payments::default()), TEST_TIMEOUT_MINS,
+        );
+
+        svc.sweep().await.unwrap();
+        assert_eq!(orders.get(id).status, OrderStatus::Cancelled, "the void and cancel stand");
+        assert_eq!(orders.2.lock().unwrap().len(), 1);
+
+        dispatch.withdraw_fails.store(false, std::sync::atomic::Ordering::SeqCst);
+        svc.sweep().await.unwrap();
+        assert_eq!(dispatch.withdrawn.lock().unwrap().as_slice(), &[id]);
+        assert!(orders.2.lock().unwrap().is_empty());
     }
 
     /// Still inside the window — must not void yet, and must not fall through

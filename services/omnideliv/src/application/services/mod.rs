@@ -1,6 +1,7 @@
 pub mod basket_service;
 pub mod checkout_service;
 pub mod domain_verification;
+pub mod offer_withdrawal;
 pub mod order_payments;
 pub mod order_refunds;
 pub mod leg_recovery;

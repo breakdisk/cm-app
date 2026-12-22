@@ -384,6 +384,21 @@ pub trait OrderRepository: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// Flags an ended order whose courier offers still need withdrawing.
+    async fn set_offer_withdrawal_pending(
+        &self,
+        _tenant_id: Uuid,
+        _order_id:  Uuid,
+        _pending:   bool,
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    /// `(tenant_id, order_id)` of every flagged order, oldest first.
+    async fn find_offer_withdrawals_pending(&self) -> anyhow::Result<Vec<(Uuid, Uuid)>> {
+        Ok(Vec::new())
+    }
+
     /// One page of dine-in orders that still have table money to settle: an
     /// online hold not yet captured or voided, or a served leg not yet credited
     /// to its store. Oldest first, strictly after `after` (`placed_at`, `id`).
