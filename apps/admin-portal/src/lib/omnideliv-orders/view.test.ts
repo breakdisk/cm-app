@@ -1,7 +1,8 @@
 import { describe, expect, it } from "@jest/globals";
 import {
-  ageText, canCancel, canReoffer, cancelMoneyText, cancelOutcome, loadError, money, paymentText,
-  reasonText, reofferOutcome, resolveMoneyText, resolveOutcome, statusText, type OrderFacts,
+  ageText, canCancel, canReoffer, cancelMoneyText, cancelOutcome, heldText, loadError, money, noteLabel,
+  paymentText, reasonText, reofferOutcome, reportOutcome, reportText, resolveMoneyText, resolveOutcome,
+  statusText, type OrderFacts,
 } from "./view";
 
 const cash: OrderFacts = {
@@ -66,6 +67,55 @@ describe("resolveMoneyText", () => {
       expect(failed).toContain(part);
     }
     expect(resolveMoneyText("retry").join(" ")).toContain("No money moves");
+  });
+});
+
+describe("a courier who is not responding", () => {
+  it("names the reason and the note", () => {
+    expect(reasonText("courier_unresponsive")).toBe("Courier not responding");
+    expect(noteLabel("courier_unresponsive")).toBe("Note");
+    expect(noteLabel("cannot_pay")).toBe("Courier note");
+  });
+
+  it("does not promise an attempt fee for that reason only", () => {
+    const unresponsive = resolveMoneyText("failed", "courier_unresponsive").join(" ");
+    expect(unresponsive).toContain("The courier is not paid an attempt fee.");
+    expect(unresponsive).not.toContain("is paid the attempt fee");
+    expect(unresponsive).toContain("full refund");
+    expect(resolveMoneyText("failed", "cannot_pay")).toContain("The courier is paid the attempt fee, if the job has one.");
+  });
+
+  it("says how long, or when it was ordered if the claim time is unknown", () => {
+    expect(heldText({ minutes_held: 95, held_since_is_placed_at: false })).toBe("Held for 1 h 35 min");
+    expect(heldText({ minutes_held: 95, held_since_is_placed_at: true }))
+      .toBe("Ordered 1 h 35 min ago. When the courier took it is not known.");
+  });
+
+  it("says before confirming what reporting does and what failing would do", () => {
+    const captured = reportText(online("captured")).join(" ");
+    expect(captured).toContain("Try calling the courier first.");
+    expect(captured).toContain("does not end the delivery");
+    expect(captured).toContain("Courier reports");
+    expect(captured).toContain("mark it as failed");
+    expect(captured).toContain("full refund is requested automatically");
+    expect(reportText(online("authorized")).join(" ")).toContain("hold on their card is released");
+    const cod = reportText(cash).join(" ");
+    expect(cod).toContain("nothing to refund");
+    expect(cod).toContain("may be holding the goods");
+    expect(reportText(online("mystery")).join(" ")).toContain("Check the payment");
+    expect(reportText(online("refunded")).join(" ")).toContain("no new refund");
+  });
+
+  it("words the outcome of a report", () => {
+    const body = (created: boolean) => JSON.stringify({ exception_id: "x", reason: "courier_unresponsive", created });
+    expect(reportOutcome(200, body(true)).tone).toBe("success");
+    expect(reportOutcome(200, body(true)).text).toContain("Courier reports");
+    expect(reportOutcome(200, body(false)).text).toContain("already reported");
+    expect(reportOutcome(404, "").text).toContain("Refresh the list");
+    expect(reportOutcome(403, "").text).toContain("permission");
+    for (const o of [reportOutcome(null, ""), reportOutcome(502, ""), reportOutcome(200, "<html>")]) {
+      expect(o.text).toContain("Refresh and check");
+    }
   });
 });
 

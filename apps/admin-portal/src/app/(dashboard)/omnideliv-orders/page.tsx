@@ -2,8 +2,9 @@
 /**
  * Admin Portal — Delivery orders.
  *
- * The orders the recovery sweep gave up on (omnideliv) and the problems couriers
- * reported (field-ops). The two come from different services and load apart.
+ * The orders the recovery sweep gave up on and those a courier is holding
+ * (omnideliv), and the problems couriers reported (field-ops). Each list loads
+ * and fails on its own.
  */
 import { useCallback, useEffect, useRef, useState } from "react";
 import * as Dialog from "@radix-ui/react-dialog";
@@ -11,16 +12,18 @@ import { AlertTriangle, PackageSearch, RefreshCw } from "lucide-react";
 
 import { GlassCard } from "@/components/ui/glass-card";
 import {
-  MAX_TEXT, cancelOrder, fetchCourierReports, fetchEscalatedOrders, reofferOrder, resolveReport,
-  type CourierReport, type EscalatedOrder, type ListResult,
+  MAX_TEXT, cancelOrder, fetchCourierReports, fetchEscalatedOrders, fetchHeldOrders,
+  reofferOrder, reportCourier, resolveReport,
+  type CourierReport, type EscalatedOrder, type HeldOrder, type ListResult,
 } from "@/lib/api/omnideliv-orders";
 import {
-  ageText, canCancel, canReoffer, cancelMoneyText, money, paymentText, reasonText,
-  resolveMoneyText, statusText, type Outcome, type Resolution,
+  ageText, canCancel, canReoffer, cancelMoneyText, heldText, money, noteLabel, paymentText, reasonText,
+  reportText, resolveMoneyText, statusText, type Outcome, type Resolution,
 } from "@/lib/omnideliv-orders/view";
 
 type Pending =
   | { kind: "cancel"; order: EscalatedOrder }
+  | { kind: "report"; order: HeldOrder }
   | { kind: "resolve"; report: CourierReport; resolution: Resolution };
 
 const buttonClass =
@@ -43,6 +46,7 @@ const when = (iso: string) => new Date(iso).toLocaleString();
 
 export default function DeliveryOrdersPage() {
   const [orders, setOrders] = useState<ListResult<EscalatedOrder> | null>(null);
+  const [held, setHeld] = useState<ListResult<HeldOrder> | null>(null);
   const [reports, setReports] = useState<ListResult<CourierReport> | null>(null);
   const [loading, setLoading] = useState(false);
   const [notice, setNotice] = useState<Outcome | null>(null);
@@ -61,6 +65,7 @@ export default function DeliveryOrdersPage() {
     setLoading(true);
     await Promise.all([
       fetchEscalatedOrders().then(setOrders),
+      fetchHeldOrders().then(setHeld),
       fetchCourierReports().then(setReports),
     ]);
     setLoading(false);
@@ -88,7 +93,7 @@ export default function DeliveryOrdersPage() {
           <h1 id="delivery-orders-title" tabIndex={-1} className="flex items-center gap-2 text-xl font-semibold text-white focus:outline-none">
             <PackageSearch aria-hidden className="h-5 w-5 text-cyan-300" /> Delivery orders
           </h1>
-          <p className="mt-1 text-[13px] text-white/50">Orders that are stuck and problems couriers have reported.</p>
+          <p className="mt-1 text-[13px] text-white/50">Orders that are stuck or held, and problems couriers have reported.</p>
         </div>
         <button type="button" onClick={() => void load()} disabled={loading} className={`${quietClass} inline-flex !flex-none items-center gap-2`}>
           <RefreshCw aria-hidden className={`h-4 w-4 ${loading ? "animate-spin" : ""}`} /> Refresh
@@ -139,7 +144,7 @@ export default function DeliveryOrdersPage() {
         {(r: CourierReport) => (
           <li key={r.id} className="space-y-2 p-4">
             <h3 className="text-[14px] font-medium text-white">{reasonText(r.reason)}</h3>
-            {r.note && <p className="break-words text-[13px] text-white/70">Courier note: {r.note}</p>}
+            {r.note && <p className="break-words text-[13px] text-white/70">{noteLabel(r.reason)}: {r.note}</p>}
             {r.goods_disposition && <p className="break-words text-[13px] text-white/70">Goods: {r.goods_disposition}</p>}
             <p className="text-[12px] text-white/50">
               Reported {when(r.device_timestamp ?? r.server_timestamp)}
@@ -165,6 +170,31 @@ export default function DeliveryOrdersPage() {
               <button type="button" onClick={() => setPending({ kind: "resolve", report: r, resolution: "failed" })} className={dangerClass}>
                 Mark as failed<span className="sr-only">, {reportRef(r)}</span>
               </button>
+            </div>
+          </li>
+        )}
+      </Section>
+
+      <Section title="Held by a courier" result={held} empty="No courier has held an order for long.">
+        {(o: HeldOrder) => (
+          <li key={o.id} className="space-y-2 p-4">
+            <div className="flex flex-wrap items-baseline justify-between gap-2">
+              <h3 className="min-w-0 break-words text-[14px] font-medium text-white">{o.vendor_names || "Store name not available"}</h3>
+              <span className="font-mono text-[14px] text-white">{money(o.grand_total_cents)}</span>
+            </div>
+            <p className="text-[12px] text-white/70">
+              {statusText(o.status)} · {paymentText(o)} · {o.stops_total} stop(s)
+            </p>
+            <p className="text-[12px] text-amber-300">{heldText(o)}</p>
+            <p className="font-mono text-[11px] text-white/40">Order {shortId(o.id)}</p>
+            <div className="flex flex-wrap gap-2 sm:justify-end">
+              {o.exception_open ? (
+                <p className="text-[12px] text-white/50">Already reported. See Courier reports.</p>
+              ) : (
+                <button type="button" onClick={() => setPending({ kind: "report", order: o })} className={dangerClass}>
+                  Courier not responding<span className="sr-only">, order {shortId(o.id)}</span>
+                </button>
+              )}
             </div>
           </li>
         )}
@@ -222,12 +252,16 @@ function ConfirmDialog({ pending, onClose, onDone }: {
   const [opener] = useState(() => document.activeElement as HTMLElement | null);
   const isCancel = pending.kind === "cancel";
   const failing = pending.kind === "resolve" && pending.resolution === "failed";
-  const title = isCancel ? "Cancel order" : failing ? "Mark delivery as failed" : "Try delivery again";
-  const confirmLabel = isCancel ? "Cancel order" : failing ? "Mark as failed" : "Try again";
-  const lines = pending.kind === "cancel" ? [cancelMoneyText(pending.order)] : resolveMoneyText(pending.resolution);
-  const subject = pending.kind === "cancel"
-    ? `Order ${shortId(pending.order.id)} · ${money(pending.order.grand_total_cents)} · ${paymentText(pending.order)}`
-    : `${reasonText(pending.report.reason)} · ${reportRef(pending.report)}`;
+  const isReport = pending.kind === "report";
+  const title = isCancel ? "Cancel order" : isReport ? "Courier not responding"
+    : failing ? "Mark delivery as failed" : "Try delivery again";
+  const confirmLabel = isCancel ? "Cancel order" : isReport ? "Report job" : failing ? "Mark as failed" : "Try again";
+  const lines = pending.kind === "cancel" ? [cancelMoneyText(pending.order)]
+    : pending.kind === "report" ? reportText(pending.order)
+    : resolveMoneyText(pending.resolution, pending.report.reason);
+  const subject = pending.kind === "resolve"
+    ? `${reasonText(pending.report.reason)} · ${reportRef(pending.report)}`
+    : `Order ${shortId(pending.order.id)} · ${money(pending.order.grand_total_cents)} · ${paymentText(pending.order)}`;
 
   async function submit(e: React.FormEvent) {
     e.preventDefault();
@@ -237,7 +271,9 @@ function ConfirmDialog({ pending, onClose, onDone }: {
     onDone(
       pending.kind === "cancel"
         ? await cancelOrder(pending.order.id, text.trim())
-        : await resolveReport(pending.report.id, pending.resolution, text.trim()),
+        : pending.kind === "report"
+          ? await reportCourier(pending.order.id, text.trim())
+          : await resolveReport(pending.report.id, pending.resolution, text.trim()),
     );
   }
 

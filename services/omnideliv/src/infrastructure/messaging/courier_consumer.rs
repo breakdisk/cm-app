@@ -1466,6 +1466,46 @@ mod capture_on_acceptance {
         assert_eq!(rig.events.0.lock().unwrap().as_slice(), &["failed"]);
     }
 
+    /// Once ops has failed an order, a late delivery changes nothing: no
+    /// status, no store or courier credit, no payment call, no announcement.
+    #[tokio::test]
+    async fn a_late_delivery_after_a_failed_resolution_moves_nothing() {
+        let order = captured_order();
+        let order_id = order.id;
+        let orders = Arc::new(Orders(Mutex::new(vec![order]), Default::default()));
+        let ledgers = Arc::new(Ledgers::default());
+        let payments = Arc::new(Payments::default());
+        let events = Arc::new(RecEvents::default());
+        let timeline = Arc::new(RecTelemetry::default());
+        let handler = CourierMilestoneHandler::new(
+            orders.clone(), ledgers.clone(), timeline.clone(), events.clone(), payments.clone(),
+        );
+        let resolved = CourierEvent::ExceptionResolved {
+            tenant_id: TENANT, product: "omnideliv".into(), external_ref: order_id,
+            courier_id: Uuid::new_v4(), exception_id: Uuid::from_u128(5),
+            assignment_id: Uuid::new_v4(), resolution: "failed".into(),
+            reason: "courier_unresponsive".into(), attempt_fee_cents: 0,
+        };
+        handler.handle(resolved).await.unwrap();
+        let refunds = payments.refunds();
+
+        // Refused as an illegal transition, so the message ends in the dead-letter topic.
+        let late = handler.handle(CourierEvent::Delivered {
+            tenant_id: TENANT, product: "omnideliv".into(), external_ref: order_id,
+            courier_id: Uuid::new_v4(), device_timestamp: None,
+        }).await;
+
+        assert!(late.is_err());
+        let saved = orders.0.lock().unwrap()[0].clone();
+        assert_eq!(saved.status, OrderStatus::Failed);
+        assert!(saved.delivered_at.is_none());
+        assert!(ledgers.credit_calls.lock().unwrap().is_empty());
+        assert_eq!(payments.refunds(), refunds);
+        assert_eq!(events.0.lock().unwrap().as_slice(), &["failed"]);
+        assert!(events.1.lock().unwrap().is_empty());
+        assert_eq!(timeline.count("order.delivered"), 0);
+    }
+
     /// A delivered order stands. A late "failed" must not walk it back or touch
     /// its money, and must not error into a redelivery loop.
     #[tokio::test]

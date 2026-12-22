@@ -498,6 +498,33 @@ pub trait OrderRepository: Send + Sync {
     /// The ops queue: this tenant's escalated orders that are still waiting for
     /// a courier, oldest first. Tenant-scoped like every other read here.
     async fn list_escalated(&self, tenant_id: Uuid) -> anyhow::Result<Vec<EscalatedOrder>>;
+
+    /// The ops list of this tenant's delivery orders a courier has held for at
+    /// least `min_minutes`, longest held first. Defaulted to empty so a test
+    /// double with no opinion need not implement it.
+    async fn list_held(&self, _tenant_id: Uuid, _min_minutes: i64)
+        -> anyhow::Result<Vec<HeldOrder>> {
+        Ok(Vec::new())
+    }
+}
+
+/// One order a courier is holding.
+#[derive(Debug, Clone)]
+pub struct HeldOrder {
+    pub id:                Uuid,
+    pub placed_at:         chrono::DateTime<chrono::Utc>,
+    pub status:            String,
+    pub payment_method:    String,
+    pub payment_status:    String,
+    pub grand_total_cents: i64,
+    pub delivery_lat:      Option<f64>,
+    pub delivery_lng:      Option<f64>,
+    pub stops_total:       i64,
+    pub vendor_names:      String,
+    pub exception_open:    bool,
+    /// When the timeline recorded the courier's claim. That write is best
+    /// effort, so `None` means the claim time is not known.
+    pub claimed_at:        Option<chrono::DateTime<chrono::Utc>>,
 }
 
 /// One row of the ops escalation queue. Query-shaped, like `OrderSummary`.

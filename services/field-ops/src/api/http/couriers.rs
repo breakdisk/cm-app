@@ -204,6 +204,7 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/v1/field-ops/assignments/:id/collected", post(collected))
         .route("/v1/field-ops/assignments/:id/delivered", post(delivered))
         .route("/v1/field-ops/assignments/:id/exception", post(raise_exception))
+        .route("/v1/field-ops/admin/jobs/:external_ref/report", post(report_job))
         .route("/v1/field-ops/admin/exceptions", get(list_open_exceptions))
         .route("/v1/field-ops/admin/exceptions/:id/resolve", post(resolve_exception))
         .route("/v1/field-ops/assignments/:id/position", get(assignment_position))
@@ -933,7 +934,8 @@ async fn raise_exception(
     Path(id): Path<Uuid>,
     Json(req): Json<ExceptionRequest>,
 ) -> Result<StatusCode, StatusCode> {
-    let Some(reason) = ExceptionReason::parse(&req.reason) else {
+    let Some(reason) = ExceptionReason::parse(&req.reason).filter(ExceptionReason::courier_may_raise)
+    else {
         return Err(StatusCode::BAD_REQUEST);
     };
 
@@ -985,6 +987,58 @@ pub struct ResolveRequest {
 pub enum ResolutionWire {
     Retry,
     Failed,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ReportRequest {
+    pub product: String,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ReportResponse {
+    pub exception_id: Uuid,
+    pub reason: String,
+    pub created: bool,
+}
+
+/// `POST /v1/field-ops/admin/jobs/:external_ref/report` — ops reports the
+/// courier holding a job, for a courier who will not report it themselves.
+///
+/// 200 with the open exception, new or existing; 404 when this tenant has no
+/// claimed assignment for the job. Ending the job is still `resolve_exception`.
+async fn report_job(
+    State(st): State<Arc<AppState>>,
+    claims: AuthClaims,
+    Path(external_ref): Path<Uuid>,
+    Json(req): Json<ReportRequest>,
+) -> Result<Json<ReportResponse>, StatusCode> {
+    // The same gate as resolving: this is the first half of ending a job.
+    if !claims.has_permission(logisticos_auth::rbac::permissions::DRIVER_MANAGE) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    if req.note.as_deref().is_some_and(|n| n.chars().count() > EXCEPTION_TEXT_MAX) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+
+    let report = st
+        .dispatch
+        .report_unresponsive_courier(
+            claims.tenant_id, claims.user_id, &req.product, external_ref, req.note,
+        )
+        .await
+        .map_err(|e| {
+            tracing::error!(err = %e, "reporting a courier failed");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?
+        .ok_or(StatusCode::NOT_FOUND)?;
+
+    Ok(Json(ReportResponse {
+        exception_id: report.exception_id,
+        reason: report.reason,
+        created: report.created,
+    }))
 }
 
 /// `POST /v1/field-ops/admin/exceptions/:id/resolve` — ops rules on an exception.
@@ -1153,7 +1207,7 @@ mod authorization_tests {
     use crate::application::services::dispatch_service::{CompliancePolicy, DispatchService};
     use crate::domain::entities::{
         AssignmentException, Courier, CourierAssignment, CourierEntryKind, CourierLedger,
-        CourierLocation,
+        CourierLocation, ReportedException,
     };
     use crate::domain::repositories::CourierRepository;
     use crate::infrastructure::db::{
@@ -1162,6 +1216,8 @@ mod authorization_tests {
     };
 
     const TENANT: Uuid = Uuid::from_u128(1);
+
+    type Reported = (Uuid, String, Uuid, Option<String>, Uuid);
 
     /// One in-memory store behind every repository, so a test can see exactly
     /// what a request wrote.
@@ -1173,6 +1229,9 @@ mod authorization_tests {
         offers: Mutex<Vec<CourierAssignment>>,
         fixes: Mutex<Vec<Uuid>>,
         ledgers: Mutex<Vec<CourierLedger>>,
+        /// What `report` was asked: tenant, product, job, note, operator.
+        reports: Mutex<Vec<Reported>>,
+        held: std::sync::atomic::AtomicBool,
     }
 
     #[async_trait::async_trait]
@@ -1287,6 +1346,15 @@ mod authorization_tests {
         }
         async fn resolve(&self, _: Uuid, _: Uuid, _: ExceptionResolution, _: Option<&str>, _: Uuid)
             -> anyhow::Result<ResolveOutcome> { Ok(ResolveOutcome::NotFound) }
+        async fn report(&self, t: Uuid, product: &str, external_ref: Uuid, note: Option<&str>, by: Uuid)
+            -> anyhow::Result<Option<ReportedException>> {
+            self.reports.lock().unwrap().push(
+                (t, product.to_owned(), external_ref, note.map(str::to_owned), by));
+            Ok(self.held.load(std::sync::atomic::Ordering::SeqCst).then(|| ReportedException {
+                exception_id: Uuid::from_u128(7), courier_id: Uuid::from_u128(8),
+                reason: "courier_unresponsive".into(), created: true,
+            }))
+        }
     }
 
     fn state(store: &Arc<Store>) -> State<Arc<AppState>> {
@@ -1327,6 +1395,80 @@ mod authorization_tests {
 
     fn stored(store: &Store, id: Uuid) -> Courier {
         store.couriers.lock().unwrap().iter().find(|c| c.id == id).cloned().expect("courier")
+    }
+
+    // ── Ops reports a courier ────────────────────────────────────────────
+
+    async fn report(store: &Arc<Store>, who: AuthClaims, job: Uuid, note: Option<String>)
+        -> Result<(Uuid, String, bool), StatusCode> {
+        report_job(state(store), who, Path(job), Json(ReportRequest { product: "omnideliv".into(), note }))
+            .await
+            .map(|Json(r)| (r.exception_id, r.reason, r.created))
+    }
+
+    fn manager(user: Uuid) -> AuthClaims {
+        caller(user, &[logisticos_auth::rbac::permissions::DRIVER_MANAGE])
+    }
+
+    #[tokio::test]
+    async fn reporting_without_driver_manage_is_refused_and_writes_nothing() {
+        let store = Arc::new(Store::default());
+        store.held.store(true, std::sync::atomic::Ordering::SeqCst);
+
+        let res = report(&store, caller(Uuid::new_v4(), &["drivers:read"]), Uuid::new_v4(), None).await;
+
+        assert_eq!(res, Err(StatusCode::FORBIDDEN));
+        assert!(store.reports.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn reporting_a_job_nobody_holds_is_not_found() {
+        let store = Arc::new(Store::default());
+
+        let res = report(&store, manager(Uuid::new_v4()), Uuid::new_v4(), None).await;
+
+        assert_eq!(res, Err(StatusCode::NOT_FOUND));
+    }
+
+    #[tokio::test]
+    async fn reporting_uses_the_callers_tenant_and_names_the_operator() {
+        let store = Arc::new(Store::default());
+        store.held.store(true, std::sync::atomic::Ordering::SeqCst);
+        let (ops, job) = (Uuid::new_v4(), Uuid::new_v4());
+
+        let res = report(&store, manager(ops), job, Some("phone is off".into())).await;
+
+        assert_eq!(res, Ok((Uuid::from_u128(7), "courier_unresponsive".into(), true)));
+        assert_eq!(*store.reports.lock().unwrap(),
+                   vec![(TENANT, "omnideliv".into(), job, Some("phone is off".into()), ops)]);
+    }
+
+    #[tokio::test]
+    async fn an_over_long_report_note_is_refused() {
+        let store = Arc::new(Store::default());
+        store.held.store(true, std::sync::atomic::Ordering::SeqCst);
+
+        let res = report(&store, manager(Uuid::new_v4()), Uuid::new_v4(),
+                         Some("x".repeat(EXCEPTION_TEXT_MAX + 1))).await;
+
+        assert_eq!(res, Err(StatusCode::BAD_REQUEST));
+        assert!(store.reports.lock().unwrap().is_empty());
+    }
+
+    /// Only ops can say a courier is unresponsive: it decides their fee.
+    #[tokio::test]
+    async fn a_courier_cannot_raise_the_ops_only_reason() {
+        let store = Arc::new(Store::default());
+        let courier = add_courier(&store);
+        let body = serde_json::from_value(serde_json::json!({
+            "reason": "courier_unresponsive", "client_ref": Uuid::new_v4(),
+        }))
+        .expect("body");
+
+        let res = raise_exception(
+            state(&store), caller(courier.user_id, &[]), Path(Uuid::new_v4()), Json(body)).await;
+
+        assert_eq!(res, Err(StatusCode::BAD_REQUEST));
     }
 
     // ── Approval ─────────────────────────────────────────────────────────

@@ -5,7 +5,7 @@
  */
 import { authFetch } from "@/lib/auth/auth-fetch";
 import {
-  cancelOutcome, loadError, reofferOutcome, resolveOutcome,
+  cancelOutcome, loadError, reofferOutcome, reportOutcome, resolveOutcome,
   type OrderFacts, type Outcome, type Resolution,
 } from "@/lib/omnideliv-orders/view";
 
@@ -22,6 +22,19 @@ export interface EscalatedOrder extends OrderFacts {
   stops_total:       number;
   vendor_names:      string;
   last_reoffered_at: string | null;
+}
+
+export interface HeldOrder extends OrderFacts {
+  id:                      string;
+  placed_at:               string;
+  held_since:              string;
+  minutes_held:            number;
+  /** No claim time was recorded, so the age counts from `placed_at`. */
+  held_since_is_placed_at: boolean;
+  grand_total_cents:       number;
+  stops_total:             number;
+  vendor_names:            string;
+  exception_open:          boolean;
 }
 
 export interface CourierReport {
@@ -55,6 +68,7 @@ async function list<T>(path: string): Promise<ListResult<T>> {
 }
 
 export const fetchEscalatedOrders = () => list<EscalatedOrder>("/v1/omnideliv/admin/orders/escalated");
+export const fetchHeldOrders = () => list<HeldOrder>("/v1/omnideliv/admin/orders/held");
 export const fetchCourierReports = () => list<CourierReport>("/v1/field-ops/admin/exceptions");
 
 /** The services answer errors as JSON, plain text or nothing, so read text. */
@@ -77,6 +91,11 @@ export async function reofferOrder(id: string): Promise<Outcome> {
 
 export async function cancelOrder(id: string, reason: string): Promise<Outcome> {
   return cancelOutcome(...(await post(`/v1/omnideliv/admin/orders/${id}/cancel`, { reason })));
+}
+
+export async function reportCourier(orderId: string, note: string): Promise<Outcome> {
+  const res = await post(`/v1/field-ops/admin/jobs/${orderId}/report`, { product: "omnideliv", note: note || null });
+  return reportOutcome(...res);
 }
 
 export async function resolveReport(id: string, resolution: Resolution, note: string): Promise<Outcome> {

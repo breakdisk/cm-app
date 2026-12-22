@@ -3,7 +3,7 @@ use uuid::Uuid;
 
 use crate::domain::entities::{
     AssignmentException, ExceptionReason, ExceptionResolution, OpenException, ResolveOutcome,
-    ResolvedException,
+    ReportedException, ResolvedException,
 };
 
 #[async_trait::async_trait]
@@ -35,6 +35,17 @@ pub trait ExceptionRepository: Send + Sync {
         note: Option<&str>,
         resolved_by: Uuid,
     ) -> anyhow::Result<ResolveOutcome>;
+
+    /// Ops reports the courier holding a job. `None` when this tenant has no
+    /// claimed assignment for it.
+    async fn report(
+        &self,
+        tenant_id: Uuid,
+        product: &str,
+        external_ref: Uuid,
+        note: Option<&str>,
+        raised_by: Uuid,
+    ) -> anyhow::Result<Option<ReportedException>>;
 
     /// The resolution's event reached the broker.
     async fn mark_resolution_published(&self, _tenant_id: Uuid, _exception_id: Uuid)
@@ -153,6 +164,85 @@ impl ExceptionRepository for PgExceptionRepository {
             })
             .collect::<Result<Vec<_>, sqlx::Error>>()
             .map_err(Into::into)
+    }
+
+    async fn report(
+        &self,
+        tenant_id: Uuid,
+        product: &str,
+        external_ref: Uuid,
+        note: Option<&str>,
+        raised_by: Uuid,
+    ) -> anyhow::Result<Option<ReportedException>> {
+        let mut tx = self.pool.begin().await?;
+
+        // The row lock serialises two reports of one job: the second waits, then
+        // reads the exception the first one committed.
+        let Some(a) = sqlx::query(
+            "SELECT id, courier_id
+               FROM field_ops.courier_assignments
+              WHERE tenant_id = $1 AND product = $2 AND external_ref = $3
+                AND status = 'claimed'
+              ORDER BY claimed_at DESC
+              LIMIT 1
+                FOR UPDATE",
+        )
+        .bind(tenant_id)
+        .bind(product)
+        .bind(external_ref)
+        .fetch_optional(&mut *tx)
+        .await?
+        else {
+            return Ok(None);
+        };
+        let assignment_id: Uuid = a.try_get("id")?;
+        let courier_id: Uuid = a.try_get("courier_id")?;
+
+        let open = sqlx::query(
+            "SELECT id, reason
+               FROM field_ops.assignment_exceptions
+              WHERE tenant_id = $1 AND assignment_id = $2 AND resolved_at IS NULL
+              ORDER BY server_timestamp DESC
+              LIMIT 1",
+        )
+        .bind(tenant_id)
+        .bind(assignment_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some(e) = open {
+            return Ok(Some(ReportedException {
+                exception_id: e.try_get("id")?,
+                courier_id,
+                reason: e.try_get("reason")?,
+                created: false,
+            }));
+        }
+
+        let exception_id = Uuid::new_v4();
+        let reason = ExceptionReason::CourierUnresponsive.as_str();
+        sqlx::query(
+            "INSERT INTO field_ops.assignment_exceptions
+                 (id, tenant_id, assignment_id, courier_id, reason, note, client_ref, raised_by)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8)",
+        )
+        .bind(exception_id)
+        .bind(tenant_id)
+        .bind(assignment_id)
+        .bind(courier_id)
+        .bind(reason)
+        .bind(note)
+        .bind(Uuid::new_v4())
+        .bind(raised_by)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+
+        Ok(Some(ReportedException {
+            exception_id,
+            courier_id,
+            reason: reason.to_string(),
+            created: true,
+        }))
     }
 
     async fn mark_resolution_published(&self, tenant_id: Uuid, exception_id: Uuid)
