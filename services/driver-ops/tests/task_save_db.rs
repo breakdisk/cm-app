@@ -8,7 +8,7 @@ use sqlx::{postgres::PgPoolOptions, PgPool};
 use uuid::Uuid;
 
 use logisticos_driver_ops::domain::entities::TaskStatus;
-use logisticos_driver_ops::domain::repositories::{TaskRepository, TaskWithdrawn};
+use logisticos_driver_ops::domain::repositories::{TaskRepository, TaskEnded};
 use logisticos_driver_ops::infrastructure::db::PgTaskRepository;
 
 async fn pool() -> Option<PgPool> {
@@ -61,10 +61,31 @@ async fn a_stale_save_cannot_revive_a_withdrawn_task() {
 
     stale.start_at(chrono::Utc::now());
     let err = repo.save(&stale).await.expect_err("refused");
-    assert!(err.is::<TaskWithdrawn>(), "{err:#}");
+    assert!(err.is::<TaskEnded>(), "{err:#}");
     let now = repo.find_by_id(id).await.expect("read").expect("task");
     assert_eq!(now.status, TaskStatus::Cancelled);
     assert!(now.started_at.is_none());
+}
+
+#[tokio::test]
+async fn a_stale_save_cannot_change_how_a_task_ended() {
+    let Some(pool) = pool().await else { return };
+    let repo = PgTaskRepository::new(pool.clone());
+    for ended in ["completed", "failed", "skipped"] {
+        let id = seed_task(&pool).await;
+        let mut stale = repo.find_by_id(id).await.expect("read").expect("task");
+        sqlx::query("UPDATE driver_ops.tasks SET status = $2 WHERE id = $1")
+            .bind(id).bind(ended).execute(&pool).await.expect("end");
+
+        stale.fail("late".into());
+        if ended == "failed" {
+            stale.complete(None, None);
+        }
+        assert!(repo.save(&stale).await.expect_err(ended).is::<TaskEnded>());
+        let status: String = sqlx::query_scalar("SELECT status FROM driver_ops.tasks WHERE id = $1")
+            .bind(id).fetch_one(&pool).await.expect("status");
+        assert_eq!(status, ended);
+    }
 }
 
 #[tokio::test]

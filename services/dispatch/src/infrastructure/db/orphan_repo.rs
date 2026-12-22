@@ -27,6 +27,9 @@ pub struct ReleasedAssignment {
     pub requeued:      Vec<Uuid>,
 }
 
+/// (tenant, driver, route, shipment, assigned_at)
+type AssignmentRow = (Uuid, Uuid, Uuid, Option<Uuid>, chrono::DateTime<chrono::Utc>);
+
 pub async fn release_orphaned_assignments(
     pool: &PgPool,
     stale_minutes: i32,
@@ -58,7 +61,7 @@ async fn release_one(pool: &PgPool, assignment_id: Uuid) -> anyhow::Result<Optio
 
     // Still unanswered, and ours: an accept in flight or another instance holds
     // the row lock, and either one wins.
-    let row: Option<(Uuid, Uuid, Uuid, Option<Uuid>, chrono::DateTime<chrono::Utc>)> = sqlx::query_as(
+    let row: Option<AssignmentRow> = sqlx::query_as(
         "SELECT tenant_id, driver_id, route_id, shipment_id, assigned_at
            FROM dispatch.driver_assignments
           WHERE id = $1 AND status = 'pending' AND accepted_at IS NULL
@@ -108,15 +111,29 @@ async fn release_one(pool: &PgPool, assignment_id: Uuid) -> anyhow::Result<Optio
     .await?;
     // driver-ops' custody rule (`job_view`): a delivery with no pickup leg
     // means the load came from the hub and may be aboard. That is for ops.
-    let aboard: Vec<Uuid> = tasks
+    // The queue row's origin says the same before the task has arrived (the
+    // test `has_pickup_leg` applies when the legs are emitted).
+    let no_origin: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT shipment_id FROM dispatch.dispatch_queue
+          WHERE tenant_id = $1 AND shipment_id = ANY($2)
+            AND origin_address_line1 = '' AND origin_lat IS NULL",
+    )
+    .bind(tenant_id)
+    .bind(&shipments)
+    .fetch_all(&mut *tx)
+    .await?;
+    let aboard: Vec<Uuid> = shipments
         .iter()
-        .filter(|(s, kind, status)| {
-            kind == "delivery"
-                && status == "pending"
-                && !protected.contains(s)
-                && !tasks.iter().any(|(other, kind, _)| other == s && kind == "pickup")
+        .copied()
+        .filter(|s| {
+            let leg = |want: &str| tasks.iter().find(|(id, kind, _)| id == s && kind == want);
+            let delivery_only = leg("pickup").is_none()
+                && match leg("delivery") {
+                    Some((_, _, status)) => status == "pending",
+                    None => no_origin.contains(s),
+                };
+            delivery_only && !finished && !protected.contains(s)
         })
-        .map(|(s, _, _)| *s)
         .collect();
     if !aboard.is_empty() {
         // Said once: the row keeps the note, so the next tick matches nothing.

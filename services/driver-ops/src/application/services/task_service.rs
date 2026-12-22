@@ -11,7 +11,7 @@ use crate::{
         events::{TaskCompleted, TaskFailed},
         repositories::{
             DailyEarning, DriverRepository, EarningAdjustment, EarningEntry, JobDrop, JobDropRepository,
-            LocationRepository, TaskRepository, TaskWithdrawn, TenantTaskSummary,
+            LocationRepository, TaskRepository, TaskEnded, TenantTaskSummary,
         },
         value_objects::leave_policy::{
             acceptance_pct, at_the_stop, drop_fee_cents, leave_mode, minutes_past, waiting_fee_cents,
@@ -47,9 +47,9 @@ struct JobView {
     payout_cents: i64,
 }
 
-/// The job was withdrawn while the driver was acting on it.
+/// The task ended (often: was withdrawn) while the driver was acting on it.
 fn save_error(e: anyhow::Error) -> AppError {
-    if e.is::<TaskWithdrawn>() {
+    if e.is::<TaskEnded>() {
         AppError::Conflict("TASK_CLOSED".into())
     } else {
         AppError::Internal(e)

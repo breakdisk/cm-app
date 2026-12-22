@@ -32,6 +32,12 @@ async fn job(pool: &PgPool, age: i32) -> Job {
         shipment: Uuid::new_v4(),
     };
     queue_row(pool, j.tenant, j.shipment, "dispatched").await;
+    // Collected from the merchant: the job has a pickup leg.
+    sqlx::query("UPDATE dispatch.dispatch_queue SET origin_address_line1 = 'o' WHERE shipment_id = $1")
+        .bind(j.shipment)
+        .execute(pool)
+        .await
+        .expect("origin");
     sqlx::query("INSERT INTO dispatch.routes (id, tenant_id, driver_id, vehicle_id, status) VALUES ($1,$2,$3,$4,'planned')")
         .bind(j.route)
         .bind(j.tenant)
@@ -172,6 +178,20 @@ async fn a_load_that_may_already_be_aboard_is_left_for_ops() {
     let note: Option<String> = sqlx::query_scalar("SELECT last_dispatch_error FROM dispatch.dispatch_queue WHERE shipment_id = $1")
         .bind(j.shipment).fetch_one(&s.pool).await.expect("note");
     assert!(note.expect("ops can see why").contains("may hold the parcel"));
+    s.drop_db().await;
+}
+
+#[tokio::test]
+async fn a_delivery_only_job_whose_task_has_not_arrived_is_left_for_ops() {
+    let s = db!();
+    let j = job(&s.pool, 45).await;
+    sqlx::query("UPDATE dispatch.dispatch_queue SET origin_address_line1 = '' WHERE shipment_id = $1")
+        .bind(j.shipment).execute(&s.pool).await.expect("hub load");
+
+    assert!(release_orphaned_assignments(&s.pool, 30).await.expect("release").is_empty());
+
+    assert_eq!(assignment_status(&s.pool, &j).await, "pending");
+    assert_eq!(queue_state(&s.pool, j.shipment).await, ("dispatched".into(), 0));
     s.drop_db().await;
 }
 
