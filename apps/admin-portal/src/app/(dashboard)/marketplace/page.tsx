@@ -51,6 +51,8 @@ import {
   releaseBookingHold,
   canReleaseHold,
   DriverActiveError,
+  adminCancelBooking,
+  type AdminCancelResult,
   type DisputeOutcome,
   ADMIN_PAGE_SIZE,
   formatCentsPhp,
@@ -196,6 +198,7 @@ function AdminMarketplacePageInner() {
   const [receiptBooking, setReceiptBooking] = useState<AdminBooking | null>(null);
   const [disputeBooking, setDisputeBooking] = useState<AdminBooking | null>(null);
   const [releaseBooking, setReleaseBooking] = useState<AdminBooking | null>(null);
+  const [cancelBooking, setCancelBooking] = useState<AdminBooking | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [tab, setTab]           = useState<Tab>(qpAwb || qpStatus ? "bookings" : "listings");
   const [search, setSearch]     = useState(qpAwb ?? "");
@@ -593,6 +596,7 @@ function AdminMarketplacePageInner() {
           onOpenReceipt={setReceiptBooking}
           onResolveDispute={(b) => setDisputeBooking(b)}
           onReleaseHold={(b) => setReleaseBooking(b)}
+          onCancelBooking={(b) => setCancelBooking(b)}
         />
       )}
 
@@ -611,6 +615,17 @@ function AdminMarketplacePageInner() {
           outcome === "cancelled"
             ? "Dispute resolved as cancelled. The shipment stays held in dispatch until you release it here (Release shipment to dispatch)."
             : "Dispute resolved as delivered.",
+        )}
+      />
+
+      <CancelBookingModal
+        booking={cancelBooking}
+        onClose={(changed) => { setCancelBooking(null); if (changed) void refresh(); }}
+        onCancelled={({ booking, shipment_released }) => setNotice(
+          "Booking cancelled. " + (shipment_released
+            ? "Shipment released to dispatch."
+            : "The shipment was not released: use Release shipment to dispatch.")
+          + (booking.refund_due ? " A refund is due: refund the merchant separately." : ""),
         )}
       />
 
@@ -862,6 +877,156 @@ function DisputeResolutionModal({
                   className="flex flex-1 items-center justify-center gap-2 rounded-xl bg-red-signal/80 py-2.5 text-xs font-semibold text-white transition-all hover:bg-red-signal disabled:opacity-40"
                 >
                   {busy ? <>Submitting…</> : <><MessageSquare size={11} /> Submit Resolution</>}
+                </button>
+              </div>
+            </form>
+          </motion.div>
+        </motion.div>
+      )}
+    </AnimatePresence>
+  );
+}
+
+// ── Cancel Booking Dialog ─────────────────────────────────────────────────────
+
+const MAX_CANCEL_REASON = 1000;
+
+function CancelBookingModal({
+  booking,
+  onClose,
+  onCancelled,
+}: {
+  booking: AdminBooking | null;
+  /** Closes the dialog; `changed` is true when the booking was cancelled or found already changed. */
+  onClose: (changed: boolean) => void;
+  onCancelled: (result: AdminCancelResult) => void;
+}) {
+  const [reason, setReason] = useState("");
+  const [busy, setBusy]     = useState(false);
+  const [error, setError]   = useState<string | null>(null);
+  const inFlight            = useRef(false);
+  const triggerRef          = useRef<HTMLElement | null>(null);
+  const closeRef            = useRef(onClose);
+  closeRef.current          = onClose;
+  // A 409 may be retryable, so the dialog stays open; closing it then refreshes.
+  const staleRef            = useRef(false);
+  const dismiss             = () => { if (!inFlight.current) closeRef.current(staleRef.current); };
+
+  const open = booking !== null;
+
+  useEffect(() => {
+    if (!open) return;
+    staleRef.current = false;
+    setReason("");
+    setError(null);
+    triggerRef.current = document.activeElement as HTMLElement | null;
+    const t = window.setTimeout(() => document.getElementById("cancel-booking-reason")?.focus(), 0);
+    function onKey(e: KeyboardEvent) {
+      if (e.key === "Escape" && !inFlight.current) closeRef.current(staleRef.current);
+    }
+    document.addEventListener("keydown", onKey);
+    return () => {
+      window.clearTimeout(t);
+      document.removeEventListener("keydown", onKey);
+      triggerRef.current?.focus?.();
+    };
+  }, [open]);
+
+  const trimmed = reason.trim();
+
+  async function handleSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    if (inFlight.current || !booking || trimmed.length === 0) return;
+    inFlight.current = true;
+    setBusy(true);
+    setError(null);
+    try {
+      onCancelled(await adminCancelBooking(booking.id, trimmed));
+      closeRef.current(true);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not cancel the booking.");
+      if (err instanceof DisputeResolveError && err.status === 409) staleRef.current = true;
+    } finally {
+      inFlight.current = false;
+      setBusy(false);
+    }
+  }
+
+  return (
+    <AnimatePresence>
+      {open && booking && (
+        <motion.div
+          initial={{ opacity: 0 }}
+          animate={{ opacity: 1 }}
+          exit={{ opacity: 0 }}
+          className="fixed inset-0 z-50 flex items-end justify-center bg-black/60 p-3 backdrop-blur-sm sm:items-center sm:p-4"
+          onClick={(e) => { if (e.target === e.currentTarget) dismiss(); }}
+        >
+          <motion.div
+            initial={{ opacity: 0, scale: 0.96, y: 8 }}
+            animate={{ opacity: 1, scale: 1, y: 0 }}
+            exit={{ opacity: 0, scale: 0.96, y: 8 }}
+            transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="cancel-booking-title"
+            aria-describedby="cancel-booking-description"
+            className="max-h-[92vh] w-full max-w-md overflow-y-auto rounded-2xl border border-glass-border bg-canvas-100 p-4 shadow-2xl sm:p-6"
+          >
+            <h2 id="cancel-booking-title" className="font-heading text-base font-semibold text-white">
+              Cancel booking
+            </h2>
+            <p className="mt-1 break-all font-mono text-xs text-white/60">{booking.awb}</p>
+            <p
+              id="cancel-booking-description"
+              className="mt-3 rounded-lg border border-amber-signal/30 bg-amber-surface px-3 py-2 text-xs text-amber-signal"
+            >
+              The payment is not refunded automatically and must be refunded separately. The merchant
+              and the carrier are emailed the reason you give.
+            </p>
+
+            <form onSubmit={handleSubmit} className="mt-4 space-y-4">
+              <div>
+                <label
+                  htmlFor="cancel-booking-reason"
+                  className="mb-1.5 block font-mono text-2xs uppercase tracking-wider text-white/40"
+                >
+                  Reason
+                </label>
+                <textarea
+                  id="cancel-booking-reason"
+                  value={reason}
+                  onChange={(e) => setReason(e.target.value)}
+                  required
+                  maxLength={MAX_CANCEL_REASON}
+                  rows={3}
+                  disabled={busy}
+                  className="w-full resize-none rounded-lg border border-glass-border bg-glass-100 px-3 py-2 font-mono text-xs text-white/80 outline-none focus:border-red-signal/40"
+                />
+                <p className="mt-1 text-right font-mono text-2xs text-white/40" aria-live="polite">
+                  {reason.length} / {MAX_CANCEL_REASON}
+                </p>
+              </div>
+
+              {error && (
+                <p role="alert" className="break-words font-mono text-xs text-red-signal">{error}</p>
+              )}
+
+              <div className="flex flex-col-reverse gap-2 sm:flex-row">
+                <button
+                  type="button"
+                  onClick={dismiss}
+                  disabled={busy}
+                  className="flex-1 rounded-xl border border-glass-border bg-glass-100 py-2.5 text-xs text-white/60 transition-colors hover:text-white disabled:opacity-50"
+                >
+                  Keep booking
+                </button>
+                <button
+                  type="submit"
+                  disabled={busy || trimmed.length === 0}
+                  className="flex-1 rounded-xl bg-red-signal/80 py-2.5 text-xs font-semibold text-white transition-all hover:bg-red-signal disabled:opacity-40"
+                >
+                  {busy ? "Cancelling…" : "Cancel booking"}
                 </button>
               </div>
             </form>
@@ -1242,6 +1407,7 @@ function BookingsTable({
   onOpenReceipt,
   onResolveDispute,
   onReleaseHold,
+  onCancelBooking,
 }: {
   rows: AdminBooking[];
   loaded: number;
@@ -1253,6 +1419,7 @@ function BookingsTable({
   onOpenReceipt: (b: AdminBooking) => void;
   onResolveDispute: (b: AdminBooking) => void;
   onReleaseHold: (b: AdminBooking) => void;
+  onCancelBooking: (b: AdminBooking) => void;
 }) {
   return (
     <GlassCard size="sm" padding="none" accent glow="cyan">
@@ -1347,6 +1514,12 @@ function BookingsTable({
                       <NeonBadge variant={BOOKING_STATUS_VARIANT[b.status]} dot>
                         {b.status.replace("_", " ")}
                       </NeonBadge>
+                      {b.refund_due && <NeonBadge variant="amber">Refund due</NeonBadge>}
+                      {b.admin_cancelled_at && (
+                        <p className="max-w-[11rem] break-words text-2xs text-white/50">
+                          Cancelled by operations: {b.admin_cancel_reason}
+                        </p>
+                      )}
                       <div className="flex items-center gap-1.5">
                         {b.status !== "pending" && b.status !== "rejected" && b.status !== "cancelled" && (
                           <button
@@ -1369,6 +1542,15 @@ function BookingsTable({
                           </button>
                         )}
                       </div>
+                      {b.status === "accepted" && (
+                        <button
+                          type="button"
+                          onClick={() => onCancelBooking(b)}
+                          className="max-w-[11rem] rounded-md border border-red-signal/40 bg-red-surface px-1.5 py-1 text-left font-mono text-2xs text-red-signal transition-all hover:shadow-[0_0_8px_rgba(255,59,92,0.3)]"
+                        >
+                          Cancel booking
+                        </button>
+                      )}
                       {canReleaseHold(b) && (
                         <button
                           type="button"

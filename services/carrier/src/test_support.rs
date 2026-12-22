@@ -53,6 +53,10 @@ pub struct FakeDispatch {
     /// `release_ended_booking` calls, and `Some(code)` to refuse them.
     pub ended_releases: Mutex<Vec<(Uuid, Uuid, Uuid)>>,
     pub refuse_ended:   Mutex<Option<String>>,
+    /// `can_end_booking` calls, `Some(code)` to refuse, or down.
+    pub can_ends:       Mutex<Vec<(Uuid, Uuid, Uuid)>>,
+    pub refuse_can_end: Mutex<Option<String>>,
+    pub can_end_down:   std::sync::atomic::AtomicBool,
     /// `Some(code)` -> `place_hold` is refused with that code.
     pub refuse_hold:  Mutex<Option<String>>,
     pub hold_down:    std::sync::atomic::AtomicBool,
@@ -102,6 +106,15 @@ impl crate::application::services::MarketplaceDispatch for FakeDispatch {
         }
         if let Some(code) = self.refuse_ended.lock().unwrap().clone() { return Err(E::Refused(code)); }
         self.ended_releases.lock().unwrap().push((t, s, b));
+        Ok(())
+    }
+    async fn can_end_booking(&self, t: Uuid, s: Uuid, b: Uuid) -> Result<(), crate::application::services::DispatchCallError> {
+        use crate::application::services::DispatchCallError as E;
+        if self.can_end_down.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(E::Unavailable(anyhow::anyhow!("dispatch down")));
+        }
+        if let Some(code) = self.refuse_can_end.lock().unwrap().clone() { return Err(E::Refused(code)); }
+        self.can_ends.lock().unwrap().push((t, s, b));
         Ok(())
     }
     async fn validate_driver(&self, t: Uuid, s: Uuid, b: Uuid, c: Uuid, d: Uuid) -> Result<(), crate::application::services::DispatchCallError> {
@@ -338,8 +351,23 @@ impl MarketplaceRepository for Market {
         Ok(page(self.bookings.lock().unwrap().iter()
             .filter(|b| matches!(b.status, BookingStatus::Rejected | BookingStatus::Cancelled)
                 && b.hold_placed_at.is_some() && b.hold_released_at.is_none()
-                && b.dispute_outcome.is_none())
+                && b.dispute_outcome.is_none() && b.admin_cancelled_at.is_none())
             .cloned().collect(), limit, 0))
+    }
+    async fn claim_dispatch_attempt(&self, t: Uuid, id: Uuid, driver: Uuid) -> anyhow::Result<bool> {
+        Ok(self.bookings.lock().unwrap().iter().any(|b| b.id == id && b.tenant_id == t
+            && b.status == BookingStatus::Accepted && b.driver_id == Some(driver) && b.dispatched_at.is_none()))
+    }
+    async fn transition_admin_cancel(
+        &self, b: &MarketplaceBooking, expected_payment: crate::domain::entities::BookingPaymentStatus,
+    ) -> anyhow::Result<bool> {
+        let mut all = self.bookings.lock().unwrap();
+        match all.iter_mut().find(|x| x.id == b.id && x.tenant_id == b.tenant_id
+            && x.status == BookingStatus::Accepted && x.payment_status == expected_payment)
+        {
+            Some(e) => { *e = b.clone(); Ok(true) }
+            None => Ok(false),
+        }
     }
     async fn list_bookings_by_carrier(&self, _c: Uuid, _l: i64, _o: i64) -> anyhow::Result<Vec<MarketplaceBooking>> { Ok(vec![]) }
     async fn list_bookings_by_tenant(&self, t: Uuid, l: i64, o: i64) -> anyhow::Result<Vec<MarketplaceBooking>> {

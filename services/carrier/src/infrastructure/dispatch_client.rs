@@ -1,5 +1,5 @@
 //! HTTP client for `services/dispatch`' mesh-internal marketplace routes
-//! (`/v1/internal/marketplace/{holds,holds/release,assignments/validate,assignments}`).
+//! (`/v1/internal/marketplace/{holds,holds/release,holds/can-end,assignments/validate,assignments}`).
 //!
 //! These routes always enforce the internal secret, so every request carries it.
 //! A 409/422 whose body has `error.code` is a business refusal
@@ -76,6 +76,11 @@ impl MarketplaceDispatch for DispatchClient {
         })).await.map(|_| ())
     }
 
+    async fn can_end_booking(&self, tenant_id: Uuid, shipment_id: Uuid, booking_id: Uuid) -> Result<(), DispatchCallError> {
+        self.post("holds/can-end", json!({"tenant_id": tenant_id, "shipment_id": shipment_id, "booking_id": booking_id}))
+            .await.map(|_| ())
+    }
+
     async fn validate_driver(
         &self, tenant_id: Uuid, shipment_id: Uuid, booking_id: Uuid, carrier_id: Uuid, driver_id: Uuid,
     ) -> Result<(), DispatchCallError> {
@@ -104,7 +109,20 @@ impl MarketplaceDispatch for DispatchClient {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_error_code;
+    use super::{parse_error_code, DispatchClient};
+    use crate::application::services::{DispatchCallError, MarketplaceDispatch};
+
+    /// An older dispatch has no can-end route: that must never read as "yes".
+    #[tokio::test]
+    async fn a_dispatch_without_the_can_end_route_is_unavailable() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, axum::Router::new()).await });
+        let client = DispatchClient::new(format!("http://{addr}"));
+        let id = uuid::Uuid::new_v4();
+        let r = client.can_end_booking(id, id, id).await;
+        assert!(matches!(r, Err(DispatchCallError::Unavailable(_))), "{r:?}");
+    }
 
     #[test]
     fn error_code_is_read_from_the_app_error_envelope() {

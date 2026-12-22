@@ -650,9 +650,25 @@ pub struct MarketplaceBooking {
     pub dispute_resolution_notes: Option<String>,
     pub dispute_resolved_at: Option<DateTime<Utc>>,
     pub dispute_resolved_by: Option<Uuid>,
+    /// Set when an operator cancelled an accepted booking.
+    #[serde(default)]
+    pub admin_cancelled_at: Option<DateTime<Utc>>,
+    /// Never serialised: booking JSON is read by carriers and merchants.
+    #[serde(default, skip_serializing)]
+    pub admin_cancelled_by: Option<Uuid>,
+    #[serde(default)]
+    pub admin_cancel_reason: Option<String>,
+    /// Captured money the merchant is owed back. Refunds are made by hand.
+    #[serde(default)]
+    pub refund_due:         bool,
     pub created_at:         DateTime<Utc>,
     pub updated_at:         DateTime<Utc>,
 }
+
+/// How long after a dispatch assign was attempted an operator cancel is
+/// refused, so a call still running cannot put a driver on a cancelled
+/// booking. Must exceed the dispatch client's timeout.
+pub const DISPATCH_ATTEMPT_WINDOW_SECS: i64 = 30;
 
 /// How an admin resolved a disputed booking.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -784,6 +800,10 @@ impl MarketplaceBooking {
             dispute_resolution_notes: None,
             dispute_resolved_at: None,
             dispute_resolved_by: None,
+            admin_cancelled_at: None,
+            admin_cancelled_by: None,
+            admin_cancel_reason: None,
+            refund_due: false,
             created_at: now,
             updated_at: now,
         }
@@ -1069,6 +1089,45 @@ impl MarketplaceBooking {
         self.dispute_resolved_at = Some(now);
         self.dispute_resolved_by = Some(by);
         self.updated_at = Utc::now();
+        Ok(())
+    }
+
+    /// Whether an operator may cancel this booking: `Accepted` only, and not
+    /// while its online payment is still in progress.
+    pub fn check_admin_cancel(&self) -> anyhow::Result<()> {
+        match self.status {
+            BookingStatus::Accepted => {}
+            BookingStatus::Pending => anyhow::bail!(
+                "This booking is not accepted yet: the merchant can cancel it or the carrier can decline it"
+            ),
+            BookingStatus::InTransit | BookingStatus::Delivered => anyhow::bail!(
+                "The cargo has been picked up: use a dispute instead"
+            ),
+            BookingStatus::Disputed => anyhow::bail!("This booking is disputed: resolve the dispute instead"),
+            BookingStatus::Cancelled => anyhow::bail!("This booking is already cancelled"),
+            BookingStatus::Rejected => anyhow::bail!("This booking was rejected by the carrier"),
+        }
+        if self.payment_method == BookingPaymentMethod::Online
+            && self.payment_status == BookingPaymentStatus::Pending
+        {
+            anyhow::bail!("The online payment for this booking is still in progress");
+        }
+        Ok(())
+    }
+
+    /// `Accepted -> Cancelled` by an operator. An authorized hold must be
+    /// voided first; captured money is flagged as a refund due, never moved.
+    pub fn admin_cancel(&mut self, by: Uuid, reason: String, now: DateTime<Utc>) -> anyhow::Result<()> {
+        self.check_admin_cancel()?;
+        if self.payment_status == BookingPaymentStatus::Authorized {
+            anyhow::bail!("The payment hold must be released before the booking is cancelled");
+        }
+        self.status = BookingStatus::Cancelled;
+        self.refund_due = self.payment_status == BookingPaymentStatus::Captured;
+        self.admin_cancelled_at = Some(now);
+        self.admin_cancelled_by = Some(by);
+        self.admin_cancel_reason = Some(reason);
+        self.updated_at = now;
         Ok(())
     }
 

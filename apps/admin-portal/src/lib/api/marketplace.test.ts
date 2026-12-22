@@ -6,7 +6,7 @@ const mockAuthFetch = jest.fn<(url: string, init?: RequestInit) => Promise<Respo
 jest.mock("@/lib/auth/auth-fetch", () => ({ authFetch: (...a: [string, RequestInit?]) => mockAuthFetch(...a) }));
 const authFetch = mockAuthFetch;
 
-import { resolveBookingDispute, releaseBookingHold, canReleaseHold, DisputeResolveError, DriverActiveError, type MarketplaceBooking } from "./marketplace";
+import { resolveBookingDispute, releaseBookingHold, canReleaseHold, adminCancelBooking, DisputeResolveError, DriverActiveError, type MarketplaceBooking } from "./marketplace";
 
 function json(status: number, body: unknown): Response {
   return { ok: status >= 200 && status < 300, status, json: async () => body } as Response;
@@ -100,11 +100,53 @@ describe("canReleaseHold", () => {
     hold_placed_at: "2026-12-21T00:00:00Z", hold_released_at: null,
   } as MarketplaceBooking;
 
+  it("is true for an operator-cancelled booking still held", () => {
+    const ops = { ...held, dispute_outcome: null, admin_cancelled_at: "2026-12-22T00:00:00Z" };
+    expect(canReleaseHold(ops)).toBe(true);
+    expect(canReleaseHold({ ...ops, hold_released_at: "2026-12-22T00:00:00Z" })).toBe(false);
+  });
+
   it("is true only for a dispute-cancelled booking still held", () => {
     expect(canReleaseHold(held)).toBe(true);
     expect(canReleaseHold({ ...held, status: "disputed" })).toBe(false);
     expect(canReleaseHold({ ...held, dispute_outcome: null })).toBe(false);
     expect(canReleaseHold({ ...held, hold_placed_at: null })).toBe(false);
     expect(canReleaseHold({ ...held, hold_released_at: "2026-12-22T00:00:00Z" })).toBe(false);
+  });
+});
+
+describe("adminCancelBooking", () => {
+  beforeEach(() => authFetch.mockReset());
+
+  it("POSTs the trimmed reason and returns the booking and whether the shipment was released", async () => {
+    authFetch.mockResolvedValue(json(200, { booking: { id: "b1", refund_due: true }, shipment_released: false }));
+    const r = await adminCancelBooking("b1", "  truck broke down  ");
+    const [url, init] = authFetch.mock.calls[0];
+    expect(url).toMatch(/\/v1\/marketplace\/bookings\/b1\/admin-cancel$/);
+    expect(init?.method).toBe("POST");
+    expect(JSON.parse(init?.body as string)).toEqual({ reason: "truck broke down" });
+    expect(r.booking.refund_due).toBe(true);
+    expect(r.shipment_released).toBe(false);
+  });
+
+  it("shows the server's 409 and 503 messages without the error-kind prefix", async () => {
+    for (const [status, sent, shown] of [
+      [409, "Conflict: The cargo has already been collected", "The cargo has already been collected"],
+      [503, "Service unavailable: dispatch is unavailable", "dispatch is unavailable"],
+    ] as const) {
+      authFetch.mockResolvedValue(json(status, { error: { message: sent } }));
+      const err = await adminCancelBooking("b1", "x").catch((e: unknown) => e);
+      expect((err as DisputeResolveError).status).toBe(status);
+      expect((err as Error).message).toBe(shown);
+    }
+  });
+
+  it("maps 403 and a missing message", async () => {
+    authFetch.mockResolvedValue(json(403, {}));
+    expect(((await adminCancelBooking("b1", "x").catch((e: unknown) => e)) as Error).message)
+      .toBe("You need carrier-management permission to cancel a booking.");
+    authFetch.mockResolvedValue(json(404, {}));
+    expect(((await adminCancelBooking("b1", "x").catch((e: unknown) => e)) as Error).message)
+      .toBe("Could not cancel the booking (HTTP 404)");
   });
 });

@@ -187,3 +187,44 @@ RETURNING q.shipment_id;
 A listed row that is not returned is either still on a live assignment (end it first) or already
 free. Bookings that are still live (pending, accepted, in transit) are not covered: their shipments
 stay `held` or `dispatched` and need a case-by-case decision.
+
+## 7. Operations cancel of an accepted booking
+
+An accepted booking can be cancelled by operations before pickup:
+`POST /v1/marketplace/bookings/:booking_id/admin-cancel` with `{"reason": "..."}` (needs
+carrier-management permission), or **Cancel booking** on the admin Marketplace page.
+
+### Deploy order
+
+1. **Dispatch** (`POST /v1/internal/marketplace/holds/can-end`, same internal secret). Until it is
+   deployed, carrier answers every cancel with 503 and changes nothing.
+2. **Carrier** (migration 0009, additive columns only).
+3. **Engagement** (the operations-cancel email to merchant and carrier). An older engagement emails
+   only the carrier, with the ordinary cancellation wording, and does not say a refund is due.
+4. **Admin portal**.
+
+The image rollback caveat in section 6 applies to migration 0009 too.
+
+### Using it
+
+- The reason is required and is shown to the merchant and the carrier.
+- **No money is refunded.** A captured payment is marked **Refund due** on the booking; refund the
+  merchant by hand. The flag is not cleared by this code, so keep the record of refunds made.
+  To list them, in the carrier database:
+
+```sql
+SELECT id, shipment_id, quoted_price_cents, payment_reference, admin_cancelled_at
+  FROM carrier.marketplace_bookings
+ WHERE refund_due ORDER BY admin_cancelled_at;
+```
+
+- Refused with a reason on screen:
+  - a driver is still on the job: cancel the driver's job first (see section 4), then retry;
+  - the driver already collected the cargo: the booking cannot be cancelled. Once it is in transit
+    a dispute is the way to end it;
+  - a driver is being assigned or the booking just changed: wait a minute, refresh and retry;
+  - dispatch cannot be reached (503): nothing changed, retry later.
+- If the notice says the shipment was not released, use **Release shipment to dispatch** on the
+  row. The hold-release sweeper does not retry operations cancels.
+- A released shipment goes back to normal dispatch and may be auto-assigned to a platform driver.
+

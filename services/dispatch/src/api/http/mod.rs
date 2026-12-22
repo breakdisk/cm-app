@@ -53,6 +53,7 @@ pub fn marketplace_router(guard: logisticos_auth::internal::InternalGuard) -> Ro
     logisticos_auth::internal::protect_with(Router::new()
         .route("/v1/internal/marketplace/holds",              post(marketplace_internal::place_hold))
         .route("/v1/internal/marketplace/holds/release",      post(marketplace_internal::release_hold))
+        .route("/v1/internal/marketplace/holds/can-end",      post(marketplace_internal::can_end))
         .route("/v1/internal/marketplace/assignments/validate", post(marketplace_internal::validate_assignment))
         .route("/v1/internal/marketplace/assignments",        post(marketplace_internal::assign)), guard)
 }

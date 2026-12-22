@@ -64,6 +64,11 @@ export interface MarketplaceBooking {
   dispute_outcome?:              "delivered" | "cancelled" | null;
   dispute_resolution_notes?:     string | null;
   dispute_resolved_at?:          string | null;
+  /** Set when operations cancelled an accepted booking. Absent on an older carrier service. */
+  admin_cancelled_at?:           string | null;
+  admin_cancel_reason?:          string | null;
+  /** Captured money still owed to the merchant; refunds are made by hand. */
+  refund_due?:                   boolean;
   /** Set while the booking's shipment is reserved in dispatch; cleared by `hold_released_at`. */
   hold_placed_at?:               string | null;
   hold_released_at?:             string | null;
@@ -343,9 +348,9 @@ export async function resolveBookingDispute(
   return json.booking;
 }
 
-/** A dispute-cancelled booking whose shipment dispatch is still holding. */
+/** A dispute- or ops-cancelled booking whose shipment dispatch is still holding. */
 export function canReleaseHold(b: MarketplaceBooking): boolean {
-  return b.status === "cancelled" && b.dispute_outcome === "cancelled"
+  return b.status === "cancelled" && (b.dispute_outcome === "cancelled" || !!b.admin_cancelled_at)
     && !!b.hold_placed_at && !b.hold_released_at;
 }
 
@@ -384,6 +389,34 @@ export async function releaseBookingHold(id: string): Promise<MarketplaceBooking
   }
   const json = (await res.json()) as { booking: MarketplaceBooking };
   return json.booking;
+}
+
+export interface AdminCancelResult {
+  booking: MarketplaceBooking;
+  /** False when the shipment is still held and must be released by hand. */
+  shipment_released: boolean;
+}
+
+/**
+ * Cancels an accepted truck booking before pickup (admin_marketplace.rs
+ * `admin_cancel_booking`). No money is moved. The server's refusal says what to
+ * do next, so it is shown as sent.
+ */
+export async function adminCancelBooking(id: string, reason: string): Promise<AdminCancelResult> {
+  const res = await authFetch(`${API_BASE}/v1/marketplace/bookings/${encodeURIComponent(id)}/admin-cancel`, {
+    method:  "POST",
+    headers: { "Content-Type": "application/json" },
+    body:    JSON.stringify({ reason: reason.trim() }),
+  });
+  if (!res.ok) {
+    const body = (await res.json().catch(() => null)) as { error?: { message?: string } } | null;
+    if (res.status === 403) {
+      throw new DisputeResolveError("You need carrier-management permission to cancel a booking.", 403);
+    }
+    const message = body?.error?.message?.replace(/^(Conflict|Service unavailable): /, "");
+    throw new DisputeResolveError(message ?? `Could not cancel the booking (HTTP ${res.status})`, res.status);
+  }
+  return (await res.json()) as AdminCancelResult;
 }
 
 export interface CarrierOption { id: string; name: string }

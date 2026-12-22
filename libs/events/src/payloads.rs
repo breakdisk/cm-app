@@ -904,9 +904,15 @@ pub struct MarketplaceBookingDelivered {
 pub struct MarketplaceBookingCancelled {
     #[serde(flatten)]
     pub booking:      MarketplaceBookingRef,
-    /// "merchant" | "expired" | "payment_failed" | "hold_refused"
+    /// "merchant" | "expired" | "payment_failed" | "hold_refused" | "operator"
     pub reason:       String,
     pub cancelled_at: String,
+    /// Captured money the merchant is owed. Only set for "operator".
+    #[serde(default)]
+    pub refund_due:   bool,
+    /// What the operator typed. Only set for "operator".
+    #[serde(default)]
+    pub reason_text:  Option<String>,
 }
 
 /// Emitted when a merchant disputes a delivered booking.
@@ -1309,6 +1315,17 @@ mod marketplace_event_tests {
         assert!(v.get("shipment_id").is_some());
         assert_eq!(v["source"], "portal");
         assert!(v.get("booking").is_none());
+    }
+
+    #[test]
+    fn old_cancelled_payload_without_refund_fields_still_parses() {
+        let id = Uuid::new_v4();
+        let json = format!(
+            r#"{{"booking_id":"{id}","listing_id":"{id}","carrier_id":"{id}","tenant_id":"{id}","shipment_id":"{id}","awb":"A","pickup_label":"P","dropoff_label":"D","reason":"merchant","cancelled_at":"t"}}"#
+        );
+        let ev: MarketplaceBookingCancelled = serde_json::from_str(&json).expect("parses");
+        assert!(!ev.refund_due);
+        assert_eq!(ev.reason_text, None);
     }
 
     #[test]
