@@ -166,6 +166,10 @@ pub enum DeliveryOutcome {
     NotFound,
     /// The product still expects these pickups. Nothing was written.
     PickupsOutstanding(Vec<Uuid>),
+    /// The product expects no more pickups and none was made, so there is
+    /// nothing to deliver. Nothing was written; the job ends through an
+    /// exception.
+    NothingCollected,
     /// The product could not be asked. Nothing was written.
     CheckUnavailable,
 }
@@ -1123,7 +1127,10 @@ impl DispatchService {
                 "no pickup check for this product — treating uncollected pickups as outstanding");
         }
 
-        (!missing.is_empty()).then_some(DeliveryOutcome::PickupsOutstanding(missing))
+        if !missing.is_empty() {
+            return Some(DeliveryOutcome::PickupsOutstanding(missing));
+        }
+        a.collected_refs.is_empty().then_some(DeliveryOutcome::NothingCollected)
     }
 
     /// The assignment, if it is *addressed to* this courier — in any status.
@@ -3093,6 +3100,14 @@ mod milestone_authorization {
     }
 
     #[tokio::test]
+    async fn a_job_whose_every_pickup_was_dropped_cannot_be_delivered() {
+        let (f, _product) = two_pickups();
+
+        assert_eq!(deliver(&f).await, DeliveryOutcome::NothingCollected);
+        assert_nothing_written_by_delivery(&f);
+    }
+
+    #[tokio::test]
     async fn a_missing_pickup_the_product_dropped_delivers_and_pays_once() {
         let (f, _product) = two_pickups();
         assert!(collect(&f, PICKUP_A).await.unwrap());
@@ -3105,6 +3120,7 @@ mod milestone_authorization {
     #[tokio::test]
     async fn an_unreachable_product_defers_delivery_until_a_retry() {
         let (f, product) = two_pickups();
+        assert!(collect(&f, PICKUP_A).await.unwrap());
         product.down.store(true, std::sync::atomic::Ordering::SeqCst);
 
         assert_eq!(deliver(&f).await, DeliveryOutcome::CheckUnavailable);
@@ -3182,24 +3198,26 @@ mod milestone_authorization {
     #[tokio::test]
     async fn a_job_failed_while_the_product_is_asked_stays_failed_and_unpaid() {
         let (f, product) = two_pickups();
+        assert!(collect(&f, PICKUP_A).await.unwrap());
         *product.fails_job.lock().unwrap() = Some(f.assignments.clone());
 
         assert_eq!(deliver(&f).await, DeliveryOutcome::NotFound);
 
         assert_eq!(f.assignments.rows.lock().unwrap()[0].status, AssignmentStatus::Failed);
         assert!(f.ledgers.saved.lock().unwrap().is_empty());
-        assert!(f.events.emitted.lock().unwrap().is_empty());
+        assert_eq!(*f.events.emitted.lock().unwrap(), vec!["collected"]);
     }
 
     #[tokio::test]
     async fn two_deliveries_at_once_pay_once() {
         let (f, _product) = two_pickups();
+        assert!(collect(&f, PICKUP_A).await.unwrap());
 
         let (a, b) = tokio::join!(deliver(&f), deliver(&f));
 
         assert_eq!((a, b), (DeliveryOutcome::Accepted, DeliveryOutcome::Accepted));
         assert_eq!(f.ledgers.saved.lock().unwrap().len(), 1);
-        assert_eq!(*f.events.emitted.lock().unwrap(), vec!["delivered"]);
+        assert_eq!(*f.events.emitted.lock().unwrap(), vec!["collected", "delivered"]);
     }
 
     #[tokio::test]

@@ -1196,6 +1196,11 @@ fn delivery_response(outcome: DeliveryOutcome) -> Response {
             })),
         )
             .into_response(),
+        DeliveryOutcome::NothingCollected => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({ "error": "nothing_collected" })),
+        )
+            .into_response(),
         DeliveryOutcome::CheckUnavailable => StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }
 }
@@ -1784,6 +1789,7 @@ mod authorization_tests {
         let status = |o| delivery_response(o).status();
         assert_eq!(status(DeliveryOutcome::Accepted), StatusCode::ACCEPTED);
         assert_eq!(status(DeliveryOutcome::NotFound), StatusCode::NOT_FOUND);
+        assert_eq!(status(DeliveryOutcome::NothingCollected), StatusCode::CONFLICT);
         assert_eq!(status(DeliveryOutcome::CheckUnavailable), StatusCode::SERVICE_UNAVAILABLE);
 
         let res = delivery_response(DeliveryOutcome::PickupsOutstanding(vec![Uuid::from_u128(5)]));

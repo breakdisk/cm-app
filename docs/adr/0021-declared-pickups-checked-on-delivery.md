@@ -24,7 +24,8 @@ A job can consist of several pickups and one delivery. field-ops completes the a
 
 | Answer | Result |
 |---|---|
-| None of the missing refs is expected | Delivered as normal |
+| None of the missing refs is expected, and something was collected | Delivered as normal |
+| None is expected and nothing was collected | 409 `nothing_collected`, nothing written. The job ends through an exception |
 | A missing ref is expected | 409 `pickups_outstanding`, nothing written |
 | No answer | 503, nothing written, the app retries |
 
@@ -46,4 +47,5 @@ Because the question takes time, completion is a conditional update of a still-c
 - A delivery with a declared pickup never reported collected needs the product to be up. Every other delivery does not.
 - Jobs offered before this change declare nothing and behave as before.
 - Each product that declares refs needs a query route and a client in field-ops.
-- Whether a product should end a job that has nothing left to collect is not decided here.
+- omnideliv moves an order on when it is reported delivered and its last uncollected leg was refused.
+- Whether a product should end a job by itself when nothing is left to collect is not decided here. Ops ends it.
