@@ -97,6 +97,7 @@ const SERVER_CALLER_FACTOR: u64 = 10;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PublicClass {
     OtpSend,
+    OtpVerify,
     Auth,
     /// Signature-checked downstream; never shares a counter with other traffic.
     Webhook,
@@ -112,6 +113,8 @@ impl PublicClass {
         ];
         if path == "/v1/auth/otp/send" {
             PublicClass::OtpSend
+        } else if path == "/v1/auth/otp/verify" {
+            PublicClass::OtpVerify
         } else if path.starts_with("/v1/auth/") {
             PublicClass::Auth
         } else if WEBHOOKS.iter().any(|p| path.starts_with(p)) {
@@ -124,6 +127,7 @@ impl PublicClass {
     fn name(self) -> &'static str {
         match self {
             PublicClass::OtpSend => "otp_send",
+            PublicClass::OtpVerify => "otp_verify",
             PublicClass::Auth => "auth",
             PublicClass::Webhook => "webhook",
             PublicClass::Browse => "browse",
@@ -133,16 +137,18 @@ impl PublicClass {
     pub fn per_ip_limit(self) -> u64 {
         match self {
             PublicClass::OtpSend => 10,
+            PublicClass::OtpVerify => 10,
             PublicClass::Auth => 60,
             PublicClass::Webhook => 1_000,
             PublicClass::Browse => 600,
         }
     }
 
-    /// Ceiling across all callers. Each OTP send can cost a paid SMS.
+    /// Ceiling across all callers, for the OTP routes only. Each send can cost
+    /// a paid SMS.
     pub fn platform_limit(self) -> Option<u64> {
         match self {
-            PublicClass::OtpSend => Some(100),
+            PublicClass::OtpSend | PublicClass::OtpVerify => Some(100),
             PublicClass::Auth | PublicClass::Webhook | PublicClass::Browse => None,
         }
     }
@@ -276,7 +282,7 @@ mod tests {
     fn public_paths_map_to_their_class_and_limit() {
         let cases = [
             ("/v1/auth/otp/send", PublicClass::OtpSend, 10, Some(100)),
-            ("/v1/auth/otp/verify", PublicClass::Auth, 60, None),
+            ("/v1/auth/otp/verify", PublicClass::OtpVerify, 10, Some(100)),
             ("/v1/auth/login", PublicClass::Auth, 60, None),
             ("/v1/payments/webhooks/ni", PublicClass::Webhook, 1000, None),
             ("/v1/connectors/shopify/orders", PublicClass::Webhook, 1000, None),
@@ -370,6 +376,10 @@ mod tests {
         let otp = public_bucket("/v1/auth/otp/send", ip("10.0.0.2"), &[]);
         assert_eq!(otp.limit, 100);
         assert_eq!(otp.platform.map(|p| p.1), Some(100));
+
+        let verify = public_bucket("/v1/auth/otp/verify", ip("10.0.0.2"), &[]);
+        assert_eq!(verify.limit, 100);
+        assert_eq!(verify.platform.map(|p| p.1), Some(100));
     }
 
     #[test]
@@ -405,6 +415,21 @@ mod tests {
             assert_eq!(got, (false, 0, 42));
         }
         let platform = bucket.platform.unwrap().0;
+        assert_eq!(store.0[&platform], 10);
+    }
+
+    #[tokio::test]
+    async fn otp_verify_has_its_own_counters_and_ceiling() {
+        let mut store = Fake::default();
+        let caller = ip("203.0.113.7");
+        let send = public_bucket("/v1/auth/otp/send", caller, &[]);
+        let verify = public_bucket("/v1/auth/otp/verify", caller, &[]);
+        assert_ne!(send.key, verify.key);
+        for _ in 0..25 {
+            check_public_rate_limit(&mut store, &verify).await.unwrap();
+        }
+        let platform = verify.platform.unwrap().0;
+        assert_ne!(send.platform.unwrap().0, platform);
         assert_eq!(store.0[&platform], 10);
     }
 
