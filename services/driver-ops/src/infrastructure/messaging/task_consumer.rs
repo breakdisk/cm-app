@@ -54,6 +54,8 @@ async fn handle_task_assigned(
     registrations: &dyn super::registrations::DriverRegistrations,
 ) -> anyhow::Result<()> {
     let event: Event<TaskAssigned> = serde_json::from_slice(payload).map_err(|e| Permanent(e.into()))?;
+    // When dispatch made the task, not when we read it: hub scans compare.
+    let assigned_at = event.time;
     let t = event.data;
 
     // Cancelled before this arrived (another topic, another consumer group).
@@ -137,14 +139,16 @@ async fn handle_task_assigned(
             pickup_lng,
             delivery_lat,
             delivery_lng,
-            payout_cents
+            payout_cents,
+            created_at
         ) VALUES (
             $1, $2, $3, $4,
             $5, $6, 'pending',
             $7, $8, $9, $10, 'PH',
             $11, $12,
             $13, $14, $15, $16, $17, $18, $19,
-            $20, $21, $22, $23, $24, $25, $26, $27
+            $20, $21, $22, $23, $24, $25, $26, $27,
+            LEAST($28, NOW())
         )
         ON CONFLICT (id) DO NOTHING
         "#,
@@ -176,6 +180,7 @@ async fn handle_task_assigned(
     .bind(t.delivery_lat)
     .bind(t.delivery_lng)
     .bind(t.payout_cents)   // contractual snapshot from dispatch; NULL = full-time
+    .bind(assigned_at)
     .execute(pool)
     .await?;
 
@@ -314,6 +319,24 @@ mod tests {
         handle_task_assigned(&payload, &pool, None, &NOOP).await.expect("first");
         handle_task_assigned(&payload, &pool, None, &NOOP).await.expect("second");
         assert_eq!(tasks(&pool, id).await, 1);
+    }
+
+    /// A hub scan compares against this, not against when we read the event.
+    #[tokio::test]
+    async fn a_task_is_dated_when_dispatch_assigned_it() {
+        let Some(pool) = pool().await else { return };
+        let id = Uuid::new_v4();
+        let mut event: serde_json::Value = serde_json::from_slice(&assignment(id)).expect("json");
+        event["time"] = serde_json::json!("2026-01-02T03:04:05Z");
+        let payload = serde_json::to_vec(&event).expect("payload");
+        handle_task_assigned(&payload, &pool, None, &NOOP).await.expect("applied");
+        let created: chrono::DateTime<chrono::Utc> =
+            sqlx::query_scalar("SELECT created_at FROM driver_ops.tasks WHERE id = $1")
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .expect("created_at");
+        assert_eq!(created.to_rfc3339(), "2026-01-02T03:04:05+00:00");
     }
 
     #[tokio::test]

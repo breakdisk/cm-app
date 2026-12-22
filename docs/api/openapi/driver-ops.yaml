@@ -509,7 +509,8 @@ components:
       type: string
       description: |
         `handed_to_hub` ends a delivery leg whose parcel the hub scanned in (tenants
-        with an active neighborhood store). It is neither completed nor failed, is
+        with an active neighborhood store). Only a leg assigned before that scan is
+        ended, so a later leg out of the hub is not. It is neither completed nor failed, is
         not listed as active work, and is left out of the manifest.
       enum: [pending, in_progress, completed, failed, cancelled, handed_to_hub]
 

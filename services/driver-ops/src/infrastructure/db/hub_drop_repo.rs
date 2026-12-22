@@ -64,24 +64,27 @@ impl PgHubDropStore {
         Ok(sqlx::query_scalar(ACTIVE_STORE).bind(tenant_id).fetch_one(&self.pool).await?)
     }
 
-    /// Remembers that the hub has the parcel. Nothing is kept for a tenant
-    /// without an active store.
-    pub async fn record_scan(&self, tenant_id: Uuid, shipment_id: Uuid) -> anyhow::Result<()> {
+    /// Remembers when the hub last scanned the parcel in. An older scan changes
+    /// nothing. Nothing is kept for a tenant without an active store.
+    pub async fn record_scan(&self, tenant_id: Uuid, shipment_id: Uuid, at: DateTime<Utc>) -> anyhow::Result<()> {
         sqlx::query(
-            r#"INSERT INTO driver_ops.hub_inbound_scans (tenant_id, shipment_id)
-               SELECT $1, $2 WHERE EXISTS (SELECT 1 FROM driver_ops.partner_stores
-                                            WHERE tenant_id = $1 AND status = 'active')
-               ON CONFLICT DO NOTHING"#,
+            r#"INSERT INTO driver_ops.hub_inbound_scans AS h (tenant_id, shipment_id, scanned_at)
+               SELECT $1, $2, $3 WHERE EXISTS (SELECT 1 FROM driver_ops.partner_stores
+                                                WHERE tenant_id = $1 AND status = 'active')
+               ON CONFLICT (tenant_id, shipment_id) DO UPDATE SET scanned_at = EXCLUDED.scanned_at
+                 WHERE h.scanned_at < EXCLUDED.scanned_at"#,
         )
         .bind(tenant_id)
         .bind(shipment_id)
+        .bind(at)
         .execute(&self.pool)
         .await?;
         Ok(())
     }
 
     /// Ends the open delivery leg of a scanned parcel whose driver has done the
-    /// pickup, and puts the fee on it. Safe to call at any time and repeatedly.
+    /// pickup, and puts the fee on it. Only a leg created before the scan: a
+    /// later one is taking the parcel out of the hub. Safe to call repeatedly.
     pub async fn close(&self, tenant_id: Uuid, shipment_id: Uuid) -> anyhow::Result<Vec<HandedTask>> {
         let mut tx = self.pool.begin().await?;
         // One close at a time per shipment, so the fee cannot be given twice.
@@ -102,11 +105,12 @@ impl PgHubDropStore {
                   AND EXISTS (SELECT 1 FROM driver_ops.partner_stores s
                                WHERE s.tenant_id = $1 AND s.status = 'active')
                   AND EXISTS (SELECT 1 FROM driver_ops.hub_inbound_scans h
-                               WHERE h.tenant_id = $1 AND h.shipment_id = $2)
-                  AND EXISTS (SELECT 1 FROM driver_ops.tasks p
-                               WHERE p.shipment_id = d.shipment_id AND p.route_id = d.route_id
+                                JOIN driver_ops.tasks p
+                                  ON p.shipment_id = d.shipment_id AND p.route_id = d.route_id
                                  AND p.driver_id = d.driver_id AND p.task_type = 'pickup'
-                                 AND p.status = 'completed')
+                                 AND p.status = 'completed'
+                               WHERE h.tenant_id = $1 AND h.shipment_id = $2
+                                 AND d.created_at < h.scanned_at AND p.created_at < h.scanned_at)
             RETURNING d.id, r.user_id, d.tracking_number"#,
         )
         .bind(tenant_id)

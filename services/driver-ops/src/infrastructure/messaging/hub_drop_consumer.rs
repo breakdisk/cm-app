@@ -13,6 +13,7 @@ use logisticos_events::{
     retry::{Permanent, RetryPolicy},
     topics,
 };
+use chrono::{DateTime, Duration, Utc};
 use serde::{de::DeserializeOwned, Serialize};
 use tokio::sync::watch;
 
@@ -33,6 +34,16 @@ pub async fn handle_store_updated(json: serde_json::Value, store: &PgHubDropStor
     store.upsert_store(s.tenant_id, s.carrier_id, &s.status, s.version, s.updated_at).await
 }
 
+/// When the parcel was scanned: the scanner's clock, unless it runs ahead of the
+/// publish time or is over a week behind it.
+fn scanned_at(published: DateTime<Utc>, device: Option<&str>) -> DateTime<Utc> {
+    device
+        .and_then(|d| DateTime::parse_from_rfc3339(d).ok())
+        .map(|d| d.with_timezone(&Utc))
+        .filter(|d| *d <= published && *d >= published - Duration::days(7))
+        .unwrap_or(published)
+}
+
 pub async fn handle_hub_scan(
     json: serde_json::Value,
     store: &PgHubDropStore,
@@ -44,7 +55,8 @@ pub async fn handle_hub_scan(
         tracing::warn!(%shipment_id, "hub scan without a tenant - skipped");
         return Ok(());
     }
-    store.record_scan(tenant_id, shipment_id).await?;
+    let at = scanned_at(event.time, event.data.device_timestamp.as_deref());
+    store.record_scan(tenant_id, shipment_id, at).await?;
     for task in store.close(tenant_id, shipment_id).await? {
         tracing::info!(task_id = %task.task_id, %shipment_id, "Delivery leg handed to the hub");
         if let Some(fcm) = fcm {

@@ -55,8 +55,8 @@ async fn task(pool: &PgPool, driver: Uuid, route: Uuid, shipment: Uuid, kind: &s
     sqlx::query_scalar(
         "INSERT INTO driver_ops.tasks
             (driver_id, route_id, shipment_id, task_type, sequence, status, address_line1, city,
-             customer_name, customer_phone, payout_cents)
-         VALUES ($1, $2, $3, $4, 1, $5, 'a', 'b', 'c', 'p', 5000)
+             customer_name, customer_phone, payout_cents, created_at)
+         VALUES ($1, $2, $3, $4, 1, $5, 'a', 'b', 'c', 'p', 5000, NOW() - INTERVAL '1 hour')
          RETURNING id",
     )
     .bind(driver).bind(route).bind(shipment).bind(kind).bind(status)
@@ -89,7 +89,7 @@ fn scan_event(tenant: Uuid, shipment: Uuid) -> serde_json::Value {
     let data = serde_json::json!({
         "piece_awb": "x", "master_awb": "x", "shipment_id": shipment, "tenant_id": tenant,
         "hub_id": Uuid::new_v4(), "scanned_by": Uuid::new_v4(),
-        "device_timestamp": "2026-12-23T01:00:00Z", "server_timestamp": "2026-12-23T01:00:05Z",
+        "server_timestamp": "2026-12-23T01:00:05Z",
     });
     serde_json::to_value(Event::new("hub-ops", "hub.piece.scanned_inbound", tenant, data)).expect("event")
 }
@@ -356,4 +356,112 @@ async fn a_pickup_completed_after_the_scan_hands_the_delivery_over() {
 
     assert_eq!(status(&pool, j.delivery).await, "handed_to_hub");
     assert_eq!(fees(&pool, j.shipment).await.len(), 1);
+}
+
+fn ago(minutes: i64) -> chrono::DateTime<chrono::Utc> {
+    chrono::Utc::now() - chrono::Duration::minutes(minutes)
+}
+
+/// A scan published at `published`, with the scanner's own time if given.
+async fn scan_at(
+    store: &PgHubDropStore,
+    tenant: Uuid,
+    shipment: Uuid,
+    published: chrono::DateTime<chrono::Utc>,
+    device: Option<chrono::DateTime<chrono::Utc>>,
+) {
+    let mut event = scan_event(tenant, shipment);
+    event["time"] = serde_json::json!(published);
+    if let Some(d) = device {
+        event["data"]["device_timestamp"] = serde_json::json!(d.to_rfc3339());
+    }
+    handle_hub_scan(event, store, None).await.expect("scan");
+}
+
+/// A leg created `minutes` ago: (pickup, delivery).
+async fn leg(pool: &PgPool, driver: Uuid, shipment: Uuid, pickup: &str, minutes: i64) -> (Uuid, Uuid) {
+    let route = Uuid::new_v4();
+    let p = task(pool, driver, route, shipment, "pickup", pickup).await;
+    let d = task(pool, driver, route, shipment, "delivery", "pending").await;
+    sqlx::query("UPDATE driver_ops.tasks SET created_at = $2 WHERE route_id = $1")
+        .bind(route).bind(ago(minutes)).execute(pool).await.expect("backdate");
+    (p, d)
+}
+
+async fn complete(pool: &PgPool, store: &PgHubDropStore, tenant: Uuid, shipment: Uuid, pickup: Uuid) {
+    sqlx::query("UPDATE driver_ops.tasks SET status = 'completed', completed_at = NOW() WHERE id = $1")
+        .bind(pickup).execute(pool).await.expect("complete");
+    store.close(tenant, shipment).await.expect("close");
+}
+
+#[tokio::test]
+async fn a_later_leg_out_of_the_hub_is_left_alone() {
+    let Some(pool) = pool().await else { return };
+    let (tenant, store) = tenant_with_store(&pool).await;
+    set_fee(&store, tenant, 700).await;
+    let j = job(&pool, tenant).await;
+    let first_scan = ago(45);
+    scan_at(&store, tenant, j.shipment, first_scan, None).await;
+    assert_eq!(status(&pool, j.delivery).await, "handed_to_hub");
+
+    // The same driver takes it out again: collect at the hub, deliver.
+    let (pickup, delivery) = leg(&pool, j.driver, j.shipment, "pending", 30).await;
+    scan_at(&store, tenant, j.shipment, first_scan, None).await;
+    assert_eq!(status(&pool, delivery).await, "pending", "before its pickup");
+    complete(&pool, &store, tenant, j.shipment, pickup).await;
+    assert_eq!(status(&pool, delivery).await, "pending", "after its pickup");
+    scan_at(&store, tenant, j.shipment, ago(50), None).await;
+    assert_eq!(status(&pool, delivery).await, "pending", "a late older scan");
+    assert_eq!(fees(&pool, j.shipment).await.len(), 1);
+}
+
+#[tokio::test]
+async fn a_scan_read_late_counts_from_when_it_happened() {
+    let Some(pool) = pool().await else { return };
+    let (tenant, store) = tenant_with_store(&pool).await;
+    let cases = [
+        // (published, scanner's time): the leg below was created 30 minutes ago.
+        (ago(60), None),
+        (ago(0), Some(ago(60))),
+        // A scanner clock running ahead is not believed.
+        (ago(60), Some(ago(-24 * 60))),
+    ];
+    for (published, device) in cases {
+        let rider = driver(&pool, tenant, "full_time").await;
+        let shipment = Uuid::new_v4();
+        let (_, delivery) = leg(&pool, rider, shipment, "completed", 30).await;
+        scan_at(&store, tenant, shipment, published, device).await;
+        assert_eq!(status(&pool, delivery).await, "pending", "{published} {device:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_second_scan_after_a_return_ends_the_second_leg() {
+    let Some(pool) = pool().await else { return };
+    let (tenant, store) = tenant_with_store(&pool).await;
+    set_fee(&store, tenant, 700).await;
+    let j = job(&pool, tenant).await;
+    scan_at(&store, tenant, j.shipment, ago(45), None).await;
+    let (_, delivery) = leg(&pool, j.driver, j.shipment, "completed", 30).await;
+
+    scan_at(&store, tenant, j.shipment, ago(1), None).await;
+
+    assert_eq!(status(&pool, delivery).await, "handed_to_hub");
+    assert_eq!(fees(&pool, j.shipment).await.len(), 1);
+    assert_eq!(earnings(&pool, j.driver).await.0, 700);
+}
+
+#[tokio::test]
+async fn an_older_scan_does_not_move_the_scan_time_back() {
+    let Some(pool) = pool().await else { return };
+    let (tenant, store) = tenant_with_store(&pool).await;
+    let rider = driver(&pool, tenant, "full_time").await;
+    let shipment = Uuid::new_v4();
+    let (pickup, delivery) = leg(&pool, rider, shipment, "in_progress", 30).await;
+
+    scan_at(&store, tenant, shipment, ago(10), None).await;
+    scan_at(&store, tenant, shipment, ago(60), None).await;
+    complete(&pool, &store, tenant, shipment, pickup).await;
+
+    assert_eq!(status(&pool, delivery).await, "handed_to_hub");
 }
