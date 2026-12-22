@@ -35,6 +35,8 @@ tags:
     description: Hub facility management
   - name: Inductions
     description: Parcel induction, sorting, and dispatch lifecycle
+  - name: Store Parcels
+    description: Custody of parcels handed to neighborhood stores
 
 paths:
   /hubs:
@@ -361,6 +363,217 @@ paths:
               example:
                 error: "Parcel must be sorted before it can be dispatched"
 
+  /store-parcels:
+    get:
+      operationId: listStoreParcels
+      tags: [Store Parcels]
+      summary: List store parcels, newest first
+      description: |
+        A store (`totes:read` and a `pid` claim) sees its own parcels only, as `StoreParcel`.
+        Hub staff (`shipments:read`) see all of the tenant's, as `HubStoreParcel`.
+      parameters:
+        - {name: page, in: query, schema: {type: integer, minimum: 1, default: 1}}
+        - {name: per_page, in: query, schema: {type: integer, minimum: 1, maximum: 100, default: 20}}
+        - {name: status, in: query, schema: {$ref: "#/components/schemas/StoreParcelStatus"}}
+      responses:
+        "200":
+          description: One page
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: {type: array, items: {$ref: "#/components/schemas/StoreParcelResult"}}
+                  total: {type: integer}
+                  page: {type: integer}
+                  per_page: {type: integer}
+                  total_pages: {type: integer}
+        "403":
+          $ref: "#/components/responses/Forbidden"
+    post:
+      operationId: assignStoreParcel
+      tags: [Store Parcels]
+      summary: Assign a parcel in the hub to a store
+      description: |
+        Hub only (`shipments:update`). Reserves a partner job with dispatch first.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [hub_id, carrier_id, awb, client_ref]
+              properties:
+                hub_id: {type: string, format: uuid}
+                carrier_id: {type: string, format: uuid, description: The store}
+                awb: {type: string, maxLength: 64}
+                client_ref: {type: string, maxLength: 100}
+                device_timestamp: {type: string, format: date-time}
+      responses:
+        "201":
+          description: Assigned
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HubStoreParcel"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          description: Unknown hub or AWB
+        "409":
+          description: |
+            `error.code` is one of dispatch's `store_not_active`, `store_at_capacity`, `no_rate`,
+            `cod_not_supported`, `shipment_busy`, `shipment_not_eligible`; or `parcel_not_in_hub`,
+            `client_ref_reused`, or `parcel_<status>` when the shipment already has an open store parcel.
+        "503":
+          description: "`hold_parcel`: dispatch could not be reached. Nothing was written."
+
+  /store-parcels/dispatch:
+    post:
+      operationId: dispatchStoreParcel
+      tags: [Store Parcels]
+      summary: The parcel leaves the hub (assigned to in_transit)
+      description: |
+        Hub only (`shipments:update`).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ScanRequest"
+      responses:
+        "200":
+          description: The parcel after this scan. A repeated client_ref returns the original result.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StoreParcelResult"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          description: No such AWB for this caller. Another store's parcel reads the same way.
+        "409":
+          $ref: "#/components/responses/StoreParcelConflict"
+
+  /store-parcels/receive:
+    post:
+      operationId: receiveStoreParcel
+      tags: [Store Parcels]
+      summary: The store scans a parcel in
+      description: |
+        Store only (`totes:receive`). From `in_transit`, or `failed` when a rider brings it back.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ScanRequest"
+      responses:
+        "200":
+          description: The parcel after this scan. A repeated client_ref returns the original result.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StoreParcelResult"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          description: No such AWB for this caller. Another store's parcel reads the same way.
+        "409":
+          $ref: "#/components/responses/StoreParcelConflict"
+
+  /store-parcels/release:
+    post:
+      operationId: releaseStoreParcel
+      tags: [Store Parcels]
+      summary: Hand a parcel to its rider
+      description: |
+        Store only (`totes:release`). Only for the rider the job is assigned to, else `not_assigned_to_rider`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ReleaseRequest"
+      responses:
+        "200":
+          description: The parcel after this scan. A repeated client_ref returns the original result.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StoreParcelResult"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          description: No such AWB for this caller. Another store's parcel reads the same way.
+        "409":
+          $ref: "#/components/responses/StoreParcelConflict"
+
+  /store-parcels/return:
+    post:
+      operationId: returnStoreParcel
+      tags: [Store Parcels]
+      summary: The hub takes a parcel back (return_pending to returned)
+      description: |
+        Hub only (`shipments:update`).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ScanRequest"
+      responses:
+        "200":
+          description: The parcel after this scan. A repeated client_ref returns the original result.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StoreParcelResult"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          description: No such AWB for this caller. Another store's parcel reads the same way.
+        "409":
+          $ref: "#/components/responses/StoreParcelConflict"
+
+  /store-parcels/{id}/report:
+    post:
+      operationId: reportStoreParcel
+      tags: [Store Parcels]
+      summary: Report a parcel missing or damaged
+      description: |
+        Hub (`shipments:update`) from any held state; the parcel's store (`totes:receive`) once it
+        has left the hub. Opens a case and moves no money.
+      parameters:
+        - {name: id, in: path, required: true, schema: {type: string, format: uuid}}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [kind, client_ref, device_timestamp]
+              properties:
+                kind: {type: string, enum: [missing, damaged]}
+                client_ref: {type: string, maxLength: 100}
+                device_timestamp: {type: string, format: date-time}
+                note: {type: string, maxLength: 500}
+      responses:
+        "200":
+          description: The parcel after the report
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StoreParcelResult"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          description: No such parcel for this caller
+        "409":
+          $ref: "#/components/responses/StoreParcelConflict"
+        "422":
+          $ref: "#/components/responses/UnprocessableEntity"
+
 components:
   securitySchemes:
     bearerAuth:
@@ -421,7 +634,61 @@ components:
           schema:
             $ref: "#/components/schemas/ErrorResponse"
 
+    StoreParcelConflict:
+      description: |
+        `error.code` is `parcel_<status>` for a scan that does not fit the current state,
+        `not_assigned_to_rider`, or `client_ref_reused`.
+
   schemas:
+    StoreParcelStatus:
+      type: string
+      enum: [assigned, in_transit, received, with_rider, delivered, failed, return_pending, returned, missing, damaged]
+
+    StoreParcel:
+      description: All a store sees. No merchant, contents, declared value or recipient.
+      type: object
+      properties:
+        id: {type: string, format: uuid}
+        awb: {type: string}
+        status: {$ref: "#/components/schemas/StoreParcelStatus"}
+        rider_user_id: {type: [string, "null"], format: uuid}
+        assigned_at: {type: string, format: date-time}
+        updated_at: {type: string, format: date-time}
+
+    HubStoreParcel:
+      allOf:
+        - $ref: "#/components/schemas/StoreParcel"
+        - type: object
+          properties:
+            shipment_id: {type: string, format: uuid}
+            hub_id: {type: string, format: uuid}
+            carrier_id: {type: string, format: uuid}
+            store_name: {type: [string, "null"]}
+            job_id: {type: string, format: uuid}
+            version: {type: integer, format: int64}
+
+    StoreParcelResult:
+      description: A store caller gets StoreParcel, a hub caller HubStoreParcel.
+      anyOf:
+        - $ref: "#/components/schemas/HubStoreParcel"
+        - $ref: "#/components/schemas/StoreParcel"
+
+    ScanRequest:
+      type: object
+      required: [awb, client_ref, device_timestamp]
+      properties:
+        awb: {type: string, maxLength: 64}
+        client_ref: {type: string, maxLength: 100}
+        device_timestamp: {type: string, format: date-time}
+
+    ReleaseRequest:
+      allOf:
+        - $ref: "#/components/schemas/ScanRequest"
+        - type: object
+          required: [rider_user_id]
+          properties:
+            rider_user_id: {type: string, format: uuid}
+
     HubStatus:
       type: string
       enum: [active, inactive, maintenance]
