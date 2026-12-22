@@ -78,7 +78,14 @@ impl OrderRepository for PgOrderRepository {
             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,
                       $21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31)
             ON CONFLICT (id) DO UPDATE SET
-                status          = EXCLUDED.status,
+                -- An ended order stays ended: a writer that read it earlier must
+                -- not reopen it. The payment columns below still move, so money
+                -- taken in that gap is recorded and the sweep can return it.
+                status          = CASE
+                    WHEN omnideliv.orders.status IN ('cancelled', 'failed', 'delivered')
+                     AND EXCLUDED.status NOT IN ('cancelled', 'failed', 'delivered')
+                    THEN omnideliv.orders.status
+                    ELSE EXCLUDED.status END,
                 courier_task_id = EXCLUDED.courier_task_id,
                 delivered_at    = EXCLUDED.delivered_at,
                 -- COALESCE, not a plain assignment: an order loaded from before

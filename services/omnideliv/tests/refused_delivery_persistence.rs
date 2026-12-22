@@ -257,3 +257,26 @@ async fn an_ended_order_still_holding_an_authorization_is_listed_for_the_sweep()
 
     assert_eq!(owed, vec![ended.id], "not {}", live.id);
 }
+
+#[tokio::test]
+async fn a_stale_save_does_not_reopen_an_ended_order() {
+    let Some(url) = database_url() else { return };
+    let f = Fixture::new(&url).await;
+    for ended in [OrderStatus::Cancelled, OrderStatus::Failed, OrderStatus::Delivered] {
+        let o = f.order(&[Pending], PaymentMethod::Online, true).await;
+        // Read before the order ended, saved after.
+        let mut stale = f.load(o.id).await;
+        let mut done = f.load(o.id).await;
+        done.status = ended;
+        f.repo.save(&done).await.unwrap();
+
+        stale.payment_status = PaymentStatus::Captured;
+        for open in [OrderStatus::Placed, OrderStatus::AwaitingCourier, OrderStatus::Collecting, OrderStatus::Delivering] {
+            stale.status = open;
+            f.repo.save(&stale).await.unwrap();
+        }
+        let now = f.load(o.id).await;
+        assert_eq!(now.status, ended);
+        assert_eq!(now.payment_status, PaymentStatus::Captured, "money that moved is still recorded");
+    }
+}
