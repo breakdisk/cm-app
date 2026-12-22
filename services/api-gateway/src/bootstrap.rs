@@ -1,4 +1,7 @@
-use std::{net::SocketAddr, sync::Arc};
+use std::{
+    net::{IpAddr, SocketAddr},
+    sync::Arc,
+};
 
 use axum::{
     body::Body,
@@ -18,8 +21,14 @@ use logisticos_auth::jwt::JwtService;
 
 use crate::{
     config::Config,
-    proxy::ProxyClient,
-    ratelimit::{check_rate_limit, limit_for_tier},
+    proxy::{
+        path::{is_ambiguous_path, upstream_url},
+        ProxyClient,
+    },
+    ratelimit::{
+        check_public_rate_limit, check_rate_limit, client_ip, limit_for_tier, parse_trusted_ips,
+        public_bucket,
+    },
     registry::{McpRegistry, seed_platform_servers},
 };
 
@@ -30,6 +39,7 @@ pub struct AppState {
     pub jwt:      Arc<JwtService>,
     pub registry: Arc<McpRegistry>,
     pub cfg:      Arc<Config>,
+    pub trusted_server_ips: Arc<Vec<IpAddr>>,
 }
 
 pub async fn run() -> anyhow::Result<()> {
@@ -68,12 +78,17 @@ pub async fn run() -> anyhow::Result<()> {
     let mut registry = McpRegistry::new();
     seed_platform_servers(&mut registry, &cfg.services);
 
+    let trusted_server_ips = parse_trusted_ips(
+        cfg.rate_limit.trusted_server_ips.as_deref().unwrap_or_default(),
+    );
+
     let state = AppState {
         proxy:    proxy_client,
         redis:    Arc::new(redis_client),
         jwt:      jwt_service,
         registry: Arc::new(registry),
         cfg:      Arc::new(cfg.clone()),
+        trusted_server_ips: Arc::new(trusted_server_ips),
     };
 
     // Build CORS layer from config.
@@ -117,6 +132,12 @@ async fn proxy_handler(
     // short-circuit here so the handler doesn't return 401.
     if req.method() == Method::OPTIONS {
         return StatusCode::NO_CONTENT.into_response();
+    }
+
+    // Every check below reads the raw path, so refuse one that could be
+    // forwarded as something else.
+    if is_ambiguous_path(req.uri().path()) {
+        return invalid_path();
     }
 
     // 1. Extract JWT from Authorization: Bearer <token>
@@ -219,10 +240,20 @@ async fn proxy_handler(
         }
     };
 
-    // 2. Rate limiting via Redis.
+    // 2. Rate limiting via Redis. Public requests share no tenant counter.
+    let bucket = is_public.then(|| {
+        let client = client_ip(peer_addr.ip(), req.headers());
+        public_bucket(path, client, &state.trusted_server_ips)
+    });
+    let limit = bucket
+        .as_ref()
+        .map_or_else(|| limit_for_tier(&subscription_tier), |b| b.limit);
     let rate_result = async {
         let mut conn = state.redis.get_multiplexed_async_connection().await?;
-        check_rate_limit(&mut conn, &tenant_id, &subscription_tier).await
+        match &bucket {
+            Some(b) => check_public_rate_limit(&mut conn, b).await,
+            None => check_rate_limit(&mut conn, &tenant_id, &subscription_tier).await,
+        }
     }
     .await;
 
@@ -243,7 +274,9 @@ async fn proxy_handler(
             })),
         )
             .into_response();
-        insert_rate_limit_headers(resp.headers_mut(), 0, remaining, reset_in, &subscription_tier);
+        // Tenant refusals have always reported a limit of 0.
+        let reported = if bucket.is_some() { limit } else { 0 };
+        insert_rate_limit_headers(resp.headers_mut(), reported, remaining, reset_in, &subscription_tier);
         return resp;
     }
 
@@ -260,7 +293,9 @@ async fn proxy_handler(
     };
 
     // 4. Forward request to upstream service.
-    let upstream_url = build_upstream_url(&upstream_base, req.uri());
+    let Some(upstream_url) = upstream_url(&upstream_base, req.uri()) else {
+        return invalid_path();
+    };
     let method = req.method().clone();
     let headers = req.headers().clone();
     let body_bytes = match axum::body::to_bytes(req.into_body(), 16 * 1024 * 1024).await {
@@ -275,7 +310,7 @@ async fn proxy_handler(
     let mut upstream_req: reqwest::RequestBuilder = state
         .proxy
         .client
-        .request(map_method(&method), &upstream_url)
+        .request(map_method(&method), upstream_url.clone())
         .body(body_bytes);
 
     // Forward safe headers; inject X-Tenant-Id for downstream services.
@@ -381,7 +416,7 @@ async fn proxy_handler(
     }
 
     // Add rate limit headers
-    if let Ok(v) = HeaderValue::from_str(&limit_for_tier(&subscription_tier).to_string()) {
+    if let Ok(v) = HeaderValue::from_str(&limit.to_string()) {
         response = response.header("X-RateLimit-Limit", v);
     }
     if let Ok(v) = HeaderValue::from_str(&remaining.to_string()) {
@@ -463,13 +498,8 @@ async fn health_handler(State(state): State<AppState>) -> impl IntoResponse {
 // Helpers
 // ---------------------------------------------------------------------------
 
-fn build_upstream_url(base: &str, uri: &axum::http::Uri) -> String {
-    let base = base.trim_end_matches('/');
-    let path = uri.path();
-    match uri.query() {
-        Some(q) => format!("{}{}?{}", base, path, q),
-        None => format!("{}{}", base, path),
-    }
+fn invalid_path() -> Response {
+    (StatusCode::BAD_REQUEST, Json(json!({"error": "Invalid request path"}))).into_response()
 }
 
 fn map_method(m: &Method) -> reqwest::Method {

@@ -314,7 +314,7 @@ impl RouteTable {
         rules.extend(plain(Promotions, &["/v1/promotions"]));
         rules.extend(plain(Identity, &[
             "/v1/auth", "/v1/users", "/v1/tenants", "/v1/api-keys", "/v1/audit-log",
-            "/v1/push-tokens", "/v1/public",
+            "/v1/push-tokens", "/v1/public", "/v1/pickup-addresses",
         ]));
         rules.extend(plain(OrderIntake, &[
             "/v1/shipments", "/v1/orders", "/v1/address", "/v1/accessorials",
