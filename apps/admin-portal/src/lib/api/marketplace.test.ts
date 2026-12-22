@@ -80,7 +80,7 @@ describe("releaseBookingHold", () => {
     expect(err).toBeInstanceOf(DriverActiveError);
     expect((err as DisputeResolveError).status).toBe(409);
     expect((err as Error).message).toBe(
-      "The driver still has this job open. Ask them to drop it, or cancel the driver's tasks, then release again.",
+      "The driver still has this job open. Ask them to drop it, or use Cancel Active Tasks for that driver in the Dispatch console, wait two minutes, then release again.",
     );
   });
 

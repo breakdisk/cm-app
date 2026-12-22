@@ -85,9 +85,11 @@ hold route answers 404, which carrier treats as dispatch unavailable.
   permission). A released shipment goes back to normal dispatch and may be auto-assigned to a
   platform driver. Disputed-cancelled bookings are excluded from the hold-release sweeper on purpose.
 - The release is **refused while the driver's assignment is still active**. The way out is the driver
-  dropping the job, or an admin cancelling that driver's work, then releasing again. Cancelling the
-  driver's *tasks* (`POST /v1/drivers/:id/cancel-tasks`, the Dispatch console button) does not by
-  itself end the dispatch assignment: also call `POST /v1/drivers/:id/cancel-assignment`.
+  dropping the job, or an admin pressing **Cancel Active Tasks** for that driver in the Dispatch
+  console, then releasing again. That button cancels **all** of the driver's open tasks, not only this
+  job. It does not end the assignment at once: dispatch's 90-second sweep closes an accepted
+  assignment whose tasks have all ended (needs `DISPATCH__CLOSE_ASSIGNMENTS`, on by default). If the
+  release is still refused after two minutes, call `POST /v1/drivers/:id/cancel-assignment`.
 - Truck jobs pay the carrier driver `payout_cents = 0` on both legs, and no gig offer is broadcast
   for a held or marketplace row.
 - Driver events for a disputed or cancelled booking are kept as evidence, not dead-lettered.
@@ -131,7 +133,7 @@ Old dispatch code never picks up a `held` row, so free the shipments of ended bo
 **Before rolling back (preferred):** use **Release shipment to dispatch** on each dispute-cancelled
 booking. Rejected and merchant-cancelled bookings are released by carrier's sweeper. A release is
 refused while the driver's assignment is still active: have the driver drop the job, or cancel that
-driver's tasks and assignment (section 4).
+driver's active tasks and wait two minutes (section 4).
 
 **After rolling back:** edit the databases directly. **Every freed row becomes eligible for platform
 auto-dispatch immediately**, including cargo that was already collected, so check each shipment first

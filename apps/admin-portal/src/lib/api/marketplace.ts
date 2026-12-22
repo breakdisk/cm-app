@@ -353,7 +353,7 @@ export function canReleaseHold(b: MarketplaceBooking): boolean {
 export class DriverActiveError extends DisputeResolveError {
   constructor() {
     super(
-      "The driver still has this job open. Ask them to drop it, or cancel the driver's tasks, then release again.",
+      "The driver still has this job open. Ask them to drop it, or use Cancel Active Tasks for that driver in the Dispatch console, wait two minutes, then release again.",
       409,
     );
     this.name = "DriverActiveError";
