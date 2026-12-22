@@ -3,6 +3,7 @@ pub mod assignments;
 pub mod health;
 pub mod queue;
 pub mod dispatch_ops;
+pub mod driver_scope;
 pub mod offers;
 pub mod marketplace_internal;
 
