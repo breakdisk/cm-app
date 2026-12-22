@@ -22,6 +22,8 @@ pub enum ExceptionReason {
     GoodsDamaged,
     /// Accident, breakdown, or a safety problem. About the courier, not the order.
     CourierBlocked,
+    /// Raised by ops, never by the courier: they claimed the job and went quiet.
+    CourierUnresponsive,
 }
 
 impl ExceptionReason {
@@ -32,6 +34,7 @@ impl ExceptionReason {
         ExceptionReason::CannotPay,
         ExceptionReason::GoodsDamaged,
         ExceptionReason::CourierBlocked,
+        ExceptionReason::CourierUnresponsive,
     ];
 
     pub fn as_str(&self) -> &'static str {
@@ -42,7 +45,19 @@ impl ExceptionReason {
             ExceptionReason::CannotPay => "cannot_pay",
             ExceptionReason::GoodsDamaged => "goods_damaged",
             ExceptionReason::CourierBlocked => "courier_blocked",
+            ExceptionReason::CourierUnresponsive => "courier_unresponsive",
         }
+    }
+
+    /// Whether a courier may give this reason. `parse` accepts every stored
+    /// value; the courier route also asks this.
+    pub fn courier_may_raise(&self) -> bool {
+        *self != ExceptionReason::CourierUnresponsive
+    }
+
+    /// No fee when the courier is the reason the job is ending.
+    pub fn earns_attempt_fee(stored: &str) -> bool {
+        stored != ExceptionReason::CourierUnresponsive.as_str()
     }
 
     /// Case-sensitive on purpose: the wire format is one spelling, and
@@ -103,6 +118,17 @@ pub enum ResolveOutcome {
     Conflict { existing: String },
     /// `failed` was asked of an assignment that is not `Claimed`. Nothing changed.
     AssignmentNotClaimed,
+}
+
+/// The open exception on a claimed job after ops reported its courier.
+#[derive(Debug, Clone)]
+pub struct ReportedException {
+    pub exception_id: Uuid,
+    pub courier_id: Uuid,
+    /// The open exception's reason: the courier's own if they had one open.
+    pub reason: String,
+    /// False when the job already had an open exception and nothing was written.
+    pub created: bool,
 }
 
 /// An unresolved exception as ops needs to read it: the report plus the job and

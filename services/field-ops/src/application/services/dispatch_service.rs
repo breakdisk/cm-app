@@ -5,7 +5,7 @@ use uuid::Uuid;
 use crate::domain::entities::{
     AssignmentException, AssignmentStatus, Courier, CourierAssignment, CourierEntryKind,
     CourierLocation, CourierStatus, DispatchBlock, ExceptionReason, ExceptionResolution,
-    OpenException, ProductKey, ResolveOutcome, ResolvedException,
+    OpenException, ProductKey, ReportedException, ResolveOutcome, ResolvedException,
 };
 use crate::domain::repositories::CourierRepository;
 use crate::domain::entities::CourierLedger;
@@ -99,6 +99,8 @@ impl ExceptionRepository for NoExceptions {
     }
     async fn resolve(&self, _: Uuid, _: Uuid, _: ExceptionResolution, _: Option<&str>, _: Uuid)
         -> anyhow::Result<ResolveOutcome> { Ok(ResolveOutcome::NotFound) }
+    async fn report(&self, _: Uuid, _: &str, _: Uuid, _: Option<&str>, _: Uuid)
+        -> anyhow::Result<Option<ReportedException>> { Ok(None) }
 }
 
 #[cfg(test)]
@@ -768,6 +770,37 @@ impl DispatchService {
         Ok(true)
     }
 
+    /// Ops raises the report a courier who has gone quiet will not.
+    ///
+    /// Like `raise_exception` it only records and publishes: the job still ends
+    /// through `resolve_exception`. `None` when nobody in this tenant holds it.
+    pub async fn report_unresponsive_courier(
+        &self,
+        tenant_id: Uuid,
+        reported_by: Uuid,
+        product: &str,
+        external_ref: Uuid,
+        note: Option<String>,
+    ) -> anyhow::Result<Option<ReportedException>> {
+        let report = self
+            .exceptions
+            .report(tenant_id, product, external_ref, note.as_deref(), reported_by)
+            .await?;
+        if let Some(r) = report.as_ref().filter(|r| r.created) {
+            self.emit(CourierEvent::ExceptionRaised {
+                tenant_id,
+                product: product.to_string(),
+                external_ref,
+                courier_id: r.courier_id,
+                exception_id: r.exception_id,
+                reason: r.reason.clone(),
+                device_timestamp: None,
+            })
+            .await;
+        }
+        Ok(report)
+    }
+
     /// The ops queue: unresolved exceptions, oldest first.
     pub async fn open_exceptions(&self, tenant_id: Uuid, limit: i64)
         -> anyhow::Result<Vec<OpenException>> {
@@ -819,7 +852,9 @@ impl DispatchService {
         r: &ResolvedException,
         resolution: ExceptionResolution,
     ) -> anyhow::Result<bool> {
-        let fee = if resolution == ExceptionResolution::Failed { r.attempt_fee_cents } else { 0 };
+        let paid = resolution == ExceptionResolution::Failed
+            && ExceptionReason::earns_attempt_fee(&r.reason);
+        let fee = if paid { r.attempt_fee_cents } else { 0 };
         if fee > 0 {
             self.credit_attempt_fee(r, fee).await?;
         }
@@ -2163,6 +2198,32 @@ mod milestone_authorization {
                 })
                 .collect())
         }
+        async fn report(&self, tenant_id: Uuid, product: &str, external_ref: Uuid,
+                        note: Option<&str>, _: Uuid) -> anyhow::Result<Option<ReportedException>> {
+            let mut g = self.rows.lock().unwrap();
+            let asg = self.assignments.rows.lock().unwrap();
+            let Some(a) = asg.iter().find(|a| {
+                a.tenant_id == tenant_id && a.product.as_str() == product
+                    && a.external_ref == external_ref && a.status == AssignmentStatus::Claimed
+            }) else {
+                return Ok(None);
+            };
+            if let Some(e) = g.iter().find(|e| e.assignment_id == a.id && e.resolved_at.is_none()) {
+                return Ok(Some(ReportedException {
+                    exception_id: e.id, courier_id: a.courier_id,
+                    reason: e.reason.as_str().to_string(), created: false,
+                }));
+            }
+            let e = AssignmentException::new(
+                tenant_id, a.id, a.courier_id, ExceptionReason::CourierUnresponsive,
+                note.map(str::to_string), None, None, Uuid::new_v4(), None,
+            );
+            g.push(e.clone());
+            Ok(Some(ReportedException {
+                exception_id: e.id, courier_id: a.courier_id,
+                reason: e.reason.as_str().to_string(), created: true,
+            }))
+        }
         async fn record(&self, e: &AssignmentException) -> anyhow::Result<bool> {
             let mut g = self.rows.lock().unwrap();
             if g.iter().any(|x| x.assignment_id == e.assignment_id && x.client_ref == e.client_ref) {
@@ -2520,6 +2581,87 @@ mod milestone_authorization {
     }
 
     const OPS: Uuid = Uuid::from_u128(99);
+
+    // ---- Ops reports a courier who has gone quiet --------------------------
+
+    /// The fixture's claimed job, reported by ops. Returns the report.
+    async fn reported(f: &Fixture, attempt_fee_cents: i64) -> ReportedException {
+        let job = {
+            let mut rows = f.assignments.rows.lock().unwrap();
+            rows[0].attempt_fee_cents = attempt_fee_cents;
+            rows[0].external_ref
+        };
+        f.svc.report_unresponsive_courier(TENANT, OPS, "omnideliv", job, None)
+            .await.unwrap().expect("a claimed job")
+    }
+
+    #[tokio::test]
+    async fn a_report_publishes_once_and_moves_no_status_and_no_money() {
+        let f = fixture();
+
+        let first = reported(&f, 1_750).await;
+        let second = reported(&f, 1_750).await;
+
+        assert!(first.created);
+        assert!(!second.created);
+        assert_eq!(second.exception_id, first.exception_id);
+        assert_eq!(first.reason, "courier_unresponsive");
+        assert_eq!(*f.events.emitted.lock().unwrap(), vec!["exception_raised"]);
+        assert_eq!(f.assignments.rows.lock().unwrap()[0].status, AssignmentStatus::Claimed);
+        assert!(f.ledgers.saved.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_report_on_a_job_nobody_in_the_tenant_holds_finds_nothing() {
+        for status in [AssignmentStatus::Offered, AssignmentStatus::Completed, AssignmentStatus::Failed] {
+            let f = fixture_in(status);
+            let job = f.assignments.rows.lock().unwrap()[0].external_ref;
+            let out = f.svc.report_unresponsive_courier(TENANT, OPS, "omnideliv", job, None)
+                .await.unwrap();
+            assert!(out.is_none(), "{status:?}");
+            assert!(f.events.emitted.lock().unwrap().is_empty());
+        }
+    }
+
+    /// The courier did nothing, so failing the job pays nothing: first time,
+    /// on a replay and from the sweep.
+    #[tokio::test]
+    async fn an_unresponsive_courier_is_paid_no_attempt_fee() {
+        let f = fixture();
+        let ex = reported(&f, 1_750).await.exception_id;
+        f.events.emitted.lock().unwrap().clear();
+
+        f.events.broker_down.store(true, std::sync::atomic::Ordering::SeqCst);
+        f.svc.resolve_exception(TENANT, ex, ExceptionResolution::Failed, None, OPS)
+            .await.unwrap();
+        f.events.broker_down.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(f.svc.republish_resolutions().await.unwrap(), 1);
+        f.svc.resolve_exception(TENANT, ex, ExceptionResolution::Failed, None, OPS)
+            .await.unwrap();
+
+        assert!(f.ledgers.saved.lock().unwrap().is_empty(), "nothing is credited");
+        assert_eq!(f.assignments.rows.lock().unwrap()[0].status, AssignmentStatus::Failed);
+        let sent = f.events.resolved.lock().unwrap();
+        assert_eq!(sent.len(), 2);
+        assert!(sent.iter().all(|e| matches!(e,
+            CourierEvent::ExceptionResolved { attempt_fee_cents: 0, reason, .. }
+                if reason == "courier_unresponsive")), "{sent:?}");
+    }
+
+    #[tokio::test]
+    async fn a_failed_job_cannot_then_be_delivered() {
+        let f = fixture();
+        let ex = reported(&f, 0).await.exception_id;
+        f.svc.resolve_exception(TENANT, ex, ExceptionResolution::Failed, None, OPS)
+            .await.unwrap();
+        f.events.emitted.lock().unwrap().clear();
+
+        assert!(!f.svc.mark_delivered(TENANT, f.holder, f.assignment, None).await.unwrap());
+
+        assert!(f.ledgers.saved.lock().unwrap().is_empty(), "no earnings and no cash debit");
+        assert!(f.events.emitted.lock().unwrap().is_empty());
+        assert_eq!(f.assignments.rows.lock().unwrap()[0].status, AssignmentStatus::Failed);
+    }
 
     /// `retry` is "try again", not "settle": the courier keeps the job and no
     /// money moves. Only the exception leaves the queue.
