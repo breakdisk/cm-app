@@ -16,6 +16,8 @@
 //!   POST /v1/inductions/:id/dispatch     — dispatch parcel out of hub
 //!   GET  /health | /ready | /metrics     — observability
 
+pub mod driver_scope;
+
 use std::sync::Arc;
 
 use axum::{

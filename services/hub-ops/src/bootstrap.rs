@@ -19,6 +19,7 @@ use logisticos_errors::AppError;
 use logisticos_events::producer::KafkaProducer;
 
 use crate::{
+    api::http::driver_scope,
     application::services::{
         CreateHubCommand, HubRepository, HubService, InductParcelCommand,
         InductionRepository, SortParcelCommand,
@@ -1456,6 +1457,7 @@ async fn dispatch(State(s): State<AppState>, claims: AuthClaims, Path(id): Path<
 async fn manifest(State(s): State<AppState>, claims: AuthClaims, Path(hub_id): Path<Uuid>) -> impl IntoResponse {
     use logisticos_types::TenantId;
     claims.require_permission(permissions::SHIPMENT_READ)?;
+    driver_scope::require_office(&claims)?;
     logisticos_auth::partner::require_unscoped(&claims, "hub operations")?;
     let tenant_id = TenantId::from_uuid(claims.tenant_id);
     let parcels = s.svc.hub_manifest(hub_id, &tenant_id).await?;
@@ -1613,6 +1615,7 @@ async fn get_pallet_handler(
     Path(id): Path<Uuid>,
 ) -> impl IntoResponse {
     claims.require_permission(permissions::SHIPMENT_READ)?;
+    driver_scope::require_office(&claims)?;
     logisticos_auth::partner::require_unscoped(&claims, "hub operations")?;
     let pallet = s.pallet_svc
         .find_pallet(
@@ -1760,6 +1763,7 @@ async fn get_plan(
     Path(id): Path<Uuid>,
 ) -> impl IntoResponse {
     claims.require_permission(permissions::SHIPMENT_READ)?;
+    driver_scope::require_office(&claims)?;
     logisticos_auth::partner::require_unscoped(&claims, "hub operations")?;
     let plan = s.consolidation_svc.get_plan(id, claims.tenant_id).await
         .map_err(AppError::internal)?
@@ -1773,6 +1777,7 @@ async fn list_hub_plans(
     Path(hub_id): Path<Uuid>,
 ) -> impl IntoResponse {
     claims.require_permission(permissions::SHIPMENT_READ)?;
+    driver_scope::require_office(&claims)?;
     logisticos_auth::partner::require_unscoped(&claims, "hub operations")?;
     require_own_hub(&s, &claims, hub_id).await?;
     let plans = s.consolidation_svc.list_plans(hub_id, claims.tenant_id).await
@@ -2085,6 +2090,7 @@ async fn authorize_hub_ws(
         .claims;
     let claims = AuthClaims(claims);
     claims.require_permission(permissions::SHIPMENT_READ).map_err(|e| Box::new(e.into_response()))?;
+    driver_scope::require_office(&claims).map_err(|e| Box::new(e.into_response()))?;
     logisticos_auth::partner::require_unscoped(&claims, "hub operations")
         .map_err(|e| Box::new(e.into_response()))?;
     require_own_hub(s, &claims, hub_id).await.map_err(|e| Box::new(e.into_response()))?;
@@ -2377,6 +2383,7 @@ async fn list_scans_handler(
     Path(shipment_id): Path<Uuid>,
 ) -> impl IntoResponse {
     claims.require_permission(permissions::SHIPMENT_READ)?;
+    driver_scope::require_office(&claims)?;
     logisticos_auth::partner::require_unscoped(&claims, "hub operations")?;
     let scans = s.hub_transfer_svc
         .list_scans(shipment_id, claims.tenant_id)
@@ -2400,6 +2407,7 @@ async fn shipment_by_awb_handler(
     // A hub-scanner tool that resolves any tracking number in the tenant. A
     // token bound to a partner, a store rider's included, has no business here.
     logisticos_auth::partner::require_unscoped(&claims, "shipment lookup by AWB")?;
+    driver_scope::require_office_or_driver(&claims)?;
 
     #[derive(sqlx::FromRow)]
     struct AwbRow {
@@ -2598,6 +2606,7 @@ async fn get_manifest_handler(
     Path(container_id): Path<Uuid>,
 ) -> impl IntoResponse {
     claims.require_permission(permissions::SHIPMENT_READ)?;
+    driver_scope::require_office(&claims)?;
     logisticos_auth::partner::require_unscoped(&claims, "hub operations")?;
     match s.hub_transfer_svc
         .get_manifest(&logisticos_types::TenantId::from_uuid(claims.tenant_id), container_id)
@@ -2614,6 +2623,7 @@ async fn customs_queue_handler(
     Path(hub_id): Path<Uuid>,
 ) -> impl IntoResponse {
     claims.require_permission(permissions::SHIPMENT_READ)?;
+    driver_scope::require_office(&claims)?;
     logisticos_auth::partner::require_unscoped(&claims, "hub operations")?;
     let queue = s.hub_transfer_svc.list_customs_queue(hub_id, claims.tenant_id).await?;
     let count = queue.len();
@@ -2668,6 +2678,7 @@ async fn list_locations_handler(
     Query(q): Query<HubScopedQuery>,
 ) -> impl IntoResponse {
     claims.require_permission(permissions::SHIPMENT_READ)?;
+    driver_scope::require_office(&claims)?;
     logisticos_auth::partner::require_unscoped(&claims, "hub operations")?;
     let locations = s.hub_transfer_svc
         .list_locations(
@@ -2729,6 +2740,7 @@ async fn list_inventory_handler(
     Query(q): Query<InventoryLocationQuery>,
 ) -> impl IntoResponse {
     claims.require_permission(permissions::SHIPMENT_READ)?;
+    driver_scope::require_office(&claims)?;
     logisticos_auth::partner::require_unscoped(&claims, "hub operations")?;
     let items = s.hub_transfer_svc
         .list_inventory_at(
@@ -2792,6 +2804,7 @@ async fn list_containers_handler(
     Query(q): Query<ListContainersQuery>,
 ) -> impl IntoResponse {
     claims.require_permission(permissions::SHIPMENT_READ)?;
+    driver_scope::require_office(&claims)?;
     logisticos_auth::partner::require_unscoped(&claims, "hub operations")?;
     let rows: Vec<ContainerSummaryRow> = sqlx::query_as(
         r#"SELECT id, transport_mode, origin_hub_id, destination_hub_id, status,
@@ -2823,6 +2836,7 @@ async fn list_routing_handler(
     Query(q): Query<HubScopedQuery>,
 ) -> impl IntoResponse {
     claims.require_permission(permissions::SHIPMENT_READ)?;
+    driver_scope::require_office(&claims)?;
     logisticos_auth::partner::require_unscoped(&claims, "hub operations")?;
     let configs = s.hub_transfer_svc.list_routing_configs(q.hub_id, claims.tenant_id).await?;
     Ok::<_, AppError>((StatusCode::OK, Json(configs)))
