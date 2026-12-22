@@ -338,10 +338,14 @@ impl PgDispatchQueueRepository {
                  AND tenant_id   = $2
                  AND status      = 'dispatched'
                  -- A booked truck shipment is owned by its booking, never re-queued.
-                 AND marketplace_booking_id IS NULL"#,
+                 AND marketplace_booking_id IS NULL
+                 -- A drop replayed late must not take it from its next driver.
+                 -- The minute covers clock skew with driver-ops.
+                 AND (dispatched_at IS NULL OR dispatched_at <= $3 + INTERVAL '1 minute')"#,
         )
         .bind(&fresh)
         .bind(tenant_id)
+        .bind(dropped_at)
         .execute(&mut *tx)
         .await?;
 
@@ -363,6 +367,86 @@ impl PgDispatchQueueRepository {
             );
         }
         Ok(fresh.into_iter().filter(|s| !booked.contains(s)).collect())
+    }
+}
+
+/// Who is on a shipment, for a request that may arrive more than once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShipmentHolders {
+    /// A pending or accepted 1:1 assignment made for it.
+    pub live_assignment: bool,
+    /// Any assignment, route stop, driver task, or open or claimed offer.
+    pub anyone: bool,
+}
+
+impl PgDispatchQueueRepository {
+    /// A queued row that nothing has happened to: never offered, assigned,
+    /// dropped, rescheduled, booked or reserved. A home move's failed sweeps do
+    /// not count, since only a broadcast can place it.
+    pub async fn is_untouched(&self, shipment_id: Uuid, home_move: bool) -> anyhow::Result<bool> {
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS (
+                SELECT 1 FROM dispatch.dispatch_queue q
+                 WHERE q.shipment_id = $1 AND q.status = 'pending'
+                   AND q.marketplace_booking_id IS NULL AND q.not_before IS NULL
+                   AND ($2 OR (q.auto_dispatch_attempts = 0 AND q.last_attempt_at IS NULL))
+                   AND NOT EXISTS (SELECT 1 FROM dispatch.task_offers o WHERE o.shipment_id = $1)
+                   AND NOT EXISTS (SELECT 1 FROM dispatch.driver_assignments a WHERE a.shipment_id = $1)
+                   AND NOT EXISTS (SELECT 1 FROM dispatch.shipment_drops d WHERE d.shipment_id = $1)
+                   AND NOT EXISTS (SELECT 1 FROM dispatch.home_reservations h WHERE h.shipment_id = $1))",
+        )
+        .bind(shipment_id)
+        .bind(home_move)
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
+    pub async fn holders(&self, shipment_id: Uuid) -> anyhow::Result<ShipmentHolders> {
+        let (live_assignment, anyone): (bool, bool) = sqlx::query_as(
+            "SELECT
+               EXISTS (SELECT 1 FROM dispatch.driver_assignments
+                        WHERE shipment_id = $1 AND status IN ('pending', 'accepted')),
+               EXISTS (SELECT 1 FROM dispatch.driver_assignments WHERE shipment_id = $1)
+               OR EXISTS (SELECT 1 FROM dispatch.route_stops WHERE shipment_id = $1)
+               OR EXISTS (SELECT 1 FROM driver_ops.tasks WHERE shipment_id = $1)
+               OR EXISTS (SELECT 1 FROM dispatch.task_offers
+                           WHERE shipment_id = $1 AND status IN ('open', 'claimed'))",
+        )
+        .bind(shipment_id)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(ShipmentHolders { live_assignment, anyone })
+    }
+
+    /// Was this `hub.shipment.dispatch_requested` event given a driver or a
+    /// carrier already?
+    pub async fn hub_dispatch_answered(&self, event_id: Uuid) -> anyhow::Result<bool> {
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM dispatch.handled_hub_dispatches WHERE event_id = $1)",
+        )
+        .bind(event_id)
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
+    pub async fn record_hub_dispatch(
+        &self,
+        event_id: Uuid,
+        tenant_id: Uuid,
+        shipment_id: Uuid,
+        answer: &str,
+    ) -> anyhow::Result<()> {
+        sqlx::query(
+            "INSERT INTO dispatch.handled_hub_dispatches (event_id, tenant_id, shipment_id, answer)
+             VALUES ($1, $2, $3, $4) ON CONFLICT (event_id) DO NOTHING",
+        )
+        .bind(event_id)
+        .bind(tenant_id)
+        .bind(shipment_id)
+        .bind(answer)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
     }
 }
 

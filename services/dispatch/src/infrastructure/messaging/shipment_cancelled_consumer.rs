@@ -6,11 +6,11 @@
 //! could still be swept to a driver or grabbed from an offer, and a reserved
 //! home move was activated for its lead regardless.
 
-use logisticos_events::{envelope::Event, topics};
-use rdkafka::{
-    consumer::{CommitMode, Consumer, StreamConsumer},
-    config::ClientConfig,
-    message::Message,
+use logisticos_events::{
+    consumer::KafkaConsumer,
+    envelope::Event,
+    retry::{Permanent, RetryPolicy},
+    topics::SHIPMENT_CANCELLED,
 };
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
@@ -33,66 +33,28 @@ pub async fn start_shipment_cancelled_consumer(
     group_id: &str,
     pool: PgPool,
     offer_service: Arc<OfferService>,
-    mut shutdown: watch::Receiver<bool>,
+    shutdown: watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
-    let consumer: StreamConsumer = ClientConfig::new()
-        .set("bootstrap.servers", brokers)
-        .set("group.id", format!("{}-shipment-cancelled", group_id))
-        // A missed cancellation sends a driver to a job that isn't there.
-        .set("auto.offset.reset", "earliest")
-        .set("enable.auto.commit", "false")
-        .create()?;
+    let consumer =
+        KafkaConsumer::new(brokers, &format!("{group_id}-shipment-cancelled"), &[SHIPMENT_CANCELLED])?
+            // Safe to run again: every statement is guarded by the state it changes.
+            .with_retry(RetryPolicy::idempotent());
+    let repo = Arc::new(PgDispatchQueueRepository::new(pool));
 
-    consumer.subscribe(&[topics::SHIPMENT_CANCELLED])?;
-    let repo = PgDispatchQueueRepository::new(pool);
-
-    loop {
-        tokio::select! {
-            _ = shutdown.changed() => {
-                if *shutdown.borrow_and_update() {
-                    tracing::info!("Shipment-cancelled consumer shutting down");
-                    break;
-                }
-            }
-            result = consumer.recv() => {
-                match result {
-                    Ok(msg) => {
-                        if let Some(payload) = msg.payload() {
-                            // Retried in place: the position has already moved
-                            // past an uncommitted message. The handler is
-                            // replay-safe.
-                            let mut attempt = 0u32;
-                            while let Err(e) = handle_shipment_cancelled(payload, &repo, &offer_service).await {
-                                attempt += 1;
-                                if attempt >= 6 {
-                                    tracing::error!(offset = msg.offset(), err = %e,
-                                        "shipment-cancelled consumer: failed 6 times — cancel the dispatch from the ops console");
-                                    break;
-                                }
-                                tracing::warn!(attempt, err = %e, "shipment-cancelled consumer: handler error — retrying");
-                                tokio::time::sleep(std::time::Duration::from_secs(2u64.pow(attempt.min(5)))).await;
-                            }
-                        }
-                        consumer.commit_message(&msg, CommitMode::Async).ok();
-                    }
-                    Err(e) => {
-                        tracing::error!(err = %e, "shipment-cancelled consumer: recv error");
-                        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-                    }
-                }
-            }
-        }
-    }
-
-    Ok(())
+    super::until_shutdown(shutdown, consumer.run(move |_topic, json| {
+        let (repo, offers) = (Arc::clone(&repo), Arc::clone(&offer_service));
+        async move { handle_shipment_cancelled(json, &repo, &offers).await }
+    }))
+    .await
 }
 
-async fn handle_shipment_cancelled(
-    payload: &[u8],
+pub async fn handle_shipment_cancelled(
+    json: serde_json::Value,
     repo: &PgDispatchQueueRepository,
     offer_service: &OfferService,
 ) -> anyhow::Result<()> {
-    let event: Event<ShipmentCancelledData> = serde_json::from_slice(payload)?;
+    let event: Event<ShipmentCancelledData> =
+        serde_json::from_value(json).map_err(|e| Permanent(e.into()))?;
     let (tenant_id, shipment_id) = (event.tenant_id, event.data.shipment_id);
     if tenant_id.is_nil() {
         // Events from before order-intake stamped the tenant; nothing here

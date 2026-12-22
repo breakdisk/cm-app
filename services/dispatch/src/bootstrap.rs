@@ -204,6 +204,7 @@ pub async fn run() -> anyhow::Result<()> {
 
     // Spawn hub-dispatch consumer — last-mile dispatch requests from hub-ops
     // deconsolidation (own-driver, with Auto fallback to carrier).
+    let pool_for_hub       = pool.clone();
     let brokers_hub        = cfg.kafka.brokers.clone();
     let group_hub          = cfg.kafka.group_id.clone();
     let dispatch_svc_hub   = Arc::clone(&dispatch_service);
@@ -213,6 +214,7 @@ pub async fn run() -> anyhow::Result<()> {
         if let Err(e) = start_hub_dispatch_consumer(
             &brokers_hub,
             &group_hub,
+            pool_for_hub,
             dispatch_svc_hub,
             kafka_hub,
             shutdown_rx_hub,

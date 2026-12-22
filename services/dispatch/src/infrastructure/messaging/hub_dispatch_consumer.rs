@@ -14,23 +14,26 @@
 //! escalating) is a future enhancement; escalating on immediate failure preserves
 //! the Auto intent without a scheduler.
 
+use logisticos_errors::AppError;
 use logisticos_events::{
+    consumer::KafkaConsumer,
     envelope::Event,
     payloads::{HubCarrierBookingRequested, HubDispatchRequested},
     producer::KafkaProducer,
-    topics,
+    retry::{Permanent, RetryPolicy},
+    topics::{HUB_CARRIER_BOOKING_REQUESTED, HUB_DISPATCH_REQUESTED},
 };
 use logisticos_types::TenantId;
-use rdkafka::{
-    consumer::{CommitMode, Consumer, StreamConsumer},
-    config::ClientConfig,
-    message::Message,
-};
+use sqlx::PgPool;
 use std::sync::Arc;
 use tokio::sync::watch;
+use uuid::Uuid;
 
 use crate::application::commands::QuickDispatchCommand;
 use crate::application::services::DriverAssignmentService;
+use crate::infrastructure::db::dispatch_queue_repo::{
+    DispatchQueueRepository, DispatchQueueRow, PgDispatchQueueRepository,
+};
 
 /// Whether a failed own-driver dispatch should escalate to a carrier booking.
 /// Auto routing (window > 0) escalates; OwnDriver (window == 0) does not.
@@ -58,63 +61,83 @@ fn fallback_event(d: &HubDispatchRequested) -> Option<HubCarrierBookingRequested
 pub async fn start_hub_dispatch_consumer(
     brokers: &str,
     group_id: &str,
+    pool: PgPool,
     dispatch_service: Arc<DriverAssignmentService>,
     kafka: Arc<KafkaProducer>,
-    mut shutdown: watch::Receiver<bool>,
+    shutdown: watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
-    let consumer: StreamConsumer = ClientConfig::new()
-        .set("bootstrap.servers", brokers)
-        .set("group.id", format!("{}-hub-dispatch", group_id))
-        .set("auto.offset.reset", "earliest")
-        .set("enable.auto.commit", "false")
-        .create()?;
+    let consumer = KafkaConsumer::new(brokers, &format!("{group_id}-hub-dispatch"), &[HUB_DISPATCH_REQUESTED])?
+        // Safe to run again: an answered request is recorded, a shipment
+        // somebody holds is left alone, and a half-made assignment is not
+        // made a second time.
+        .with_retry(RetryPolicy::idempotent());
+    let repo = Arc::new(PgDispatchQueueRepository::new(pool));
 
-    consumer.subscribe(&[topics::HUB_DISPATCH_REQUESTED])?;
-
-    loop {
-        tokio::select! {
-            _ = shutdown.changed() => {
-                if *shutdown.borrow_and_update() {
-                    tracing::info!("Hub-dispatch consumer shutting down");
-                    break;
-                }
-            }
-            result = consumer.recv() => {
-                match result {
-                    Ok(msg) => {
-                        if let Some(payload) = msg.payload() {
-                            if let Err(e) = handle(payload, &dispatch_service, &kafka).await {
-                                tracing::warn!(err = %e, "hub-dispatch consumer: handler error (skipping)");
-                            }
-                        }
-                        consumer.commit_message(&msg, CommitMode::Async).ok();
-                    }
-                    Err(e) => {
-                        tracing::error!(err = %e, "hub-dispatch consumer: recv error");
-                        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-                    }
-                }
-            }
-        }
-    }
-
-    Ok(())
+    super::until_shutdown(shutdown, consumer.run(move |_topic, json| {
+        let (repo, dispatch, kafka) = (Arc::clone(&repo), Arc::clone(&dispatch_service), Arc::clone(&kafka));
+        async move { handle_hub_dispatch(json, &repo, &dispatch, &kafka).await }
+    }))
+    .await
 }
 
-async fn handle(
-    payload: &[u8],
+pub async fn handle_hub_dispatch(
+    json: serde_json::Value,
+    repo: &PgDispatchQueueRepository,
     dispatch_service: &DriverAssignmentService,
     kafka: &KafkaProducer,
 ) -> anyhow::Result<()> {
-    let event: Event<HubDispatchRequested> = serde_json::from_slice(payload)?;
+    let event: Event<HubDispatchRequested> =
+        serde_json::from_value(json).map_err(|e| Permanent(e.into()))?;
     let d = event.data;
+    if d.tenant_id.is_nil() {
+        return Err(Permanent(anyhow::anyhow!("hub dispatch request without a tenant")).into());
+    }
+
+    if repo.hub_dispatch_answered(event.id).await? || repo.is_cancelled(d.shipment_id).await? {
+        tracing::info!(shipment_id = %d.shipment_id, "hub dispatch request already answered or cancelled");
+        return Ok(());
+    }
+    let row = repo
+        .find_by_shipment(d.shipment_id)
+        .await?
+        .filter(|r| r.tenant_id == d.tenant_id);
+    if let Some(row) = &row {
+        let holders = repo.holders(d.shipment_id).await?;
+        match row.status.as_str() {
+            // No driver can be assigned, so Auto routing books a carrier.
+            _ if earlier_leg(row, event.time) => {}
+            // The revert after a failed assignment failed too.
+            "dispatched" if !holders.anyone && row.marketplace_booking_id.is_none() => {
+                return Err(Permanent(anyhow::anyhow!(
+                    "shipment {} is marked dispatched but nobody holds it",
+                    d.shipment_id
+                ))
+                .into());
+            }
+            // The assignment was saved and the rest of the dispatch failed.
+            // Running it again would hand the job to a second driver.
+            "pending" if holders.live_assignment => {
+                return Err(Permanent(anyhow::anyhow!(
+                    "shipment {} is pending but has a live assignment",
+                    d.shipment_id
+                ))
+                .into());
+            }
+            "pending" if row.not_before.is_none_or(|t| t <= chrono::Utc::now()) => {}
+            status => {
+                tracing::warn!(shipment_id = %d.shipment_id, status,
+                    "hub dispatch: shipment is taken or waiting for its date — no driver or carrier booked");
+                return Ok(());
+            }
+        }
+    }
 
     let cmd = QuickDispatchCommand {
         shipment_id:         d.shipment_id,
         preferred_driver_id: None,
     };
 
-    match dispatch_service.quick_dispatch(TenantId::from_uuid(d.tenant_id), cmd).await {
+    let refusal = match dispatch_service.quick_dispatch(TenantId::from_uuid(d.tenant_id), cmd).await {
         Ok(assignment) => {
             tracing::info!(
                 shipment_id = %d.shipment_id,
@@ -122,46 +145,68 @@ async fn handle(
                 zone        = %d.destination_zone,
                 "Hub last-mile dispatched to own driver"
             );
+            record(repo, event.id, &d, "driver").await;
+            return Ok(());
         }
-        Err(e) => {
-            if should_fallback_to_carrier(d.auto_fallback_window_mins) {
-                tracing::warn!(
-                    shipment_id = %d.shipment_id,
-                    err         = %e,
-                    "Own-driver dispatch failed under Auto routing — escalating to carrier"
-                );
-                match fallback_event(&d) {
-                    Some(payload) => {
-                        let fallback = Event::new(
-                            "dispatch",
-                            topics::HUB_CARRIER_BOOKING_REQUESTED,
-                            d.tenant_id,
-                            payload,
-                        );
-                        kafka
-                            .publish_event(topics::HUB_CARRIER_BOOKING_REQUESTED, &fallback)
-                            .await?;
-                    }
-                    None => {
-                        tracing::error!(
-                            hub_id      = %d.hub_id,
-                            shipment_id = %d.shipment_id,
-                            zone        = %d.destination_zone,
-                            "Auto routing has no carrier configured for this hub/zone — cannot fall back; shipment remains queued for manual dispatch"
-                        );
-                    }
-                }
-            } else {
-                tracing::warn!(
-                    shipment_id = %d.shipment_id,
-                    err         = %e,
-                    "Own-driver dispatch failed (OwnDriver routing) — shipment remains queued for manual dispatch"
-                );
-            }
-        }
+        // No driver can be had. Anything else is a fault worth another try.
+        Err(e @ (AppError::BusinessRule(_) | AppError::NotFound { .. })) => e,
+        Err(e) => return Err(e.into()),
+    };
+
+    // Taken between the read above and the claim.
+    if repo.find_by_shipment(d.shipment_id).await?.is_some_and(|r| {
+        r.tenant_id == d.tenant_id && r.status != "pending" && !earlier_leg(&r, event.time)
+    }) {
+        return Ok(());
     }
 
+    if !should_fallback_to_carrier(d.auto_fallback_window_mins) {
+        tracing::warn!(
+            shipment_id = %d.shipment_id,
+            err         = %refusal,
+            "Own-driver dispatch failed (OwnDriver routing) — shipment remains queued for manual dispatch"
+        );
+        return Ok(());
+    }
+    let Some(payload) = fallback_event(&d) else {
+        tracing::error!(
+            hub_id      = %d.hub_id,
+            shipment_id = %d.shipment_id,
+            zone        = %d.destination_zone,
+            "Auto routing has no carrier configured for this hub/zone — cannot fall back; shipment remains queued for manual dispatch"
+        );
+        return Ok(());
+    };
+    tracing::warn!(
+        shipment_id = %d.shipment_id,
+        err         = %refusal,
+        "Own-driver dispatch failed under Auto routing — escalating to carrier"
+    );
+    // The same id on every publish of this request's booking.
+    let id = Uuid::from_u128(event.id.as_u128() ^ CARRIER_BOOKING_ID_SALT);
+    let fallback = Event::with_id(id, "dispatch", HUB_CARRIER_BOOKING_REQUESTED, d.tenant_id, payload);
+    kafka.publish_event(HUB_CARRIER_BOOKING_REQUESTED, &fallback).await?;
+    record(repo, event.id, &d, "carrier").await;
     Ok(())
+}
+
+/// Dispatched before the hub asked: that driver brought the parcel in, and the
+/// last mile still needs somebody.
+fn earlier_leg(row: &DispatchQueueRow, asked_at: chrono::DateTime<chrono::Utc>) -> bool {
+    row.status == "dispatched"
+        && row.marketplace_booking_id.is_none()
+        && row.dispatched_at.is_some_and(|t| t < asked_at)
+}
+
+const CARRIER_BOOKING_ID_SALT: u128 = 0x6875_625f_6361_7272_6965_725f_626f_6f6b;
+
+/// Never fails the event: the driver or the carrier has been asked, and a
+/// retry would ask again.
+async fn record(repo: &PgDispatchQueueRepository, event_id: Uuid, d: &HubDispatchRequested, answer: &str) {
+    if let Err(e) = repo.record_hub_dispatch(event_id, d.tenant_id, d.shipment_id, answer).await {
+        tracing::error!(shipment_id = %d.shipment_id, answer, err = %e,
+            "hub dispatch answered but not recorded — do not replay this event");
+    }
 }
 
 #[cfg(test)]

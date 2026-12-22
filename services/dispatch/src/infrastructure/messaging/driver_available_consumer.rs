@@ -6,13 +6,14 @@
 //! driver goes online and sweeps those rows, attempting quick_dispatch for each.
 //! Failures are still non-fatal — the row stays pending for manual ops intervention.
 
-use logisticos_events::{envelope::Event, payloads::DriverAvailable, topics};
-use logisticos_types::TenantId;
-use rdkafka::{
-    consumer::{CommitMode, Consumer, StreamConsumer},
-    config::ClientConfig,
-    message::Message,
+use logisticos_events::{
+    consumer::KafkaConsumer,
+    envelope::Event,
+    payloads::DriverAvailable,
+    retry::{Permanent, RetryPolicy},
+    topics::DRIVER_AVAILABLE,
 };
+use logisticos_types::TenantId;
 use std::sync::Arc;
 use tokio::sync::watch;
 
@@ -26,54 +27,31 @@ pub async fn start_driver_available_consumer(
     group_id: &str,
     pool: PgPool,
     dispatch_service: Arc<DriverAssignmentService>,
-    mut shutdown: watch::Receiver<bool>,
+    shutdown: watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
-    let consumer: StreamConsumer = ClientConfig::new()
-        .set("bootstrap.servers", brokers)
-        .set("group.id", format!("{}-driver-available", group_id))
-        .set("auto.offset.reset", "latest") // only care about real-time availability, not replays
-        .set("enable.auto.commit", "false")
-        .create()?;
-
-    consumer.subscribe(&[topics::DRIVER_AVAILABLE])?;
+    // The shared consumer starts a partition with no committed offset from the
+    // earliest event. Old events are harmless: each sweeps what is pending now.
+    let consumer =
+        KafkaConsumer::new(brokers, &format!("{group_id}-driver-available"), &[DRIVER_AVAILABLE])?
+            // Safe to run again: only reading the queue can fail the event, and
+            // only a pending row can be dispatched.
+            .with_retry(RetryPolicy::idempotent());
     let repo = Arc::new(PgDispatchQueueRepository::new(pool));
 
-    loop {
-        tokio::select! {
-            _ = shutdown.changed() => {
-                if *shutdown.borrow_and_update() {
-                    tracing::info!("Driver-available consumer shutting down");
-                    break;
-                }
-            }
-            result = consumer.recv() => {
-                match result {
-                    Ok(msg) => {
-                        if let Some(payload) = msg.payload() {
-                            if let Err(e) = handle_driver_available(payload, &*repo, &dispatch_service).await {
-                                tracing::warn!(err = %e, "driver-available consumer: handler error (skipping)");
-                            }
-                        }
-                        consumer.commit_message(&msg, CommitMode::Async).ok();
-                    }
-                    Err(e) => {
-                        tracing::error!(err = %e, "driver-available consumer: recv error");
-                        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-                    }
-                }
-            }
-        }
-    }
-
-    Ok(())
+    super::until_shutdown(shutdown, consumer.run(move |_topic, json| {
+        let (repo, dispatch) = (Arc::clone(&repo), Arc::clone(&dispatch_service));
+        async move { handle_driver_available(json, &*repo, &dispatch).await }
+    }))
+    .await
 }
 
-async fn handle_driver_available(
-    payload: &[u8],
+pub async fn handle_driver_available(
+    json: serde_json::Value,
     repo: &dyn DispatchQueueRepository,
     dispatch_service: &DriverAssignmentService,
 ) -> anyhow::Result<()> {
-    let event: Event<DriverAvailable> = serde_json::from_slice(payload)?;
+    let event: Event<DriverAvailable> =
+        serde_json::from_value(json).map_err(|e| Permanent(e.into()))?;
     let tenant_id = event.tenant_id;
     let driver_id = event.data.driver_id;
 

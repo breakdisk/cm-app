@@ -9,11 +9,11 @@
 //! Writes only when `DISPATCH__CLOSE_ASSIGNMENTS` is on: an image that cannot
 //! read `completed` would see the closed row as an active assignment.
 
-use logisticos_events::{envelope::Event, topics};
-use rdkafka::{
-    config::ClientConfig,
-    consumer::{CommitMode, Consumer, StreamConsumer},
-    message::Message,
+use logisticos_events::{
+    consumer::KafkaConsumer,
+    envelope::Event,
+    retry::{Permanent, RetryPolicy},
+    topics::{DELIVERY_COMPLETED, DELIVERY_FAILED, PICKUP_COMPLETED},
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -35,74 +35,37 @@ pub async fn start_task_outcome_consumer(
     group_id: &str,
     repo: Arc<dyn DriverAssignmentRepository>,
     enabled: bool,
-    mut shutdown: watch::Receiver<bool>,
+    shutdown: watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
-    let consumer: StreamConsumer = ClientConfig::new()
-        .set("bootstrap.servers", brokers)
-        .set("group.id", format!("{}-task-outcome", group_id))
-        // A missed outcome keeps a rider busy; the sweep repairs it, but
-        // reading from the start is cheap and the handler is replay-safe.
-        .set("auto.offset.reset", "earliest")
-        .set("enable.auto.commit", "false")
-        .create()?;
+    let consumer = KafkaConsumer::new(
+        brokers,
+        &format!("{group_id}-task-outcome"),
+        &[DELIVERY_COMPLETED, DELIVERY_FAILED, PICKUP_COMPLETED],
+    )?
+    // Safe to run again: one statement that closes only what is still open.
+    .with_retry(RetryPolicy::idempotent());
 
-    consumer.subscribe(&[
-        topics::DELIVERY_COMPLETED,
-        topics::DELIVERY_FAILED,
-        topics::PICKUP_COMPLETED,
-    ])?;
-
-    loop {
-        tokio::select! {
-            _ = shutdown.changed() => {
-                if *shutdown.borrow_and_update() {
-                    tracing::info!("Task-outcome consumer shutting down");
-                    break;
-                }
-            }
-            result = consumer.recv() => {
-                match result {
-                    Ok(msg) => {
-                        if let Some(payload) = msg.payload() {
-                            // Retried in place: an uncommitted message is not
-                            // redelivered until a restart. The handler is
-                            // replay-safe.
-                            let mut attempt = 0u32;
-                            while let Err(e) = handle_task_outcome(payload, repo.as_ref(), enabled).await {
-                                attempt += 1;
-                                if attempt >= 6 {
-                                    tracing::error!(offset = msg.offset(), err = %e,
-                                        "task-outcome consumer: failed 6 times — the 90-second sweep will close the assignment");
-                                    break;
-                                }
-                                tracing::warn!(attempt, err = %e, "task-outcome consumer: handler error — retrying");
-                                tokio::time::sleep(std::time::Duration::from_secs(2u64.pow(attempt.min(5)))).await;
-                            }
-                        }
-                        consumer.commit_message(&msg, CommitMode::Async).ok();
-                    }
-                    Err(e) => {
-                        tracing::error!(err = %e, "task-outcome consumer: recv error");
-                        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-                    }
-                }
-            }
+    super::until_shutdown(shutdown, consumer.run(move |_topic, json| {
+        let repo = Arc::clone(&repo);
+        async move {
+            handle_task_outcome(json, repo.as_ref(), enabled).await?;
+            Ok(())
         }
-    }
-
-    Ok(())
+    }))
+    .await
 }
 
 /// Returns `true` if an assignment or route changed.
 pub async fn handle_task_outcome(
-    payload: &[u8],
+    json: serde_json::Value,
     repo: &dyn DriverAssignmentRepository,
     enabled: bool,
 ) -> anyhow::Result<bool> {
     if !enabled {
         return Ok(false);
     }
-    let event: Event<TaskOutcome> = serde_json::from_slice(payload)?;
+    let event: Event<TaskOutcome> =
+        serde_json::from_value(json).map_err(|e| Permanent(e.into()))?;
     let tenant_id = event.tenant_id;
     let Some(route_id) = repo
         .find_route_for_outcome(tenant_id, event.data.task_id, event.data.shipment_id)

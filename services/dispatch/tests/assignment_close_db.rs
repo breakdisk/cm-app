@@ -194,9 +194,9 @@ async fn route_status(pool: &PgPool, f: &Fixture) -> String {
         .expect("route status")
 }
 
-fn outcome_payload(tenant: Uuid, task_id: Uuid, shipment: Uuid) -> Vec<u8> {
+fn outcome_payload(tenant: Uuid, task_id: Uuid, shipment: Uuid) -> serde_json::Value {
     // driver-ops' TaskCompleted shape, trimmed; the consumer reads leniently.
-    serde_json::to_vec(&serde_json::json!({
+    serde_json::json!({
         "id": Uuid::new_v4(),
         "source": "driver-ops",
         "event_type": "delivery.completed",
@@ -208,8 +208,7 @@ fn outcome_payload(tenant: Uuid, task_id: Uuid, shipment: Uuid) -> Vec<u8> {
             "shipment_id": shipment,
             "tenant_id": tenant,
         }
-    }))
-    .expect("payload")
+    })
 }
 
 #[tokio::test]
@@ -323,7 +322,7 @@ async fn replayed_outcome_changes_nothing() {
     let t1 = task(&db.pool, &f, s1, "completed").await;
     let payload = outcome_payload(f.tenant, t1, s1);
 
-    assert!(handle_task_outcome(&payload, &repo, true).await.expect("first"));
+    assert!(handle_task_outcome(payload.clone(), &repo, true).await.expect("first"));
     let completed_at: Option<chrono::DateTime<chrono::Utc>> =
         sqlx::query_scalar("SELECT completed_at FROM dispatch.routes WHERE id = $1")
             .bind(f.route)
@@ -332,10 +331,10 @@ async fn replayed_outcome_changes_nothing() {
             .expect("completed_at");
 
     // Replay, and two replicas racing on the same outcome: nothing changes.
-    assert!(!handle_task_outcome(&payload, &repo, true).await.expect("replay"));
+    assert!(!handle_task_outcome(payload.clone(), &repo, true).await.expect("replay"));
     let (a, b) = tokio::join!(
-        handle_task_outcome(&payload, &repo, true),
-        handle_task_outcome(&payload, &repo, true),
+        handle_task_outcome(payload.clone(), &repo, true),
+        handle_task_outcome(payload.clone(), &repo, true),
     );
     assert!(!a.expect("race a") && !b.expect("race b"));
 
@@ -456,12 +455,12 @@ async fn flag_off_writes_nothing() {
     let t1 = task(&db.pool, &f, s1, "completed").await;
 
     // Work has ended, but the writer is off: the consumer must not touch a row.
-    assert!(!handle_task_outcome(&outcome_payload(f.tenant, t1, s1), &repo, false).await.expect("flag off"));
+    assert!(!handle_task_outcome(outcome_payload(f.tenant, t1, s1), &repo, false).await.expect("flag off"));
     assert_eq!(assignment_status(&db.pool, &f).await, "accepted");
     assert_eq!(route_status(&db.pool, &f).await, "in_progress");
 
     // And with it on, the same event closes it.
-    assert!(handle_task_outcome(&outcome_payload(f.tenant, t1, s1), &repo, true).await.expect("flag on"));
+    assert!(handle_task_outcome(outcome_payload(f.tenant, t1, s1), &repo, true).await.expect("flag on"));
     assert_eq!(assignment_status(&db.pool, &f).await, "completed");
     db.drop_db().await;
 }

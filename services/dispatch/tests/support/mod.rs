@@ -3,6 +3,9 @@
 //!
 //! Skipped locally when DATABASE_URL is unset; fatal in CI.
 
+// Each test binary uses its own part of this.
+#![allow(dead_code)]
+
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{ConnectOptions, PgPool};
 use uuid::Uuid;
