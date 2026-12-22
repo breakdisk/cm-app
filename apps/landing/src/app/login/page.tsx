@@ -14,7 +14,7 @@ import {
   signInWithEmailLink,
 } from "firebase/auth";
 import { Building2, ShieldCheck, Handshake, User, Loader2, Mail, Zap } from "lucide-react";
-import { returnPath } from "@/lib/return-path";
+import { asPortal, returnPath } from "@/lib/return-path";
 
 const ROLES = [
   {
@@ -76,7 +76,7 @@ function LoginPageInner() {
   const router       = useRouter();
   const searchParams = useSearchParams();
   const [selectedRole, setSelectedRole] = useState<RoleId | null>(
-    (searchParams.get("role") as RoleId) ?? null
+    asPortal(searchParams.get("role"))
   );
   const [loading, setLoading]     = useState(false);
   const [email, setEmail]         = useState("");
@@ -115,7 +115,7 @@ function LoginPageInner() {
   }, []);
 
   async function completeSignIn(idToken: string) {
-    const role = selectedRole ?? (searchParams.get("role") as RoleId) ?? "customer";
+    const role = selectedRole ?? asPortal(searchParams.get("role")) ?? "customer";
     const res  = await fetch("/api/auth/session", {
       method:  "POST",
       headers: { "Content-Type": "application/json" },

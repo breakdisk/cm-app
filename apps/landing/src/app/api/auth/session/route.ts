@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { verifySession } from "@/lib/firebase/admin";
 import { exchangeFirebaseToken, IdentityError } from "@/lib/identity-client";
 import { setLosCookies, setSessionCookie } from "@/lib/los-cookies";
+import { asPortal } from "@/lib/return-path";
 
 /**
  * Server-side sign-in handoff.
@@ -32,8 +33,8 @@ interface Body {
 export async function POST(req: NextRequest) {
   const body = (await req.json()) as Body;
 
-  if (!body.idToken || !body.role) {
-    return NextResponse.json({ error: "Missing idToken or role" }, { status: 400 });
+  if (!body.idToken || !asPortal(body.role)) {
+    return NextResponse.json({ error: "Missing idToken or unknown role" }, { status: 400 });
   }
 
   const session = await verifySession(body.idToken);
