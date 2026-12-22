@@ -365,3 +365,14 @@ async fn delivery_failed_racing_the_store_events_never_leaves_it_failed() {
         assert_eq!(status_of(&pool, run.shipment).await, "delivery_attempted");
     }
 }
+
+/// Before the job has reported the attempt: the shipment must not show failed
+/// even for a moment.
+#[tokio::test]
+async fn delivery_failed_leaves_a_store_held_shipment_as_it_is() {
+    let Some(pool) = pool().await else { return };
+    let run = Run::new(&pool).await;
+    run.send(&pool, parcel(10, 2, "with_rider")).await;
+    run.send(&pool, Ev::Failed { at: 20 }).await;
+    assert_eq!(status_of(&pool, run.shipment).await, "out_for_delivery");
+}
