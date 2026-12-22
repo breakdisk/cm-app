@@ -8,15 +8,17 @@
 //! PaymentReceipt vs merchant invoice in the payments service).
 //!
 //! Auto-dispatch failures (e.g. no available driver) are logged but do not
-//! fail the Kafka message — the shipment stays queued for manual dispatch.
+//! fail the Kafka message — the shipment stays queued, and the sweep retries.
+//! A failure to save the row or the home-move requirement does fail it.
 
-use logisticos_events::{envelope::Event, payloads::ShipmentCreated, topics};
-use logisticos_types::TenantId;
-use rdkafka::{
-    consumer::{CommitMode, Consumer, StreamConsumer},
-    config::ClientConfig,
-    message::Message,
+use logisticos_events::{
+    consumer::KafkaConsumer,
+    envelope::Event,
+    payloads::ShipmentCreated,
+    retry::{Permanent, RetryPolicy},
+    topics::SHIPMENT_CREATED,
 };
+use logisticos_types::TenantId;
 use sqlx::PgPool;
 use std::sync::Arc;
 use tokio::sync::watch;
@@ -25,6 +27,7 @@ use uuid::Uuid;
 use crate::application::commands::QuickDispatchCommand;
 use crate::application::services::{DriverAssignmentService, OfferService};
 use crate::infrastructure::db::dispatch_queue_repo::{DispatchQueueRepository, DispatchQueueRow, PgDispatchQueueRepository};
+use crate::infrastructure::db::HomeRepo;
 
 pub async fn start_shipment_consumer(
     brokers: &str,
@@ -33,59 +36,35 @@ pub async fn start_shipment_consumer(
     dispatch_service: Arc<DriverAssignmentService>,
     offer_service: Arc<OfferService>,
     ai_dispatch_enabled: bool,
-    mut shutdown: watch::Receiver<bool>,
+    shutdown: watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
-    let consumer: StreamConsumer = ClientConfig::new()
-        .set("bootstrap.servers", brokers)
-        .set("group.id", format!("{}-shipment", group_id))
-        .set("auto.offset.reset", "earliest")
-        .set("enable.auto.commit", "false")
-        .create()?;
-
-    consumer.subscribe(&[topics::SHIPMENT_CREATED])?;
-    let home = crate::infrastructure::db::HomeRepo::new(pool.clone());
+    let consumer = KafkaConsumer::new(brokers, &format!("{group_id}-shipment"), &[SHIPMENT_CREATED])?
+        // Safe to run again: the row and the requirement are inserted once, and
+        // only a row nothing has happened to yet is offered or assigned.
+        .with_retry(RetryPolicy::idempotent());
+    let home = Arc::new(HomeRepo::new(pool.clone()));
     let repo = Arc::new(PgDispatchQueueRepository::new(pool));
 
-    loop {
-        tokio::select! {
-            _ = shutdown.changed() => {
-                if *shutdown.borrow_and_update() {
-                    tracing::info!("Shipment consumer shutting down");
-                    break;
-                }
-            }
-            result = consumer.recv() => {
-                match result {
-                    Ok(msg) => {
-                        if let Some(payload) = msg.payload() {
-                            if let Err(e) = handle_shipment_created(payload, &*repo, &dispatch_service, &offer_service, ai_dispatch_enabled, Some(&home)).await {
-                                tracing::warn!(err = %e, "shipment consumer: handler error (skipping)");
-                            }
-                        }
-                        consumer.commit_message(&msg, CommitMode::Async).ok();
-                    }
-                    Err(e) => {
-                        tracing::error!(err = %e, "shipment consumer: recv error");
-                        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-                    }
-                }
-            }
+    super::until_shutdown(shutdown, consumer.run(move |_topic, json| {
+        let (repo, home) = (Arc::clone(&repo), Arc::clone(&home));
+        let (dispatch, offers) = (Arc::clone(&dispatch_service), Arc::clone(&offer_service));
+        async move {
+            handle_shipment_created(json, &repo, &dispatch, &offers, ai_dispatch_enabled, &home).await
         }
-    }
-
-    Ok(())
+    }))
+    .await
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn handle_shipment_created(
-    payload: &[u8],
-    repo: &dyn DispatchQueueRepository,
+pub async fn handle_shipment_created(
+    json: serde_json::Value,
+    repo: &PgDispatchQueueRepository,
     dispatch_service: &DriverAssignmentService,
     offer_service: &OfferService,
     ai_dispatch_enabled: bool,
-    home_repo: Option<&crate::infrastructure::db::HomeRepo>,
+    home: &HomeRepo,
 ) -> anyhow::Result<()> {
-    let event: Event<ShipmentCreated> = serde_json::from_slice(payload)?;
+    let event: Event<ShipmentCreated> =
+        serde_json::from_value(json).map_err(|e| Permanent(e.into()))?;
     // Use tenant_id from the Event envelope (authoritative), not merchant_id from the payload
     let tenant_id = event.tenant_id;
     let d = event.data;
@@ -139,17 +118,22 @@ async fn handle_shipment_created(
     repo.upsert(&row).await?;
     tracing::info!(shipment_id = %shipment_id, booked_by_customer, auto_dispatch, "Shipment added to dispatch queue");
 
-    // A whole-home move: record what it needs and offer it to the leads who
-    // can meet it. It never falls through to the nearest driver.
-    if let Some(req) = home_move {
-        if let Some(home) = home_repo {
-            home.save_requirement(tenant_id, shipment_id, &req).await?;
-            match offer_service.broadcast(TenantId::from_uuid(tenant_id), shipment_id).await {
-                Ok(offer) => tracing::info!(shipment_id = %shipment_id, offer_id = %offer.id, "Home move offered to leads"),
-                Err(e) => tracing::warn!(shipment_id = %shipment_id, reason = %e, "Home move not offered — it waits for ops"),
-            }
-        } else {
-            tracing::error!(shipment_id = %shipment_id, "Home move arrived but home moves are not wired — it waits for ops");
+    if let Some(req) = &home_move {
+        home.save_requirement(tenant_id, shipment_id, req).await?;
+    }
+    // The row may be days old: a redelivery, or a replayed dead letter. One
+    // that has been offered, assigned or moved on is not offered again.
+    if !repo.is_untouched(shipment_id, home_move.is_some()).await? {
+        tracing::info!(shipment_id = %shipment_id, "shipment already acted on — nothing to offer or assign");
+        return Ok(());
+    }
+
+    // A whole-home move is offered to the leads who can meet it. It never
+    // falls through to the nearest driver.
+    if home_move.is_some() {
+        match offer_service.broadcast(TenantId::from_uuid(tenant_id), shipment_id).await {
+            Ok(offer) => tracing::info!(shipment_id = %shipment_id, offer_id = %offer.id, "Home move offered to leads"),
+            Err(e) => tracing::warn!(shipment_id = %shipment_id, reason = %e, "Home move not offered — it waits for ops"),
         }
         return Ok(());
     }

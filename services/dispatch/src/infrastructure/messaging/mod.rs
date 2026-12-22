@@ -22,3 +22,15 @@ pub use shipment_consumer::start_shipment_consumer;
 pub use shipment_rescheduled_consumer::start_shipment_rescheduled_consumer;
 pub use task_outcome_consumer::start_task_outcome_consumer;
 pub use user_consumer::start_user_consumer;
+
+/// `KafkaConsumer::run` never returns, so shutdown is raced against it. A
+/// handler cut off here has not committed, and runs again on the next start.
+async fn until_shutdown(
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+    consume: impl std::future::Future<Output = anyhow::Result<()>>,
+) -> anyhow::Result<()> {
+    tokio::select! {
+        _ = shutdown.changed() => Ok(()),
+        r = consume => r,
+    }
+}
