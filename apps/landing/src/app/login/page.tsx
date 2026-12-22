@@ -14,6 +14,7 @@ import {
   signInWithEmailLink,
 } from "firebase/auth";
 import { Building2, ShieldCheck, Handshake, User, Loader2, Mail, Zap } from "lucide-react";
+import { returnPath } from "@/lib/return-path";
 
 const ROLES = [
   {
@@ -159,10 +160,11 @@ function LoginPageInner() {
     const returnTo = searchParams.get("returnTo");
     if (body.store_user) {
       // A store has only the partner portal's store pages.
-      router.push(returnTo?.startsWith("/partner/store") ? returnTo : "/partner/store");
+      const path = returnPath("partner", returnTo);
+      router.push(/^\/partner\/store(\/|\?|$)/.test(path) ? path : "/partner/store");
       return;
     }
-    router.push(returnTo ?? `/${role}`);
+    router.push(returnPath(role, returnTo));
   }
 
   async function signInWithGoogle() {
