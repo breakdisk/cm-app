@@ -580,7 +580,7 @@ impl DriverAssignmentService {
 
     /// Whether the compliance cache lets this driver be assigned. A miss or a
     /// cache error is assignable; skipped (assignable) where there is no cache.
-    async fn driver_is_assignable(&self, driver_id: &DriverId) -> bool {
+    pub async fn driver_is_assignable(&self, driver_id: &DriverId) -> bool {
         let Some(ref cc) = self.compliance_cache else { return true };
         let mut cache = cc.lock().await;
         assignable_from_cache(driver_id, cache.get_status(driver_id.inner()).await)

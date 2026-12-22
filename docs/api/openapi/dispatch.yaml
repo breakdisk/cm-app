@@ -26,6 +26,8 @@ tags:
     description: Route planning and optimisation
   - name: Drivers
     description: Driver availability and location
+  - name: Neighborhood Stores
+    description: Delivery jobs a neighborhood store carries the last leg of
 
 paths:
   /dispatch/assign:
@@ -300,14 +302,196 @@ paths:
         "404":
           $ref: "#/components/responses/NotFound"
 
+  /internal/partner-jobs/reserve:
+    post:
+      operationId: reservePartnerJob
+      tags: [Neighborhood Stores]
+      summary: Reserve a shipment for a neighborhood store (service to service)
+      description: |
+        Called by hub-ops. Behind the internal secret, always enforced. The same
+        open job for the same store is returned again.
+      security:
+        - internalSecret: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [tenant_id, shipment_id, awb, carrier_id, hub_id]
+              properties:
+                tenant_id: { type: string, format: uuid }
+                shipment_id: { type: string, format: uuid }
+                awb: { type: string, maxLength: 64 }
+                carrier_id: { type: string, format: uuid }
+                hub_id: { type: string, format: uuid }
+      responses:
+        "200":
+          description: Reserved
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  job_id: { type: string, format: uuid }
+                  status: { $ref: "#/components/schemas/PartnerJobStatus" }
+                  max_attempts: { type: integer }
+        "401":
+          description: Missing or wrong internal secret
+        "409":
+          description: |
+            Refused: store_not_active, store_at_capacity, no_rate,
+            cod_not_supported, shipment_busy or shipment_not_eligible.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CodedError" }
+
+  /partner-delivery/jobs:
+    get:
+      operationId: listPartnerJobs
+      tags: [Neighborhood Stores]
+      summary: The calling store's delivery jobs
+      description: |
+        Needs totes:read and a partner-bound token. Recipient name and address
+        are returned only with store_batches:assign, and only while the store
+        holds the job.
+      parameters:
+        - { name: status, in: query, schema: { $ref: "#/components/schemas/PartnerJobStatus" } }
+        - { name: page, in: query, schema: { type: integer, minimum: 1, default: 1 } }
+        - { name: per_page, in: query, schema: { type: integer, minimum: 1, maximum: 100, default: 50 } }
+      responses:
+        "200":
+          description: One page of jobs
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: "#/components/schemas/PartnerJob" }
+                  total: { type: integer }
+                  page: { type: integer }
+                  per_page: { type: integer }
+                  total_pages: { type: integer }
+        "403":
+          description: No permission, or the token acts for no store
+
+  /partner-delivery/batches:
+    post:
+      operationId: createPartnerBatch
+      tags: [Neighborhood Stores]
+      summary: Give one of the store's riders a batch of parcels
+      description: |
+        Needs store_batches:assign. All or nothing: one route, one assignment and
+        a delivery task per stop, in straight-line nearest-neighbour order from
+        the store. No pickup leg and no gig pay.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [rider_user_id, job_ids]
+              properties:
+                rider_user_id: { type: string, format: uuid }
+                job_ids:
+                  type: array
+                  minItems: 1
+                  maxItems: 24
+                  uniqueItems: true
+                  items: { type: string, format: uuid }
+      responses:
+        "201":
+          description: Assigned. job_ids are in visiting order.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      route_id: { type: string, format: uuid }
+                      assignment_id: { type: string, format: uuid }
+                      job_ids:
+                        type: array
+                        items: { type: string, format: uuid }
+                      distance_basis: { type: string, enum: [direct] }
+        "403":
+          description: No permission, or the token acts for no store
+        "404":
+          description: job_not_found (includes another store's job)
+        "409":
+          description: |
+            job_not_assignable, rider_not_in_store, rider_busy, rider_not_cleared
+            or store_not_active.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CodedError" }
+        "422":
+          description: Not 1 to 24 distinct job ids
+
+  /partner-delivery/jobs/{id}/unassign:
+    post:
+      operationId: unassignPartnerJob
+      tags: [Neighborhood Stores]
+      summary: Take a parcel back from a rider before it is scanned out
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200":
+          description: Back at the store
+        "403":
+          description: No permission, or the token acts for no store
+        "404":
+          description: job_not_found
+        "409":
+          description: job_not_assigned
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CodedError" }
+
 components:
   securitySchemes:
+    internalSecret:
+      type: apiKey
+      in: header
+      name: x-internal-secret
     bearerAuth:
       type: http
       scheme: bearer
       bearerFormat: JWT
 
   schemas:
+    PartnerJobStatus:
+      type: string
+      enum: [reserved, at_store, assigned, out_for_delivery, delivered, failed, return_pending, returned, cancelled]
+
+    PartnerJob:
+      type: object
+      properties:
+        job_id: { type: string, format: uuid }
+        shipment_id: { type: string, format: uuid }
+        awb: { type: string }
+        status: { $ref: "#/components/schemas/PartnerJobStatus" }
+        attempt_no: { type: integer }
+        max_attempts: { type: integer }
+        rider_user_id: { type: string, format: uuid, nullable: true }
+        version: { type: integer }
+        created_at: { type: string, format: date-time }
+        recipient_name: { type: string }
+        recipient_address: { type: string }
+
+    CodedError:
+      type: object
+      properties:
+        error:
+          type: object
+          properties:
+            code: { type: string }
+            message: { type: string }
+
     AssignmentResult:
       type: object
       properties:

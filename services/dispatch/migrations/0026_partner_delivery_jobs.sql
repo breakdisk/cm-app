@@ -33,7 +33,7 @@ CREATE TABLE IF NOT EXISTS dispatch.partner_delivery_jobs (
     hub_id                   UUID             NOT NULL,
     tote_id                  UUID,
     status                   TEXT             NOT NULL,
-    -- Failed delivery attempts so far.
+    -- Delivery attempts made: counted when the parcel goes out.
     attempt_no               INT              NOT NULL DEFAULT 0,
     rider_user_id            UUID,
     route_id                 UUID,

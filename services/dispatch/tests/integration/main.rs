@@ -566,6 +566,7 @@ fn build_test_app_with_queue(
 
     let state = Arc::new(AppState {
         home: None,
+        partner: None,
         dispatch_service,
         offer_service,
         jwt,
@@ -2289,6 +2290,7 @@ mod marketplace_assign {
         ));
         let state = Arc::new(AppState {
             home: None,
+            partner: None,
             dispatch_service: svc,
             offer_service: Arc::new(OfferService::new(
                 Arc::new(PgTaskOfferRepository::new(offer_pool)),
@@ -2406,6 +2408,7 @@ mod marketplace_assign {
                 .connect_lazy("postgres://unused:unused@127.0.0.1:1/unused").expect("lazy");
             router(Arc::new(AppState {
                 home: None,
+                partner: None,
                 dispatch_service: Arc::new(DriverAssignmentService::new(
                     Arc::new(MockRouteRepo::default()) as _,
                     Arc::new(f.assignments.clone()) as _,

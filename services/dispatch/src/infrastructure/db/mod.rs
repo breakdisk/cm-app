@@ -7,6 +7,12 @@ pub mod driver_profiles_repo;
 pub mod task_offer_repo;
 pub mod home_repo;
 pub mod orphan_repo;
+pub mod outbox;
+pub mod partner_job_repo;
+pub use partner_job_repo::{
+    BatchOutcome, BatchRefusal, DeliveryOutcome, FailedAttempt, JobListRow, PgPartnerJobRepository,
+    StoreReserveOutcome, StoreReserveRefusal, StoreReserveRequest, UnassignOutcome,
+};
 
 pub use route_repo::PgRouteRepository;
 pub use assignment_repo::PgDriverAssignmentRepository;

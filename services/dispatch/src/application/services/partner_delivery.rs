@@ -1,0 +1,50 @@
+//! Store delivery: the repository, and publishing what it recorded.
+
+use std::sync::Arc;
+
+use logisticos_events::producer::KafkaProducer;
+use sqlx::PgPool;
+
+use super::stop_sequencer::{NearestNeighbour, StopSequencer};
+use crate::infrastructure::db::{outbox, PgPartnerJobRepository};
+
+pub struct PartnerDelivery {
+    pub jobs: PgPartnerJobRepository,
+    pub sequencer: Arc<dyn StopSequencer>,
+    pool: PgPool,
+    kafka: Arc<KafkaProducer>,
+}
+
+impl PartnerDelivery {
+    pub fn new(pool: PgPool, kafka: Arc<KafkaProducer>) -> Self {
+        Self {
+            jobs: PgPartnerJobRepository::new(pool.clone()),
+            sequencer: Arc::new(NearestNeighbour),
+            pool,
+            kafka,
+        }
+    }
+
+    /// Publishes waiting events now. A failure is left to the next pass.
+    pub async fn flush(&self) {
+        if let Err(e) = outbox::relay(&self.pool, &self.kafka).await {
+            tracing::warn!(err = %e, "outbox: relay failed, will retry");
+        }
+    }
+
+    /// The relay loop: catches whatever a request or consumer did not publish.
+    pub async fn run_relay(&self) {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
+        let mut ticks: u32 = 0;
+        loop {
+            tick.tick().await;
+            self.flush().await;
+            ticks = ticks.wrapping_add(1);
+            if ticks % 1800 == 0 {
+                if let Err(e) = outbox::prune(&self.pool).await {
+                    tracing::warn!(err = %e, "outbox: prune failed");
+                }
+            }
+        }
+    }
+}

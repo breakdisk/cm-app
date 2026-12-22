@@ -351,6 +351,16 @@ impl PgDispatchQueueRepository {
         .execute(&mut *tx)
         .await?;
 
+        super::partner_job_repo::drop_in_tx(&mut tx, tenant_id, driver_id, route_id, &fresh).await?;
+        let stores: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT shipment_id FROM dispatch.dispatch_queue
+              WHERE shipment_id = ANY($1) AND tenant_id = $2 AND status = 'partner_fulfilment'",
+        )
+        .bind(&fresh)
+        .bind(tenant_id)
+        .fetch_all(&mut *tx)
+        .await?;
+
         let booked: Vec<Uuid> = sqlx::query_scalar(
             "SELECT shipment_id FROM dispatch.dispatch_queue
               WHERE shipment_id = ANY($1) AND tenant_id = $2
@@ -368,7 +378,7 @@ impl PgDispatchQueueRepository {
                 "Driver dropped a booked truck shipment — not re-queued, the carrier must act"
             );
         }
-        Ok(fresh.into_iter().filter(|s| !booked.contains(s)).collect())
+        Ok(fresh.into_iter().filter(|s| !booked.contains(s) && !stores.contains(s)).collect())
     }
 }
 
@@ -581,6 +591,9 @@ impl PgDispatchQueueRepository {
             .execute(&mut *tx)
             .await?;
         }
+
+        // Last, so the route statements above still find a store route open.
+        super::partner_job_repo::cancel_in_tx(&mut tx, tenant_id, shipment_id).await?;
 
         tx.commit().await?;
         Ok(ShipmentCancellation { offers, released_drivers, reservation_released })
