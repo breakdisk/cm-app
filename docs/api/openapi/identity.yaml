@@ -374,7 +374,8 @@ paths:
 
         Identity checks that the user exists in `tenant_id` (404 otherwise) and
         holds only the platform roles `partner`, `store_manager`, `store_clerk`
-        and `driver`; an admin, ops or finance user is refused with 409.
+        and `driver`; an admin, ops or finance user is refused with 409. A
+        membership with role `partner` also requires the `partner` platform role.
         Identity cannot read the carrier database, so that `carrier_id` belongs
         to `tenant_id` is **the calling service's responsibility**.
       security: []

@@ -9,7 +9,7 @@ use crate::{
             RecordDeliveryOutcomeCommand, SuspendCarrierCommand,
         },
         queries::{
-            GetCarrierByEmailQuery, GetCarrierByIdQuery, ListCarriersQuery, RateShopQuery,
+            GetCarrierByIdQuery, ListCarriersQuery, RateShopQuery,
             SlaHistoryQuery, SlaZoneSummaryQuery,
         },
         services::{CarrierService, OnboardCarrierCommand, UpdateCarrierCommand},
@@ -109,10 +109,6 @@ impl CarrierQueryHandler {
 
     pub async fn handle_get_by_id(&self, q: GetCarrierByIdQuery) -> AppResult<Carrier> {
         self.svc.get(q.carrier_id).await
-    }
-
-    pub async fn handle_get_by_email(&self, q: GetCarrierByEmailQuery) -> AppResult<Carrier> {
-        self.svc.get_by_email(&q.tenant_id, &q.email).await
     }
 
     pub async fn handle_list(&self, q: ListCarriersQuery) -> AppResult<Vec<Carrier>> {

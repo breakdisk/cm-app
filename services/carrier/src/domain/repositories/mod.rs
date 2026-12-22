@@ -8,7 +8,8 @@ use crate::domain::entities::{BookingPaymentStatus, BookingStatus, Carrier, Carr
 pub trait CarrierRepository: Send + Sync {
     async fn find_by_id(&self, id: &CarrierId) -> anyhow::Result<Option<Carrier>>;
     async fn find_by_code(&self, tenant_id: &TenantId, code: &str) -> anyhow::Result<Option<Carrier>>;
-    async fn find_by_contact_email(&self, tenant_id: &TenantId, email: &str) -> anyhow::Result<Option<Carrier>>;
+    /// Whether another carrier in the tenant holds this contact email, ignoring case.
+    async fn contact_email_in_use(&self, tenant_id: &TenantId, email: &str, except: Option<&CarrierId>) -> anyhow::Result<bool>;
     async fn list(&self, tenant_id: &TenantId, limit: i64, offset: i64) -> anyhow::Result<Vec<Carrier>>;
     async fn list_active(&self, tenant_id: &TenantId) -> anyhow::Result<Vec<Carrier>>;
     async fn save(&self, carrier: &Carrier) -> anyhow::Result<()>;

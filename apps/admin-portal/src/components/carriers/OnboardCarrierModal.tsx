@@ -7,7 +7,8 @@ import {
   ChevronRight, Loader2,
 } from "lucide-react";
 import { GlassCard } from "@/components/ui/glass-card";
-import { createCarriersApi } from "@/lib/api/carriers";
+import { createCarriersApi, linkPartnerUser } from "@/lib/api/carriers";
+import { PartnerLinkNotice } from "@/components/carriers/PartnerLinkNotice";
 import { createIdentityApi } from "@/lib/api/identity";
 
 // ── Types ──────────────────────────────────────────────────────────────────────
@@ -32,6 +33,8 @@ interface OnboardResult {
   carrier_code: string;
   user_id: string;
   partner_email: string;
+  /** Null once the partner user is linked to the carrier. */
+  link_error: string | null;
   activated: boolean;
 }
 
@@ -108,6 +111,7 @@ export function OnboardCarrierModal({ open, onClose, onSuccess }: Props) {
         carrier_code:  res.code,
         user_id:       "",
         partner_email: "",
+        link_error:    null,
         activated:     false,
       });
       // Pre-fill partner email from contact email
@@ -133,13 +137,15 @@ export function OnboardCarrierModal({ open, onClose, onSuccess }: Props) {
       const res = await api.inviteUser({
         first_name: s2.first_name,
         last_name:  s2.last_name,
-        email:      s2.partner_email,
+        email:      s2.partner_email.trim().toLowerCase(),
         roles:      ["partner"],
       });
+      const linkError = await linkPartnerUser(result?.carrier_id ?? "", res.data.user_id);
       setResult((prev) => prev ? {
         ...prev,
         user_id:       res.data.user_id,
         partner_email: res.data.email,
+        link_error:    linkError,
       } : null);
       setStep(3);
     } catch (err: unknown) {
@@ -148,6 +154,14 @@ export function OnboardCarrierModal({ open, onClose, onSuccess }: Props) {
     } finally {
       setLoading(false);
     }
+  }
+
+  async function handleRetryLink() {
+    if (!result) return;
+    setLoading(true);
+    const linkError = await linkPartnerUser(result.carrier_id, result.user_id);
+    setResult((prev) => prev ? { ...prev, link_error: linkError } : null);
+    setLoading(false);
   }
 
   // ── Step 3: Activate (optional) ────────────────────────────────────────────
@@ -372,7 +386,7 @@ export function OnboardCarrierModal({ open, onClose, onSuccess }: Props) {
                       required
                     />
                     <p className="text-2xs text-white/25 mt-1 font-mono">
-                      Partner portal matches this email to the carrier via /v1/carriers/me
+                      The account is linked to this carrier. No password is issued.
                     </p>
                   </div>
 
@@ -422,6 +436,13 @@ export function OnboardCarrierModal({ open, onClose, onSuccess }: Props) {
                       <span className="text-xs text-white/70 font-mono">{result.partner_email}</span>
                     </div>
                   </div>
+
+                  <PartnerLinkNotice
+                    email={result.partner_email}
+                    linkError={result.link_error}
+                    retrying={loading}
+                    onRetry={handleRetryLink}
+                  />
 
                   <div className="rounded-lg border border-amber-signal/20 bg-amber-signal/5 px-3 py-3 space-y-1">
                     <p className="text-xs font-semibold text-amber-signal">Activating makes this carrier live</p>
@@ -494,9 +515,12 @@ export function OnboardCarrierModal({ open, onClose, onSuccess }: Props) {
                     </div>
                   </div>
 
-                  <p className="text-2xs text-white/30 text-center font-mono">
-                    No password is issued. The partner signs in with the invited email through the Partner Portal login.
-                  </p>
+                  <PartnerLinkNotice
+                    email={result.partner_email}
+                    linkError={result.link_error}
+                    retrying={loading}
+                    onRetry={handleRetryLink}
+                  />
 
                   <div className="flex gap-2">
                     <a

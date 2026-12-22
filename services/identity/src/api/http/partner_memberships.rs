@@ -47,6 +47,16 @@ fn ensure_scopable(roles: &[String]) -> Result<(), AppError> {
     }
 }
 
+/// A `partner` membership is for someone who holds the partner role. The other
+/// labels belong to store staff and riders, who do not.
+fn ensure_partner_role(membership_role: &str, roles: &[String]) -> Result<(), AppError> {
+    if membership_role != "partner" || roles.iter().any(|r| r == "partner") {
+        Ok(())
+    } else {
+        Err(AppError::Conflict("this user does not hold the partner role and cannot be linked as a partner".into()))
+    }
+}
+
 /// A suspended row is a conflict, not a success: the caller asked for an active
 /// membership and must not believe it got one.
 fn outcome_to_result(outcome: UpsertOutcome) -> Result<PartnerMembership, AppError> {
@@ -79,8 +89,9 @@ pub async fn get_my(
 /// guarded by the internal secret and blocked at the gateway. Idempotent on
 /// `(tenant_id, user_id, carrier_id)`.
 ///
-/// Identity validates the role label and that the user exists in the tenant and
-/// holds only partner-scopable roles. It cannot read the carrier database, so
+/// Identity validates the role label and that the user exists in the tenant,
+/// holds only partner-scopable roles and, for a `partner` membership, holds the
+/// partner role. It cannot read the carrier database, so
 /// that `carrier_id` belongs to `tenant_id` is the mesh caller's responsibility.
 pub async fn upsert_internal(
     State(state): State<Arc<AppState>>,
@@ -93,6 +104,7 @@ pub async fn upsert_internal(
         .await?
         .ok_or(AppError::NotFound { resource: "User", id: req.user_id.to_string() })?;
     ensure_scopable(&roles)?;
+    ensure_partner_role(&req.role, &roles)?;
     let outcome = state
         .partner_membership_repo
         .upsert_active(&NewPartnerMembership {

@@ -34,4 +34,6 @@ pub struct AppState {
     pub storage:          Option<Arc<dyn StorageAdapter>>,
     /// Append-only audit log for all 3PL carrier API bookings.
     pub booking_repo:     Option<Arc<dyn CarrierBookingStore>>,
+    /// Records which carrier a portal user acts for.
+    pub identity:         Arc<infrastructure::identity_client::IdentityClient>,
 }

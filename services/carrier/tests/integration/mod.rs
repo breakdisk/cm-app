@@ -48,9 +48,10 @@ impl CarrierRepository for InMemoryCarrierRepo {
         Ok(self.store.lock().unwrap().values()
             .find(|c| &c.tenant_id == tid && c.code == up).cloned())
     }
-    async fn find_by_contact_email(&self, tid: &TenantId, email: &str) -> anyhow::Result<Option<Carrier>> {
-        Ok(self.store.lock().unwrap().values()
-            .find(|c| &c.tenant_id == tid && c.contact_email.eq_ignore_ascii_case(email)).cloned())
+    async fn contact_email_in_use(&self, tid: &TenantId, email: &str, except: Option<&CarrierId>) -> anyhow::Result<bool> {
+        Ok(self.store.lock().unwrap().values().any(|c| {
+            &c.tenant_id == tid && Some(&c.id) != except && c.contact_email.eq_ignore_ascii_case(email)
+        }))
     }
     async fn list(&self, tid: &TenantId, limit: i64, _offset: i64) -> anyhow::Result<Vec<Carrier>> {
         let s = self.store.lock().unwrap();
@@ -111,6 +112,9 @@ fn make_app(repo: InMemoryCarrierRepo) -> Router {
         adapter_registry: Arc::new(AdapterRegistry::new()),
         storage: None,
         booking_repo: None,
+        identity: Arc::new(logisticos_carrier::infrastructure::identity_client::IdentityClient::new(
+            "http://127.0.0.1:1", "test-internal",
+        )),
     };
     // Mounted exactly as bootstrap does: `require_auth` over the /v1 router.
     logisticos_carrier::api::http::router()
