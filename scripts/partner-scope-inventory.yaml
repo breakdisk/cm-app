@@ -108,6 +108,12 @@ services/hub-ops/src/bootstrap.rs::list_routing_handler: denied  # hub routing c
 services/hub-ops/src/bootstrap.rs::list_scans_handler: denied  # scan history of any shipment in the tenant
 services/hub-ops/src/bootstrap.rs::manifest: denied  # hub manifest
 services/hub-ops/src/bootstrap.rs::shipment_by_awb_handler: denied  # resolves any tracking number in the tenant to its shipment
+services/hub-ops/src/store_parcels/http.rs::hub_actor: denied  # hub custody routes; a partner-bound token is refused
+services/hub-ops/src/store_parcels/http.rs::list: scoped  # a store sees only its own pid's parcels, without customer data
+services/hub-ops/src/store_parcels/http.rs::receive: scoped  # own pid's parcels only
+services/hub-ops/src/store_parcels/http.rs::release: scoped  # own pid's parcels only
+services/hub-ops/src/store_parcels/http.rs::report: scoped  # store: own pid's parcels; the hub path refuses a partner token
+services/hub-ops/src/store_parcels/http.rs::store_actor: scoped  # yields only the token pid; refuses a token without one
 
 # MCP tools: hub-ops' MCP module is not mounted by any router yet (nothing builds
 # an McpContext outside McpContext::from_claims), so these are unreachable today.

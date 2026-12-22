@@ -69,7 +69,7 @@ Reservation locks the queue row if there is one and sets it to `partner_fulfilme
 
 ## Custody (hub-ops)
 
-`hub_ops.store_parcels`: current state per parcel. `assigned → in_transit → received → with_rider → delivered`; `with_rider → failed → received`; `return_pending → returned`; `missing` and `damaged` from any held state.
+`hub_ops.store_parcels`: current state per parcel. `assigned → in_transit → received → with_rider → delivered`; `with_rider → failed → received`; `return_pending → returned`; `missing` and `damaged` from any held state. A case stays open whatever happens to the job, except that a delivery closes it. The hub's return scan closes it as `returned` once the parcel is physically back; a parcel never found stays an open case.
 
 `hub_ops.store_custody_events`: append-only, as `tote_custody_events` in the spec, keyed on `store_parcel_id`, `UNIQUE (store_parcel_id, client_ref)`. State and event are written in one transaction.
 
