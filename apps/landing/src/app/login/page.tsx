@@ -39,7 +39,7 @@ const ROLES = [
   {
     id:          "partner",
     label:       "Partner",
-    description: "Carrier & SLA dashboard",
+    description: "Carriers & stores",
     icon:        Handshake,
     accent:      "#FFAB00",
     glow:        "shadow-glow-amber",
@@ -125,7 +125,9 @@ function LoginPageInner() {
       const status = res.status;
 
       if (status === 403) {
-        if (role === "admin" || role === "partner") {
+        if (body.code === "STORE_NOT_LINKED") {
+          setError("Your account exists but is not linked to a store yet. Ask your administrator to link it, then sign in again.");
+        } else if (role === "admin" || role === "partner") {
           if (body.code === "USER_NOT_INVITED") {
             setError("No account found for this email address. You need to be added as a user by your LogisticOS administrator.");
           } else if (body.code === "ROLE_MISMATCH") {
@@ -133,6 +135,8 @@ function LoginPageInner() {
           } else {
             setError("This portal requires prior activation. Contact your LogisticOS administrator to get access.");
           }
+        } else if (body.code === "ROLE_MISMATCH") {
+          setError("This email is registered under a different role and cannot access this portal. Sign in with the correct portal.");
         } else if (role === "customer") {
           setError("Customer accounts must sign in via your dedicated tracking link or the LogisticOS app.");
         } else {
@@ -147,12 +151,17 @@ function LoginPageInner() {
     }
     // Draft merchants are redirected to the onboarding wizard; everyone else
     // lands on their portal home (or the returnTo path set by portal middleware).
-    const body = (await res.json().catch(() => ({}))) as { onboarding_required?: boolean };
+    const body = (await res.json().catch(() => ({}))) as { onboarding_required?: boolean; store_user?: boolean };
     if (body.onboarding_required) {
       router.push(`/setup?role=${role}`);
       return;
     }
     const returnTo = searchParams.get("returnTo");
+    if (body.store_user) {
+      // A store has only the partner portal's store pages.
+      router.push(returnTo?.startsWith("/partner/store") ? returnTo : "/partner/store");
+      return;
+    }
     router.push(returnTo ?? `/${role}`);
   }
 
@@ -278,7 +287,7 @@ function LoginPageInner() {
           </p>
 
           {error && (
-            <div className="mb-4 rounded-xl border border-red-500/20 bg-red-500/10 px-4 py-3 text-sm text-red-400">
+            <div role="alert" className="mb-4 rounded-xl border border-red-500/20 bg-red-500/10 px-4 py-3 text-sm text-red-400">
               {error}
             </div>
           )}

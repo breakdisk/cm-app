@@ -66,6 +66,7 @@ export async function POST(req: NextRequest) {
 
     const res = NextResponse.json({
       ok: true,
+      store_user:          exchange.user.roles.some((r) => r.startsWith("store_")),
       onboarding_required: exchange.user.onboarding_required,
       tenant_slug:         exchange.user.tenant_slug,
     });
@@ -86,6 +87,7 @@ export async function POST(req: NextRequest) {
       if (err.status === 403) {
         if (err.message.includes("user_not_invited")) reasonCode = "USER_NOT_INVITED";
         else if (err.message.includes("role_mismatch")) reasonCode = "ROLE_MISMATCH";
+        else if (err.message.includes("store_not_linked")) reasonCode = "STORE_NOT_LINKED";
       }
       return NextResponse.json(
         { error: clientMessage, code: reasonCode },
