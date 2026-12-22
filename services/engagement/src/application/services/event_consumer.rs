@@ -666,7 +666,7 @@ pub async fn notify_for_event(
                  Open your store console to accept it.".to_owned(),
             ),
             "tier_upgraded" => (
-                Some(format!("You're now {}", vars["tier_name"].as_str().unwrap_or("a member"))),
+                Some("You're now {{tier_name}}".to_owned()),
                 "You've reached {{tier_name}}: {{perk}}. It comes off your moves by itself — no code needed.".to_owned(),
             ),
             "home_waitlist_offered" => (
@@ -685,7 +685,7 @@ pub async fn notify_for_event(
                  — CargoMarket Support".to_owned(),
             ),
             "merchant_welcome" => (
-                Some(format!("Welcome to CargoMarket, {}!", vars["business_name"].as_str().unwrap_or("Merchant"))),
+                Some("Welcome to CargoMarket, {{business_name}}!".to_owned()),
                 "Hi there,\n\n\
                  Your merchant account for {{business_name}} is now active on CargoMarket.\n\n\
                  You can start booking shipments, managing customers, and running campaigns from the \
@@ -695,7 +695,7 @@ pub async fn notify_for_event(
                  — The CargoMarket Team".to_owned(),
             ),
             "shipment_confirmation" => (
-                Some(format!("Shipment Confirmed — {}", vars["tracking_number"].as_str().unwrap_or(""))),
+                Some("Shipment Confirmed — {{tracking_number}}".to_owned()),
                 "Hi {{customer_name}},\n\n\
                  Your shipment has been confirmed and is being processed.\n\n\
                  Tracking Number: {{tracking_number}}\n\
@@ -724,7 +724,7 @@ pub async fn notify_for_event(
                  — CargoMarket".to_owned(),
             ),
             "delivery_confirmed" => (
-                Some(format!("Delivery Confirmed — {}", vars["tracking_number"].as_str().unwrap_or(""))),
+                Some("Delivery Confirmed — {{tracking_number}}".to_owned()),
                 "Hi {{customer_name}},\n\n\
                  Your shipment {{tracking_number}} has been delivered!\n\n\
                  Delivered at: {{completed_at}}\n\n\
@@ -748,7 +748,7 @@ pub async fn notify_for_event(
                  — CargoMarket".to_owned(),
             ),
             "payment_receipt" => (
-                Some(format!("Payment Receipt {} — CargoMarket", vars["invoice_number"].as_str().unwrap_or(""))),
+                Some("Payment Receipt {{invoice_number}} — CargoMarket".to_owned()),
                 "Dear {{customer_name}},\n\n\
                  Your payment has been received and a receipt has been issued.\n\n\
                  Receipt Number: {{invoice_number}}\n\
@@ -760,7 +760,7 @@ pub async fn notify_for_event(
                  — CargoMarket".to_owned(),
             ),
             "invoice_issued" => (
-                Some(format!("Invoice {} — CargoMarket", vars["invoice_number"].as_str().unwrap_or(""))),
+                Some("Invoice {{invoice_number}} — CargoMarket".to_owned()),
                 "Dear {{merchant_name}},\n\n\
                  Your invoice {{invoice_number}} has been issued.\n\n\
                  Amount Due: {{currency}} {{total_amount}}\n\
@@ -769,7 +769,7 @@ pub async fn notify_for_event(
                  — CargoMarket Billing".to_owned(),
             ),
             "cod_remitted" => (
-                Some(format!("COD Remittance — PHP {} credited to your wallet", vars["net_credit"].as_str().unwrap_or(""))),
+                Some("COD Remittance — PHP {{net_credit}} credited to your wallet".to_owned()),
                 "Dear Merchant,\n\n\
                  Your Cash-on-Delivery remittance has been processed and your wallet has been credited.\n\n\
                  Batch Reference: {{batch_id}}\n\
@@ -783,7 +783,7 @@ pub async fn notify_for_event(
                  — CargoMarket Billing".to_owned(),
             ),
             "withdrawal_disbursed" => (
-                Some(format!("Withdrawal of PHP {} Disbursed", vars["amount"].as_str().unwrap_or(""))),
+                Some("Withdrawal of PHP {{amount}} Disbursed".to_owned()),
                 "Your withdrawal request has been approved and the funds have been transferred.\n\n\
                  Amount:    {{currency}} {{amount}}\n\
                  Reference: {{withdrawal_id}}\n\n\

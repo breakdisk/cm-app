@@ -96,18 +96,7 @@ impl NotificationService {
         let rendered_body = template.render(vars)
             .map_err(AppError::Validation)?;
 
-        let rendered_subject = template.subject.as_ref()
-            .map(|s| {
-                let mut subj = s.clone();
-                if let Some(obj) = vars.as_object() {
-                    for (k, v) in obj {
-                        if let Some(val) = v.as_str() {
-                            subj = subj.replace(&format!("{{{{{}}}}}", k), val);
-                        }
-                    }
-                }
-                subj
-            });
+        let rendered_subject = template.render_subject(vars);
 
         Ok(Notification {
             id: uuid::Uuid::new_v4(),
