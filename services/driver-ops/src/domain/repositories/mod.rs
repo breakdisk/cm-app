@@ -72,6 +72,8 @@ pub trait DriverRepository: Send + Sync {
 
 #[async_trait]
 pub trait TaskRepository: Send + Sync {
+    /// When the task was assigned or started, whichever is earlier.
+    async fn begun_at(&self, id: Uuid) -> anyhow::Result<Option<chrono::DateTime<chrono::Utc>>>;
     async fn find_by_id(&self, id: Uuid) -> anyhow::Result<Option<DriverTask>>;
     /// The phone of the driver who holds an open task on this shipment, for
     /// the masked-call bridge. None when nobody does.
@@ -156,6 +158,14 @@ pub trait LocationRepository: Send + Sync {
     async fn record(&self, location: &DriverLocation) -> anyhow::Result<()>;
     /// Get the most recent location for a driver.
     async fn latest(&self, driver_id: &DriverId) -> anyhow::Result<Option<DriverLocation>>;
+    /// The fix nearest `at`, no further from it than `window`.
+    async fn nearest(
+        &self,
+        tenant_id: Uuid,
+        driver_id: &DriverId,
+        at: chrono::DateTime<chrono::Utc>,
+        window: chrono::Duration,
+    ) -> anyhow::Result<Option<DriverLocation>>;
     /// Get location trail over a time range (for replay/audit).
     async fn history(
         &self,

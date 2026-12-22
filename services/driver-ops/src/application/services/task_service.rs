@@ -13,7 +13,7 @@ use crate::{
             DailyEarning, DriverRepository, EarningAdjustment, EarningEntry, JobDrop, JobDropRepository,
             LocationRepository, TaskRepository, TaskEnded, TenantTaskSummary,
         },
-        value_objects::failure_position::{device_time, on_the_map, usable_fix},
+        value_objects::failure_position::{contradicts, device_time, fix_window, not_before, on_the_map, usable_fix},
         value_objects::leave_policy::{
             acceptance_pct, at_the_stop, drop_fee_cents, leave_mode, minutes_past, waiting_fee_cents,
             LeaveMode, LeaveQuote, LeaveRefusal, PenaltyPolicy, StopState,
@@ -332,8 +332,12 @@ impl TaskService {
         if sent.is_none() && (cmd.lat.is_some() || cmd.lng.is_some()) {
             return Err(AppError::Validation("lat and lng go together, within range".into()));
         }
-        let device_timestamp = device_time(cmd.device_timestamp.as_ref(), now);
-        let position = self.position_or_last_fix(sent, &task.driver_id, device_timestamp, now).await;
+        let claimed = device_time(cmd.device_timestamp.as_ref(), now);
+        // An unreadable start time falls back to the age cap: the report stands.
+        let begun_at = self.task_repo.begun_at(task.id).await.ok().flatten();
+        let device_timestamp = claimed.and_then(|at| not_before(at, begun_at, now));
+        let times = (claimed, device_timestamp);
+        let position = self.event_position(sent, tenant_id.inner(), &task, times, now).await;
 
         task.fail(cmd.reason.clone());
         self.task_repo.save(&task).await.map_err(save_error)?;
@@ -394,21 +398,35 @@ impl TaskService {
         self.leave_quote(driver_id, task_id).await
     }
 
-    /// The position the app sent, else the driver's last fix if recent enough.
-    async fn position_or_last_fix(
+    /// The position for a failure event: the one the app sent unless the
+    /// driver's trail rules it out, else their last fix if recent enough.
+    ///
+    /// `times` is (claimed, accepted). A claimed time that was refused still
+    /// keeps a later fix from standing in for that moment.
+    async fn event_position(
         &self,
         sent: Option<(f64, f64)>,
-        driver_id: &DriverId,
-        failed_at: Option<chrono::DateTime<chrono::Utc>>,
+        tenant_id: Uuid,
+        task: &DriverTask,
+        times: (Option<chrono::DateTime<chrono::Utc>>, Option<chrono::DateTime<chrono::Utc>>),
         now: chrono::DateTime<chrono::Utc>,
     ) -> Option<(f64, f64)> {
-        if sent.is_some() {
-            return sent;
+        let (claimed, accepted) = times;
+        let Some(sent) = sent else {
+            let fix = self.location_repo.latest(&task.driver_id).await
+                .ok().flatten()
+                .map(|l| (l.lat, l.lng, l.recorded_at));
+            return usable_fix(fix, claimed, now);
+        };
+        let trail = self.location_repo
+            .nearest(tenant_id, &task.driver_id, accepted.unwrap_or(now), fix_window())
+            .await
+            .ok().flatten();
+        if trail.is_some_and(|l| contradicts(sent, (l.lat, l.lng))) {
+            tracing::warn!(task_id = %task.id, "Reported position is far from the driver's trail; left out");
+            return None;
         }
-        let fix = self.location_repo.latest(driver_id).await
-            .ok().flatten()
-            .map(|l| (l.lat, l.lng, l.recorded_at));
-        usable_fix(fix, failed_at, now)
+        Some(sent)
     }
 
     /// The driver's last fix, under five minutes old, inside the stop's geofence.
@@ -513,9 +531,8 @@ impl TaskService {
                 );
             }
             LeaveMode::Release => {
-                let position = self
-                    .position_or_last_fix(on_the_map(cmd.lat, cmd.lng), &job.stop.driver_id, None, now)
-                    .await;
+                let sent = on_the_map(cmd.lat, cmd.lng);
+                let position = self.event_position(sent, tenant_id.inner(), &job.stop, (None, None), now).await;
                 let mut stop = job.stop.clone();
                 stop.release(RELEASE_REASON.into(), quote.waiting_fee_cents);
                 self.task_repo.save(&stop).await.map_err(save_error)?;

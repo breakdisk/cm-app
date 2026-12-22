@@ -141,6 +141,16 @@ impl TaskRepository for PgTaskRepository {
         Ok(phone.filter(|p| !p.trim().is_empty()))
     }
 
+    async fn begun_at(&self, id: Uuid) -> anyhow::Result<Option<chrono::DateTime<chrono::Utc>>> {
+        // LEAST skips nulls. A start can be synced long after the fact, and
+        // rows older than the column carry the migration time as created_at.
+        let at = sqlx::query_scalar("SELECT LEAST(created_at, started_at) FROM driver_ops.tasks WHERE id = $1")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(at.flatten())
+    }
+
     async fn find_by_id(&self, id: Uuid) -> anyhow::Result<Option<DriverTask>> {
         let row = sqlx::query_as::<_, TaskRow>(
             r#"SELECT id, driver_id, route_id, shipment_id, task_type, sequence, status,

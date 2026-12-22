@@ -84,6 +84,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         // WebSocket for live driver tracking — no auth middleware (uses token query param)
         .route("/ws/locations", get(ws::handle_ws_upgrade))
         .merge(internal_router())
+        .merge(partner_link_router())
         .nest("/v1", protected_router(state.clone()))
         .with_state(state)
 }
@@ -94,8 +95,16 @@ fn internal_router() -> Router<Arc<AppState>> {
         .route("/v1/internal/shipments/:shipment_id/driver-contact", get(tasks::internal_driver_contact))
         .route("/v1/internal/home-leads/capacity", get(provider::internal_home_capacity))
         .route("/v1/internal/earnings/credits", post(credits::internal_credit))
-        .route("/v1/internal/drivers/idle", get(idle::internal_idle_drivers))
-        .route("/v1/internal/drivers/:user_id/partner", post(partner_link::internal_link_partner)))
+        .route("/v1/internal/drivers/idle", get(idle::internal_idle_drivers)))
+}
+
+/// Trusts the tenant in the body and decides who gets a store's parcels, so
+/// the secret is enforced whatever INTERNAL_AUTH_MODE says.
+fn partner_link_router() -> Router<Arc<AppState>> {
+    logisticos_auth::internal::protect_with(
+        Router::new().route("/v1/internal/drivers/:user_id/partner", post(partner_link::internal_link_partner)),
+        logisticos_auth::internal::InternalGuard::new(logisticos_auth::internal::secret(), false),
+    )
 }
 
 fn protected_router(state: Arc<AppState>) -> Router<Arc<AppState>> {

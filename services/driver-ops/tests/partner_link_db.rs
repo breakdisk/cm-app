@@ -34,7 +34,8 @@ async fn env() -> Option<Env> {
     };
     // Every test here sets the same value.
     std::env::set_var(logisticos_auth::internal::SECRET_ENV, SECRET);
-    std::env::remove_var(logisticos_auth::internal::MODE_ENV);
+    // Report mode eases the rollout of older routes; this one has no old caller.
+    std::env::set_var(logisticos_auth::internal::MODE_ENV, "report");
     let pool = PgPoolOptions::new().max_connections(8).connect(&db).await.expect("connect");
     // Nothing on these routes publishes.
     let kafka = Arc::new(KafkaProducer::new("127.0.0.1:1").expect("producer"));
@@ -186,7 +187,7 @@ async fn two_stores_asking_at_once_one_wins() {
 }
 
 #[tokio::test]
-async fn refused_without_the_internal_secret() {
+async fn refused_without_the_internal_secret_even_in_report_mode() {
     let Some(env) = env().await else { return };
     let tenant = Uuid::new_v4();
     let driver = env.driver(tenant, None).await;

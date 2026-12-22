@@ -395,6 +395,8 @@ paths:
                     The phone's clock on confirming. An unreadable or future value is ignored.
                     Without a position the driver's last fix is used if under five minutes old
                     and taken within five minutes of this time.
+                    A time from before the task was assigned is ignored too. A sent position
+                    more than 1 km from the driver's recorded fix of that time is left out.
               required: [reason]
       responses:
         "200":

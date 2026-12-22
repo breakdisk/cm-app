@@ -74,9 +74,9 @@ impl Env {
         sqlx::query_scalar(
             "INSERT INTO driver_ops.tasks
                 (driver_id, route_id, shipment_id, task_type, sequence, status, address_line1, city,
-                 lat, lng, customer_name, customer_phone)
+                 lat, lng, customer_name, customer_phone, created_at)
              VALUES ($1, gen_random_uuid(), gen_random_uuid(), 'delivery', 1, 'in_progress', 'a', 'b',
-                     14.5547, 121.0244, 'c', 'p')
+                     14.5547, 121.0244, 'c', 'p', NOW() - INTERVAL '1 day')
              RETURNING id",
         )
         .bind(self.driver)
@@ -227,4 +227,102 @@ async fn a_released_stop_is_published_with_a_position() {
         let data = env.published().await;
         assert_eq!((data["gps_lat"].as_f64(), data["gps_lng"].as_f64()), (Some(expected.0), Some(expected.1)));
     }
+}
+
+/// Sets when the task was assigned and started, in minutes before now.
+async fn began(env: &Env, task: Uuid, assigned: i32, started: Option<i32>) {
+    sqlx::query(
+        "UPDATE driver_ops.tasks SET created_at = NOW() - make_interval(mins => $2),
+                started_at = NOW() - make_interval(mins => $3) WHERE id = $1",
+    )
+    .bind(task).bind(assigned).bind(started)
+    .execute(&env.pool).await.expect("times");
+}
+
+fn minutes_ago(m: i64) -> String {
+    (Utc::now() - chrono::Duration::minutes(m)).to_rfc3339()
+}
+
+#[tokio::test]
+async fn a_time_before_the_task_could_be_under_way_is_dropped() {
+    let Some(env) = env().await else { return };
+    // (assigned, started, claimed) in minutes ago, and whether the time stands.
+    for (assigned, started, claimed, kept) in [
+        (60, None, 61, true),
+        (60, None, 65, false),
+        // A start synced after the failure does not disown it.
+        (60, Some(1), 30, true),
+        // A task from before assignment times were stored.
+        (1, Some(60), 30, true),
+        (1, Some(60), 65, false),
+    ] {
+        let task = env.task().await;
+        began(&env, task, assigned, started).await;
+        env.fail(task, json!({ "reason": "REFUSED", "device_timestamp": minutes_ago(claimed) })).await.expect("fail");
+        let data = env.published().await;
+        assert_eq!(data.get("device_timestamp").is_some(), kept, "{assigned} {started:?} {claimed}");
+        assert_eq!(env.status(task).await, "failed");
+    }
+}
+
+/// Dropping a claimed time must not let a later fix stand in for it.
+#[tokio::test]
+async fn a_dropped_time_still_rules_out_a_fix_from_now() {
+    let Some(env) = env().await else { return };
+    env.fix(14.5549, 121.0246, 0).await;
+    let task = env.task().await;
+    began(&env, task, 10, None).await;
+    env.fail(task, json!({ "reason": "REFUSED", "device_timestamp": minutes_ago(60) })).await.expect("fail");
+    let data = env.published().await;
+    assert!(has_no_position(&data), "{data}");
+}
+
+/// Fixes as (latitude, minutes ago), when it failed, whether the position stays.
+type Case = (&'static [(f64, i64)], i64, bool);
+
+#[tokio::test]
+async fn a_position_the_trail_contradicts_is_left_out() {
+    // About 1.1 km and 0.9 km north of where the app says it was.
+    const SENT: (f64, f64) = (14.5547, 121.0244);
+    const FAR: f64 = 14.5646;
+    const NEAR: f64 = 14.5628;
+    // ((latitude, minutes ago) of each fix, minutes ago of the failure, sent position kept)
+    let cases: [Case; 7] = [
+        (&[], 0, true),
+        (&[(FAR, 1)], 0, false),
+        (&[(NEAR, 1)], 0, true),
+        // Nothing close enough in time to say anything.
+        (&[(FAR, 6)], 0, true),
+        // An offline report is checked against the trail of its own time.
+        (&[(FAR, 182)], 180, false),
+        (&[(FAR, 0)], 180, true),
+        // The fix nearest the failure decides.
+        (&[(FAR, 184), (NEAR, 181)], 180, true),
+    ];
+    for (fixes, failed, kept) in cases {
+        let Some(env) = env().await else { return };
+        for (lat, ago) in fixes {
+            env.fix(*lat, SENT.1, *ago).await;
+        }
+        let task = env.task().await;
+        let body = json!({ "reason": "REFUSED", "lat": SENT.0, "lng": SENT.1, "device_timestamp": minutes_ago(failed) });
+        env.fail(task, body).await.expect("fail");
+        let data = env.published().await;
+        assert_eq!(!has_no_position(&data), kept, "{fixes:?} {failed}");
+        assert_eq!(env.status(task).await, "failed");
+    }
+}
+
+#[tokio::test]
+async fn a_released_stop_is_held_to_the_trail_too() {
+    let Some(env) = env().await else { return };
+    env.fix(14.5549, 121.0246, 1).await;
+    let task = env.task().await;
+    sqlx::query("UPDATE driver_ops.tasks SET grace_expires_at = NOW() - INTERVAL '1 minute' WHERE id = $1")
+        .bind(task).execute(&env.pool).await.expect("grace");
+    let cmd: LeaveTaskCommand = serde_json::from_value(json!({ "reason_code": "x1", "lat": 14.6, "lng": 121.0245 })).expect("body");
+    env.tasks
+        .leave(&DriverId::from_uuid(env.driver), &TenantId::from_uuid(env.tenant), task, cmd)
+        .await.expect("leave");
+    assert!(has_no_position(&env.published().await));
 }
