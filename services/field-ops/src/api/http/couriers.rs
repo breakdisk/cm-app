@@ -1,11 +1,18 @@
 use std::sync::Arc;
 
-use axum::{extract::{Path, Query, State}, http::StatusCode, routing::{get, post}, Json, Router};
+use axum::{
+    extract::{Path, Query, State},
+    http::StatusCode,
+    response::{IntoResponse, Response},
+    routing::{get, post},
+    Json, Router,
+};
 use logisticos_auth::middleware::AuthClaims;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::api::http::AppState;
+use crate::application::services::dispatch_service::DeliveryOutcome;
 use crate::domain::entities::{
     ExceptionReason, ExceptionResolution, OpenException, ProductKey, ResolveOutcome,
 };
@@ -40,7 +47,13 @@ pub struct OfferRequest {
     /// supplies nothing still gets its job offered.
     #[serde(default)]
     pub offer_card: Option<serde_json::Value>,
+    /// The pickups this job consists of, as opaque ids. Optional: a job with
+    /// none is not checked for collections.
+    #[serde(default)]
+    pub pickup_refs: Vec<Uuid>,
 }
+
+const MAX_PICKUP_REFS: usize = 50;
 
 fn default_radius_km() -> f64 { 5.0 }
 fn default_fanout() -> i64 { 5 }
@@ -232,7 +245,7 @@ async fn offer(
     if !claims.has_permission(OFFER_JOBS) {
         return Err(StatusCode::FORBIDDEN);
     }
-    if req.attempt_fee_cents < 0 {
+    if req.attempt_fee_cents < 0 || req.pickup_refs.len() > MAX_PICKUP_REFS {
         return Err(StatusCode::BAD_REQUEST);
     }
     let offers = st
@@ -241,7 +254,7 @@ async fn offer(
             claims.tenant_id, req.product, req.external_ref,
             req.lat, req.lng, req.radius_km, req.fanout,
             req.trip_cents, req.tip_cents, req.cod_amount_cents, req.offer_card,
-            req.attempt_fee_cents,
+            req.attempt_fee_cents, req.pickup_refs,
         )
         .await
         .map_err(|e| {
@@ -1156,8 +1169,8 @@ async fn delivered(
     claims: AuthClaims,
     Path(id): Path<Uuid>,
     Json(req): Json<DeliveredRequest>,
-) -> Result<StatusCode, StatusCode> {
-    let found = st
+) -> Result<Response, StatusCode> {
+    let outcome = st
         .dispatch
         .mark_delivered(claims.tenant_id, claims.user_id, id, req.device_timestamp)
         .await
@@ -1166,10 +1179,25 @@ async fn delivered(
             StatusCode::INTERNAL_SERVER_ERROR
         })?;
 
-    if !found {
-        return Err(StatusCode::NOT_FOUND);
+    Ok(delivery_response(outcome))
+}
+
+/// 409 and 503 are both refusals that wrote nothing; the courier app retries
+/// the second and not the first.
+fn delivery_response(outcome: DeliveryOutcome) -> Response {
+    match outcome {
+        DeliveryOutcome::Accepted => StatusCode::ACCEPTED.into_response(),
+        DeliveryOutcome::NotFound => StatusCode::NOT_FOUND.into_response(),
+        DeliveryOutcome::PickupsOutstanding(pickup_refs) => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "error": "pickups_outstanding",
+                "pickup_refs": pickup_refs,
+            })),
+        )
+            .into_response(),
+        DeliveryOutcome::CheckUnavailable => StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }
-    Ok(StatusCode::ACCEPTED)
 }
 
 #[cfg(test)]
@@ -1294,6 +1322,9 @@ mod authorization_tests {
         }
         async fn find_by_id(&self, _: Uuid, _: Uuid) -> anyhow::Result<Option<CourierAssignment>> {
             Ok(None)
+        }
+        async fn record_collected(&self, _: Uuid, _: Uuid, _: Uuid) -> anyhow::Result<bool> {
+            Ok(true)
         }
         async fn find_offered_for_courier(&self, _: Uuid, _: Uuid)
             -> anyhow::Result<Vec<CourierAssignment>> { Ok(vec![]) }
@@ -1713,5 +1744,52 @@ mod authorization_tests {
 
         assert_eq!(res, Err(StatusCode::NOT_FOUND));
         assert!(store.fixes.lock().unwrap().is_empty());
+    }
+
+    // ── Declared pickups ─────────────────────────────────────────────────
+
+    async fn offer_with_refs(store: &Arc<Store>, n: u128) -> Result<(), StatusCode> {
+        let mut body = offer_request();
+        body.0.pickup_refs = (0..n).map(Uuid::from_u128).collect();
+        offer(state(store), caller(Uuid::new_v4(), &[OFFER_JOBS]), body).await.map(|_| ())
+    }
+
+    #[tokio::test]
+    async fn an_offer_stores_the_declared_pickups_on_every_assignment() {
+        let store = Arc::new(Store::default());
+        add_courier(&store);
+        add_courier(&store);
+
+        assert_eq!(offer_with_refs(&store, 50).await, Ok(()));
+
+        let offers = store.offers.lock().unwrap();
+        assert_eq!(offers.len(), 2);
+        assert!(offers.iter().all(|a| a.pickup_refs.len() == 50 && a.collected_refs.is_empty()));
+    }
+
+    #[tokio::test]
+    async fn an_offer_with_too_many_pickups_is_refused_and_stores_nothing() {
+        let store = Arc::new(Store::default());
+        add_courier(&store);
+
+        assert_eq!(offer_with_refs(&store, 51).await, Err(StatusCode::BAD_REQUEST));
+        assert!(store.offers.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn each_delivery_outcome_has_its_status() {
+        let status = |o| delivery_response(o).status();
+        assert_eq!(status(DeliveryOutcome::Accepted), StatusCode::ACCEPTED);
+        assert_eq!(status(DeliveryOutcome::NotFound), StatusCode::NOT_FOUND);
+        assert_eq!(status(DeliveryOutcome::CheckUnavailable), StatusCode::SERVICE_UNAVAILABLE);
+
+        let res = delivery_response(DeliveryOutcome::PickupsOutstanding(vec![Uuid::from_u128(5)]));
+        assert_eq!(res.status(), StatusCode::CONFLICT);
+        let bytes = axum::body::to_bytes(res.into_body(), 1024).await.expect("body");
+        let body: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+        assert_eq!(body, serde_json::json!({
+            "error": "pickups_outstanding",
+            "pickup_refs": [Uuid::from_u128(5)],
+        }));
     }
 }

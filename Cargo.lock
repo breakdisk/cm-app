@@ -3321,6 +3321,7 @@ dependencies = [
  "logisticos-tracing",
  "logisticos-types",
  "rdkafka",
+ "reqwest",
  "serde",
  "serde_json",
  "sqlx",

@@ -83,6 +83,12 @@ pub struct CourierAssignment {
     /// addresses, because `offer_to_nearest` fans out and everything here
     /// reaches couriers who will not get the job.
     pub offer_card:   Option<serde_json::Value>,
+    /// Pickups the offering product declared for this job. Opaque, like
+    /// `external_ref`.
+    pub pickup_refs:    Vec<Uuid>,
+    /// Refs the courier has reported collected. Written only by
+    /// `record_collected`, never by `save`.
+    pub collected_refs: Vec<Uuid>,
     pub status:       AssignmentStatus,
     pub offered_at:   DateTime<Utc>,
     pub claimed_at:   Option<DateTime<Utc>>,
@@ -142,6 +148,8 @@ impl CourierAssignment {
             cod_amount_cents,
             attempt_fee_cents: 0,
             offer_card: None,
+            pickup_refs: Vec::new(),
+            collected_refs: Vec::new(),
             status: AssignmentStatus::Offered,
             offered_at: now,
             claimed_at: None,
@@ -156,6 +164,20 @@ impl CourierAssignment {
     pub fn with_attempt_fee(mut self, attempt_fee_cents: i64) -> Self {
         self.attempt_fee_cents = attempt_fee_cents;
         self
+    }
+
+    pub fn with_pickups(mut self, pickup_refs: Vec<Uuid>) -> Self {
+        self.pickup_refs = pickup_refs;
+        self
+    }
+
+    /// Declared pickups not yet reported collected.
+    pub fn missing_pickups(&self) -> Vec<Uuid> {
+        self.pickup_refs
+            .iter()
+            .filter(|r| !self.collected_refs.contains(r))
+            .copied()
+            .collect()
     }
 
     pub fn claim(&mut self) {
