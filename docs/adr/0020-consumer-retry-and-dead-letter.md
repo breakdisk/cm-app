@@ -158,6 +158,6 @@ These left their own loops for the shared consumer, all with retries on. Group i
 
 ## Not covered
 
-- **The ~30 hand-written `StreamConsumer` loops** (analytics, cdp, engagement, dispatch, driver-ops, delivery-experience, carrier, compliance, field-ops, marketing, webhooks, ai-layer, business-logic, promotions, parts of payments and order-intake) log the error and commit anyway. They lose the event just as surely. `order-intake` `partner_link` and dispatch `task_outcome` and `job_dropped` retry in place. Money-carrying ones first: payments `customs_duty` and `weight_discrepancy`, carrier `booking_payment`, order-intake home-move settlement in `status_consumer`.
+- **The ~25 other hand-written `StreamConsumer` loops** (analytics, cdp, engagement, dispatch, driver-ops, delivery-experience, carrier, compliance, field-ops, marketing, webhooks, ai-layer, business-logic, promotions, parts of payments and order-intake) log the error and commit anyway. They lose the event just as surely. `order-intake` `partner_link` and dispatch `task_outcome` and `job_dropped` retry in place. The ones that carry money were moved first (see above); dispatch's are next.
 - **Panics.** A handler that panics still kills its consumer task until the process restarts.
 - **Replay tooling and a dead-letter metric**, as above.
