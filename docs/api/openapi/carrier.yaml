@@ -26,6 +26,9 @@ info:
     For a `carriers:manage-own` caller, `GET /v1/carriers` returns just their own
     carrier, and any `/v1/carriers/{id}` route addressing another carrier responds
     `404` rather than `403` so carrier ids cannot be enumerated.
+
+    A neighborhood store is not listed, quoted or allocated as a carrier, and every
+    `/carriers/{id}` route answers 404 for one. Manage it under `/store-partners`.
   contact:
     name: LogisticOS Engineering
     email: engineering@logisticos.io
@@ -46,6 +49,8 @@ tags:
     description: Carrier registration and lifecycle management
   - name: Rate Shop
     description: Multi-carrier rate comparison
+  - name: Stores
+    description: Neighborhood stores. A store never takes part in ordinary carrier work.
 
 paths:
   /carriers:
@@ -396,6 +401,329 @@ paths:
           description: The user is not a partner, already acts for another carrier, or their link is suspended
         "503":
           description: Identity could not be reached; nothing was written
+  /store-partners:
+    get:
+      operationId: listStores
+      tags: [Stores]
+      summary: List neighborhood stores
+      description: |
+        Tenant admins (`carriers:manage`). Every partner-bound token is refused, as on
+        every administration route under `/store-partners`.
+      parameters:
+        - { name: status, in: query, schema: { $ref: "#/components/schemas/StoreStatus" } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 100, default: 50 } }
+        - { name: offset, in: query, schema: { type: integer, minimum: 0, default: 0 } }
+      responses:
+        "200":
+          description: Stores, newest first
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: "#/components/schemas/Store" }
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+    post:
+      operationId: createStore
+      tags: [Stores]
+      summary: Add a store
+      description: |
+        Writes the carrier row and the store profile together. Repeating the call with
+        the same `idempotency_key` and body returns the store already made (200).
+        The contact email is unique per tenant across carriers and stores.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/NewStore" }
+      responses:
+        "201":
+          description: Created, status `applied`
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: "#/components/schemas/Store"
+        "200":
+          description: The key already made this store
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: "#/components/schemas/Store"
+        "409":
+          description: Contact email in use, or the key was used for a different store
+        "422":
+          description: A value is out of range
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+  /store-partners/me:
+    get:
+      operationId: getMyStore
+      tags: [Stores]
+      summary: The signed-in store's profile and current rate
+      description: |
+        The store is the token's `pid`; needs `totes:read`. 403
+        `PARTNER_CONTEXT_REQUIRED` without a `pid`.
+      responses:
+        "200":
+          description: The store
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: "#/components/schemas/Store"
+        "404":
+          description: No such store in the caller's tenant
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+  /store-partners/directory:
+    get:
+      operationId: storeDirectory
+      tags: [Stores]
+      summary: Choose a store by name
+      description: |
+        Tenant staff with `carriers:read`, `shipments:update` or `payments:reconcile`.
+        Never a partner-bound token.
+      parameters:
+        - { name: q, in: query, schema: { type: string, maxLength: 200 } }
+        - { name: status, in: query, schema: { $ref: "#/components/schemas/StoreStatus" } }
+      responses:
+        "200":
+          description: At most 100 stores by name
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: "#/components/schemas/StoreDirectoryEntry" }
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+  /store-partners/{id}:
+    get:
+      operationId: getStore
+      tags: [Stores]
+      summary: One store
+      parameters:
+        - $ref: "#/components/parameters/CarrierId"
+      responses:
+        "200":
+          description: The store
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: "#/components/schemas/Store"
+        "404":
+          description: No such store in the caller's tenant
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+    patch:
+      operationId: updateStore
+      tags: [Stores]
+      summary: Change a store's profile
+      description: |
+        Only the fields sent change. `contact_phone` can be replaced but not cleared.
+        The version rises only when something differs.
+      parameters:
+        - $ref: "#/components/parameters/CarrierId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/StorePatch" }
+      responses:
+        "200":
+          description: The store
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: "#/components/schemas/Store"
+        "404":
+          description: No such store in the caller's tenant
+        "409":
+          description: Contact email in use
+        "422":
+          description: Out of range, or the store is offboarded
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+  /store-partners/{id}/status:
+    post:
+      operationId: setStoreStatus
+      tags: [Stores]
+      summary: Activate, pause, suspend or offboard a store
+      description: |
+        `applied to active to paused`; `active or paused to suspended to active`; any to
+        `offboarded`, which is final. Asking for the current status changes nothing.
+        `active` needs a rate in force and a linked `store_manager` whom identity
+        still shows as active.
+      parameters:
+        - $ref: "#/components/parameters/CarrierId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/StoreStatusChange" }
+      responses:
+        "200":
+          description: The store
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: "#/components/schemas/Store"
+        "404":
+          description: No such store in the caller's tenant
+        "422":
+          description: The move is not allowed yet
+        "503":
+          description: Identity could not be asked
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+  /store-partners/{id}/rates:
+    get:
+      operationId: listStoreRates
+      tags: [Stores]
+      summary: Rate history
+      parameters:
+        - $ref: "#/components/parameters/CarrierId"
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 100, default: 50 } }
+        - { name: offset, in: query, schema: { type: integer, minimum: 0, default: 0 } }
+      responses:
+        "200":
+          description: Newest first
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: "#/components/schemas/StoreRate" }
+        "404":
+          description: No such store in the caller's tenant
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+    post:
+      operationId: addStoreRate
+      tags: [Stores]
+      summary: Add a rate
+      description: |
+        Rates are never changed or removed. The currency is the tenant's, from the
+        token. A later `effective_from` is published when it takes effect; of two with
+        the same moment the one added last applies.
+      parameters:
+        - $ref: "#/components/parameters/CarrierId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/NewStoreRate" }
+      responses:
+        "201":
+          description: Added
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: "#/components/schemas/StoreRate"
+        "404":
+          description: No such store in the caller's tenant
+        "422":
+          description: Out of range, no tenant currency, or the store is offboarded
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+  /store-partners/{id}/members:
+    get:
+      operationId: listStoreMembers
+      tags: [Stores]
+      summary: Users linked to the store
+      parameters:
+        - $ref: "#/components/parameters/CarrierId"
+      responses:
+        "200":
+          description: Members
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: "#/components/schemas/StoreMember" }
+        "404":
+          description: No such store in the caller's tenant
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+    post:
+      operationId: linkStoreMember
+      tags: [Stores]
+      summary: Link a user to the store
+      description: |
+        A `store_rider` is first made the store's rider in driver-ops, then linked in
+        identity, then recorded. Safe to repeat.
+      parameters:
+        - $ref: "#/components/parameters/CarrierId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/StoreMemberLink" }
+      responses:
+        "200":
+          description: Linked
+        "404":
+          description: No such store in the caller's tenant
+        "409":
+          description: Identity refused, or driver-ops answered `other_partner` or `driver_busy`
+        "422":
+          description: Unknown role, or the store is offboarded
+        "503":
+          description: Identity or driver-ops could not be reached
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
 
 components:
   securitySchemes:
@@ -643,3 +971,105 @@ components:
         error:
           type: string
       required: [error]
+
+    StoreStatus:
+      type: string
+      enum: [applied, active, paused, suspended, offboarded]
+
+    Store:
+      type: object
+      properties:
+        carrier_id: { type: string, format: uuid }
+        name: { type: string }
+        contact_email: { type: string, format: email }
+        contact_phone: { type: string, nullable: true }
+        status: { $ref: "#/components/schemas/StoreStatus" }
+        status_reason: { type: string, nullable: true }
+        lat: { type: number }
+        lng: { type: number }
+        daily_capacity: { type: integer }
+        max_weight_g: { type: integer }
+        version: { type: integer }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+        rate:
+          nullable: true
+          description: The rate in force now
+          allOf:
+            - $ref: "#/components/schemas/StoreRate"
+
+    NewStore:
+      type: object
+      additionalProperties: false
+      required: [idempotency_key, name, contact_email, lat, lng, daily_capacity, max_weight_g]
+      properties:
+        idempotency_key: { type: string, maxLength: 128 }
+        name: { type: string, maxLength: 200 }
+        contact_email: { type: string, format: email, maxLength: 254 }
+        contact_phone: { type: string, maxLength: 32, nullable: true }
+        lat: { type: number, minimum: -90, maximum: 90 }
+        lng: { type: number, minimum: -180, maximum: 180 }
+        daily_capacity: { type: integer, minimum: 1, maximum: 10000 }
+        max_weight_g: { type: integer, minimum: 1, maximum: 1000000 }
+
+    StorePatch:
+      type: object
+      additionalProperties: false
+      properties:
+        name: { type: string, maxLength: 200 }
+        contact_email: { type: string, format: email, maxLength: 254 }
+        contact_phone: { type: string, maxLength: 32 }
+        lat: { type: number }
+        lng: { type: number }
+        daily_capacity: { type: integer, minimum: 1, maximum: 10000 }
+        max_weight_g: { type: integer, minimum: 1, maximum: 1000000 }
+
+    StoreStatusChange:
+      type: object
+      required: [status, reason]
+      properties:
+        status: { type: string, enum: [active, paused, suspended, offboarded] }
+        reason: { type: string, maxLength: 500 }
+
+    StoreRate:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        delivery_fee_cents: { type: integer }
+        failed_attempt_fee_cents: { type: integer }
+        currency: { type: string }
+        effective_from: { type: string, format: date-time }
+        created_at: { type: string, format: date-time }
+
+    NewStoreRate:
+      type: object
+      additionalProperties: false
+      required: [delivery_fee_cents, failed_attempt_fee_cents]
+      properties:
+        delivery_fee_cents: { type: integer, minimum: 1, maximum: 10000000 }
+        failed_attempt_fee_cents: { type: integer, minimum: 0, maximum: 10000000 }
+        effective_from:
+          type: string
+          format: date-time
+          description: Now when absent; not in the past, at most 366 days ahead
+
+    StoreMember:
+      type: object
+      properties:
+        user_id: { type: string, format: uuid }
+        role: { type: string, enum: [store_manager, store_clerk, store_rider] }
+        linked_at: { type: string, format: date-time }
+
+    StoreMemberLink:
+      type: object
+      required: [user_id, role]
+      properties:
+        user_id: { type: string, format: uuid }
+        role: { type: string, enum: [store_manager, store_clerk, store_rider] }
+
+    StoreDirectoryEntry:
+      type: object
+      properties:
+        carrier_id: { type: string, format: uuid }
+        name: { type: string }
+        status: { $ref: "#/components/schemas/StoreStatus" }
