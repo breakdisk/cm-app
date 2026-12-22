@@ -8,12 +8,14 @@
 use async_trait::async_trait;
 use uuid::Uuid;
 
-use crate::domain::entities::Courier;
+use crate::domain::entities::{Courier, CourierStatus};
 
 #[async_trait]
 pub trait CourierRepository: Send + Sync {
     async fn find_by_id(&self, tenant_id: Uuid, id: Uuid) -> anyhow::Result<Option<Courier>>;
     async fn find_by_user(&self, tenant_id: Uuid, user_id: Uuid) -> anyhow::Result<Option<Courier>>;
+    /// Inserts, or updates the profile. Never changes activation or approval on
+    /// an existing row: see `set_active`.
     async fn save(&self, courier: &Courier) -> anyhow::Result<()>;
 
     /// Refresh only the cached position. A position arrives every few seconds,
@@ -21,6 +23,16 @@ pub trait CourierRepository: Send + Sync {
     /// status change made in between.
     async fn record_position(&self, tenant_id: Uuid, courier_id: Uuid, lat: f64, lng: f64)
         -> anyhow::Result<()>;
+
+    /// Writes only activation and approval, so it cannot clobber, or be
+    /// clobbered by, a duty toggle. The first activation stamps the approval.
+    /// Returns `false` when the tenant has no such courier.
+    async fn set_active(&self, tenant_id: Uuid, courier_id: Uuid, active: bool, actor_user_id: Uuid)
+        -> anyhow::Result<bool>;
+
+    /// Writes only the duty status. Returns `false` when no row matched.
+    async fn set_status(&self, tenant_id: Uuid, courier_id: Uuid, status: CourierStatus)
+        -> anyhow::Result<bool>;
 
     /// Every courier in the tenant, newest first. The ops roster.
     ///

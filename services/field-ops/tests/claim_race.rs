@@ -62,6 +62,7 @@ async fn two_products_racing_for_one_courier_produce_exactly_one_winner() {
     let mut courier = Courier::new(
         tenant, Uuid::new_v4(), "Race".into(), "Test".into(), "+639170000001".into(),
     );
+    courier.set_active(true, Uuid::new_v4(), chrono::Utc::now());
     courier.go_available();
     couriers.save(&courier).await.expect("save courier");
 

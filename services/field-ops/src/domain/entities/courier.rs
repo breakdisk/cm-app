@@ -45,6 +45,10 @@ pub struct Courier {
     pub last_lng:     Option<f64>,
     pub last_seen_at: Option<DateTime<Utc>>,
     pub is_active:    bool,
+    /// When ops first let this courier work. `None` means never, which is what
+    /// separates awaiting approval from suspended.
+    pub approved_at: Option<DateTime<Utc>>,
+    pub approved_by: Option<Uuid>,
     /// What the compliance service last said about this courier, verbatim.
     ///
     /// `None` means compliance has never spoken about them — not that they are
@@ -73,6 +77,8 @@ pub struct Courier {
 /// blocked on documents are all simply "not getting jobs" to the person asking.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DispatchBlock {
+    /// Signed up and never approved by ops.
+    AwaitingApproval,
     /// Suspended by ops. Not the courier's own duty toggle.
     Suspended,
     /// The courier has not gone on duty, or is on a break, or is mid-job.
@@ -88,6 +94,7 @@ impl DispatchBlock {
     /// renders this and a derived Debug string is not a contract.
     pub fn code(&self) -> &'static str {
         match self {
+            DispatchBlock::AwaitingApproval => "awaiting_approval",
             DispatchBlock::Suspended     => "suspended",
             DispatchBlock::OffDuty       => "off_duty",
             DispatchBlock::Compliance(_) => "compliance",
@@ -120,7 +127,10 @@ impl Courier {
             last_lat: None,
             last_lng: None,
             last_seen_at: None,
-            is_active: true,
+            // Ops approves a signup before it can be offered work.
+            is_active: false,
+            approved_at: None,
+            approved_by: None,
             // Unknown, not blocked. A courier who has just signed up has no
             // compliance profile yet; refusing to dispatch them here would make
             // registration itself the thing that stops them working.
@@ -130,6 +140,21 @@ impl Courier {
             created_at: now,
             updated_at: now,
         }
+    }
+
+    /// Signed up and never approved, as opposed to approved and then suspended.
+    pub fn awaiting_approval(&self) -> bool {
+        !self.is_active && self.approved_at.is_none()
+    }
+
+    /// Ops' activation lever. The repository applies the same rule in SQL.
+    pub fn set_active(&mut self, active: bool, actor: Uuid, at: DateTime<Utc>) {
+        if active && self.approved_at.is_none() {
+            self.approved_at = Some(at);
+            self.approved_by = Some(actor);
+        }
+        self.is_active = active;
+        self.updated_at = at;
     }
 
     /// Why this courier cannot be offered work right now, or `None` if they
@@ -142,11 +167,14 @@ impl Courier {
     /// created. With it false the compliance term is evaluated and reported but
     /// does not block, which is what makes the observe-only rollout possible.
     ///
-    /// Order is not arbitrary. Suspension is ops' lever and outranks everything;
+    /// Order is not arbitrary. Activation is ops' lever and outranks everything;
     /// duty is the courier's own and they can fix it in a tap; compliance is
     /// last because it is the slowest to resolve and the least useful thing to
     /// tell someone who is also simply off duty.
     pub fn dispatch_block(&self, enforce_compliance: bool) -> Option<DispatchBlock> {
+        if self.awaiting_approval() {
+            return Some(DispatchBlock::AwaitingApproval);
+        }
         if !self.is_active {
             return Some(DispatchBlock::Suspended);
         }
@@ -197,8 +225,15 @@ mod tests {
     use super::*;
     use uuid::Uuid;
 
-    fn courier() -> Courier {
+    fn new_signup() -> Courier {
         Courier::new(Uuid::new_v4(), Uuid::new_v4(), "Rico".into(), "M".into(), "+639170000000".into())
+    }
+
+    /// An approved courier, which is what the rules below are about.
+    fn courier() -> Courier {
+        let mut c = new_signup();
+        c.set_active(true, Uuid::new_v4(), Utc::now());
+        c
     }
 
     /// Both enforcement modes, for the cases where compliance is not the
@@ -209,6 +244,57 @@ mod tests {
         assert_eq!(off, c.is_dispatchable(true),
             "compliance must not change this courier's answer");
         off
+    }
+
+    // ── Approval ───────────────────────────────────────────────────────────
+
+    #[test]
+    fn a_new_courier_awaits_approval_and_is_not_dispatchable() {
+        let mut c = new_signup();
+        assert!(!c.is_active);
+        assert!(c.awaiting_approval());
+        assert_eq!(c.approved_at, None);
+
+        c.go_available();
+        assert!(!dispatchable_either_way(&c));
+        assert_eq!(c.dispatch_block(false), Some(DispatchBlock::AwaitingApproval));
+    }
+
+    #[test]
+    fn approval_makes_a_courier_dispatchable_once_on_duty() {
+        let mut c = new_signup();
+        let ops = Uuid::new_v4();
+        let at = Utc::now();
+        c.set_active(true, ops, at);
+
+        assert!(!c.awaiting_approval());
+        assert_eq!((c.approved_at, c.approved_by), (Some(at), Some(ops)));
+        assert_eq!(c.dispatch_block(false), Some(DispatchBlock::OffDuty));
+        c.go_available();
+        assert!(dispatchable_either_way(&c));
+    }
+
+    #[test]
+    fn suspension_keeps_the_original_approval() {
+        let mut c = new_signup();
+        let ops = Uuid::new_v4();
+        let at = Utc::now();
+        c.set_active(true, ops, at);
+
+        c.set_active(false, Uuid::new_v4(), Utc::now());
+        assert!(!c.awaiting_approval());
+        assert_eq!(c.dispatch_block(false), Some(DispatchBlock::Suspended));
+
+        c.set_active(true, Uuid::new_v4(), Utc::now());
+        assert_eq!((c.approved_at, c.approved_by), (Some(at), Some(ops)));
+    }
+
+    #[test]
+    fn deactivating_a_new_courier_leaves_them_awaiting_approval() {
+        let mut c = new_signup();
+        c.set_active(false, Uuid::new_v4(), Utc::now());
+        assert_eq!(c.dispatch_block(false), Some(DispatchBlock::AwaitingApproval));
+        assert_eq!(c.approved_at, None);
     }
 
     #[test]
@@ -310,6 +396,7 @@ mod tests {
     /// contract rather than a debug convenience.
     #[test]
     fn block_codes_are_stable() {
+        assert_eq!(DispatchBlock::AwaitingApproval.code(), "awaiting_approval");
         assert_eq!(DispatchBlock::Suspended.code(), "suspended");
         assert_eq!(DispatchBlock::OffDuty.code(), "off_duty");
         assert_eq!(DispatchBlock::Compliance("x".into()).code(), "compliance");

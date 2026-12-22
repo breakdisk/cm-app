@@ -46,6 +46,8 @@ fn map_row(r: &sqlx::postgres::PgRow) -> anyhow::Result<Courier> {
         last_lng:     r.get("last_lng"),
         last_seen_at: r.get("last_seen_at"),
         is_active:    r.get("is_active"),
+        approved_at:  r.get("approved_at"),
+        approved_by:  r.get("approved_by"),
         compliance_status:     r.get("compliance_status"),
         compliance_assignable: r.get("compliance_assignable"),
         compliance_updated_at: r.get("compliance_updated_at"),
@@ -103,9 +105,9 @@ impl CourierRepository for PgCourierRepository {
             INSERT INTO field_ops.couriers (
                 id, tenant_id, user_id, first_name, last_name, phone, status,
                 vehicle_type, zone, last_lat, last_lng, last_seen_at, is_active,
-                created_at, updated_at
+                created_at, updated_at, approved_at, approved_by
             )
-            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
+            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
             ON CONFLICT (id) DO UPDATE SET
                 first_name   = EXCLUDED.first_name,
                 last_name    = EXCLUDED.last_name,
@@ -116,7 +118,6 @@ impl CourierRepository for PgCourierRepository {
                 last_lat     = EXCLUDED.last_lat,
                 last_lng     = EXCLUDED.last_lng,
                 last_seen_at = EXCLUDED.last_seen_at,
-                is_active    = EXCLUDED.is_active,
                 updated_at   = EXCLUDED.updated_at
             "#,
         )
@@ -129,10 +130,47 @@ impl CourierRepository for PgCourierRepository {
         .bind(&c.vehicle_type).bind(&c.zone)
         .bind(c.last_lat).bind(c.last_lng).bind(c.last_seen_at)
         .bind(c.is_active).bind(c.created_at).bind(c.updated_at)
+        .bind(c.approved_at).bind(c.approved_by)
         .execute(&self.pool)
         .await?;
 
         Ok(())
+    }
+
+    async fn set_active(&self, tenant_id: Uuid, courier_id: Uuid, active: bool, actor_user_id: Uuid)
+        -> anyhow::Result<bool> {
+        // Every right-hand side reads the row as it was, so both CASEs see the
+        // old `approved_at`.
+        let res = sqlx::query(
+            "UPDATE field_ops.couriers
+                SET is_active   = $3,
+                    approved_by = CASE WHEN $3 AND approved_at IS NULL THEN $4 ELSE approved_by END,
+                    approved_at = CASE WHEN $3 THEN COALESCE(approved_at, NOW()) ELSE approved_at END,
+                    updated_at  = NOW()
+              WHERE tenant_id = $1 AND id = $2",
+        )
+        .bind(tenant_id)
+        .bind(courier_id)
+        .bind(active)
+        .bind(actor_user_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    async fn set_status(&self, tenant_id: Uuid, courier_id: Uuid, status: CourierStatus)
+        -> anyhow::Result<bool> {
+        let res = sqlx::query(
+            "UPDATE field_ops.couriers
+                SET status = $3, updated_at = NOW()
+              WHERE tenant_id = $1 AND id = $2",
+        )
+        .bind(tenant_id)
+        .bind(courier_id)
+        .bind(status.as_str())
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected() > 0)
     }
 
     async fn update_compliance(

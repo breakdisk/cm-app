@@ -85,10 +85,12 @@ SQL
 
 echo "Seeding a courier…"
 $PSQL -d "$FIELD_OPS_DB" <<SQL
-INSERT INTO field_ops.couriers (id, tenant_id, user_id, first_name, last_name, phone, status, last_lat, last_lng, last_seen_at)
+-- Seeded as approved: a new courier row is otherwise inactive until ops approves it.
+INSERT INTO field_ops.couriers (id, tenant_id, user_id, first_name, last_name, phone, status, last_lat, last_lng, last_seen_at, is_active, approved_at)
 VALUES ('$COURIER', '$TENANT', '$DRIVER_USER',
-        'Rico', 'M', '+639170000001', 'available', 14.5900, 120.9800, NOW())
-ON CONFLICT (id) DO UPDATE SET status = 'available', last_seen_at = NOW(), user_id = '$DRIVER_USER';
+        'Rico', 'M', '+639170000001', 'available', 14.5900, 120.9800, NOW(), true, NOW())
+ON CONFLICT (id) DO UPDATE SET status = 'available', last_seen_at = NOW(), user_id = '$DRIVER_USER',
+    is_active = true, approved_at = COALESCE(field_ops.couriers.approved_at, NOW());
 
 -- THE ROW THAT MAKES THE COURIER FINDABLE.
 --
