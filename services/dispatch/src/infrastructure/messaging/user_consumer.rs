@@ -1,10 +1,11 @@
 //! Consumes USER_CREATED events → inserts drivers into driver_profiles.
 
-use logisticos_events::{envelope::Event, payloads::UserCreated, topics};
-use rdkafka::{
-    consumer::{CommitMode, Consumer, StreamConsumer},
-    config::ClientConfig,
-    message::Message,
+use logisticos_events::{
+    consumer::KafkaConsumer,
+    envelope::Event,
+    payloads::UserCreated,
+    retry::{Permanent, RetryPolicy},
+    topics::USER_CREATED,
 };
 use sqlx::PgPool;
 use std::sync::Arc;
@@ -16,53 +17,25 @@ pub async fn start_user_consumer(
     brokers: &str,
     group_id: &str,
     pool: PgPool,
-    mut shutdown: watch::Receiver<bool>,
+    shutdown: watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
-    let consumer: StreamConsumer = ClientConfig::new()
-        .set("bootstrap.servers", brokers)
-        .set("group.id", format!("{}-users", group_id))
-        .set("auto.offset.reset", "earliest")
-        .set("enable.auto.commit", "false")
-        .create()?;
-
-    consumer.subscribe(&[topics::USER_CREATED])?;
+    let consumer = KafkaConsumer::new(brokers, &format!("{group_id}-users"), &[USER_CREATED])?
+        // Safe to run again: one insert that leaves an existing profile alone.
+        .with_retry(RetryPolicy::idempotent());
     let repo = Arc::new(PgDriverProfilesRepository::new(pool));
 
-    loop {
-        tokio::select! {
-            _ = shutdown.changed() => {
-                if *shutdown.borrow_and_update() {
-                    tracing::info!("User consumer shutting down");
-                    break;
-                }
-            }
-            result = consumer.recv() => {
-                match result {
-                    Ok(msg) => {
-                        if let Some(payload) = msg.payload() {
-                            if let Err(e) = handle_user_created(payload, &*repo).await {
-                                tracing::warn!(err = %e, "user consumer: handler error (skipping)");
-                            }
-                        }
-                        consumer.commit_message(&msg, CommitMode::Async).ok();
-                    }
-                    Err(e) => {
-                        tracing::error!(err = %e, "user consumer: recv error");
-                        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-                    }
-                }
-            }
-        }
-    }
-
-    Ok(())
+    super::until_shutdown(shutdown, consumer.run(move |_topic, json| {
+        let repo = Arc::clone(&repo);
+        async move { handle_user_created(json, &*repo).await }
+    }))
+    .await
 }
 
-async fn handle_user_created(
-    payload: &[u8],
+pub async fn handle_user_created(
+    json: serde_json::Value,
     repo: &dyn DriverProfilesRepository,
 ) -> anyhow::Result<()> {
-    let event: Event<UserCreated> = serde_json::from_slice(payload)?;
+    let event: Event<UserCreated> = serde_json::from_value(json).map_err(|e| Permanent(e.into()))?;
     let d = event.data;
 
     // Only cache driver-role users

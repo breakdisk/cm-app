@@ -5,13 +5,14 @@
 //! which auto-selection and the offer waves both skip. If the broadcast finds
 //! nobody, the row stays pending and the 90-second sweep dispatches it 1:1.
 
-use logisticos_events::{envelope::Event, payloads::JobDropped, topics};
-use logisticos_types::TenantId;
-use rdkafka::{
-    consumer::{CommitMode, Consumer, StreamConsumer},
-    config::ClientConfig,
-    message::Message,
+use logisticos_events::{
+    consumer::KafkaConsumer,
+    envelope::Event,
+    payloads::JobDropped,
+    retry::{Permanent, RetryPolicy},
+    topics::JOB_DROPPED,
 };
+use logisticos_types::TenantId;
 use sqlx::PgPool;
 use std::sync::Arc;
 use tokio::sync::watch;
@@ -24,67 +25,27 @@ pub async fn start_job_dropped_consumer(
     group_id: &str,
     pool: PgPool,
     offer_service: Arc<OfferService>,
-    mut shutdown: watch::Receiver<bool>,
+    shutdown: watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
-    let consumer: StreamConsumer = ClientConfig::new()
-        .set("bootstrap.servers", brokers)
-        .set("group.id", format!("{}-job-dropped", group_id))
-        // A missed drop strands a shipment on a driver who has left it.
-        .set("auto.offset.reset", "earliest")
-        .set("enable.auto.commit", "false")
-        .create()?;
+    let consumer = KafkaConsumer::new(brokers, &format!("{group_id}-job-dropped"), &[JOB_DROPPED])?
+        // Safe to run again: only a drop not yet recorded moves anything, and
+        // nothing after that transaction can fail the event.
+        .with_retry(RetryPolicy::idempotent());
+    let repo = Arc::new(PgDispatchQueueRepository::new(pool));
 
-    consumer.subscribe(&[topics::JOB_DROPPED])?;
-    let repo = PgDispatchQueueRepository::new(pool);
-
-    loop {
-        tokio::select! {
-            _ = shutdown.changed() => {
-                if *shutdown.borrow_and_update() {
-                    tracing::info!("Job-dropped consumer shutting down");
-                    break;
-                }
-            }
-            result = consumer.recv() => {
-                match result {
-                    Ok(msg) => {
-                        if let Some(payload) = msg.payload() {
-                            // Retried in place: an uncommitted message is not
-                            // redelivered until a restart, because the
-                            // consumer's position has already moved past it.
-                            // The handler is replay-safe.
-                            let mut attempt = 0u32;
-                            while let Err(e) = handle_job_dropped(payload, &repo, &offer_service).await {
-                                attempt += 1;
-                                if attempt >= 6 {
-                                    tracing::error!(offset = msg.offset(), err = %e,
-                                        "job-dropped consumer: failed 6 times — the shipment stays with the driver who left it; requeue it from the ops console");
-                                    break;
-                                }
-                                tracing::warn!(attempt, err = %e, "job-dropped consumer: handler error — retrying");
-                                tokio::time::sleep(std::time::Duration::from_secs(2u64.pow(attempt.min(5)))).await;
-                            }
-                        }
-                        consumer.commit_message(&msg, CommitMode::Async).ok();
-                    }
-                    Err(e) => {
-                        tracing::error!(err = %e, "job-dropped consumer: recv error");
-                        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-                    }
-                }
-            }
-        }
-    }
-
-    Ok(())
+    super::until_shutdown(shutdown, consumer.run(move |_topic, json| {
+        let (repo, offers) = (Arc::clone(&repo), Arc::clone(&offer_service));
+        async move { handle_job_dropped(json, &repo, &offers).await }
+    }))
+    .await
 }
 
-async fn handle_job_dropped(
-    payload: &[u8],
+pub async fn handle_job_dropped(
+    json: serde_json::Value,
     repo: &PgDispatchQueueRepository,
     offer_service: &OfferService,
 ) -> anyhow::Result<()> {
-    let event: Event<JobDropped> = serde_json::from_slice(payload)?;
+    let event: Event<JobDropped> = serde_json::from_value(json).map_err(|e| Permanent(e.into()))?;
     let d = event.data;
 
     let requeued = repo
