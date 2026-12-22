@@ -249,9 +249,40 @@ async fn a_pending_store_invite_does_not_change_another_portals_onboarding() {
     for role in ["admin", "tenant_admin"] {
         assert_refused(w.exchange(&uid(), &e, role).await, "user_not_invited");
     }
-    // The inviting company's own customer link must not land on the invite.
     assert_refused(w.exchange(&uid(), &e, "customer").await, "tenant_required");
     assert_eq!(w.users_with(&e).await, 1);
+}
+
+/// The inviting company's own signed customer link must not land on the invite.
+#[tokio::test]
+async fn a_customer_link_of_the_inviting_company_does_not_take_the_pending_invite() {
+    use base64::Engine;
+    use hmac::{Hmac, Mac};
+
+    let Some(w) = world().await else { return };
+    let (t, slug) = w.tenant().await;
+    let (e, uid) = (email(), uid());
+    let u = w.invite(t, &e, &["store_clerk"]).await.expect("store");
+
+    let secret = "test-only-partner-secret";
+    std::env::set_var("LOGISTICOS_PARTNER_HMAC_SECRET", secret);
+    let mut mac = Hmac::<sha2::Sha256>::new_from_slice(secret.as_bytes()).expect("key");
+    mac.update(format!("{slug}:{uid}").as_bytes());
+    let sig = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
+
+    let got = w.auth.exchange_firebase(ExchangeFirebaseCommand {
+        firebase_uid: uid,
+        email: e,
+        email_verified: true,
+        role: "customer".into(),
+        display_name: None,
+        partner_slug: Some(slug),
+        partner_sig: Some(sig),
+    }).await;
+    assert_refused(got, "role_mismatch");
+    let linked: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM identity.auth_identities WHERE user_id = $1")
+        .bind(u.id.inner()).fetch_one(&w.pool).await.expect("count");
+    assert_eq!(linked, 0);
 }
 
 #[tokio::test]
