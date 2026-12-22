@@ -338,6 +338,7 @@ create_dlq_topic "logisticos.payments.intent.failed"
 create_dlq_topic "logisticos.payments.intent.refunded"
 create_dlq_topic "logisticos.pod.captured"
 create_dlq_topic "logisticos.pod.pickup.captured"
+create_dlq_topic "logisticos.task.assigned"
 
 echo ""
 echo "=== Done. Verify with: ==="
