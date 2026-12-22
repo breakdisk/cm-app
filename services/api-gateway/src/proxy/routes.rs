@@ -321,7 +321,7 @@ impl RouteTable {
         ]));
         rules.extend(plain(Dispatch, &[
             "/v1/routes", "/v1/queue", "/v1/assignments", "/v1/offers",
-            "/v1/home-reservations", "/v1/home-moves",
+            "/v1/home-reservations", "/v1/home-moves", "/v1/partner-delivery",
         ]));
         // The single dispatch route under driver-ops' `/v1/drivers`.
         rules.push(RouteRule::single_segment("/v1/drivers/", "/cancel-assignment", Dispatch));
@@ -330,11 +330,13 @@ impl RouteTable {
         rules.extend(plain(Fleet, &["/v1/fleet", "/v1/vehicles"]));
         rules.extend(plain(HubOps, &[
             "/v1/hubs", "/v1/consolidation", "/v1/containers", "/v1/pallets", "/v1/hub-transfer",
+            "/v1/store-parcels",
         ]));
-        rules.extend(plain(Carrier, &["/v1/carriers", "/v1/marketplace"]));
+        rules.extend(plain(Carrier, &["/v1/carriers", "/v1/marketplace", "/v1/store-partners"]));
         rules.extend(plain(Pod, &["/v1/pod", "/v1/pops", "/v1/otps"]));
         rules.extend(plain(Payments, &[
             "/v1/payments", "/v1/invoices", "/v1/wallet", "/v1/cod", "/v1/subscriptions",
+            "/v1/partner-ledger", "/v1/partner-settlements",
         ]));
         rules.extend(plain(Analytics, &["/v1/analytics"]));
         rules.extend(plain(Marketing, &["/v1/campaigns", "/v1/journeys"]));

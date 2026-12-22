@@ -1,0 +1,117 @@
+# Neighborhood stores: parcel-by-parcel delivery (first release)
+
+Builds on `docs/superpowers/specs/2026-11-23-neighborhood-delivery-network-design.md` and ADR-0018. Where the two differ, this file wins for the first release.
+
+## Owner decisions, 2026-12-22
+
+1. A store has its own login with a store role, on a different email from its merchant login.
+2. The first stores work parcel by parcel. No totes, seals, waves, map territories or COD. A COD shipment is refused.
+3. A store earns a flat fee per delivered parcel, in the tenant's currency, paid weekly after finance approves.
+4. The first driver earns a set pickup fee when the hub scans the parcel.
+5. The pilot is one tenant that invites its own stores.
+
+Still needed before launch, not before building: the two fee amounts, the pilot tenant, and Compliance, Legal and CISO sign-off.
+
+## Flow
+
+```text
+hub admin assigns parcel to store ─ hub-ops ──sync──► dispatch: reserve job
+parcel leaves the hub              hub-ops  custody → platform driver
+store scans it in                  hub-ops  custody → store          job at_store
+manager assigns parcels to a rider dispatch                          job assigned
+rider scan-out at the counter      hub-ops  custody → rider          job out_for_delivery
+delivered (POD)                    driver-ops event                  job delivered → store fee
+failed, attempts left              driver-ops event                  job failed; store scans it back in
+failed, last attempt / cancelled   job return_pending; hub scans it back → returned
+```
+
+Two rules hold throughout. Physical custody changes only on a scan. Money moves only on `job delivered` or on a finance action.
+
+## Ownership
+
+| Service | Owns |
+|---|---|
+| carrier | Store profile, append-only rates, apply and approve. Publishes `STORE_UPDATED` |
+| dispatch | `partner_delivery_jobs`, reservation, batches, attempts. Publishes `PARTNER_JOB_CHANGED` |
+| hub-ops | Store parcels and append-only custody events. Publishes `STORE_PARCEL_CHANGED` |
+| payments | Store ledger and settlements |
+| order-intake | Shipment status, from `STORE_PARCEL_CHANGED` |
+| driver-ops | Rider tasks, delivery attempts, first driver's hub drop |
+
+No service reads another's tables. Each keeps the projection it needs from events.
+
+## Job (dispatch)
+
+`reserved → at_store → assigned → out_for_delivery → delivered`
+
+- `out_for_delivery → failed` while attempts remain, then `failed → at_store` when the store scans it back in.
+- `out_for_delivery → return_pending` on the last attempt. Cancelling a job the hub still holds gives `cancelled`; any later cancel gives `return_pending`. `return_pending → returned` on the hub's scan.
+- `assigned → at_store` when a manager takes a parcel off a rider before the scan-out.
+- One open job per shipment (partial unique index). Every move is a conditional update on the expected state, so a repeated event changes nothing.
+- The table follows the spec, with `tote_id` nullable, plus `currency TEXT NOT NULL` and `awb TEXT NOT NULL`. `rate_id` and both fees are copied at reservation and never re-read.
+
+`POST /v1/internal/partner-jobs/reserve` (internal secret)
+
+```text
+{ tenant_id, shipment_id, awb, carrier_id, hub_id }
+200 { job_id, status, max_attempts }          the same open job for the same store is returned again
+409 { error: { code } }  store_not_active | store_at_capacity | no_rate | cod_not_supported
+                         | shipment_busy (open driver task or another store) | shipment_not_eligible
+```
+
+Reservation locks the queue row if there is one and sets it to `partner_fulfilment`, a status no automatic assigner selects. Capacity is counted under a lock on the store's row.
+
+`GET  /v1/partner-delivery/jobs` · `POST /v1/partner-delivery/batches { rider_user_id, job_ids }` · `POST /v1/partner-delivery/jobs/:id/unassign`
+
+- A batch is at most 24 jobs, all `at_store` or `failed` and back in the store's custody, all belonging to `claims.pid`.
+- The rider must belong to the store and have no active assignment.
+- Delivery leg only. `payout_cents = 0` explicitly: NULL means something else.
+
+## Custody (hub-ops)
+
+`hub_ops.store_parcels`: current state per parcel. `assigned → in_transit → received → with_rider → delivered`; `with_rider → failed → received`; `return_pending → returned`; `missing` and `damaged` from any held state.
+
+`hub_ops.store_custody_events`: append-only, as `tote_custody_events` in the spec, keyed on `store_parcel_id`, `UNIQUE (store_parcel_id, client_ref)`. State and event are written in one transaction.
+
+| Route | Caller | Effect |
+|---|---|---|
+| `POST /v1/store-parcels` `{ hub_id, carrier_id, awb, client_ref }` | hub | reserve, then `assigned`. Dispatch down → 503 "hold this parcel", nothing written |
+| `POST /v1/store-parcels/dispatch` | hub | `in_transit` |
+| `POST /v1/store-parcels/receive` | store | `received` (first time or back from a rider) |
+| `POST /v1/store-parcels/release` `{ awb, rider_user_id }` | store | `with_rider`, only for the rider the job is assigned to |
+| `POST /v1/store-parcels/return` | hub | `returned` |
+| `POST /v1/store-parcels/:id/report` | store, hub | `missing` or `damaged`. Opens a case, moves no money |
+| `GET /v1/store-parcels` | store, hub | A store sees its own only |
+
+Every scan carries `client_ref` and `device_timestamp`. A repeated `client_ref` returns the original result. A store is always `claims.pid`, never a field in the request. A store sees AWB and state, never the merchant, contents or declared value.
+
+## Ledger (payments)
+
+`payments.partner_ledger_entries` as in the spec. First release writes `delivery_fee`, `failed_attempt_fee`, `adjustment` and `payout`, `earnings` bucket only.
+
+- `delivery_fee` on job `delivered`, key `fee:{shipment}`. `failed_attempt_fee` only when the fee is above zero and `evidence_ok`, key `failfee:{shipment}:{attempt}`.
+- `payments.partner_settlements`: one per store, currency and week. `draft → approved → paid`. Approver and payer are recorded. Each entry belongs to at most one settlement. `paid` needs a bank reference and writes the `payout` entry.
+- Nothing pays out automatically. Nothing nets against the wallet, `vendor_ledger` or `DriverLedger`.
+- Store: `GET /v1/partner-ledger/me`, `GET /v1/partner-settlements/me`. Finance: `GET, POST /v1/partner-settlements`, `POST /v1/partner-settlements/:id/approve`, `POST /v1/partner-settlements/:id/pay`.
+
+## Events
+
+All keyed by shipment id, except `STORE_UPDATED`, keyed by carrier id. Payloads are in `libs/events`. Consumers use the shared retrying consumer (ADR-0020) and must be safe to repeat.
+
+| Topic | Producer | Consumers |
+|---|---|---|
+| `logisticos.partner.store.updated` | carrier | dispatch, hub-ops |
+| `logisticos.partner.job.changed` | dispatch | hub-ops, payments |
+| `logisticos.hub.store_parcel.changed` | hub-ops | dispatch, order-intake |
+
+One custody topic instead of the spec's four keeps each parcel's scans in order.
+
+## Build order
+
+1. This contract, topics, payloads, gateway prefixes.
+2. In parallel: dispatch jobs; hub-ops custody; payments ledger.
+3. carrier store profile and rates, after the partner identity change. Then store login (identity, landing, partner portal).
+4. driver-ops and order-intake: attempts, first driver's hub drop, shipment status.
+5. Store screens and admin screens.
+
+Everything sits behind a store being `active`, so nothing changes for a tenant with no stores.

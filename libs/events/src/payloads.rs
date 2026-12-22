@@ -1362,3 +1362,86 @@ mod pickup_captured_tests {
         assert_eq!(parsed.cash_collected_cents, None);
     }
 }
+
+// ── Neighborhood stores ───────────────────────────────────────────────────
+// States travel as text: a consumer ignores one it does not know.
+
+/// The full current profile, not a delta, so a consumer can upsert it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PartnerStoreUpdated {
+    pub carrier_id:               Uuid,
+    pub tenant_id:                Uuid,
+    pub name:                     String,
+    /// applied | active | paused | suspended | offboarded
+    pub status:                   String,
+    pub lat:                      f64,
+    pub lng:                      f64,
+    pub daily_capacity:           i32,
+    pub max_weight_g:             i64,
+    /// `None` until the store has a rate. It takes no parcels before that.
+    #[serde(default)]
+    pub rate:                     Option<PartnerStoreRate>,
+    /// Orders updates for one store. A consumer drops an older one.
+    pub version:                  i64,
+    pub updated_at:               chrono::DateTime<chrono::Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PartnerStoreRate {
+    pub rate_id:                  Uuid,
+    pub delivery_fee_cents:       i64,
+    pub failed_attempt_fee_cents: i64,
+    /// ISO 4217.
+    pub currency:                 String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PartnerJobChanged {
+    pub job_id:                   Uuid,
+    pub tenant_id:                Uuid,
+    pub shipment_id:              Uuid,
+    pub awb:                      String,
+    pub carrier_id:               Uuid,
+    /// reserved | at_store | assigned | out_for_delivery | delivered | failed
+    /// | return_pending | returned | cancelled
+    pub status:                   String,
+    pub attempt_no:               i32,
+    #[serde(default)]
+    pub rider_user_id:            Option<Uuid>,
+    /// Fees agreed at reservation, never the store's current rate.
+    pub rate_id:                  Uuid,
+    pub delivery_fee_cents:       i64,
+    pub failed_attempt_fee_cents: i64,
+    pub currency:                 String,
+    /// On a failed attempt: a reason was given and the GPS was at the address.
+    #[serde(default)]
+    pub evidence_ok:              bool,
+    #[serde(default)]
+    pub reason:                   Option<String>,
+    /// Grows by one per change to the job.
+    pub version:                  i64,
+    pub occurred_at:              chrono::DateTime<chrono::Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoreParcelChanged {
+    pub store_parcel_id:          Uuid,
+    pub job_id:                   Uuid,
+    pub tenant_id:                Uuid,
+    pub shipment_id:              Uuid,
+    pub awb:                      String,
+    pub hub_id:                   Uuid,
+    pub carrier_id:               Uuid,
+    /// assigned | in_transit | received | with_rider | delivered | failed
+    /// | return_pending | returned | missing | damaged
+    pub status:                   String,
+    #[serde(default)]
+    pub rider_user_id:            Option<Uuid>,
+    #[serde(default)]
+    pub actor_id:                 Option<Uuid>,
+    /// When the scan physically happened. `None` for a server-side change.
+    #[serde(default)]
+    pub device_timestamp:         Option<chrono::DateTime<chrono::Utc>>,
+    pub version:                  i64,
+    pub occurred_at:              chrono::DateTime<chrono::Utc>,
+}

@@ -317,6 +317,11 @@ create_topic "logisticos.hub.load.changed"
 create_topic "logisticos.payments.invoice.overdue"
 create_topic "logisticos.order.shipment.sla_breached"
 
+# Neighborhood store deliveries. Published by carrier, dispatch and hub-ops.
+create_topic "logisticos.partner.store.updated"
+create_topic "logisticos.partner.job.changed"
+create_topic "logisticos.hub.store_parcel.changed"
+
 # Dead letters. One line per topic some service reads through
 # logisticos_events::KafkaConsumer; check-kafka-topics.sh fails without it.
 create_dlq_topic "compliance"
@@ -337,8 +342,11 @@ create_dlq_topic "logisticos.hub.piece.scanned_inbound"
 create_dlq_topic "logisticos.hub.piece.weight_discrepancy"
 create_dlq_topic "logisticos.hub.shipment.carrier_booking_requested"
 create_dlq_topic "logisticos.hub.shipment.dispatch_requested"
+create_dlq_topic "logisticos.hub.store_parcel.changed"
 create_dlq_topic "logisticos.identity.user.created"
 create_dlq_topic "logisticos.order.shipment.cancelled"
+create_dlq_topic "logisticos.partner.job.changed"
+create_dlq_topic "logisticos.partner.store.updated"
 create_dlq_topic "logisticos.order.shipment.created"
 create_dlq_topic "logisticos.order.shipment.rescheduled"
 create_dlq_topic "logisticos.payments.intent.authorized"
