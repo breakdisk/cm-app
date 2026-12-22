@@ -1482,6 +1482,8 @@ services:
       # Which document set a new courier's compliance profile requires. Belongs
       # to the tenant, not to the code — "PH" demands an LTO licence.
       DEFAULT_JURISDICTION: "PH"
+      # Asked, on delivery, which pickups of a job are still expected.
+      OMNIDELIV_URL: http://omnideliv:8091
       RUST_LOG: info
     depends_on:
       postgres:

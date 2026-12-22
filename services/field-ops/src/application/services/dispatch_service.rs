@@ -14,6 +14,7 @@ use crate::infrastructure::db::{
     LocationRepository,
 };
 use crate::infrastructure::messaging::{CourierEvent, CourierEvents};
+use crate::infrastructure::pickup_check::{PickupCheck, UnconfiguredPickupCheck};
 
 pub struct DispatchService {
     couriers:    Arc<dyn CourierRepository>,
@@ -22,6 +23,7 @@ pub struct DispatchService {
     ledgers:     Arc<dyn CourierLedgerRepository>,
     exceptions:  Arc<dyn ExceptionRepository>,
     events:      Arc<dyn CourierEvents>,
+    pickups:     Arc<dyn PickupCheck>,
     pay_bounds:  PayBounds,
     compliance:  CompliancePolicy,
 }
@@ -155,6 +157,29 @@ pub struct PayoutRun {
     pub failed: Vec<Uuid>,
 }
 
+/// What became of a courier reporting a job delivered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeliveryOutcome {
+    /// Completed now, or already completed.
+    Accepted,
+    /// Not this courier's job, or not one they hold.
+    NotFound,
+    /// The product still expects these pickups. Nothing was written.
+    PickupsOutstanding(Vec<Uuid>),
+    /// The product expects no more pickups and none was made, so there is
+    /// nothing to deliver. Nothing was written; the job ends through an
+    /// exception.
+    NothingCollected,
+    /// The product could not be asked. Nothing was written.
+    CheckUnavailable,
+}
+
+impl DeliveryOutcome {
+    pub fn accepted(&self) -> bool {
+        matches!(self, DeliveryOutcome::Accepted)
+    }
+}
+
 /// What a product may declare a courier will earn.
 ///
 /// A platform-tier guard, not a tariff: field-ops still never computes pay.
@@ -236,7 +261,15 @@ impl DispatchService {
         Self {
             couriers, assignments, locations, ledgers, exceptions, events,
             pay_bounds, compliance,
+            pickups: Arc::new(UnconfiguredPickupCheck),
         }
+    }
+
+    /// Who to ask about pickups never reported collected.
+    #[must_use]
+    pub fn with_pickup_check(mut self, pickups: Arc<dyn PickupCheck>) -> Self {
+        self.pickups = pickups;
+        self
     }
 
     /// Whether this deployment lets a compliance verdict withhold work.
@@ -270,6 +303,9 @@ impl DispatchService {
         offer_card: Option<serde_json::Value>,
         // Paid only if ops later rules the delivery failed; see `resolve_exception`.
         attempt_fee_cents: i64,
+        // Opaque, like `offer_card`: what `mark_delivered` compares collections
+        // against.
+        pickup_refs: Vec<Uuid>,
     ) -> anyhow::Result<Vec<CourierAssignment>> {
         if attempt_fee_cents < 0 {
             anyhow::bail!("refusing the offer: attempt fee cannot be negative");
@@ -321,7 +357,8 @@ impl DispatchService {
             let a = CourierAssignment::offer_with_card(
                 tenant_id, c.id, product.clone(), external_ref, trip_cents, tip_cents,
                 cod_amount_cents, offer_card.clone())
-                .with_attempt_fee(attempt_fee_cents);
+                .with_attempt_fee(attempt_fee_cents)
+                .with_pickups(pickup_refs.clone());
             self.assignments.save(&a).await?;
             offers.push(a);
         }
@@ -955,15 +992,27 @@ impl DispatchService {
             return Ok(false);
         }
 
-        self.emit(CourierEvent::Collected {
-            tenant_id,
-            product: a.product.as_str().to_string(),
-            external_ref: a.external_ref,
-            courier_id: a.courier_id,
-            vendor_id,
-            device_timestamp,
-        })
-        .await;
+        // Only declared refs are stored, so a job that declared none records
+        // nothing and is only published.
+        if !a.pickup_refs.is_empty()
+            && !self.assignments.record_collected(tenant_id, a.id, vendor_id).await?
+        {
+            return Ok(false);
+        }
+
+        // Not `emit`: the product has to hear of a collection, so a failed
+        // publish is an error the app's queue retries. A repeat publishes
+        // again and the consumer ignores it.
+        self.events
+            .publish(&CourierEvent::Collected {
+                tenant_id,
+                product: a.product.as_str().to_string(),
+                external_ref: a.external_ref,
+                courier_id: a.courier_id,
+                vendor_id,
+                device_timestamp,
+            })
+            .await?;
         Ok(true)
     }
 
@@ -981,9 +1030,9 @@ impl DispatchService {
         user_id: Uuid,
         assignment_id: Uuid,
         device_timestamp: Option<chrono::DateTime<chrono::Utc>>,
-    ) -> anyhow::Result<bool> {
+    ) -> anyhow::Result<DeliveryOutcome> {
         let Some(mut a) = self.assignment_for_courier(tenant_id, user_id, assignment_id).await? else {
-            return Ok(false);
+            return Ok(DeliveryOutcome::NotFound);
         };
 
         // An at-least-once client retrying a delivery whose response was lost
@@ -992,19 +1041,39 @@ impl DispatchService {
         // duplicate stops here rather than relying on the consumer to absorb
         // it, and an offline queue is not told to park a milestone that
         // succeeded.
+        // The exception is an earlier attempt that completed the job and then
+        // failed to credit it: finish that here. The store credits a job once,
+        // and `Delivered` is published by whichever attempt wrote the credit.
         if a.status == AssignmentStatus::Completed {
-            return Ok(true);
+            if self.credit_courier(&a).await? {
+                self.emit_delivered(&a, device_timestamp).await;
+            }
+            return Ok(DeliveryOutcome::Accepted);
         }
         // Being offered a job is not carrying it. `offer_to_nearest` addresses
         // one job to several couriers and only the winner's row is claimed; the
         // losers keep a readable assignment id, and without this they could
         // complete and be paid for a job they never took.
         if a.status != AssignmentStatus::Claimed {
-            return Ok(false);
+            return Ok(DeliveryOutcome::NotFound);
         }
 
+        // Before anything is written: a refusal here must leave no trace.
+        if let Some(refusal) = self.pickup_refusal(&a).await {
+            return Ok(refusal);
+        }
+
+        // Conditional, not a whole-row save: the status read above may be
+        // stale by now, since asking the product takes time.
         a.complete();
-        self.assignments.save(&a).await?;
+        let completed_at = a.completed_at.unwrap_or_else(chrono::Utc::now);
+        if !self.assignments.complete_claimed(tenant_id, a.id, completed_at).await? {
+            let status = self.assignments.find_by_id(tenant_id, a.id).await?.map(|a| a.status);
+            return Ok(match status {
+                Some(AssignmentStatus::Completed) => DeliveryOutcome::Accepted,
+                _ => DeliveryOutcome::NotFound,
+            });
+        }
 
         // Credit before publishing. A failed credit surfaces as an error the
         // caller retries; publishing first would tell OmniDeliv the job is done
@@ -1014,19 +1083,54 @@ impl DispatchService {
         // in the courier's hand the moment the door closes, and a delivery
         // recorded without it would show them in credit for money they are
         // holding — which is what a payout run would then hand them again.
-        if a.trip_cents > 0 || a.tip_cents > 0 || a.cod_amount_cents > 0 {
-            self.credit_courier(&a).await?;
-        }
+        self.credit_courier(&a).await?;
+        self.emit_delivered(&a, device_timestamp).await;
+        Ok(DeliveryOutcome::Accepted)
+    }
 
+    async fn emit_delivered(
+        &self,
+        a: &CourierAssignment,
+        device_timestamp: Option<chrono::DateTime<chrono::Utc>>,
+    ) {
         self.emit(CourierEvent::Delivered {
-            tenant_id,
+            tenant_id: a.tenant_id,
             product: a.product.as_str().to_string(),
             external_ref: a.external_ref,
             courier_id: a.courier_id,
             device_timestamp,
         })
         .await;
-        Ok(true)
+    }
+
+    /// Why this job cannot be completed yet, if a declared pickup was never
+    /// reported collected. The product is asked only then, because it may no
+    /// longer expect that pickup.
+    async fn pickup_refusal(&self, a: &CourierAssignment) -> Option<DeliveryOutcome> {
+        let mut missing = a.missing_pickups();
+        if missing.is_empty() {
+            return None;
+        }
+
+        let product = a.product.as_str();
+        if self.pickups.can_ask(product) {
+            match self.pickups.outstanding(a.tenant_id, product, a.external_ref).await {
+                Ok(expected) => missing.retain(|r| expected.contains(r)),
+                Err(e) => {
+                    tracing::error!(err = %e, %product, job = %a.external_ref,
+                        "could not ask which pickups are outstanding — delivery deferred");
+                    return Some(DeliveryOutcome::CheckUnavailable);
+                }
+            }
+        } else {
+            tracing::error!(%product, job = %a.external_ref,
+                "no pickup check for this product — treating uncollected pickups as outstanding");
+        }
+
+        if !missing.is_empty() {
+            return Some(DeliveryOutcome::PickupsOutstanding(missing));
+        }
+        a.collected_refs.is_empty().then_some(DeliveryOutcome::NothingCollected)
     }
 
     /// The assignment, if it is *addressed to* this courier — in any status.
@@ -1064,7 +1168,14 @@ impl DispatchService {
     /// The amounts come from the assignment, which is where the offering
     /// product declared them — field-ops never computes pay, because that would
     /// mean a platform tier knowing every product's tariff.
-    async fn credit_courier(&self, a: &CourierAssignment) -> anyhow::Result<()> {
+    ///
+    /// Returns whether this call wrote the credit: `false` when the job pays
+    /// and collects nothing, or was already credited.
+    async fn credit_courier(&self, a: &CourierAssignment) -> anyhow::Result<bool> {
+        if a.trip_cents <= 0 && a.tip_cents <= 0 && a.cod_amount_cents <= 0 {
+            return Ok(false);
+        }
+
         let period = current_period();
         let mut ledger = match self
             .ledgers
@@ -1090,7 +1201,7 @@ impl DispatchService {
             .entry_exists_for_job(a.tenant_id, a.courier_id, a.external_ref)
             .await?
         {
-            return Ok(());
+            return Ok(false);
         }
 
         // Guarded rather than unconditional: a cash-only job with no trip pay
@@ -1106,7 +1217,8 @@ impl DispatchService {
         if a.cod_amount_cents > 0 {
             ledger.record_cod_collected(a.cod_amount_cents, a.external_ref);
         }
-        self.ledgers.save(&ledger).await
+        self.ledgers.save(&ledger).await?;
+        Ok(true)
     }
 
     /// Fire-and-forget. The state change is already committed; failing it
@@ -1350,6 +1462,12 @@ mod claim_authorization {
         async fn find_by_id(&self, _: Uuid, id: Uuid) -> anyhow::Result<Option<CourierAssignment>> {
             Ok(self.rows.lock().unwrap().iter().find(|a| a.id == id).cloned())
         }
+        async fn complete_claimed(&self, _: Uuid, _: Uuid, _: chrono::DateTime<chrono::Utc>) -> anyhow::Result<bool> {
+            Ok(true)
+        }
+        async fn record_collected(&self, _: Uuid, _: Uuid, _: Uuid) -> anyhow::Result<bool> {
+            Ok(true)
+        }
         async fn find_offered_for_courier(&self, _: Uuid, courier_id: Uuid)
             -> anyhow::Result<Vec<CourierAssignment>> {
             Ok(self.rows.lock().unwrap().iter()
@@ -1582,6 +1700,12 @@ mod payout_rules {
         async fn save(&self, _: &CourierAssignment) -> anyhow::Result<()> { Ok(()) }
         async fn try_claim(&self, _: Uuid, _: Uuid) -> anyhow::Result<ClaimOutcome> { Ok(ClaimOutcome::Lost) }
         async fn find_by_id(&self, _: Uuid, _: Uuid) -> anyhow::Result<Option<CourierAssignment>> { Ok(None) }
+        async fn complete_claimed(&self, _: Uuid, _: Uuid, _: chrono::DateTime<chrono::Utc>) -> anyhow::Result<bool> {
+            Ok(true)
+        }
+        async fn record_collected(&self, _: Uuid, _: Uuid, _: Uuid) -> anyhow::Result<bool> {
+            Ok(true)
+        }
         async fn find_offered_for_courier(&self, _: Uuid, _: Uuid)
             -> anyhow::Result<Vec<CourierAssignment>> { Ok(vec![]) }
         /// This fake does not model the fan-out, so there is nothing to retire.
@@ -1909,6 +2033,12 @@ mod position_lookup {
         async fn find_by_id(&self, _: Uuid, id: Uuid) -> anyhow::Result<Option<CourierAssignment>> {
             Ok(self.0.lock().unwrap().iter().find(|a| a.id == id).cloned())
         }
+        async fn complete_claimed(&self, _: Uuid, _: Uuid, _: chrono::DateTime<chrono::Utc>) -> anyhow::Result<bool> {
+            Ok(true)
+        }
+        async fn record_collected(&self, _: Uuid, _: Uuid, _: Uuid) -> anyhow::Result<bool> {
+            Ok(true)
+        }
         async fn find_offered_for_courier(&self, _: Uuid, _: Uuid)
             -> anyhow::Result<Vec<CourierAssignment>> { Ok(vec![]) }
         /// This fake does not model the fan-out, so there is nothing to retire.
@@ -2014,6 +2144,7 @@ mod position_lookup {
 #[cfg(test)]
 mod milestone_authorization {
     use super::*;
+    use crate::infrastructure::pickup_check::PickupCheck;
     use crate::domain::entities::{AssignmentStatus, Courier, CourierLocation};
     use crate::domain::repositories::CourierRepository;
     use crate::infrastructure::db::{ClaimOutcome, LocationRepository};
@@ -2069,6 +2200,33 @@ mod milestone_authorization {
         async fn find_by_id(&self, _: Uuid, id: Uuid) -> anyhow::Result<Option<CourierAssignment>> {
             Ok(self.rows.lock().unwrap().iter().find(|a| a.id == id).cloned())
         }
+        async fn complete_claimed(&self, tenant: Uuid, id: Uuid, at: chrono::DateTime<chrono::Utc>)
+            -> anyhow::Result<bool> {
+            let mut rows = self.rows.lock().unwrap();
+            let Some(a) = rows.iter_mut().find(|a| {
+                a.tenant_id == tenant && a.id == id && a.status == AssignmentStatus::Claimed
+            }) else {
+                return Ok(false);
+            };
+            a.status = AssignmentStatus::Completed;
+            a.completed_at = Some(at);
+            Ok(true)
+        }
+        async fn record_collected(&self, tenant: Uuid, id: Uuid, pickup: Uuid) -> anyhow::Result<bool> {
+            let mut rows = self.rows.lock().unwrap();
+            let Some(a) = rows.iter_mut().find(|a| {
+                a.tenant_id == tenant && a.id == id && a.status == AssignmentStatus::Claimed
+            }) else {
+                return Ok(false);
+            };
+            if !a.pickup_refs.contains(&pickup) {
+                return Ok(false);
+            }
+            if !a.collected_refs.contains(&pickup) {
+                a.collected_refs.push(pickup);
+            }
+            Ok(true)
+        }
         async fn find_offered_for_courier(&self, _: Uuid, _: Uuid)
             -> anyhow::Result<Vec<CourierAssignment>> { Ok(vec![]) }
         /// This fake does not model the fan-out, so there is nothing to retire.
@@ -2093,21 +2251,30 @@ mod milestone_authorization {
 
     /// Records every entry written, so a test can assert nobody was paid.
     #[derive(Default)]
-    struct RecordingLedgers { saved: Mutex<Vec<CourierLedger>> }
+    struct RecordingLedgers {
+        saved: Mutex<Vec<CourierLedger>>,
+        fail_next: std::sync::atomic::AtomicBool,
+    }
 
     #[async_trait::async_trait]
     impl crate::infrastructure::db::CourierLedgerRepository for RecordingLedgers {
         async fn find_open(&self, _: Uuid, _: Uuid, _: &str)
             -> anyhow::Result<Option<CourierLedger>> { Ok(None) }
         async fn save(&self, ledger: &CourierLedger) -> anyhow::Result<()> {
+            if self.fail_next.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                anyhow::bail!("ledger write failed")
+            }
             self.saved.lock().unwrap().push(ledger.clone());
             Ok(())
         }
         async fn cash_held_by_courier(&self, _: Uuid)
             -> anyhow::Result<std::collections::HashMap<Uuid, i64>> { Ok(Default::default()) }
         async fn find_all_open(&self, _: Uuid, _: &str) -> anyhow::Result<Vec<CourierLedger>> { Ok(vec![]) }
-        async fn entry_exists_for_job(&self, _: Uuid, _: Uuid, _: Uuid) -> anyhow::Result<bool> {
-            Ok(false)
+        async fn entry_exists_for_job(&self, _: Uuid, courier: Uuid, job: Uuid) -> anyhow::Result<bool> {
+            Ok(self.saved.lock().unwrap().iter()
+                .filter(|l| l.courier_id == courier)
+                .flat_map(|l| l.entries.iter())
+                .any(|e| e.external_ref == Some(job)))
         }
         async fn entry_exists_for_job_kind(&self, _: Uuid, courier: Uuid,
                 kind: crate::domain::entities::CourierEntryKind, job: Uuid) -> anyhow::Result<bool> {
@@ -2357,7 +2524,7 @@ mod milestone_authorization {
     #[tokio::test]
     async fn the_holder_can_mark_delivered_and_is_the_one_paid() {
         let f = fixture();
-        assert!(f.svc.mark_delivered(TENANT, f.holder, f.assignment, None).await.unwrap());
+        assert!(f.svc.mark_delivered(TENANT, f.holder, f.assignment, None).await.unwrap().accepted());
         assert_eq!(*f.events.emitted.lock().unwrap(), vec!["delivered"]);
 
         let saved = f.ledgers.saved.lock().unwrap();
@@ -2477,7 +2644,7 @@ mod milestone_authorization {
     async fn another_courier_cannot_mark_delivered_or_trigger_a_credit() {
         let f = fixture();
 
-        assert!(!f.svc.mark_delivered(TENANT, f.other, f.assignment, None).await.unwrap());
+        assert!(!f.svc.mark_delivered(TENANT, f.other, f.assignment, None).await.unwrap().accepted());
         assert!(f.events.emitted.lock().unwrap().is_empty());
         assert!(f.ledgers.saved.lock().unwrap().is_empty(),
                 "an unauthorized delivery must not credit anyone");
@@ -2493,7 +2660,7 @@ mod milestone_authorization {
         let stranger = Uuid::new_v4();
         assert!(!f.svc.mark_collected(TENANT, stranger, f.assignment, Uuid::new_v4(), None)
                       .await.unwrap());
-        assert!(!f.svc.mark_delivered(TENANT, stranger, f.assignment, None).await.unwrap());
+        assert!(!f.svc.mark_delivered(TENANT, stranger, f.assignment, None).await.unwrap().accepted());
     }
 
     /// The fan-out hole. `offer_to_nearest` addresses one job to five couriers,
@@ -2507,7 +2674,7 @@ mod milestone_authorization {
     async fn a_courier_who_only_received_an_offer_cannot_deliver_it() {
         let f = fixture_in(AssignmentStatus::Offered);
 
-        assert!(!f.svc.mark_delivered(TENANT, f.holder, f.assignment, None).await.unwrap());
+        assert!(!f.svc.mark_delivered(TENANT, f.holder, f.assignment, None).await.unwrap().accepted());
         assert!(f.events.emitted.lock().unwrap().is_empty(),
                 "an unclaimed job must not publish a delivery");
         assert!(f.ledgers.saved.lock().unwrap().is_empty(),
@@ -2557,8 +2724,8 @@ mod milestone_authorization {
     async fn redelivering_a_completed_job_is_accepted_without_paying_again() {
         let f = fixture();
 
-        assert!(f.svc.mark_delivered(TENANT, f.holder, f.assignment, None).await.unwrap());
-        assert!(f.svc.mark_delivered(TENANT, f.holder, f.assignment, None).await.unwrap(),
+        assert!(f.svc.mark_delivered(TENANT, f.holder, f.assignment, None).await.unwrap().accepted());
+        assert!(f.svc.mark_delivered(TENANT, f.holder, f.assignment, None).await.unwrap().accepted(),
                 "a retry reports success, so the queue does not park a milestone that landed");
 
         assert_eq!(f.ledgers.saved.lock().unwrap().len(), 1, "paid exactly once");
@@ -2656,7 +2823,7 @@ mod milestone_authorization {
             .await.unwrap();
         f.events.emitted.lock().unwrap().clear();
 
-        assert!(!f.svc.mark_delivered(TENANT, f.holder, f.assignment, None).await.unwrap());
+        assert!(!f.svc.mark_delivered(TENANT, f.holder, f.assignment, None).await.unwrap().accepted());
 
         assert!(f.ledgers.saved.lock().unwrap().is_empty(), "no earnings and no cash debit");
         assert!(f.events.emitted.lock().unwrap().is_empty());
@@ -2848,6 +3015,246 @@ mod milestone_authorization {
             resolution, attempt_fee_cents: 0, ..
         } if resolution == "retry"));
     }
+
+    // ── Delivered against the declared pickups ───────────────────────────
+
+    /// The product's answer about one job, and how often it was asked.
+    #[derive(Default)]
+    struct Product {
+        expects: Mutex<Vec<Uuid>>,
+        down: std::sync::atomic::AtomicBool,
+        unknown: std::sync::atomic::AtomicBool,
+        asked: Mutex<Vec<(Uuid, String, Uuid)>>,
+        /// Ops rules the job failed while the question is being answered.
+        fails_job: Mutex<Option<Arc<Assignments>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl PickupCheck for Product {
+        fn can_ask(&self, _: &str) -> bool {
+            !self.unknown.load(std::sync::atomic::Ordering::SeqCst)
+        }
+        async fn outstanding(&self, t: Uuid, product: &str, job: Uuid) -> anyhow::Result<Vec<Uuid>> {
+            self.asked.lock().unwrap().push((t, product.to_owned(), job));
+            tokio::task::yield_now().await;
+            if let Some(assignments) = self.fails_job.lock().unwrap().as_ref() {
+                assignments.rows.lock().unwrap()[0].status = AssignmentStatus::Failed;
+            }
+            if self.down.load(std::sync::atomic::Ordering::SeqCst) {
+                anyhow::bail!("product unreachable")
+            }
+            Ok(self.expects.lock().unwrap().clone())
+        }
+    }
+
+    const PICKUP_A: Uuid = Uuid::from_u128(0xa);
+    const PICKUP_B: Uuid = Uuid::from_u128(0xb);
+
+    /// A claimed job with two declared pickups.
+    fn two_pickups() -> (Fixture, Arc<Product>) {
+        let mut f = fixture();
+        let product = Arc::new(Product::default());
+        f.assignments.rows.lock().unwrap()[0].pickup_refs = vec![PICKUP_A, PICKUP_B];
+        f.svc = f.svc.with_pickup_check(product.clone());
+        (f, product)
+    }
+
+    async fn collect(f: &Fixture, pickup: Uuid) -> anyhow::Result<bool> {
+        f.svc.mark_collected(TENANT, f.holder, f.assignment, pickup, None).await
+    }
+
+    async fn deliver(f: &Fixture) -> DeliveryOutcome {
+        f.svc.mark_delivered(TENANT, f.holder, f.assignment, None).await.unwrap()
+    }
+
+    fn assert_nothing_written_by_delivery(f: &Fixture) {
+        let a = f.assignments.rows.lock().unwrap()[0].clone();
+        assert_eq!(a.status, AssignmentStatus::Claimed);
+        assert!(a.completed_at.is_none());
+        assert!(f.ledgers.saved.lock().unwrap().is_empty(), "no credit and no debit");
+        assert!(!f.events.emitted.lock().unwrap().contains(&"delivered"));
+    }
+
+    #[tokio::test]
+    async fn everything_collected_delivers_without_asking() {
+        let (f, product) = two_pickups();
+        product.down.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(collect(&f, PICKUP_A).await.unwrap());
+        assert!(collect(&f, PICKUP_B).await.unwrap());
+
+        assert_eq!(deliver(&f).await, DeliveryOutcome::Accepted);
+        assert!(product.asked.lock().unwrap().is_empty());
+        assert_eq!(f.ledgers.saved.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_pickup_the_product_still_expects_refuses_delivery() {
+        let (f, product) = two_pickups();
+        *product.expects.lock().unwrap() = vec![PICKUP_B];
+        assert!(collect(&f, PICKUP_A).await.unwrap());
+
+        assert_eq!(deliver(&f).await, DeliveryOutcome::PickupsOutstanding(vec![PICKUP_B]));
+        assert_nothing_written_by_delivery(&f);
+        let job = f.assignments.rows.lock().unwrap()[0].external_ref;
+        assert_eq!(*product.asked.lock().unwrap(), vec![(TENANT, "omnideliv".to_string(), job)]);
+    }
+
+    #[tokio::test]
+    async fn a_job_whose_every_pickup_was_dropped_cannot_be_delivered() {
+        let (f, _product) = two_pickups();
+
+        assert_eq!(deliver(&f).await, DeliveryOutcome::NothingCollected);
+        assert_nothing_written_by_delivery(&f);
+    }
+
+    #[tokio::test]
+    async fn a_missing_pickup_the_product_dropped_delivers_and_pays_once() {
+        let (f, _product) = two_pickups();
+        assert!(collect(&f, PICKUP_A).await.unwrap());
+
+        assert_eq!(deliver(&f).await, DeliveryOutcome::Accepted);
+        assert_eq!(deliver(&f).await, DeliveryOutcome::Accepted);
+        assert_eq!(f.ledgers.saved.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_product_defers_delivery_until_a_retry() {
+        let (f, product) = two_pickups();
+        assert!(collect(&f, PICKUP_A).await.unwrap());
+        product.down.store(true, std::sync::atomic::Ordering::SeqCst);
+
+        assert_eq!(deliver(&f).await, DeliveryOutcome::CheckUnavailable);
+        assert_nothing_written_by_delivery(&f);
+
+        product.down.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(deliver(&f).await, DeliveryOutcome::Accepted);
+        assert_eq!(f.ledgers.saved.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_product_nobody_can_ask_keeps_its_missing_pickups_outstanding() {
+        let (f, product) = two_pickups();
+        product.unknown.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(collect(&f, PICKUP_B).await.unwrap());
+
+        assert_eq!(deliver(&f).await, DeliveryOutcome::PickupsOutstanding(vec![PICKUP_A]));
+        assert!(product.asked.lock().unwrap().is_empty());
+        assert_nothing_written_by_delivery(&f);
+    }
+
+    #[tokio::test]
+    async fn a_job_with_no_declared_pickups_delivers_without_asking() {
+        let mut f = fixture();
+        let product = Arc::new(Product::default());
+        product.down.store(true, std::sync::atomic::Ordering::SeqCst);
+        f.svc = f.svc.with_pickup_check(product.clone());
+
+        assert_eq!(deliver(&f).await, DeliveryOutcome::Accepted);
+        assert!(product.asked.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_already_completed_job_is_accepted_without_asking() {
+        let (f, product) = two_pickups();
+        f.assignments.rows.lock().unwrap()[0].status = AssignmentStatus::Completed;
+
+        assert_eq!(deliver(&f).await, DeliveryOutcome::Accepted);
+        assert!(product.asked.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn another_courier_is_still_refused_before_the_pickups_are_looked_at() {
+        let (f, product) = two_pickups();
+
+        let out = f.svc.mark_delivered(TENANT, f.other, f.assignment, None).await.unwrap();
+
+        assert_eq!(out, DeliveryOutcome::NotFound);
+        assert!(product.asked.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_repeated_collection_is_recorded_once() {
+        let (f, _product) = two_pickups();
+
+        assert!(collect(&f, PICKUP_A).await.unwrap());
+        assert!(collect(&f, PICKUP_A).await.unwrap());
+
+        assert_eq!(f.assignments.rows.lock().unwrap()[0].collected_refs, vec![PICKUP_A]);
+    }
+
+    #[tokio::test]
+    async fn an_unpublished_collection_is_an_error_and_a_retry_succeeds() {
+        let (f, _product) = two_pickups();
+        f.events.broker_down.store(true, std::sync::atomic::Ordering::SeqCst);
+
+        assert!(collect(&f, PICKUP_A).await.is_err());
+
+        f.events.broker_down.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(collect(&f, PICKUP_A).await.unwrap());
+        assert_eq!(*f.events.emitted.lock().unwrap(), vec!["collected"]);
+        assert_eq!(f.assignments.rows.lock().unwrap()[0].collected_refs, vec![PICKUP_A]);
+    }
+
+    #[tokio::test]
+    async fn a_job_failed_while_the_product_is_asked_stays_failed_and_unpaid() {
+        let (f, product) = two_pickups();
+        assert!(collect(&f, PICKUP_A).await.unwrap());
+        *product.fails_job.lock().unwrap() = Some(f.assignments.clone());
+
+        assert_eq!(deliver(&f).await, DeliveryOutcome::NotFound);
+
+        assert_eq!(f.assignments.rows.lock().unwrap()[0].status, AssignmentStatus::Failed);
+        assert!(f.ledgers.saved.lock().unwrap().is_empty());
+        assert_eq!(*f.events.emitted.lock().unwrap(), vec!["collected"]);
+    }
+
+    #[tokio::test]
+    async fn two_deliveries_at_once_pay_once() {
+        let (f, _product) = two_pickups();
+        assert!(collect(&f, PICKUP_A).await.unwrap());
+
+        let (a, b) = tokio::join!(deliver(&f), deliver(&f));
+
+        assert_eq!((a, b), (DeliveryOutcome::Accepted, DeliveryOutcome::Accepted));
+        assert_eq!(f.ledgers.saved.lock().unwrap().len(), 1);
+        assert_eq!(*f.events.emitted.lock().unwrap(), vec!["collected", "delivered"]);
+    }
+
+    #[tokio::test]
+    async fn a_credit_that_failed_is_written_by_the_retry_and_only_once() {
+        let f = fixture();
+        f.ledgers.fail_next.store(true, std::sync::atomic::Ordering::SeqCst);
+
+        assert!(f.svc.mark_delivered(TENANT, f.holder, f.assignment, None).await.is_err());
+        assert!(f.ledgers.saved.lock().unwrap().is_empty());
+        assert!(f.events.emitted.lock().unwrap().is_empty());
+
+        assert_eq!(deliver(&f).await, DeliveryOutcome::Accepted);
+        assert_eq!(deliver(&f).await, DeliveryOutcome::Accepted);
+
+        assert_eq!(f.ledgers.saved.lock().unwrap().len(), 1);
+        assert_eq!(*f.events.emitted.lock().unwrap(), vec!["delivered"]);
+    }
+
+    #[tokio::test]
+    async fn an_undeclared_pickup_is_not_found_and_leaves_no_trace() {
+        let (f, _product) = two_pickups();
+
+        assert!(!collect(&f, Uuid::from_u128(0xc)).await.unwrap());
+
+        assert!(f.assignments.rows.lock().unwrap()[0].collected_refs.is_empty());
+        assert!(f.events.emitted.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_job_that_declares_no_pickups_publishes_and_stores_nothing() {
+        let f = fixture();
+
+        assert!(collect(&f, PICKUP_A).await.unwrap());
+
+        assert_eq!(*f.events.emitted.lock().unwrap(), vec!["collected"]);
+        assert!(f.assignments.rows.lock().unwrap()[0].collected_refs.is_empty());
+    }
 }
 
 
@@ -2912,6 +3319,12 @@ mod credit_idempotency {
         }
         async fn find_by_id(&self, _: Uuid, id: Uuid) -> anyhow::Result<Option<CourierAssignment>> {
             Ok(self.rows.lock().unwrap().iter().find(|a| a.id == id).cloned())
+        }
+        async fn complete_claimed(&self, _: Uuid, _: Uuid, _: chrono::DateTime<chrono::Utc>) -> anyhow::Result<bool> {
+            Ok(true)
+        }
+        async fn record_collected(&self, _: Uuid, _: Uuid, _: Uuid) -> anyhow::Result<bool> {
+            Ok(true)
         }
         async fn find_offered_for_courier(&self, _: Uuid, _: Uuid)
             -> anyhow::Result<Vec<CourierAssignment>> { Ok(vec![]) }
@@ -3135,6 +3548,12 @@ mod registration_compliance {
         async fn find_by_id(&self, _: Uuid, _: Uuid) -> anyhow::Result<Option<CourierAssignment>> {
             Ok(None)
         }
+        async fn complete_claimed(&self, _: Uuid, _: Uuid, _: chrono::DateTime<chrono::Utc>) -> anyhow::Result<bool> {
+            Ok(true)
+        }
+        async fn record_collected(&self, _: Uuid, _: Uuid, _: Uuid) -> anyhow::Result<bool> {
+            Ok(true)
+        }
         async fn find_offered_for_courier(&self, _: Uuid, _: Uuid)
             -> anyhow::Result<Vec<CourierAssignment>> { Ok(vec![]) }
         async fn expire_other_offers(&self, _: Uuid, _: &ProductKey, _: Uuid, _: Uuid)
@@ -3348,6 +3767,12 @@ mod availability {
         }
         async fn find_by_id(&self, _: Uuid, _: Uuid) -> anyhow::Result<Option<CourierAssignment>> {
             Ok(None)
+        }
+        async fn complete_claimed(&self, _: Uuid, _: Uuid, _: chrono::DateTime<chrono::Utc>) -> anyhow::Result<bool> {
+            Ok(true)
+        }
+        async fn record_collected(&self, _: Uuid, _: Uuid, _: Uuid) -> anyhow::Result<bool> {
+            Ok(true)
         }
         async fn find_offered_for_courier(&self, _: Uuid, _: Uuid)
             -> anyhow::Result<Vec<CourierAssignment>> { Ok(vec![]) }
@@ -3721,6 +4146,12 @@ mod losing_offers {
         async fn find_by_id(&self, _: Uuid, id: Uuid) -> anyhow::Result<Option<CourierAssignment>> {
             Ok(self.0.lock().unwrap().iter().find(|r| r.id == id).cloned())
         }
+        async fn complete_claimed(&self, _: Uuid, _: Uuid, _: chrono::DateTime<chrono::Utc>) -> anyhow::Result<bool> {
+            Ok(true)
+        }
+        async fn record_collected(&self, _: Uuid, _: Uuid, _: Uuid) -> anyhow::Result<bool> {
+            Ok(true)
+        }
         async fn find_offered_for_courier(&self, _: Uuid, courier_id: Uuid)
             -> anyhow::Result<Vec<CourierAssignment>> {
             Ok(self.0.lock().unwrap().iter()
@@ -4027,6 +4458,12 @@ mod courier_admin {
         async fn save(&self, _: &CourierAssignment) -> anyhow::Result<()> { Ok(()) }
         async fn try_claim(&self, _: Uuid, _: Uuid) -> anyhow::Result<ClaimOutcome> { Ok(ClaimOutcome::Lost) }
         async fn find_by_id(&self, _: Uuid, _: Uuid) -> anyhow::Result<Option<CourierAssignment>> { Ok(None) }
+        async fn complete_claimed(&self, _: Uuid, _: Uuid, _: chrono::DateTime<chrono::Utc>) -> anyhow::Result<bool> {
+            Ok(true)
+        }
+        async fn record_collected(&self, _: Uuid, _: Uuid, _: Uuid) -> anyhow::Result<bool> {
+            Ok(true)
+        }
         async fn find_offered_for_courier(&self, _: Uuid, _: Uuid)
             -> anyhow::Result<Vec<CourierAssignment>> { Ok(vec![]) }
         async fn expire_other_offers(&self, _: Uuid, _: &ProductKey, _: Uuid, _: Uuid)

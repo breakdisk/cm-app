@@ -1,4 +1,5 @@
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
@@ -21,6 +22,25 @@ pub trait AssignmentRepository: Send + Sync {
     async fn try_claim(&self, tenant_id: Uuid, assignment_id: Uuid) -> anyhow::Result<ClaimOutcome>;
 
     async fn find_by_id(&self, tenant_id: Uuid, id: Uuid) -> anyhow::Result<Option<CourierAssignment>>;
+
+    /// Complete an assignment only while it is still claimed. `false` when
+    /// nothing changed.
+    async fn complete_claimed(
+        &self,
+        tenant_id: Uuid,
+        assignment_id: Uuid,
+        completed_at: DateTime<Utc>,
+    ) -> anyhow::Result<bool>;
+
+    /// Add a declared `pickup_ref` to a claimed assignment's collected refs,
+    /// once. `false` when there is no claimed assignment with this id in the
+    /// tenant, or it did not declare the ref.
+    async fn record_collected(
+        &self,
+        tenant_id: Uuid,
+        assignment_id: Uuid,
+        pickup_ref: Uuid,
+    ) -> anyhow::Result<bool>;
 
     /// Retire the offers this job made to everyone who did not win it.
     ///
@@ -83,6 +103,8 @@ fn map_row(r: &sqlx::postgres::PgRow) -> anyhow::Result<CourierAssignment> {
         attempt_fee_cents: r.get("attempt_fee_cents"),
             offer_card:       r.get("offer_card"),
         tip_cents:    r.get("tip_cents"),
+        pickup_refs:    r.get("pickup_refs"),
+        collected_refs: r.get("collected_refs"),
         status: match status.as_str() {
             "offered"   => AssignmentStatus::Offered,
             "claimed"   => AssignmentStatus::Claimed,
@@ -108,9 +130,9 @@ impl AssignmentRepository for PgAssignmentRepository {
             INSERT INTO field_ops.courier_assignments (
                 id, tenant_id, courier_id, product, external_ref, trip_cents, tip_cents,
                 status, offered_at, claimed_at, completed_at, heartbeat_at, created_at,
-                cod_amount_cents, offer_card, attempt_fee_cents
+                cod_amount_cents, offer_card, attempt_fee_cents, pickup_refs, collected_refs
             )
-            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
+            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)
             ON CONFLICT (id) DO UPDATE SET
                 status       = EXCLUDED.status,
                 claimed_at   = EXCLUDED.claimed_at,
@@ -126,6 +148,8 @@ impl AssignmentRepository for PgAssignmentRepository {
         .bind(a.heartbeat_at).bind(a.created_at).bind(a.cod_amount_cents)
             .bind(&a.offer_card)
         .bind(a.attempt_fee_cents)
+        .bind(&a.pickup_refs)
+        .bind(&a.collected_refs)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -142,6 +166,57 @@ impl AssignmentRepository for PgAssignmentRepository {
         };
 
         Ok(Some(map_row(&r)?))
+    }
+
+    async fn complete_claimed(
+        &self,
+        tenant_id: Uuid,
+        assignment_id: Uuid,
+        completed_at: DateTime<Utc>,
+    ) -> anyhow::Result<bool> {
+        let result = sqlx::query(
+            r#"
+            UPDATE field_ops.courier_assignments
+               SET status = 'completed', completed_at = $3
+             WHERE tenant_id = $1
+               AND id        = $2
+               AND status    = 'claimed'
+            "#,
+        )
+        .bind(tenant_id)
+        .bind(assignment_id)
+        .bind(completed_at)
+        .execute(&self.pool)
+        .await?;
+
+        Ok(result.rows_affected() == 1)
+    }
+
+    async fn record_collected(
+        &self,
+        tenant_id: Uuid,
+        assignment_id: Uuid,
+        pickup_ref: Uuid,
+    ) -> anyhow::Result<bool> {
+        // One statement, so two collections at once cannot overwrite each other.
+        let result = sqlx::query(
+            r#"
+            UPDATE field_ops.courier_assignments
+               SET collected_refs = CASE WHEN $3 = ANY(collected_refs) THEN collected_refs
+                                         ELSE array_append(collected_refs, $3) END
+             WHERE tenant_id = $1
+               AND id        = $2
+               AND status    = 'claimed'
+               AND $3 = ANY(pickup_refs)
+            "#,
+        )
+        .bind(tenant_id)
+        .bind(assignment_id)
+        .bind(pickup_ref)
+        .execute(&self.pool)
+        .await?;
+
+        Ok(result.rows_affected() == 1)
     }
 
     async fn find_offered_for_courier(

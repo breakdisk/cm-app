@@ -71,7 +71,13 @@ pub struct Config {
     pub max_trip_cents: i64,
     #[serde(default = "default_max_tip_cents")]
     pub max_tip_cents: i64,
+
+    /// Where to ask OmniDeliv which pickups a job still expects.
+    #[serde(default = "default_omnideliv_url")]
+    pub omnideliv_url: String,
 }
+
+fn default_omnideliv_url() -> String { "http://omnideliv:8091".to_owned() }
 
 /// ₱20. Below this a paid trip is almost certainly a units error — cents read
 /// as pesos, or an uninitialised field.

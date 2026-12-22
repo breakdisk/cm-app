@@ -304,7 +304,7 @@ mod tests {
     #[async_trait::async_trait]
     impl CourierDispatch for Dispatch {
         async fn offer(&self, _: Uuid, _: Uuid, _: f64, _: f64, _: f64, _: i64, _: i64, _: i64,
-                       _: Option<serde_json::Value>) -> anyhow::Result<Vec<Uuid>> { unreachable!() }
+                       _: Option<serde_json::Value>, _refs: Vec<Uuid>) -> anyhow::Result<Vec<Uuid>> { unreachable!() }
         async fn withdraw(&self, _: Uuid, order_id: Uuid) -> anyhow::Result<u64> {
             if self.fails { anyhow::bail!("field-ops unreachable") }
             self.withdrawn.lock().unwrap().push(order_id);

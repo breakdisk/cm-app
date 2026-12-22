@@ -37,6 +37,7 @@ validator.workspace   = true
 rdkafka.workspace     = true
 tracing.workspace     = true
 async-trait.workspace = true
+reqwest.workspace     = true
 
 [dev-dependencies]
 tokio      = { version = "1", features = ["macros", "rt-multi-thread"] }

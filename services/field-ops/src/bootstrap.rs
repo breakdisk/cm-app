@@ -14,6 +14,7 @@ use crate::infrastructure::db::{
 use crate::infrastructure::messaging::{
     compliance_consumer, CourierEvents, KafkaCourierEvents, NoopCourierEvents,
 };
+use crate::infrastructure::pickup_check::HttpPickupCheck;
 
 pub async fn run() -> anyhow::Result<()> {
     let cfg = Config::load().context("Failed to load field-ops config")?;
@@ -80,6 +81,8 @@ pub async fn run() -> anyhow::Result<()> {
         );
     }
 
+    let pickups = Arc::new(HttpPickupCheck::new(cfg.omnideliv_url.clone(), jwt.clone())?);
+
     let dispatch = Arc::new(DispatchService::new(
         couriers.clone(),
         Arc::new(PgAssignmentRepository::new(pool.clone())),
@@ -96,7 +99,7 @@ pub async fn run() -> anyhow::Result<()> {
             enforce:      cfg.enforce_compliance,
             jurisdiction: cfg.default_jurisdiction.clone(),
         },
-    ));
+    ).with_pickup_check(pickups));
 
     // Compliance verdicts. Spawned, never awaited into the startup path: a
     // broker that will not connect must not stop the service starting, for the

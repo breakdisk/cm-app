@@ -330,7 +330,7 @@ mod tests {
     impl CourierDispatch for Dispatch {
         async fn offer(
             &self, _t: Uuid, _o: Uuid, _la: f64, _ln: f64, _r: f64, _tr: i64, _ti: i64,
-            _c: i64, _card: Option<serde_json::Value>,
+            _c: i64, _card: Option<serde_json::Value>, _refs: Vec<Uuid>
         ) -> anyhow::Result<Vec<Uuid>> {
             unreachable!("never offers")
         }

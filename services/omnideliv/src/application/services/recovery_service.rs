@@ -131,7 +131,9 @@ pub async fn offer_to_couriers(
                    "verticals": [],
                    "temperature": [],
                    "retry": true,
-               })))
+               })),
+               // Only what is left: legs already collected are not asked for again.
+               order.outstanding_pickups())
         .await
 }
 
@@ -688,6 +690,8 @@ mod sweep_tests {
         fail:  bool,
         withdrawn: Mutex<Vec<Uuid>>,
         withdraw_fails: std::sync::atomic::AtomicBool,
+        /// The pickups each re-offer named.
+        refs: std::sync::Mutex<Vec<Vec<Uuid>>>,
         /// What each re-offer told the courier about the job.
         cards: std::sync::Mutex<Vec<Option<serde_json::Value>>>,
     }
@@ -696,7 +700,8 @@ mod sweep_tests {
         #[allow(clippy::too_many_arguments)]
         async fn offer(&self, _t: Uuid, order_id: Uuid, lat: f64, lng: f64, radius_km: f64,
                        _trip: i64, _tip: i64, cod: i64,
-                       card: Option<serde_json::Value>) -> anyhow::Result<Vec<Uuid>> {
+                       card: Option<serde_json::Value>, refs: Vec<Uuid>) -> anyhow::Result<Vec<Uuid>> {
+            self.refs.lock().unwrap().push(refs);
             self.calls.lock().unwrap().push((order_id, lat, lng, radius_km));
             self.cod.lock().unwrap().push(cod);
             self.cards.lock().unwrap().push(card);
@@ -804,7 +809,12 @@ mod sweep_tests {
 
     #[tokio::test]
     async fn a_stuck_order_is_re_offered_at_a_wider_radius() {
-        let o = stuck_order(true);
+        let mut o = stuck_order(true);
+        let leg = || crate::domain::entities::VendorLeg::settle(o.tenant_id, Uuid::new_v4(), 1_000, 1_500);
+        let (waiting, mut collected) = (leg(), leg());
+        collected.status = crate::domain::entities::LegStatus::PickedUp;
+        let stuck_pickups = vec![waiting.vendor_id];
+        o.legs = vec![waiting, collected];
         let id = o.id;
         let (dispatch, telemetry, escalated) = sweep_with(o, false).await;
 
@@ -820,6 +830,8 @@ mod sweep_tests {
                 "the timeline must record that we tried again");
         assert_eq!(dispatch.cod.lock().unwrap()[0], 4_900,
                    "a re-offer must still declare the cash to collect — a courier                     who takes the retry and collects nothing leaves the order unpaid");
+        assert_eq!(dispatch.refs.lock().unwrap()[0], stuck_pickups,
+                   "a re-offer names what is still to be collected");
         assert_eq!(escalated, 0, "a retried order is not an escalation");
     }
 
@@ -1160,7 +1172,7 @@ mod sweep_tests {
         #[async_trait::async_trait]
         impl CourierDispatch for Nobody {
             async fn offer(&self, _: Uuid, _: Uuid, _: f64, _: f64, _: f64, _: i64, _: i64,
-                           _: i64, _: Option<serde_json::Value>) -> anyhow::Result<Vec<Uuid>> {
+                           _: i64, _: Option<serde_json::Value>, _refs: Vec<Uuid>) -> anyhow::Result<Vec<Uuid>> {
                 Ok(vec![])
             }
         }
