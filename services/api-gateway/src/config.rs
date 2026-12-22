@@ -10,6 +10,16 @@ pub struct Config {
     /// LogisticOS routing table is used and behaviour is unchanged.
     #[serde(default)]
     pub gateway: GatewayConfig,
+    #[serde(default)]
+    pub rate_limit: RateLimitSettings,
+}
+
+#[derive(Debug, Deserialize, Clone, Default)]
+pub struct RateLimitSettings {
+    /// `RATE_LIMIT__TRUSTED_SERVER_IPS`: comma-separated addresses of our own
+    /// server-side callers, which are allowed a higher public limit.
+    #[serde(default)]
+    pub trusted_server_ips: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Clone, Default)]
