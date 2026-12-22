@@ -1216,7 +1216,8 @@ mod authorization_tests {
     #[derive(Default)]
     struct Store {
         couriers: Mutex<Vec<Courier>>,
-        courier_saves: Mutex<Vec<Uuid>>,
+        /// Ops suspends the courier while the breadcrumb is being written.
+        suspend_during_fix: std::sync::atomic::AtomicBool,
         offers: Mutex<Vec<CourierAssignment>>,
         fixes: Mutex<Vec<Uuid>>,
         ledgers: Mutex<Vec<CourierLedger>>,
@@ -1224,6 +1225,15 @@ mod authorization_tests {
 
     #[async_trait::async_trait]
     impl CourierRepository for Store {
+        async fn record_position(&self, t: Uuid, id: Uuid, lat: f64, lng: f64) -> anyhow::Result<()> {
+            let mut v = self.couriers.lock().unwrap();
+            if let Some(c) = v.iter_mut().find(|c| c.tenant_id == t && c.id == id) {
+                c.last_lat = Some(lat);
+                c.last_lng = Some(lng);
+                c.last_seen_at = Some(chrono::Utc::now());
+            }
+            Ok(())
+        }
         async fn find_by_id(&self, t: Uuid, id: Uuid) -> anyhow::Result<Option<Courier>> {
             Ok(self.couriers.lock().unwrap().iter().find(|c| c.tenant_id == t && c.id == id).cloned())
         }
@@ -1231,7 +1241,8 @@ mod authorization_tests {
             Ok(self.couriers.lock().unwrap().iter().find(|c| c.tenant_id == t && c.user_id == u).cloned())
         }
         async fn save(&self, c: &Courier) -> anyhow::Result<()> {
-            self.courier_saves.lock().unwrap().push(c.id);
+            let mut v = self.couriers.lock().unwrap();
+            if let Some(slot) = v.iter_mut().find(|x| x.id == c.id) { *slot = c.clone(); }
             Ok(())
         }
         async fn list_for_tenant(&self, _: Uuid, _: i64, _: i64) -> anyhow::Result<Vec<Courier>> {
@@ -1268,6 +1279,9 @@ mod authorization_tests {
     impl LocationRepository for Store {
         async fn record(&self, l: &CourierLocation) -> anyhow::Result<()> {
             self.fixes.lock().unwrap().push(l.courier_id);
+            if self.suspend_during_fix.load(std::sync::atomic::Ordering::SeqCst) {
+                for c in self.couriers.lock().unwrap().iter_mut() { c.is_active = false; }
+            }
             Ok(())
         }
         async fn latest(&self, _: Uuid, _: Uuid) -> anyhow::Result<Option<CourierLocation>> { Ok(None) }
@@ -1339,6 +1353,10 @@ mod authorization_tests {
             "lat": 14.5, "lng": 121.0, "trip_cents": 3_500,
         }))
         .expect("offer request"))
+    }
+
+    fn stored(store: &Store, id: Uuid) -> Courier {
+        store.couriers.lock().unwrap().iter().find(|c| c.id == id).cloned().expect("courier")
     }
 
     // ── Offering a job ───────────────────────────────────────────────────
@@ -1454,7 +1472,22 @@ mod authorization_tests {
 
         assert_eq!(res, Ok(StatusCode::ACCEPTED));
         assert_eq!(*store.fixes.lock().unwrap(), vec![me.id]);
-        assert_eq!(*store.courier_saves.lock().unwrap(), vec![me.id]);
+        assert_eq!(stored(&store, me.id).last_lat, Some(14.5));
+        assert_eq!(stored(&store, me.id).last_lng, Some(121.0));
+        assert!(stored(&store, me.id).last_seen_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_suspension_made_while_a_fix_is_written_survives_it() {
+        let store = Arc::new(Store::default());
+        let me = add_courier(&store);
+        store.suspend_during_fix.store(true, std::sync::atomic::Ordering::SeqCst);
+
+        let res = post_position(&store, me.user_id, me.id).await;
+
+        assert_eq!(res, Ok(StatusCode::ACCEPTED));
+        assert!(!stored(&store, me.id).is_active);
+        assert_eq!(stored(&store, me.id).last_lat, Some(14.5));
     }
 
     #[tokio::test]
@@ -1467,7 +1500,7 @@ mod authorization_tests {
 
         assert_eq!(res, Err(StatusCode::NOT_FOUND));
         assert!(store.fixes.lock().unwrap().is_empty());
-        assert!(store.courier_saves.lock().unwrap().is_empty());
+        assert_eq!(stored(&store, other.id).last_lat, None);
     }
 
     #[tokio::test]

@@ -1113,7 +1113,7 @@ impl DispatchService {
         // A position steers dispatch and customer tracking, so only its own
         // courier may write it. `false` covers "not a courier" and "not you"
         // alike, so the answer does not reveal which ids exist.
-        let Some(mut courier) = self
+        let Some(courier) = self
             .couriers
             .find_by_user(tenant_id, user_id)
             .await?
@@ -1132,8 +1132,7 @@ impl DispatchService {
         // because only the GiST index there can serve ST_DWithin. These columns
         // exist so a courier list renders without touching the time-series
         // table, and nothing dispatch-critical may depend on them.
-        courier.record_position(lat, lng);
-        self.couriers.save(&courier).await?;
+        self.couriers.record_position(tenant_id, courier.id, lat, lng).await?;
         Ok(true)
     }
 
@@ -1284,6 +1283,8 @@ mod claim_authorization {
 
     #[async_trait::async_trait]
     impl CourierRepository for Couriers {
+        async fn record_position(&self, _: Uuid, _: Uuid, _: f64, _: f64)
+            -> anyhow::Result<()> { Ok(()) }
 
         /// No compliance state in this fake. `false` is the honest answer —
         /// "no row matched" — and matches what the real repository returns for
@@ -1478,6 +1479,8 @@ mod payout_rules {
     struct NoCouriers;
     #[async_trait::async_trait]
     impl CourierRepository for NoCouriers {
+        async fn record_position(&self, _: Uuid, _: Uuid, _: f64, _: f64)
+            -> anyhow::Result<()> { Ok(()) }
 
         /// No compliance state in this fake. `false` is the honest answer —
         /// "no row matched" — and matches what the real repository returns for
@@ -1649,6 +1652,8 @@ mod position_lookup {
     struct TwoCouriers { by_user: Vec<(Uuid, Courier)> }
     #[async_trait::async_trait]
     impl CourierRepository for TwoCouriers {
+        async fn record_position(&self, _: Uuid, _: Uuid, _: f64, _: f64)
+            -> anyhow::Result<()> { Ok(()) }
 
         /// No compliance state in this fake. `false` is the honest answer —
         /// "no row matched" — and matches what the real repository returns for
@@ -1754,6 +1759,8 @@ mod position_lookup {
     struct NoCouriers;
     #[async_trait::async_trait]
     impl CourierRepository for NoCouriers {
+        async fn record_position(&self, _: Uuid, _: Uuid, _: f64, _: f64)
+            -> anyhow::Result<()> { Ok(()) }
 
         /// No compliance state in this fake. `false` is the honest answer —
         /// "no row matched" — and matches what the real repository returns for
@@ -1907,6 +1914,8 @@ mod milestone_authorization {
 
     #[async_trait::async_trait]
     impl CourierRepository for Couriers {
+        async fn record_position(&self, _: Uuid, _: Uuid, _: f64, _: f64)
+            -> anyhow::Result<()> { Ok(()) }
 
         /// No compliance state in this fake. `false` is the honest answer —
         /// "no row matched" — and matches what the real repository returns for
@@ -2575,6 +2584,8 @@ mod credit_idempotency {
 
     #[async_trait::async_trait]
     impl CourierRepository for Couriers {
+        async fn record_position(&self, _: Uuid, _: Uuid, _: f64, _: f64)
+            -> anyhow::Result<()> { Ok(()) }
 
         /// No compliance state in this fake. `false` is the honest answer —
         /// "no row matched" — and matches what the real repository returns for
@@ -2755,6 +2766,8 @@ mod registration_compliance {
 
     #[async_trait::async_trait]
     impl CourierRepository for Couriers {
+        async fn record_position(&self, _: Uuid, _: Uuid, _: f64, _: f64)
+            -> anyhow::Result<()> { Ok(()) }
         async fn find_by_id(&self, _: Uuid, id: Uuid) -> anyhow::Result<Option<Courier>> {
             Ok(self.0.lock().unwrap().iter().find(|c| c.id == id).cloned())
         }
@@ -2972,6 +2985,8 @@ mod availability {
 
     #[async_trait::async_trait]
     impl CourierRepository for Couriers {
+        async fn record_position(&self, _: Uuid, _: Uuid, _: f64, _: f64)
+            -> anyhow::Result<()> { Ok(()) }
 
         /// No compliance state in this fake. `false` is the honest answer —
         /// "no row matched" — and matches what the real repository returns for
@@ -3289,6 +3304,8 @@ mod losing_offers {
 
     #[async_trait::async_trait]
     impl CourierRepository for Couriers {
+        async fn record_position(&self, _: Uuid, _: Uuid, _: f64, _: f64)
+            -> anyhow::Result<()> { Ok(()) }
 
         /// No compliance state in this fake. `false` is the honest answer —
         /// "no row matched" — and matches what the real repository returns for
@@ -3586,6 +3603,8 @@ mod courier_admin {
 
     #[async_trait::async_trait]
     impl CourierRepository for Couriers {
+        async fn record_position(&self, _: Uuid, _: Uuid, _: f64, _: f64)
+            -> anyhow::Result<()> { Ok(()) }
 
         /// No compliance state in this fake. `false` is the honest answer —
         /// "no row matched" — and matches what the real repository returns for
