@@ -65,6 +65,7 @@ Reservation locks the queue row if there is one and sets it to `partner_fulfilme
 
 - A batch is at most 24 jobs, all `at_store` or `failed` and back in the store's custody, all belonging to `claims.pid`.
 - The rider must belong to the store and have no active assignment.
+- The store must be `active` or `paused`. A paused store gets no new parcels but finishes the ones it holds. A `suspended` or `offboarded` store cannot send out a batch (`store_not_active`); riders already out finish. Known gap: the hub has no recall for parcels a suspended store still holds.
 - Delivery leg only. `payout_cents = 0` explicitly: NULL means something else.
 
 ## Custody (hub-ops)
