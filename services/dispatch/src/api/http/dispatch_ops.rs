@@ -225,7 +225,8 @@ pub async fn cancel_queue_dispatch(
     AuthClaims(claims): AuthClaims,
     Path(shipment_id): Path<Uuid>,
     State(state): State<Arc<AppState>>,
-) -> Result<Json<serde_json::Value>, AppError> {
+) -> Result<axum::response::Response, AppError> {
+    use axum::response::IntoResponse;
     require_permission!(claims, logisticos_auth::rbac::permissions::DISPATCH_ASSIGN);
 
     let cancelled = state.queue_repo
@@ -234,6 +235,16 @@ pub async fn cancel_queue_dispatch(
         .map_err(AppError::Internal)?;
 
     if !cancelled {
+        let row = state.queue_repo.find_by_shipment(shipment_id).await.map_err(AppError::Internal)?;
+        if row.is_some_and(|r| r.tenant_id == claims.tenant_id && r.marketplace_booking_id.is_some()) {
+            return Ok((
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({ "error": {
+                    "code": "MARKETPLACE_BOOKING",
+                    "message": "This shipment is managed by a truck booking and cannot be returned to the dispatch queue here",
+                } })),
+            ).into_response());
+        }
         return Err(AppError::NotFound {
             resource: "Dispatched shipment",
             id: shipment_id.to_string(),
@@ -252,7 +263,7 @@ pub async fn cancel_queue_dispatch(
             "status":      "pending",
             "message":     "Dispatch cancelled — shipment returned to queue"
         }
-    })))
+    })).into_response())
 }
 
 /// Admin: POST /v1/drivers/:id/cancel-assignment

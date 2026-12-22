@@ -802,38 +802,132 @@ pub struct CarrierStatusChanged {
     pub reason:      String,
 }
 
+/// The part of driver-ops' `TaskCompleted` (published on
+/// `logisticos.driver.pickup.completed` and `logisticos.driver.delivery.completed`)
+/// that other services read. Lenient on purpose: driver-ops owns the full shape
+/// and this reader ignores the customer fields it has no use for.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskCompleted {
+    pub task_id:      Uuid,
+    pub driver_id:    Uuid,
+    pub shipment_id:  Uuid,
+    pub tenant_id:    Uuid,
+    /// Set on delivery tasks.
+    #[serde(default)]
+    pub pod_id:       Option<Uuid>,
+    /// Set on pickup tasks.
+    #[serde(default)]
+    pub pop_id:       Option<Uuid>,
+    pub completed_at: DateTime<Utc>,
+}
+
 // ── Marketplace events ────────────────────────────────────────────────────────
+
+/// Identity and contact data shared by every marketplace booking event.
+/// Flattened into each event payload so consumers read one flat object.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MarketplaceBookingRef {
+    pub booking_id:     Uuid,
+    pub listing_id:     Uuid,
+    pub carrier_id:     Uuid,
+    pub tenant_id:      Uuid,
+    pub shipment_id:    Uuid,
+    pub awb:            String,
+    pub pickup_label:   String,
+    pub dropoff_label:  String,
+    #[serde(default)]
+    pub merchant_user_id: Option<Uuid>,
+    #[serde(default)]
+    pub merchant_email:   Option<String>,
+    #[serde(default)]
+    pub carrier_email:    Option<String>,
+}
+
+/// Emitted when a merchant places a marketplace booking.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MarketplaceBookingRequested {
+    #[serde(flatten)]
+    pub booking:            MarketplaceBookingRef,
+    pub quoted_price_cents: i64,
+    pub pickup_at:          String,
+    pub requested_at:       String,
+}
 
 /// Emitted by carrier service when a carrier accepts a marketplace booking.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MarketplaceBookingAccepted {
-    pub booking_id:  Uuid,
-    pub listing_id:  Uuid,
-    pub carrier_id:  Uuid,
-    pub tenant_id:   Uuid,
+    #[serde(flatten)]
+    pub booking:     MarketplaceBookingRef,
+    #[serde(default)]
+    pub driver_id:   Option<Uuid>,
     pub accepted_at: String,
 }
 
 /// Emitted by carrier service when a carrier rejects a marketplace booking.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MarketplaceBookingRejected {
-    pub booking_id:   Uuid,
-    pub listing_id:   Uuid,
-    pub carrier_id:   Uuid,
-    pub tenant_id:    Uuid,
-    pub rejected_at:  String,
+    #[serde(flatten)]
+    pub booking:     MarketplaceBookingRef,
+    pub rejected_at: String,
 }
 
 /// Emitted by carrier service when a carrier confirms a cargo pickup.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MarketplacePickupRecorded {
-    pub booking_id:    Uuid,
-    pub listing_id:    Uuid,
-    pub carrier_id:    Uuid,
-    pub tenant_id:     Uuid,
-    pub picked_up_by:  Option<String>,
-    pub pickup_notes:  Option<String>,
-    pub picked_up_at:  String,
+    #[serde(flatten)]
+    pub booking:      MarketplaceBookingRef,
+    /// "driver_app" | "portal"
+    pub source:       String,
+    pub picked_up_by: Option<String>,
+    pub pickup_notes: Option<String>,
+    pub picked_up_at: String,
+}
+
+/// Emitted when a booked delivery is completed.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MarketplaceBookingDelivered {
+    #[serde(flatten)]
+    pub booking:      MarketplaceBookingRef,
+    /// "driver_app" | "portal"
+    pub source:       String,
+    pub delivered_at: String,
+    #[serde(default)]
+    pub pod_id:       Option<Uuid>,
+    /// True when an admin resolved a dispute as delivered (the delivery was
+    /// already disputed, so consumers must not invite another dispute).
+    #[serde(default)]
+    pub via_dispute_resolution: bool,
+}
+
+/// Emitted when a booking is cancelled.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MarketplaceBookingCancelled {
+    #[serde(flatten)]
+    pub booking:      MarketplaceBookingRef,
+    /// "merchant" | "expired" | "payment_failed" | "hold_refused"
+    pub reason:       String,
+    pub cancelled_at: String,
+}
+
+/// Emitted when a merchant disputes a delivered booking.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MarketplaceBookingDisputed {
+    #[serde(flatten)]
+    pub booking:     MarketplaceBookingRef,
+    pub reason:      String,
+    pub disputed_at: String,
+}
+
+/// Emitted when an admin resolves a disputed booking.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MarketplaceBookingDisputeResolved {
+    #[serde(flatten)]
+    pub booking:          MarketplaceBookingRef,
+    /// "delivered" | "cancelled"
+    pub outcome:          String,
+    pub refund_due:       bool,
+    pub resolution_notes: String,
+    pub resolved_at:      String,
 }
 
 /// Emitted by carrier service when an inbound 3PL tracking webhook is received
@@ -1188,5 +1282,44 @@ mod delivery_feedback_submitted_tests {
         assert_eq!(back.tenant_id, tenant);
         assert_eq!(back.data.driver_id, p.driver_id);
         assert_eq!(back.data.rating, 5);
+    }
+}
+
+#[cfg(test)]
+mod marketplace_event_tests {
+    use super::*;
+
+    fn booking_ref() -> MarketplaceBookingRef {
+        MarketplaceBookingRef {
+            booking_id: Uuid::new_v4(), listing_id: Uuid::new_v4(), carrier_id: Uuid::new_v4(),
+            tenant_id: Uuid::new_v4(), shipment_id: Uuid::new_v4(), awb: "A".into(),
+            pickup_label: "P".into(), dropoff_label: "D".into(),
+            merchant_user_id: None, merchant_email: Some("m@example.com".into()), carrier_email: None,
+        }
+    }
+
+    #[test]
+    fn marketplace_ref_is_flattened_into_the_event() {
+        let ev = MarketplaceBookingDelivered {
+            booking: booking_ref(), source: "portal".into(),
+            delivered_at: "t".into(), pod_id: None, via_dispute_resolution: false,
+        };
+        let v = serde_json::to_value(&ev).expect("serializes");
+        assert_eq!(v["merchant_email"], "m@example.com");
+        assert!(v.get("shipment_id").is_some());
+        assert_eq!(v["source"], "portal");
+        assert!(v.get("booking").is_none());
+    }
+
+    #[test]
+    fn old_accepted_payload_without_new_fields_still_parses() {
+        let id = Uuid::new_v4();
+        let json = format!(
+            r#"{{"booking_id":"{id}","listing_id":"{id}","carrier_id":"{id}","tenant_id":"{id}","shipment_id":"{id}","awb":"A","pickup_label":"P","dropoff_label":"D","accepted_at":"t"}}"#
+        );
+        let ev: MarketplaceBookingAccepted = serde_json::from_str(&json).expect("parses");
+        assert_eq!(ev.driver_id, None);
+        assert_eq!(ev.booking.merchant_email, None);
+        assert_eq!(ev.booking.carrier_email, None);
     }
 }

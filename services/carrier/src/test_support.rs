@@ -10,9 +10,9 @@ use logisticos_events::producer::KafkaProducer;
 use logisticos_types::TenantId;
 use uuid::Uuid;
 
-use crate::application::services::{CarrierService, MarketplaceService};
+use crate::application::services::{CarrierService, MarketplaceService, ShipmentDirectory, ShipmentOwner};
 use crate::domain::entities::{
-    Carrier, CarrierId, MarketplaceBooking, SlaRecord, VehicleListing, ZoneSlaRow,
+    BookingStatus, Carrier, CarrierId, MarketplaceBooking, SlaRecord, VehicleListing, ZoneSlaRow,
 };
 use crate::domain::repositories::{
     BreachReasonRow, CarrierRepository, MarketplaceRepository, SlaRecordRepository,
@@ -31,12 +31,141 @@ impl CarrierRepository for Carriers {
         Ok(self.0.lock().unwrap().iter().find(|c| c.id == *id).cloned())
     }
     async fn find_by_code(&self, _t: &TenantId, _c: &str) -> anyhow::Result<Option<Carrier>> { Ok(None) }
-    async fn find_by_contact_email(&self, _t: &TenantId, _e: &str) -> anyhow::Result<Option<Carrier>> { Ok(None) }
+    async fn find_by_contact_email(&self, t: &TenantId, e: &str) -> anyhow::Result<Option<Carrier>> {
+        Ok(self.0.lock().unwrap().iter().find(|c| c.tenant_id == *t && c.contact_email == e).cloned())
+    }
     async fn list(&self, _t: &TenantId, _l: i64, _o: i64) -> anyhow::Result<Vec<Carrier>> { Ok(vec![]) }
     async fn list_active(&self, _t: &TenantId) -> anyhow::Result<Vec<Carrier>> { Ok(vec![]) }
     async fn save(&self, c: &Carrier) -> anyhow::Result<()> {
         self.0.lock().unwrap().push(c.clone());
         Ok(())
+    }
+}
+
+/// `(tenant, shipment, booking, carrier, driver)`.
+pub type DispatchCall = (Uuid, Uuid, Uuid, Uuid, Uuid);
+
+/// Records every call and answers from a script; permissive by default.
+#[derive(Default)]
+pub struct FakeDispatch {
+    pub holds:        Mutex<Vec<(Uuid, Uuid, Uuid)>>,
+    pub releases:     Mutex<Vec<(Uuid, Uuid, Uuid)>>,
+    /// `release_ended_booking` calls, and `Some(code)` to refuse them.
+    pub ended_releases: Mutex<Vec<(Uuid, Uuid, Uuid)>>,
+    pub refuse_ended:   Mutex<Option<String>>,
+    /// `Some(code)` -> `place_hold` is refused with that code.
+    pub refuse_hold:  Mutex<Option<String>>,
+    pub hold_down:    std::sync::atomic::AtomicBool,
+    /// Fail this many `release_hold` calls (as unavailable), then succeed.
+    pub release_fail_first: std::sync::atomic::AtomicUsize,
+    /// `(tenant, shipment, booking, carrier, driver)` of every validate / assign call.
+    pub validates:    Mutex<Vec<DispatchCall>>,
+    pub assigns:      Mutex<Vec<DispatchCall>>,
+    /// `Some(code)` -> validate / assign is refused with that code.
+    pub refuse_validate: Mutex<Option<String>>,
+    pub refuse_assign:   Mutex<Option<String>>,
+    pub validate_down:   std::sync::atomic::AtomicBool,
+    pub assign_down:     std::sync::atomic::AtomicBool,
+    /// `Some(d)` -> assign answers that the assignment is on driver `d`
+    /// (dispatch's idempotent repeat for a booking it already assigned).
+    pub assign_reports_driver: Mutex<Option<Uuid>>,
+}
+
+#[async_trait]
+impl crate::application::services::MarketplaceDispatch for FakeDispatch {
+    async fn place_hold(&self, t: Uuid, s: Uuid, b: Uuid) -> Result<(), crate::application::services::DispatchCallError> {
+        use crate::application::services::DispatchCallError as E;
+        if self.hold_down.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(E::Unavailable(anyhow::anyhow!("dispatch down")));
+        }
+        if let Some(code) = self.refuse_hold.lock().unwrap().clone() { return Err(E::Refused(code)); }
+        self.holds.lock().unwrap().push((t, s, b));
+        Ok(())
+    }
+    async fn release_hold(&self, t: Uuid, s: Uuid, b: Uuid) -> Result<(), crate::application::services::DispatchCallError> {
+        use std::sync::atomic::Ordering::SeqCst;
+        let left = self.release_fail_first.load(SeqCst);
+        if left > 0 {
+            self.release_fail_first.store(left - 1, SeqCst);
+            return Err(crate::application::services::DispatchCallError::Unavailable(anyhow::anyhow!("dispatch down")));
+        }
+        self.releases.lock().unwrap().push((t, s, b));
+        Ok(())
+    }
+    async fn release_ended_booking(&self, t: Uuid, s: Uuid, b: Uuid) -> Result<(), crate::application::services::DispatchCallError> {
+        use std::sync::atomic::Ordering::SeqCst;
+        use crate::application::services::DispatchCallError as E;
+        let left = self.release_fail_first.load(SeqCst);
+        if left > 0 {
+            self.release_fail_first.store(left - 1, SeqCst);
+            return Err(E::Unavailable(anyhow::anyhow!("dispatch down")));
+        }
+        if let Some(code) = self.refuse_ended.lock().unwrap().clone() { return Err(E::Refused(code)); }
+        self.ended_releases.lock().unwrap().push((t, s, b));
+        Ok(())
+    }
+    async fn validate_driver(&self, t: Uuid, s: Uuid, b: Uuid, c: Uuid, d: Uuid) -> Result<(), crate::application::services::DispatchCallError> {
+        use crate::application::services::DispatchCallError as E;
+        self.validates.lock().unwrap().push((t, s, b, c, d));
+        if self.validate_down.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(E::Unavailable(anyhow::anyhow!("dispatch down")));
+        }
+        if let Some(code) = self.refuse_validate.lock().unwrap().clone() { return Err(E::Refused(code)); }
+        Ok(())
+    }
+    async fn assign_driver(&self, t: Uuid, s: Uuid, b: Uuid, c: Uuid, d: Uuid) -> Result<crate::application::services::AssignedDispatch, crate::application::services::DispatchCallError> {
+        use crate::application::services::DispatchCallError as E;
+        self.assigns.lock().unwrap().push((t, s, b, c, d));
+        if self.assign_down.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(E::Unavailable(anyhow::anyhow!("dispatch down")));
+        }
+        if let Some(code) = self.refuse_assign.lock().unwrap().clone() { return Err(E::Refused(code)); }
+        let driver_id = self.assign_reports_driver.lock().unwrap().unwrap_or(d);
+        Ok(crate::application::services::AssignedDispatch { assignment_id: Uuid::new_v4(), driver_id })
+    }
+}
+
+tokio::task_local! {
+    /// `(tenant, user)` of the booking being placed, for `OwnedByBooker`.
+    pub static BOOKER: (Uuid, Uuid);
+}
+
+/// The tracking number `OwnedByBooker` shipments carry.
+pub const SHIPMENT_AWB: &str = "CM-PH1-0000001X";
+
+#[derive(Default, Clone)]
+pub enum DirectoryAnswer {
+    /// The shipment belongs to whoever is booking it (`BOOKER`); outside a
+    /// `BOOKER` scope there is no such shipment.
+    #[default]
+    OwnedByBooker,
+    Owned(ShipmentOwner),
+    Missing,
+    Down,
+}
+
+#[derive(Default)]
+pub struct FakeDirectory(pub Mutex<DirectoryAnswer>);
+
+impl FakeDirectory {
+    pub fn answering(a: DirectoryAnswer) -> Arc<Self> {
+        Arc::new(Self(Mutex::new(a)))
+    }
+}
+
+#[async_trait]
+impl ShipmentDirectory for FakeDirectory {
+    async fn owner(&self, _shipment_id: Uuid) -> anyhow::Result<Option<ShipmentOwner>> {
+        match self.0.lock().unwrap().clone() {
+            DirectoryAnswer::OwnedByBooker => Ok(BOOKER
+                .try_with(|&(tenant_id, merchant_id)| ShipmentOwner {
+                    tenant_id, merchant_id, awb: SHIPMENT_AWB.into(),
+                })
+                .ok()),
+            DirectoryAnswer::Owned(o) => Ok(Some(o)),
+            DirectoryAnswer::Missing => Ok(None),
+            DirectoryAnswer::Down => anyhow::bail!("order-intake down"),
+        }
     }
 }
 
@@ -72,7 +201,9 @@ impl MarketplaceRepository for Market {
         self.listings.lock().unwrap().push(l.clone());
         Ok(())
     }
-    async fn find_listing_by_id(&self, _id: Uuid) -> anyhow::Result<Option<VehicleListing>> { Ok(None) }
+    async fn find_listing_by_id(&self, id: Uuid) -> anyhow::Result<Option<VehicleListing>> {
+        Ok(self.listings.lock().unwrap().iter().find(|l| l.id == id).cloned())
+    }
     async fn list_listings_by_carrier(&self, _c: Uuid, _l: i64, _o: i64) -> anyhow::Result<Vec<VehicleListing>> { Ok(vec![]) }
     async fn list_listings_by_tenant(&self, t: Uuid, l: i64, o: i64) -> anyhow::Result<Vec<VehicleListing>> {
         let all = self.listings.lock().unwrap().iter().filter(|x| x.tenant_id == t).cloned().collect();
@@ -93,8 +224,123 @@ impl MarketplaceRepository for Market {
     }
     async fn save_booking_payment_reference(&self, _b: &MarketplaceBooking) -> anyhow::Result<()> { Ok(()) }
     async fn list_bookings_by_booker(&self, _t: Uuid, _u: Uuid, _l: i64, _o: i64) -> anyhow::Result<Vec<MarketplaceBooking>> { Ok(vec![]) }
-    async fn list_pending_bookings(&self, _l: i64) -> anyhow::Result<Vec<MarketplaceBooking>> { Ok(vec![]) }
-    async fn find_booking_by_id(&self, _id: Uuid) -> anyhow::Result<Option<MarketplaceBooking>> { Ok(None) }
+    async fn list_pending_bookings(&self, l: i64) -> anyhow::Result<Vec<MarketplaceBooking>> {
+        Ok(page(self.bookings.lock().unwrap().iter()
+            .filter(|b| b.status == BookingStatus::Pending).cloned().collect(), l, 0))
+    }
+    async fn find_booking_by_id(&self, id: Uuid) -> anyhow::Result<Option<MarketplaceBooking>> {
+        Ok(self.bookings.lock().unwrap().iter().find(|b| b.id == id).cloned())
+    }
+    async fn find_booking_for_driver_event(&self, shipment_id: Uuid) -> anyhow::Result<Option<MarketplaceBooking>> {
+        Ok(self.bookings.lock().unwrap().iter()
+            .filter(|b| b.shipment_id == shipment_id && b.driver_id.is_some() && matches!(
+                b.status,
+                BookingStatus::Accepted | BookingStatus::InTransit | BookingStatus::Disputed
+                    | BookingStatus::Delivered | BookingStatus::Cancelled))
+            .max_by_key(|b| b.created_at).cloned())
+    }
+    async fn list_bookings_awaiting_dispatch(&self, limit: i64) -> anyhow::Result<Vec<MarketplaceBooking>> {
+        Ok(page(self.bookings.lock().unwrap().iter()
+            .filter(|b| b.status == BookingStatus::Accepted && b.driver_id.is_some()
+                && b.dispatched_at.is_none()
+                && b.dispatch_error.as_deref().is_none_or(|e| e == "DISPATCH_UNAVAILABLE"))
+            .cloned().collect(), limit, 0))
+    }
+    async fn mark_hold_released(&self, t: Uuid, id: Uuid, at: chrono::DateTime<Utc>) -> anyhow::Result<bool> {
+        let mut all = self.bookings.lock().unwrap();
+        match all.iter_mut().find(|b| b.id == id && b.tenant_id == t && b.hold_released_at.is_none()) {
+            Some(b) => { b.hold_released_at = Some(at); Ok(true) }
+            None => Ok(false),
+        }
+    }
+    async fn record_dispatch_outcome(
+        &self, t: Uuid, id: Uuid, expected: Uuid, actual: Uuid,
+        assignment: Option<Uuid>, at: Option<chrono::DateTime<Utc>>, err: Option<String>,
+    ) -> anyhow::Result<bool> {
+        let mut all = self.bookings.lock().unwrap();
+        match all.iter_mut().find(|b| b.id == id && b.tenant_id == t
+            && b.driver_id == Some(expected) && b.dispatched_at.is_none())
+        {
+            Some(b) => {
+                b.driver_id = Some(actual);
+                if assignment.is_some() { b.dispatch_assignment_id = assignment; }
+                if at.is_some() { b.dispatched_at = at; }
+                b.dispatch_error = err;
+                b.updated_at = Utc::now();
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+    async fn set_booking_driver(&self, t: Uuid, id: Uuid, driver: Option<Uuid>) -> anyhow::Result<bool> {
+        let mut all = self.bookings.lock().unwrap();
+        match all.iter_mut().find(|b| b.id == id && b.tenant_id == t
+            && b.status == BookingStatus::Accepted && b.dispatched_at.is_none())
+        {
+            Some(b) => { b.driver_id = driver; b.dispatch_error = None; b.updated_at = Utc::now(); Ok(true) }
+            None => Ok(false),
+        }
+    }
+    async fn transition_lifecycle(&self, b: &MarketplaceBooking, expected: &BookingStatus) -> anyhow::Result<bool> {
+        let mut all = self.bookings.lock().unwrap();
+        match all.iter_mut().find(|x| x.id == b.id && x.tenant_id == b.tenant_id && x.status == *expected) {
+            Some(e) => {
+                e.status = b.status.clone();
+                if b.picked_up_at.is_some() { e.picked_up_at = b.picked_up_at; }
+                if b.picked_up_by.is_some() { e.picked_up_by = b.picked_up_by.clone(); }
+                if b.pickup_notes.is_some() { e.pickup_notes = b.pickup_notes.clone(); }
+                if b.delivered_at.is_some() { e.delivered_at = b.delivered_at; }
+                if b.delivered_by.is_some() { e.delivered_by = b.delivered_by.clone(); }
+                if b.delivery_notes.is_some() { e.delivery_notes = b.delivery_notes.clone(); }
+                if b.pop_id.is_some() { e.pop_id = b.pop_id; }
+                if b.pod_id.is_some() { e.pod_id = b.pod_id; }
+                e.updated_at = b.updated_at;
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+    async fn transition_dispute(&self, b: &MarketplaceBooking, expected: &BookingStatus) -> anyhow::Result<bool> {
+        let mut all = self.bookings.lock().unwrap();
+        match all.iter_mut().find(|x| x.id == b.id && x.tenant_id == b.tenant_id && x.status == *expected) {
+            Some(e) => {
+                e.status = b.status.clone();
+                e.dispute_reason = b.dispute_reason.clone();
+                e.disputed_at = b.disputed_at;
+                e.disputed_by = b.disputed_by;
+                e.dispute_outcome = b.dispute_outcome;
+                e.dispute_resolution_notes = b.dispute_resolution_notes.clone();
+                e.dispute_resolved_at = b.dispute_resolved_at;
+                e.dispute_resolved_by = b.dispute_resolved_by;
+                if e.delivered_at.is_none() { e.delivered_at = b.delivered_at; }
+                e.updated_at = b.updated_at;
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+    async fn fill_late_evidence(
+        &self, t: Uuid, id: Uuid, pop: Option<Uuid>, pod: Option<Uuid>, at: Option<chrono::DateTime<Utc>>,
+    ) -> anyhow::Result<bool> {
+        let mut all = self.bookings.lock().unwrap();
+        match all.iter_mut().find(|b| b.id == id && b.tenant_id == t) {
+            Some(b) => {
+                if b.pop_id.is_none() { b.pop_id = pop; }
+                if b.pod_id.is_none() { b.pod_id = pod; }
+                if b.delivered_at.is_none() { b.delivered_at = at; }
+                b.updated_at = Utc::now();
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+    async fn list_bookings_awaiting_hold_release(&self, limit: i64) -> anyhow::Result<Vec<MarketplaceBooking>> {
+        Ok(page(self.bookings.lock().unwrap().iter()
+            .filter(|b| matches!(b.status, BookingStatus::Rejected | BookingStatus::Cancelled)
+                && b.hold_placed_at.is_some() && b.hold_released_at.is_none()
+                && b.dispute_outcome.is_none())
+            .cloned().collect(), limit, 0))
+    }
     async fn list_bookings_by_carrier(&self, _c: Uuid, _l: i64, _o: i64) -> anyhow::Result<Vec<MarketplaceBooking>> { Ok(vec![]) }
     async fn list_bookings_by_tenant(&self, t: Uuid, l: i64, o: i64) -> anyhow::Result<Vec<MarketplaceBooking>> {
         let all = self.bookings.lock().unwrap().iter()
@@ -106,7 +352,11 @@ impl MarketplaceRepository for Market {
             .filter(|x| x.tenant_id == t && x.is_offered_to_carrier()).count();
         Ok(i64::try_from(n).unwrap_or(i64::MAX))
     }
-    async fn save_booking(&self, _b: &MarketplaceBooking) -> anyhow::Result<()> { Ok(()) }
+    async fn save_booking(&self, b: &MarketplaceBooking) -> anyhow::Result<()> {
+        let mut all = self.bookings.lock().unwrap();
+        if let Some(e) = all.iter_mut().find(|x| x.id == b.id) { *e = b.clone(); }
+        Ok(())
+    }
     async fn transition_booking(
         &self,
         b: &MarketplaceBooking,
@@ -180,7 +430,11 @@ pub fn app_state(
             Arc::new(CarrierPublisher::new(kafka.clone())),
             Arc::new(ExternalCarrierClient::new(None)),
         )),
-        marketplace_svc:  Arc::new(MarketplaceService::new(market, kafka)),
+        marketplace_svc:  Arc::new(
+            MarketplaceService::new(market, kafka)
+                .with_dispatch(Arc::new(FakeDispatch::default()))
+                .with_shipments(Arc::new(FakeDirectory::default())),
+        ),
         jwt:              Arc::new(JwtService::new(secret, 300, 600)),
         adapter_registry: Arc::new(adapters),
         storage:          None,

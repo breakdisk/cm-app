@@ -28,8 +28,10 @@ services/analytics/src/api/http/mod.rs::sla_trend: denied  # tenant-wide SLA tre
 services/carrier/src/api/http/mod.rs::accept_booking: scoped  # acts only on the caller's own carrier's bookings
 services/carrier/src/api/http/mod.rs::activate_carrier: scoped  # tenant authority only (CarrierAuthority::allows_lifecycle); a partner cannot self-activate
 services/carrier/src/api/http/mod.rs::breach_reasons: scoped  # load_readable_carrier: own carrier only
+services/carrier/src/api/http/mod.rs::change_booking_driver: scoped  # load_owned_booking: the caller's own carrier's bookings only
 services/carrier/src/api/http/mod.rs::create_listing: scoped  # listing is created under the caller's own carrier
 services/carrier/src/api/http/mod.rs::delete_listing: scoped  # only the caller's own carrier's listings
+services/carrier/src/api/http/mod.rs::deliver_booking: scoped  # load_owned_booking: the caller's own carrier's bookings only
 services/carrier/src/api/http/mod.rs::generate_api_key: scoped  # CarrierAuthority: own carrier only, tenant-wide only for operators
 services/carrier/src/api/http/mod.rs::get_carrier: scoped  # load_readable_carrier: own carrier only
 services/carrier/src/api/http/mod.rs::get_my_carrier: scoped  # resolves the caller's own carrier by contact email

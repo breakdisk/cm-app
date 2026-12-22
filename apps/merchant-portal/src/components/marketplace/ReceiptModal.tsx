@@ -123,6 +123,25 @@ export function ReceiptModal({ open, onClose, booking }: Props) {
                   </Row>
                 )}
 
+                {booking.delivered_at && (
+                  <Row label="Delivered">{fmtDateTime(booking.delivered_at)}</Row>
+                )}
+                {booking.dispute_reason && (
+                  <>
+                    <div className="h-px bg-glass-border print:bg-gray-300" />
+                    <Row label="Dispute">{booking.dispute_reason}</Row>
+                    {booking.disputed_at && <Row label="Disputed">{fmtDateTime(booking.disputed_at)}</Row>}
+                    <Row label="Outcome">
+                      {booking.dispute_outcome
+                        ? `Settled as ${booking.dispute_outcome}${booking.dispute_resolved_at ? ` · ${fmtDateTime(booking.dispute_resolved_at)}` : ""}`
+                        : "Under review"}
+                    </Row>
+                    {booking.dispute_resolution_notes && (
+                      <Row label="Resolution notes">{booking.dispute_resolution_notes}</Row>
+                    )}
+                  </>
+                )}
+
                 <div className="h-px bg-glass-border print:bg-gray-300" />
 
                 <Row label="Cargo">

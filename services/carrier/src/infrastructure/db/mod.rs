@@ -10,7 +10,7 @@ use logisticos_types::TenantId;
 
 use crate::domain::{
     entities::{
-        BookingPaymentMethod, BookingPaymentStatus, BookingStatus, Carrier, CarrierId, ComplianceStatus,
+        BookingPaymentMethod, BookingPaymentStatus, BookingStatus, Carrier, CarrierId, ComplianceStatus, DisputeOutcome,
         ListingStatus, MarketplaceBooking, SizeClass, SlaRecord, SlaStatus, VehicleListing, ZoneSlaRow,
     },
     repositories::{CarrierRepository, MarketplaceRepository, SlaRecordRepository},
@@ -414,6 +414,25 @@ struct MarketplaceBookingRow {
     payment_authorized_at: Option<DateTime<Utc>>,
     response_window_mins: i32,
     distance_km:        f32,
+    driver_id: Option<Uuid>,
+    dispatch_error: Option<String>,
+    dispatch_assignment_id: Option<Uuid>,
+    dispatched_at: Option<DateTime<Utc>>,
+    hold_placed_at: Option<DateTime<Utc>>,
+    hold_released_at: Option<DateTime<Utc>>,
+    delivered_at: Option<DateTime<Utc>>,
+    delivered_by: Option<String>,
+    delivery_notes: Option<String>,
+    pop_id: Option<Uuid>,
+    pod_id: Option<Uuid>,
+    booked_by_email: Option<String>,
+    dispute_reason: Option<String>,
+    disputed_at: Option<DateTime<Utc>>,
+    disputed_by: Option<Uuid>,
+    dispute_outcome: Option<String>,
+    dispute_resolution_notes: Option<String>,
+    dispute_resolved_at: Option<DateTime<Utc>>,
+    dispute_resolved_by: Option<Uuid>,
     created_at:         DateTime<Utc>,
     updated_at:         DateTime<Utc>,
 }
@@ -448,6 +467,25 @@ impl TryFrom<MarketplaceBookingRow> for MarketplaceBooking {
             payment_authorized_at: r.payment_authorized_at,
             response_window_mins: r.response_window_mins,
             distance_km:        r.distance_km,
+            driver_id: r.driver_id,
+            dispatch_error: r.dispatch_error,
+            dispatch_assignment_id: r.dispatch_assignment_id,
+            dispatched_at: r.dispatched_at,
+            hold_placed_at: r.hold_placed_at,
+            hold_released_at: r.hold_released_at,
+            delivered_at: r.delivered_at,
+            delivered_by: r.delivered_by,
+            delivery_notes: r.delivery_notes,
+            pop_id: r.pop_id,
+            pod_id: r.pod_id,
+            booked_by_email: r.booked_by_email,
+            dispute_reason: r.dispute_reason,
+            disputed_at: r.disputed_at,
+            disputed_by: r.disputed_by,
+            dispute_outcome: r.dispute_outcome.as_deref().map(DisputeOutcome::from_str).transpose()?,
+            dispute_resolution_notes: r.dispute_resolution_notes,
+            dispute_resolved_at: r.dispute_resolved_at,
+            dispute_resolved_by: r.dispute_resolved_by,
             created_at:         r.created_at,
             updated_at:         r.updated_at,
         })
@@ -473,7 +511,10 @@ const BOOKING_COLS: &str =
      quoted_price_cents, status, pickup_at, picked_up_at, picked_up_by, \
      pickup_notes, booked_by_user_id, payment_method, payment_status, \
      payment_intent_id, payment_checkout_url, payment_authorized_at, \
-     response_window_mins, distance_km, created_at, updated_at";
+     response_window_mins, distance_km, \
+     driver_id, dispatch_error, dispatch_assignment_id, dispatched_at, hold_placed_at, hold_released_at, delivered_at, delivered_by, delivery_notes, \
+     pop_id, pod_id, booked_by_email, dispute_reason, disputed_at, disputed_by, dispute_outcome, dispute_resolution_notes, dispute_resolved_at, dispute_resolved_by, \
+     created_at, updated_at";
 
 pub struct PgMarketplaceRepository {
     pool: PgPool,
@@ -581,9 +622,11 @@ impl MarketplaceRepository for PgMarketplaceRepository {
                 cargo_weight_kg, cargo_volume_m3, quoted_price_cents, status,
                 pickup_at, picked_up_at, picked_up_by, pickup_notes, created_at, updated_at,
                 booked_by_user_id, payment_method, payment_status, payment_intent_id,
-                payment_checkout_url, payment_authorized_at, response_window_mins, distance_km
+                payment_checkout_url, payment_authorized_at, response_window_mins, distance_km,
+                driver_id, dispatch_error, dispatch_assignment_id, dispatched_at, hold_placed_at, hold_released_at, delivered_at, delivered_by, delivery_notes, pop_id, pod_id, booked_by_email, dispute_reason, disputed_at, disputed_by, dispute_outcome, dispute_resolution_notes, dispute_resolved_at, dispute_resolved_by
             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,
-                      $21,$22,$23,$24,$25,$26,$27,$28)
+                      $21,$22,$23,$24,$25,$26,$27,$28,
+                      $29,$30,$31,$32,$33,$34,$35,$36,$37,$38,$39,$40,$41,$42,$43,$44,$45,$46,$47)
             "#,
         )
         .bind(b.id).bind(b.tenant_id).bind(b.listing_id).bind(b.carrier_id)
@@ -596,6 +639,25 @@ impl MarketplaceRepository for PgMarketplaceRepository {
         .bind(b.payment_status.as_str()).bind(b.payment_intent_id)
         .bind(&b.payment_checkout_url).bind(b.payment_authorized_at)
         .bind(b.response_window_mins).bind(b.distance_km)
+        .bind(b.driver_id)
+        .bind(&b.dispatch_error)
+        .bind(b.dispatch_assignment_id)
+        .bind(b.dispatched_at)
+        .bind(b.hold_placed_at)
+        .bind(b.hold_released_at)
+        .bind(b.delivered_at)
+        .bind(&b.delivered_by)
+        .bind(&b.delivery_notes)
+        .bind(b.pop_id)
+        .bind(b.pod_id)
+        .bind(&b.booked_by_email)
+        .bind(&b.dispute_reason)
+        .bind(b.disputed_at)
+        .bind(b.disputed_by)
+        .bind(b.dispute_outcome.map(|o| o.as_str()))
+        .bind(&b.dispute_resolution_notes)
+        .bind(b.dispute_resolved_at)
+        .bind(b.dispute_resolved_by)
         .execute(&self.pool).await?;
         Ok(())
     }
@@ -649,12 +711,30 @@ impl MarketplaceRepository for PgMarketplaceRepository {
             "UPDATE carrier.marketplace_bookings SET \
              status = $1, picked_up_at = $2, picked_up_by = $3, pickup_notes = $4, \
              updated_at = $5, payment_status = $6, payment_intent_id = $7, \
-             payment_authorized_at = $8 WHERE id = $9",
+             payment_authorized_at = $8, driver_id = $9, dispatch_error = $10, dispatch_assignment_id = $11, dispatched_at = $12, hold_placed_at = $13, hold_released_at = $14, delivered_at = $15, delivered_by = $16, delivery_notes = $17, pop_id = $18, pod_id = $19, dispute_reason = $20, disputed_at = $21, disputed_by = $22, dispute_outcome = $23, dispute_resolution_notes = $24, dispute_resolved_at = $25, dispute_resolved_by = $26 WHERE id = $27",
         )
         .bind(b.status.as_str()).bind(b.picked_up_at).bind(&b.picked_up_by)
         .bind(&b.pickup_notes).bind(b.updated_at)
         .bind(b.payment_status.as_str()).bind(b.payment_intent_id)
         .bind(b.payment_authorized_at)
+        .bind(b.driver_id)
+        .bind(&b.dispatch_error)
+        .bind(b.dispatch_assignment_id)
+        .bind(b.dispatched_at)
+        .bind(b.hold_placed_at)
+        .bind(b.hold_released_at)
+        .bind(b.delivered_at)
+        .bind(&b.delivered_by)
+        .bind(&b.delivery_notes)
+        .bind(b.pop_id)
+        .bind(b.pod_id)
+        .bind(&b.dispute_reason)
+        .bind(b.disputed_at)
+        .bind(b.disputed_by)
+        .bind(b.dispute_outcome.map(|o| o.as_str()))
+        .bind(&b.dispute_resolution_notes)
+        .bind(b.dispute_resolved_at)
+        .bind(b.dispute_resolved_by)
         .bind(b.id)
         .execute(&self.pool).await?;
         Ok(())
@@ -669,12 +749,34 @@ impl MarketplaceRepository for PgMarketplaceRepository {
         // Same mutable column set as `save_booking`, guarded on the state the
         // caller read. `rows_affected() == 0` means the booking moved first.
         let res = sqlx::query(
-            "UPDATE carrier.marketplace_bookings SET              status = $1, picked_up_at = $2, picked_up_by = $3, pickup_notes = $4,              updated_at = $5, payment_status = $6, payment_intent_id = $7,              payment_authorized_at = $8              WHERE id = $9 AND tenant_id = $10 AND status = $11 AND payment_status = $12",
+            "UPDATE carrier.marketplace_bookings SET \
+             status = $1, picked_up_at = $2, picked_up_by = $3, pickup_notes = $4, \
+             updated_at = $5, payment_status = $6, payment_intent_id = $7, \
+             payment_authorized_at = $8, driver_id = $9, dispatch_error = $10, dispatch_assignment_id = $11, dispatched_at = $12, hold_placed_at = $13, hold_released_at = $14, delivered_at = $15, delivered_by = $16, delivery_notes = $17, pop_id = $18, pod_id = $19, dispute_reason = $20, disputed_at = $21, disputed_by = $22, dispute_outcome = $23, dispute_resolution_notes = $24, dispute_resolved_at = $25, dispute_resolved_by = $26 \
+             WHERE id = $27 AND tenant_id = $28 AND status = $29 AND payment_status = $30",
         )
         .bind(b.status.as_str()).bind(b.picked_up_at).bind(&b.picked_up_by)
         .bind(&b.pickup_notes).bind(b.updated_at)
         .bind(b.payment_status.as_str()).bind(b.payment_intent_id)
         .bind(b.payment_authorized_at)
+        .bind(b.driver_id)
+        .bind(&b.dispatch_error)
+        .bind(b.dispatch_assignment_id)
+        .bind(b.dispatched_at)
+        .bind(b.hold_placed_at)
+        .bind(b.hold_released_at)
+        .bind(b.delivered_at)
+        .bind(&b.delivered_by)
+        .bind(&b.delivery_notes)
+        .bind(b.pop_id)
+        .bind(b.pod_id)
+        .bind(&b.dispute_reason)
+        .bind(b.disputed_at)
+        .bind(b.disputed_by)
+        .bind(b.dispute_outcome.map(|o| o.as_str()))
+        .bind(&b.dispute_resolution_notes)
+        .bind(b.dispute_resolved_at)
+        .bind(b.dispute_resolved_by)
         .bind(b.id).bind(b.tenant_id)
         .bind(expected_status.as_str()).bind(expected_payment.as_str())
         .execute(&self.pool).await?;
@@ -739,6 +841,155 @@ impl MarketplaceRepository for PgMarketplaceRepository {
             &format!(
                 "SELECT {BOOKING_COLS} FROM carrier.marketplace_bookings \
                  WHERE status = 'pending' ORDER BY created_at ASC LIMIT $1"
+            ),
+        ).bind(limit).fetch_all(&self.pool).await?;
+        rows.into_iter().map(MarketplaceBooking::try_from).collect()
+    }
+
+    async fn find_booking_for_driver_event(&self, shipment_id: Uuid) -> anyhow::Result<Option<MarketplaceBooking>> {
+        let row = sqlx::query_as::<_, MarketplaceBookingRow>(
+            &format!(
+                "SELECT {BOOKING_COLS} FROM carrier.marketplace_bookings \
+                 WHERE shipment_id = $1 AND driver_id IS NOT NULL \
+                   AND status IN ('accepted','in_transit','disputed','delivered','cancelled') \
+                 ORDER BY created_at DESC LIMIT 1"
+            ),
+        ).bind(shipment_id).fetch_optional(&self.pool).await?;
+        row.map(MarketplaceBooking::try_from).transpose()
+    }
+
+    async fn list_bookings_awaiting_dispatch(&self, limit: i64) -> anyhow::Result<Vec<MarketplaceBooking>> {
+        // A refusal code stops retries; only 'DISPATCH_UNAVAILABLE' (dispatch
+        // was unreachable) is worth trying again.
+        let rows = sqlx::query_as::<_, MarketplaceBookingRow>(
+            &format!(
+                "SELECT {BOOKING_COLS} FROM carrier.marketplace_bookings \
+                 WHERE status = 'accepted' AND driver_id IS NOT NULL AND dispatched_at IS NULL \
+                   AND (dispatch_error IS NULL OR dispatch_error = 'DISPATCH_UNAVAILABLE') \
+                 ORDER BY updated_at ASC LIMIT $1"
+            ),
+        ).bind(limit).fetch_all(&self.pool).await?;
+        rows.into_iter().map(MarketplaceBooking::try_from).collect()
+    }
+
+    async fn mark_hold_released(&self, tenant_id: Uuid, booking_id: Uuid, at: DateTime<Utc>) -> anyhow::Result<bool> {
+        let r = sqlx::query(
+            "UPDATE carrier.marketplace_bookings SET hold_released_at = $1, updated_at = $1 \
+             WHERE id = $2 AND tenant_id = $3 AND hold_released_at IS NULL",
+        ).bind(at).bind(booking_id).bind(tenant_id).execute(&self.pool).await?;
+        Ok(r.rows_affected() == 1)
+    }
+
+    async fn record_dispatch_outcome(
+        &self,
+        tenant_id: Uuid,
+        booking_id: Uuid,
+        expected_driver_id: Uuid,
+        actual_driver_id: Uuid,
+        assignment_id: Option<Uuid>,
+        dispatched_at: Option<DateTime<Utc>>,
+        dispatch_error: Option<String>,
+    ) -> anyhow::Result<bool> {
+        let r = sqlx::query(
+            "UPDATE carrier.marketplace_bookings SET \
+                driver_id = $4, \
+                dispatch_assignment_id = COALESCE($5, dispatch_assignment_id), \
+                dispatched_at = COALESCE($6, dispatched_at), \
+                dispatch_error = $7, updated_at = NOW() \
+             WHERE id = $1 AND tenant_id = $2 AND driver_id = $3 AND dispatched_at IS NULL",
+        )
+        .bind(booking_id).bind(tenant_id).bind(expected_driver_id).bind(actual_driver_id)
+        .bind(assignment_id).bind(dispatched_at).bind(dispatch_error)
+        .execute(&self.pool).await?;
+        Ok(r.rows_affected() == 1)
+    }
+
+    async fn set_booking_driver(&self, tenant_id: Uuid, booking_id: Uuid, driver_id: Option<Uuid>) -> anyhow::Result<bool> {
+        let r = sqlx::query(
+            "UPDATE carrier.marketplace_bookings SET driver_id = $3, dispatch_error = NULL, updated_at = NOW() \
+             WHERE id = $1 AND tenant_id = $2 AND status = 'accepted' AND dispatched_at IS NULL \
+               AND ($3::uuid IS NOT NULL \
+                    OR (dispatch_error IS NOT NULL AND dispatch_error <> 'DISPATCH_UNAVAILABLE'))",
+        ).bind(booking_id).bind(tenant_id).bind(driver_id).execute(&self.pool).await?;
+        Ok(r.rows_affected() == 1)
+    }
+
+    async fn transition_lifecycle(
+        &self,
+        b: &MarketplaceBooking,
+        expected_status: &crate::domain::entities::BookingStatus,
+    ) -> anyhow::Result<bool> {
+        let r = sqlx::query(
+            "UPDATE carrier.marketplace_bookings SET \
+             status = $1, \
+             picked_up_at = COALESCE($2, picked_up_at), picked_up_by = COALESCE($3, picked_up_by), \
+             pickup_notes = COALESCE($4, pickup_notes), \
+             delivered_at = COALESCE($5, delivered_at), delivered_by = COALESCE($6, delivered_by), \
+             delivery_notes = COALESCE($7, delivery_notes), \
+             pop_id = COALESCE($8, pop_id), pod_id = COALESCE($9, pod_id), \
+             updated_at = $10 \
+             WHERE id = $11 AND tenant_id = $12 AND status = $13",
+        )
+        .bind(b.status.as_str()).bind(b.picked_up_at).bind(&b.picked_up_by).bind(&b.pickup_notes)
+        .bind(b.delivered_at).bind(&b.delivered_by).bind(&b.delivery_notes)
+        .bind(b.pop_id).bind(b.pod_id).bind(b.updated_at)
+        .bind(b.id).bind(b.tenant_id).bind(expected_status.as_str())
+        .execute(&self.pool).await?;
+        Ok(r.rows_affected() == 1)
+    }
+
+    async fn transition_dispute(
+        &self,
+        b: &MarketplaceBooking,
+        expected_status: &crate::domain::entities::BookingStatus,
+    ) -> anyhow::Result<bool> {
+        let r = sqlx::query(
+            "UPDATE carrier.marketplace_bookings SET \
+             status = $1, \
+             dispute_reason = $2, disputed_at = $3, disputed_by = $4, \
+             dispute_outcome = $5, dispute_resolution_notes = $6, \
+             dispute_resolved_at = $7, dispute_resolved_by = $8, \
+             delivered_at = COALESCE(delivered_at, $9), \
+             updated_at = $10 \
+             WHERE id = $11 AND tenant_id = $12 AND status = $13",
+        )
+        .bind(b.status.as_str())
+        .bind(&b.dispute_reason).bind(b.disputed_at).bind(b.disputed_by)
+        .bind(b.dispute_outcome.map(|o| o.as_str())).bind(&b.dispute_resolution_notes)
+        .bind(b.dispute_resolved_at).bind(b.dispute_resolved_by)
+        .bind(b.delivered_at).bind(b.updated_at)
+        .bind(b.id).bind(b.tenant_id).bind(expected_status.as_str())
+        .execute(&self.pool).await?;
+        Ok(r.rows_affected() == 1)
+    }
+
+    async fn fill_late_evidence(
+        &self,
+        tenant_id: Uuid,
+        booking_id: Uuid,
+        pop_id: Option<Uuid>,
+        pod_id: Option<Uuid>,
+        delivered_at: Option<DateTime<Utc>>,
+    ) -> anyhow::Result<bool> {
+        let r = sqlx::query(
+            "UPDATE carrier.marketplace_bookings SET \
+             pop_id = COALESCE(pop_id, $3), pod_id = COALESCE(pod_id, $4), \
+             delivered_at = COALESCE(delivered_at, $5), updated_at = NOW() \
+             WHERE id = $1 AND tenant_id = $2",
+        )
+        .bind(booking_id).bind(tenant_id).bind(pop_id).bind(pod_id).bind(delivered_at)
+        .execute(&self.pool).await?;
+        Ok(r.rows_affected() == 1)
+    }
+
+    async fn list_bookings_awaiting_hold_release(&self, limit: i64) -> anyhow::Result<Vec<MarketplaceBooking>> {
+        let rows = sqlx::query_as::<_, MarketplaceBookingRow>(
+            &format!(
+                "SELECT {BOOKING_COLS} FROM carrier.marketplace_bookings \
+                 WHERE status IN ('rejected','cancelled') \
+                   AND hold_placed_at IS NOT NULL AND hold_released_at IS NULL \
+                   AND dispute_outcome IS NULL \
+                 ORDER BY updated_at ASC LIMIT $1"
             ),
         ).bind(limit).fetch_all(&self.pool).await?;
         rows.into_iter().map(MarketplaceBooking::try_from).collect()

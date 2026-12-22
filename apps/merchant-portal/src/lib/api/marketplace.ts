@@ -77,6 +77,14 @@ export interface MarketplaceBooking {
   pickup_at:             string;
   picked_up_at:          string | null;
   picked_up_by:          string | null;
+  driver_id:             string | null;
+  dispatched_at:         string | null;
+  delivered_at:          string | null;
+  disputed_at:           string | null;
+  dispute_reason:        string | null;
+  dispute_outcome:       "delivered" | "cancelled" | null;
+  dispute_resolution_notes: string | null;
+  dispute_resolved_at:   string | null;
   pickup_notes:          string | null;
   booked_by_user_id:     string | null;
   payment_method:        BookingPaymentMethod;
@@ -134,19 +142,24 @@ export interface BookableShipment {
 /** Carries the server's message for 4xx responses (BusinessRule texts are user-facing). */
 export class MarketplaceApiError extends Error {
   readonly status: number;
-  constructor(message: string, status: number) {
+  /** The envelope's `error.code` (e.g. "CONFLICT"); dispatch reason codes ride in the message. */
+  readonly code: string;
+  constructor(message: string, status: number, code = "") {
     super(message);
     this.name = "MarketplaceApiError";
     this.status = status;
+    this.code = code;
   }
 }
 
 async function expectOk(res: Response, what: string): Promise<void> {
   if (res.ok) return;
   let detail = "";
+  let code = "";
   try {
-    const body = (await res.json()) as { error?: { message?: string } };
+    const body = (await res.json()) as { error?: { message?: string; code?: string } };
     detail = body?.error?.message ?? "";
+    code = body?.error?.code ?? "";
   } catch {
     // Non-JSON body (proxy error page, empty 502): fall through to the generic text.
   }
@@ -154,7 +167,7 @@ async function expectOk(res: Response, what: string): Promise<void> {
   const message = res.status >= 400 && res.status < 500 && detail
     ? detail
     : `${what} failed (HTTP ${res.status}). Please try again.`;
-  throw new MarketplaceApiError(message, res.status);
+  throw new MarketplaceApiError(message, res.status, code);
 }
 
 const JSON_HEADERS = { "Content-Type": "application/json" };
@@ -203,6 +216,59 @@ export async function cancelBooking(bookingId: string): Promise<MarketplaceBooki
   await expectOk(res, "Cancelling");
   const body = (await res.json()) as { booking: MarketplaceBooking };
   return body.booking;
+}
+
+/** The merchant who placed the booking disputes it. The server enforces booker, window and once-only. */
+export async function disputeBooking(bookingId: string, reason: string): Promise<MarketplaceBooking> {
+  const res = await authFetch(
+    `${API_BASE}/v1/marketplace/bookings/${encodeURIComponent(bookingId)}/dispute`,
+    { method: "POST", headers: JSON_HEADERS, body: JSON.stringify({ reason }) },
+  );
+  await expectOk(res, "Raising the dispute");
+  const body = (await res.json()) as { booking: MarketplaceBooking };
+  return body.booking;
+}
+
+export const DEFAULT_DISPUTE_WINDOW_HOURS = 48;
+
+/**
+ * A booking may be disputed once ever: while in transit, or delivered and still
+ * inside the window (inclusive). `disputed_at` stays set after a resolution, so
+ * a resolved booking is never disputable again.
+ */
+export function canDispute(
+  b: MarketplaceBooking,
+  now: Date,
+  windowHours = DEFAULT_DISPUTE_WINDOW_HOURS,
+): boolean {
+  if (b.disputed_at) return false;
+  if (b.status === "in_transit") return true;
+  if (b.status === "delivered" && b.delivered_at) {
+    return now.getTime() <= new Date(b.delivered_at).getTime() + windowHours * 3_600_000;
+  }
+  return false;
+}
+
+const BOOKING_REFUSALS: Array<[string, string]> = [
+  ["ALREADY_DISPATCHED", "This shipment already has a driver."],
+  ["ALREADY_BOOKED",     "This shipment is already booked on a truck."],
+  ["SHIPMENT_CANCELLED", "This shipment was cancelled."],
+  ["NOT_IN_DISPATCH",    "This shipment isn't ready to book yet. Try again in a minute."],
+];
+
+/**
+ * Readable text for a refused booking creation, or null when the error is not
+ * one we know. The dispatch code is in `error.message` ("Conflict: <CODE>"), not
+ * `error.code`; both are checked.
+ */
+export function bookingRefusalMessage(e: unknown): string | null {
+  if (!(e instanceof MarketplaceApiError)) return null;
+  if (e.status === 503) return "Booking is unavailable right now. Try again in a minute.";
+  if (e.status !== 409) return null;
+  for (const [code, text] of BOOKING_REFUSALS) {
+    if (e.message.includes(code) || e.code.includes(code)) return text;
+  }
+  return null;
 }
 
 /** Stats are derived from the listings and bookings already fetched; no extra route. */

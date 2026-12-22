@@ -4,6 +4,7 @@ pub mod health;
 pub mod queue;
 pub mod dispatch_ops;
 pub mod offers;
+pub mod marketplace_internal;
 
 use axum::{Router, routing::{get, post, put}};
 use std::sync::Arc;
@@ -36,7 +37,24 @@ fn internal_router() -> Router<Arc<AppState>> {
         .route("/v1/internal/shipments/:shipment_id/assign",  post(dispatch_ops::internal_assign))
         .route("/v1/internal/drivers/available",              get(dispatch_ops::internal_available_drivers))
         .route("/v1/internal/home-reservations/:shipment_id", get(dispatch_ops::internal_home_reservation))
-        .route("/v1/internal/home-moves/:shipment_id/slots",  post(dispatch_ops::internal_side_slots)))
+        .route("/v1/internal/home-moves/:shipment_id/slots",  post(dispatch_ops::internal_side_slots))
+        )
+        .merge(marketplace_router(logisticos_auth::internal::InternalGuard::new(
+            logisticos_auth::internal::secret(),
+            false,
+        )))
+}
+
+/// Marketplace hold/assign routes trust the tenant and booking ids in the body,
+/// so they always enforce the internal secret: INTERNAL_AUTH_MODE=report (the
+/// rollout mode for the other internal routes) must not open them. An unset
+/// secret refuses everyone.
+pub fn marketplace_router(guard: logisticos_auth::internal::InternalGuard) -> Router<Arc<AppState>> {
+    logisticos_auth::internal::protect_with(Router::new()
+        .route("/v1/internal/marketplace/holds",              post(marketplace_internal::place_hold))
+        .route("/v1/internal/marketplace/holds/release",      post(marketplace_internal::release_hold))
+        .route("/v1/internal/marketplace/assignments/validate", post(marketplace_internal::validate_assignment))
+        .route("/v1/internal/marketplace/assignments",        post(marketplace_internal::assign)), guard)
 }
 
 fn protected_router(state: Arc<AppState>) -> Router<Arc<AppState>> {

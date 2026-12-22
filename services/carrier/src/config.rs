@@ -16,6 +16,60 @@ pub struct Config {
     /// URLs of sibling services consumed by background workers.
     #[serde(default)]
     pub services: ServicesConfig,
+    /// Marketplace booking behaviour. Env vars: MARKETPLACE__DISPUTE_WINDOW_HOURS
+    #[serde(default)]
+    pub marketplace: MarketplaceConfig,
+}
+
+/// How long after delivery a merchant may dispute a marketplace booking.
+pub const DEFAULT_DISPUTE_WINDOW_HOURS: i64 = 48;
+/// `chrono::Duration::hours` panics on overflow, so the window is bounded: a
+/// month is already longer than any sane dispute policy.
+pub const MAX_DISPUTE_WINDOW_HOURS: i64 = 720;
+
+/// The window to use for a configured value: `raw` when it is within
+/// `1..=MAX_DISPUTE_WINDOW_HOURS`, otherwise the default (with a warning --
+/// a bad value must not take the service down).
+pub fn sanitize_dispute_window_hours(raw: i64) -> i64 {
+    if (1..=MAX_DISPUTE_WINDOW_HOURS).contains(&raw) {
+        raw
+    } else {
+        tracing::warn!(
+            configured = raw,
+            using = DEFAULT_DISPUTE_WINDOW_HOURS,
+            "MARKETPLACE__DISPUTE_WINDOW_HOURS must be within 1..={MAX_DISPUTE_WINDOW_HOURS}; using the default",
+        );
+        DEFAULT_DISPUTE_WINDOW_HOURS
+    }
+}
+
+#[derive(Debug, Deserialize, Clone)]
+pub struct MarketplaceConfig {
+    /// Always within `1..=MAX_DISPUTE_WINDOW_HOURS` once loaded: an out-of-range
+    /// or unparseable value falls back to the default.
+    #[serde(default = "default_dispute_window_hours", deserialize_with = "lenient_dispute_window_hours")]
+    pub dispute_window_hours: i64,
+}
+
+impl Default for MarketplaceConfig {
+    fn default() -> Self { Self { dispute_window_hours: DEFAULT_DISPUTE_WINDOW_HOURS } }
+}
+
+fn default_dispute_window_hours() -> i64 { DEFAULT_DISPUTE_WINDOW_HOURS }
+
+/// Env values arrive as text; accept a number or numeric text, and treat
+/// anything else as out of range rather than failing config load.
+fn lenient_dispute_window_hours<'de, D: serde::Deserializer<'de>>(d: D) -> Result<i64, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Raw { Int(i64), Text(String) }
+    Ok(match Raw::deserialize(d)? {
+        Raw::Int(n)  => sanitize_dispute_window_hours(n),
+        Raw::Text(t) => match t.trim().parse::<i64>() {
+            Ok(n)  => sanitize_dispute_window_hours(n),
+            Err(_) => sanitize_dispute_window_hours(i64::MIN),
+        },
+    })
 }
 
 /// S3 / Cloudflare R2 / MinIO storage for carrier label files.
@@ -41,6 +95,11 @@ pub struct ServicesConfig {
     /// with no gateway configured must degrade, not crash-loop.
     #[serde(default)]
     pub payments_url: String,
+
+    /// `services/dispatch`, for holding a booked shipment. Empty = not
+    /// configured, and marketplace booking then fails closed (503).
+    #[serde(default)]
+    pub dispatch_url: String,
 
     /// The currency every booking hold is opened in.
     #[serde(default = "default_booking_currency")]
@@ -160,5 +219,38 @@ impl Config {
             .build()?
             .try_deserialize()
             .map_err(Into::into)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dispute_window_in_range_is_kept() {
+        for h in [1, 48, 72, MAX_DISPUTE_WINDOW_HOURS] {
+            assert_eq!(sanitize_dispute_window_hours(h), h);
+        }
+    }
+
+    #[test]
+    fn dispute_window_out_of_range_falls_back_to_the_default() {
+        for h in [i64::MIN, -1, 0, MAX_DISPUTE_WINDOW_HOURS + 1, i64::MAX] {
+            assert_eq!(sanitize_dispute_window_hours(h), DEFAULT_DISPUTE_WINDOW_HOURS, "{h}");
+        }
+    }
+
+    #[test]
+    fn dispute_window_is_clamped_at_config_load_from_text_and_numbers() {
+        let load = |v: serde_json::Value| -> MarketplaceConfig {
+            serde_json::from_value(serde_json::json!({ "dispute_window_hours": v })).unwrap()
+        };
+        assert_eq!(load(serde_json::json!("72")).dispute_window_hours, 72);
+        assert_eq!(load(serde_json::json!(24)).dispute_window_hours, 24);
+        assert_eq!(load(serde_json::json!("999999999999")).dispute_window_hours, 48);
+        assert_eq!(load(serde_json::json!("0")).dispute_window_hours, 48);
+        assert_eq!(load(serde_json::json!("soon")).dispute_window_hours, 48);
+        let missing: MarketplaceConfig = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(missing.dispute_window_hours, 48);
     }
 }

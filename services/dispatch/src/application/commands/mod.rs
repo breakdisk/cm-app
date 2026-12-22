@@ -54,3 +54,20 @@ pub struct AddStopCommand {
     pub lat: f64,
     pub lng: f64,
 }
+
+/// Body of every `/v1/internal/marketplace/*` route. `tenant_id` is the
+/// booking's tenant (from its JWT at creation), never client input.
+#[derive(Debug, Clone, Deserialize)]
+pub struct MarketplaceDispatchRequest {
+    pub tenant_id: Uuid,
+    pub shipment_id: Uuid,
+    pub booking_id: Uuid,
+    #[serde(default)]
+    pub carrier_id: Option<Uuid>,
+    #[serde(default)]
+    pub driver_id: Option<Uuid>,
+    /// `holds/release` only: the booking is over, so also free a `dispatched`
+    /// row whose assignment has ended.
+    #[serde(default)]
+    pub include_dispatched: bool,
+}

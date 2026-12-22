@@ -324,6 +324,15 @@ async fn run_kafka_consumer(
         topics::AGENT_ESCALATION_RESOLVED, // human answered an escalated AI chat
         topics::TIER_CHANGED,       // a customer moved up a loyalty tier
         topics::HOME_NOTICE,        // a home move's waitlist window, survey addendum
+        // Truck-marketplace bookings: emails to the merchant and the carrier.
+        topics::MARKETPLACE_BOOKING_REQUESTED,
+        topics::MARKETPLACE_BOOKING_ACCEPTED,
+        topics::MARKETPLACE_BOOKING_REJECTED,
+        topics::MARKETPLACE_PICKUP_RECORDED,
+        topics::MARKETPLACE_BOOKING_DELIVERED,
+        topics::MARKETPLACE_BOOKING_CANCELLED,
+        topics::MARKETPLACE_BOOKING_DISPUTED,
+        topics::MARKETPLACE_BOOKING_DISPUTE_RESOLVED,
     ]).expect("Engagement consumer subscription failed");
 
     loop {

@@ -85,6 +85,21 @@ pub trait DriverAvailabilityRepository: Send + Sync {
     async fn carrier_id(&self, _driver_id: &DriverId) -> anyhow::Result<Option<uuid::Uuid>> {
         Ok(None)
     }
+
+    /// The driver's tenant, carrier and active flag, for a marketplace
+    /// booking's validation. None when no such driver exists. Defaults to
+    /// None so a test double that has no driver data refuses as "not found".
+    async fn marketplace_driver(&self, _driver_id: &DriverId) -> anyhow::Result<Option<MarketplaceDriverRow>> {
+        Ok(None)
+    }
+}
+
+/// A driver as the marketplace assign sees them.
+#[derive(Debug, Clone)]
+pub struct MarketplaceDriverRow {
+    pub tenant_id: uuid::Uuid,
+    pub carrier_id: Option<uuid::Uuid>,
+    pub is_active: bool,
 }
 
 #[derive(Debug, Clone)]

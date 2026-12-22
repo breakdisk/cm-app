@@ -132,4 +132,16 @@ impl DriverAvailabilityRepository for PgDriverAvailabilityRepository {
         .await?;
         Ok(carrier.flatten())
     }
+    async fn marketplace_driver(&self, driver_id: &DriverId) -> anyhow::Result<Option<crate::domain::repositories::MarketplaceDriverRow>> {
+        // Keyed on user_id, which is what dispatch holds as a driver id (ADR-0015).
+        let row: Option<(uuid::Uuid, Option<uuid::Uuid>, bool)> = sqlx::query_as(
+            "SELECT tenant_id, carrier_id, is_active FROM driver_ops.drivers WHERE user_id = $1",
+        )
+        .bind(driver_id.inner())
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|(tenant_id, carrier_id, is_active)| crate::domain::repositories::MarketplaceDriverRow {
+            tenant_id, carrier_id, is_active,
+        }))
+    }
 }

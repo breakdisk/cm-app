@@ -250,6 +250,10 @@ create_topic "logisticos.carrier.marketplace.booking.requested"
 create_topic "logisticos.carrier.marketplace.booking.accepted"
 create_topic "logisticos.carrier.marketplace.booking.rejected"
 create_topic "logisticos.carrier.marketplace.pickup.recorded"
+create_topic "logisticos.carrier.marketplace.booking.delivered"
+create_topic "logisticos.carrier.marketplace.booking.cancelled"
+create_topic "logisticos.carrier.marketplace.booking.disputed"
+create_topic "logisticos.carrier.marketplace.booking.dispute_resolved"
 
 # ---------------------------------------------------------------------------
 # Found 2026-08-31, all by the same defect in check-kafka-topics.sh.
@@ -314,6 +318,8 @@ create_topic "logisticos.order.shipment.sla_breached"
 # Dead letters. One line per topic some service reads through
 # logisticos_events::KafkaConsumer; check-kafka-topics.sh fails without it.
 create_dlq_topic "fieldops.courier"
+create_dlq_topic "logisticos.driver.delivery.completed"
+create_dlq_topic "logisticos.driver.pickup.completed"
 create_dlq_topic "logisticos.order.shipment.cancelled"
 create_dlq_topic "logisticos.payments.intent.authorized"
 create_dlq_topic "logisticos.payments.intent.captured"
