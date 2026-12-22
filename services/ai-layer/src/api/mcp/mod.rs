@@ -67,7 +67,8 @@ pub struct McpToolRule {
 pub const MCP_TOOL_RULES: &[McpToolRule] = &[
     McpToolRule { tool: "get_shipment",             any_of: &[permissions::SHIPMENT_READ],      internal_route: false },
     McpToolRule { tool: "reschedule_delivery",      any_of: &[permissions::SHIPMENT_UPDATE],    internal_route: false },
-    McpToolRule { tool: "get_available_drivers",    any_of: &[permissions::DISPATCH_VIEW],      internal_route: true  },
+    // The whole tenant's roster: `fleet:read`, because drivers hold `dispatch:view`.
+    McpToolRule { tool: "get_available_drivers",    any_of: &[permissions::FLEET_READ],         internal_route: true  },
     McpToolRule { tool: "assign_driver",            any_of: &[permissions::DISPATCH_ASSIGN],    internal_route: true  },
     McpToolRule { tool: "send_notification",        any_of: &[permissions::ENGAGEMENT_SEND],    internal_route: false },
     McpToolRule { tool: "get_delivery_metrics",     any_of: &[permissions::ANALYTICS_VIEW],     internal_route: false },
@@ -499,6 +500,16 @@ mod tests {
             assert_eq!(mcp_tool_access(&c, h), Err(Denied::NotExposed { tool: h.to_string() }));
         }
         assert!(mcp_tool_access(&c, "no_such_tool").is_err());
+    }
+
+    #[test]
+    fn driver_and_readonly_cannot_list_available_drivers() {
+        for role in ["driver", "readonly"] {
+            assert!(mcp_tool_access(&role_claims(role), "get_available_drivers").is_err(), "{role}");
+        }
+        for role in ["admin", "tenant_admin", "dispatcher"] {
+            assert!(mcp_tool_access(&role_claims(role), "get_available_drivers").is_ok(), "{role}");
+        }
     }
 
     #[test]

@@ -6,7 +6,10 @@ use logisticos_auth::require_permission;
 use logisticos_errors::AppError;
 use logisticos_types::{TenantId, RouteId};
 use crate::{
-    api::http::AppState,
+    api::http::{
+        driver_scope::{is_driver_only, require_office},
+        AppState,
+    },
     application::commands::CreateRouteCommand,
 };
 
@@ -16,6 +19,8 @@ pub async fn list_routes(
 ) -> Result<Json<serde_json::Value>, AppError> {
     require_permission!(claims, logisticos_auth::rbac::permissions::DISPATCH_VIEW);
     logisticos_auth::partner::require_unscoped(&claims, "dispatch routes")?;
+    // No driver client lists routes, so there is no own-routes filter.
+    require_office(&claims, "dispatch routes")?;
     let tenant_id = TenantId::from_uuid(claims.tenant_id);
     let routes = state.dispatch_service.list_routes(&tenant_id).await?;
     Ok(Json(serde_json::json!({ "data": routes })))
@@ -32,7 +37,9 @@ pub async fn get_route(
     let route = state.dispatch_service.get_route(&route_id).await?;
 
     // Tenant isolation — verify caller's tenant owns this route
-    if route.tenant_id.inner() != claims.tenant_id {
+    // A driver finds only their own; a driver's id is their user id.
+    let hidden = is_driver_only(&claims) && route.driver_id.inner() != claims.user_id;
+    if route.tenant_id.inner() != claims.tenant_id || hidden {
         return Err(AppError::NotFound { resource: "Route", id: id.to_string() });
     }
 

@@ -469,6 +469,10 @@ const TEST_TENANT_ID: Uuid = Uuid::from_u128(0x_dead_beef_0000_0000_0000_0000_00
 
 /// Mint a HS256 JWT for the given user_id with admin permissions.
 fn mint_jwt_token(user_id: Uuid, permissions: Vec<String>) -> String {
+    mint_jwt_with_roles(user_id, &["admin"], permissions)
+}
+
+fn mint_jwt_with_roles(user_id: Uuid, roles: &[&str], permissions: Vec<String>) -> String {
     let jwt = JwtService::new(TEST_JWT_SECRET, 3600, 86400);
     let claims = Claims::new(
         user_id,
@@ -476,7 +480,7 @@ fn mint_jwt_token(user_id: Uuid, permissions: Vec<String>) -> String {
         "test-tenant".to_owned(),
         "business".to_owned(),
         "test@logisticos.io".to_owned(),
-        vec!["admin".to_owned()],
+        roles.iter().map(|r| (*r).to_owned()).collect(),
         permissions,
         3600,
     );
@@ -496,9 +500,19 @@ fn dispatcher_token(user_id: Uuid) -> String {
     )
 }
 
-/// Convenience: mint a token for a driver (DISPATCH_VIEW only).
+/// A token carrying exactly what identity grants these roles.
+fn role_token(user_id: Uuid, roles: &[&str]) -> String {
+    let permissions = roles
+        .iter()
+        .flat_map(|r| logisticos_auth::rbac::default_permissions_for_role(r))
+        .map(str::to_owned)
+        .collect();
+    mint_jwt_with_roles(user_id, roles, permissions)
+}
+
+/// Convenience: mint a token for a driver.
 fn driver_token(driver_id: Uuid) -> String {
-    mint_jwt_token(driver_id, vec![permissions::DISPATCH_VIEW.to_owned()])
+    role_token(driver_id, &["driver"])
 }
 
 /// Build a test `Router` wired up to the provided mock repositories.
@@ -1822,21 +1836,6 @@ mod partner_scope {
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
     }
 
-    #[tokio::test]
-    async fn platform_driver_keeps_queue_access() {
-        let app = build_app_with_drivers(vec![]);
-        let token = rider_token(None);
-        let resp = send(app, auth_request(Method::GET, "/v1/queue", &token)).await;
-        assert_eq!(resp.status(), StatusCode::OK);
-    }
-
-    #[tokio::test]
-    async fn platform_driver_keeps_roster_access() {
-        let app = build_app_with_drivers(vec![]);
-        let token = rider_token(None);
-        let resp = send(app, auth_request(Method::GET, "/v1/drivers", &token)).await;
-        assert_eq!(resp.status(), StatusCode::OK);
-    }
 
     #[tokio::test]
     async fn dispatcher_keeps_queue_and_roster_access() {
@@ -1844,6 +1843,78 @@ mod partner_scope {
         for uri in ["/v1/queue", "/v1/drivers"] {
             let resp = send(build_app_with_drivers(vec![]), auth_request(Method::GET, uri, &token)).await;
             assert_eq!(resp.status(), StatusCode::OK, "{uri}");
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// A token that is only a driver reads its own work, not the tenant's.
+// ---------------------------------------------------------------------------
+
+mod driver_only {
+    use super::*;
+
+    fn app_with_route(driver_id: Uuid) -> (Router, Uuid) {
+        let route_repo = MockRouteRepo::default();
+        let route = planned_route_with_stop(TEST_TENANT_ID, driver_id, Uuid::new_v4());
+        let route_id = route.id.inner();
+        route_repo.store.lock().unwrap().insert(route_id, route);
+        let app = build_test_app(
+            route_repo,
+            MockAssignmentRepo::default(),
+            MockDriverAvailRepo::default(),
+        );
+        (app, route_id)
+    }
+
+    async fn get(app: Router, uri: &str, token: &str) -> StatusCode {
+        send(app, auth_request(Method::GET, uri, token)).await.status()
+    }
+
+    #[tokio::test]
+    async fn is_refused_the_tenant_wide_lists() {
+        let token = driver_token(Uuid::new_v4());
+        for uri in ["/v1/queue", "/v1/queue?status=all", "/v1/drivers", "/v1/routes"] {
+            let status = get(build_app_with_drivers(vec![]), uri, &token).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{uri}");
+        }
+    }
+
+    #[tokio::test]
+    async fn reads_its_own_route() {
+        let me = Uuid::new_v4();
+        let (app, route_id) = app_with_route(me);
+        let status = get(app, &format!("/v1/routes/{route_id}"), &driver_token(me)).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn does_not_find_another_drivers_route() {
+        let (app, route_id) = app_with_route(Uuid::new_v4());
+        let token = driver_token(Uuid::new_v4());
+        let status = get(app, &format!("/v1/routes/{route_id}"), &token).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn office_roles_keep_every_read() {
+        let office: [&[&str]; 6] = [
+            &["admin"],
+            &["tenant_admin"],
+            &["dispatcher"],
+            &["readonly"],
+            &["driver", "dispatcher"],
+            &["driver", "readonly"],
+        ];
+        for roles in office {
+            let token = role_token(Uuid::new_v4(), roles);
+            for uri in ["/v1/queue", "/v1/drivers", "/v1/routes"] {
+                let status = get(build_app_with_drivers(vec![]), uri, &token).await;
+                assert_eq!(status, StatusCode::OK, "{roles:?} {uri}");
+            }
+            let (app, id) = app_with_route(Uuid::new_v4());
+            let status = get(app, &format!("/v1/routes/{id}"), &token).await;
+            assert_eq!(status, StatusCode::OK, "{roles:?} route");
         }
     }
 }
