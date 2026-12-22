@@ -129,6 +129,16 @@ pub struct RegisterCommand {
 
 // ─── OTP-based authentication (driver app + customer app) ────────────────────
 
+/// One spelling per destination, so send, verify and the counters agree. Both
+/// identifiers at once is refused: the code must prove the one signed in with.
+fn otp_key_id(phone: Option<&str>, email: Option<&str>) -> Option<String> {
+    match (phone, email) {
+        (Some(p), None) => Some(crate::application::services::tenant_service::normalise_phone(p)),
+        (None, Some(e)) => Some(e.trim().to_lowercase()),
+        _ => None,
+    }
+}
+
 #[derive(Debug, Deserialize, Validate)]
 pub struct OtpSendCommand {
     /// Phone number (E.164 format). Required for phone-based OTP; omit for email-based.
@@ -145,9 +155,14 @@ pub struct OtpSendCommand {
 }
 
 impl OtpSendCommand {
-    /// Returns the identifier used as the Redis key (phone number or email address).
+    /// The phone number or email address the code is delivered to.
     pub fn identifier(&self) -> Option<&str> {
         self.phone_number.as_deref().or(self.email.as_deref())
+    }
+
+    /// Redis key part; `None` unless exactly one identifier is given.
+    pub fn otp_key_id(&self) -> Option<String> {
+        otp_key_id(self.phone_number.as_deref(), self.email.as_deref())
     }
 }
 
@@ -169,9 +184,14 @@ pub struct OtpVerifyCommand {
 }
 
 impl OtpVerifyCommand {
-    /// Returns the identifier used as the Redis key (phone number or email address).
+    /// The phone number or email address the code is delivered to.
     pub fn identifier(&self) -> Option<&str> {
         self.phone_number.as_deref().or(self.email.as_deref())
+    }
+
+    /// Redis key part; `None` unless exactly one identifier is given.
+    pub fn otp_key_id(&self) -> Option<String> {
+        otp_key_id(self.phone_number.as_deref(), self.email.as_deref())
     }
 }
 
@@ -292,4 +312,45 @@ pub struct UpdateUserSelfCommand {
     pub last_name: Option<String>,
     #[serde(default)]
     pub phone_number: Option<String>,
+}
+
+#[cfg(test)]
+mod otp_identifier {
+    use super::*;
+
+    fn send(phone: Option<&str>, email: Option<&str>) -> Option<String> {
+        OtpSendCommand {
+            phone_number: phone.map(str::to_owned),
+            email: email.map(str::to_owned),
+            tenant_slug: None,
+            role: None,
+        }
+        .otp_key_id()
+    }
+
+    fn verify(phone: Option<&str>, email: Option<&str>) -> Option<String> {
+        OtpVerifyCommand {
+            phone_number: phone.map(str::to_owned),
+            email: email.map(str::to_owned),
+            otp_code: "000000".into(),
+            tenant_slug: None,
+            role: None,
+        }
+        .otp_key_id()
+    }
+
+    #[test]
+    fn formats_of_one_phone_or_email_share_a_key() {
+        assert_eq!(send(Some("+63 (917) 123-4567"), None), verify(Some("639171234567"), None));
+        assert_eq!(send(None, Some(" Ana@Example.com ")), verify(None, Some("ana@example.com")));
+        assert_eq!(send(Some("+639171234567"), None).as_deref(), Some("+639171234567"));
+    }
+
+    #[test]
+    fn exactly_one_identifier_is_required() {
+        for f in [send, verify] {
+            assert_eq!(f(None, None), None);
+            assert_eq!(f(Some("+639171234567"), Some("ana@example.com")), None);
+        }
+    }
 }
