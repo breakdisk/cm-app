@@ -85,6 +85,11 @@ impl DriverAvailabilityRepository for PgDriverAvailabilityRepository {
                       $4
                   )
               )
+              -- A store's riders take only their own store's jobs
+              AND NOT EXISTS (
+                  SELECT 1 FROM dispatch.store_projection sp
+                  WHERE sp.carrier_id = d.carrier_id AND sp.tenant_id = d.tenant_id
+              )
               -- Exclude drivers already assigned to an active route
               AND NOT EXISTS (
                   SELECT 1 FROM dispatch.driver_assignments da2

@@ -71,6 +71,8 @@ pub enum RescheduleOutcome {
     NotQueued,
     /// A truck booking owns the row.
     Booked,
+    /// A neighborhood store has it.
+    WithStore,
     Cancelled,
     Delivered,
     /// The shipment was dispatched after the request was made.
@@ -630,6 +632,7 @@ impl PgDispatchQueueRepository {
             Some((_, Some(_), _)) => Some(RescheduleOutcome::Booked),
             Some((status, _, _)) if status == "held" => Some(RescheduleOutcome::Booked),
             Some((status, _, _)) if status == "cancelled" => Some(RescheduleOutcome::Cancelled),
+            Some((status, _, _)) if status == "partner_fulfilment" => Some(RescheduleOutcome::WithStore),
             Some((_, _, Some(dispatched))) if dispatched > requested_at => Some(RescheduleOutcome::Superseded),
             Some(_) => None,
         };
@@ -866,7 +869,7 @@ impl DispatchQueueRepository for PgDispatchQueueRepository {
         let result = sqlx::query(
             "UPDATE dispatch.dispatch_queue
              SET status = 'dispatched', dispatched_at = NOW()
-             WHERE shipment_id = $1",
+             WHERE shipment_id = $1 AND status <> 'partner_fulfilment'",
         )
         .bind(shipment_id)
         .execute(&self.pool)
@@ -919,7 +922,7 @@ impl DispatchQueueRepository for PgDispatchQueueRepository {
                  last_dispatch_error    = 'delivery failed — requeued for retry',
                  last_attempt_at        = NOW()
              WHERE shipment_id = $1
-               AND status NOT IN ('cancelled', 'held')
+               AND status NOT IN ('cancelled', 'held', 'partner_fulfilment')
                -- A booked truck shipment never re-enters platform auto-dispatch.
                AND marketplace_booking_id IS NULL",
         )
@@ -1034,7 +1037,7 @@ impl DispatchQueueRepository for PgDispatchQueueRepository {
             Some((status, owner)) => match status.as_str() {
                 "held" if owner == Some(booking_id) => HoldOutcome::Held,
                 "held" => HoldOutcome::AlreadyBooked,
-                "dispatched" => HoldOutcome::AlreadyDispatched,
+                "dispatched" | "partner_fulfilment" => HoldOutcome::AlreadyDispatched,
                 "cancelled" => HoldOutcome::ShipmentCancelled,
                 // 'pending' cannot reach here except by a concurrent release; treat as taken.
                 _ => HoldOutcome::AlreadyBooked,
