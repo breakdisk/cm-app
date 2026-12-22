@@ -434,7 +434,7 @@ def job_is(s, store, p, status):
 
 
 def assign(store, hub, p, client_ref=None, token=None):
-    return http("hub_ops", "POST", "/v1/store-parcels/assign",
+    return http("hub_ops", "POST", "/v1/store-parcels",
                 {"hub_id": hub, "carrier_id": store["id"], "awb": p["awb"],
                  "client_ref": client_ref or ref(), "device_timestamp": now()},
                 token or store["tenant"]["admin"])
