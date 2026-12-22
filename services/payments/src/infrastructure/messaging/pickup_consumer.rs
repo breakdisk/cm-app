@@ -4,10 +4,10 @@
 //!
 //! On every `pickup.captured` event:
 //!
-//! 1. **Track A (Balikbayan)** — `service_code == "balikbayan"` AND `declared_value_cents > 0`:
+//! 1. **Track A (Balikbayan)** — `service_code == "balikbayan"` AND `cash_collected_cents > 0`:
 //!    Opens (or re-uses) the driver's active ledger for this shift, debits the
-//!    declared value, and saves. This records the driver's cash liability before
-//!    they depart the merchant with the parcel.
+//!    cash the driver reported taking at pickup, and saves. The declared value
+//!    of the goods is never charged; with no cash reported nothing is debited.
 //!
 //! 2. **All other service codes** (standard, express, …):
 //!    No-op — weight-based surcharges are handled by the hub weigh-in consumer
@@ -80,16 +80,22 @@ async fn handle_pickup_captured(
     // ── Only Track A (Balikbayan) triggers a driver ledger debit ──────────────
     // Standard / express pickups are weight-billed at hub — no pre-debit needed.
     let is_track_a = payload.service_code.to_lowercase() == "balikbayan";
-    let debit_cents = payload.declared_value_cents.unwrap_or(0);
-
-    if !is_track_a || debit_cents <= 0 {
+    if !is_track_a {
         tracing::debug!(
             pop_id       = %payload.pop_id,
             service_code = %payload.service_code,
-            "pickup.captured — non-Track-A or zero value; skipping ledger debit"
+            "pickup.captured — non-Track-A; skipping ledger debit"
         );
         return Ok(());
     }
+    let Some(debit_cents) = payload.cash_collected_cents.filter(|c| *c > 0) else {
+        tracing::info!(
+            pop_id    = %payload.pop_id,
+            driver_id = %payload.driver_id,
+            "pickup.captured — no cash reported; skipping ledger debit"
+        );
+        return Ok(());
+    };
 
     let tenant_id = TenantId::from_uuid(payload.tenant_id);
 
@@ -165,4 +171,80 @@ async fn handle_pickup_captured(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    //! Against a real ledger table. Needs Postgres with the payments migrations
+    //! applied. Skipped locally when DATABASE_URL is unset; fatal in CI.
+    use super::*;
+    use crate::infrastructure::db::PgDriverLedgerRepository;
+    use uuid::Uuid;
+
+    async fn repo() -> Option<Arc<PgDriverLedgerRepository>> {
+        let Ok(url) = std::env::var("DATABASE_URL") else {
+            assert!(
+                std::env::var("CI").is_err(),
+                "DATABASE_URL is unset while CI is set; these tests must not be skipped here."
+            );
+            eprintln!("skipping: DATABASE_URL not set (this is fatal when CI is set)");
+            return None;
+        };
+        let pool = sqlx::PgPool::connect(&url).await.expect("connect");
+        Some(Arc::new(PgDriverLedgerRepository::new(pool)))
+    }
+
+    fn event(tenant: Uuid, driver: Uuid, service_code: &str, cash: Option<i64>) -> serde_json::Value {
+        let mut data = serde_json::json!({
+            "pop_id": Uuid::new_v4(), "shipment_id": Uuid::new_v4(), "task_id": Uuid::new_v4(),
+            "tenant_id": tenant, "driver_id": driver,
+            "geofence_verified": true, "barcode_scanned": true,
+            "service_code": service_code, "declared_value_cents": 9_000_000,
+            "captured_at": "2026-01-01T00:00:00Z",
+        });
+        if let Some(c) = cash {
+            data["cash_collected_cents"] = c.into();
+        }
+        serde_json::json!({ "data": data })
+    }
+
+    /// `(balance, debit amounts)` after handling each event in turn.
+    async fn handle(repo: &Arc<PgDriverLedgerRepository>, tenant: Uuid, driver: Uuid,
+                    events: &[serde_json::Value]) -> (i64, Vec<i64>) {
+        for e in events {
+            handle_pickup_captured(repo.clone(), e.clone()).await.expect("handled");
+        }
+        match repo
+            .find_active_for_driver(&TenantId::from_uuid(tenant), driver)
+            .await
+            .expect("read")
+        {
+            Some(l) => (l.balance_cents, l.entries.iter().map(|e| e.amount_cents).collect()),
+            None => (0, Vec::new()),
+        }
+    }
+
+    #[tokio::test]
+    async fn without_reported_cash_nothing_is_debited_whatever_the_declared_value() {
+        let Some(repo) = repo().await else { return };
+        let (t, d) = (Uuid::new_v4(), Uuid::new_v4());
+        let events = [event(t, d, "balikbayan", None), event(t, d, "balikbayan", Some(0))];
+        assert_eq!(handle(&repo, t, d, &events).await, (0, vec![]));
+    }
+
+    #[tokio::test]
+    async fn the_cash_collected_is_debited_and_a_replay_debits_once() {
+        let Some(repo) = repo().await else { return };
+        let (t, d) = (Uuid::new_v4(), Uuid::new_v4());
+        let e = event(t, d, "balikbayan", Some(250_000));
+        assert_eq!(handle(&repo, t, d, &[e.clone(), e]).await, (250_000, vec![250_000]));
+    }
+
+    #[tokio::test]
+    async fn other_services_are_not_debited() {
+        let Some(repo) = repo().await else { return };
+        let (t, d) = (Uuid::new_v4(), Uuid::new_v4());
+        let events = [event(t, d, "standard", Some(250_000))];
+        assert_eq!(handle(&repo, t, d, &events).await, (0, vec![]));
+    }
 }

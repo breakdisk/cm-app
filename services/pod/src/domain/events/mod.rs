@@ -70,6 +70,9 @@ pub struct PickupCaptured {
     /// Declared value in cents — populated for Track A (Balikbayan) pickups.
     #[serde(default)]
     pub declared_value_cents: Option<i64>,
+    /// Cash the driver took at the pickup, when reported. Absent is not zero.
+    #[serde(default)]
+    pub cash_collected_cents: Option<i64>,
     /// Actual weight in grams as measured at pickup (for Track B overage billing).
     #[serde(default)]
     pub actual_weight_g:    Option<i64>,

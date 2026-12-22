@@ -53,6 +53,8 @@ pub struct ProofOfPickup {
     pub service_code:         String,
     /// Declared value in cents — populated for Track A (Balikbayan) shipments.
     pub declared_value_cents: Option<i64>,
+    /// Cash taken at pickup, as reported on submit. `None` when nothing was reported.
+    pub cash_collected_cents: Option<i64>,
 
     // AR dimensioning captured at pickup (driver app VERIFY mode). All optional —
     // NULL for manual / non-AR pickups. Serves the POP size/quantity/fraud audit.
@@ -121,6 +123,7 @@ impl ProofOfPickup {
             scanned_barcode: None,
             service_code,
             declared_value_cents,
+            cash_collected_cents: None,
             verified_length_cm:   None,
             verified_width_cm:    None,
             verified_height_cm:   None,

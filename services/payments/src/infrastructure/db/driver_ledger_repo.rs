@@ -179,6 +179,7 @@ impl DriverLedgerRepository for PgDriverLedgerRepository {
                 VALUES
                     (gen_random_uuid(), $1, $2, $3, 'open', 0, 0, NOW(), NOW())
                 ON CONFLICT (tenant_id, driver_id, COALESCE(shift_id, '00000000-0000-0000-0000-000000000000'))
+                    WHERE status = 'open'
                 DO NOTHING
                 RETURNING id, tenant_id, driver_id, shift_id, status, balance_cents, version, created_at, updated_at
             )
@@ -280,5 +281,34 @@ impl DriverLedgerRepository for PgDriverLedgerRepository {
             ledgers.push(row_to_ledger(r, entries));
         }
         Ok(ledgers)
+    }
+}
+
+#[cfg(test)]
+mod db_tests {
+    //! Needs Postgres with the payments migrations applied. Skipped locally when
+    //! DATABASE_URL is unset; fatal in CI.
+    use super::*;
+
+    #[tokio::test]
+    async fn a_drivers_open_ledger_is_created_once_and_then_reused() {
+        let Ok(url) = std::env::var("DATABASE_URL") else {
+            assert!(
+                std::env::var("CI").is_err(),
+                "DATABASE_URL is unset while CI is set; these tests must not be skipped here."
+            );
+            eprintln!("skipping: DATABASE_URL not set (this is fatal when CI is set)");
+            return;
+        };
+        let repo = PgDriverLedgerRepository::new(PgPool::connect(&url).await.expect("connect"));
+        let tenant = TenantId::from_uuid(Uuid::new_v4());
+        let driver = Uuid::new_v4();
+
+        for shift in [None, Some(Uuid::new_v4())] {
+            let driver = if shift.is_some() { Uuid::new_v4() } else { driver };
+            let first = repo.find_or_create_for_shift(&tenant, driver, shift).await.expect("create");
+            let again = repo.find_or_create_for_shift(&tenant, driver, shift).await.expect("reuse");
+            assert_eq!(first.id, again.id);
+        }
     }
 }

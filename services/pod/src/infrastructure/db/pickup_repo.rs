@@ -34,6 +34,7 @@ struct PopRow {
     scanned_barcode:        Option<String>,
     service_code:           String,
     declared_value_cents:   Option<i64>,
+    cash_collected_cents:   Option<i64>,
     verified_length_cm:     Option<f64>,
     verified_width_cm:      Option<f64>,
     verified_height_cm:     Option<f64>,
@@ -67,6 +68,7 @@ impl From<PopRow> for ProofOfPickup {
             scanned_barcode:        r.scanned_barcode,
             service_code:           r.service_code,
             declared_value_cents:   r.declared_value_cents,
+            cash_collected_cents:   r.cash_collected_cents,
             verified_length_cm:     r.verified_length_cm,
             verified_width_cm:      r.verified_width_cm,
             verified_height_cm:     r.verified_height_cm,
@@ -88,7 +90,7 @@ const SELECT_COLS: &str = r#"
     actual_weight_g, declared_weight_g,
     barcode_scanned, scanned_barcode,
     COALESCE(service_code, 'standard') AS service_code,
-    declared_value_cents,
+    declared_value_cents, cash_collected_cents,
     verified_length_cm, verified_width_cm, verified_height_cm,
     verified_cbm, volumetric_weight_kg, box_quantity, dimension_integrity,
     device_timestamp, captured_at, created_at
@@ -146,9 +148,9 @@ impl PickupRepository for PgPickupRepository {
                     service_code, declared_value_cents,
                     verified_length_cm, verified_width_cm, verified_height_cm,
                     verified_cbm, volumetric_weight_kg, box_quantity, dimension_integrity,
-                    device_timestamp, captured_at, created_at)
+                    device_timestamp, captured_at, created_at, cash_collected_cents)
                VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,
-                       $19,$20,$21,$22,$23,$24,$25,$26,$27,$28)
+                       $19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29)
                ON CONFLICT (id) DO UPDATE SET
                    status                 = EXCLUDED.status,
                    photo_s3_key           = EXCLUDED.photo_s3_key,
@@ -160,6 +162,7 @@ impl PickupRepository for PgPickupRepository {
                    out_of_bounds_handover = EXCLUDED.out_of_bounds_handover,
                    service_code           = EXCLUDED.service_code,
                    declared_value_cents   = EXCLUDED.declared_value_cents,
+                   cash_collected_cents   = EXCLUDED.cash_collected_cents,
                    verified_length_cm     = EXCLUDED.verified_length_cm,
                    verified_width_cm      = EXCLUDED.verified_width_cm,
                    verified_height_cm     = EXCLUDED.verified_height_cm,
@@ -197,6 +200,7 @@ impl PickupRepository for PgPickupRepository {
         .bind(pop.device_timestamp)
         .bind(pop.captured_at)
         .bind(pop.created_at)
+        .bind(pop.cash_collected_cents)
         .execute(&self.pool)
         .await?;
         Ok(())
