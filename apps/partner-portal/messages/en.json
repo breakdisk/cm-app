@@ -42,6 +42,36 @@
       "riders": "Assigning parcels to riders is not available here yet.",
       "earnings": "Balances and settlements are not shown here yet.",
       "settings": "Your store profile is not shown here yet. To change it, contact your administrator."
+    },
+    "refusal": {
+      "NOT_FOUND": "No parcel with this number is held for your store. Check the label and scan again.",
+      "parcel_assigned": "The hub has not sent this parcel yet. Scan it in once the hub has scanned it out.",
+      "parcel_in_transit": "This parcel has not been received yet. Scan it in first.",
+      "parcel_received": "This parcel is already on your shelf. Nothing more to do.",
+      "parcel_with_rider": "This parcel is with a rider. If it is in front of you, contact your administrator.",
+      "parcel_delivered": "This parcel is recorded as delivered. Do not hand it over; contact your administrator.",
+      "parcel_failed": "Delivery failed for this parcel. Scan it in again before doing anything else.",
+      "parcel_return_pending": "This parcel must go back to the hub. Keep it aside.",
+      "parcel_returned": "This parcel was returned to the hub. Do not keep it; contact your administrator.",
+      "parcel_missing": "This parcel is reported missing. Keep it aside and give it back to the hub.",
+      "parcel_damaged": "This parcel is reported damaged. Keep it aside and give it back to the hub.",
+      "not_assigned_to_rider": "This parcel is not assigned to this rider. Keep it on the shelf.",
+      "client_ref_reused": "This scan clashed with an earlier one. Scan the parcel again.",
+      "job_not_found": "One of these parcels is no longer yours to assign. Check the list and try again.",
+      "job_not_assignable": "A parcel is no longer on the shelf, so nothing was assigned. Check the list and try again.",
+      "job_not_assigned": "Only a parcel the rider has not scanned out can be taken back. Check the list.",
+      "rider_not_in_store": "This person is not an active rider of your store. Choose another or contact your administrator.",
+      "rider_busy": "This rider already has a batch. Choose another rider, or wait until it is finished.",
+      "rider_not_cleared": "This rider is not cleared for work. Choose another or contact your administrator.",
+      "store_not_active": "Your store cannot send out new batches now. Contact your administrator.",
+      "VALIDATION_ERROR": "The request was not accepted. Check what you entered and try again.",
+      "UNAUTHORIZED": "Your session has ended. Sign in again, then repeat this.",
+      "FORBIDDEN": "Your account is not allowed to do this. Contact your administrator.",
+      "PARTNER_CONTEXT_REQUIRED": "Your session is not linked to a store. Sign out, sign in again, and repeat this.",
+      "PARTNER_MEMBERSHIP_INACTIVE": "Your store access is suspended. Contact your administrator.",
+      "rate_limited": "Too many requests. Wait a moment, then try again.",
+      "no_answer": "No answer from the server. It may not have been recorded. Retry: it will not be counted twice.",
+      "unknown": "The parcel was not recorded. Try again, and contact your administrator if it keeps happening."
     }
   }
 }
