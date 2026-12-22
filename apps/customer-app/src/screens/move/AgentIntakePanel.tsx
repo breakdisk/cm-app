@@ -1,44 +1,72 @@
 /**
- * The prompt box, opened up: tapping the camera or the mic grows the composer
- * into a full-height conversation with the agent.
+ * The prompt box, opened up: tapping the camera or the mic starts a live chat
+ * with the agent.
  *
- *   Voice — the words appear as they are spoken; "Done" sends them to the AI
- *           layer to read.
- *   Photo — the photo shows as the customer's message while it is read.
+ *   The customer answers by voice, by typing or with a photo, as often as
+ *   needed. Each answer is read by the AI layer and merged into one summary
+ *   card; the agent says what it understood and asks for what is missing.
  *
- * Either way the agent answers with the details a shipment needs to arrive —
- * sender and receiver (name, address, city, country, zip), pieces, weight and
- * size — on an editable card. Nothing is booked here: "Fill the form" opens
- * the booking with exactly what the customer confirmed.
+ * Nothing is booked here: "Yes, this is correct" opens the booking with
+ * exactly what the customer confirmed.
  *
- * Without the AI (down, refused, no signal) nothing is lost: a spoken request
- * goes the old way through the planner, and a photo opens an empty card.
+ * Without the AI (down, refused, no signal) nothing is lost: what was said or
+ * typed stays in the chat, can be sent again, and the card can be filled by
+ * hand. Furniture, whole homes and questions still go to the planner.
  */
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Animated, BackHandler, Easing, Image, Pressable, ScrollView, StyleSheet, Text, TextInput, View,
-  type TextInputProps,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { useSelector } from 'react-redux';
 import { Ionicons } from '@expo/vector-icons';
+import type { RootState } from '../../store';
 import { keyboardOpen, useKeyboardHeight } from '../../hooks/useKeyboardHeight';
 import { readShipmentMessage, readShipmentPhoto, type PhotoReading } from '../../services/api/photoRead';
-import { transcriptText } from './voice';
+import { speechAvailable, transcriptText } from './voice';
 import { useVoiceCapture } from './useVoiceCapture';
 import { routePhoto, type PhotoHandoff } from './photoIntent';
+import { choosePhoto } from './photoPick';
 import {
-  detailsFromReading, isMissing, missingLine, spokenGoesToCard, toPrefill,
-  type DetailField, type PartyDetails, type ShipmentDetails,
+  detailsFromReading, mergeReading, missingDetails, spokenGoesToCard, toPrefill, withProfile,
+  type DetailField, type SenderProfile, type ShipmentDetails,
 } from './intakeDetails';
-import { KIND_LABEL } from './parcelIntent';
-import { HEADING, HEADING_LIGHT, M } from './theme';
-import { PrimaryButton, Stepper } from './ui';
+import { missingQuestion, readContext, replyText } from './intakeChat';
+import { IntakeCard } from './IntakeCard';
+import { HEADING, M } from './theme';
 
 export type IntakeStart = { mode: 'voice' } | { mode: 'photo'; photo: PhotoHandoff };
 
-type Phase = 'listening' | 'reading' | 'review';
+type Action = 'retry' | 'byhand' | 'planner' | 'anyway';
+
+interface PhotoJob {
+  photo: PhotoHandoff;
+  note: string;
+}
+
+interface Msg {
+  id: number;
+  who: 'agent' | 'you' | 'card';
+  text?: string;
+  photo?: string;
+  warn?: boolean;
+  actions?: Action[];
+  /** The photo a "Try again" reads again. */
+  job?: PhotoJob;
+}
+
+const ACTION_LABEL: Record<Action, string> = {
+  retry: 'Try again',
+  byhand: 'Fill in by hand',
+  planner: 'Use the planner',
+  anyway: 'Finish in the form',
+};
 
 const EASE = Easing.bezier(0.16, 1, 0.3, 1);
+/** The longest message the reader accepts. */
+const MAX_TEXT = 2000;
+
+const join = (...parts: string[]) => parts.map((p) => p.trim()).filter(Boolean).join(' ');
 
 export function AgentIntakePanel({ start, note, hasActiveJob, navigation, onClose }: {
   start: IntakeStart;
@@ -52,16 +80,51 @@ export function AgentIntakePanel({ start, note, hasActiveJob, navigation, onClos
   const insets = useSafeAreaInsets();
   const keyboard = useKeyboardHeight();
   const isVoice = start.mode === 'voice';
-  const photo = start.mode === 'photo' ? start.photo : null;
+  const [canSpeak] = useState(speechAvailable);
 
-  const [phase, setPhase] = useState<Phase>(isVoice ? 'listening' : 'reading');
-  const voice = useVoiceCapture(isVoice && phase === 'listening');
-  const heard = transcriptText(voice.said);
-  const [spoken, setSpoken] = useState('');
-  const [reading, setReading] = useState<PhotoReading | null>(null);
-  // Why the read failed, said in the agent's line so a tester can report it.
-  const [failure, setFailure] = useState<string | null>(null);
+  const name = useSelector((s: RootState) => s.auth?.name);
+  const phone = useSelector((s: RootState) => s.auth?.phone);
+  const saved = useSelector((s: RootState) => s.addresses?.list?.find((a) => a.isPrimary));
+  const profile: SenderProfile = {
+    name, phone, address: saved?.street, city: saved?.city, zip: saved?.postalCode, country: saved?.country,
+  };
+
+  const nextId = useRef(1);
+  const msg = (m: Omit<Msg, 'id'>): Msg => ({ id: nextId.current++, ...m });
+  const [msgs, setMsgs] = useState<Msg[]>(() => [
+    start.mode === 'photo'
+      ? msg({ who: 'you', photo: start.photo.uri, text: note.trim() || undefined })
+      : msg({ who: 'agent', text: 'Tell me who it is from, who it goes to, and what you are sending.' }),
+  ]);
+  const push = (...m: Msg[]) => setMsgs((all) => [...all, ...m]);
+  /** Buttons that no longer apply once the chat has moved on. */
+  const retire = (gone: Action[], keepPhotoRetry = true) =>
+    setMsgs((all) => all.map((m) => (m.actions && !(keepPhotoRetry && m.job)
+      ? { ...m, actions: m.actions.filter((a) => !gone.includes(a)) }
+      : m)));
+
+  // The card is read and merged from async work, so the ref is the truth.
   const [details, setDetails] = useState<ShipmentDetails | null>(null);
+  const detailsRef = useRef<ShipmentDetails | null>(null);
+  const keep = (d: ShipmentDetails) => { detailsRef.current = d; setDetails(d); };
+  const [editing, setEditing] = useState(false);
+
+  const [reading, setReading] = useState<'photo' | 'text' | null>(null);
+  const busy = useRef(false);
+  const begin = (what: 'photo' | 'text') => { busy.current = true; setReading(what); };
+  const end = () => { busy.current = false; setReading(null); };
+
+  const asked = useRef<DetailField[]>([]);
+  /** Said or typed, not yet read: it goes out again with the next message. */
+  const unread = useRef('');
+  const photoShown = useRef<{ uri: string; status: 'read' | 'unread' } | null>(null);
+
+  const [typed, setTyped] = useState(isVoice ? note.trim() : '');
+  const [micOn, setMicOn] = useState(isVoice);
+  const voice = useVoiceCapture(micOn);
+  const heard = micOn ? transcriptText(voice.said) : '';
+
+  const alive = useRef(true);
 
   // Grows out of the composer: up from the bottom, settling with the
   // platform's spring-out curve.
@@ -78,81 +141,202 @@ export function AgentIntakePanel({ start, note, hasActiveJob, navigation, onClos
     return () => sub.remove();
   }); // re-bound each render so it closes over the latest state
 
-  // A photo is read the moment the panel opens.
-  useEffect(() => {
-    if (!photo) return;
-    let live = true;
-    readShipmentPhoto(photo.base64, photo.mediaType, note).then(({ reading: r, failure: why }) => {
-      if (!live) return;
-      setFailure(why);
-      if (r && r.kind === 'load') {
-        // Furniture or a pallet: a vehicle, not a courier. The planner sizes it.
-        const next = routePhoto(r, note);
-        if (next.to === 'plan') { onClose(true); navigation.navigate('MovePlan', { parsed: next.parsed }); return; }
-      }
-      setReading(r);
-      setDetails(detailsFromReading(r, note));
-      setPhase('review');
-    });
-    return () => { live = false; };
-  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+  function toPlanner(text: string) {
+    onClose(true);
+    navigation.navigate('MoveThinking', { prompt: text, mode: isVoice ? 'voice' : 'prompt', hasActiveJob });
+  }
 
-  async function readSpoken() {
-    const text = [note.trim(), heard.trim()].filter(Boolean).join(' ');
-    if (!text) return;
-    voice.stop();
-    setSpoken(text);
-    setPhase('reading');
-    const { reading: r } = await readShipmentMessage(text);
-    if (!spokenGoesToCard(r)) {
-      // Not a parcel — furniture, a whole home, a question about a delivery —
-      // or the AI is not answering: the planner reads it, as before.
-      onClose(true);
-      navigation.navigate('MoveThinking', { prompt: text, mode: 'voice', hasActiveJob });
+  /** Put a reading into the card, then say what it gave and ask for the rest. */
+  function apply(r: PhotoReading, said: string, sent: ShipmentDetails | null, unclearPhoto = false) {
+    const prev = detailsRef.current;
+    const next = prev ? mergeReading(prev, r, said, sent) : withProfile(detailsFromReading(r, said), profile);
+    keep(next);
+    let reply = replyText(prev, next);
+    if (unclearPhoto) {
+      reply = missingQuestion(next);
+      reply = { ...reply, text: `I couldn't make out a shipment in that photo. ${reply.text}` };
+    }
+    asked.current = reply.asked;
+    retire(['byhand', 'planner', 'anyway']);
+    setMsgs((all) => [...all.filter((m) => m.who !== 'card'), msg({ who: 'card' }), msg({ who: 'agent', text: reply.text })]);
+  }
+
+  async function runText(text: string) {
+    begin('text');
+    const sent = detailsRef.current;
+    const { reading: r, failure } = await readShipmentMessage(text, sent ? readContext(sent, asked.current) : undefined);
+    if (!alive.current) return;
+    end();
+    if (!r) {
+      unread.current = text;
+      push(msg({
+        who: 'agent',
+        warn: true,
+        text: `I couldn't read that: ${failure ?? 'no answer'}. Your words are kept — try again, or type more.`,
+        actions: detailsRef.current ? ['retry'] : ['retry', 'byhand', 'planner'],
+      }));
       return;
     }
-    setReading(r);
-    setDetails(detailsFromReading(r, text));
-    setPhase('review');
+    unread.current = '';
+    // Furniture, a whole home, a question about a delivery: the planner's job.
+    if (!detailsRef.current && !spokenGoesToCard(r)) { toPlanner(text); return; }
+    apply(r, text, sent);
+  }
+
+  async function runPhoto(job: PhotoJob) {
+    begin('photo');
+    const { reading: r, failure } = await readShipmentPhoto(job.photo.base64, job.photo.mediaType, job.note);
+    if (!alive.current) return;
+    end();
+    if (!r) {
+      photoShown.current ??= { uri: job.photo.uri, status: 'unread' };
+      unread.current = job.note;
+      push(msg({
+        who: 'agent',
+        warn: true,
+        text: `I couldn't read the photo: ${failure ?? 'no answer'}. Try again, or type the details.`,
+        actions: detailsRef.current ? ['retry'] : ['retry', 'byhand'],
+        job,
+      }));
+      return;
+    }
+    // Furniture or a pallet: a vehicle, not a courier. The planner sizes it.
+    if (r.kind === 'load' && !detailsRef.current) {
+      const route = routePhoto(r, job.note);
+      if (route.to === 'plan') { onClose(true); navigation.navigate('MovePlan', { parsed: route.parsed }); return; }
+    }
+    unread.current = '';
+    const unclear = r.kind === 'unclear';
+    if (!unclear || photoShown.current?.status !== 'read') {
+      photoShown.current = { uri: job.photo.uri, status: unclear ? 'unread' : 'read' };
+    }
+    apply(r, job.note, null, unclear);
+  }
+
+  // A photo is read the moment the panel opens.
+  useEffect(() => {
+    alive.current = true;
+    if (start.mode === 'photo') runPhoto({ photo: start.photo, note: note.trim() });
+    return () => { alive.current = false; };
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+
+  /** Stop the mic and hand back what it heard. */
+  function closeMic() {
+    if (!micOn) return;
+    voice.stop();
+    voice.reset();
+    setMicOn(false);
+  }
+
+  function send() {
+    const fresh = join(typed, heard);
+    if (!fresh || busy.current) return;
+    closeMic();
+    setTyped('');
+    retire(['retry', 'byhand', 'planner', 'anyway']);
+    push(msg({ who: 'you', text: fresh }));
+    runText(join(unread.current, fresh).slice(-MAX_TEXT));
+  }
+
+  function toggleMic() {
+    if (!micOn) setMicOn(true);
+    else if (voice.listening) voice.stop();
+    else voice.begin();
+  }
+
+  function addPhoto() {
+    voice.stop();
+    choosePhoto((photo) => {
+      if (!alive.current || busy.current) return;
+      const words = typed.trim();
+      setTyped('');
+      push(msg({ who: 'you', photo: photo.uri, text: words || undefined }));
+      runPhoto({ photo, note: join(unread.current, words) });
+    });
+  }
+
+  function act(action: Action, from: Msg) {
+    if (busy.current) return;
+    if (action === 'retry') {
+      setMsgs((all) => all.map((m) => (m.id === from.id ? { ...m, actions: [] } : m)));
+      if (from.job) runPhoto(from.job);
+      else if (unread.current) runText(unread.current);
+    } else if (action === 'byhand') {
+      if (detailsRef.current) return;
+      keep(withProfile(detailsFromReading(null, unread.current), profile));
+      setEditing(true);
+      retire(['byhand', 'planner'], false);
+      push(msg({ who: 'card' }));
+    } else if (action === 'planner') {
+      toPlanner(unread.current || note.trim());
+    } else {
+      fillForm();
+    }
+  }
+
+  function fillForm() {
+    const d = detailsRef.current;
+    if (!d) return;
+    const shown = photoShown.current;
+    onClose(true);
+    navigation.navigate('Booking', {
+      prefill: toPrefill(d),
+      fromMove: true,
+      confirmed: true,
+      ...(shown ? { photo: shown } : {}),
+    });
   }
 
   function confirm() {
-    if (!details) return;
-    onClose(true);
-    navigation.navigate('Booking', {
-      prefill: toPrefill(details),
-      fromMove: true,
-      confirmed: true,
-      ...(photo ? { photo: { uri: photo.uri, status: reading && reading.kind !== 'unclear' ? 'read' : 'unread' } } : {}),
-    });
+    const d = detailsRef.current;
+    if (!d || busy.current) return;
+    if (!missingDetails(d).length) { fillForm(); return; }
+    const q = missingQuestion(d);
+    asked.current = q.asked;
+    setEditing(false);
+    retire(['anyway']);
+    push(msg({ who: 'agent', text: `Before I fill the form: ${q.text}`, actions: ['anyway'] }));
   }
 
-  // While listening, the newest words stay in view. Once the card arrives,
-  // it opens with the agent's reply (and the photo's foot) still on screen,
-  // not scrolled past them to the last field.
+  const input = useRef<TextInput>(null);
+  function revise() {
+    asked.current = [];
+    setEditing(false);
+    push(msg({ who: 'agent', text: 'What should I change? Tell me, or tap Edit and type it in the card.' }));
+    input.current?.focus();
+  }
+
+  // The thread follows the newest message.
   const scroll = useRef<ScrollView>(null);
-  const agentY = useRef(0);
   useEffect(() => {
-    if (phase === 'review') {
-      const t = setTimeout(() => scroll.current?.scrollTo({ y: Math.max(0, agentY.current - 120), animated: true }), 60);
-      return () => clearTimeout(t);
+    const t = setTimeout(() => scroll.current?.scrollToEnd({ animated: true }), 60);
+    return () => clearTimeout(t);
+  }, [msgs.length, reading, heard]);
+
+  // With the keyboard up, the card field being typed in stays in view.
+  const content = useRef<View>(null);
+  const field = useRef<TextInput | null>(null);
+  function reveal() {
+    if (!field.current || !content.current) {
+      scroll.current?.scrollToEnd({ animated: true });
+      return;
     }
-    scroll.current?.scrollToEnd({ animated: true });
-  }, [phase, heard]);
-
-  const agentLine = phase === 'listening'
-    ? (voice.error ?? (voice.listening ? 'Listening. Say who it is from, who it goes to, and what you are sending.' : 'Tap the mic to talk.'))
-    : phase === 'reading'
-      ? (photo ? 'Reading the photo: the label, the addresses, the pieces.' : 'Reading what you said.')
-      : reading && reading.kind !== 'unclear'
-        ? 'Here is what I got. Check it and fix anything — then I fill in the booking form.'
-        : photo
-          ? (reading
-            ? "I couldn't make out a shipment in that photo. Fill in the details and I'll take it from there."
-            : `I couldn't read the photo: ${failure ?? 'no answer'}. Fill in the details and I'll take it from there.`)
-          : 'Fill in the details below.';
-
+    field.current.measureLayout(
+      content.current as any,
+      (_x, y) => scroll.current?.scrollTo({ y: Math.max(0, y - 60), animated: true }),
+      () => {},
+    );
+  }
   const kb = keyboardOpen(keyboard);
+  useEffect(() => {
+    if (!kb) return;
+    const t = setTimeout(reveal, 120);
+    return () => clearTimeout(t);
+  }, [kb]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const canSend = !!join(typed, heard) && !reading;
+  const micStatus = !micOn ? null
+    : voice.error ?? (voice.listening ? `Listening · ${voice.secondsLeft}s left` : heard ? 'Paused · send it, or tap the mic for more' : 'Tap the mic to talk');
 
   return (
     <Animated.View
@@ -165,73 +349,132 @@ export function AgentIntakePanel({ start, note, hasActiveJob, navigation, onClos
       <View style={[s.sheet, { marginTop: insets.top + 8, paddingBottom: kb ? keyboard : insets.bottom + keyboard }]}>
         <View style={s.head}>
           <View style={s.agentMark}><View style={s.agentDot} /></View>
-          <Text style={s.kicker}>{isVoice ? 'Talk it through' : 'From your photo'}</Text>
+          <Text style={s.kicker} numberOfLines={1}>{isVoice ? 'Talk it through' : 'From your photo'}</Text>
           <Pressable onPress={close} hitSlop={8} accessibilityRole="button" accessibilityLabel="Close" style={({ pressed }) => [s.close, pressed && s.pressed]}>
             <Ionicons name="close" size={20} color="rgba(242,246,250,0.8)" />
           </Pressable>
         </View>
 
-        <ScrollView
-          ref={scroll}
-          style={{ flex: 1 }}
-          contentContainerStyle={{ paddingHorizontal: 16, paddingBottom: 20 }}
-          keyboardShouldPersistTaps="handled"
-        >
-          {/* The customer's side: the photo, or the words as they come. */}
-          {photo ? (
-            <View style={s.userPhotoWrap}>
-              <Image source={{ uri: photo.uri }} style={s.userPhoto} resizeMode="cover" accessibilityLabel="Your photo" />
-              {!!note.trim() && <Text style={s.userNote}>{note.trim()}</Text>}
-            </View>
-          ) : (
-            <View style={s.userBubble}>
-              <Text style={s.userText}>
-                {phase === 'listening'
-                  ? (heard ? <>{voice.said.committed}{voice.said.committed && voice.said.interim ? ' ' : ''}<Text style={s.interim}>{voice.said.interim}</Text></> : <Text style={s.placeholder}>Say what you are sending…</Text>)
-                  : spoken}
-              </Text>
-            </View>
-          )}
+        <ScrollView ref={scroll} style={{ flex: 1 }} keyboardShouldPersistTaps="handled">
+          <View ref={content} collapsable={false} style={s.thread}>
+            {msgs.map((m) => {
+              if (m.who === 'card') {
+                return details ? (
+                  <IntakeCard
+                    key="card"
+                    details={details}
+                    editing={editing}
+                    busy={!!reading}
+                    onChange={keep}
+                    onEdit={(on) => { field.current = null; setEditing(on); }}
+                    onConfirm={confirm}
+                    onRevise={revise}
+                    onFieldFocus={(f) => { field.current = f; setTimeout(reveal, 120); }}
+                  />
+                ) : null;
+              }
+              if (m.who === 'you') {
+                return m.photo ? (
+                  <View key={m.id} style={s.userPhotoWrap}>
+                    <Image source={{ uri: m.photo }} style={s.userPhoto} resizeMode="cover" accessibilityLabel="Your photo" />
+                    {!!m.text && <Text style={s.userNote}>{m.text}</Text>}
+                  </View>
+                ) : (
+                  <View key={m.id} style={s.userBubble}><Text style={s.userText}>{m.text}</Text></View>
+                );
+              }
+              return (
+                <View key={m.id} style={s.agentRow}>
+                  <View style={s.agentAvatar}><Ionicons name="sparkles" size={13} color={M.accent} /></View>
+                  <View style={{ flex: 1 }}>
+                    <Text style={[s.agentText, m.warn && { color: M.amberText }]} accessibilityLiveRegion="polite">{m.text}</Text>
+                    {!!m.actions?.length && (
+                      <View style={s.actions}>
+                        {m.actions.map((a) => (
+                          <Pressable
+                            key={a}
+                            onPress={() => act(a, m)}
+                            disabled={!!reading}
+                            accessibilityRole="button"
+                            style={({ pressed }) => [s.action, pressed && s.pressed, !!reading && s.dim]}
+                          >
+                            <Text style={s.actionText}>{ACTION_LABEL[a]}</Text>
+                          </Pressable>
+                        ))}
+                      </View>
+                    )}
+                  </View>
+                </View>
+              );
+            })}
 
-          <View style={s.agentRow} onLayout={(e) => { agentY.current = e.nativeEvent.layout.y; }}>
-            <View style={s.agentAvatar}><Ionicons name="sparkles" size={13} color={M.accent} /></View>
-            <View style={{ flex: 1 }}>
-              <Text style={[s.agentText, phase === 'listening' && voice.error ? { color: M.amberText } : null]}>{agentLine}</Text>
-              {phase === 'reading' && <ReadingDots />}
-            </View>
-          </View>
+            {!!heard && (
+              <View style={s.userBubble}>
+                <Text style={s.userText}>
+                  {voice.said.committed}{voice.said.committed && voice.said.interim ? ' ' : ''}
+                  <Text style={s.interim}>{voice.said.interim}</Text>
+                </Text>
+              </View>
+            )}
 
-          {phase === 'review' && details && (
-            <DetailsCard details={details} onChange={setDetails} />
-          )}
-        </ScrollView>
-
-        {!kb && (
-          <View style={s.footer}>
-            {phase === 'listening' && (
-              <View style={s.footerRow}>
-                <Pressable
-                  onPress={voice.listening ? voice.stop : voice.begin}
-                  accessibilityRole="button"
-                  accessibilityLabel={voice.listening ? 'Stop listening' : 'Start listening'}
-                  style={({ pressed }) => [s.micBig, voice.listening && s.micLive, pressed && s.pressed]}
-                >
-                  <Ionicons name={voice.listening ? 'stop' : 'mic'} size={24} color={voice.listening ? M.accentInk : M.accent} />
-                </Pressable>
+            {!!reading && (
+              <View style={s.agentRow}>
+                <View style={s.agentAvatar}><Ionicons name="sparkles" size={13} color={M.accent} /></View>
                 <View style={{ flex: 1 }}>
-                  <Text style={s.timer}>{voice.listening ? `${voice.secondsLeft}s left` : heard ? 'Paused' : ''}</Text>
-                  <PrimaryButton label="DONE — READ IT" onPress={readSpoken} disabled={!heard.trim()} />
+                  <Text style={s.agentText}>{reading === 'photo' ? 'Reading the photo.' : 'Reading that.'}</Text>
+                  <ReadingDots />
                 </View>
               </View>
             )}
-            {phase === 'review' && details && (
-              <>
-                <Text style={s.missing}>{missingLine(details)}</Text>
-                <PrimaryButton label="LOOKS RIGHT — FILL THE FORM" onPress={confirm} />
-              </>
-            )}
           </View>
-        )}
+        </ScrollView>
+
+        <View style={s.footer}>
+          {!!micStatus && <Text style={[s.status, !!voice.error && { color: M.amberText }]}>{micStatus}</Text>}
+          <View style={s.inputRow}>
+            {canSpeak && (
+              <Pressable
+                onPress={toggleMic}
+                accessibilityRole="button"
+                accessibilityLabel={voice.listening ? 'Stop listening' : 'Start listening'}
+                style={({ pressed }) => [s.round, voice.listening && s.micLive, pressed && s.pressed]}
+              >
+                <Ionicons name={voice.listening ? 'stop' : 'mic-outline'} size={21} color={voice.listening ? M.accentInk : M.accent} />
+              </Pressable>
+            )}
+            <Pressable
+              onPress={addPhoto}
+              disabled={!!reading}
+              accessibilityRole="button"
+              accessibilityLabel="Add a photo"
+              style={({ pressed }) => [s.round, pressed && s.pressed, !!reading && s.dim]}
+            >
+              <Ionicons name="camera-outline" size={21} color={M.accent} />
+            </Pressable>
+            <TextInput
+              ref={input}
+              value={typed}
+              onChangeText={setTyped}
+              onFocus={() => { field.current = null; }}
+              placeholder="Type here"
+              placeholderTextColor={M.faint}
+              multiline
+              maxLength={MAX_TEXT}
+              accessibilityLabel="Your message"
+              style={s.input}
+            />
+            <Pressable
+              onPress={send}
+              disabled={!canSend}
+              accessibilityRole="button"
+              accessibilityLabel="Send"
+              accessibilityState={{ disabled: !canSend }}
+              style={({ pressed }) => [s.round, s.send, pressed && s.pressed, !canSend && s.dim]}
+            >
+              <Ionicons name="arrow-up" size={21} color={M.accentInk} />
+            </Pressable>
+          </View>
+        </View>
       </View>
     </Animated.View>
   );
@@ -256,126 +499,36 @@ function ReadingDots() {
   );
 }
 
-/** The details, editable in place. A blank needed field is marked, not blocked. */
-function DetailsCard({ details, onChange }: { details: ShipmentDetails; onChange: (d: ShipmentDetails) => void }) {
-  const setParty = (side: 'sender' | 'receiver', key: keyof PartyDetails, value: string) =>
-    onChange({ ...details, [side]: { ...details[side], [key]: value } });
-  const set = (key: 'weightKg' | 'length' | 'width' | 'height', value: string) => onChange({ ...details, [key]: value });
-  const miss = (f: DetailField) => isMissing(details, f);
-
-  const party = (side: 'sender' | 'receiver', title: string) => {
-    const p = details[side];
-    return (
-      <View style={s.section}>
-        <Text style={s.sectionTitle}>{title}</Text>
-        <CardField label="Name" value={p.name} onChangeText={(v) => setParty(side, 'name', v)} missing={miss(`${side}.name`)} autoCapitalize="words" />
-        <CardField label="Address" value={p.address} onChangeText={(v) => setParty(side, 'address', v)} missing={miss(`${side}.address`)} />
-        <View style={s.pair}>
-          <CardField label="City" value={p.city} onChangeText={(v) => setParty(side, 'city', v)} missing={miss(`${side}.city`)} style={{ flex: 1.4 }} autoCapitalize="words" />
-          <CardField label="Zip code" value={p.zip} onChangeText={(v) => setParty(side, 'zip', v)} missing={miss(`${side}.zip`)} style={{ flex: 1 }} autoCapitalize="characters" />
-        </View>
-        <View style={s.pair}>
-          <CardField
-            label="Country"
-            value={p.country}
-            onChangeText={(v) => setParty(side, 'country', v.replace(/[^A-Za-z]/g, '').slice(0, 2).toUpperCase())}
-            missing={miss(`${side}.country`)}
-            placeholder="PH"
-            autoCapitalize="characters"
-            maxLength={2}
-            style={{ flex: 1 }}
-            accessibilityHint="Two-letter country code, like PH or AE"
-          />
-          <CardField label="Phone" value={p.phone} onChangeText={(v) => setParty(side, 'phone', v)} keyboardType="phone-pad" style={{ flex: 1.4 }} />
-        </View>
-      </View>
-    );
-  };
-
-  return (
-    <View style={s.card}>
-      <View style={s.cardTop}>
-        <Text style={s.cardKind}>{KIND_LABEL[details.kind]}</Text>
-        {!!details.description && <Text style={s.cardDesc} numberOfLines={2}>{details.description}</Text>}
-      </View>
-      {party('sender', 'Sender')}
-      {party('receiver', 'Receiver')}
-      <View style={s.section}>
-        <Text style={s.sectionTitle}>Shipment</Text>
-        <View style={s.piecesRow}>
-          <Text style={s.piecesLabel}>Number of pieces</Text>
-          <Stepper value={details.pieces} min={1} max={20} label="pieces" onChange={(n) => onChange({ ...details, pieces: n })} />
-        </View>
-        <CardField label="Weight (kg)" value={details.weightKg} onChangeText={(v) => set('weightKg', v)} missing={miss('weightKg')} keyboardType="decimal-pad" />
-        <Text style={[s.fieldLabel, miss('dimensions') && s.fieldLabelMissing]}>
-          Dimensions (cm){miss('dimensions') ? ' · needed' : ''}
-        </Text>
-        <View style={s.pair}>
-          <CardField bare placeholder="L" value={details.length} onChangeText={(v) => set('length', v)} keyboardType="decimal-pad" missing={!details.length} accessibilityLabel="Length in centimetres" style={{ flex: 1 }} />
-          <CardField bare placeholder="W" value={details.width} onChangeText={(v) => set('width', v)} keyboardType="decimal-pad" missing={!details.width} accessibilityLabel="Width in centimetres" style={{ flex: 1 }} />
-          <CardField bare placeholder="H" value={details.height} onChangeText={(v) => set('height', v)} keyboardType="decimal-pad" missing={!details.height} accessibilityLabel="Height in centimetres" style={{ flex: 1 }} />
-        </View>
-      </View>
-    </View>
-  );
-}
-
-function CardField({ label, missing, bare, style, ...input }: TextInputProps & { label?: string; missing?: boolean; bare?: boolean; style?: any }) {
-  return (
-    <View style={[{ marginTop: bare ? 0 : 10 }, style]}>
-      {!bare && (
-        <Text style={[s.fieldLabel, missing && s.fieldLabelMissing]}>
-          {label}{missing ? ' · needed' : ''}
-        </Text>
-      )}
-      <TextInput
-        placeholderTextColor={M.faint}
-        accessibilityLabel={input.accessibilityLabel ?? label}
-        style={[s.field, missing && s.fieldMissing]}
-        {...input}
-      />
-    </View>
-  );
-}
-
 const s = StyleSheet.create({
   root:          { backgroundColor: 'rgba(5,8,16,0.72)', zIndex: 20, elevation: 20 },
   sheet:         { flex: 1, marginHorizontal: 10, borderTopLeftRadius: 28, borderTopRightRadius: 28, backgroundColor: '#0B0F16', borderWidth: 1, borderBottomWidth: 0, borderColor: 'rgba(255,255,255,0.12)', overflow: 'hidden' },
-  head:          { flexDirection: 'row', alignItems: 'center', gap: 10, paddingHorizontal: 16, paddingTop: 14, paddingBottom: 10 },
+  head:          { flexDirection: 'row', alignItems: 'center', gap: 10, paddingHorizontal: 16, paddingTop: 12, paddingBottom: 8 },
   agentMark:     { width: 22, height: 22, borderRadius: 11, borderWidth: 1, borderColor: 'rgba(0,229,255,0.5)', alignItems: 'center', justifyContent: 'center' },
   agentDot:      { width: 8, height: 8, borderRadius: 4, backgroundColor: M.accent },
   kicker:        { flex: 1, fontFamily: HEADING, fontSize: 12, letterSpacing: 1.8, textTransform: 'uppercase', color: M.label },
-  close:         { width: 40, height: 40, borderRadius: 12, alignItems: 'center', justifyContent: 'center', borderWidth: 1, borderColor: M.hairlineStrong },
+  close:         { width: 44, height: 44, borderRadius: 12, alignItems: 'center', justifyContent: 'center', borderWidth: 1, borderColor: M.hairlineStrong },
   pressed:       { transform: [{ scale: 0.94 }] },
-  userBubble:    { alignSelf: 'flex-end', maxWidth: '92%', marginTop: 8, paddingHorizontal: 16, paddingVertical: 14, borderRadius: 22, borderBottomRightRadius: 6, backgroundColor: M.accentTint, borderWidth: 1, borderColor: M.accentBorder },
-  userText:      { fontFamily: HEADING_LIGHT, fontSize: 24, lineHeight: 30, color: M.ink },
+  dim:           { opacity: 0.45 },
+  thread:        { paddingHorizontal: 14, paddingBottom: 18 },
+  userBubble:    { alignSelf: 'flex-end', maxWidth: '88%', marginTop: 12, paddingHorizontal: 14, paddingVertical: 10, borderRadius: 18, borderBottomRightRadius: 5, backgroundColor: M.accentTint, borderWidth: 1, borderColor: M.accentBorder },
+  userText:      { fontSize: 16, lineHeight: 23, color: M.ink },
   interim:       { color: 'rgba(242,246,250,0.55)' },
-  placeholder:   { color: M.faint },
-  userPhotoWrap: { alignSelf: 'flex-end', width: '82%', marginTop: 8, borderRadius: 22, borderBottomRightRadius: 6, overflow: 'hidden', backgroundColor: M.accentTint, borderWidth: 1, borderColor: M.accentBorder },
+  userPhotoWrap: { alignSelf: 'flex-end', width: '72%', marginTop: 12, borderRadius: 18, borderBottomRightRadius: 5, overflow: 'hidden', backgroundColor: M.accentTint, borderWidth: 1, borderColor: M.accentBorder },
   userPhoto:     { width: '100%', aspectRatio: 4 / 3 },
   userNote:      { paddingHorizontal: 14, paddingVertical: 10, fontSize: 14, lineHeight: 20, color: M.ink },
-  agentRow:      { flexDirection: 'row', gap: 10, marginTop: 18 },
+  agentRow:      { flexDirection: 'row', gap: 10, marginTop: 14 },
   agentAvatar:   { width: 26, height: 26, borderRadius: 13, alignItems: 'center', justifyContent: 'center', backgroundColor: M.accentTint, borderWidth: 1, borderColor: M.accentBorder, marginTop: 1 },
   agentText:     { fontSize: 15, lineHeight: 22, color: M.ink },
+  actions:       { flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginTop: 10 },
+  action:        { minHeight: 44, paddingHorizontal: 16, borderRadius: 14, alignItems: 'center', justifyContent: 'center', borderWidth: 1, borderColor: M.accentBorder, backgroundColor: M.accentTint },
+  actionText:    { fontSize: 14, color: M.accent },
   dots:          { flexDirection: 'row', gap: 6, marginTop: 10 },
   dot:           { width: 7, height: 7, borderRadius: 4, backgroundColor: M.accent },
-  card:          { marginTop: 16, borderRadius: 22, padding: 14, backgroundColor: M.panel, borderWidth: 1, borderColor: M.hairlineStrong },
-  cardTop:       { paddingBottom: 4 },
-  cardKind:      { fontFamily: HEADING, fontWeight: '700', fontSize: 20, color: M.ink },
-  cardDesc:      { fontSize: 13, lineHeight: 19, color: M.muted, marginTop: 2 },
-  section:       { marginTop: 14, paddingTop: 12, borderTopWidth: 1, borderTopColor: M.hairline },
-  sectionTitle:  { fontFamily: HEADING, fontSize: 11, letterSpacing: 1.6, textTransform: 'uppercase', color: M.label },
-  pair:          { flexDirection: 'row', gap: 8 },
-  fieldLabel:    { fontSize: 11, color: M.faint, marginBottom: 5, marginTop: 10 },
-  fieldLabelMissing: { color: M.amberText },
-  field:         { minHeight: 46, borderRadius: 12, paddingHorizontal: 12, paddingVertical: 9, fontSize: 15, color: M.ink, backgroundColor: 'rgba(255,255,255,0.05)', borderWidth: 1, borderColor: M.hairlineStrong },
-  fieldMissing:  { borderColor: M.amberBorder, backgroundColor: M.amberTint },
-  piecesRow:     { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginTop: 10 },
-  piecesLabel:   { fontSize: 14, color: M.ink },
-  footer:        { paddingHorizontal: 16, paddingTop: 10, paddingBottom: 14, borderTopWidth: 1, borderTopColor: M.hairline },
-  footerRow:     { flexDirection: 'row', alignItems: 'flex-end', gap: 12 },
-  micBig:        { width: 60, height: 60, borderRadius: 18, alignItems: 'center', justifyContent: 'center', backgroundColor: M.accentTint, borderWidth: 1, borderColor: M.accentBorder },
+  footer:        { paddingHorizontal: 10, paddingTop: 8, paddingBottom: 10, borderTopWidth: 1, borderTopColor: M.hairline },
+  status:        { fontSize: 12, lineHeight: 17, color: M.muted, marginBottom: 6, paddingHorizontal: 4 },
+  inputRow:      { flexDirection: 'row', alignItems: 'flex-end', gap: 6 },
+  round:         { width: 44, height: 44, borderRadius: 14, alignItems: 'center', justifyContent: 'center', backgroundColor: M.accentTint, borderWidth: 1, borderColor: M.accentBorder },
   micLive:       { backgroundColor: M.accent, borderColor: M.accent, shadowColor: M.accent, shadowOpacity: 0.6, shadowRadius: 14, elevation: 8 },
-  timer:         { fontSize: 11, letterSpacing: 1.6, textTransform: 'uppercase', color: M.label, marginBottom: 8, minHeight: 14 },
-  missing:       { fontSize: 12, lineHeight: 17, color: M.muted, marginBottom: 10 },
+  send:          { backgroundColor: M.accent, borderColor: M.accent },
+  input:         { flex: 1, minWidth: 0, minHeight: 44, maxHeight: 108, borderRadius: 14, paddingHorizontal: 12, paddingVertical: 10, fontSize: 16, color: M.ink, textAlignVertical: 'top', backgroundColor: 'rgba(255,255,255,0.05)', borderWidth: 1, borderColor: M.hairlineStrong },
 });

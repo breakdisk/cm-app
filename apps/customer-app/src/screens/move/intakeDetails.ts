@@ -30,6 +30,12 @@ export interface ShipmentDetails {
   length: string;
   width: string;
   height: string;
+  /** How a box travels abroad; '' until said or chosen. */
+  freight: '' | 'sea' | 'air';
+  /** False while `kind` is only the default, so a later reading may set it. */
+  kindKnown: boolean;
+  /** Sender fields filled from the signed-in customer, not from them saying so. */
+  fromProfile: DetailField[];
 }
 
 export const EMPTY_PARTY: PartyDetails = { name: '', phone: '', address: '', city: '', country: '', zip: '' };
@@ -85,6 +91,9 @@ export function detailsFromReading(reading: PhotoReading | null, said: string): 
 
   return {
     kind,
+    kindKnown: readKind === 'parcel' || readKind === 'document' || readKind === 'balikbayan' || !!typedKind,
+    freight: freightSaid(said),
+    fromProfile: [],
     description,
     sender,
     receiver,
@@ -98,27 +107,50 @@ export function detailsFromReading(reading: PhotoReading | null, said: string): 
 
 export type DetailField = `${'sender' | 'receiver'}.${keyof PartyDetails}` | 'weightKg' | 'dimensions';
 
-/** The fields a booking can't go out without, in the order the card shows them. */
-const NEEDED: { field: DetailField; label: string }[] = [
-  { field: 'sender.name', label: 'sender name' },
-  { field: 'sender.address', label: 'sender address' },
-  { field: 'sender.city', label: 'sender city' },
-  { field: 'sender.country', label: 'sender country' },
-  { field: 'sender.zip', label: 'sender zip code' },
-  { field: 'receiver.name', label: 'receiver name' },
-  { field: 'receiver.address', label: 'receiver address' },
-  { field: 'receiver.city', label: 'receiver city' },
-  { field: 'receiver.country', label: 'receiver country' },
-  { field: 'receiver.zip', label: 'receiver zip code' },
-  { field: 'weightKg', label: 'weight' },
-  { field: 'dimensions', label: 'dimensions' },
-];
+const PARTY_KEYS: (keyof PartyDetails)[] = ['name', 'phone', 'address', 'city', 'country', 'zip'];
+
+/** Countries the card meets that have no postal codes: nothing to ask for. */
+const NO_POSTAL_CODE = new Set(['AE', 'QA', 'HK']);
+const UAE_CITY = /^(?:dubai|abu ?dhabi|sharjah|ajman|al ?ain|fujairah|ras al[- ]?khaimah|umm al[- ]?(?:quwain|qaiwain))$/i;
+
+export function hasPostalCodes(country: string): boolean {
+  return !NO_POSTAL_CODE.has(country.trim().toUpperCase());
+}
+
+export function needsZip(p: PartyDetails): boolean {
+  if (p.country.trim()) return hasPostalCodes(p.country);
+  return !UAE_CITY.test(p.city.trim());
+}
+
+/** The fields a booking can't go out without, in the order the card shows them.
+ *  Country is not one: the form starts from the tenant's own. */
+function needed(d: ShipmentDetails): DetailField[] {
+  const side = (s: 'sender' | 'receiver'): DetailField[] => [
+    `${s}.name`, `${s}.phone`, `${s}.address`, `${s}.city`,
+    ...(needsZip(d[s]) ? [`${s}.zip` as DetailField] : []),
+  ];
+  return [...side('sender'), ...side('receiver'), 'weightKg', ...(d.kind === 'document' ? [] : ['dimensions' as const])];
+}
+
+const LABELS: Record<keyof PartyDetails, string> = {
+  name: 'name', phone: 'contact number', address: 'address', city: 'city', country: 'country', zip: 'zip code',
+};
+
+export function fieldLabel(f: DetailField): string {
+  if (f === 'weightKg') return 'weight';
+  if (f === 'dimensions') return 'size';
+  const [side, key] = f.split('.') as ['sender' | 'receiver', keyof PartyDetails];
+  return `${side} ${LABELS[key]}`;
+}
 
 function filled(d: ShipmentDetails, f: DetailField): boolean {
   if (f === 'weightKg') return positive(d.weightKg);
   if (f === 'dimensions') return positive(d.length) && positive(d.width) && positive(d.height);
   const [side, key] = f.split('.') as ['sender' | 'receiver', keyof PartyDetails];
-  return d[side][key].trim().length > 0;
+  const value = d[side][key].trim();
+  // The booking form refuses a number shorter than this.
+  if (key === 'phone') return value.replace(/\D/g, '').length >= 7;
+  return value.length > 0;
 }
 
 function positive(s: string): boolean {
@@ -126,21 +158,132 @@ function positive(s: string): boolean {
   return Number.isFinite(n) && n > 0;
 }
 
-/** What is still blank. The card marks each one; the form asks for it again. */
+/** What is still blank and needed. The card marks each one. */
 export function missingDetails(d: ShipmentDetails): { field: DetailField; label: string }[] {
-  return NEEDED.filter((n) => !filled(d, n.field));
+  return needed(d).filter((f) => !filled(d, f)).map((field) => ({ field, label: fieldLabel(field) }));
 }
 
 export function isMissing(d: ShipmentDetails, f: DetailField): boolean {
-  return !filled(d, f);
+  return needed(d).includes(f) && !filled(d, f);
 }
 
-/** "3 of 12 still blank: sender zip code, weight, dimensions." */
-export function missingLine(d: ShipmentDetails): string {
-  const m = missingDetails(d);
-  if (!m.length) return 'Everything the booking needs is here.';
-  const shown = m.slice(0, 3).map((x) => x.label).join(', ');
-  return `Still blank: ${shown}${m.length > 3 ? ` and ${m.length - 3} more` : ''}.`;
+function freightSaid(said: string): ShipmentDetails['freight'] {
+  if (/\b(?:by air|air ?freight|air cargo)\b/i.test(said)) return 'air';
+  if (/\b(?:by sea|sea ?freight|sea cargo)\b/i.test(said)) return 'sea';
+  return '';
+}
+
+/** Says how many pieces there are, one included — a bare reading of 1 does not. */
+const ONE_PIECE = /\b(?:one|single|1)\s+(?:piece|box|parcel|package|envelope|item|bag|carton)\b/i;
+
+const same = (a: string, b: string) =>
+  a.replace(/\s+/g, ' ').trim().toLowerCase() === b.replace(/\s+/g, ' ').trim().toLowerCase();
+
+/**
+ * Fold a later reading into the card. A non-empty value replaces only the
+ * field it names; an empty one never clears anything. `sent` is the card as
+ * it went to the reader as context: a value merely repeated from it is not a
+ * mention, so it cannot undo what the customer typed while the read ran.
+ */
+export function mergeReading(
+  current: ShipmentDetails,
+  reading: PhotoReading | null,
+  said: string,
+  sent?: ShipmentDetails | null,
+): ShipmentDetails {
+  if (!reading) return current;
+  const next: ShipmentDetails = {
+    ...current,
+    sender: { ...current.sender },
+    receiver: { ...current.receiver },
+    fromProfile: [...current.fromProfile],
+  };
+  const named = (value: string, before: string | undefined) =>
+    !!value.trim() && (before === undefined || !same(value, before));
+
+  const sender = party(reading.sender);
+  // Someone else is sending: the profile's own details are not theirs.
+  if (named(sender.name, sent?.sender.name) && !same(sender.name, current.sender.name)
+      && current.fromProfile.includes('sender.name')) {
+    for (const f of current.fromProfile) {
+      next.sender[f.split('.')[1] as keyof PartyDetails] = '';
+    }
+    next.fromProfile = [];
+  }
+
+  for (const side of ['sender', 'receiver'] as const) {
+    const read = party(reading[side]);
+    for (const key of PARTY_KEYS) {
+      if (!named(read[key], sent?.[side][key]) || same(read[key], next[side][key])) continue;
+      next[side][key] = read[key];
+      next.fromProfile = next.fromProfile.filter((f) => f !== `${side}.${key}`);
+    }
+  }
+
+  const weight = num(reading.weight_kg);
+  if (named(weight, sent?.weightKg)) next.weightKg = weight;
+  const dims = reading.dimensions_cm;
+  if (dims) {
+    for (const key of ['length', 'width', 'height'] as const) {
+      const v = num(dims[key]);
+      if (named(v, sent?.[key])) next[key] = v;
+    }
+  }
+  if (reading.pieces > 1 || ONE_PIECE.test(said)) next.pieces = Math.max(1, Math.min(reading.pieces, 20));
+
+  const typedKind = said.trim() ? parcelKind(said) : null;
+  const readKind =
+    reading.kind === 'parcel' || reading.kind === 'document' || reading.kind === 'balikbayan' ? reading.kind : null;
+  // A short answer reads as "parcel" by default; only the words, or a card
+  // that never had a kind, change it.
+  const kind = typedKind ?? (current.kindKnown ? null : readKind);
+  if (kind) {
+    next.kind = kind;
+    next.kindKnown = true;
+    if (kind === 'balikbayan' && !next.receiver.country) next.receiver.country = 'PH';
+  }
+
+  const isDefault = !current.description || current.description === KIND_LABEL[current.kind];
+  if (reading.description && (isDefault || reading.items.length > 0) && named(reading.description, sent?.description)) {
+    next.description = reading.description;
+  } else if (isDefault && next.kind !== current.kind) {
+    next.description = next.kind === 'parcel' ? '' : KIND_LABEL[next.kind];
+  }
+
+  next.freight = freightSaid(said) || current.freight;
+  return next;
+}
+
+export interface SenderProfile {
+  name?: string | null;
+  phone?: string | null;
+  address?: string | null;
+  city?: string | null;
+  zip?: string | null;
+  country?: string | null;
+}
+
+/** When nothing names a sender, it is the signed-in customer — marked as such. */
+export function withProfile(d: ShipmentDetails, profile: SenderProfile): ShipmentDetails {
+  if (d.sender.name.trim() || d.sender.phone.trim()) return d;
+  const keys: (keyof PartyDetails)[] = ['name', 'phone'];
+  // A saved address only when no part of a pickup place is known.
+  if (!d.sender.address && !d.sender.city && !d.sender.zip) keys.push('address', 'city', 'zip', 'country');
+  const sender = { ...d.sender };
+  const added: DetailField[] = [];
+  for (const key of keys) {
+    const value = (profile[key] ?? '').trim();
+    if (!value || sender[key].trim()) continue;
+    sender[key] = value;
+    added.push(`sender.${key}`);
+  }
+  return added.length ? { ...d, sender, fromProfile: [...d.fromProfile, ...added] } : d;
+}
+
+/** The customer typed in the card. */
+export function editField(d: ShipmentDetails, field: `${'sender' | 'receiver'}.${keyof PartyDetails}`, value: string): ShipmentDetails {
+  const [side, key] = field.split('.') as ['sender' | 'receiver', keyof PartyDetails];
+  return { ...d, [side]: { ...d[side], [key]: value }, fromProfile: d.fromProfile.filter((f) => f !== field) };
 }
 
 function decimal(s: string): number | undefined {
@@ -162,6 +305,7 @@ export function toPrefill(d: ShipmentDetails): ParcelPrefill {
   side(d.sender, 'from');
   side(d.receiver, 'to');
   if (d.pieces > 1) out.pieces = d.pieces;
+  if (d.freight) out.freight_mode = d.freight;
   const w = decimal(d.weightKg);
   if (w !== undefined) out.weight_kg = w;
   const l = decimal(d.length), wd = decimal(d.width), h = decimal(d.height);
