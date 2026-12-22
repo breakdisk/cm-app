@@ -522,3 +522,32 @@ db_test!(claim_for_dispatch_refuses_a_marketplace_row, |pool, repo| {
     assert!(!repo.claim_for_dispatch(s).await.unwrap());
     assert_eq!(state(&repo, s).await, ("pending".into(), Some(b)));
 });
+
+db_test!(gig_claim_refuses_a_marketplace_row, |pool, repo| {
+    // A broadcast read the row as pending, the hold committed, and the offer was
+    // inserted open afterwards. Once the carrier's driver is assigned the row
+    // reads 'dispatched', which an ordinary broadcast row also does.
+    let (t, s, b) = booked(&repo).await;
+    let before = full_state(&pool, s).await;
+    assert_eq!((before.0.as_str(), before.1), ("dispatched", Some(b)));
+
+    let (offer, driver) = (Uuid::new_v4(), Uuid::new_v4());
+    sqlx::query(
+        "INSERT INTO dispatch.task_offers (id, tenant_id, shipment_id, queue_id, status, expires_at)
+         VALUES ($1, $2, $3, $1, 'open', NOW() + INTERVAL '10 minutes')",
+    )
+    .bind(offer).bind(t).bind(s)
+    .execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO dispatch.task_offer_candidates (offer_id, driver_id) VALUES ($1, $2)")
+        .bind(offer).bind(driver)
+        .execute(&pool).await.unwrap();
+
+    let outcome = PgTaskOfferRepository::new(pool.clone()).claim(offer, driver).await.unwrap();
+    assert!(matches!(outcome, ClaimOutcome::Expired), "a booked shipment must not be grabbed");
+    let assignments: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM dispatch.driver_assignments WHERE driver_id = $1")
+            .bind(driver)
+            .fetch_one(&pool).await.unwrap();
+    assert_eq!(assignments, 0);
+    assert_eq!(full_state(&pool, s).await, before);
+});
