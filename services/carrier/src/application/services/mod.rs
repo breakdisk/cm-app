@@ -36,9 +36,8 @@ pub struct OnboardCarrierCommand {
 /// (rate_cards).
 ///
 /// Authorization lives in `application::authz`: `carriers:manage` reaches any
-/// carrier in the tenant, `carriers:manage-own` only the caller's own record.
-/// The full partner_id model is still ADR-0013's job; contact-email identity is
-/// the interim binding.
+/// carrier in the tenant, `carriers:manage-own` only the carrier named by the
+/// caller's partner claim.
 #[derive(Debug, Deserialize)]
 pub struct UpdateCarrierCommand {
     pub name:              Option<String>,
@@ -93,6 +92,7 @@ impl CarrierService {
         if self.repo.find_by_code(tenant_id, &cmd.code).await.map_err(AppError::internal)?.is_some() {
             return Err(AppError::BusinessRule(format!("Carrier code '{}' already registered", cmd.code)));
         }
+        self.ensure_contact_email_free(tenant_id, &cmd.contact_email, None).await?;
         let sla = SlaCommitment {
             on_time_target_pct: cmd.sla_target.clamp(0.0, 100.0),
             max_delivery_days: cmd.max_delivery_days,
@@ -149,7 +149,13 @@ impl CarrierService {
     pub async fn update(&self, id: Uuid, cmd: UpdateCarrierCommand) -> AppResult<Carrier> {
         let mut carrier = self.get(id).await?;
         if let Some(v) = cmd.name           { carrier.name = v; }
-        if let Some(v) = cmd.contact_email  { carrier.contact_email = v; }
+        if let Some(v) = cmd.contact_email {
+            // Re-saving the stored address is not a change.
+            if v.trim().to_lowercase() != carrier.contact_email.trim().to_lowercase() {
+                self.ensure_contact_email_free(&carrier.tenant_id, &v, Some(&carrier.id)).await?;
+            }
+            carrier.contact_email = v;
+        }
         if let Some(v) = cmd.contact_phone  { carrier.contact_phone = Some(v); }
         if let Some(v) = cmd.api_endpoint   { carrier.api_endpoint = Some(v); }
         if let Some(v) = cmd.sla {
@@ -175,14 +181,11 @@ impl CarrierService {
             .ok_or_else(|| AppError::NotFound { resource: "Carrier", id: id.to_string() })
     }
 
-    /// Look up the carrier whose contact_email matches the authenticated user's
-    /// email — used by the partner portal's GET /v1/carriers/me endpoint.
-    pub async fn get_by_email(&self, tenant_id: &TenantId, email: &str) -> AppResult<Carrier> {
-        self.repo
-            .find_by_contact_email(tenant_id, email)
-            .await
-            .map_err(AppError::internal)?
-            .ok_or_else(|| AppError::NotFound { resource: "Carrier", id: email.to_string() })
+    async fn ensure_contact_email_free(&self, tenant_id: &TenantId, email: &str, except: Option<&CarrierId>) -> AppResult<()> {
+        if self.repo.contact_email_in_use(tenant_id, email, except).await.map_err(AppError::internal)? {
+            return Err(AppError::Conflict("contact email is already used by another carrier".into()));
+        }
+        Ok(())
     }
 
     pub async fn list(&self, tenant_id: &TenantId, limit: i64, offset: i64) -> AppResult<Vec<Carrier>> {
@@ -435,7 +438,7 @@ mod sla_record_tests {
             Ok(self.carriers.lock().unwrap().iter().find(|c| c.id == *id).cloned())
         }
         async fn find_by_code(&self, _: &TenantId, _: &str) -> anyhow::Result<Option<Carrier>> { Ok(None) }
-        async fn find_by_contact_email(&self, _: &TenantId, _: &str) -> anyhow::Result<Option<Carrier>> { Ok(None) }
+        async fn contact_email_in_use(&self, _: &TenantId, _: &str, _: Option<&CarrierId>) -> anyhow::Result<bool> { Ok(false) }
         async fn list(&self, _: &TenantId, _: i64, _: i64) -> anyhow::Result<Vec<Carrier>> { Ok(vec![]) }
         async fn list_active(&self, _: &TenantId) -> anyhow::Result<Vec<Carrier>> { Ok(vec![]) }
         async fn save(&self, _: &Carrier) -> anyhow::Result<()> { Ok(()) }

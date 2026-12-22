@@ -24,7 +24,7 @@ services/analytics/src/api/http/mod.rs::driver_performance: denied  # every driv
 services/analytics/src/api/http/mod.rs::get_dashboard: denied  # tenant-wide dashboard
 services/analytics/src/api/http/mod.rs::sla_trend: denied  # tenant-wide SLA trend; a partner reads its own from carrier
 
-# ── carrier: a partner operates exactly one carrier, found by contact email ──
+# ── carrier: a partner operates exactly one carrier, named by the pid claim ──
 services/carrier/src/api/http/mod.rs::accept_booking: scoped  # acts only on the caller's own carrier's bookings
 services/carrier/src/api/http/mod.rs::activate_carrier: scoped  # tenant authority only (CarrierAuthority::allows_lifecycle); a partner cannot self-activate
 services/carrier/src/api/http/mod.rs::breach_reasons: scoped  # load_readable_carrier: own carrier only
@@ -34,13 +34,13 @@ services/carrier/src/api/http/mod.rs::delete_listing: scoped  # only the caller'
 services/carrier/src/api/http/mod.rs::deliver_booking: scoped  # load_owned_booking: the caller's own carrier's bookings only
 services/carrier/src/api/http/mod.rs::generate_api_key: scoped  # CarrierAuthority: own carrier only, tenant-wide only for operators
 services/carrier/src/api/http/mod.rs::get_carrier: scoped  # load_readable_carrier: own carrier only
-services/carrier/src/api/http/mod.rs::get_my_carrier: scoped  # resolves the caller's own carrier by contact email
+services/carrier/src/api/http/mod.rs::get_my_carrier: scoped  # the caller's own carrier, from the pid claim
 services/carrier/src/api/http/mod.rs::list_bookings: scoped  # the caller's own carrier's bookings
 services/carrier/src/api/http/mod.rs::list_carriers: scoped  # a partner lists only its own carrier; operators list the tenant (CarrierAuthority)
 services/carrier/src/api/http/mod.rs::list_listings: scoped  # the caller's own carrier's listings
 services/carrier/src/api/http/mod.rs::load_readable_carrier: scoped  # the own-carrier read check itself
 services/carrier/src/api/http/mod.rs::load_writable_carrier: scoped  # the own-carrier write check itself
-services/carrier/src/api/http/mod.rs::own_carrier_id: scoped  # resolves the caller's own carrier
+services/carrier/src/api/http/mod.rs::own_carrier: scoped  # resolves the caller's own carrier from the pid claim
 services/carrier/src/api/http/mod.rs::rate_shop: not_sensitive  # price quotes by service and weight, no shipment or customer data; partners use it, but it shows competitors' prices, so a product decision is owed
 services/carrier/src/api/http/mod.rs::record_pickup: scoped  # the caller's own carrier's bookings only
 services/carrier/src/api/http/mod.rs::reject_booking: scoped  # the caller's own carrier's bookings only

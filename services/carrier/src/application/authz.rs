@@ -5,11 +5,9 @@
 //! * **Tenant operators** (`admin` / `tenant_admin`) hold `carriers:manage` and
 //!   act on every carrier in the tenant — onboarding, lifecycle, KYB review.
 //! * **Partners** (`partner`) hold `carriers:manage-own` and operate exactly one
-//!   carrier: the record whose `contact_email` matches their JWT email.
-//!
-//! Before ADR-0013 lands a real `partner_id` claim, contact-email identity is
-//! the only binding between a portal user and a carrier row — it is the same
-//! resolution `GET /v1/carriers/me` and every marketplace handler already uses.
+//!   carrier: the one named by the partner claim (`pid`) on their token, which
+//!   identity takes from `partner_memberships`. A carrier's contact email is
+//!   contact data and never decides who a caller is.
 //!
 //! This module holds the decision as a pure function so the policy lives in one
 //! testable place instead of being restated in eight handlers.
@@ -68,9 +66,8 @@ impl CarrierAuthority {
 
 /// Decide whether `authority` may act on carrier `target`.
 ///
-/// `own` is the id of the caller's own carrier, or `None` when no carrier row
-/// matches their email. An `OwnOnly` caller with no carrier record can act on
-/// nothing.
+/// `own` is the id of the caller's partner carrier. An `OwnOnly` caller without
+/// one can act on nothing.
 ///
 /// Denials return `NotFound`, never `Forbidden`: a partner probing ids must not
 /// be able to tell "exists but is not yours" from "does not exist". This

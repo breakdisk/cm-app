@@ -15,14 +15,9 @@ use crate::domain::{
 // ── TTLs ──────────────────────────────────────────────────────────────────────
 
 const CARRIER_BY_ID_TTL:    Duration = Duration::from_secs(300);  // 5 min
-const CARRIER_BY_EMAIL_TTL: Duration = Duration::from_secs(300);
 
 fn key_by_id(id: Uuid) -> String {
     format!("carrier:id:{id}")
-}
-
-fn key_by_email(tenant_id: Uuid, email: &str) -> String {
-    format!("carrier:email:{tenant_id}:{}", email.to_lowercase())
 }
 
 fn key_active_list(tenant_id: Uuid) -> String {
@@ -96,19 +91,9 @@ impl CarrierRepository for CachedCarrierRepository {
         self.db.find_by_code(tenant_id, code).await
     }
 
-    async fn find_by_contact_email(&self, tenant_id: &TenantId, email: &str) -> anyhow::Result<Option<Carrier>> {
-        let k = key_by_email(tenant_id.inner(), email);
-        if let Some(cached) = self.get_cached::<Carrier>(&k).await {
-            return Ok(Some(cached));
-        }
-        let result = self.db.find_by_contact_email(tenant_id, email).await?;
-        if let Some(ref carrier) = result {
-            self.set_cached(&k, carrier, CARRIER_BY_EMAIL_TTL).await;
-            // Also warm the by-id cache from the same fetch.
-            let id_key = key_by_id(carrier.id.inner());
-            self.set_cached(&id_key, carrier, CARRIER_BY_ID_TTL).await;
-        }
-        Ok(result)
+    async fn contact_email_in_use(&self, tenant_id: &TenantId, email: &str, except: Option<&CarrierId>) -> anyhow::Result<bool> {
+        // A write guard: always ask the database.
+        self.db.contact_email_in_use(tenant_id, email, except).await
     }
 
     async fn list(&self, tenant_id: &TenantId, limit: i64, offset: i64) -> anyhow::Result<Vec<Carrier>> {
@@ -133,7 +118,6 @@ impl CarrierRepository for CachedCarrierRepository {
         self.db.save(carrier).await?;
         let keys = vec![
             key_by_id(carrier.id.inner()),
-            key_by_email(carrier.tenant_id.inner(), &carrier.contact_email),
             key_active_list(carrier.tenant_id.inner()),
         ];
         self.del_cached(&keys).await;

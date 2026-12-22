@@ -113,8 +113,8 @@ pub mod permissions {
     /// mint API keys for **any** carrier in the tenant. Admin/tenant_admin only.
     pub const CARRIERS_MANAGE:   &str = "carriers:manage";
     // Narrow self-scoped permission: a partner may edit the profile, rate
-    // cards and API key of the single carrier record whose `contact_email`
-    // matches their JWT email — and nothing else carrier-related. It does NOT
+    // cards and API key of the single carrier named by their `pid` claim — and
+    // nothing else carrier-related. It does NOT
     // grant onboarding new carriers, lifecycle transitions (activate/suspend),
     // or compliance/KYB overrides; those stay with CARRIERS_MANAGE so the
     // tenant retains its lever over the partner. See ADR-0013.

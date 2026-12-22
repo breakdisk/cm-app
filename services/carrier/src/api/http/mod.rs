@@ -26,6 +26,8 @@ use crate::AppState;
 
 pub mod admin_marketplace;
 pub mod internal_quote;
+#[cfg(test)]
+mod partner_identity_tests;
 
 // ── Carrier authorization helpers ─────────────────────────────────────────────
 //
@@ -33,19 +35,15 @@ pub mod internal_quote;
 // the partner self-scope are applied in exactly one place. See
 // `application::authz` for the policy itself.
 
-/// The id of the carrier this caller operates, if any.
-///
-/// Identity is the JWT email matched against `carrier.contact_email` — the same
-/// binding `/v1/carriers/me` and the marketplace handlers already use. A caller
-/// with no matching carrier row simply owns nothing; that is not an error here.
-async fn own_carrier_id(state: &AppState, claims: &AuthClaims) -> Option<Uuid> {
-    use logisticos_types::TenantId;
-    let tenant_id = TenantId::from_uuid(claims.tenant_id);
-    state.carrier_svc
-        .get_by_email(&tenant_id, &claims.email)
-        .await
-        .ok()
-        .map(|c| c.id.inner())
+/// The carrier this caller operates: the one named by the token's partner claim,
+/// which must belong to the caller's tenant. Contact details play no part.
+async fn own_carrier(state: &AppState, claims: &AuthClaims) -> Result<Carrier, AppError> {
+    let id = claims.pid.ok_or(AppError::PartnerContextRequired)?;
+    let carrier = state.carrier_svc.get(id).await?;
+    if carrier.tenant_id.inner() != claims.tenant_id {
+        return Err(AppError::NotFound { resource: "Carrier", id: id.to_string() });
+    }
+    Ok(carrier)
 }
 
 /// Load carrier `id` for a caller that intends to **write** to it.
@@ -70,7 +68,7 @@ async fn load_writable_carrier(
 
     // Only partners need the extra lookup — skip the round-trip for admins.
     let own = match authority {
-        CarrierAuthority::OwnOnly => own_carrier_id(state, claims).await,
+        CarrierAuthority::OwnOnly => Some(own_carrier(state, claims).await?.id.inner()),
         _ => None,
     };
     authorize_carrier_target(authority, id, own)?;
@@ -98,7 +96,7 @@ async fn load_readable_carrier(
     }
 
     let own = match authority {
-        CarrierAuthority::OwnOnly => own_carrier_id(state, claims).await,
+        CarrierAuthority::OwnOnly => Some(own_carrier(state, claims).await?.id.inner()),
         _ => None,
     };
     authorize_carrier_read(authority, id, own)?;
@@ -211,11 +209,11 @@ async fn list_carriers(
     let carriers = if CarrierAuthority::from_permissions(&claims.permissions)
         == CarrierAuthority::OwnOnly
     {
-        state.carrier_svc
-            .get_by_email(&tenant_id, &claims.email)
-            .await
-            .map(|c| vec![c])
-            .unwrap_or_default()
+        match own_carrier(&state, &claims).await {
+            Ok(c) => vec![c],
+            Err(AppError::NotFound { .. }) => vec![],
+            Err(e) => return Err(e),
+        }
     } else {
         state.carrier_svc.list(&tenant_id, q.limit.unwrap_or(50), q.offset.unwrap_or(0)).await?
     };
@@ -236,17 +234,14 @@ async fn onboard_carrier(
     Ok::<_, AppError>((StatusCode::CREATED, Json(carrier)))
 }
 
-/// GET /v1/carriers/me — returns the carrier whose contact_email matches
-/// the authenticated user's JWT email. Used by the partner portal so it
-/// doesn't need to know its own carrier UUID.
+/// GET /v1/carriers/me — the caller's partner carrier. Used by the partner
+/// portal so it doesn't need to know its own carrier UUID.
 async fn get_my_carrier(
     State(state): State<AppState>,
     claims: AuthClaims,
 ) -> impl IntoResponse {
-    use logisticos_types::TenantId;
     claims.require_permission(permissions::CARRIERS_READ)?;
-    let tenant_id = TenantId::from_uuid(claims.tenant_id);
-    let carrier = state.carrier_svc.get_by_email(&tenant_id, &claims.email).await?;
+    let carrier = own_carrier(&state, &claims).await?;
     Ok::<_, AppError>((StatusCode::OK, Json(carrier)))
 }
 
@@ -555,10 +550,8 @@ async fn list_listings(
     claims: AuthClaims,
     Query(q): Query<MarketplacePaginationQuery>,
 ) -> impl IntoResponse {
-    use logisticos_types::TenantId;
     claims.require_permission(permissions::CARRIERS_READ)?;
-    let tenant_id = TenantId::from_uuid(claims.tenant_id);
-    let carrier   = state.carrier_svc.get_by_email(&tenant_id, &claims.email).await?;
+    let carrier   = own_carrier(&state, &claims).await?;
     let listings  = state.marketplace_svc
         .list_listings(carrier.id.inner(), q.limit.unwrap_or(50), q.offset.unwrap_or(0))
         .await?;
@@ -572,10 +565,8 @@ async fn create_listing(
     claims: AuthClaims,
     Json(cmd): Json<CreateListingCommand>,
 ) -> impl IntoResponse {
-    use logisticos_types::TenantId;
     claims.require_permission(permissions::CARRIERS_READ)?;
-    let tenant_id = TenantId::from_uuid(claims.tenant_id);
-    let carrier   = state.carrier_svc.get_by_email(&tenant_id, &claims.email).await?;
+    let carrier   = own_carrier(&state, &claims).await?;
     let listing   = state.marketplace_svc
         .create_listing(carrier.tenant_id.inner(), carrier.id.inner(), cmd)
         .await?;
@@ -589,10 +580,8 @@ async fn update_listing(
     Path(listing_id): Path<Uuid>,
     Json(patch): Json<UpdateListingPatch>,
 ) -> impl IntoResponse {
-    use logisticos_types::TenantId;
     claims.require_permission(permissions::CARRIERS_READ)?;
-    let tenant_id = TenantId::from_uuid(claims.tenant_id);
-    let carrier   = state.carrier_svc.get_by_email(&tenant_id, &claims.email).await?;
+    let carrier   = own_carrier(&state, &claims).await?;
     let listing   = state.marketplace_svc
         .update_listing(listing_id, carrier.id.inner(), patch)
         .await?;
@@ -605,10 +594,8 @@ async fn delete_listing(
     claims: AuthClaims,
     Path(listing_id): Path<Uuid>,
 ) -> impl IntoResponse {
-    use logisticos_types::TenantId;
     claims.require_permission(permissions::CARRIERS_READ)?;
-    let tenant_id = TenantId::from_uuid(claims.tenant_id);
-    let carrier   = state.carrier_svc.get_by_email(&tenant_id, &claims.email).await?;
+    let carrier   = own_carrier(&state, &claims).await?;
     state.marketplace_svc.delete_listing(listing_id, carrier.id.inner()).await?;
     Ok::<_, AppError>(StatusCode::NO_CONTENT)
 }
@@ -759,10 +746,8 @@ async fn list_bookings(
     claims: AuthClaims,
     Query(q): Query<MarketplacePaginationQuery>,
 ) -> impl IntoResponse {
-    use logisticos_types::TenantId;
     claims.require_permission(permissions::CARRIERS_READ)?;
-    let tenant_id = TenantId::from_uuid(claims.tenant_id);
-    let carrier   = state.carrier_svc.get_by_email(&tenant_id, &claims.email).await?;
+    let carrier   = own_carrier(&state, &claims).await?;
     let bookings: Vec<_> = state.marketplace_svc
         .list_bookings(carrier.id.inner(), q.limit.unwrap_or(50), q.offset.unwrap_or(0))
         .await?
@@ -780,10 +765,8 @@ async fn accept_booking(
     Path(booking_id): Path<Uuid>,
     body: axum::body::Bytes,
 ) -> impl IntoResponse {
-    use logisticos_types::TenantId;
     claims.require_permission(permissions::CARRIERS_READ)?;
-    let tenant_id = TenantId::from_uuid(claims.tenant_id);
-    let carrier   = state.carrier_svc.get_by_email(&tenant_id, &claims.email).await?;
+    let carrier   = own_carrier(&state, &claims).await?;
     // An empty body means "outside driver": the carrier completes it by hand.
     // A malformed or misspelled body is refused, never read as "no driver":
     // this call takes the merchant's money.
@@ -807,10 +790,8 @@ async fn change_booking_driver(
     Path(booking_id): Path<Uuid>,
     Json(body): Json<ChangeDriverBody>,
 ) -> impl IntoResponse {
-    use logisticos_types::TenantId;
     claims.require_permission(permissions::CARRIERS_READ)?;
-    let tenant_id = TenantId::from_uuid(claims.tenant_id);
-    let carrier   = state.carrier_svc.get_by_email(&tenant_id, &claims.email).await?;
+    let carrier   = own_carrier(&state, &claims).await?;
     let booking   = state.marketplace_svc.change_driver(booking_id, carrier.id.inner(), body.driver_id).await?;
     Ok::<_, AppError>((StatusCode::OK, Json(booking)))
 }
@@ -821,10 +802,8 @@ async fn reject_booking(
     claims: AuthClaims,
     Path(booking_id): Path<Uuid>,
 ) -> impl IntoResponse {
-    use logisticos_types::TenantId;
     claims.require_permission(permissions::CARRIERS_READ)?;
-    let tenant_id = TenantId::from_uuid(claims.tenant_id);
-    let carrier   = state.carrier_svc.get_by_email(&tenant_id, &claims.email).await?;
+    let carrier   = own_carrier(&state, &claims).await?;
     let booking   = state.marketplace_svc.reject_booking(booking_id, carrier.id.inner()).await?;
     // A rejected booking is not this carrier's job: same masking as the list.
     let booking   = crate::application::services::MarketplaceService::apply_pii_mask(booking);
@@ -838,10 +817,8 @@ async fn record_pickup(
     Path(booking_id): Path<Uuid>,
     Json(body): Json<RecordPickupInput>,
 ) -> impl IntoResponse {
-    use logisticos_types::TenantId;
     claims.require_permission(permissions::CARRIERS_READ)?;
-    let tenant_id = TenantId::from_uuid(claims.tenant_id);
-    let carrier   = state.carrier_svc.get_by_email(&tenant_id, &claims.email).await?;
+    let carrier   = own_carrier(&state, &claims).await?;
     let booking   = state.marketplace_svc.record_pickup(booking_id, carrier.id.inner(), body).await?;
     Ok::<_, AppError>((StatusCode::OK, Json(booking)))
 }
@@ -853,10 +830,8 @@ async fn deliver_booking(
     Path(booking_id): Path<Uuid>,
     Json(body): Json<DeliverBookingInput>,
 ) -> impl IntoResponse {
-    use logisticos_types::TenantId;
     claims.require_permission(permissions::CARRIERS_READ)?;
-    let tenant_id = TenantId::from_uuid(claims.tenant_id);
-    let carrier   = state.carrier_svc.get_by_email(&tenant_id, &claims.email).await?;
+    let carrier   = own_carrier(&state, &claims).await?;
     let booking   = state.marketplace_svc.deliver_by_portal(booking_id, carrier.id.inner(), body).await?;
     Ok::<_, AppError>((StatusCode::OK, Json(booking)))
 }
@@ -992,8 +967,9 @@ mod booking_route_tests {
     fn route(tenant: Uuid, user: Uuid, perms: &[&str], answer: DirectoryAnswer) -> Route {
         let market = Arc::new(Market::default());
         let now = chrono::Utc::now();
+        let operator = Uuid::new_v4();
         let listing = VehicleListing::new(
-            tenant, Uuid::new_v4(), "ABC-123".into(), SizeClass::Van, 1000.0, None, 5000, 200, None,
+            tenant, operator, "ABC-123".into(), SizeClass::Van, 1000.0, None, 5000, 200, None,
             "Metro".into(), now - Duration::hours(1), now + Duration::hours(8), 15,
         );
         let listing_id = listing.id;
@@ -1011,7 +987,9 @@ mod booking_route_tests {
         let claims = Claims::new(
             user, tenant, "t".into(), "enterprise".into(), "m@t.test".into(),
             vec![], perms.iter().map(|p| p.to_string()).collect(), 300,
-        );
+        )
+        // A caller who reads carriers is bound to the carrier that owns the listing.
+        .with_partner(perms.contains(&permissions::CARRIERS_READ).then_some(operator));
         let app = router()
             .layer(axum::middleware::from_fn(move |mut req: Request<Body>, next: Next| {
                 let claims = claims.clone();

@@ -31,13 +31,17 @@ impl CarrierRepository for Carriers {
         Ok(self.0.lock().unwrap().iter().find(|c| c.id == *id).cloned())
     }
     async fn find_by_code(&self, _t: &TenantId, _c: &str) -> anyhow::Result<Option<Carrier>> { Ok(None) }
-    async fn find_by_contact_email(&self, t: &TenantId, e: &str) -> anyhow::Result<Option<Carrier>> {
-        Ok(self.0.lock().unwrap().iter().find(|c| c.tenant_id == *t && c.contact_email == e).cloned())
+    async fn contact_email_in_use(&self, t: &TenantId, e: &str, except: Option<&CarrierId>) -> anyhow::Result<bool> {
+        Ok(self.0.lock().unwrap().iter().any(|c| {
+            c.tenant_id == *t && Some(&c.id) != except && c.contact_email.eq_ignore_ascii_case(e)
+        }))
     }
     async fn list(&self, _t: &TenantId, _l: i64, _o: i64) -> anyhow::Result<Vec<Carrier>> { Ok(vec![]) }
     async fn list_active(&self, _t: &TenantId) -> anyhow::Result<Vec<Carrier>> { Ok(vec![]) }
     async fn save(&self, c: &Carrier) -> anyhow::Result<()> {
-        self.0.lock().unwrap().push(c.clone());
+        let mut all = self.0.lock().unwrap();
+        all.retain(|x| x.id != c.id);
+        all.push(c.clone());
         Ok(())
     }
 }

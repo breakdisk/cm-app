@@ -46,8 +46,8 @@ PARTNER_REACHABLE_PREFIX = "store_"
 SCOPE_MARKERS = (
     "partner_access(", "carrier_filter(", "manifest_scope(", "roster_scope(",
     "PartnerAccess", "require_unscoped(",
-    # carrier resolves a partner to its own carrier record by contact email.
-    "get_by_email(", "load_readable_carrier(", "load_writable_carrier(", "CarrierAuthority",
+    # carrier resolves a partner to its own carrier record from the pid claim.
+    "own_carrier(", "load_readable_carrier(", "load_writable_carrier(", "CarrierAuthority",
 )
 
 FN_RE = re.compile(r"^[ \t]*(?:pub(?:\([a-z: ]+\))?\s+)?(?:const\s+)?(?:async\s+)?(?:unsafe\s+)?fn\s+(\w+)", re.M)
