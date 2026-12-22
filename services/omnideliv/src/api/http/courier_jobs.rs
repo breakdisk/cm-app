@@ -17,7 +17,7 @@ use serde::Serialize;
 use uuid::Uuid;
 
 use crate::api::http::AppState;
-use crate::domain::entities::LegStatus;
+use crate::domain::entities::{LegStatus, Order};
 
 /// May this caller read this order's manifest?
 ///
@@ -91,8 +91,7 @@ pub struct Dropoff {
 pub struct ManifestResponse {
     pub order_id:         Uuid,
     pub status:           String,
-    /// Cash to collect at the door. 0 for a prepaid order, once that rail
-    /// exists.
+    /// Cash to collect at the door. 0 for a prepaid order.
     pub cod_amount_cents: i64,
     pub trip_cents:       i64,
     pub tip_cents:        i64,
@@ -324,11 +323,15 @@ async fn manifest(
         })
         .collect();
 
-    Ok(Json(ManifestResponse {
+    Ok(Json(manifest_response(&order, lat, lng, stops)))
+}
+
+fn manifest_response(order: &Order, lat: f64, lng: f64, stops: Vec<ManifestStop>) -> ManifestResponse {
+    ManifestResponse {
         order_id:         order.id,
         status:           order.status.as_str().to_string(),
-        // The customer pays the whole thing at the door — OmniDeliv is COD.
-        cod_amount_cents: order.grand_total_cents,
+        // What is still owed: a prepaid order has nothing to collect.
+        cod_amount_cents: order.cod_amount_cents(),
         trip_cents:       order.courier_trip_cents,
         tip_cents:        order.tip_cents,
         stops,
@@ -340,12 +343,34 @@ async fn manifest(
             customer_phone: order.customer_phone.clone(),
             notes:          order.delivery_note.clone(),
         },
-    }))
+    }
 }
 
 #[cfg(test)]
 mod authorization {
     use super::*;
+
+    fn order() -> Order {
+        Order::place(
+            Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4(),
+            vec![], 4_900, 0, 3_500, 14.5995, 120.9842,
+        )
+    }
+
+    #[test]
+    fn a_prepaid_orders_manifest_reports_no_cash_to_collect() {
+        let mut o = order();
+        o.prepaid_amount_cents = o.grand_total_cents;
+
+        assert_eq!(manifest_response(&o, 14.5, 121.0, vec![]).cod_amount_cents, 0);
+    }
+
+    #[test]
+    fn a_cod_orders_manifest_reports_the_full_total() {
+        let o = order();
+
+        assert_eq!(manifest_response(&o, 14.5, 121.0, vec![]).cod_amount_cents, o.grand_total_cents);
+    }
 
     /// The whole access rule. Order ids reach couriers' phones, so a manifest
     /// keyed on anything a caller can name is a manifest any courier can read.

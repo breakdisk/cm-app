@@ -135,3 +135,41 @@ async fn an_unregistered_product_is_rejected_by_the_foreign_key() {
 
     assignments.save(&rogue).await.expect("the same assignment saves once its product is registered");
 }
+
+/// The position cache is written far more often than anything else on the row,
+/// so it must touch nothing but the position.
+#[tokio::test]
+async fn recording_a_position_leaves_suspension_and_status_alone() {
+    let Some(url) = database_url() else { return };
+
+    let pool = PgPoolOptions::new()
+        .after_connect(|c, _| Box::pin(async move {
+            sqlx::query("SET search_path TO field_ops, public").execute(&mut *c).await?;
+            Ok(())
+        }))
+        .connect(&url)
+        .await
+        .expect("connect");
+
+    logisticos_common::migrations::run(&pool, "field_ops", &sqlx::migrate!("./migrations"))
+        .await
+        .expect("migrate");
+
+    let tenant = Uuid::new_v4();
+    let couriers = PgCourierRepository::new(pool.clone(), false);
+    let mut courier = Courier::new(
+        tenant, Uuid::new_v4(), "Fix".into(), "Test".into(), "+639170000002".into(),
+    );
+    courier.go_available();
+    courier.is_active = false;
+    couriers.save(&courier).await.expect("save courier");
+
+    couriers.record_position(tenant, courier.id, 14.5, 121.0).await.expect("record");
+    couriers.record_position(Uuid::new_v4(), courier.id, 1.0, 2.0).await.expect("other tenant");
+
+    let stored = couriers.find_by_id(tenant, courier.id).await.expect("read").expect("courier");
+    assert!(!stored.is_active);
+    assert_eq!(stored.status, courier.status);
+    assert_eq!((stored.last_lat, stored.last_lng), (Some(14.5), Some(121.0)));
+    assert!(stored.last_seen_at.is_some());
+}

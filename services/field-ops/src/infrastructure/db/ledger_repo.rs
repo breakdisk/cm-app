@@ -17,12 +17,13 @@ pub trait CourierLedgerRepository: Send + Sync {
         -> anyhow::Result<Option<CourierLedger>>;
     async fn save(&self, ledger: &CourierLedger) -> anyhow::Result<()>;
 
-    /// Every open ledger for a period, for the payout run.
+    /// Every open ledger of one tenant for a period, for the payout run.
     ///
     /// Returns them all rather than pre-filtering to positive balances: the
     /// decision about who gets paid belongs to the payout logic where it can be
     /// tested, not to a SQL predicate nobody reads.
-    async fn find_all_open(&self, period: &str) -> anyhow::Result<Vec<CourierLedger>>;
+    async fn find_all_open(&self, tenant_id: Uuid, period: &str)
+        -> anyhow::Result<Vec<CourierLedger>>;
 
     /// Has this courier already been credited for this job, in **any** period?
     ///
@@ -131,20 +132,19 @@ impl CourierLedgerRepository for PgCourierLedgerRepository {
         }))
     }
 
-    async fn find_all_open(&self, period: &str) -> anyhow::Result<Vec<CourierLedger>> {
-        // Deliberately across all tenants: a payout run is an operator action,
-        // and scoping it per tenant would mean couriers only get paid for
-        // tenants somebody remembered to enumerate.
-        let ids: Vec<(Uuid, Uuid)> = sqlx::query_as(
-            "SELECT tenant_id, courier_id FROM field_ops.courier_ledgers
-              WHERE period = $1 AND status = 'open'",
+    async fn find_all_open(&self, tenant_id: Uuid, period: &str)
+        -> anyhow::Result<Vec<CourierLedger>> {
+        let ids: Vec<(Uuid,)> = sqlx::query_as(
+            "SELECT courier_id FROM field_ops.courier_ledgers
+              WHERE tenant_id = $1 AND period = $2 AND status = 'open'",
         )
+        .bind(tenant_id)
         .bind(period)
         .fetch_all(&self.pool)
         .await?;
 
         let mut out = Vec::with_capacity(ids.len());
-        for (tenant_id, courier_id) in ids {
+        for (courier_id,) in ids {
             if let Some(l) = self.find_open(tenant_id, courier_id, period).await? {
                 out.push(l);
             }
