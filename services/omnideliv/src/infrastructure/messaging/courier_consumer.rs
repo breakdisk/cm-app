@@ -33,6 +33,11 @@ fn apply_delivered(order: &mut Order) -> Result<bool, TransitionError> {
     if order.status == OrderStatus::Delivered {
         return Ok(false);
     }
+    // The last uncollected store may have refused after the others were
+    // collected, and no `Collected` event follows a refusal.
+    if order.status == OrderStatus::Collecting {
+        order.all_legs_collected()?;
+    }
     order.delivered()?;
     Ok(true)
 }
@@ -693,6 +698,38 @@ mod tests {
         assert!(apply_delivered(&mut order).unwrap(), "the first one changes state");
         assert_eq!(order.status, OrderStatus::Delivered);
         assert!(order.delivered_at.is_some());
+    }
+
+    /// A refusal publishes no courier event, so nothing else moves the order on
+    /// when the last uncollected store refuses.
+    #[test]
+    fn delivered_is_accepted_when_the_last_uncollected_store_refused() {
+        let mut order = delivered_order();
+        order.status = OrderStatus::Collecting;
+        order.delivered_at = None;
+        let mut refused = order.legs[0].clone();
+        refused.status = LegStatus::Rejected;
+        order.legs.push(refused);
+
+        assert!(apply_delivered(&mut order).unwrap());
+        assert_eq!(order.status, OrderStatus::Delivered);
+    }
+
+    #[test]
+    fn delivered_is_refused_while_a_store_is_waiting_or_nothing_was_collected() {
+        for (first, second) in [
+            (LegStatus::PickedUp, LegStatus::Ready),
+            (LegStatus::Rejected, LegStatus::Rejected),
+        ] {
+            let mut order = delivered_order();
+            order.status = OrderStatus::Collecting;
+            order.legs.push(order.legs[0].clone());
+            order.legs[0].status = first;
+            order.legs[1].status = second;
+
+            assert!(apply_delivered(&mut order).is_err());
+            assert_eq!(order.status, OrderStatus::Collecting);
+        }
     }
 
     /// Backward compatibility, and it is load-bearing. Messages published
