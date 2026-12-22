@@ -339,6 +339,7 @@ pub struct PayoutPreviewQuery {
 pub struct PayoutPreviewRow {
     pub courier_id:      Uuid,
     pub balance_cents:   i64,
+    /// Across every week, not only the one being paid.
     pub cash_held_cents: i64,
     /// `pay` | `holding_cash` | `nothing_owed` — computed by the same function
     /// the run uses, never re-derived in the client.
@@ -377,7 +378,7 @@ async fn preview_payout(
 
     let rows: Vec<PayoutPreviewRow> = previewed
         .into_iter()
-        .map(|(l, d)| {
+        .map(|(l, held, d)| {
             let (disposition, payable) = match d {
                 crate::application::services::PayoutDisposition::Pay(a) => ("pay", a),
                 crate::application::services::PayoutDisposition::HoldingCash(_) => ("holding_cash", 0),
@@ -386,7 +387,7 @@ async fn preview_payout(
             PayoutPreviewRow {
                 courier_id:      l.courier_id,
                 balance_cents:   l.balance_cents,
-                cash_held_cents: l.cash_held_cents(),
+                cash_held_cents: held,
                 disposition,
                 payable_cents:   payable,
             }
@@ -1257,6 +1258,8 @@ mod authorization_tests {
             if let Some(slot) = v.iter_mut().find(|x| x.id == l.id) { *slot = l.clone(); }
             Ok(())
         }
+        async fn cash_held_by_courier(&self, _: Uuid)
+            -> anyhow::Result<std::collections::HashMap<Uuid, i64>> { Ok(Default::default()) }
         async fn find_all_open(&self, tenant: Uuid, _: &str) -> anyhow::Result<Vec<CourierLedger>> {
             Ok(self.ledgers.lock().unwrap().iter().filter(|l| l.tenant_id == tenant).cloned().collect())
         }

@@ -352,3 +352,25 @@ async fn a_payout_computed_before_a_confirm_is_refused() {
     assert!(fx.ledgers.save(&stale).await.is_err());
     assert_eq!(fx.ledger(week).await, (0, 0, 2));
 }
+
+#[tokio::test]
+async fn cash_held_is_summed_over_weeks_and_stops_a_stale_payout() {
+    let Some(f) = fixture().await else { return };
+    f.collect("2026-W01", 700).await;
+    let mut paying = CourierLedger::open(f.tenant, f.courier.id, "2026-W02".into());
+    paying.credit_trip(5_000, 1, Uuid::new_v4());
+    f.ledgers.save(&paying).await.expect("earning");
+    f.collect("2026-W03", 300).await;
+
+    let held = f.ledgers.cash_held_by_courier(f.tenant).await.expect("held");
+    assert_eq!(held.get(&f.courier.id), Some(&1_000));
+
+    // The ledger as a run read it, before it learnt of the cash.
+    paying.record_payout(5_000, None);
+    assert_eq!(f.ledgers.save_payout(&paying).await.expect("save"), Some(1_000));
+    assert_eq!(f.ledger(paying.id).await, (5_000, 5_000, 1));
+
+    f.repo.record(f.tenant, f.courier.id, 1_000, None, None, f.ops).await.expect("hand-in");
+    assert_eq!(f.ledgers.save_payout(&paying).await.expect("save"), None);
+    assert_eq!(f.ledger(paying.id).await, (0, 0, 2));
+}

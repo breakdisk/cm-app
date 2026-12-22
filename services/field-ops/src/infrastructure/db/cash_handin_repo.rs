@@ -2,7 +2,8 @@
 
 use chrono::{DateTime, Utc};
 use serde::Serialize;
-use sqlx::{PgPool, Postgres, Row, Transaction};
+use sqlx::{PgExecutor, PgPool, Postgres, Row, Transaction};
+use std::collections::HashMap;
 use uuid::Uuid;
 
 use crate::domain::entities::{allocate_oldest_first, CourierEntryKind, HandinStatus, LedgerCash};
@@ -98,6 +99,30 @@ async fn lock_cash(
         .iter()
         .map(|r| LedgerCash { ledger_id: r.get("id"), held_cents: r.get("held") })
         .collect())
+}
+
+/// Cash held per courier, across every week. A week in credit does not offset
+/// a week that is short.
+pub(crate) async fn held_by_courier<'e>(
+    executor: impl PgExecutor<'e>,
+    tenant_id: Uuid,
+    courier_id: Option<Uuid>,
+) -> anyhow::Result<HashMap<Uuid, i64>> {
+    let rows: Vec<(Uuid, i64)> = sqlx::query_as(
+        "SELECT t.courier_id, SUM(t.held)::BIGINT
+           FROM (SELECT courier_id, -SUM(amount_cents) AS held
+                   FROM field_ops.courier_ledger_entries
+                  WHERE tenant_id = $1 AND ($2::uuid IS NULL OR courier_id = $2)
+                    AND kind IN ('cod_collected', 'cod_remitted')
+                  GROUP BY courier_id, ledger_id
+                 HAVING SUM(amount_cents) < 0) t
+          GROUP BY t.courier_id",
+    )
+    .bind(tenant_id)
+    .bind(courier_id)
+    .fetch_all(executor)
+    .await?;
+    Ok(rows.into_iter().collect())
 }
 
 fn total(cash: &[LedgerCash]) -> i64 {
