@@ -744,10 +744,13 @@ pub struct PickupCaptured {
     /// Payments uses this to select the billing strategy for ledger debit.
     #[serde(default)]
     pub service_code:       String,
-    /// Declared cargo value in cents — used for Track A (balikbayan) driver
-    /// custody liability debit. Absent when not provided at booking.
+    /// Declared cargo value in cents. Absent when not provided at booking.
     #[serde(default)]
     pub declared_value_cents: Option<i64>,
+    /// Cash the driver took at the pickup, when reported. This, not the
+    /// declared value, is what the driver owes.
+    #[serde(default)]
+    pub cash_collected_cents: Option<i64>,
     #[serde(default)]
     pub actual_weight_g:    Option<i64>,
     #[serde(default)]
@@ -1338,5 +1341,24 @@ mod marketplace_event_tests {
         assert_eq!(ev.driver_id, None);
         assert_eq!(ev.booking.merchant_email, None);
         assert_eq!(ev.booking.carrier_email, None);
+    }
+}
+
+#[cfg(test)]
+mod pickup_captured_tests {
+    use super::PickupCaptured;
+
+    /// Events published before the field existed are still on the topic.
+    #[test]
+    fn an_event_without_cash_collected_parses_as_none() {
+        let id = uuid::Uuid::new_v4();
+        let old = serde_json::json!({
+            "pop_id": id, "shipment_id": id, "task_id": id, "tenant_id": id, "driver_id": id,
+            "geofence_verified": true, "barcode_scanned": true,
+            "service_code": "balikbayan", "declared_value_cents": 500_000,
+            "captured_at": "2026-01-01T00:00:00Z",
+        });
+        let parsed: PickupCaptured = serde_json::from_value(old).expect("old event");
+        assert_eq!(parsed.cash_collected_cents, None);
     }
 }

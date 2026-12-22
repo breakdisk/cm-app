@@ -116,6 +116,9 @@ pub struct SubmitPickupCommand {
     /// Forwarded into PickupCaptured so payments can issue the Track A/B invoice.
     #[serde(default)]
     pub tenant_code:       String,
+    /// Cash taken from the sender at pickup. Balikbayan only.
+    #[serde(default)]
+    pub cash_collected_cents: Option<i64>,
 
     // AR dimensioning from the driver app VERIFY measurement (all optional).
     #[serde(default)]

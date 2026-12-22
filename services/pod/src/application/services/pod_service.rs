@@ -619,6 +619,10 @@ impl PodService {
         if pop.status == crate::domain::entities::PopStatus::Submitted {
             return Err(AppError::BusinessRule("POP has already been submitted".into()));
         }
+        if let Some(cents) = cmd.cash_collected_cents {
+            check_cash_collected(&pop.service_code, cents)?;
+        }
+        pop.cash_collected_cents = cmd.cash_collected_cents;
 
         pop.record_scan(cmd.scanned_barcode.clone());
 
@@ -707,6 +711,7 @@ impl PodService {
             // Billing routing — "balikbayan" triggers Track A driver ledger debit.
             service_code:         pop.service_code.clone(),
             declared_value_cents: pop.declared_value_cents,
+            cash_collected_cents: pop.cash_collected_cents,
             actual_weight_g:      pop.actual_weight_g,
             declared_weight_g:    pop.declared_weight_g,
             weight_overage_ratio: pop.weight_overage_ratio(),
@@ -1138,6 +1143,24 @@ pub fn survey_key(tenant_id: Uuid, shipment_id: Uuid, content_type: &str) -> Str
 
 pub fn is_survey_key(key: &str) -> bool {
     key.starts_with("survey/") && !key.contains("..") && key.len() <= 200
+}
+
+/// PHP 100,000: far above any balikbayan fee, low enough to catch a typing slip.
+const MAX_CASH_COLLECTED_CENTS: i64 = 10_000_000;
+
+/// The driver is charged this amount, so only a balikbayan pickup may carry it.
+fn check_cash_collected(service_code: &str, cents: i64) -> AppResult<()> {
+    if !service_code.eq_ignore_ascii_case("balikbayan") {
+        return Err(AppError::Validation(
+            "cash_collected_cents is only accepted for balikbayan pickups".into(),
+        ));
+    }
+    if !(0..=MAX_CASH_COLLECTED_CENTS).contains(&cents) {
+        return Err(AppError::Validation(format!(
+            "cash_collected_cents must be between 0 and {MAX_CASH_COLLECTED_CENTS}"
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

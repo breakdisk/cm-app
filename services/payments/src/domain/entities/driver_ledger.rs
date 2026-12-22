@@ -4,7 +4,7 @@
 //!
 //! | Track | Trigger | Debit entry |
 //! |-------|---------|-------------|
-//! | Track A (Balikbayan) | `pickup.captured` with `service_code == "balikbayan"` | `declared_value_cents` |
+//! | Track A (Balikbayan) | `pickup.captured` with `service_code == "balikbayan"` | `cash_collected_cents` |
 //! | COD | `pod.captured` with `cod_amount_cents > 0` | `cod_amount_cents` |
 //!
 //! Remittance (driver hands cash to hub) creates a corresponding credit entry
@@ -34,7 +34,7 @@ pub enum LedgerStatus {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EntryKind {
-    /// Driver received funds at pickup (Track A — Balikbayan declared value).
+    /// Driver received cash at pickup (Track A — Balikbayan).
     PickupDebit,
     /// Driver received COD at delivery.
     CodDebit,
@@ -128,7 +128,7 @@ impl DriverLedger {
         }
     }
 
-    /// Record a Track A (Balikbayan declared value) debit at pickup.
+    /// Record a Track A (Balikbayan) debit: the cash collected at pickup.
     pub fn debit_pickup(&mut self, amount_cents: i64, shipment_id: Uuid, pop_id: Uuid) {
         let entry = LedgerEntry::debit(
             self.id,
