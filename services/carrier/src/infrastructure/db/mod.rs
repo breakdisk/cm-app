@@ -907,7 +907,9 @@ impl MarketplaceRepository for PgMarketplaceRepository {
     async fn set_booking_driver(&self, tenant_id: Uuid, booking_id: Uuid, driver_id: Option<Uuid>) -> anyhow::Result<bool> {
         let r = sqlx::query(
             "UPDATE carrier.marketplace_bookings SET driver_id = $3, dispatch_error = NULL, updated_at = NOW() \
-             WHERE id = $1 AND tenant_id = $2 AND status = 'accepted' AND dispatched_at IS NULL",
+             WHERE id = $1 AND tenant_id = $2 AND status = 'accepted' AND dispatched_at IS NULL \
+               AND ($3::uuid IS NOT NULL \
+                    OR (dispatch_error IS NOT NULL AND dispatch_error <> 'DISPATCH_UNAVAILABLE'))",
         ).bind(booking_id).bind(tenant_id).bind(driver_id).execute(&self.pool).await?;
         Ok(r.rows_affected() == 1)
     }

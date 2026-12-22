@@ -1069,7 +1069,7 @@ impl MarketplaceService {
         let expected = booking.status.clone();
         booking
             .resolve_dispute(admin_user_id, input.outcome, notes.clone(), Utc::now())
-            .map_err(|e| AppError::BusinessRule(e.to_string()))?;
+            .map_err(|e| AppError::Conflict(e.to_string()))?;
         if !self.repo.transition_dispute(&booking, &expected).await.map_err(AppError::internal)? {
             return Err(AppError::Conflict(CONFLICT_MESSAGE.into()));
         }
@@ -1209,7 +1209,7 @@ impl MarketplaceService {
             .await
             .map_err(AppError::internal)?
         {
-            return Err(AppError::BusinessRule(CONFLICT_MESSAGE.into()));
+            return Err(AppError::Conflict(CONFLICT_MESSAGE.into()));
         }
 
         let dispatch_pending = self.dispatch_booking(&mut booking).await;
@@ -1767,7 +1767,10 @@ mod booking_tests {
     async fn set_booking_driver(&self, t: Uuid, id: Uuid, driver: Option<Uuid>) -> anyhow::Result<bool> {
         let mut all = self.bookings.lock().unwrap();
         match all.iter_mut().find(|b| b.id == id && b.tenant_id == t
-            && b.status == BookingStatus::Accepted && b.dispatched_at.is_none())
+            && b.status == BookingStatus::Accepted && b.dispatched_at.is_none()
+            // Outside driver only after dispatch stored a refusal (not mere unavailability).
+            && (driver.is_some()
+                || b.dispatch_error.as_deref().is_some_and(|e| e != "DISPATCH_UNAVAILABLE")))
         {
             Some(b) => { b.driver_id = driver; b.dispatch_error = None; b.updated_at = Utc::now(); Ok(true) }
             None => Ok(false),
@@ -2624,6 +2627,11 @@ mod booking_tests {
     #[tokio::test]
     async fn change_driver_to_none_switches_to_outside_driver() {
         let (repo, svc, d, b, _first) = pending_dispatch().await;
+        // Dispatch refused the driver: a stored refusal is what unlocks the switch.
+        d.assign_down.store(false, std::sync::atomic::Ordering::SeqCst);
+        *d.refuse_assign.lock().unwrap() = Some("DRIVER_INACTIVE".into());
+        svc.sweep_pending_dispatch().await.unwrap();
+        assert_eq!(repo.booking(b.id).dispatch_error.as_deref(), Some("DRIVER_INACTIVE"));
         let calls = d.assigns.lock().unwrap().len();
 
         let out = svc.change_driver(b.id, b.carrier_id, None).await.unwrap();
@@ -2634,6 +2642,24 @@ mod booking_tests {
         assert!(saved.dispatch_error.is_none());
         assert_eq!(d.assigns.lock().unwrap().len(), calls, "nothing to assign");
         assert_eq!(svc.sweep_pending_dispatch().await.unwrap(), 0, "no driver, nothing to sweep");
+    }
+
+    #[tokio::test]
+    async fn switching_to_outside_driver_requires_a_stored_refusal() {
+        let (repo, svc, _d, b, first) = pending_dispatch().await;
+        // No stored refusal (dispatch merely unreachable): refused with 409.
+        let err = svc.change_driver(b.id, b.carrier_id, None).await.unwrap_err();
+        assert!(matches!(err, AppError::Conflict(_)), "{err:?}");
+        assert_eq!(repo.booking(b.id).driver_id, Some(first));
+
+        // 'DISPATCH_UNAVAILABLE' is not a refusal either.
+        {
+            let mut all = repo.bookings.lock().unwrap();
+            all.iter_mut().find(|x| x.id == b.id).unwrap().dispatch_error = Some("DISPATCH_UNAVAILABLE".into());
+        }
+        let err = svc.change_driver(b.id, b.carrier_id, None).await.unwrap_err();
+        assert!(matches!(err, AppError::Conflict(_)), "{err:?}");
+        assert_eq!(repo.booking(b.id).driver_id, Some(first));
     }
 
     #[tokio::test]
@@ -3774,7 +3800,7 @@ mod booking_tests {
 
         svc.resolve_dispute(b.id, b.tenant_id, Uuid::new_v4(), resolve_input(DisputeOutcome::Delivered, "ok")).await.unwrap();
         let again = svc.resolve_dispute(b.id, b.tenant_id, Uuid::new_v4(), resolve_input(DisputeOutcome::Cancelled, "changed my mind")).await.unwrap_err();
-        assert!(matches!(again, AppError::BusinessRule(_)), "{again:?}");
+        assert!(matches!(again, AppError::Conflict(_)), "{again:?}");
         let redispute = svc.dispute_booking(b.id, b.tenant_id, b.booked_by_user_id.unwrap(), dispute_input("again")).await.unwrap_err();
         assert!(matches!(redispute, AppError::Conflict(_)), "{redispute:?}");
     }

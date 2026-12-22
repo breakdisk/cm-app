@@ -159,7 +159,8 @@ pub trait MarketplaceRepository: Send + Sync {
         dispatch_error: Option<String>,
     ) -> anyhow::Result<bool>;
     /// Narrow compare-and-set for a change of driver: only an `accepted`,
-    /// not-yet-dispatched booking. Clears `dispatch_error`. Returns whether a
+    /// not-yet-dispatched booking. Clears `dispatch_error`. Switching to no driver
+    /// (`None`) needs a stored dispatch refusal. Returns whether a
     /// row was updated.
     async fn set_booking_driver(&self, tenant_id: Uuid, booking_id: Uuid, driver_id: Option<Uuid>) -> anyhow::Result<bool>;
     /// Narrow compare-and-set for a pickup / delivery transition: writes ONLY
