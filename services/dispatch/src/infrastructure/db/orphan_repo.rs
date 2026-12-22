@@ -4,9 +4,17 @@
 //! driver's tasks open, so nothing ever retries the shipment. Everything is
 //! released in one transaction per assignment, the same way a dropped job is
 //! (`requeue_after_drop`): back to `pending`, and not handed straight back.
+//!
+//! A released assignment is marked [`RELEASED_REASON`], which driver-ops reads
+//! to refuse a task that arrives late.
 
 use sqlx::PgPool;
 use uuid::Uuid;
+
+/// `rejection_reason` of an assignment whose work went back to the queue.
+pub const RELEASED_REASON: &str = "orphaned: released";
+/// ...and of one that only freed the driver: the job's rows stand.
+const FREED_REASON: &str = "orphaned: pending > stale threshold";
 
 /// One assignment the cleanup ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,12 +71,13 @@ async fn release_one(pool: &PgPool, assignment_id: Uuid) -> anyhow::Result<Optio
         return Ok(None);
     };
 
-    let tasks: Vec<String> =
-        sqlx::query_scalar("SELECT status FROM driver_ops.tasks WHERE route_id = $1 FOR UPDATE")
-            .bind(route_id)
-            .fetch_all(&mut *tx)
-            .await?;
-    let has = |s: &str| tasks.iter().any(|t| t == s);
+    let tasks: Vec<(Uuid, String, String)> = sqlx::query_as(
+        "SELECT shipment_id, task_type, status FROM driver_ops.tasks WHERE route_id = $1 FOR UPDATE",
+    )
+    .bind(route_id)
+    .fetch_all(&mut *tx)
+    .await?;
+    let has = |s: &str| tasks.iter().any(|(_, _, status)| status == s);
     // A driver can work tasks without ever answering the assignment. Once a
     // stop is under way, or a load is aboard, the job is theirs.
     if has("in_progress") || (has("completed") && has("pending")) {
@@ -97,6 +106,41 @@ async fn release_one(pool: &PgPool, assignment_id: Uuid) -> anyhow::Result<Optio
     .bind(&shipments)
     .fetch_all(&mut *tx)
     .await?;
+    // driver-ops' custody rule (`job_view`): a delivery with no pickup leg
+    // means the load came from the hub and may be aboard. That is for ops.
+    let aboard: Vec<Uuid> = tasks
+        .iter()
+        .filter(|(s, kind, status)| {
+            kind == "delivery"
+                && status == "pending"
+                && !protected.contains(s)
+                && !tasks.iter().any(|(other, kind, _)| other == s && kind == "pickup")
+        })
+        .map(|(s, _, _)| *s)
+        .collect();
+    if !aboard.is_empty() {
+        // Said once: the row keeps the note, so the next tick matches nothing.
+        let noted = sqlx::query(
+            "UPDATE dispatch.dispatch_queue
+                SET last_dispatch_error = 'driver did not respond and may hold the parcel — needs ops',
+                    last_attempt_at     = NOW()
+              WHERE tenant_id = $1 AND shipment_id = ANY($2) AND status = 'dispatched'
+                AND last_dispatch_error IS DISTINCT FROM
+                    'driver did not respond and may hold the parcel — needs ops'",
+        )
+        .bind(tenant_id)
+        .bind(&aboard)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        tx.commit().await?;
+        if noted > 0 {
+            tracing::warn!(%assignment_id, %driver_id, shipments = ?aboard,
+                "orphan-cleanup: unanswered delivery-only job left for ops");
+        }
+        return Ok(None);
+    }
+
     let releasable: Vec<Uuid> = if finished {
         Vec::new()
     } else {
@@ -150,16 +194,14 @@ async fn release_one(pool: &PgPool, assignment_id: Uuid) -> anyhow::Result<Optio
     .execute(&mut *tx)
     .await?;
 
-    sqlx::query(
-        "UPDATE dispatch.driver_assignments
-            SET status = 'cancelled', rejection_reason = 'orphaned: pending > stale threshold'
-          WHERE id = $1",
-    )
+    let released = !finished && protected.is_empty();
+    sqlx::query("UPDATE dispatch.driver_assignments SET status = 'cancelled', rejection_reason = $2 WHERE id = $1")
     .bind(assignment_id)
+    .bind(if released { RELEASED_REASON } else { FREED_REASON })
     .execute(&mut *tx)
     .await?;
 
-    if !finished && protected.is_empty() {
+    if released {
         sqlx::query("DELETE FROM dispatch.route_stops WHERE route_id = $1")
             .bind(route_id)
             .execute(&mut *tx)

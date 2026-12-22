@@ -5,6 +5,11 @@ use serde::Serialize;
 use uuid::Uuid;
 use crate::domain::entities::{Driver, DriverTask, DriverLocation, DutySession};
 
+/// A save that would have brought a withdrawn (`cancelled`) task back.
+#[derive(Debug, thiserror::Error)]
+#[error("task was withdrawn")]
+pub struct TaskWithdrawn;
+
 /// Tenant-wide task counts for the admin summary KPI strip.
 #[derive(Debug, Clone, Serialize)]
 pub struct TenantTaskSummary {

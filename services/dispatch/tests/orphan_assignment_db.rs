@@ -116,6 +116,7 @@ async fn every_shipment_of_a_multi_stop_route_is_released() {
     let second = Uuid::new_v4();
     queue_row(&s.pool, j.tenant, second, "dispatched").await;
     legs(&s.pool, &j, "pending", "pending").await;
+    task(&s.pool, j.tenant, j.driver, j.route, second, "pickup", "pending").await;
     task(&s.pool, j.tenant, j.driver, j.route, second, "delivery", "pending").await;
 
     let released = release_orphaned_assignments(&s.pool, 30).await.expect("release");
@@ -125,7 +126,7 @@ async fn every_shipment_of_a_multi_stop_route_is_released() {
     let mut want = vec![j.shipment, second];
     want.sort();
     assert_eq!(got, want);
-    assert_eq!(task_statuses(&s.pool, second).await, ["cancelled"]);
+    assert_eq!(task_statuses(&s.pool, second).await, ["cancelled", "cancelled"]);
     s.drop_db().await;
 }
 
@@ -152,6 +153,42 @@ async fn a_driver_already_working_the_job_keeps_it() {
         assert_eq!(assignment_status(&s.pool, j).await, "pending");
         assert_eq!(queue_state(&s.pool, j.shipment).await, ("dispatched".into(), 0));
         assert!(task_statuses(&s.pool, j.shipment).await.contains(&"pending".to_string()));
+    }
+    s.drop_db().await;
+}
+
+#[tokio::test]
+async fn a_load_that_may_already_be_aboard_is_left_for_ops() {
+    let s = db!();
+    // A delivery with no pickup leg: the goods came from the hub.
+    let j = job(&s.pool, 45).await;
+    task(&s.pool, j.tenant, j.driver, j.route, j.shipment, "delivery", "pending").await;
+
+    assert!(release_orphaned_assignments(&s.pool, 30).await.expect("release").is_empty());
+
+    assert_eq!(assignment_status(&s.pool, &j).await, "pending");
+    assert_eq!(queue_state(&s.pool, j.shipment).await, ("dispatched".into(), 0));
+    assert_eq!(task_statuses(&s.pool, j.shipment).await, ["pending"]);
+    let note: Option<String> = sqlx::query_scalar("SELECT last_dispatch_error FROM dispatch.dispatch_queue WHERE shipment_id = $1")
+        .bind(j.shipment).fetch_one(&s.pool).await.expect("note");
+    assert!(note.expect("ops can see why").contains("may hold the parcel"));
+    s.drop_db().await;
+}
+
+#[tokio::test]
+async fn only_a_released_assignment_is_marked_as_released() {
+    let s = db!();
+    let released = job(&s.pool, 45).await;
+    let home = job(&s.pool, 45).await;
+    sqlx::query("UPDATE dispatch.dispatch_queue SET service_type = 'home_move' WHERE shipment_id = $1")
+        .bind(home.shipment).execute(&s.pool).await.expect("mark home");
+    release_orphaned_assignments(&s.pool, 30).await.expect("release");
+
+    // driver-ops reads this to refuse a task that arrives after the release.
+    for (j, want) in [(&released, "orphaned: released"), (&home, "orphaned: pending > stale threshold")] {
+        let reason: String = sqlx::query_scalar("SELECT rejection_reason FROM dispatch.driver_assignments WHERE id = $1")
+            .bind(j.assignment).fetch_one(&s.pool).await.expect("reason");
+        assert_eq!(reason, want);
     }
     s.drop_db().await;
 }

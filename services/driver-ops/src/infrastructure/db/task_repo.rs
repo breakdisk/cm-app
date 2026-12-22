@@ -5,7 +5,7 @@ use logisticos_types::{DriverId, TenantId, Address, Coordinates};
 use uuid::Uuid;
 use crate::domain::{
     entities::{DriverTask, TaskStatus, TaskType},
-    repositories::{DailyEarning, EarningEntry, ManifestEntry, TaskRepository, TenantTaskSummary},
+    repositories::{DailyEarning, EarningEntry, ManifestEntry, TaskRepository, TaskWithdrawn, TenantTaskSummary},
 };
 
 pub struct PgTaskRepository {
@@ -211,7 +211,9 @@ impl TaskRepository for PgTaskRepository {
     async fn save(&self, t: &DriverTask) -> anyhow::Result<()> {
         let status = status_str(t.status);
         let task_type = if matches!(t.task_type, TaskType::Pickup) { "pickup" } else { "delivery" };
-        sqlx::query(
+        // A withdrawn task stays withdrawn: a driver action read before the
+        // cancellation must not put the job back.
+        let written = sqlx::query(
             r#"INSERT INTO driver_ops.tasks
                    (id, driver_id, route_id, shipment_id, task_type, sequence, status,
                     address_line1, address_line2, city, province, postal_code, country,
@@ -232,7 +234,8 @@ impl TaskRepository for PgTaskRepository {
                    completed_at      = EXCLUDED.completed_at,
                    failed_reason     = EXCLUDED.failed_reason,
                    grace_expires_at  = EXCLUDED.grace_expires_at,
-                   waiting_fee_cents = EXCLUDED.waiting_fee_cents"#
+                   waiting_fee_cents = EXCLUDED.waiting_fee_cents
+               WHERE driver_ops.tasks.status <> 'cancelled' OR EXCLUDED.status = 'cancelled'"#
         )
         .bind(t.id)
         .bind(t.driver_id.inner())
@@ -273,6 +276,9 @@ impl TaskRepository for PgTaskRepository {
         .bind(t.waiting_fee_cents)
         .execute(&self.pool)
         .await?;
+        if written.rows_affected() == 0 {
+            return Err(TaskWithdrawn.into());
+        }
         Ok(())
     }
 
