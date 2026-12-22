@@ -244,3 +244,35 @@ async fn an_attempt_fee_entry_is_accepted_and_idempotent_per_job() {
 
     let _ = &fx.couriers;
 }
+
+#[tokio::test]
+async fn an_unmarked_resolution_is_listed_until_marked_published() {
+    let Some(url) = database_url() else { return };
+    let fx = fixture(&url).await;
+    let (_, e) = claimed_with_exception(&fx, 1_750).await;
+    fx.exceptions
+        .resolve(fx.tenant, e.id, ExceptionResolution::Failed, None, Uuid::new_v4())
+        .await
+        .expect("resolve");
+    let listed = || async {
+        fx.exceptions.list_unpublished_resolutions(100_000).await.expect("list")
+            .into_iter()
+            .find(|(r, _)| r.exception_id == e.id)
+    };
+
+    assert!(listed().await.is_none(), "the inline publish gets a minute first");
+
+    sqlx::query(
+        "UPDATE field_ops.assignment_exceptions
+            SET resolved_at = NOW() - INTERVAL '5 minutes' WHERE id = $1",
+    )
+    .bind(e.id)
+    .execute(&fx.pool)
+    .await
+    .expect("age the row");
+    let (r, resolution) = listed().await.expect("listed");
+    assert_eq!((r.attempt_fee_cents, resolution), (1_750, ExceptionResolution::Failed));
+
+    fx.exceptions.mark_resolution_published(fx.tenant, e.id).await.expect("mark");
+    assert!(listed().await.is_none());
+}

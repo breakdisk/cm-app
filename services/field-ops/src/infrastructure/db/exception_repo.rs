@@ -34,6 +34,19 @@ pub trait ExceptionRepository: Send + Sync {
         note: Option<&str>,
         resolved_by: Uuid,
     ) -> anyhow::Result<ResolveOutcome>;
+
+    /// The resolution's event reached the broker.
+    async fn mark_resolution_published(&self, _tenant_id: Uuid, _exception_id: Uuid)
+        -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    /// Resolutions of any tenant still to be sent, oldest first. Ones resolved
+    /// in the last minute are left to the request that is publishing them.
+    async fn list_unpublished_resolutions(&self, _limit: i64)
+        -> anyhow::Result<Vec<(ResolvedException, ExceptionResolution)>> {
+        Ok(Vec::new())
+    }
 }
 
 pub struct PgExceptionRepository {
@@ -127,6 +140,61 @@ impl ExceptionRepository for PgExceptionRepository {
             })
             .collect::<Result<Vec<_>, sqlx::Error>>()
             .map_err(Into::into)
+    }
+
+    async fn mark_resolution_published(&self, tenant_id: Uuid, exception_id: Uuid)
+        -> anyhow::Result<()> {
+        sqlx::query(
+            "UPDATE field_ops.assignment_exceptions SET published_at = NOW()
+              WHERE tenant_id = $1 AND id = $2",
+        )
+        .bind(tenant_id)
+        .bind(exception_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn list_unpublished_resolutions(&self, limit: i64)
+        -> anyhow::Result<Vec<(ResolvedException, ExceptionResolution)>> {
+        let rows = sqlx::query(
+            "SELECT e.tenant_id, e.id, e.assignment_id, e.courier_id, e.reason, e.resolution,
+                    a.product, a.external_ref, a.attempt_fee_cents
+               FROM field_ops.assignment_exceptions e
+               JOIN field_ops.courier_assignments a
+                 ON a.id = e.assignment_id AND a.tenant_id = e.tenant_id
+              WHERE e.resolved_at IS NOT NULL AND e.published_at IS NULL
+                AND e.resolved_at < NOW() - INTERVAL '1 minute'
+              ORDER BY e.resolved_at
+              LIMIT $1",
+        )
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+
+        rows.iter()
+            .map(|r| {
+                let stored: String = r.try_get("resolution")?;
+                let resolution = match stored.as_str() {
+                    "retry" => ExceptionResolution::Retry,
+                    "failed" => ExceptionResolution::Failed,
+                    other => anyhow::bail!("unknown exception resolution in database: {other}"),
+                };
+                Ok((
+                    ResolvedException {
+                        tenant_id:         r.try_get("tenant_id")?,
+                        exception_id:      r.try_get("id")?,
+                        assignment_id:     r.try_get("assignment_id")?,
+                        courier_id:        r.try_get("courier_id")?,
+                        product:           r.try_get("product")?,
+                        external_ref:      r.try_get("external_ref")?,
+                        reason:            r.try_get("reason")?,
+                        attempt_fee_cents: r.try_get("attempt_fee_cents")?,
+                    },
+                    resolution,
+                ))
+            })
+            .collect()
     }
 
     async fn resolve(

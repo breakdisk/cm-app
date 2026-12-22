@@ -840,9 +840,8 @@ impl DispatchService {
     /// settled while the courier is unpaid.
     ///
     /// Replays are safe in both directions. The same resolution again changes
-    /// no state and publishes nothing, but for `failed` it re-runs the credit,
-    /// which is idempotent: that is the recovery path when the first call
-    /// committed and then died before paying.
+    /// no state; it re-runs the credit, which is idempotent, and publishes the
+    /// event again. A publish that fails is retried by `republish_resolutions`.
     pub async fn resolve_exception(
         &self,
         tenant_id: Uuid,
@@ -858,30 +857,70 @@ impl DispatchService {
 
         match &outcome {
             ResolveOutcome::Resolved(r) | ResolveOutcome::Replayed(r) => {
-                let fee = if resolution == ExceptionResolution::Failed { r.attempt_fee_cents } else { 0 };
-                if fee > 0 {
-                    self.credit_attempt_fee(r, fee).await?;
-                }
-                if matches!(outcome, ResolveOutcome::Resolved(_)) {
-                    self.emit(CourierEvent::ExceptionResolved {
-                        tenant_id,
-                        product: r.product.clone(),
-                        external_ref: r.external_ref,
-                        courier_id: r.courier_id,
-                        exception_id: r.exception_id,
-                        assignment_id: r.assignment_id,
-                        resolution: resolution.as_str().to_string(),
-                        reason: r.reason.clone(),
-                        attempt_fee_cents: fee,
-                    })
-                    .await;
-                }
+                self.settle_resolution(r, resolution).await?;
             }
             ResolveOutcome::NotFound
             | ResolveOutcome::Conflict { .. }
             | ResolveOutcome::AssignmentNotClaimed => {}
         }
         Ok(outcome)
+    }
+
+    /// Fee first, then the event. Safe to repeat: the fee is paid once per job
+    /// and the consuming product ignores a resolution it has already applied.
+    async fn settle_resolution(
+        &self,
+        r: &ResolvedException,
+        resolution: ExceptionResolution,
+    ) -> anyhow::Result<bool> {
+        let fee = if resolution == ExceptionResolution::Failed { r.attempt_fee_cents } else { 0 };
+        if fee > 0 {
+            self.credit_attempt_fee(r, fee).await?;
+        }
+        let event = CourierEvent::ExceptionResolved {
+            tenant_id: r.tenant_id,
+            product: r.product.clone(),
+            external_ref: r.external_ref,
+            courier_id: r.courier_id,
+            exception_id: r.exception_id,
+            assignment_id: r.assignment_id,
+            resolution: resolution.as_str().to_string(),
+            reason: r.reason.clone(),
+            attempt_fee_cents: fee,
+        };
+        if let Err(e) = self.events.publish(&event).await {
+            tracing::error!(err = %e, ?event, "resolution publish failed — the republish sweep retries");
+            return Ok(false);
+        }
+        if !self.events.delivers() {
+            return Ok(false);
+        }
+        if let Err(e) = self.exceptions
+            .mark_resolution_published(r.tenant_id, r.exception_id)
+            .await
+        {
+            tracing::warn!(err = %e, exception_id = %r.exception_id,
+                "resolution published but not marked — it will be sent again");
+        }
+        Ok(true)
+    }
+
+    /// Sends every resolution whose event never reached the broker. Returns how
+    /// many were sent.
+    pub async fn republish_resolutions(&self) -> anyhow::Result<usize> {
+        if !self.events.delivers() {
+            return Ok(0);
+        }
+        let mut sent = 0;
+        for (r, resolution) in self.exceptions.list_unpublished_resolutions(100).await? {
+            match self.settle_resolution(&r, resolution).await {
+                Ok(true) => sent += 1,
+                Ok(false) => {}
+                Err(e) => tracing::error!(err = %e, exception_id = %r.exception_id,
+                    "resolution not settled — the next sweep retries"),
+            }
+        }
+        Ok(sent)
     }
 
     /// Pay the attempt fee once per job.
@@ -2065,11 +2104,15 @@ mod milestone_authorization {
         registered: Mutex<Vec<(Uuid, Uuid, String)>>,
         /// Full `ExceptionResolved` payloads, for asserting the wire fields.
         resolved: Mutex<Vec<CourierEvent>>,
+        broker_down: std::sync::atomic::AtomicBool,
     }
 
     #[async_trait::async_trait]
     impl crate::infrastructure::messaging::CourierEvents for RecordingEvents {
         async fn publish(&self, e: &CourierEvent) -> anyhow::Result<()> {
+            if self.broker_down.load(std::sync::atomic::Ordering::SeqCst) {
+                anyhow::bail!("broker unreachable")
+            }
             self.emitted.lock().unwrap().push(match e {
                 CourierEvent::Assigned  { .. } => "assigned",
                 CourierEvent::Arrived   { .. } => "arrived",
@@ -2102,10 +2145,37 @@ mod milestone_authorization {
         /// `resolve` writes the exception and the assignment together, as the
         /// real repository does in one transaction.
         assignments: Arc<Assignments>,
+        published: Mutex<Vec<Uuid>>,
     }
 
     #[async_trait::async_trait]
     impl ExceptionRepository for MemExceptions {
+        async fn mark_resolution_published(&self, _: Uuid, id: Uuid) -> anyhow::Result<()> {
+            self.published.lock().unwrap().push(id);
+            Ok(())
+        }
+        async fn list_unpublished_resolutions(&self, _: i64)
+            -> anyhow::Result<Vec<(ResolvedException, ExceptionResolution)>> {
+            let published = self.published.lock().unwrap().clone();
+            let asg = self.assignments.rows.lock().unwrap();
+            Ok(self.rows.lock().unwrap().iter()
+                .filter(|e| e.resolved_at.is_some() && !published.contains(&e.id))
+                .map(|e| {
+                    let a = asg.iter().find(|a| a.id == e.assignment_id).expect("fk");
+                    let resolution = if e.resolution.as_deref() == Some("failed") {
+                        ExceptionResolution::Failed
+                    } else {
+                        ExceptionResolution::Retry
+                    };
+                    (ResolvedException {
+                        tenant_id: e.tenant_id, exception_id: e.id, assignment_id: a.id,
+                        courier_id: e.courier_id, product: a.product.as_str().to_string(),
+                        external_ref: a.external_ref, reason: e.reason.as_str().to_string(),
+                        attempt_fee_cents: a.attempt_fee_cents,
+                    }, resolution)
+                })
+                .collect())
+        }
         async fn record(&self, e: &AssignmentException) -> anyhow::Result<bool> {
             let mut g = self.rows.lock().unwrap();
             if g.iter().any(|x| x.assignment_id == e.assignment_id && x.client_ref == e.client_ref) {
@@ -2203,6 +2273,7 @@ mod milestone_authorization {
         let exceptions = Arc::new(MemExceptions {
             rows: Mutex::default(),
             assignments: assignments.clone(),
+            published: Mutex::default(),
         });
 
         let svc = DispatchService::new(
@@ -2495,8 +2566,29 @@ mod milestone_authorization {
         assert_eq!(saved[0].entries[0].amount_cents, 1_750);
         assert_eq!(saved[0].balance_cents, 1_750,
                    "no trip credit and no COD debit: nothing was delivered or collected");
-        assert_eq!(*f.events.emitted.lock().unwrap(), vec!["exception_resolved"],
-                   "a replay publishes nothing");
+        assert_eq!(*f.events.emitted.lock().unwrap(), vec!["exception_resolved"; 3],
+                   "a replay publishes again, for a publish that was lost");
+    }
+
+    #[tokio::test]
+    async fn a_resolution_that_could_not_be_published_is_sent_later() {
+        let f = fixture();
+        let ex = raised(&f, 1_750).await;
+        f.events.broker_down.store(true, std::sync::atomic::Ordering::SeqCst);
+        f.svc.resolve_exception(TENANT, ex, ExceptionResolution::Failed, None, OPS)
+            .await.unwrap();
+        assert_eq!(f.svc.republish_resolutions().await.unwrap(), 0);
+
+        f.events.broker_down.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(f.svc.republish_resolutions().await.unwrap(), 1);
+        assert_eq!(f.svc.republish_resolutions().await.unwrap(), 0, "once sent, not again");
+
+        assert!(matches!(
+            f.events.resolved.lock().unwrap().as_slice(),
+            [CourierEvent::ExceptionResolved { exception_id, attempt_fee_cents: 1_750, .. }]
+                if *exception_id == ex
+        ));
+        assert_eq!(f.ledgers.saved.lock().unwrap().len(), 1, "the fee is paid once");
     }
 
     /// A product that declares no fee gets the same state change and event,
@@ -2526,7 +2618,7 @@ mod milestone_authorization {
 
         assert!(matches!(first, ResolveOutcome::Resolved(_)));
         assert!(matches!(second, ResolveOutcome::Replayed(_)));
-        assert_eq!(*f.events.emitted.lock().unwrap(), vec!["exception_resolved"]);
+        assert_eq!(*f.events.emitted.lock().unwrap(), vec!["exception_resolved"; 2]);
     }
 
     /// Once ops has ruled, a different ruling is refused rather than applied:
