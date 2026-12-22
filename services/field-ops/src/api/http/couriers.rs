@@ -224,6 +224,9 @@ async fn offer(
     claims: AuthClaims,
     Json(req): Json<OfferRequest>,
 ) -> Result<Json<OfferResponse>, StatusCode> {
+    if !claims.has_permission(OFFER_JOBS) {
+        return Err(StatusCode::FORBIDDEN);
+    }
     if req.attempt_fee_cents < 0 {
         return Err(StatusCode::BAD_REQUEST);
     }
@@ -247,6 +250,10 @@ async fn offer(
 /// Permission a product service needs to withdraw offers. Couriers never hold
 /// it: a courier able to withdraw a job could empty other couriers' inboxes.
 pub const WITHDRAW_OFFERS: &str = "field-ops:withdraw-offers";
+
+/// Permission a product service needs to offer a job. The offer declares what
+/// the courier is paid and collects, so no user role carries it.
+pub const OFFER_JOBS: &str = "field-ops:offer-jobs";
 
 #[derive(Debug, Deserialize)]
 pub struct WithdrawRequest {
@@ -1170,5 +1177,199 @@ mod exception_input_tests {
         assert!(!exception_input_is_bounded(None, None, Some((91.0, 0.0))));
         assert!(!exception_input_is_bounded(None, None, Some((0.0, -180.5))));
         assert!(!exception_input_is_bounded(None, None, Some((f64::NAN, 0.0))));
+    }
+}
+
+#[cfg(test)]
+mod authorization_tests {
+    use std::sync::{Arc, Mutex};
+
+    use axum::{extract::State, http::StatusCode, Json};
+    use logisticos_auth::{claims::Claims, jwt::JwtService, middleware::AuthClaims};
+    use uuid::Uuid;
+
+    use super::*;
+    use crate::application::services::PayBounds;
+    use crate::application::services::dispatch_service::{CompliancePolicy, DispatchService};
+    use crate::domain::entities::{
+        AssignmentException, Courier, CourierAssignment, CourierEntryKind, CourierLedger,
+        CourierLocation,
+    };
+    use crate::domain::repositories::CourierRepository;
+    use crate::infrastructure::db::{
+        AssignmentRepository, ClaimOutcome, CourierLedgerRepository, ExceptionRepository,
+        LocationRepository,
+    };
+
+    const TENANT: Uuid = Uuid::from_u128(1);
+
+    /// One in-memory store behind every repository, so a test can see exactly
+    /// what a request wrote.
+    #[derive(Default)]
+    struct Store {
+        couriers: Mutex<Vec<Courier>>,
+        courier_saves: Mutex<Vec<Uuid>>,
+        offers: Mutex<Vec<CourierAssignment>>,
+        fixes: Mutex<Vec<Uuid>>,
+        ledgers: Mutex<Vec<CourierLedger>>,
+    }
+
+    #[async_trait::async_trait]
+    impl CourierRepository for Store {
+        async fn find_by_id(&self, t: Uuid, id: Uuid) -> anyhow::Result<Option<Courier>> {
+            Ok(self.couriers.lock().unwrap().iter().find(|c| c.tenant_id == t && c.id == id).cloned())
+        }
+        async fn find_by_user(&self, t: Uuid, u: Uuid) -> anyhow::Result<Option<Courier>> {
+            Ok(self.couriers.lock().unwrap().iter().find(|c| c.tenant_id == t && c.user_id == u).cloned())
+        }
+        async fn save(&self, c: &Courier) -> anyhow::Result<()> {
+            self.courier_saves.lock().unwrap().push(c.id);
+            Ok(())
+        }
+        async fn list_for_tenant(&self, _: Uuid, _: i64, _: i64) -> anyhow::Result<Vec<Courier>> {
+            Ok(vec![])
+        }
+        async fn update_compliance(&self, _: Uuid, _: Uuid, _: &str, _: bool) -> anyhow::Result<bool> {
+            Ok(false)
+        }
+        async fn find_available_near(&self, t: Uuid, _: f64, _: f64, _: f64, _: i64)
+            -> anyhow::Result<Vec<Courier>> {
+            Ok(self.couriers.lock().unwrap().iter().filter(|c| c.tenant_id == t).cloned().collect())
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl AssignmentRepository for Store {
+        async fn save(&self, a: &CourierAssignment) -> anyhow::Result<()> {
+            self.offers.lock().unwrap().push(a.clone());
+            Ok(())
+        }
+        async fn try_claim(&self, _: Uuid, _: Uuid) -> anyhow::Result<ClaimOutcome> {
+            Ok(ClaimOutcome::Lost)
+        }
+        async fn find_by_id(&self, _: Uuid, _: Uuid) -> anyhow::Result<Option<CourierAssignment>> {
+            Ok(None)
+        }
+        async fn find_offered_for_courier(&self, _: Uuid, _: Uuid)
+            -> anyhow::Result<Vec<CourierAssignment>> { Ok(vec![]) }
+        async fn expire_other_offers(&self, _: Uuid, _: &ProductKey, _: Uuid, _: Uuid)
+            -> anyhow::Result<u64> { Ok(0) }
+    }
+
+    #[async_trait::async_trait]
+    impl LocationRepository for Store {
+        async fn record(&self, l: &CourierLocation) -> anyhow::Result<()> {
+            self.fixes.lock().unwrap().push(l.courier_id);
+            Ok(())
+        }
+        async fn latest(&self, _: Uuid, _: Uuid) -> anyhow::Result<Option<CourierLocation>> { Ok(None) }
+        async fn recent(&self, _: Uuid, _: Uuid, _: i64) -> anyhow::Result<Vec<CourierLocation>> {
+            Ok(vec![])
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl CourierLedgerRepository for Store {
+        async fn find_open(&self, _: Uuid, _: Uuid, _: &str) -> anyhow::Result<Option<CourierLedger>> {
+            Ok(None)
+        }
+        async fn save(&self, l: &CourierLedger) -> anyhow::Result<()> {
+            let mut v = self.ledgers.lock().unwrap();
+            if let Some(slot) = v.iter_mut().find(|x| x.id == l.id) { *slot = l.clone(); }
+            Ok(())
+        }
+        async fn find_all_open(&self, _: &str) -> anyhow::Result<Vec<CourierLedger>> {
+            Ok(self.ledgers.lock().unwrap().clone())
+        }
+        async fn entry_exists_for_job(&self, _: Uuid, _: Uuid, _: Uuid) -> anyhow::Result<bool> {
+            Ok(false)
+        }
+        async fn entry_exists_for_job_kind(&self, _: Uuid, _: Uuid, _: CourierEntryKind, _: Uuid)
+            -> anyhow::Result<bool> { Ok(false) }
+    }
+
+    #[async_trait::async_trait]
+    impl ExceptionRepository for Store {
+        async fn record(&self, _: &AssignmentException) -> anyhow::Result<bool> { Ok(true) }
+        async fn list_open(&self, _: Uuid, _: i64) -> anyhow::Result<Vec<AssignmentException>> {
+            Ok(vec![])
+        }
+        async fn resolve(&self, _: Uuid, _: Uuid, _: ExceptionResolution, _: Option<&str>, _: Uuid)
+            -> anyhow::Result<ResolveOutcome> { Ok(ResolveOutcome::NotFound) }
+    }
+
+    fn state(store: &Arc<Store>) -> State<Arc<AppState>> {
+        let dispatch = DispatchService::new(
+            store.clone(), store.clone(), store.clone(), store.clone(),
+            Arc::new(crate::infrastructure::messaging::NoopCourierEvents),
+            store.clone(),
+            PayBounds::default(),
+            CompliancePolicy::default(),
+        );
+        State(Arc::new(AppState {
+            dispatch: Arc::new(dispatch),
+            jwt: Arc::new(JwtService::new("test-secret-that-is-at-least-32-bytes!!", 3600, 86400)),
+        }))
+    }
+
+    fn caller(user_id: Uuid, permissions: &[&str]) -> AuthClaims {
+        AuthClaims(Claims::new(
+            user_id, TENANT, "demo".into(), "internal".into(), "u@example.test".into(),
+            Vec::new(), permissions.iter().map(|p| p.to_string()).collect(), 3600,
+        ))
+    }
+
+    fn add_courier(store: &Store) -> Courier {
+        let c = Courier::new(TENANT, Uuid::new_v4(), "A".into(), "B".into(), "+63".into());
+        store.couriers.lock().unwrap().push(c.clone());
+        c
+    }
+
+    fn offer_request() -> Json<OfferRequest> {
+        Json(serde_json::from_value(serde_json::json!({
+            "product": "omnideliv", "external_ref": Uuid::new_v4(),
+            "lat": 14.5, "lng": 121.0, "trip_cents": 3_500,
+        }))
+        .expect("offer request"))
+    }
+
+    // ── Offering a job ───────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn offering_without_the_permission_is_refused_and_offers_nothing() {
+        let store = Arc::new(Store::default());
+        add_courier(&store);
+
+        let res = offer(state(&store), caller(Uuid::new_v4(), &[]), offer_request()).await;
+
+        assert_eq!(res.err(), Some(StatusCode::FORBIDDEN));
+        assert!(store.offers.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_permission_is_checked_before_the_request_is_validated() {
+        let store = Arc::new(Store::default());
+        let mut req = offer_request();
+        req.attempt_fee_cents = -1;
+
+        let res = offer(state(&store), caller(Uuid::new_v4(), &[]), req).await;
+
+        assert_eq!(res.err(), Some(StatusCode::FORBIDDEN));
+    }
+
+    #[tokio::test]
+    async fn a_holder_of_the_permission_can_offer() {
+        let store = Arc::new(Store::default());
+        add_courier(&store);
+
+        let res = offer(
+            state(&store),
+            caller(Uuid::new_v4(), &["field-ops:offer-jobs"]),
+            offer_request(),
+        )
+        .await;
+
+        assert!(res.is_ok());
+        assert_eq!(store.offers.lock().unwrap().len(), 1);
     }
 }
