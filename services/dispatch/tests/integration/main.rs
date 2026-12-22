@@ -1513,6 +1513,7 @@ mod quick_dispatch {
             queued_at:              None,
             dispatched_at:          None,
             marketplace_booking_id: None,
+            not_before: None,
         }
     }
 
@@ -1979,6 +1980,7 @@ mod marketplace_assign {
             queued_at: None,
             dispatched_at: None,
             marketplace_booking_id: Some(booking_id),
+            not_before: None,
         }
     }
 

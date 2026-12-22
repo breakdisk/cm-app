@@ -91,6 +91,8 @@ create_topic "logisticos.identity.user.invited"
 create_topic "logisticos.order.shipment.created"
 create_topic "logisticos.order.shipment.confirmed"
 create_topic "logisticos.order.shipment.cancelled"
+# A customer's reschedule. Consumed by dispatch (requeue).
+create_topic "logisticos.order.shipment.rescheduled"
 create_topic "logisticos.order.awb.issued"
 
 # Dispatch — CRITICAL for driver task assignment
@@ -321,6 +323,7 @@ create_dlq_topic "fieldops.courier"
 create_dlq_topic "logisticos.driver.delivery.completed"
 create_dlq_topic "logisticos.driver.pickup.completed"
 create_dlq_topic "logisticos.order.shipment.cancelled"
+create_dlq_topic "logisticos.order.shipment.rescheduled"
 create_dlq_topic "logisticos.payments.intent.authorized"
 create_dlq_topic "logisticos.payments.intent.captured"
 create_dlq_topic "logisticos.payments.intent.failed"

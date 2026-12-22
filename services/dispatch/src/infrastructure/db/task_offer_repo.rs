@@ -167,7 +167,8 @@ impl PgTaskOfferRepository {
             let parked = sqlx::query(
                 "UPDATE dispatch.dispatch_queue
                  SET status = 'dispatched', dispatched_at = NOW()
-                 WHERE shipment_id = $1 AND tenant_id = $2 AND status = 'pending'",
+                 WHERE shipment_id = $1 AND tenant_id = $2 AND status = 'pending'
+                   AND (not_before IS NULL OR not_before <= NOW())",
             )
             .bind(offer.shipment_id)
             .bind(offer.tenant_id)

@@ -489,6 +489,13 @@ impl DriverAssignmentService {
                 cmd.shipment_id, queue_item.status
             )));
         }
+        if let Some(t) = queue_item.not_before.filter(|t| *t > chrono::Utc::now()) {
+            return Err(AppError::BusinessRule(format!(
+                "Shipment {} is rescheduled for {} — it cannot be dispatched before then",
+                cmd.shipment_id,
+                t.date_naive()
+            )));
+        }
         // A home move is a named lead's: the one who claimed it, or one ops
         // chose. Never the nearest driver, who may have no crew and no truck.
         if queue_item.service_type == "home_move" && cmd.preferred_driver_id.is_none() {

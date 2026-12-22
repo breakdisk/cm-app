@@ -170,6 +170,7 @@ create_topic "logisticos.identity.tenant.created"      3 "$DEFAULT_RF" "$RETENTI
 create_topic "logisticos.order.shipment.created"       3 "$DEFAULT_RF" "$RETENTION_7D"
 create_topic "logisticos.order.shipment.confirmed"     3 "$DEFAULT_RF" "$RETENTION_7D"
 create_topic "logisticos.order.shipment.cancelled"     3 "$DEFAULT_RF" "$RETENTION_7D"
+create_topic "logisticos.order.shipment.rescheduled"  3 "$DEFAULT_RF" "$RETENTION_7D"
 create_topic "logisticos.dispatch.route.created"       3 "$DEFAULT_RF" "$RETENTION_7D"
 create_topic "logisticos.dispatch.driver.assigned"     3 "$DEFAULT_RF" "$RETENTION_7D"
 create_topic "logisticos.driver.pickup.completed"      3 "$DEFAULT_RF" "$RETENTION_7D"

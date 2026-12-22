@@ -133,6 +133,7 @@ async fn handle_shipment_created(
         queued_at:              None,
         dispatched_at:          None,
         marketplace_booking_id: None,
+        not_before:             None,
     };
 
     repo.upsert(&row).await?;

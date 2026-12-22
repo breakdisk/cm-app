@@ -10,7 +10,7 @@ use crate::infrastructure::db::{
     PgDispatchQueueRepository, PgDriverProfilesRepository,
 };
 use crate::infrastructure::messaging::compliance_consumer::start_compliance_consumer;
-use crate::infrastructure::messaging::{start_driver_available_consumer, start_hub_dispatch_consumer, start_job_dropped_consumer, start_shipment_cancelled_consumer, start_shipment_consumer, start_task_outcome_consumer, start_user_consumer};
+use crate::infrastructure::messaging::{start_driver_available_consumer, start_hub_dispatch_consumer, start_job_dropped_consumer, start_shipment_cancelled_consumer, start_shipment_consumer, start_shipment_rescheduled_consumer, start_task_outcome_consumer, start_user_consumer};
 use crate::application::commands::QuickDispatchCommand;
 use crate::api::http::{router, AppState};
 use logisticos_types::TenantId;
@@ -305,6 +305,29 @@ pub async fn run() -> anyhow::Result<()> {
             shutdown_rx_cancels,
         ).await {
             tracing::error!("Shipment-cancelled consumer crashed: {e}");
+        }
+    });
+
+    // Spawn shipment-rescheduled consumer — puts a rescheduled shipment back
+    // in the queue for the date the customer asked for.
+    let pool_for_reschedules  = pool.clone();
+    let brokers_reschedules   = cfg.kafka.brokers.clone();
+    let group_reschedules     = cfg.kafka.group_id.clone();
+    let offer_svc_reschedules = Arc::clone(&offer_service);
+    let mut shutdown_rx_reschedules = shutdown_tx.subscribe();
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = shutdown_rx_reschedules.changed() => {}
+            r = start_shipment_rescheduled_consumer(
+                &brokers_reschedules,
+                &group_reschedules,
+                pool_for_reschedules,
+                offer_svc_reschedules,
+            ) => {
+                if let Err(e) = r {
+                    tracing::error!("Shipment-rescheduled consumer crashed: {e}");
+                }
+            }
         }
     });
 
