@@ -36,6 +36,9 @@ pub struct GenerateInvoiceCommand {
 /// Triggered by `WeightDiscrepancyFound` Kafka events from hub-ops.
 #[derive(Debug, Deserialize)]
 pub struct ApplyWeightAdjustmentCommand {
+    /// Identifies the weighing that raised it: applying the same one twice
+    /// charges once.
+    pub adjustment_id:    Uuid,
     pub invoice_id:       Uuid,
     pub awb:              String,
     pub declared_grams:   u32,

@@ -1,11 +1,16 @@
 //! Consumes TASK_ASSIGNED events → creates DriverTask rows in driver_ops.tasks.
+//!
+//! A failed event is retried, then dead-lettered (ADR-0020). Retrying is safe:
+//! both inserts skip existing rows, so a repeat never resets a task's state,
+//! and the push goes out only for the run that created the task.
 
 use std::sync::Arc;
-use logisticos_events::{envelope::Event, payloads::TaskAssigned, topics};
-use rdkafka::{
-    consumer::{CommitMode, Consumer, StreamConsumer},
-    config::ClientConfig,
-    Message,
+use logisticos_events::{
+    consumer::KafkaConsumer,
+    envelope::Event,
+    payloads::TaskAssigned,
+    retry::{Permanent, RetryPolicy},
+    topics,
 };
 use sqlx::PgPool;
 use tokio::sync::watch;
@@ -19,44 +24,27 @@ pub async fn start_task_consumer(
     registrations: Arc<dyn super::registrations::DriverRegistrations>,
     mut shutdown: watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
-    let consumer: StreamConsumer = ClientConfig::new()
-        .set("bootstrap.servers", brokers)
-        .set("group.id", format!("{}-tasks", group_id))
-        .set("auto.offset.reset", "earliest")
-        .set("enable.auto.commit", "false")
-        .create()?;
+    let consumer = KafkaConsumer::new(brokers, &format!("{}-tasks", group_id), &[topics::TASK_ASSIGNED])?
+        .with_retry(RetryPolicy::idempotent());
 
-    consumer.subscribe(&[topics::TASK_ASSIGNED])?;
+    let run = consumer.run(move |_topic, json| {
+        let pool = pool.clone();
+        let fcm = fcm.clone();
+        let registrations = Arc::clone(&registrations);
+        async move {
+            let payload = serde_json::to_vec(&json)?;
+            handle_task_assigned(&payload, &pool, fcm, registrations.as_ref()).await
+        }
+    });
 
-    tracing::info!("task consumer: subscribed to {}", topics::TASK_ASSIGNED);
-
-    loop {
-        tokio::select! {
-            _ = shutdown.changed() => {
-                if *shutdown.borrow() {
-                    tracing::info!("task consumer: shutdown signal received");
-                    break;
-                }
-            }
-            result = consumer.recv() => {
-                match result {
-                    Ok(msg) => {
-                        if let Some(payload) = msg.payload() {
-                            if let Err(e) = handle_task_assigned(payload, &pool, fcm.clone(), registrations.as_ref()).await {
-                                tracing::warn!(err = %e, "task consumer: handler error (skipping)");
-                            }
-                        }
-                        consumer.commit_message(&msg, CommitMode::Async).ok();
-                    }
-                    Err(e) => {
-                        tracing::error!(err = %e, "task consumer: recv error");
-                        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-                    }
-                }
-            }
+    // An event cut off here is uncommitted, and safe to run again.
+    tokio::select! {
+        r = run => r,
+        _ = shutdown.wait_for(|stop| *stop) => {
+            tracing::info!("task consumer: shutdown signal received");
+            Ok(())
         }
     }
-    Ok(())
 }
 
 async fn handle_task_assigned(
@@ -65,7 +53,7 @@ async fn handle_task_assigned(
     fcm: Option<Arc<FcmClient>>,
     registrations: &dyn super::registrations::DriverRegistrations,
 ) -> anyhow::Result<()> {
-    let event: Event<TaskAssigned> = serde_json::from_slice(payload)?;
+    let event: Event<TaskAssigned> = serde_json::from_slice(payload).map_err(|e| Permanent(e.into()))?;
     let t = event.data;
 
     // Cancelled before this arrived (another topic, another consumer group).
@@ -118,7 +106,7 @@ async fn handle_task_assigned(
     .fetch_one(pool)
     .await?;
 
-    sqlx::query(
+    let inserted = sqlx::query(
         r#"
         INSERT INTO driver_ops.tasks (
             id,
@@ -190,6 +178,11 @@ async fn handle_task_assigned(
     .bind(t.payout_cents)   // contractual snapshot from dispatch; NULL = full-time
     .execute(pool)
     .await?;
+
+    if inserted.rows_affected() == 0 {
+        tracing::debug!(task_id = %t.task_id, "task consumer: task already exists");
+        return Ok(());
+    }
 
     tracing::info!(
         task_id    = %t.task_id,
@@ -275,5 +268,121 @@ mod tests {
         let ev = result.unwrap();
         assert_eq!(ev.data.customer_name, "Test Customer");
         assert_eq!(ev.data.sequence, 1i32);
+    }
+
+    use super::*;
+    use rdkafka::ClientConfig;
+    use uuid::Uuid;
+
+    async fn pool() -> Option<PgPool> {
+        let Ok(url) = std::env::var("DATABASE_URL") else {
+            assert!(std::env::var("CI").is_err(), "DATABASE_URL is unset while CI is set; these tests must not be skipped here.");
+            eprintln!("skipping: DATABASE_URL not set (this is fatal when CI is set)");
+            return None;
+        };
+        Some(sqlx::postgres::PgPoolOptions::new().max_connections(3).connect(&url).await.expect("connect"))
+    }
+
+    fn assignment(task_id: Uuid) -> Vec<u8> {
+        let tenant = Uuid::new_v4();
+        let data = serde_json::json!({
+            "task_id": task_id, "assignment_id": Uuid::new_v4(), "shipment_id": Uuid::new_v4(),
+            "route_id": Uuid::new_v4(), "driver_id": Uuid::new_v4(), "tenant_id": tenant,
+            "sequence": 1, "address_line1": "1 Seed St", "address_city": "Manila",
+            "address_province": "Metro Manila", "address_postal_code": "1000",
+            "customer_name": "Test", "customer_phone": "+639170000000",
+        });
+        serde_json::to_vec(&Event::new("dispatch", "task.assigned", tenant, data)).expect("payload")
+    }
+
+    async fn tasks(pool: &PgPool, task_id: Uuid) -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM driver_ops.tasks WHERE id = $1")
+            .bind(task_id)
+            .fetch_one(pool)
+            .await
+            .expect("count")
+    }
+
+    const NOOP: super::super::registrations::NoopDriverRegistrations =
+        super::super::registrations::NoopDriverRegistrations;
+
+    #[tokio::test]
+    async fn the_same_assignment_applied_twice_makes_one_task() {
+        let Some(pool) = pool().await else { return };
+        let id = Uuid::new_v4();
+        let payload = assignment(id);
+        handle_task_assigned(&payload, &pool, None, &NOOP).await.expect("first");
+        handle_task_assigned(&payload, &pool, None, &NOOP).await.expect("second");
+        assert_eq!(tasks(&pool, id).await, 1);
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_assignment_is_marked_as_not_worth_retrying() {
+        let Some(pool) = pool().await else { return };
+        let err = handle_task_assigned(br#"{"data":{}}"#, &pool, None, &NOOP).await.expect_err("no fields");
+        assert!(logisticos_events::retry::Permanent::is(&err), "{err:#}");
+    }
+
+    /// The database refuses the first insert. The consumer must run the event
+    /// again rather than move past it.
+    #[tokio::test]
+    async fn an_assignment_that_fails_once_is_created_on_retry() {
+        use rdkafka::{mocking::MockCluster, producer::{FutureProducer, FutureRecord}};
+
+        let Some(pool) = pool().await else { return };
+        let id = Uuid::new_v4();
+        // A sequence is not rolled back with the failed insert, so this fires once.
+        let name = format!("fail_once_{}", id.simple());
+        for sql in [
+            format!("CREATE SEQUENCE driver_ops.{name}"),
+            format!(
+                "CREATE FUNCTION driver_ops.{name}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+                 IF NEW.id = '{id}' AND nextval('driver_ops.{name}') = 1 THEN \
+                 RAISE EXCEPTION 'connection lost'; END IF; RETURN NEW; END $$"
+            ),
+            format!(
+                "CREATE TRIGGER {name} BEFORE INSERT ON driver_ops.tasks \
+                 FOR EACH ROW EXECUTE FUNCTION driver_ops.{name}()"
+            ),
+        ] {
+            sqlx::query(&sql).execute(&pool).await.expect("trigger");
+        }
+
+        let cluster = MockCluster::new(1).expect("mock broker");
+        cluster.create_topic(topics::TASK_ASSIGNED, 1, 1).expect("topic");
+        let brokers = cluster.bootstrap_servers();
+        let producer: FutureProducer =
+            ClientConfig::new().set("bootstrap.servers", &brokers).create().expect("producer");
+        producer
+            .send(
+                FutureRecord::to(topics::TASK_ASSIGNED).key("k").payload(&assignment(id)),
+                std::time::Duration::from_secs(5),
+            )
+            .await
+            .expect("publish");
+
+        let (_stop, shutdown) = watch::channel(false);
+        let consumer = tokio::spawn({
+            let pool = pool.clone();
+            async move {
+                start_task_consumer(&brokers, "t", pool, None, Arc::new(NOOP), shutdown).await
+            }
+        });
+        for _ in 0..200 {
+            if tasks(&pool, id).await == 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        consumer.abort();
+        let created = tasks(&pool, id).await;
+        for sql in [
+            format!("DROP TRIGGER {name} ON driver_ops.tasks"),
+            format!("DROP FUNCTION driver_ops.{name}()"),
+            format!("DROP SEQUENCE driver_ops.{name}"),
+        ] {
+            sqlx::query(&sql).execute(&pool).await.expect("cleanup");
+        }
+        assert_eq!(created, 1);
     }
 }

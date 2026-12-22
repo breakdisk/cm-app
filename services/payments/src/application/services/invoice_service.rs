@@ -27,7 +27,7 @@ use crate::{
     domain::{
         entities::{BillingPeriod, Invoice, InvoiceAdjustment, InvoiceLineItem},
         events::InvoiceGenerated,
-        repositories::{InvoiceRepository, ShipmentBillingSource},
+        repositories::{AdjustmentWrite, InvoiceRepository, ShipmentBillingSource},
     },
 };
 
@@ -64,6 +64,53 @@ impl InvoiceService {
 
     /// Generate a shipment-charges invoice for a merchant covering a billing period.
     pub async fn generate(
+        &self,
+        tenant_id: &TenantId,
+        cmd:       GenerateInvoiceCommand,
+    ) -> AppResult<Invoice> {
+        let merchant_email = cmd.merchant_email.clone();
+        let invoice = self.build_issued(tenant_id, cmd).await?;
+        self.invoice_repo.save(&invoice).await.map_err(AppError::Internal)?;
+        self.announce(&invoice, merchant_email, uuid::Uuid::new_v4()).await?;
+        Ok(invoice)
+    }
+
+    /// [`generate`](Self::generate) for an event that may be delivered again:
+    /// `invoice_id` is derived from the event, so a repeat raises no second
+    /// invoice and only finishes an unpublished announcement. `None` means
+    /// there was nothing left to do.
+    pub async fn generate_once(
+        &self,
+        tenant_id:  &TenantId,
+        invoice_id: InvoiceId,
+        cmd:        GenerateInvoiceCommand,
+    ) -> AppResult<Option<Invoice>> {
+        let merchant_email = cmd.merchant_email.clone();
+        let existing = self.invoice_repo.find_by_id(&invoice_id).await.map_err(AppError::Internal)?;
+        let invoice = match existing {
+            Some(invoice) => {
+                if self.invoice_repo.is_announced(&invoice.id).await.map_err(AppError::Internal)? {
+                    return Ok(None);
+                }
+                invoice
+            }
+            None => {
+                let mut invoice = self.build_issued(tenant_id, cmd).await?;
+                invoice.id = invoice_id;
+                if !self.invoice_repo.insert_if_absent(&invoice).await.map_err(AppError::Internal)? {
+                    return Err(AppError::Internal(anyhow::anyhow!(
+                        "invoice {} was raised by another run", invoice.id
+                    )));
+                }
+                invoice
+            }
+        };
+        self.announce(&invoice, merchant_email, invoice.id.inner()).await?;
+        self.invoice_repo.mark_announced(&invoice.id).await.map_err(AppError::Internal)?;
+        Ok(Some(invoice))
+    }
+
+    async fn build_issued(
         &self,
         tenant_id: &TenantId,
         cmd:       GenerateInvoiceCommand,
@@ -127,11 +174,19 @@ impl InvoiceService {
         // ── Issue (Draft → Issued) ────────────────────────────────────────────
         invoice.issue()
             .map_err(|e| AppError::BusinessRule(e.to_string()))?;
+        Ok(invoice)
+    }
 
-        self.invoice_repo.save(&invoice).await.map_err(AppError::Internal)?;
-
-        // ── Publish InvoiceGenerated event ───────────────────────────────────
-        let event = Event::new(
+    async fn announce(
+        &self,
+        invoice:        &Invoice,
+        merchant_email: Option<String>,
+        event_id:       uuid::Uuid,
+    ) -> AppResult<()> {
+        let tenant_id   = &invoice.tenant_id;
+        let merchant_id = &invoice.merchant_id;
+        let event = Event::with_id(
+            event_id,
             "payments",
             "invoice.generated",
             tenant_id.inner(),
@@ -140,7 +195,7 @@ impl InvoiceService {
                 invoice_number:  invoice.invoice_number.to_string(),
                 recipient_type:  "merchant".into(),
                 merchant_id:     merchant_id.inner(),
-                merchant_email:  cmd.merchant_email.clone(),
+                merchant_email,
                 customer_id:     uuid::Uuid::nil(),
                 customer_email:  None,
                 tenant_id:       tenant_id.inner(),
@@ -168,7 +223,7 @@ impl InvoiceService {
             total_cents    = invoice.total_due().amount,
             "Invoice generated and issued"
         );
-        Ok(invoice)
+        Ok(())
     }
 
     /// Apply a weight-discrepancy surcharge to an already-issued invoice.
@@ -179,7 +234,7 @@ impl InvoiceService {
     /// up by the next billing run.
     pub async fn apply_weight_adjustment(
         &self,
-        _tenant_id: &TenantId,
+        tenant_id:  &TenantId,
         cmd:        ApplyWeightAdjustmentCommand,
     ) -> AppResult<Option<Invoice>> {
         let invoice_id = InvoiceId::from_uuid(cmd.invoice_id);
@@ -192,7 +247,7 @@ impl InvoiceService {
             .map_err(|e| AppError::Validation(e.to_string()))?;
 
         let adj = InvoiceAdjustment {
-            id:          uuid::Uuid::new_v4(),
+            id:          cmd.adjustment_id,
             invoice_id:  invoice.id.clone(),
             charge_type: ChargeType::WeightSurcharge,
             amount:      logisticos_types::Money::new(cmd.surcharge_cents, Currency::PHP),
@@ -206,10 +261,20 @@ impl InvoiceService {
             created_at:  chrono::Utc::now(),
         };
 
-        invoice.add_adjustment(adj)
+        invoice.add_adjustment(adj.clone())
             .map_err(|e| AppError::BusinessRule(e.to_string()))?;
 
-        self.invoice_repo.save(&invoice).await.map_err(AppError::Internal)?;
+        // A conditional append, not `save`: it refuses a repeat and does not
+        // overwrite adjustments added since the read.
+        match self.invoice_repo.append_adjustment(tenant_id, &adj).await.map_err(AppError::Internal)? {
+            AdjustmentWrite::Applied => {}
+            AdjustmentWrite::Duplicate => return Ok(None),
+            AdjustmentWrite::NotOpen => {
+                return Err(AppError::Internal(anyhow::anyhow!(
+                    "invoice {} closed while it was being adjusted", invoice.id
+                )));
+            }
+        }
 
         tracing::info!(
             invoice_id  = %invoice.id,

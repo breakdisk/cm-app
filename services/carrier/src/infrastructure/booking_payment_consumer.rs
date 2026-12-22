@@ -19,23 +19,19 @@
 //!   the booking. No carrier was ever shown it, so there is nothing to undo on
 //!   that side, and the merchant was never charged.
 //!
-//! Both arms are idempotent against Kafka's at-least-once redelivery, but the
-//! consumer loop commits every message whether or not the handler succeeded,
-//! so a handler error is NOT retried by redelivery. Anything that must not be
-//! lost (the late-hold void) retries inside the handler instead.
+//! A failed event is retried, then dead-lettered (ADR-0020). Retrying is safe:
+//! every write is a compare-and-set on the state just read, a settled booking
+//! is left alone, and payments voids a hold once however often it is asked.
 
 use std::sync::Arc;
 
 use anyhow::Context;
 use logisticos_events::{
+    consumer::KafkaConsumer,
     envelope::Event,
     payloads::{PaymentIntentAuthorized, PaymentIntentFailed},
+    retry::{Permanent, RetryPolicy},
     topics,
-};
-use rdkafka::{
-    config::ClientConfig,
-    consumer::{CommitMode, Consumer, StreamConsumer},
-    message::Message,
 };
 use tokio::sync::watch;
 use uuid::Uuid;
@@ -56,53 +52,28 @@ pub async fn start_booking_payment_consumer(
     svc: Arc<MarketplaceService>,
     mut shutdown: watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
-    let consumer: StreamConsumer = ClientConfig::new()
-        .set("bootstrap.servers", brokers)
-        .set("group.id", format!("{group_id}-booking-payments"))
-        .set("auto.offset.reset", "earliest")
-        .set("enable.auto.commit", "false")
-        .create()?;
+    let consumer = KafkaConsumer::new(
+        brokers,
+        &format!("{group_id}-booking-payments"),
+        &[topics::PAYMENT_INTENT_AUTHORIZED, topics::PAYMENT_INTENT_FAILED],
+    )?
+    .with_retry(RetryPolicy::idempotent());
 
-    consumer.subscribe(&[topics::PAYMENT_INTENT_AUTHORIZED, topics::PAYMENT_INTENT_FAILED])?;
+    let run = consumer.run(move |topic, json| {
+        let repo = Arc::clone(&repo);
+        let payments = payments.clone();
+        let svc = Arc::clone(&svc);
+        async move { handle(&topic, json, &repo, payments.as_ref(), Some(&svc)).await }
+    });
 
-    loop {
-        tokio::select! {
-            _ = shutdown.changed() => {
-                if *shutdown.borrow_and_update() {
-                    tracing::info!("Booking-payment consumer shutting down");
-                    break;
-                }
-            }
-            result = consumer.recv() => {
-                match result {
-                    Ok(msg) => {
-                        let topic = msg.topic().to_string();
-                        if let Some(payload) = msg.payload() {
-                            match serde_json::from_slice::<serde_json::Value>(payload) {
-                                Ok(json) => {
-                                    if let Err(e) = handle(&topic, json, &repo, payments.as_ref(), Some(&svc)).await {
-                                        // The commit below is unconditional:
-                                        // withholding it would block the
-                                        // partition on a poison message and
-                                        // every later booking with it. So an
-                                        // error here is NOT redelivered -- it is
-                                        // logged and dropped. Work that must not
-                                        // be lost retries inside the handler.
-                                        tracing::error!(err = %e, %topic,
-                                            "booking-payment consumer: handler error (skipping)");
-                                    }
-                                }
-                                Err(e) => tracing::warn!(err = %e, %topic, "unparseable payment event"),
-                            }
-                        }
-                        consumer.commit_message(&msg, CommitMode::Async).ok();
-                    }
-                    Err(e) => tracing::warn!(err = %e, "booking-payment consumer: recv error"),
-                }
-            }
+    // An event cut off here is uncommitted, and safe to run again.
+    tokio::select! {
+        r = run => r,
+        _ = shutdown.wait_for(|stop| *stop) => {
+            tracing::info!("Booking-payment consumer shutting down");
+            Ok(())
         }
     }
-    Ok(())
 }
 
 /// Dispatches on topic and filters to this service's purpose before acting.
@@ -116,7 +87,8 @@ pub async fn handle(
     match topic {
         topics::PAYMENT_INTENT_AUTHORIZED => {
             let evt: Event<PaymentIntentAuthorized> = serde_json::from_value(json)
-                .context("failed to deserialize payment.intent.authorized event")?;
+                .context("failed to deserialize payment.intent.authorized event")
+                .map_err(Permanent)?;
             if evt.data.purpose != MARKETPLACE_BOOKING_PURPOSE {
                 return Ok(());
             }
@@ -126,7 +98,8 @@ pub async fn handle(
         }
         topics::PAYMENT_INTENT_FAILED => {
             let evt: Event<PaymentIntentFailed> = serde_json::from_value(json)
-                .context("failed to deserialize payment.intent.failed event")?;
+                .context("failed to deserialize payment.intent.failed event")
+                .map_err(Permanent)?;
             if evt.data.purpose != MARKETPLACE_BOOKING_PURPOSE {
                 return Ok(());
             }
@@ -145,10 +118,10 @@ pub(crate) const LATE_HOLD_VOID_BACKOFF: [std::time::Duration; 2] = [
 
 /// Voids a late hold, retrying across `backoff` (attempts = `backoff.len() + 1`).
 ///
-/// The consumer loop never redelivers a failed message, so this is the only
-/// retry the hold gets. If every attempt fails the hold stays at the provider
-/// against a cancelled booking and must be released by hand; that is logged
-/// at `error` with the ids needed to do so.
+/// Quick retries for a flaky provider, on top of the consumer's own. If every
+/// attempt fails the hold stays at the provider against a cancelled booking
+/// and must be released by hand (the event is also on the dead-letter topic);
+/// that is logged at `error` with the ids needed to do so.
 async fn void_late_hold(
     payments: &Arc<dyn BookingPayments>,
     booking_id: Uuid,
@@ -178,10 +151,10 @@ async fn void_late_hold(
 /// Funds are ring-fenced — the carrier may now see the booking.
 ///
 /// Every error from this arm is stamped with `booking_id` and `intent_id` and
-/// logged at `error` with a "hold may be stranded" marker. The loop commits
-/// regardless, so nothing redelivers: if the carrier row is left Pending while
-/// payments holds the intent Authorized, a later cancel or expiry sees nothing
-/// held and skips the void. The log line is the only trace of that hold.
+/// logged at `error` with a "hold may be stranded" marker. Once the consumer's
+/// retries are spent, if the carrier row is left Pending while payments holds
+/// the intent Authorized, a later cancel or expiry sees nothing held and skips
+/// the void. The log line and the dead letter are the trace of that hold.
 pub(crate) async fn handle_authorized(
     booking_id: Uuid,
     intent_id: Uuid,
@@ -195,9 +168,11 @@ pub(crate) async fn handle_authorized(
         Err(e) => {
             tracing::error!(%booking_id, %intent_id, err = %format!("{e:#}"),
                 "payment.intent.authorized unhandled — hold may be stranded — MANUAL RELEASE / RECONCILE");
-            Err(anyhow::anyhow!(
+            let permanent = Permanent::is(&e);
+            let e = anyhow::anyhow!(
                 "booking_id={booking_id} intent_id={intent_id}: hold may be stranded, MANUAL RELEASE / RECONCILE: {e:#}"
-            ))
+            );
+            Err(if permanent { Permanent(e).into() } else { e })
         }
     }
 }
@@ -249,7 +224,7 @@ async fn handle_authorized_inner(
                 void_late_hold(payments, booking_id, booking.tenant_id, intent_id, void_backoff).await?;
                 voided_tenant = Some(booking.tenant_id);
             }
-            booking.late_hold_voided(intent_id).map_err(|e| anyhow::anyhow!("{e}"))?;
+            booking.late_hold_voided(intent_id).map_err(|e| Permanent(anyhow::anyhow!("{e}")))?;
             if repo.transition_booking(&booking, &expected_status, expected_payment).await? {
                 tracing::warn!(%booking_id, %intent_id, status = booking.status.as_str(),
                     "hold landed on a booking that is no longer pending — voided");
@@ -262,7 +237,7 @@ async fn handle_authorized_inner(
         // on a redelivery — that timestamp is the response-window clock, and
         // restamping it would push the carrier's deadline out every time Kafka
         // replayed the message.
-        booking.payment_authorized(intent_id).map_err(|e| anyhow::anyhow!("{e}"))?;
+        booking.payment_authorized(intent_id).map_err(|e| Permanent(anyhow::anyhow!("{e}")))?;
         if repo.transition_booking(&booking, &expected_status, expected_payment).await? {
             tracing::info!(%booking_id, %intent_id, carrier_id = %booking.carrier_id,
                 "booking funded — now offered to the carrier");
@@ -306,11 +281,18 @@ pub(crate) async fn handle_failed(
         return Ok(());
     }
 
-    booking.payment_failed().map_err(|e| anyhow::anyhow!("{e}"))?;
+    let expected_status  = booking.status.clone();
+    let expected_payment = booking.payment_status;
+
+    booking.payment_failed().map_err(|e| Permanent(anyhow::anyhow!("{e}")))?;
     // Infallible from Pending, and a booking whose payment never landed cannot
     // have left Pending — the carrier was never shown it.
     let newly_cancelled = booking.expire().is_ok();
-    repo.save_booking(&booking).await?;
+    // Conditional: a merchant cancel may have landed since the read. A lost
+    // write is an error, so the retry reads the booking again.
+    if !repo.transition_booking(&booking, &expected_status, expected_payment).await? {
+        anyhow::bail!("booking {booking_id} changed underneath payment.intent.failed");
+    }
 
     // The shipment was held for this booking at create time; free it so the
     // merchant can book again and dispatch can serve it.
@@ -320,4 +302,117 @@ pub(crate) async fn handle_failed(
 
     tracing::warn!(%booking_id, %reason, "booking payment failed — booking cancelled");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::entities::{BookingPaymentStatus, SizeClass, VehicleListing};
+    use crate::test_support::{noop_kafka, Market};
+    use chrono::{Duration, Utc};
+    use std::sync::atomic::Ordering::SeqCst;
+
+    /// An online booking waiting for its hold.
+    fn market_with_booking() -> (Arc<Market>, Uuid) {
+        let listing = VehicleListing::new(
+            Uuid::new_v4(), Uuid::new_v4(), "ABC-1234".into(), SizeClass::L300,
+            1_500.0, Some(12.0), 5_000, 200, Some(10), "Metro Manila".into(),
+            Utc::now() - Duration::hours(1), Utc::now() + Duration::hours(6), 15,
+        );
+        let booking = crate::domain::entities::MarketplaceBooking::place(
+            &listing, Uuid::new_v4(), Uuid::new_v4(), "AWB".into(), "N".into(), None,
+            "p".into(), "d".into(), 100.0, None, 5.0, Utc::now(),
+        )
+        .with_online_payment();
+        let id = booking.id;
+        let market = Arc::new(Market::default());
+        market.bookings.lock().unwrap().push(booking);
+        (market, id)
+    }
+
+    fn failed_event(booking_id: Uuid) -> serde_json::Value {
+        let tenant = Uuid::new_v4();
+        let data = serde_json::json!({
+            "intent_id": Uuid::new_v4(), "reference_id": booking_id,
+            "reference_type": "marketplace_booking",
+            "purpose": MARKETPLACE_BOOKING_PURPOSE, "reason": "declined",
+        });
+        serde_json::to_value(Event::new("payments", "payment.intent.failed", tenant, data)).unwrap()
+    }
+
+    fn payment_status(market: &Market, id: Uuid) -> BookingPaymentStatus {
+        market.bookings.lock().unwrap().iter().find(|b| b.id == id).unwrap().payment_status
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_event_is_dead_lettered_not_retried() {
+        let repo: Arc<dyn MarketplaceRepository> = Arc::new(Market::default());
+        let err = handle(topics::PAYMENT_INTENT_FAILED, serde_json::json!({"data": {}}), &repo, None, None)
+            .await
+            .unwrap_err();
+        assert!(logisticos_events::retry::Permanent::is(&err), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn the_same_failure_applied_twice_cancels_once() {
+        let (market, id) = market_with_booking();
+        let repo: Arc<dyn MarketplaceRepository> = market.clone();
+        let event = failed_event(id);
+        handle(topics::PAYMENT_INTENT_FAILED, event.clone(), &repo, None, None).await.unwrap();
+        handle(topics::PAYMENT_INTENT_FAILED, event, &repo, None, None).await.unwrap();
+        assert_eq!(payment_status(&market, id), BookingPaymentStatus::Failed);
+    }
+
+    #[tokio::test]
+    async fn a_failure_does_not_overwrite_a_booking_that_just_moved() {
+        let (market, id) = market_with_booking();
+        market.lose_transitions.store(1, SeqCst);
+        let repo: Arc<dyn MarketplaceRepository> = market.clone();
+
+        handle_failed(id, "declined", &repo, None).await.expect_err("lost the compare-and-set");
+        assert_eq!(payment_status(&market, id), BookingPaymentStatus::Pending);
+
+        handle_failed(id, "declined", &repo, None).await.unwrap();
+        assert_eq!(payment_status(&market, id), BookingPaymentStatus::Failed);
+    }
+
+    /// The first read fails. The consumer must run the event again rather than
+    /// move past it.
+    #[tokio::test]
+    async fn an_event_that_fails_once_is_applied_on_retry() {
+        use rdkafka::{mocking::MockCluster, producer::{FutureProducer, FutureRecord}, ClientConfig};
+
+        let (market, id) = market_with_booking();
+        market.fail_finds.store(1, SeqCst);
+
+        let cluster = MockCluster::new(1).unwrap();
+        for t in [topics::PAYMENT_INTENT_AUTHORIZED, topics::PAYMENT_INTENT_FAILED] {
+            cluster.create_topic(t, 1, 1).unwrap();
+        }
+        let brokers = cluster.bootstrap_servers();
+        let producer: FutureProducer = ClientConfig::new().set("bootstrap.servers", &brokers).create().unwrap();
+        let payload = failed_event(id).to_string();
+        producer
+            .send(
+                FutureRecord::to(topics::PAYMENT_INTENT_FAILED).key("k").payload(&payload),
+                std::time::Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+
+        let repo: Arc<dyn MarketplaceRepository> = market.clone();
+        let svc = Arc::new(MarketplaceService::new(market.clone(), noop_kafka()));
+        let (_stop, shutdown) = watch::channel(false);
+        let consumer = tokio::spawn(async move {
+            start_booking_payment_consumer(&brokers, "t", repo, None, svc, shutdown).await
+        });
+        for _ in 0..200 {
+            if payment_status(&market, id) == BookingPaymentStatus::Failed {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        consumer.abort();
+        assert_eq!(payment_status(&market, id), BookingPaymentStatus::Failed);
+    }
 }

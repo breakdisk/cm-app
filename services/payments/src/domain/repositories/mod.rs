@@ -2,7 +2,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use logisticos_types::{CustomerId, InvoiceId, MerchantId, TenantId};
 use uuid::Uuid;
-use crate::domain::entities::{Invoice, CodCollection, CodRemittanceBatch, Wallet, WalletTransaction, DriverLedger, PaymentIntent};
+use crate::domain::entities::{Invoice, InvoiceAdjustment, CodCollection, CodRemittanceBatch, Wallet, WalletTransaction, DriverLedger, PaymentIntent};
 use crate::domain::entities::{BillingInterval, Subscription, SubscriptionPlan};
 
 pub mod payment_gateway;
@@ -38,6 +38,30 @@ pub trait InvoiceRepository: Send + Sync {
         &self,
         shipment_ids: &[Uuid],
     ) -> anyhow::Result<Vec<(Uuid, Uuid)>>;  // (shipment_id, invoice_id)
+
+    /// Appends one adjustment to an open invoice, unless an adjustment with the
+    /// same id is already on any of the tenant's invoices.
+    async fn append_adjustment(
+        &self,
+        tenant_id:  &TenantId,
+        adjustment: &InvoiceAdjustment,
+    ) -> anyhow::Result<AdjustmentWrite>;
+
+    /// Inserts the invoice; `false` if one with this id already exists, which
+    /// is left as it is.
+    async fn insert_if_absent(&self, invoice: &Invoice) -> anyhow::Result<bool>;
+    /// Whether `invoice.generated` has gone out for this invoice.
+    async fn is_announced(&self, id: &InvoiceId) -> anyhow::Result<bool>;
+    async fn mark_announced(&self, id: &InvoiceId) -> anyhow::Result<()>;
+}
+
+/// What became of [`InvoiceRepository::append_adjustment`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdjustmentWrite {
+    Applied,
+    Duplicate,
+    /// The invoice is no longer issued or overdue.
+    NotOpen,
 }
 
 #[async_trait]
