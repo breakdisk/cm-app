@@ -334,6 +334,7 @@ pub async fn run() -> anyhow::Result<()> {
         Ok(consumer) => {
             let orders_for_payments = orders.clone();
             let order_events_for_payments = order_events.clone();
+            let payments_for_payments = payments.clone();
             let telemetry_for_payments = telemetry.clone();
             let dispatch_for_payments: Arc<dyn crate::application::services::CourierDispatch> =
                 field_ops.clone();
@@ -345,10 +346,11 @@ pub async fn run() -> anyhow::Result<()> {
                         let dispatch = dispatch_for_payments.clone();
                         let vendor_events = vendor_events_for_payments.clone();
                         let order_events = order_events_for_payments.clone();
+                        let payments = payments_for_payments.clone();
                         async move {
                             crate::infrastructure::messaging::payment_consumer::handle(
                                 &topic, payload, &orders, &telemetry, &dispatch, &vendor_events,
-                                &order_events,
+                                &order_events, &payments,
                             )
                             .await
                         }

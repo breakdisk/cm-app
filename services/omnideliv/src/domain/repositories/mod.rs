@@ -372,8 +372,9 @@ pub trait OrderRepository: Send + Sync {
     /// the sweep only runs for tenants someone remembered to enumerate.
     async fn find_awaiting_courier(&self) -> anyhow::Result<Vec<Order>>;
 
-    /// Failed (or ops-cancelled) orders whose captured payment has not yet been
-    /// confirmed back to the customer: `payment_status` is `captured` (the
+    /// Failed (or cancelled) orders whose money has not yet been confirmed back
+    /// to the customer: `payment_status` is `authorized` on an online order (the
+    /// hold was never released), `captured` (the
     /// refund request never succeeded) or `refund_pending` (payments accepted
     /// it but `payment.intent.refunded` was never seen).
     ///
@@ -381,6 +382,21 @@ pub trait OrderRepository: Send + Sync {
     /// Legs are not loaded. Defaulted to empty so a test double that has no
     /// opinion about refunds need not implement it.
     async fn find_refund_outstanding(&self) -> anyhow::Result<Vec<Order>> {
+        Ok(Vec::new())
+    }
+
+    /// Flags an ended order whose courier offers still need withdrawing.
+    async fn set_offer_withdrawal_pending(
+        &self,
+        _tenant_id: Uuid,
+        _order_id:  Uuid,
+        _pending:   bool,
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    /// `(tenant_id, order_id)` of every flagged order, oldest first.
+    async fn find_offer_withdrawals_pending(&self) -> anyhow::Result<Vec<(Uuid, Uuid)>> {
         Ok(Vec::new())
     }
 

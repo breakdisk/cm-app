@@ -227,3 +227,56 @@ async fn the_cancel_is_guarded_on_tenant_status_and_fulfilment() {
     assert!(!f.repo.cancel_refused_delivery(f.tenant, table.id, false).await.unwrap(),
             "a table is table_settlement's");
 }
+
+#[tokio::test]
+async fn a_queued_offer_withdrawal_survives_a_save_and_is_listed_until_cleared() {
+    let Some(url) = database_url() else { return };
+    let f = Fixture::new(&url).await;
+    let o = f.order(&[Pending], PaymentMethod::Cod, false).await;
+    let queued = |all: Vec<(Uuid, Uuid)>| all.contains(&(f.tenant, o.id));
+
+    f.repo.set_offer_withdrawal_pending(f.tenant, o.id, true).await.unwrap();
+    f.repo.save(&f.load(o.id).await).await.unwrap();
+    assert!(queued(f.repo.find_offer_withdrawals_pending().await.unwrap()));
+
+    f.repo.set_offer_withdrawal_pending(f.tenant, o.id, false).await.unwrap();
+    assert!(!queued(f.repo.find_offer_withdrawals_pending().await.unwrap()));
+}
+
+#[tokio::test]
+async fn an_ended_order_still_holding_an_authorization_is_listed_for_the_sweep() {
+    let Some(url) = database_url() else { return };
+    let f = Fixture::new(&url).await;
+    let mut ended = f.order(&[Pending], PaymentMethod::Online, true).await;
+    ended.cancel().expect("cancel");
+    f.repo.save(&ended).await.expect("save");
+    let live = f.order(&[Pending], PaymentMethod::Online, true).await;
+
+    let owed: Vec<Uuid> = f.repo.find_refund_outstanding().await.unwrap()
+        .into_iter().filter(|o| o.tenant_id == f.tenant).map(|o| o.id).collect();
+
+    assert_eq!(owed, vec![ended.id], "not {}", live.id);
+}
+
+#[tokio::test]
+async fn a_stale_save_does_not_reopen_an_ended_order() {
+    let Some(url) = database_url() else { return };
+    let f = Fixture::new(&url).await;
+    for ended in [OrderStatus::Cancelled, OrderStatus::Failed, OrderStatus::Delivered] {
+        let o = f.order(&[Pending], PaymentMethod::Online, true).await;
+        // Read before the order ended, saved after.
+        let mut stale = f.load(o.id).await;
+        let mut done = f.load(o.id).await;
+        done.status = ended;
+        f.repo.save(&done).await.unwrap();
+
+        stale.payment_status = PaymentStatus::Captured;
+        for open in [OrderStatus::Placed, OrderStatus::AwaitingCourier, OrderStatus::Collecting, OrderStatus::Delivering] {
+            stale.status = open;
+            f.repo.save(&stale).await.unwrap();
+        }
+        let now = f.load(o.id).await;
+        assert_eq!(now.status, ended);
+        assert_eq!(now.payment_status, PaymentStatus::Captured, "money that moved is still recorded");
+    }
+}

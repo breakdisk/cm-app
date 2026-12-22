@@ -121,6 +121,11 @@ impl CourierEvent {
 pub trait CourierEvents: Send + Sync {
     async fn publish(&self, event: &CourierEvent) -> anyhow::Result<()>;
 
+    /// `false` when `publish` succeeds without sending anything.
+    fn delivers(&self) -> bool {
+        true
+    }
+
     /// Announce a newly registered courier so compliance opens a profile.
     ///
     /// A separate method rather than a `CourierEvent` variant because it is a
@@ -180,6 +185,10 @@ pub struct NoopCourierEvents;
 
 #[async_trait::async_trait]
 impl CourierEvents for NoopCourierEvents {
+    fn delivers(&self) -> bool {
+        false
+    }
+
     async fn publish(&self, _event: &CourierEvent) -> anyhow::Result<()> {
         Ok(())
     }

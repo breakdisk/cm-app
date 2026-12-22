@@ -78,7 +78,14 @@ impl OrderRepository for PgOrderRepository {
             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,
                       $21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31)
             ON CONFLICT (id) DO UPDATE SET
-                status          = EXCLUDED.status,
+                -- An ended order stays ended: a writer that read it earlier must
+                -- not reopen it. The payment columns below still move, so money
+                -- taken in that gap is recorded and the sweep can return it.
+                status          = CASE
+                    WHEN omnideliv.orders.status IN ('cancelled', 'failed', 'delivered')
+                     AND EXCLUDED.status NOT IN ('cancelled', 'failed', 'delivered')
+                    THEN omnideliv.orders.status
+                    ELSE EXCLUDED.status END,
                 courier_task_id = EXCLUDED.courier_task_id,
                 delivered_at    = EXCLUDED.delivered_at,
                 -- COALESCE, not a plain assignment: an order loaded from before
@@ -184,7 +191,8 @@ impl OrderRepository for PgOrderRepository {
         let rows = sqlx::query(
             "SELECT * FROM omnideliv.orders
               WHERE status IN ('failed', 'cancelled')
-                AND payment_status IN ('captured', 'refund_pending')
+                AND (payment_status IN ('captured', 'refund_pending')
+                     OR (payment_status = 'authorized' AND payment_method = 'online'))
                 AND payment_intent_id IS NOT NULL
               ORDER BY placed_at ASC
               LIMIT 200",
@@ -197,6 +205,36 @@ impl OrderRepository for PgOrderRepository {
             out.push(order_from_row(r, Vec::new())?);
         }
         Ok(out)
+    }
+
+    async fn set_offer_withdrawal_pending(
+        &self,
+        tenant_id: Uuid,
+        order_id:  Uuid,
+        pending:   bool,
+    ) -> anyhow::Result<()> {
+        sqlx::query(
+            "UPDATE omnideliv.orders SET offer_withdrawal_pending = $3
+              WHERE tenant_id = $1 AND id = $2",
+        )
+        .bind(tenant_id)
+        .bind(order_id)
+        .bind(pending)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn find_offer_withdrawals_pending(&self) -> anyhow::Result<Vec<(Uuid, Uuid)>> {
+        let rows = sqlx::query_as(
+            "SELECT tenant_id, id FROM omnideliv.orders
+              WHERE offer_withdrawal_pending
+              ORDER BY placed_at ASC
+              LIMIT 200",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
     }
 
     async fn find_dine_in_unsettled(

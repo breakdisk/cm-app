@@ -124,6 +124,22 @@ pub async fn run() -> anyhow::Result<()> {
         });
     }
 
+    // Resolutions whose event never reached the broker.
+    {
+        let dispatch = dispatch.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
+            loop {
+                tick.tick().await;
+                match dispatch.republish_resolutions().await {
+                    Ok(0) => {}
+                    Ok(n) => tracing::warn!(sent = n, "republished exception resolutions"),
+                    Err(e) => tracing::error!(err = %e, "resolution republish sweep failed"),
+                }
+            }
+        });
+    }
+
     let state = Arc::new(AppState { dispatch, jwt });
 
     let addr = format!("0.0.0.0:{}", cfg.app.port);

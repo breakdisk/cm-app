@@ -33,6 +33,7 @@ use uuid::Uuid;
 use crate::api::http::AppState;
 use crate::application::services::order_payments::OrderPayments;
 use crate::application::services::order_refunds::{settle_payment, RefundPolicy};
+use crate::application::services::{offer_withdrawal, CourierDispatch};
 use crate::domain::entities::telemetry::event_type;
 use crate::domain::entities::{OrderStatus, PaymentMethod, PaymentStatus, TelemetryEvent};
 use crate::domain::repositories::{OrderRepository, TelemetryRepository};
@@ -80,6 +81,7 @@ pub struct Resolver<'a> {
     pub payments:  &'a dyn OrderPayments,
     pub events:    &'a dyn OrderEvents,
     pub policy:    RefundPolicy,
+    pub dispatch:  &'a dyn CourierDispatch,
 }
 
 impl Resolver<'_> {
@@ -132,6 +134,10 @@ impl Resolver<'_> {
                 "order cancelled but the refund request failed — the recovery sweep will retry");
         }
 
+        // The cancel is decided once the money step is past, so no courier
+        // should be able to claim from here. On a repeat too: it is harmless.
+        offer_withdrawal::withdraw_or_queue(self.orders, self.dispatch, tenant_id, order_id).await;
+
         self.orders.save(&order).await.map_err(CancelError::Internal)?;
 
         if newly_cancelled {
@@ -182,6 +188,7 @@ async fn cancel(
         payments:  &*st.payments,
         events:    &*st.order_events,
         policy:    st.refund_policy,
+        dispatch:  &*st.dispatch,
     };
 
     match resolver.cancel(claims.tenant_id, order_id, reason).await {
@@ -210,7 +217,7 @@ mod tests {
     const TENANT: Uuid = Uuid::from_u128(1);
 
     #[derive(Default)]
-    struct Orders(Mutex<Vec<Order>>);
+    struct Orders(Mutex<Vec<Order>>, Mutex<Vec<Uuid>>);
     #[async_trait::async_trait]
     impl OrderRepository for Orders {
         async fn save(&self, o: &Order) -> anyhow::Result<()> {
@@ -225,6 +232,12 @@ mod tests {
             Ok(self.0.lock().unwrap().iter().find(|o| o.id == id && o.tenant_id == t).cloned())
         }
         async fn find_awaiting_courier(&self) -> anyhow::Result<Vec<Order>> { Ok(vec![]) }
+        async fn set_offer_withdrawal_pending(&self, _: Uuid, id: Uuid, pending: bool) -> anyhow::Result<()> {
+            let mut list = self.1.lock().unwrap();
+            list.retain(|x| *x != id);
+            if pending { list.push(id) }
+            Ok(())
+        }
         async fn list_summaries_for_customer(&self, _: Uuid, _: Uuid, _: i64)
             -> anyhow::Result<Vec<crate::domain::repositories::OrderSummary>> { Ok(vec![]) }
         async fn mark_escalated(&self, _: Uuid, _: Uuid) -> anyhow::Result<bool> { Ok(false) }
@@ -284,6 +297,19 @@ mod tests {
         }
     }
 
+    #[derive(Default)]
+    struct Dispatch { withdrawn: Mutex<Vec<Uuid>>, fails: bool }
+    #[async_trait::async_trait]
+    impl CourierDispatch for Dispatch {
+        async fn offer(&self, _: Uuid, _: Uuid, _: f64, _: f64, _: f64, _: i64, _: i64, _: i64,
+                       _: Option<serde_json::Value>) -> anyhow::Result<Vec<Uuid>> { unreachable!() }
+        async fn withdraw(&self, _: Uuid, order_id: Uuid) -> anyhow::Result<u64> {
+            if self.fails { anyhow::bail!("field-ops unreachable") }
+            self.withdrawn.lock().unwrap().push(order_id);
+            Ok(1)
+        }
+    }
+
     fn base_order() -> Order {
         let leg = VendorLeg::settle(TENANT, Uuid::new_v4(), 34_000, 1_500);
         Order::place(TENANT, Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4(),
@@ -306,20 +332,21 @@ mod tests {
     }
 
     struct Rig {
-        orders: Orders, telemetry: Telemetry, events: Events, payments: Payments,
+        orders: Orders, telemetry: Telemetry, events: Events, payments: Payments, dispatch: Dispatch,
     }
     impl Rig {
         fn new(order: Order, payments: Payments) -> (Self, Uuid) {
             let id = order.id;
             (Self {
-                orders: Orders(Mutex::new(vec![order])),
+                orders: Orders(Mutex::new(vec![order]), Mutex::default()),
                 telemetry: Telemetry::default(), events: Events::default(), payments,
+                dispatch: Dispatch::default(),
             }, id)
         }
         async fn cancel(&self, id: Uuid) -> Result<CancelResponse, CancelError> {
             Resolver {
                 orders: &self.orders, telemetry: &self.telemetry, payments: &self.payments,
-                events: &self.events, policy: RefundPolicy::Full,
+                events: &self.events, policy: RefundPolicy::Full, dispatch: &self.dispatch,
             }.cancel(TENANT, id, "ops decided").await
         }
         fn order(&self, id: Uuid) -> Order {
@@ -349,6 +376,26 @@ mod tests {
         assert_eq!(*rig.payments.refunds.lock().unwrap(), 0, "nothing was taken, nothing is refunded");
     }
 
+    #[tokio::test]
+    async fn a_cancel_withdraws_the_open_offers_and_a_repeat_asks_again() {
+        let (rig, id) = Rig::new(authorized_order(), Payments::default());
+        rig.cancel(id).await.unwrap();
+        rig.cancel(id).await.unwrap();
+        assert_eq!(rig.dispatch.withdrawn.lock().unwrap().as_slice(), &[id, id]);
+        assert!(rig.orders.1.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_failed_withdraw_does_not_block_the_cancel_and_is_queued() {
+        let (mut rig, id) = Rig::new(authorized_order(), Payments::default());
+        rig.dispatch.fails = true;
+
+        let r = rig.cancel(id).await.unwrap();
+
+        assert_eq!((r.status, r.payment_status), ("cancelled", "voided"));
+        assert_eq!(rig.orders.1.lock().unwrap().as_slice(), &[id]);
+    }
+
     /// A void that failed must leave the order exactly as it was: cancelled with
     /// a live hold is a state nothing would ever clean up.
     #[tokio::test]
@@ -361,6 +408,7 @@ mod tests {
         assert_eq!(rig.order(id).status, OrderStatus::Placed);
         assert_eq!(rig.order(id).payment_status, PaymentStatus::Authorized);
         assert!(rig.events.0.lock().unwrap().is_empty());
+        assert!(rig.dispatch.withdrawn.lock().unwrap().is_empty());
     }
 
     /// A captured order a courier holds is not ops' to cancel: the refund would
@@ -468,7 +516,7 @@ mod tests {
     async fn another_tenants_order_is_not_found() {
         let (rig, id) = Rig::new(base_order(), Payments::default());
         let r = Resolver {
-            orders: &rig.orders, telemetry: &rig.telemetry, payments: &rig.payments,
+            orders: &rig.orders, telemetry: &rig.telemetry, payments: &rig.payments, dispatch: &rig.dispatch,
             events: &rig.events, policy: RefundPolicy::Full,
         }.cancel(Uuid::from_u128(999), id, "x").await;
         assert!(matches!(r, Err(CancelError::NotFound)));
