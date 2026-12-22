@@ -164,14 +164,19 @@ impl PgTaskOfferRepository {
         // unclaimed expiry the sweeper resets it to 'pending' for 1:1 fallback;
         // on a winning claim it stays 'dispatched'.
         if park_queue {
-            sqlx::query(
+            let parked = sqlx::query(
                 "UPDATE dispatch.dispatch_queue
                  SET status = 'dispatched', dispatched_at = NOW()
-                 WHERE shipment_id = $1 AND status = 'pending'",
+                 WHERE shipment_id = $1 AND tenant_id = $2 AND status = 'pending'",
             )
             .bind(offer.shipment_id)
+            .bind(offer.tenant_id)
             .execute(&mut *tx)
             .await?;
+            // Taken since the caller read it: dropping `tx` rolls the offer back.
+            if parked.rows_affected() == 0 {
+                anyhow::bail!("shipment {} is no longer pending — offer not created", offer.shipment_id);
+            }
         }
 
         tx.commit().await?;

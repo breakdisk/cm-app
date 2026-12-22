@@ -308,6 +308,7 @@ impl OfferService {
         let queue_item = self.queue_repo
             .find_by_shipment(shipment_id).await
             .map_err(AppError::Internal)?
+            .filter(|q| q.tenant_id == tenant_id.inner())
             .ok_or_else(|| AppError::NotFound {
                 resource: "Shipment in dispatch queue",
                 id: shipment_id.to_string(),
@@ -318,9 +319,6 @@ impl OfferService {
                 "Shipment {} is already {} — cannot broadcast",
                 shipment_id, queue_item.status
             )));
-        }
-        if queue_item.tenant_id != tenant_id.inner() {
-            return Err(AppError::Forbidden { resource: "Shipment".into() });
         }
 
         if queue_item.service_type == "home_move" {
