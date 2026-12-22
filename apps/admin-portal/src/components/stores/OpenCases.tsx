@@ -47,7 +47,7 @@ export function OpenCases({ hubId, refresh }: { hubId: string; refresh: number }
               <StateTag tone={p.status === "missing" ? "bad" : "warn"}>{t(`parcel.${p.status}`)}</StateTag>
             </div>
             <p className="break-words text-xs text-white/40">
-              {p.store_name || t("unknownStore")} · {date(p.updated_at)}
+              <bdi>{p.store_name || t("unknownStore")}</bdi> · <bdi>{date(p.updated_at)}</bdi>
             </p>
           </li>
         ))}

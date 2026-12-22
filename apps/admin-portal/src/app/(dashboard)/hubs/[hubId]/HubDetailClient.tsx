@@ -353,7 +353,7 @@ export default function HubDetailClient({ hubId, token, initialTab }: Props) {
 
       {/* ── Tab bar ───────────────────────────────────────────────────── */}
       <div className="flex-shrink-0 pb-4">
-        <div className="flex gap-1 bg-white/[0.03] border border-white/[0.08] rounded-xl p-1 w-fit max-w-full overflow-x-auto">
+        <div className="flex gap-1 bg-white/[0.03] border border-white/[0.08] rounded-xl p-1 w-fit max-w-full flex-wrap">
           {tabs.map((tab) => (
             <button
               key={tab}

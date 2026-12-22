@@ -20,7 +20,7 @@ export function ScanList({ entries, onRetry }: { entries: ScanEntry[]; onRetry: 
           </div>
           <p className="text-xs text-white/40">
             {t(`action.${e.action}`)}
-            {e.storeName && <> · {e.storeName}</>} · {date(e.body.device_timestamp)}
+            {e.storeName && <> · <bdi>{e.storeName}</bdi></>} · <bdi>{date(e.body.device_timestamp)}</bdi>
           </p>
           {e.state === "failed" && e.errorKey && (
             <div className="space-y-2">
