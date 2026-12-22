@@ -46,6 +46,7 @@ import { getMyTenant } from "../../services/api/tenant";
 import { savePendingShipment } from "../../db/sync";
 import { COUNTRY_FOR_CURRENCY } from "../../services/api/move";
 import { describeParcel, stillNeededLine, type ParcelPrefill } from "../move/parcelIntent";
+import { hasPostalCodes } from "../move/intakeDetails";
 import { B, BOOKING_GRAD } from "./bookingTheme";
 
 // Colours and type come from the build's theme: the default build keeps its
@@ -753,8 +754,8 @@ export function BookingScreen({ route }: { route?: any }) {
 
   // ── Validation per step ───────────────────────────────────────────────────
 
-  const canStep1 = senderName.trim().length >= 1 && senderPhone.trim().length >= 7 && senderAddress.trim().length >= 5 && senderCity.trim().length >= 2 && senderZip.trim().length >= 1;
-  const canStep2 = receiverName.trim().length >= 1 && receiverPhone.trim().length >= 7 && receiverAddress.trim().length >= 5 && receiverCity.trim().length >= 2 && receiverZip.trim().length >= 1;
+  const canStep1 = senderName.trim().length >= 1 && senderPhone.trim().length >= 7 && senderAddress.trim().length >= 5 && senderCity.trim().length >= 2 && (senderZip.trim().length >= 1 || !hasPostalCodes(senderCountry));
+  const canStep2 = receiverName.trim().length >= 1 && receiverPhone.trim().length >= 7 && receiverAddress.trim().length >= 5 && receiverCity.trim().length >= 2 && (receiverZip.trim().length >= 1 || !hasPostalCodes(receiverCountry));
   const canStep3 = isIntl
     ? pieces.length > 0 && pieces.every(p => p.weight.trim() !== '') && declaredValue.trim() !== ''
     : weight.trim() !== '';
