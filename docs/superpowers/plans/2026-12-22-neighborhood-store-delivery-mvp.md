@@ -94,14 +94,34 @@ Every scan carries `client_ref` and `device_timestamp`. A repeated `client_ref` 
 - Nothing pays out automatically. Nothing nets against the wallet, `vendor_ledger` or `DriverLedger`.
 - Store: `GET /v1/partner-ledger/me`, `GET /v1/partner-settlements/me`. Finance: `GET, POST /v1/partner-settlements`, `POST /v1/partner-settlements/:id/approve`, `POST /v1/partner-settlements/:id/pay`.
 
+## First driver's hub drop (driver-ops)
+
+A normal booking gives one driver the pickup and the delivery. Bringing the parcel to the hub must end that driver's delivery leg, or the parcel can never be reserved for a store.
+
+- Only in a tenant with at least one `active` store. Everywhere else nothing changes.
+- The hub's inbound scan of a parcel whose pickup is done closes the open delivery task as `handed_to_hub`: not completed, not failed. It emits no delivery event and takes no POD or COD. The driver's assignment closes as for any finished work.
+- The driver earns the pickup fee once per shipment, from `driver_ops.hub_drop_fees` (append-only: tenant, amount, currency, effective from), copied onto the task. No row means no fee, and a log line.
+
+## Shipment status (order-intake)
+
+For a shipment with an open store parcel, status comes from these events and not from `DELIVERY_FAILED`, which would end it on the first attempt.
+
+| Event | Shipment |
+|---|---|
+| parcel `with_rider` | `out_for_delivery`, also from `delivery_attempted` |
+| job `failed` | `delivery_attempted` |
+| job `return_pending` after a last attempt | `failed` |
+| parcel `returned` | `returned`, also from `failed` |
+| delivered | as today, from the delivery event |
+
 ## Events
 
 All keyed by shipment id, except `STORE_UPDATED`, keyed by carrier id. Payloads are in `libs/events`. Consumers use the shared retrying consumer (ADR-0020) and must be safe to repeat.
 
 | Topic | Producer | Consumers |
 |---|---|---|
-| `logisticos.partner.store.updated` | carrier | dispatch, hub-ops |
-| `logisticos.partner.job.changed` | dispatch | hub-ops, payments |
+| `logisticos.partner.store.updated` | carrier | dispatch, hub-ops, driver-ops |
+| `logisticos.partner.job.changed` | dispatch | hub-ops, payments, order-intake |
 | `logisticos.hub.store_parcel.changed` | hub-ops | dispatch, order-intake |
 
 One custody topic instead of the spec's four keeps each parcel's scans in order.
