@@ -1,7 +1,7 @@
 /**
  * Words and rules for the Delivery orders page. The rules mirror the services:
  * omnideliv `recovery_service::reoffer_order` and `order_resolution.rs`, and
- * field-ops `resolve_exception`.
+ * field-ops `resolve_exception` and `report_job`.
  */
 
 export interface OrderFacts {
@@ -18,6 +18,10 @@ export interface Outcome {
   tone: "success" | "warning" | "error";
   text: string;
 }
+
+/** Raised by ops on the courier's behalf, so no attempt fee is paid. */
+const UNRESPONSIVE = "courier_unresponsive";
+const UNRESPONSIVE_TEXT = "Courier not responding";
 
 const STATUS: Record<string, string> = {
   placed:           "Placed, not yet offered",
@@ -36,6 +40,7 @@ const REASON: Record<string, string> = {
   cannot_pay:           "Customer could not pay",
   goods_damaged:        "Goods damaged",
   courier_blocked:      "Courier cannot continue (accident, breakdown or safety)",
+  courier_unresponsive: UNRESPONSIVE_TEXT,
 };
 
 const PAYMENT: Record<string, string> = {
@@ -65,6 +70,15 @@ export function ageText(minutes: number): string {
   const hours = Math.floor(minutes / 60);
   if (hours < 24) return `${hours} h ${minutes % 60} min`;
   return `${Math.floor(hours / 24)} d ${hours % 24} h`;
+}
+
+/** The note on an ops report is the operator's, not the courier's. */
+export const noteLabel = (reason: string) => (reason === UNRESPONSIVE ? "Note" : "Courier note");
+
+export function heldText(o: { minutes_held: number; held_since_is_placed_at: boolean }): string {
+  return o.held_since_is_placed_at
+    ? `Ordered ${ageText(o.minutes_held)} ago. When the courier took it is not known.`
+    : `Held for ${ageText(o.minutes_held)}`;
 }
 
 export function canReoffer(o: OrderFacts): boolean {
@@ -103,14 +117,47 @@ export function cancelMoneyText(o: OrderFacts): string {
   }
 }
 
-export function resolveMoneyText(resolution: Resolution): string[] {
+/** What marking the delivery failed would later do with this order's money. */
+function failedMoneyText(o: OrderFacts): string {
+  if (o.payment_method === "cod") {
+    return "This is a cash order, so there is nothing to refund. The courier may be holding the goods.";
+  }
+  switch (o.payment_status) {
+    case "captured":
+      return "The customer has been charged. A full refund is requested automatically.";
+    case "authorized":
+      return "The customer's card has a hold, not a charge. The hold on their card is released.";
+    case "pending":
+    case "voided":
+    case "failed":
+      return "No money is held or charged, so there is nothing to refund.";
+    case "refund_pending":
+    case "refunded":
+      return "A refund has already been requested, so no new refund is made.";
+    default:
+      return "We cannot tell what was paid. Check the payment first.";
+  }
+}
+
+export function reportText(o: OrderFacts): string[] {
+  return [
+    "Try calling the courier first.",
+    "This reports the job. It does not end the delivery yet.",
+    "The next step is under Courier reports. There you can mark it as failed.",
+    `If you then mark it as failed: ${failedMoneyText(o)}`,
+  ];
+}
+
+export function resolveMoneyText(resolution: Resolution, reason?: string): string[] {
   if (resolution === "retry") {
     return ["The courier keeps the job and tries again. No money moves."];
   }
   return [
     "This ends the delivery. It cannot be undone.",
     "This report does not say how the customer paid. If they were charged online, a full refund is requested automatically. If their card only has a hold, the hold is released. Cash orders: nothing was taken, so nothing is refunded.",
-    "The courier is paid the attempt fee, if the job has one.",
+    reason === UNRESPONSIVE
+      ? "The courier is not paid an attempt fee."
+      : "The courier is paid the attempt fee, if the job has one.",
     "If the order was already delivered or cancelled, no refund is made from here.",
   ];
 }
@@ -193,6 +240,20 @@ export function cancelOutcome(status: number | null, body: string): Outcome {
         ? "A courier now holds this order, so it cannot be cancelled here. Use their report under Courier reports."
         : "This order has already ended and cannot be cancelled.",
     );
+  }
+  return commonRefusal(status) ?? UNKNOWN;
+}
+
+export function reportOutcome(status: number | null, body: string): Outcome {
+  if (status === 200) {
+    const created = parse(body)?.created;
+    if (typeof created !== "boolean") return UNKNOWN;
+    return created
+      ? { tone: "success", text: "Reported. The delivery has not ended. Go to Courier reports for the next step." }
+      : { tone: "warning", text: "This job was already reported. See Courier reports." };
+  }
+  if (status === 404) {
+    return refused("No courier job was found for this order. It may have just ended. Refresh the list.");
   }
   return commonRefusal(status) ?? UNKNOWN;
 }
