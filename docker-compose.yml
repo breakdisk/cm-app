@@ -261,7 +261,9 @@ services:
       AUTH__JWT_EXPIRY_SECONDS: "3600"
       AUTH__REFRESH_TOKEN_EXPIRY_SECONDS: "86400"
       LOGISTICOS_INTERNAL_SECRET: ${INTERNAL_SECRET:-dev-internal-secret-CHANGE-IN-PRODUCTION}
-      INTERNAL_AUTH_MODE: ${INTERNAL_AUTH_MODE:-report}
+      # Enforced here whatever the other services do: this container shares a
+      # network with other applications, and both callers send the secret.
+      INTERNAL_AUTH_MODE: enforce
       REDIS__URL: redis://redis:6379
       SERVICES__IDENTITY_URL: http://identity:8001
       SERVICES__CDP_URL: http://cdp:8002
