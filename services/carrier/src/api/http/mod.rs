@@ -152,6 +152,7 @@ pub fn router() -> Router<AppState> {
         .route("/v1/marketplace/bookings/:booking_id/cancel",  post(cancel_booking))
         .route("/v1/marketplace/bookings/:booking_id/dispute", post(dispute_booking))
         .route("/v1/marketplace/bookings/:booking_id/resolve-dispute", post(admin_marketplace::admin_resolve_dispute))
+        .route("/v1/marketplace/bookings/:booking_id/release-hold", post(admin_marketplace::admin_release_hold))
         .route("/v1/marketplace/bookings/:booking_id/accept",  post(accept_booking))
         .route("/v1/marketplace/bookings/:booking_id/driver",  post(change_booking_driver))
         .route("/v1/marketplace/bookings/:booking_id/reject",  post(reject_booking))

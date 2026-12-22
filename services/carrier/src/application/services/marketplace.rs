@@ -1095,6 +1095,51 @@ impl MarketplaceService {
         Ok(booking)
     }
 
+    /// An operator frees the dispatch hold of a booking that ended without its
+    /// shipment being delivered (cancelled -- e.g. a dispute resolved as
+    /// cancelled -- or rejected), returning the shipment to normal dispatch.
+    /// Only while the hold is still outstanding; anything else is a 409. A
+    /// booking in another tenant answers 404 like a missing one. Writes only
+    /// `hold_released_at`, after the dispatch call succeeds.
+    pub async fn release_hold_admin(&self, booking_id: Uuid, tenant_id: Uuid) -> AppResult<MarketplaceBooking> {
+        let not_found = || AppError::NotFound { resource: "MarketplaceBooking", id: booking_id.to_string() };
+        let mut booking = self
+            .repo
+            .find_booking_by_id(booking_id)
+            .await
+            .map_err(AppError::internal)?
+            .ok_or_else(not_found)?;
+        if booking.tenant_id != tenant_id {
+            return Err(not_found());
+        }
+        let releasable = matches!(booking.status, BookingStatus::Cancelled | BookingStatus::Rejected)
+            && booking.hold_placed_at.is_some()
+            && booking.hold_released_at.is_none();
+        if !releasable {
+            return Err(AppError::Conflict(
+                "Only a cancelled or rejected booking whose shipment is still held can be released".into(),
+            ));
+        }
+        let dispatch = self.dispatch.as_ref().ok_or_else(|| {
+            AppError::ServiceUnavailable("dispatch is not configured; cannot release the hold".into())
+        })?;
+        match dispatch.release_hold(booking.tenant_id, booking.shipment_id, booking.id).await {
+            Ok(()) => {}
+            Err(DispatchCallError::Refused(code)) => return Err(AppError::Conflict(code)),
+            Err(DispatchCallError::Unavailable(e)) => {
+                tracing::error!(booking_id = %booking.id, err = %e, "admin hold release: dispatch unavailable");
+                return Err(AppError::ServiceUnavailable("dispatch is unavailable; try again shortly".into()));
+            }
+        }
+        let at = Utc::now();
+        self.repo
+            .mark_hold_released(booking.tenant_id, booking.id, at)
+            .await
+            .map_err(AppError::internal)?;
+        booking.hold_released_at = Some(at);
+        Ok(booking)
+    }
+
     pub(crate) async fn publish_requested(&self, booking: &MarketplaceBooking) {
         let payload = logisticos_events::payloads::MarketplaceBookingRequested {
             booking:            booking_ref(booking, self.carrier_email(booking.carrier_id).await),
@@ -3747,6 +3792,59 @@ mod booking_tests {
         svc.resolve_dispute(b.id, b.tenant_id, Uuid::new_v4(), resolve_input(DisputeOutcome::Cancelled, "never arrived")).await.unwrap();
 
         assert_eq!(d.releases.lock().unwrap().len(), before, "no release call");
+        assert!(repo.booking(b.id).hold_released_at.is_none());
+    }
+
+    #[tokio::test]
+    async fn admin_releases_a_dispute_cancelled_bookings_hold() {
+        let (repo, svc, b, d, _driver) = disputed_booking().await;
+        svc.resolve_dispute(b.id, b.tenant_id, Uuid::new_v4(), resolve_input(DisputeOutcome::Cancelled, "never arrived")).await.unwrap();
+        let before = d.releases.lock().unwrap().len();
+
+        let out = svc.release_hold_admin(b.id, b.tenant_id).await.unwrap();
+
+        assert!(out.hold_released_at.is_some());
+        assert!(repo.booking(b.id).hold_released_at.is_some());
+        assert_eq!(d.releases.lock().unwrap().len(), before + 1);
+        // A second press is a conflict, not a second dispatch call.
+        let again = svc.release_hold_admin(b.id, b.tenant_id).await.unwrap_err();
+        assert!(matches!(again, AppError::Conflict(_)), "{again:?}");
+        assert_eq!(d.releases.lock().unwrap().len(), before + 1);
+    }
+
+    #[tokio::test]
+    async fn admin_release_refuses_a_booking_that_is_not_terminal() {
+        let (repo, svc, b, d, _driver) = disputed_booking().await;
+        let before = d.releases.lock().unwrap().len();
+        // Still disputed.
+        let e = svc.release_hold_admin(b.id, b.tenant_id).await.unwrap_err();
+        assert!(matches!(e, AppError::Conflict(_)), "{e:?}");
+        // Delivered-by-resolution is not cancelled either.
+        svc.resolve_dispute(b.id, b.tenant_id, Uuid::new_v4(), resolve_input(DisputeOutcome::Delivered, "ok")).await.unwrap();
+        let e = svc.release_hold_admin(b.id, b.tenant_id).await.unwrap_err();
+        assert!(matches!(e, AppError::Conflict(_)), "{e:?}");
+        assert_eq!(d.releases.lock().unwrap().len(), before);
+        assert!(repo.booking(b.id).hold_released_at.is_none());
+    }
+
+    #[tokio::test]
+    async fn admin_release_for_another_tenant_is_not_found() {
+        let (repo, svc, b, _d, _driver) = disputed_booking().await;
+        svc.resolve_dispute(b.id, b.tenant_id, Uuid::new_v4(), resolve_input(DisputeOutcome::Cancelled, "x1")).await.unwrap();
+        let e = svc.release_hold_admin(b.id, Uuid::new_v4()).await.unwrap_err();
+        assert!(matches!(e, AppError::NotFound { .. }), "{e:?}");
+        let e = svc.release_hold_admin(Uuid::new_v4(), b.tenant_id).await.unwrap_err();
+        assert!(matches!(e, AppError::NotFound { .. }), "{e:?}");
+        assert!(repo.booking(b.id).hold_released_at.is_none());
+    }
+
+    #[tokio::test]
+    async fn admin_release_with_dispatch_down_is_unavailable_and_records_nothing() {
+        let (repo, svc, b, d, _driver) = disputed_booking().await;
+        svc.resolve_dispute(b.id, b.tenant_id, Uuid::new_v4(), resolve_input(DisputeOutcome::Cancelled, "x1")).await.unwrap();
+        d.release_fail_first.store(1, std::sync::atomic::Ordering::SeqCst);
+        let e = svc.release_hold_admin(b.id, b.tenant_id).await.unwrap_err();
+        assert!(matches!(e, AppError::ServiceUnavailable(_)), "{e:?}");
         assert!(repo.booking(b.id).hold_released_at.is_none());
     }
 

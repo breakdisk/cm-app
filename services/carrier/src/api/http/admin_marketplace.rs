@@ -104,6 +104,22 @@ pub async fn admin_resolve_dispute(
     Ok::<_, AppError>((StatusCode::OK, Json(serde_json::json!({ "booking": booking }))))
 }
 
+/// POST /v1/marketplace/bookings/:booking_id/release-hold
+///
+/// An operator releases a terminal (cancelled / rejected) booking's shipment
+/// back to normal dispatch. 409 unless its hold is still outstanding.
+pub async fn admin_release_hold(
+    State(state): State<AppState>,
+    claims: AuthClaims,
+    Path(booking_id): Path<Uuid>,
+) -> impl IntoResponse {
+    claims.require_permission(permissions::CARRIERS_MANAGE)?;
+    let booking = state.marketplace_svc
+        .release_hold_admin(booking_id, claims.tenant_id)
+        .await?;
+    Ok::<_, AppError>((StatusCode::OK, Json(serde_json::json!({ "booking": booking }))))
+}
+
 /// POST /v1/marketplace/admin/listings
 ///
 /// A carrier in another tenant answers exactly like one that does not exist, so
@@ -426,6 +442,51 @@ mod tests {
         let stored = f.market.bookings.lock().unwrap()[0].clone();
         assert_eq!(stored.status, crate::domain::entities::BookingStatus::Delivered);
         assert!(stored.dispute_resolved_by.is_some());
+    }
+
+    fn post_release(booking_id: Uuid) -> Request<Body> {
+        Request::builder().method(Method::POST)
+            .uri(format!("/v1/marketplace/bookings/{booking_id}/release-hold"))
+            .body(Body::empty()).unwrap()
+    }
+
+    fn held_cancelled_in(tenant: Uuid) -> crate::domain::entities::MarketplaceBooking {
+        let mut b = booking_in(tenant, false);
+        b.status = crate::domain::entities::BookingStatus::Cancelled;
+        b.hold_placed_at = Some(Utc::now());
+        b
+    }
+
+    #[tokio::test]
+    async fn release_hold_requires_carriers_manage() {
+        let tenant = Uuid::new_v4();
+        let f = fixture(tenant, &[permissions::CARRIERS_READ, permissions::CARRIERS_MANAGE_OWN]);
+        let b = held_cancelled_in(tenant);
+        f.market.bookings.lock().unwrap().push(b.clone());
+        let (s, _) = call(f.app, post_release(b.id)).await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn release_hold_for_another_tenant_is_not_found() {
+        let f = fixture(Uuid::new_v4(), &[permissions::CARRIERS_MANAGE]);
+        let foreign = held_cancelled_in(Uuid::new_v4());
+        f.market.bookings.lock().unwrap().push(foreign.clone());
+        let (s1, b1) = call(f.app.clone(), post_release(foreign.id)).await;
+        let (s2, b2) = call(f.app, post_release(Uuid::new_v4())).await;
+        assert_eq!((s1, s2), (StatusCode::NOT_FOUND, StatusCode::NOT_FOUND));
+        assert_eq!(b1["error"]["code"], b2["error"]["code"]);
+    }
+
+    #[tokio::test]
+    async fn release_hold_on_an_accepted_booking_is_a_conflict() {
+        let tenant = Uuid::new_v4();
+        let f = fixture(tenant, &[permissions::CARRIERS_MANAGE]);
+        let mut b = held_cancelled_in(tenant);
+        b.status = crate::domain::entities::BookingStatus::Accepted;
+        f.market.bookings.lock().unwrap().push(b.clone());
+        let (s, _) = call(f.app, post_release(b.id)).await;
+        assert_eq!(s, StatusCode::CONFLICT);
     }
 
     #[tokio::test]
