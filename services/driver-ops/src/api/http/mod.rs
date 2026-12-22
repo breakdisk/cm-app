@@ -2,6 +2,7 @@ pub mod credits;
 pub mod drivers;
 pub mod hub_drop;
 pub mod idle;
+pub mod partner_link;
 pub mod provider;
 pub mod tasks;
 pub mod location;
@@ -31,6 +32,8 @@ pub struct AppState {
     pub idle: Arc<dyn crate::infrastructure::db::IdleDriverStore>,
     /// The pickup fee for a hub drop.
     pub hub_drops: crate::infrastructure::db::PgHubDropStore,
+    /// Which partner's rider a driver is.
+    pub partner_links: crate::infrastructure::db::PgPartnerLinks,
 }
 
 /// Events fanned out to WebSocket subscribers. Tenant-scoped on the server side —
@@ -91,7 +94,8 @@ fn internal_router() -> Router<Arc<AppState>> {
         .route("/v1/internal/shipments/:shipment_id/driver-contact", get(tasks::internal_driver_contact))
         .route("/v1/internal/home-leads/capacity", get(provider::internal_home_capacity))
         .route("/v1/internal/earnings/credits", post(credits::internal_credit))
-        .route("/v1/internal/drivers/idle", get(idle::internal_idle_drivers)))
+        .route("/v1/internal/drivers/idle", get(idle::internal_idle_drivers))
+        .route("/v1/internal/drivers/:user_id/partner", post(partner_link::internal_link_partner)))
 }
 
 fn protected_router(state: Arc<AppState>) -> Router<Arc<AppState>> {

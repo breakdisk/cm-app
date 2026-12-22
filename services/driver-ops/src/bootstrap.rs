@@ -261,6 +261,7 @@ pub async fn run() -> anyhow::Result<()> {
         credits,
         idle: Arc::new(crate::infrastructure::db::PgIdleDriverStore::new(pool.clone())),
         hub_drops,
+        partner_links: crate::infrastructure::db::PgPartnerLinks::new(pool.clone()),
     });
 
     use tower_http::cors::CorsLayer;
