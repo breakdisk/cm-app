@@ -205,7 +205,7 @@ fn page<T>(all: Vec<T>, limit: i64, offset: i64) -> Vec<T> {
 /// Consumes one of the counted failures, if any are left.
 fn take_one(left: &std::sync::atomic::AtomicUsize) -> bool {
     use std::sync::atomic::Ordering::SeqCst;
-    left.fetch_update(SeqCst, SeqCst, |n| n.checked_sub(1)).is_ok()
+    left.try_update(SeqCst, SeqCst, |n| n.checked_sub(1)).is_ok()
 }
 
 #[derive(Default)]
