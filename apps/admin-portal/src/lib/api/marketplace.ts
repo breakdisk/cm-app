@@ -64,6 +64,9 @@ export interface MarketplaceBooking {
   dispute_outcome?:              "delivered" | "cancelled" | null;
   dispute_resolution_notes?:     string | null;
   dispute_resolved_at?:          string | null;
+  /** Set while the booking's shipment is reserved in dispatch; cleared by `hold_released_at`. */
+  hold_placed_at?:               string | null;
+  hold_released_at?:             string | null;
   pickup_at:             string;
   picked_up_at:          string | null;
   picked_up_by:          string | null;
@@ -334,6 +337,49 @@ export async function resolveBookingDispute(
     }
     throw new DisputeResolveError(
       body?.error?.message ?? `Could not resolve the dispute (HTTP ${res.status})`, res.status,
+    );
+  }
+  const json = (await res.json()) as { booking: MarketplaceBooking };
+  return json.booking;
+}
+
+/** A dispute-cancelled booking whose shipment dispatch is still holding. */
+export function canReleaseHold(b: MarketplaceBooking): boolean {
+  return b.status === "cancelled" && b.dispute_outcome === "cancelled"
+    && !!b.hold_placed_at && !b.hold_released_at;
+}
+
+/** A 409 that is not stale: the driver's assignment is still open, so retrying can succeed. */
+export class DriverActiveError extends DisputeResolveError {
+  constructor() {
+    super(
+      "The driver still has this job open. Ask them to drop it, or cancel the driver's tasks, then release again.",
+      409,
+    );
+    this.name = "DriverActiveError";
+  }
+}
+
+/**
+ * Returns a cancelled booking's held shipment to normal dispatch. The carrier
+ * service answers `{ booking }` (admin_marketplace.rs `admin_release_hold`).
+ * Refusals reuse `DisputeResolveError` so the caller can react to `status`.
+ */
+export async function releaseBookingHold(id: string): Promise<MarketplaceBooking> {
+  const res = await authFetch(`${API_BASE}/v1/marketplace/bookings/${encodeURIComponent(id)}/release-hold`, {
+    method: "POST",
+  });
+  if (!res.ok) {
+    const body = (await res.json().catch(() => null)) as { error?: { message?: string } } | null;
+    if (res.status === 409) {
+      if (body?.error?.message?.includes("DRIVER_ACTIVE")) throw new DriverActiveError();
+      throw new DisputeResolveError("This shipment was already released or the booking changed. Refreshing.", 409);
+    }
+    if (res.status === 403) {
+      throw new DisputeResolveError("You need carrier-management permission to release a shipment.", 403);
+    }
+    throw new DisputeResolveError(
+      body?.error?.message ?? `Could not release the shipment (HTTP ${res.status})`, res.status,
     );
   }
   const json = (await res.json()) as { booking: MarketplaceBooking };

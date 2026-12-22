@@ -48,6 +48,9 @@ import {
   fetchMarketplaceStats,
   resolveBookingDispute,
   DisputeResolveError,
+  releaseBookingHold,
+  canReleaseHold,
+  DriverActiveError,
   type DisputeOutcome,
   ADMIN_PAGE_SIZE,
   formatCentsPhp,
@@ -192,6 +195,7 @@ function AdminMarketplacePageInner() {
   // Oversight view — read-only receipt rendered from the booking itself.
   const [receiptBooking, setReceiptBooking] = useState<AdminBooking | null>(null);
   const [disputeBooking, setDisputeBooking] = useState<AdminBooking | null>(null);
+  const [releaseBooking, setReleaseBooking] = useState<AdminBooking | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [tab, setTab]           = useState<Tab>(qpAwb || qpStatus ? "bookings" : "listings");
   const [search, setSearch]     = useState(qpAwb ?? "");
@@ -588,6 +592,7 @@ function AdminMarketplacePageInner() {
           onLoadMore={() => void loadMore("bookings")}
           onOpenReceipt={setReceiptBooking}
           onResolveDispute={(b) => setDisputeBooking(b)}
+          onReleaseHold={(b) => setReleaseBooking(b)}
         />
       )}
 
@@ -604,9 +609,15 @@ function AdminMarketplacePageInner() {
         onClose={(changed) => { setDisputeBooking(null); if (changed) void refresh(); }}
         onResolved={(outcome) => setNotice(
           outcome === "cancelled"
-            ? "Dispute resolved as cancelled. The shipment stays held in dispatch. Re-dispatch or cancel it from the Dispatch console."
+            ? "Dispute resolved as cancelled. The shipment stays held in dispatch until you release it here (Release shipment to dispatch)."
             : "Dispute resolved as delivered.",
         )}
+      />
+
+      <ReleaseHoldModal
+        booking={releaseBooking}
+        onClose={(changed) => { setReleaseBooking(null); if (changed) void refresh(); }}
+        onReleased={() => setNotice("Shipment released to dispatch.")}
       />
     </div>
   );
@@ -653,22 +664,28 @@ function DisputeResolutionModal({
   const triggerRef              = useRef<HTMLElement | null>(null);
   const closeRef                = useRef(onClose);
   closeRef.current              = onClose;
+  // After a 409 every way out refreshes; the delayed close is cancelled with the modal.
+  const staleRef                = useRef(false);
+  const staleTimer              = useRef<number | undefined>(undefined);
+  const dismiss                 = () => { if (!inFlight.current) closeRef.current(staleRef.current); };
 
   const open = booking !== null;
 
   useEffect(() => {
     if (!open) return;
+    staleRef.current = false;
     setOutcome(null);
     setNotes("");
     setError(null);
     triggerRef.current = document.activeElement as HTMLElement | null;
     const t = window.setTimeout(() => document.getElementById("dispute-outcome-delivered")?.focus(), 0);
     function onKey(e: KeyboardEvent) {
-      if (e.key === "Escape" && !inFlight.current) closeRef.current(false);
+      if (e.key === "Escape" && !inFlight.current) closeRef.current(staleRef.current);
     }
     document.addEventListener("keydown", onKey);
     return () => {
       window.clearTimeout(t);
+      window.clearTimeout(staleTimer.current);
       document.removeEventListener("keydown", onKey);
       triggerRef.current?.focus?.();
     };
@@ -691,7 +708,9 @@ function DisputeResolutionModal({
     } catch (err) {
       if (err instanceof DisputeResolveError && err.status === 409) {
         setError(err.message);
-        window.setTimeout(() => closeRef.current(true), 1200);
+        staleRef.current = true;
+        window.clearTimeout(staleTimer.current);
+        staleTimer.current = window.setTimeout(() => closeRef.current(true), 1200);
       } else {
         setError(err instanceof Error ? err.message : "Could not resolve the dispute.");
       }
@@ -714,7 +733,7 @@ function DisputeResolutionModal({
           animate={{ opacity: 1 }}
           exit={{ opacity: 0 }}
           className="fixed inset-0 z-50 flex items-end justify-center bg-black/60 p-3 backdrop-blur-sm sm:items-center sm:p-4"
-          onClick={(e) => { if (e.target === e.currentTarget && !inFlight.current) onClose(false); }}
+          onClick={(e) => { if (e.target === e.currentTarget) dismiss(); }}
         >
           <motion.div
             initial={{ opacity: 0, scale: 0.96, y: 8 }}
@@ -737,7 +756,7 @@ function DisputeResolutionModal({
               </div>
               <button
                 type="button"
-                onClick={() => { if (!inFlight.current) onClose(false); }}
+                onClick={dismiss}
                 disabled={busy}
                 aria-label="Close"
                 className="rounded-md p-1 text-white/30 transition-colors hover:text-white/70 disabled:opacity-50"
@@ -797,7 +816,7 @@ function DisputeResolutionModal({
                 </label>
                 {outcome === "cancelled" && (
                   <p className="rounded-lg border border-amber-signal/30 bg-amber-surface px-3 py-2 text-2xs text-amber-signal">
-                    The shipment stays held in dispatch. Re-dispatch or cancel it from the Dispatch console.
+                    The shipment stays held in dispatch until you release it here (Release shipment to dispatch).
                   </p>
                 )}
               </fieldset>
@@ -831,7 +850,7 @@ function DisputeResolutionModal({
               <div className="flex gap-2 pt-1">
                 <button
                   type="button"
-                  onClick={() => { if (!inFlight.current) onClose(false); }}
+                  onClick={dismiss}
                   disabled={busy}
                   className="flex-1 rounded-xl border border-glass-border bg-glass-100 py-2.5 text-xs text-white/60 transition-colors hover:text-white disabled:opacity-50"
                 >
@@ -846,6 +865,134 @@ function DisputeResolutionModal({
                 </button>
               </div>
             </form>
+          </motion.div>
+        </motion.div>
+      )}
+    </AnimatePresence>
+  );
+}
+
+// ── Release Hold Dialog ───────────────────────────────────────────────────────
+
+function ReleaseHoldModal({
+  booking,
+  onClose,
+  onReleased,
+}: {
+  booking: AdminBooking | null;
+  /** Closes the dialog; `changed` is true when the hold was released or found already changed. */
+  onClose: (changed: boolean) => void;
+  onReleased: () => void;
+}) {
+  const [busy, setBusy]   = useState(false);
+  const [stale, setStale] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const inFlight          = useRef(false);
+  const triggerRef        = useRef<HTMLElement | null>(null);
+  const closeRef          = useRef(onClose);
+  closeRef.current        = onClose;
+  const staleRef          = useRef(false);
+  const staleTimer        = useRef<number | undefined>(undefined);
+  const dismiss           = () => { if (!inFlight.current) closeRef.current(staleRef.current); };
+
+  const open = booking !== null;
+
+  useEffect(() => {
+    if (!open) return;
+    staleRef.current = false;
+    setStale(false);
+    setError(null);
+    triggerRef.current = document.activeElement as HTMLElement | null;
+    const t = window.setTimeout(() => document.getElementById("release-hold-cancel")?.focus(), 0);
+    function onKey(e: KeyboardEvent) {
+      if (e.key === "Escape" && !inFlight.current) closeRef.current(staleRef.current);
+    }
+    document.addEventListener("keydown", onKey);
+    return () => {
+      window.clearTimeout(t);
+      window.clearTimeout(staleTimer.current);
+      document.removeEventListener("keydown", onKey);
+      triggerRef.current?.focus?.();
+    };
+  }, [open]);
+
+  async function handleConfirm() {
+    if (inFlight.current || staleRef.current || !booking) return;
+    inFlight.current = true;
+    setBusy(true);
+    setError(null);
+    try {
+      await releaseBookingHold(booking.id);
+      onReleased();
+      closeRef.current(true);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not release the shipment.");
+      // DRIVER_ACTIVE is also a 409 but nothing is stale: keep the dialog open to retry.
+      if (err instanceof DisputeResolveError && err.status === 409 && !(err instanceof DriverActiveError)) {
+        staleRef.current = true;
+        setStale(true);
+        window.clearTimeout(staleTimer.current);
+        staleTimer.current = window.setTimeout(() => closeRef.current(true), 1200);
+      }
+    } finally {
+      inFlight.current = false;
+      setBusy(false);
+    }
+  }
+
+  return (
+    <AnimatePresence>
+      {open && booking && (
+        <motion.div
+          initial={{ opacity: 0 }}
+          animate={{ opacity: 1 }}
+          exit={{ opacity: 0 }}
+          className="fixed inset-0 z-50 flex items-end justify-center bg-black/60 p-3 backdrop-blur-sm sm:items-center sm:p-4"
+          onClick={(e) => { if (e.target === e.currentTarget) dismiss(); }}
+        >
+          <motion.div
+            initial={{ opacity: 0, scale: 0.96, y: 8 }}
+            animate={{ opacity: 1, scale: 1, y: 0 }}
+            exit={{ opacity: 0, scale: 0.96, y: 8 }}
+            transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="release-hold-title"
+            aria-describedby="release-hold-description"
+            className="max-h-[92vh] w-full max-w-md overflow-y-auto rounded-2xl border border-glass-border bg-canvas-100 p-4 shadow-2xl sm:p-6"
+          >
+            <h2 id="release-hold-title" className="font-heading text-base font-semibold text-white">
+              Release shipment to dispatch
+            </h2>
+            <p className="mt-1 break-all font-mono text-xs text-white/60">{booking.awb}</p>
+            <p
+              id="release-hold-description"
+              className="mt-3 rounded-lg border border-amber-signal/30 bg-amber-surface px-3 py-2 text-xs text-amber-signal"
+            >
+              The shipment goes back to normal dispatch and may be auto-assigned to a platform driver.
+            </p>
+            {error && (
+              <p role="alert" className="mt-3 break-words font-mono text-xs text-red-signal">{error}</p>
+            )}
+            <div className="mt-4 flex flex-col-reverse gap-2 sm:flex-row">
+              <button
+                id="release-hold-cancel"
+                type="button"
+                onClick={dismiss}
+                disabled={busy}
+                className="flex-1 rounded-xl border border-glass-border bg-glass-100 py-2.5 text-xs text-white/60 transition-colors hover:text-white disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleConfirm()}
+                disabled={busy || stale}
+                className="flex-1 rounded-xl border border-amber-signal/40 bg-amber-surface py-2.5 text-xs font-semibold text-amber-signal transition-all hover:shadow-[0_0_8px_rgba(255,171,0,0.4)] disabled:opacity-40"
+              >
+                {busy ? "Releasing…" : "Release shipment"}
+              </button>
+            </div>
           </motion.div>
         </motion.div>
       )}
@@ -1094,6 +1241,7 @@ function BookingsTable({
   onLoadMore,
   onOpenReceipt,
   onResolveDispute,
+  onReleaseHold,
 }: {
   rows: AdminBooking[];
   loaded: number;
@@ -1104,6 +1252,7 @@ function BookingsTable({
   onLoadMore: () => void;
   onOpenReceipt: (b: AdminBooking) => void;
   onResolveDispute: (b: AdminBooking) => void;
+  onReleaseHold: (b: AdminBooking) => void;
 }) {
   return (
     <GlassCard size="sm" padding="none" accent glow="cyan">
@@ -1220,6 +1369,15 @@ function BookingsTable({
                           </button>
                         )}
                       </div>
+                      {canReleaseHold(b) && (
+                        <button
+                          type="button"
+                          onClick={() => onReleaseHold(b)}
+                          className="max-w-[11rem] rounded-md border border-amber-signal/40 bg-amber-surface px-1.5 py-1 text-left font-mono text-2xs text-amber-signal transition-all hover:shadow-[0_0_8px_rgba(255,171,0,0.4)]"
+                        >
+                          Release shipment to dispatch
+                        </button>
+                      )}
                     </div>
                   </td>
                 </tr>
