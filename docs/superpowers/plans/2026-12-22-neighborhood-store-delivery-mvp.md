@@ -112,6 +112,13 @@ A store is a carrier row plus `carrier.store_partner_profiles`, one-to-one. In t
 | `GET, POST /v1/store-partners/:id/members` `{ user_id, role }`, role `store_manager`, `store_clerk` or `store_rider` | tenant admin |
 | `GET /v1/store-partners/me` | the store, from its `pid`: own profile and current rate |
 
+### Members and riders
+
+- Linking a `store_rider` also makes them the store's rider in driver-ops, or dispatch refuses every batch with `rider_not_in_store`. Order: driver-ops, then identity, then carrier's own record. Each step is safe to repeat, so a half-finished link is finished by asking again.
+- `POST /v1/internal/drivers/:user_id/partner` (driver-ops, internal secret) `{ tenant_id, carrier_id }`: sets `drivers.carrier_id` on an active driver of that tenant. Already this store: 200, nothing changes. 404 no such driver, 409 `other_partner` when another carrier or store has them, 409 `driver_busy` with an open assignment.
+- `GET /v1/internal/partner-memberships/:user_id?tenant_id=` (identity, internal secret): `{ data: { carrier_id, role, status, user_active } }`, 404 without a membership. Read only. Carrier checks a manager with this before a store becomes `active`, never with the linking call, which would give a removed manager their access back.
+- `GET /v1/store-partners/directory?q=&status=` (carrier): `{ carrier_id, name, status }`, at most 100, for tenant staff with `carriers:read`, `shipments:update` or `payments:reconcile`. Never a partner-bound token. The hub and finance screens choose a store from it.
+
 ## Store login (identity, landing, partner portal)
 
 - `store_manager` and `store_clerk` are invited like a partner, on an email no other user of the platform has, and sign in through the partner option on the login page. A user holds store roles only, never together with `partner`, `merchant` or `admin`. A one-person shop holds both store roles.
@@ -144,6 +151,37 @@ For a shipment with an open store parcel, status comes from these events and not
 `POST /v1/internal/partner-jobs/:job_id/release` (internal secret) `{ tenant_id }`: hub-ops calls it when it reserved a job but could not write the parcel. A job still `reserved` becomes `cancelled` and the shipment is free again; repeating is harmless; any later state is 409. Dispatch refuses a reservation for a shipment it has already sent to a carrier (`shipment_busy`).
 
 `reason` on a `return_pending` job is exactly `shipment_cancelled`, `missing` or `damaged` when it is not a last failed attempt. order-intake depends on these strings.
+
+## Screens
+
+Rules for all: phone first, usable one-handed at 360 px. Each scan makes one `client_ref` and one `device_timestamp`, at the scan, and a retry sends the same two. A scan is shown as done only after the service has answered. Every refusal code has its own plain sentence with the next step; an unknown one says the parcel was not recorded. Text goes through the portal's messages files. State is never shown by colour alone. No invented figures: an empty list says it is empty.
+
+Scanning: a text field that keeps focus, for hand scanners and typing, plus a camera button where the browser has `BarcodeDetector`. No new library.
+
+**Partner portal, store user**
+
+| Screen | Who | Contents |
+|---|---|---|
+| `/store` Today | manager, clerk | Scan in (receive). Counts and lists by state: on the way, on the shelf, assigned, out, to go back to the hub. Report missing or damaged |
+| `/store` Hand over | clerk | Choose the rider, see their assigned parcels, scan each out. A parcel of another rider is refused by name |
+| `/store/riders` | manager | Riders, busy or free. Choose a rider, choose up to 24 shelf parcels, assign. Take back a parcel not yet scanned out |
+| `/store/earnings` | manager | Balance per currency, entries, settlements with their entries and bank reference |
+| `/store/settings` | manager, clerk | Profile, current rate (manager only), status with its reason. Read only: the tenant's admin changes it |
+
+A user with both store roles sees everything. A suspended or offboarded store sees a notice, and what it holds.
+
+**Admin portal**
+
+| Screen | Permission | Contents |
+|---|---|---|
+| `/stores` | `carriers:manage` | List by status, add a store |
+| `/stores/:id` | `carriers:manage` | Profile, status with reason, rates (history, add, start date), members (invite, link, riders). Shows what is still missing before the store can be active |
+| `/hubs/:hubId` Store parcels | `shipments:update` | Assign by scan to a chosen store, scan out to the store, scan back in. Open missing and damaged cases |
+| `/finance` Store settlements | `payments:reconcile` | Unsettled totals, draft, approve, pay with a bank reference, cancel, adjustments |
+
+Suspending, offboarding, approving and paying ask for confirmation and name the store and the amount.
+
+Needed for these: `rider_name` (first name and last initial) on `GET /v1/partner-delivery/jobs`, since a clerk may not list riders; and `GET /v1/partner-ledger/unsettled` for finance: `{ carrier_id, currency, entry_count, total_cents, oldest_entry_at }`.
 
 ## Events
 
