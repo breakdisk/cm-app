@@ -17,11 +17,19 @@ import { toast } from "sonner";
 
 import { GlassCard } from "@/components/ui/glass-card";
 import {
+  confirmHandin,
+  fetchCashHandins,
   fetchPayoutPreview,
+  recordCash,
+  rejectHandin,
   runPayout,
+  type CashHandin,
+  type CashHandins,
+  type CashHolder,
   type Disposition,
   type PayoutPreview,
 } from "@/lib/api/courier-payouts";
+import { parseReceived } from "@/lib/finance/cash-handins";
 
 function peso(cents: number): string {
   return `₱${(cents / 100).toFixed(2)}`;
@@ -46,14 +54,205 @@ function DispositionCell({ d, held }: { d: Disposition; held: number }) {
   return <span className="text-[12px] text-white/40">nothing owed</span>;
 }
 
+const inputClass =
+  "w-28 rounded-lg bg-white/5 px-2 py-1.5 font-mono text-[12px] text-white outline-none focus:ring-1 focus:ring-cyan-400/50";
+const confirmClass =
+  "rounded-lg bg-emerald-500/15 px-3 py-1.5 text-[12px] font-medium text-emerald-300 hover:bg-emerald-500/25 disabled:opacity-40";
+const quietClass =
+  "rounded-lg bg-white/5 px-3 py-1.5 text-[12px] text-white/70 hover:bg-white/10 disabled:opacity-40";
+
+/** Run one hand-in decision and report it. Resolves true when it was accepted. */
+async function decide(action: () => Promise<void>, done: string): Promise<boolean> {
+  try {
+    await action();
+    toast.success(done);
+    return true;
+  } catch (e) {
+    toast.error(e instanceof Error ? e.message : "That did not go through");
+    return false;
+  }
+}
+
+function PendingHandin({ h, onDone }: { h: CashHandin; onDone: () => void }) {
+  const [amount, setAmount] = useState((h.amount_cents / 100).toFixed(2));
+  const [reason, setReason] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  async function submit(action: () => Promise<void>, done: string) {
+    setBusy(true);
+    await decide(action, done);
+    setBusy(false);
+    // Reload either way: a refusal usually means the list is out of date.
+    onDone();
+  }
+
+  function confirm() {
+    const parsed = parseReceived(amount, h.cash_held_cents);
+    if ("error" in parsed) {
+      toast.error(parsed.error);
+      return;
+    }
+    void submit(() => confirmHandin(h.id, parsed.cents), `Received ${peso(parsed.cents)}`);
+  }
+
+  return (
+    <li className="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
+      <div className="text-[13px] text-white">
+        {h.courier_name}
+        <div className="text-[11px] text-white/40">
+          declared {peso(h.amount_cents)} of {peso(h.cash_held_cents)} held
+          {h.reference ? ` · ${h.reference}` : ""} · {new Date(h.declared_at).toLocaleString()}
+        </div>
+      </div>
+      {reason === null ? (
+        <div className="flex items-center gap-2">
+          <input
+            aria-label={`Amount received from ${h.courier_name}`}
+            inputMode="decimal"
+            value={amount}
+            onChange={(e) => setAmount(e.target.value)}
+            className={inputClass}
+          />
+          <button onClick={confirm} disabled={busy} className={confirmClass}>Confirm</button>
+          <button onClick={() => setReason("")} disabled={busy} className={quietClass}>Reject</button>
+        </div>
+      ) : (
+        <div className="flex items-center gap-2">
+          <input
+            aria-label={`Reason for rejecting the hand-in from ${h.courier_name}`}
+            placeholder="Reason"
+            maxLength={500}
+            value={reason}
+            onChange={(e) => setReason(e.target.value)}
+            className={`${inputClass} w-56`}
+          />
+          <button
+            onClick={() => void submit(() => rejectHandin(h.id, reason.trim()), "Hand-in rejected")}
+            disabled={busy || !reason.trim()}
+            className="rounded-lg bg-amber-500/15 px-3 py-1.5 text-[12px] font-medium text-amber-300 disabled:opacity-40"
+          >
+            Reject hand-in
+          </button>
+          <button onClick={() => setReason(null)} disabled={busy} className={quietClass}>Cancel</button>
+        </div>
+      )}
+    </li>
+  );
+}
+
+function HolderRow({ c, onDone }: { c: CashHolder; onDone: () => void }) {
+  // One id for as long as the form is open, so a double click or a retry counts once.
+  const [formId, setFormId] = useState<string | null>(null);
+  const [amount, setAmount] = useState("");
+  const [reference, setReference] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  async function record(id: string) {
+    const parsed = parseReceived(amount, c.cash_held_cents);
+    if ("error" in parsed) {
+      toast.error(parsed.error);
+      return;
+    }
+    setBusy(true);
+    const ok = await decide(
+      () => recordCash(c.courier_id, parsed.cents, reference, id),
+      `Received ${peso(parsed.cents)}`,
+    );
+    setBusy(false);
+    if (ok) setFormId(null);
+    onDone();
+  }
+
+  return (
+    <li className="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
+      <div className="text-[13px] text-white">
+        {c.courier_name}
+        <div className="text-[11px] text-amber-300">holds {peso(c.cash_held_cents)}</div>
+      </div>
+      {c.has_pending ? (
+        <span className="text-[12px] text-white/40">decide their hand-in above first</span>
+      ) : formId === null ? (
+        <button
+          onClick={() => {
+            setAmount((c.cash_held_cents / 100).toFixed(2));
+            setReference("");
+            setFormId(crypto.randomUUID());
+          }}
+          className={quietClass}
+        >
+          Record cash received
+        </button>
+      ) : (
+        <div className="flex flex-wrap items-center gap-2">
+          <input
+            aria-label={`Amount received from ${c.courier_name}`}
+            inputMode="decimal"
+            value={amount}
+            onChange={(e) => setAmount(e.target.value)}
+            className={inputClass}
+          />
+          <input
+            aria-label="Reference"
+            placeholder="Reference (optional)"
+            maxLength={200}
+            value={reference}
+            onChange={(e) => setReference(e.target.value)}
+            className={`${inputClass} w-48`}
+          />
+          <button onClick={() => void record(formId)} disabled={busy} className={confirmClass}>Record</button>
+          <button onClick={() => setFormId(null)} disabled={busy} className={quietClass}>Cancel</button>
+        </div>
+      )}
+    </li>
+  );
+}
+
+function CashHandinsSection({ data, onDone }: { data: CashHandins; onDone: () => void }) {
+  return (
+    <div className="border-t border-white/5">
+      <h3 className="px-4 pt-4 text-[13px] font-semibold text-white">Cash hand-ins</h3>
+      <p className="px-4 text-[11px] text-white/40">
+        Cash from any week. A balance changes only when you confirm or record it.
+      </p>
+      {data.handins.length === 0 ? (
+        <p className="px-4 py-3 text-[12px] text-white/40">No hand-ins waiting.</p>
+      ) : (
+        <ul className="divide-y divide-white/5">
+          {data.handins.map((h) => <PendingHandin key={h.id} h={h} onDone={onDone} />)}
+        </ul>
+      )}
+      {data.holding.length > 0 && (
+        <>
+          <h4 className="px-4 pt-3 text-[11px] uppercase tracking-wide text-white/40">Couriers holding cash</h4>
+          <ul className="divide-y divide-white/5">
+            {data.holding.map((c) => <HolderRow key={c.courier_id} c={c} onDone={onDone} />)}
+          </ul>
+        </>
+      )}
+    </div>
+  );
+}
+
 export function CourierPayouts() {
   const [preview, setPreview] = useState<PayoutPreview | null>(null);
+  const [handins, setHandins] = useState<CashHandins | null>(null);
+  const [handinsError, setHandinsError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [running, setRunning] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const loadHandins = useCallback(async () => {
+    try {
+      setHandins(await fetchCashHandins());
+      setHandinsError(null);
+    } catch (e) {
+      setHandinsError(e instanceof Error ? e.message : "Could not load cash hand-ins");
+    }
+  }, []);
+
   const load = useCallback(async () => {
     setLoading(true);
+    void loadHandins();
     try {
       setPreview(await fetchPayoutPreview());
       setError(null);
@@ -62,7 +261,7 @@ export function CourierPayouts() {
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [loadHandins]);
 
   useEffect(() => {
     void load();
@@ -152,6 +351,13 @@ export function CourierPayouts() {
           <AlertTriangle className="h-4 w-4" /> {error}
         </div>
       )}
+
+      {handinsError && (
+        <div className="flex items-center gap-2 border-t border-white/5 p-4 text-[12px] text-amber-300">
+          <AlertTriangle className="h-4 w-4" /> {handinsError}
+        </div>
+      )}
+      {handins && <CashHandinsSection data={handins} onDone={() => void load()} />}
 
       <div className="overflow-x-auto border-t border-white/5">
         <table className="w-full min-w-[620px] text-left text-[13px]">

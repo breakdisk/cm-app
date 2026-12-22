@@ -11,6 +11,7 @@
  * money rail about that is worse than a screen showing nothing.
  */
 import { authFetch } from "@/lib/auth/auth-fetch";
+import { handinErrorMessage } from "@/lib/finance/cash-handins";
 
 const BASE = process.env.NEXT_PUBLIC_API_BASE ?? "";
 
@@ -69,6 +70,74 @@ export async function runPayout(period: string): Promise<PayoutRunResult> {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ period }),
+    }),
+  );
+}
+
+export interface CashHandin {
+  id:              string;
+  courier_id:      string;
+  courier_name:    string;
+  amount_cents:    number;
+  reference:       string | null;
+  declared_at:     string;
+  cash_held_cents: number;
+}
+
+export interface CashHolder {
+  courier_id:      string;
+  courier_name:    string;
+  cash_held_cents: number;
+  has_pending:     boolean;
+}
+
+export interface CashHandins {
+  handins: CashHandin[];
+  holding: CashHolder[];
+}
+
+async function handinJson(r: Response) {
+  if (!r.ok) throw new Error(handinErrorMessage(r.status));
+  return r.json();
+}
+
+function postJson(path: string, body: unknown): Promise<Response> {
+  return authFetch(`${BASE}${path}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+}
+
+/** `null` when field-ops does not have hand-ins yet, so the section is hidden. */
+export async function fetchCashHandins(): Promise<CashHandins | null> {
+  const r = await authFetch(`${BASE}/v1/field-ops/admin/cash-handins?status=pending`);
+  if (r.status === 404) return null;
+  return handinJson(r);
+}
+
+export async function confirmHandin(id: string, receivedCents: number): Promise<void> {
+  await handinJson(
+    await postJson(`/v1/field-ops/admin/cash-handins/${id}/confirm`, { received_cents: receivedCents }),
+  );
+}
+
+export async function rejectHandin(id: string, note: string): Promise<void> {
+  await handinJson(await postJson(`/v1/field-ops/admin/cash-handins/${id}/reject`, { note }));
+}
+
+/** `idempotencyId` stays the same across retries of one form, so cash is counted once. */
+export async function recordCash(
+  courierId: string,
+  receivedCents: number,
+  reference: string,
+  idempotencyId: string,
+): Promise<void> {
+  await handinJson(
+    await postJson(`/v1/field-ops/admin/couriers/${courierId}/cash-handins`, {
+      received_cents: receivedCents,
+      reference: reference.trim() || null,
+      idempotency_id: idempotencyId,
     }),
   );
 }
