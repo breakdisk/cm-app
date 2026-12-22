@@ -4,7 +4,7 @@
 use chrono::{DateTime, Duration, TimeZone, Utc};
 
 use super::*;
-use crate::domain::entities::partner_ledger::FeeKind;
+use crate::domain::entities::partner_ledger::{FeeKind, Unsettled};
 use crate::infrastructure::messaging::test_support::pool;
 
 struct Store {
@@ -376,4 +376,54 @@ async fn a_store_job_writes_to_no_other_money_table() {
             .expect("count");
         assert_eq!(n, 0, "payments.{table}");
     }
+}
+
+#[tokio::test]
+async fn unsettled_totals_are_what_a_draft_would_still_take() {
+    let Some(s) = store().await else { return };
+    let other = Store { repo: s.repo.clone(), pool: s.pool.clone(), tenant: s.tenant, carrier: Uuid::new_v4() };
+    let rows = || async { s.repo.unsettled(s.tenant, &page()).await.expect("unsettled") };
+    let flat = |rows: Vec<Unsettled>| -> Vec<(Uuid, String, i64, i64, DateTime<Utc>)> {
+        rows.into_iter()
+            .map(|r| (r.carrier_id, r.currency, r.entry_count, r.total_cents, r.oldest_entry_at))
+            .collect()
+    };
+    let php = || "PHP".to_owned();
+
+    assert_eq!(rows().await.1, 0);
+    s.earn(100, "PHP", 3).await;
+    s.earn(200, "PHP", 9).await;
+    s.earn(40, "AED", 5).await;
+    other.earn(7, "PHP", 2).await;
+    let (all, total) = rows().await;
+    assert_eq!(total, 3);
+    assert_eq!(
+        flat(all),
+        vec![
+            (other.carrier, php(), 1, 7, at(2)),
+            (s.carrier, php(), 2, 300, at(3)),
+            (s.carrier, "AED".to_owned(), 1, 40, at(5)),
+        ],
+        "oldest first"
+    );
+    let (second, total) = s.repo.unsettled(s.tenant, &Pagination { page: 2, per_page: 2 }).await.expect("page");
+    assert_eq!((total, second.len(), second[0].currency.as_str()), (3, 1, "AED"));
+
+    // A draft takes what is before its end; the rest stays listed.
+    let draft = s.settle(8).await;
+    assert_eq!(flat(rows().await.0)[2], (s.carrier, php(), 1, 200, at(9)));
+
+    s.repo.cancel(s.tenant, draft.id, Uuid::new_v4()).await.expect("cancel");
+    assert_eq!(flat(rows().await.0)[1], (s.carrier, php(), 2, 300, at(3)), "cancelling frees them");
+
+    // Paid: neither the settled entries nor the payout come back.
+    let draft = s.settle(10).await;
+    s.repo.approve(s.tenant, draft.id, Uuid::new_v4()).await.expect("approve");
+    s.repo.pay(s.tenant, draft.id, Uuid::new_v4(), "BANK-U").await.expect("pay");
+    assert_eq!(s.payouts().await, vec![-300]);
+    let (left, total) = rows().await;
+    assert_eq!(total, 2);
+    assert!(left.iter().all(|r| !(r.carrier_id == s.carrier && r.currency == "PHP")));
+
+    assert_eq!(s.repo.unsettled(Uuid::new_v4(), &page()).await.expect("elsewhere").1, 0);
 }

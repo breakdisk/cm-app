@@ -28,7 +28,7 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use crate::domain::entities::partner_ledger::{
-    is_currency, NewAdjustment, NewSettlement, Settlement, MAX_ADJUSTMENT_CENTS,
+    is_currency, NewAdjustment, NewSettlement, Settlement, Unsettled, MAX_ADJUSTMENT_CENTS,
 };
 use crate::infrastructure::db::PartnerLedgerRepo;
 
@@ -38,6 +38,7 @@ pub fn router(repo: PartnerLedgerRepo, jwt: Arc<JwtService>) -> Router {
     Router::new()
         .route("/v1/partner-ledger/me", get(my_ledger))
         .route("/v1/partner-ledger/adjustments", post(create_adjustment))
+        .route("/v1/partner-ledger/unsettled", get(unsettled))
         .route("/v1/partner-settlements/me", get(my_settlements))
         .route("/v1/partner-settlements/me/:id", get(my_settlement))
         .route("/v1/partner-settlements", get(list_settlements).post(create_settlement))
@@ -93,6 +94,17 @@ async fn my_ledger(
     let mut body = json!(PaginatedResponse::new(entries, total, &page));
     body["balances"] = json!(balances);
     Ok(Json(body))
+}
+
+async fn unsettled(
+    AuthClaims(claims): AuthClaims,
+    State(repo): Repo,
+    Query(q): Query<PageQuery>,
+) -> AppResult<Json<PaginatedResponse<Unsettled>>> {
+    finance(&claims)?;
+    let page = pagination(q.page, q.per_page);
+    let (rows, total) = repo.unsettled(claims.tenant_id, &page).await?;
+    Ok(Json(PaginatedResponse::new(rows, total, &page)))
 }
 
 async fn my_settlements(

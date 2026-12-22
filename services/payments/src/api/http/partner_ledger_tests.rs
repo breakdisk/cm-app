@@ -267,3 +267,41 @@ async fn a_settlement_shows_its_entries_to_finance_and_to_its_own_store() {
     let token = stranger.token("store_manager", Some(store));
     assert_eq!(stranger.call("GET", &mine, &token, Value::Null).await.0, StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn only_tenant_finance_sees_what_is_unsettled() {
+    let Some(api) = api().await else { return };
+    let uri = "/v1/partner-ledger/unsettled";
+    let store = Uuid::new_v4();
+    assert_eq!(api.adjust(store, 500, "PHP").await.0, StatusCode::CREATED);
+    for (role, pid) in [
+        ("store_manager", Some(store)),
+        ("store_clerk", Some(store)),
+        ("partner", Some(Uuid::new_v4())),
+        ("partner", None),
+        ("merchant", None),
+        ("driver", None),
+        ("driver", Some(store)),
+        ("dispatcher", None),
+        ("finance", Some(store)),
+    ] {
+        let (status, _) = api.call("GET", uri, &api.token(role, pid), Value::Null).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{role} {pid:?}");
+    }
+
+    let (status, body) = api
+        .call("GET", &format!("{uri}?per_page=1000"), &api.token("finance", None), Value::Null)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!((body["total"].as_i64(), body["per_page"].as_i64()), (Some(1), Some(100)));
+    let row = &body["data"][0];
+    assert_eq!(
+        (&row["carrier_id"], &row["currency"], &row["entry_count"], &row["total_cents"]),
+        (&json!(store), &json!("PHP"), &json!(1), &json!(500))
+    );
+    assert!(row["oldest_entry_at"].is_string(), "{body}");
+
+    let elsewhere = Api { tenant: Uuid::new_v4(), router: api.router.clone(), jwt: api.jwt.clone() };
+    let (status, body) = elsewhere.call("GET", uri, &elsewhere.token("finance", None), Value::Null).await;
+    assert_eq!((status, body["total"].as_i64()), (StatusCode::OK, Some(0)), "{body}");
+}

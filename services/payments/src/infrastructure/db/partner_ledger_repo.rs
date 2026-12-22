@@ -7,7 +7,7 @@ use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
 use crate::domain::entities::partner_ledger::{
-    Balance, Fee, LedgerEntry, NewAdjustment, NewSettlement, Settlement,
+    Balance, Fee, LedgerEntry, NewAdjustment, NewSettlement, Settlement, Unsettled,
 };
 
 /// Columns of a `Settlement`.
@@ -22,6 +22,11 @@ const ENTRY: &str = "e.id, e.carrier_id, e.entry_type, e.bucket, e.amount_cents,
 const ENTRY_JOINS: &str = "payments.partner_ledger_entries e \
     LEFT JOIN payments.partner_settlement_entries l ON l.entry_id = e.id \
     LEFT JOIN payments.partner_settlements p ON p.payout_entry_id = e.id AND p.tenant_id = e.tenant_id";
+
+/// An entry `e` that still waits for a settlement. Cancelling a settlement
+/// deletes its links, which frees its entries.
+const UNSETTLED: &str = "e.bucket = 'earnings' AND e.entry_type <> 'payout' \
+    AND NOT EXISTS (SELECT 1 FROM payments.partner_settlement_entries l WHERE l.entry_id = e.id)";
 
 /// The settlement, locked until the transaction ends.
 async fn lock_settlement(conn: &mut PgConnection, tenant: Uuid, id: Uuid) -> AppResult<Settlement> {
@@ -230,6 +235,31 @@ impl PartnerLedgerRepo {
         Ok((rows, total.unsigned_abs()))
     }
 
+    /// One row per store and currency still waiting, longest waiting first.
+    pub async fn unsettled(&self, tenant: Uuid, page: &Pagination) -> AppResult<(Vec<Unsettled>, u64)> {
+        let total: i64 = sqlx::query_scalar(&format!(
+            "SELECT COUNT(*) FROM (SELECT 1 FROM payments.partner_ledger_entries e \
+             WHERE e.tenant_id = $1 AND {UNSETTLED} GROUP BY e.carrier_id, e.currency) g"
+        ))
+        .bind(tenant)
+        .fetch_one(&self.pool)
+        .await?;
+        let rows = sqlx::query_as::<_, Unsettled>(&format!(
+            "SELECT e.carrier_id, e.currency, COUNT(*) AS entry_count, \
+                    SUM(e.amount_cents)::BIGINT AS total_cents, MIN(e.occurred_at) AS oldest_entry_at \
+             FROM payments.partner_ledger_entries e \
+             WHERE e.tenant_id = $1 AND {UNSETTLED} \
+             GROUP BY e.carrier_id, e.currency \
+             ORDER BY oldest_entry_at, e.carrier_id, e.currency LIMIT $2 OFFSET $3"
+        ))
+        .bind(tenant)
+        .bind(page.limit())
+        .bind(page.offset())
+        .fetch_all(&self.pool)
+        .await?;
+        Ok((rows, total.unsigned_abs()))
+    }
+
     /// A draft over every unsettled entry of the store before `period_end`.
     /// Asking again for the same period returns the same settlement (`false`).
     pub async fn create_draft(&self, new: &NewSettlement) -> AppResult<(Settlement, bool)> {
@@ -276,14 +306,13 @@ impl PartnerLedgerRepo {
         .fetch_one(&mut *tx)
         .await?;
 
-        sqlx::query(
+        sqlx::query(&format!(
             "INSERT INTO payments.partner_settlement_entries (entry_id, settlement_id, tenant_id) \
              SELECT e.id, $1, e.tenant_id FROM payments.partner_ledger_entries e \
              WHERE e.tenant_id = $2 AND e.carrier_id = $3 AND e.currency = $4 AND e.occurred_at < $5 \
-               AND e.bucket = 'earnings' AND e.entry_type <> 'payout' \
-               AND NOT EXISTS (SELECT 1 FROM payments.partner_settlement_entries l WHERE l.entry_id = e.id) \
-             ON CONFLICT (entry_id) DO NOTHING",
-        )
+               AND {UNSETTLED} \
+             ON CONFLICT (entry_id) DO NOTHING"
+        ))
         .bind(id)
         .bind(new.tenant_id)
         .bind(new.carrier_id)

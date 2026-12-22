@@ -117,6 +117,16 @@ pub struct Balance {
     pub balance_cents: i64,
 }
 
+/// A store's entries in one currency that no live settlement holds.
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+pub struct Unsettled {
+    pub carrier_id:      Uuid,
+    pub currency:        String,
+    pub entry_count:     i64,
+    pub total_cents:     i64,
+    pub oldest_entry_at: DateTime<Utc>,
+}
+
 #[derive(Debug, Clone, Serialize, sqlx::FromRow)]
 pub struct Settlement {
     pub id:             Uuid,
