@@ -53,6 +53,9 @@ pub trait MarketplaceDispatch: Send + Sync {
     /// already dispatched whose driver assignment is over. Refused with
     /// `DRIVER_ACTIVE` while the driver is still on it.
     async fn release_ended_booking(&self, tenant_id: Uuid, shipment_id: Uuid, booking_id: Uuid) -> Result<(), DispatchCallError>;
+    /// Read-only: may an accepted booking's shipment be ended? Refused with
+    /// `DRIVER_ACTIVE` or `ALREADY_COLLECTED`.
+    async fn can_end_booking(&self, tenant_id: Uuid, shipment_id: Uuid, booking_id: Uuid) -> Result<(), DispatchCallError>;
     async fn validate_driver(&self, tenant_id: Uuid, shipment_id: Uuid, booking_id: Uuid, carrier_id: Uuid, driver_id: Uuid) -> Result<(), DispatchCallError>;
     async fn assign_driver(&self, tenant_id: Uuid, shipment_id: Uuid, booking_id: Uuid, carrier_id: Uuid, driver_id: Uuid) -> Result<AssignedDispatch, DispatchCallError>;
 }
@@ -174,6 +177,7 @@ enum CancelReason {
     MerchantCancelled,
     PaymentFailed,
     HoldRefused,
+    Operator,
 }
 
 impl CancelReason {
@@ -184,6 +188,7 @@ impl CancelReason {
             Self::MerchantCancelled => "merchant",
             Self::PaymentFailed => "payment_failed",
             Self::HoldRefused => "hold_refused",
+            Self::Operator => "operator",
         }
     }
 }
@@ -391,6 +396,21 @@ pub struct DisputeBookingInput {
     pub reason: String,
 }
 
+/// Body of `POST .../admin-cancel`. `reason` is 1..=1000 chars after trimming.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminCancelBookingInput {
+    pub reason: String,
+}
+
+/// The booking after an operator cancel. `shipment_released` is false when
+/// freeing it failed and "release shipment" is still owed.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct AdminCancellation {
+    pub booking: MarketplaceBooking,
+    pub shipment_released: bool,
+}
+
 /// Body of `POST .../resolve-dispute`. `resolution_notes` is 1..=2000 chars
 /// after trimming.
 #[derive(Debug, Clone, Deserialize)]
@@ -541,6 +561,8 @@ impl MarketplaceService {
             booking:      booking_ref(booking, self.carrier_email(booking.carrier_id).await),
             reason:       reason.as_str().to_string(),
             cancelled_at: Utc::now().to_rfc3339(),
+            refund_due:   booking.refund_due,
+            reason_text:  booking.admin_cancel_reason.clone(),
         };
         self.emit(topics::MARKETPLACE_BOOKING_CANCELLED, "marketplace.booking.cancelled", booking.tenant_id, payload).await;
     }
@@ -1002,7 +1024,7 @@ impl MarketplaceService {
         match reason {
             CancelReason::Expired => booking.expire()?,
             CancelReason::MerchantCancelled => booking.cancel_by_consumer()?,
-            CancelReason::PaymentFailed | CancelReason::HoldRefused =>
+            CancelReason::PaymentFailed | CancelReason::HoldRefused | CancelReason::Operator =>
                 anyhow::bail!("{} is not a void-and-cancel reason", reason.as_str()),
         }
         if !self.repo.transition_booking(&booking, &expected_status, expected_payment).await? {
@@ -1013,7 +1035,7 @@ impl MarketplaceService {
                 "carrier did not answer inside the response window — booking cancelled"),
             CancelReason::MerchantCancelled => tracing::info!(booking_id = %booking.id, carrier_id = %booking.carrier_id,
                 "merchant cancelled a booking the carrier had not accepted"),
-            CancelReason::PaymentFailed | CancelReason::HoldRefused => {}
+            CancelReason::PaymentFailed | CancelReason::HoldRefused | CancelReason::Operator => {}
         }
         self.publish_cancelled(&booking, reason).await;
         self.release_hold_for(&mut booking).await;
@@ -1159,6 +1181,98 @@ impl MarketplaceService {
                 "dispute resolved as cancelled; the shipment stays held in dispatch for operations"),
         }
         Ok(booking)
+    }
+
+    /// An operator cancels an accepted booking before pickup. Captured money is
+    /// flagged `refund_due` and nothing is moved; the shipment is freed. A
+    /// booking in another tenant answers 404 like a missing one.
+    pub async fn admin_cancel_booking(
+        &self,
+        booking_id:    Uuid,
+        tenant_id:     Uuid,
+        admin_user_id: Uuid,
+        input:         AdminCancelBookingInput,
+    ) -> AppResult<AdminCancellation> {
+        let reason = required_text("reason", input.reason, 1000)?;
+        let not_found = || AppError::NotFound { resource: "MarketplaceBooking", id: booking_id.to_string() };
+        let mut booking = self
+            .repo
+            .find_booking_by_id(booking_id)
+            .await
+            .map_err(AppError::internal)?
+            .ok_or_else(not_found)?;
+        if booking.tenant_id != tenant_id {
+            return Err(not_found());
+        }
+        booking.check_admin_cancel().map_err(|e| AppError::Conflict(e.to_string()))?;
+
+        // Never cancel blind: dispatch must say the shipment can be ended.
+        let dispatch = self.dispatch.as_ref().ok_or_else(|| {
+            AppError::ServiceUnavailable("dispatch is not configured; cannot cancel the booking".into())
+        })?;
+        match dispatch.can_end_booking(booking.tenant_id, booking.shipment_id, booking.id).await {
+            Ok(()) => {}
+            Err(DispatchCallError::Refused(code)) => return Err(AppError::Conflict(match code.as_str() {
+                "DRIVER_ACTIVE" => "A driver is still on this job: cancel the driver's job first, then cancel the booking".into(),
+                "ALREADY_COLLECTED" => "The cargo has already been collected, so this booking cannot be cancelled".into(),
+                _ => code,
+            })),
+            Err(DispatchCallError::Unavailable(e)) => {
+                tracing::error!(booking_id = %booking.id, err = %e, "admin cancel: dispatch unavailable");
+                return Err(AppError::ServiceUnavailable(
+                    "dispatch is unavailable, so nothing was changed; try again shortly".into(),
+                ));
+            }
+        }
+
+        // What the row holds now; a void below changes only the copy in hand.
+        let expected_payment = booking.payment_status;
+        if booking.payment_status == BookingPaymentStatus::Authorized {
+            let unclear = || AppError::Conflict(
+                "The payment hold could not be released, so nothing was changed; check the payment before retrying".into(),
+            );
+            let (Some(intent_id), Some(payments)) = (booking.payment_intent_id, self.payments.as_ref()) else {
+                tracing::error!(booking_id = %booking.id, "admin cancel: authorized hold that cannot be voided here");
+                return Err(unclear());
+            };
+            payments.void(intent_id).await.map_err(|e| {
+                tracing::error!(booking_id = %booking.id, err = %e, "admin cancel: void failed");
+                unclear()
+            })?;
+            booking.payment_voided().map_err(|e| AppError::internal(anyhow::anyhow!("{e}")))?;
+        }
+
+        booking
+            .admin_cancel(admin_user_id, reason, Utc::now())
+            .map_err(|e| AppError::Conflict(e.to_string()))?;
+        if !self.repo.transition_admin_cancel(&booking, expected_payment).await.map_err(AppError::internal)? {
+            return Err(AppError::Conflict(
+                "This booking was just updated, or a driver is still being assigned to it. Wait a moment, refresh and try again.".into(),
+            ));
+        }
+        tracing::info!(booking_id = %booking.id, admin_user_id = %admin_user_id, refund_due = booking.refund_due,
+            "operator cancelled an accepted booking");
+        self.publish_cancelled(&booking, CancelReason::Operator).await;
+
+        let shipment_released = match dispatch
+            .release_ended_booking(booking.tenant_id, booking.shipment_id, booking.id)
+            .await
+        {
+            Ok(()) => {
+                let at = Utc::now();
+                match self.repo.mark_hold_released(booking.tenant_id, booking.id, at).await {
+                    Ok(_) => booking.hold_released_at = Some(at),
+                    Err(e) => tracing::error!(booking_id = %booking.id, err = %e, "shipment released but not recorded"),
+                }
+                true
+            }
+            Err(e) => {
+                tracing::error!(booking_id = %booking.id, err = %e,
+                    "cancelled booking's shipment not released; release it from the admin portal");
+                false
+            }
+        };
+        Ok(AdminCancellation { booking, shipment_released })
     }
 
     /// An operator frees the dispatch hold of a booking that ended without its
@@ -1355,6 +1469,15 @@ impl MarketplaceService {
         let (Some(driver_id), Some(dispatch)) = (booking.driver_id, self.dispatch.as_ref()) else {
             return false;
         };
+        match self.repo.claim_dispatch_attempt(booking.tenant_id, booking.id, driver_id).await {
+            Ok(true) => {}
+            // Cancelled, re-assigned or already dispatched meanwhile.
+            Ok(false) => return false,
+            Err(e) => {
+                tracing::error!(booking_id = %booking.id, err = %e, "could not claim the dispatch attempt; the sweeper will retry");
+                return true;
+            }
+        }
         let result = dispatch
             .assign_driver(booking.tenant_id, booking.shipment_id, booking.id, booking.carrier_id, driver_id)
             .await;
@@ -1423,6 +1546,14 @@ impl MarketplaceService {
         let mut dispatched = 0;
         for mut booking in self.repo.list_bookings_awaiting_dispatch(DISPATCH_SWEEP_BATCH).await? {
             let Some(driver_id) = booking.driver_id else { continue };
+            match self.repo.claim_dispatch_attempt(booking.tenant_id, booking.id, driver_id).await {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(e) => {
+                    tracing::error!(booking_id = %booking.id, err = %e, "could not claim the dispatch attempt");
+                    continue;
+                }
+            }
             let result = dispatch
                 .assign_driver(booking.tenant_id, booking.shipment_id, booking.id, booking.carrier_id, driver_id)
                 .await;
@@ -1757,6 +1888,8 @@ mod booking_tests {
         fail_create: std::sync::atomic::AtomicBool,
         /// Counts `save_booking` calls (the release path must not use it).
         saves: std::sync::atomic::AtomicUsize,
+        /// `dispatch_attempted_at`, which no entity field carries.
+        attempts: Mutex<std::collections::HashMap<Uuid, DateTime<Utc>>>,
     }
 
     impl FakeRepo {
@@ -1764,6 +1897,11 @@ mod booking_tests {
             let r = Arc::new(Self::default());
             r.listings.lock().unwrap().push(l);
             r
+        }
+        fn age_dispatch_attempts(&self) {
+            for at in self.attempts.lock().unwrap().values_mut() {
+                *at -= Duration::seconds(crate::domain::entities::DISPATCH_ATTEMPT_WINDOW_SECS + 1);
+            }
         }
         fn booking(&self, id: Uuid) -> MarketplaceBooking {
             self.bookings.lock().unwrap().iter().find(|b| b.id == id).cloned()
@@ -1954,8 +2092,46 @@ mod booking_tests {
         Ok(self.bookings.lock().unwrap().iter()
             .filter(|b| matches!(b.status, BookingStatus::Rejected | BookingStatus::Cancelled)
                 && b.hold_placed_at.is_some() && b.hold_released_at.is_none()
-                && b.dispute_outcome.is_none())
+                && b.dispute_outcome.is_none() && b.admin_cancelled_at.is_none())
             .take(usize::try_from(limit).unwrap_or(0)).cloned().collect())
+    }
+    async fn claim_dispatch_attempt(&self, t: Uuid, id: Uuid, driver: Uuid) -> anyhow::Result<bool> {
+        let live = self.bookings.lock().unwrap().iter().any(|b| b.id == id && b.tenant_id == t
+            && b.status == BookingStatus::Accepted && b.driver_id == Some(driver) && b.dispatched_at.is_none());
+        if live {
+            self.attempts.lock().unwrap().insert(id, Utc::now());
+        }
+        Ok(live)
+    }
+    async fn transition_admin_cancel(
+        &self, b: &MarketplaceBooking, expected_payment: BookingPaymentStatus,
+    ) -> anyhow::Result<bool> {
+        let lose = self.lose_transitions.load(std::sync::atomic::Ordering::SeqCst);
+        if lose > 0 {
+            self.lose_transitions.store(lose - 1, std::sync::atomic::Ordering::SeqCst);
+            return Ok(false);
+        }
+        let window = Duration::seconds(crate::domain::entities::DISPATCH_ATTEMPT_WINDOW_SECS);
+        if self.attempts.lock().unwrap().get(&b.id).is_some_and(|at| *at > Utc::now() - window) {
+            return Ok(false);
+        }
+        let mut all = self.bookings.lock().unwrap();
+        match all.iter_mut().find(|x| x.id == b.id && x.tenant_id == b.tenant_id
+            && x.status == BookingStatus::Accepted && x.picked_up_at.is_none()
+            && x.payment_status == expected_payment)
+        {
+            Some(e) => {
+                e.status = b.status.clone();
+                e.payment_status = b.payment_status;
+                e.admin_cancelled_at = b.admin_cancelled_at;
+                e.admin_cancelled_by = b.admin_cancelled_by;
+                e.admin_cancel_reason = b.admin_cancel_reason.clone();
+                e.refund_due = b.refund_due;
+                e.updated_at = b.updated_at;
+                Ok(true)
+            }
+            None => Ok(false),
+        }
     }
         async fn save_booking(&self, b: &MarketplaceBooking) -> anyhow::Result<()> {
             self.saves.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -4125,5 +4301,292 @@ mod booking_tests {
         assert_eq!(svc.apply_driver_event(DriverEventKind::Delivery, &own).await.unwrap(), DriverEventOutcome::Evidence);
         assert!(published(&svc, topics::MARKETPLACE_PICKUP_RECORDED).is_empty());
         assert!(published(&svc, topics::MARKETPLACE_BOOKING_DELIVERED).is_empty());
+    }
+
+    // ── Operator cancel of an accepted booking ────────────────────────────
+
+    struct Accepted {
+        repo:    Arc<FakeRepo>,
+        d:       Arc<FakeDispatch>,
+        pay:     Arc<FakePayments>,
+        svc:     MarketplaceService,
+        booking: MarketplaceBooking,
+    }
+
+    /// An accepted outside-driver booking with its shipment held.
+    async fn accepted(method: BookingPaymentMethod) -> Accepted {
+        let tenant = Uuid::new_v4();
+        let l = listing(tenant);
+        let repo = FakeRepo::with_listing(l.clone());
+        let d = Arc::new(FakeDispatch::default());
+        let pay = Arc::new(FakePayments::default());
+        let svc = service_d(repo.clone(), Some(pay.clone()), Some(d.clone()));
+        let placed = book(&svc, tenant, Uuid::new_v4(), None, cmd(l.id, method)).await.unwrap();
+        if method == BookingPaymentMethod::Online {
+            let dyn_repo: Arc<dyn MarketplaceRepository> = repo.clone();
+            crate::infrastructure::booking_payment_consumer::handle_authorized(
+                placed.booking.id, Uuid::new_v4(), &dyn_repo, None, None, &[],
+            ).await.unwrap();
+        }
+        svc.accept_booking(placed.booking.id, l.carrier_id, AcceptBookingInput::default()).await.unwrap();
+        let booking = repo.booking(placed.booking.id);
+        Accepted { repo, d, pay, svc, booking }
+    }
+
+    impl Accepted {
+        async fn cancel(&self) -> AppResult<(MarketplaceBooking, bool)> {
+            self.svc
+                .admin_cancel_booking(
+                    self.booking.id, self.booking.tenant_id, Uuid::new_v4(),
+                    AdminCancelBookingInput { reason: "  truck broke down  ".into() },
+                )
+                .await
+                .map(|c| (c.booking, c.shipment_released))
+        }
+
+        fn assert_untouched(&self) {
+            let now = self.repo.booking(self.booking.id);
+            assert_eq!(now.status, self.booking.status);
+            assert_eq!(now.payment_status, self.booking.payment_status);
+            assert!(now.admin_cancelled_at.is_none() && !now.refund_due);
+            assert!(published(&self.svc, topics::MARKETPLACE_BOOKING_CANCELLED).is_empty(), "no event");
+            assert!(self.d.ended_releases.lock().unwrap().is_empty(), "no release");
+            assert!(self.d.releases.lock().unwrap().is_empty(), "no release");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_operator_cancel_of_a_captured_booking_flags_a_refund_and_frees_the_shipment() {
+        let a = accepted(BookingPaymentMethod::Online).await;
+        assert_eq!(a.booking.payment_status, BookingPaymentStatus::Captured);
+
+        let (b, released) = a.cancel().await.unwrap();
+
+        assert!(released);
+        assert_eq!(b.status, BookingStatus::Cancelled);
+        let stored = a.repo.booking(b.id);
+        assert_eq!(stored.status, BookingStatus::Cancelled);
+        assert_eq!(stored.payment_status, BookingPaymentStatus::Captured, "no money moves");
+        assert!(stored.refund_due);
+        assert_eq!(stored.admin_cancel_reason.as_deref(), Some("truck broke down"));
+        assert!(stored.admin_cancelled_at.is_some() && stored.admin_cancelled_by.is_some());
+        assert!(stored.hold_released_at.is_some());
+        assert!(a.pay.voids.lock().unwrap().is_empty());
+        assert_eq!(a.d.can_ends.lock().unwrap().len(), 1);
+        assert_eq!(
+            a.d.ended_releases.lock().unwrap().as_slice(),
+            &[(b.tenant_id, b.shipment_id, b.id)]
+        );
+        let ev = published(&a.svc, topics::MARKETPLACE_BOOKING_CANCELLED);
+        assert_eq!(ev.len(), 1);
+        assert_eq!(ev[0]["reason"], "operator");
+        assert_eq!(ev[0]["refund_due"], true);
+        assert_eq!(ev[0]["reason_text"], "truck broke down");
+        let json = serde_json::to_value(&stored).unwrap();
+        assert!(json.get("admin_cancelled_by").is_none(), "the operator's id is not shown to carriers or merchants");
+        assert_eq!(json["refund_due"], true);
+    }
+
+    #[tokio::test]
+    async fn an_operator_cancel_of_an_invoice_booking_owes_no_refund() {
+        let a = accepted(BookingPaymentMethod::Invoice).await;
+        let (b, released) = a.cancel().await.unwrap();
+        assert!(released);
+        assert!(!b.refund_due && !a.repo.booking(b.id).refund_due);
+        assert_eq!(published(&a.svc, topics::MARKETPLACE_BOOKING_CANCELLED)[0]["refund_due"], false);
+    }
+
+    #[tokio::test]
+    async fn an_operator_can_only_cancel_an_accepted_booking() {
+        for (status, hint) in [
+            (BookingStatus::Pending, "decline"),
+            (BookingStatus::InTransit, "dispute"),
+            (BookingStatus::Delivered, "dispute"),
+            (BookingStatus::Disputed, "resolve"),
+            (BookingStatus::Cancelled, "cancelled"),
+            (BookingStatus::Rejected, "rejected"),
+        ] {
+            let mut a = accepted(BookingPaymentMethod::Invoice).await;
+            a.booking.status = status.clone();
+            a.repo.save_booking(&a.booking).await.unwrap();
+            match a.cancel().await {
+                Err(AppError::Conflict(m)) => assert!(m.contains(hint), "{status:?}: {m}"),
+                other => panic!("{status:?}: {other:?}"),
+            }
+            a.assert_untouched();
+            assert!(a.d.can_ends.lock().unwrap().is_empty(), "dispatch is not asked");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_operator_cancel_in_another_tenant_reads_as_missing() {
+        let a = accepted(BookingPaymentMethod::Invoice).await;
+        let r = a.svc.admin_cancel_booking(
+            a.booking.id, Uuid::new_v4(), Uuid::new_v4(), AdminCancelBookingInput { reason: "x".into() },
+        ).await;
+        assert!(matches!(r, Err(AppError::NotFound { .. })), "{r:?}");
+        a.assert_untouched();
+    }
+
+    #[tokio::test]
+    async fn an_operator_cancel_needs_a_reason() {
+        let a = accepted(BookingPaymentMethod::Invoice).await;
+        for reason in ["   ".to_string(), "x".repeat(1001)] {
+            let r = a.svc.admin_cancel_booking(
+                a.booking.id, a.booking.tenant_id, Uuid::new_v4(), AdminCancelBookingInput { reason },
+            ).await;
+            assert!(matches!(r, Err(AppError::Validation(_))), "{r:?}");
+        }
+        a.assert_untouched();
+    }
+
+    #[tokio::test]
+    async fn dispatch_refusals_stop_the_cancel_before_anything_is_written() {
+        for (code, hint) in [("DRIVER_ACTIVE", "driver's job first"), ("ALREADY_COLLECTED", "collected")] {
+            let a = accepted(BookingPaymentMethod::Online).await;
+            *a.d.refuse_can_end.lock().unwrap() = Some(code.into());
+            match a.cancel().await {
+                Err(AppError::Conflict(m)) => assert!(m.contains(hint), "{code}: {m}"),
+                other => panic!("{code}: {other:?}"),
+            }
+            a.assert_untouched();
+        }
+    }
+
+    #[tokio::test]
+    async fn an_operator_never_cancels_blind() {
+        let a = accepted(BookingPaymentMethod::Online).await;
+        a.d.can_end_down.store(true, std::sync::atomic::Ordering::SeqCst);
+        let r = a.cancel().await;
+        assert!(matches!(r, Err(AppError::ServiceUnavailable(_))), "{r:?}");
+        a.assert_untouched();
+
+        let svc = service_d(a.repo.clone(), None, None);
+        let r = svc.admin_cancel_booking(
+            a.booking.id, a.booking.tenant_id, Uuid::new_v4(), AdminCancelBookingInput { reason: "x".into() },
+        ).await;
+        assert!(matches!(r, Err(AppError::ServiceUnavailable(_))), "{r:?}");
+        a.assert_untouched();
+    }
+
+    #[tokio::test]
+    async fn a_lost_operator_cancel_publishes_and_releases_nothing() {
+        let a = accepted(BookingPaymentMethod::Online).await;
+        a.repo.lose_transitions.store(1, std::sync::atomic::Ordering::SeqCst);
+        assert!(matches!(a.cancel().await, Err(AppError::Conflict(_))));
+        a.assert_untouched();
+    }
+
+    #[tokio::test]
+    async fn a_failed_release_leaves_the_booking_cancelled_for_the_button_not_the_sweeper() {
+        let a = accepted(BookingPaymentMethod::Online).await;
+        a.d.release_fail_first.store(1, std::sync::atomic::Ordering::SeqCst);
+
+        let (b, released) = a.cancel().await.unwrap();
+
+        assert!(!released);
+        assert_eq!(a.repo.booking(b.id).status, BookingStatus::Cancelled);
+        assert!(a.repo.booking(b.id).hold_released_at.is_none());
+        // The sweeper's plain release is a no-op on a dispatched row and would
+        // record a release that never happened.
+        assert_eq!(a.svc.sweep_hold_releases().await.unwrap(), 0);
+        assert!(a.d.releases.lock().unwrap().is_empty());
+
+        a.svc.release_hold_admin(b.id, b.tenant_id).await.unwrap();
+        assert!(a.repo.booking(b.id).hold_released_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn an_authorized_hold_is_voided_and_owes_no_refund() {
+        let mut a = accepted(BookingPaymentMethod::Online).await;
+        a.booking.payment_status = BookingPaymentStatus::Authorized;
+        a.repo.save_booking(&a.booking).await.unwrap();
+        let (b, _) = a.cancel().await.unwrap();
+        assert_eq!(a.pay.voids.lock().unwrap().len(), 1);
+        let stored = a.repo.booking(b.id);
+        assert_eq!(stored.payment_status, BookingPaymentStatus::Voided);
+        assert!(!stored.refund_due);
+    }
+
+    #[tokio::test]
+    async fn a_hold_that_cannot_be_voided_or_a_payment_in_flight_refuses_the_cancel() {
+        for payment in [BookingPaymentStatus::Authorized, BookingPaymentStatus::Pending] {
+            let tenant_fixture = accepted(BookingPaymentMethod::Online).await;
+            let mut a = tenant_fixture;
+            a.booking.payment_status = payment;
+            a.repo.save_booking(&a.booking).await.unwrap();
+            let failing = Arc::new(FakePayments { void_fails: true, ..Default::default() });
+            a.svc = service_d(a.repo.clone(), Some(failing), Some(a.d.clone()));
+            let r = a.cancel().await;
+            assert!(matches!(r, Err(AppError::Conflict(_))), "{payment:?}: {r:?}");
+            a.assert_untouched();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_later_payment_event_does_not_change_a_cancelled_booking() {
+        let a = accepted(BookingPaymentMethod::Online).await;
+        let (b, _) = a.cancel().await.unwrap();
+        let dyn_repo: Arc<dyn MarketplaceRepository> = a.repo.clone();
+        let pay: Arc<dyn BookingPayments> = a.pay.clone();
+        crate::infrastructure::booking_payment_consumer::handle_authorized(
+            b.id, Uuid::new_v4(), &dyn_repo, Some(&pay), None, &[],
+        ).await.unwrap();
+        crate::infrastructure::booking_payment_consumer::handle_failed(b.id, "late", &dyn_repo, None)
+            .await.unwrap();
+        let stored = a.repo.booking(b.id);
+        assert_eq!(stored.payment_status, BookingPaymentStatus::Captured);
+        assert_eq!(stored.status, BookingStatus::Cancelled);
+        assert!(stored.refund_due);
+        assert!(a.pay.voids.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_cancel_waits_out_an_assign_that_may_still_be_running() {
+        let tenant = Uuid::new_v4();
+        let l = listing(tenant);
+        let repo = FakeRepo::with_listing(l.clone());
+        let d = Arc::new(FakeDispatch::default());
+        d.assign_down.store(true, std::sync::atomic::Ordering::SeqCst);
+        let svc = service_d(repo.clone(), None, Some(d.clone()));
+        let placed = book(&svc, tenant, Uuid::new_v4(), None, cmd(l.id, BookingPaymentMethod::Invoice))
+            .await.unwrap();
+        let accept = AcceptBookingInput { driver_id: Some(Uuid::new_v4()) };
+        svc.accept_booking(placed.booking.id, l.carrier_id, accept).await.unwrap();
+        let cancel = || svc.admin_cancel_booking(
+            placed.booking.id, tenant, Uuid::new_v4(), AdminCancelBookingInput { reason: "x".into() },
+        );
+
+        assert!(matches!(cancel().await, Err(AppError::Conflict(_))), "the lost answer may still land");
+        assert_eq!(repo.booking(placed.booking.id).status, BookingStatus::Accepted);
+
+        repo.age_dispatch_attempts();
+        cancel().await.expect("the attempt can no longer be running");
+    }
+
+    #[tokio::test]
+    async fn neither_the_sweeper_nor_a_stale_dispatch_assigns_a_cancelled_booking() {
+        let mut a = accepted(BookingPaymentMethod::Invoice).await;
+        a.booking.driver_id = Some(Uuid::new_v4());
+        a.repo.save_booking(&a.booking).await.unwrap();
+        let mut stale = a.booking.clone();
+
+        a.cancel().await.unwrap();
+        assert_eq!(a.svc.sweep_pending_dispatch().await.unwrap(), 0);
+        // The copy an in-flight accept or sweeper tick read before the cancel.
+        assert!(!a.svc.dispatch_booking(&mut stale).await);
+        assert!(a.d.assigns.lock().unwrap().is_empty());
+        assert!(stale.dispatched_at.is_none());
+    }
+
+    #[tokio::test]
+    async fn the_sweeper_claims_before_it_assigns() {
+        let mut a = accepted(BookingPaymentMethod::Invoice).await;
+        a.booking.driver_id = Some(Uuid::new_v4());
+        a.repo.save_booking(&a.booking).await.unwrap();
+        a.d.assign_down.store(true, std::sync::atomic::Ordering::SeqCst);
+        a.svc.sweep_pending_dispatch().await.unwrap();
+        assert_eq!(a.d.assigns.lock().unwrap().len(), 1);
+        assert!(matches!(a.cancel().await, Err(AppError::Conflict(_))));
     }
 }

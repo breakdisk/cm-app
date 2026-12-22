@@ -286,6 +286,8 @@ fn marketplace_recipients(event_type: &str, data: &serde_json::Value) -> Vec<Str
         // 409 at booking time and the carrier never saw the request.
         topics::MARKETPLACE_BOOKING_CANCELLED => match data["reason"].as_str() {
             Some("merchant") | Some("hold_refused") => vec![],
+            // The carrier had accepted the job, so it is told too.
+            Some("operator") => vec![merchant, carrier],
             _ => vec![merchant],
         },
         topics::MARKETPLACE_BOOKING_DISPUTE_RESOLVED => vec![merchant, carrier],
@@ -298,6 +300,13 @@ fn marketplace_recipients(event_type: &str, data: &serde_json::Value) -> Vec<Str
         }
     }
     out
+}
+
+/// The template for a marketplace event whose wording differs from the topic's
+/// mapped one.
+fn marketplace_template(event_type: &str, data: &serde_json::Value) -> Option<&'static str> {
+    (event_type == topics::MARKETPLACE_BOOKING_CANCELLED && data["reason"].as_str() == Some("operator"))
+        .then_some("marketplace_booking_cancelled_by_ops")
 }
 
 /// Template variables for a marketplace event, or `None` when the payload lacks
@@ -315,6 +324,11 @@ fn marketplace_vars(event_type: &str, data: &serde_json::Value) -> Option<serde_
     });
     let extra = |vars: &mut serde_json::Value, k: &str, v: &str| { vars[k] = serde_json::Value::from(v); };
     match event_type {
+        topics::MARKETPLACE_BOOKING_CANCELLED if str_field(data, "reason") == Some("operator") => {
+            extra(&mut vars, "cancel_reason", str_field(data, "reason_text")?);
+            let refund = data["refund_due"].as_bool()?;
+            extra(&mut vars, "refund_text", if refund { "A refund is due to the merchant." } else { "No refund is due." });
+        }
         topics::MARKETPLACE_BOOKING_CANCELLED => {
             let why = match str_field(data, "reason")? {
                 "expired" => "the carrier did not answer in time, so the request expired",
@@ -490,7 +504,7 @@ pub async fn notify_for_event(
             ("invoice_issued", &["email"])
         }
     } else {
-        (mapping.template_id, mapping.channels)
+        (marketplace_template(event_type, data).unwrap_or(mapping.template_id), mapping.channels)
     };
 
     let (customer_id, phone, email, vars) = if let Some(alert) = &vendor_alert {
@@ -1025,6 +1039,16 @@ pub async fn notify_for_event(
                  Pickup:  {{pickup_label}}\n\
                  Drop-off: {{dropoff_label}}\n\n\
                  — CargoMarket".to_owned(),
+            ),
+            "marketplace_booking_cancelled_by_ops" => (
+                Some("Truck booking {{awb}} was cancelled".to_owned()),
+                "Our operations team cancelled this truck booking.\n\n\
+                 Booking: {{awb}}\n\
+                 Pickup:  {{pickup_label}}\n\
+                 Drop-off: {{dropoff_label}}\n\n\
+                 Reason given: {{cancel_reason}}\n\
+                 {{refund_text}}\n\n\
+                 CargoMarket".to_owned(),
             ),
             "marketplace_booking_disputed" => (
                 Some("Dispute raised on truck booking {{awb}}".to_owned()),
@@ -1757,6 +1781,49 @@ mod marketplace_tests {
         assert!(marketplace_vars(topics::MARKETPLACE_BOOKING_CANCELLED, &d).is_none());
     }
 
+    fn operator_cancel(refund_due: bool) -> serde_json::Value {
+        let mut d = base();
+        d["reason"] = json!("operator");
+        d["reason_text"] = json!("The truck broke down");
+        d["refund_due"] = json!(refund_due);
+        d
+    }
+
+    #[test]
+    fn an_operator_cancel_is_emailed_to_both_parties_and_others_are_not() {
+        assert_eq!(
+            marketplace_recipients(topics::MARKETPLACE_BOOKING_CANCELLED, &operator_cancel(true)),
+            vec!["m@example.com".to_owned(), "c@example.com".to_owned()]
+        );
+        for reason in ["expired", "payment_failed"] {
+            let mut d = base();
+            d["reason"] = json!(reason);
+            assert_eq!(
+                marketplace_recipients(topics::MARKETPLACE_BOOKING_CANCELLED, &d),
+                vec!["m@example.com".to_owned()], "{reason}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_operator_cancel_has_its_own_template_and_says_who_gets_a_refund() {
+        let cancelled = topics::MARKETPLACE_BOOKING_CANCELLED;
+        assert_eq!(marketplace_template(cancelled, &operator_cancel(true)), Some("marketplace_booking_cancelled_by_ops"));
+        assert_eq!(marketplace_template(cancelled, &base()), None, "other reasons keep the mapped template");
+
+        let vars = marketplace_vars(cancelled, &operator_cancel(true)).unwrap();
+        assert_eq!(vars["cancel_reason"], "The truck broke down");
+        assert_eq!(vars["refund_text"], "A refund is due to the merchant.");
+        let vars = marketplace_vars(cancelled, &operator_cancel(false)).unwrap();
+        assert_eq!(vars["refund_text"], "No refund is due.");
+
+        for key in ["reason_text", "refund_due"] {
+            let mut d = operator_cancel(true);
+            d.as_object_mut().unwrap().remove(key);
+            assert!(marketplace_vars(cancelled, &d).is_none(), "without {key}");
+        }
+    }
+
     /// User text reaches the email as text: escaped once, by the renderer, and
     /// never read as another placeholder.
     #[test]
@@ -1768,11 +1835,15 @@ mod marketplace_tests {
         for key in ["reason", "resolution_notes", "pickup_label", "dropoff_label", "awb"] {
             d[key] = json!(evil);
         }
-        for (topic, keys) in [
-            (topics::MARKETPLACE_BOOKING_DISPUTED, ["awb", "pickup_label", "dropoff_label", "reason"]),
-            (topics::MARKETPLACE_BOOKING_DISPUTE_RESOLVED, ["awb", "pickup_label", "dropoff_label", "resolution_notes"]),
+        let mut ops = d.clone();
+        ops["reason"] = json!("operator");
+        ops["reason_text"] = json!(evil);
+        for (topic, d, keys) in [
+            (topics::MARKETPLACE_BOOKING_DISPUTED, &d, ["awb", "pickup_label", "dropoff_label", "reason"]),
+            (topics::MARKETPLACE_BOOKING_DISPUTE_RESOLVED, &d, ["awb", "pickup_label", "dropoff_label", "resolution_notes"]),
+            (topics::MARKETPLACE_BOOKING_CANCELLED, &ops, ["awb", "pickup_label", "dropoff_label", "cancel_reason"]),
         ] {
-            let vars = marketplace_vars(topic, &d).unwrap();
+            let vars = marketplace_vars(topic, d).unwrap();
             for key in keys {
                 let t = NotificationTemplate {
                     id: uuid::Uuid::new_v4(), tenant_id: None, template_id: "t".into(),

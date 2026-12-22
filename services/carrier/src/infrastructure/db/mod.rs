@@ -12,6 +12,7 @@ use crate::domain::{
     entities::{
         BookingPaymentMethod, BookingPaymentStatus, BookingStatus, Carrier, CarrierId, ComplianceStatus, DisputeOutcome,
         ListingStatus, MarketplaceBooking, SizeClass, SlaRecord, SlaStatus, VehicleListing, ZoneSlaRow,
+        DISPATCH_ATTEMPT_WINDOW_SECS,
     },
     repositories::{CarrierRepository, MarketplaceRepository, SlaRecordRepository},
 };
@@ -433,6 +434,10 @@ struct MarketplaceBookingRow {
     dispute_resolution_notes: Option<String>,
     dispute_resolved_at: Option<DateTime<Utc>>,
     dispute_resolved_by: Option<Uuid>,
+    admin_cancelled_at: Option<DateTime<Utc>>,
+    admin_cancelled_by: Option<Uuid>,
+    admin_cancel_reason: Option<String>,
+    refund_due: bool,
     created_at:         DateTime<Utc>,
     updated_at:         DateTime<Utc>,
 }
@@ -486,6 +491,10 @@ impl TryFrom<MarketplaceBookingRow> for MarketplaceBooking {
             dispute_resolution_notes: r.dispute_resolution_notes,
             dispute_resolved_at: r.dispute_resolved_at,
             dispute_resolved_by: r.dispute_resolved_by,
+            admin_cancelled_at: r.admin_cancelled_at,
+            admin_cancelled_by: r.admin_cancelled_by,
+            admin_cancel_reason: r.admin_cancel_reason,
+            refund_due: r.refund_due,
             created_at:         r.created_at,
             updated_at:         r.updated_at,
         })
@@ -514,6 +523,7 @@ const BOOKING_COLS: &str =
      response_window_mins, distance_km, \
      driver_id, dispatch_error, dispatch_assignment_id, dispatched_at, hold_placed_at, hold_released_at, delivered_at, delivered_by, delivery_notes, \
      pop_id, pod_id, booked_by_email, dispute_reason, disputed_at, disputed_by, dispute_outcome, dispute_resolution_notes, dispute_resolved_at, dispute_resolved_by, \
+     admin_cancelled_at, admin_cancelled_by, admin_cancel_reason, refund_due, \
      created_at, updated_at";
 
 pub struct PgMarketplaceRepository {
@@ -963,6 +973,39 @@ impl MarketplaceRepository for PgMarketplaceRepository {
         Ok(r.rows_affected() == 1)
     }
 
+    async fn claim_dispatch_attempt(&self, tenant_id: Uuid, booking_id: Uuid, driver_id: Uuid) -> anyhow::Result<bool> {
+        let r = sqlx::query(
+            "UPDATE carrier.marketplace_bookings SET dispatch_attempted_at = NOW() \
+             WHERE id = $1 AND tenant_id = $2 AND driver_id = $3 \
+               AND status = 'accepted' AND dispatched_at IS NULL",
+        ).bind(booking_id).bind(tenant_id).bind(driver_id).execute(&self.pool).await?;
+        Ok(r.rows_affected() == 1)
+    }
+
+    async fn transition_admin_cancel(
+        &self,
+        b: &MarketplaceBooking,
+        expected_payment: BookingPaymentStatus,
+    ) -> anyhow::Result<bool> {
+        let r = sqlx::query(
+            "UPDATE carrier.marketplace_bookings SET \
+             status = $1, payment_status = $2, \
+             admin_cancelled_at = $3, admin_cancelled_by = $4, admin_cancel_reason = $5, \
+             refund_due = $6, updated_at = $7 \
+             WHERE id = $8 AND tenant_id = $9 AND status = 'accepted' AND picked_up_at IS NULL \
+               AND payment_status = $10 \
+               AND (dispatch_attempted_at IS NULL \
+                    OR dispatch_attempted_at < NOW() - make_interval(secs => $11))",
+        )
+        .bind(b.status.as_str()).bind(b.payment_status.as_str())
+        .bind(b.admin_cancelled_at).bind(b.admin_cancelled_by).bind(&b.admin_cancel_reason)
+        .bind(b.refund_due).bind(b.updated_at)
+        .bind(b.id).bind(b.tenant_id).bind(expected_payment.as_str())
+        .bind(DISPATCH_ATTEMPT_WINDOW_SECS as f64)
+        .execute(&self.pool).await?;
+        Ok(r.rows_affected() == 1)
+    }
+
     async fn fill_late_evidence(
         &self,
         tenant_id: Uuid,
@@ -988,7 +1031,7 @@ impl MarketplaceRepository for PgMarketplaceRepository {
                 "SELECT {BOOKING_COLS} FROM carrier.marketplace_bookings \
                  WHERE status IN ('rejected','cancelled') \
                    AND hold_placed_at IS NOT NULL AND hold_released_at IS NULL \
-                   AND dispute_outcome IS NULL \
+                   AND dispute_outcome IS NULL AND admin_cancelled_at IS NULL \
                  ORDER BY updated_at ASC LIMIT $1"
             ),
         ).bind(limit).fetch_all(&self.pool).await?;

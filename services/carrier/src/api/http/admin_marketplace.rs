@@ -104,6 +104,24 @@ pub async fn admin_resolve_dispute(
     Ok::<_, AppError>((StatusCode::OK, Json(serde_json::json!({ "booking": booking }))))
 }
 
+/// POST /v1/marketplace/bookings/:booking_id/admin-cancel
+///
+/// An operator cancels an accepted booking before pickup. No money is moved:
+/// the booking carries `refund_due`. `shipment_released` false means the
+/// release-hold route is still owed.
+pub async fn admin_cancel_booking(
+    State(state): State<AppState>,
+    claims: AuthClaims,
+    Path(booking_id): Path<Uuid>,
+    Json(input): Json<crate::application::services::AdminCancelBookingInput>,
+) -> impl IntoResponse {
+    claims.require_permission(permissions::CARRIERS_MANAGE)?;
+    let done = state.marketplace_svc
+        .admin_cancel_booking(booking_id, claims.tenant_id, claims.user_id, input)
+        .await?;
+    Ok::<_, AppError>((StatusCode::OK, Json(done)))
+}
+
 /// POST /v1/marketplace/bookings/:booking_id/release-hold
 ///
 /// An operator releases a terminal (cancelled / rejected) booking's shipment
@@ -501,5 +519,63 @@ mod tests {
             .body(Body::from(r#"{"reason":"x"}"#)).unwrap();
         let (s, _) = call(f.app, req).await;
         assert_eq!(s, StatusCode::FORBIDDEN);
+    }
+
+    // ── Operator cancel ───────────────────────────────────────────────────
+
+    fn accepted_in(tenant: Uuid) -> crate::domain::entities::MarketplaceBooking {
+        let mut b = booking_in(tenant, false);
+        b.status = crate::domain::entities::BookingStatus::Accepted;
+        b.hold_placed_at = Some(Utc::now());
+        b
+    }
+
+    fn post_cancel(booking_id: Uuid, body: &str) -> Request<Body> {
+        Request::builder().method(Method::POST)
+            .uri(format!("/v1/marketplace/bookings/{booking_id}/admin-cancel"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string())).unwrap()
+    }
+
+    #[tokio::test]
+    async fn admin_cancel_requires_carriers_manage() {
+        let tenant = Uuid::new_v4();
+        let f = fixture(tenant, &[permissions::CARRIERS_READ, permissions::CARRIERS_MANAGE_OWN]);
+        let b = accepted_in(tenant);
+        f.market.bookings.lock().unwrap().push(b.clone());
+        let (s, _) = call(f.app, post_cancel(b.id, r#"{"reason":"x"}"#)).await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+        assert_eq!(f.market.bookings.lock().unwrap()[0].status, crate::domain::entities::BookingStatus::Accepted);
+    }
+
+    #[tokio::test]
+    async fn admin_cancel_for_another_tenant_is_not_found() {
+        let f = fixture(Uuid::new_v4(), &[permissions::CARRIERS_MANAGE]);
+        let foreign = accepted_in(Uuid::new_v4());
+        f.market.bookings.lock().unwrap().push(foreign.clone());
+        let (s1, b1) = call(f.app.clone(), post_cancel(foreign.id, r#"{"reason":"x"}"#)).await;
+        let (s2, b2) = call(f.app, post_cancel(Uuid::new_v4(), r#"{"reason":"x"}"#)).await;
+        assert_eq!((s1, s2), (StatusCode::NOT_FOUND, StatusCode::NOT_FOUND));
+        assert_eq!(b1["error"]["code"], b2["error"]["code"]);
+    }
+
+    #[tokio::test]
+    async fn an_admin_cancels_an_accepted_booking_over_http() {
+        let tenant = Uuid::new_v4();
+        let f = fixture(tenant, &[permissions::CARRIERS_MANAGE]);
+        let b = accepted_in(tenant);
+        f.market.bookings.lock().unwrap().push(b.clone());
+
+        let (s, body) = call(f.app.clone(), post_cancel(b.id, r#"{"reason":"no truck"}"#)).await;
+
+        assert_eq!(s, StatusCode::OK, "{body}");
+        assert_eq!(body["booking"]["status"], "cancelled");
+        assert_eq!(body["booking"]["admin_cancel_reason"], "no truck");
+        assert_eq!(body["booking"]["refund_due"], false);
+        assert_eq!(body["shipment_released"], true);
+        assert!(body["booking"].get("admin_cancelled_by").is_none());
+
+        let (again, _) = call(f.app, post_cancel(b.id, r#"{"reason":"no truck"}"#)).await;
+        assert_eq!(again, StatusCode::CONFLICT);
     }
 }

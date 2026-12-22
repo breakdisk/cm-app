@@ -135,6 +135,9 @@ pub trait MarketplaceRepository: Send + Sync {
     /// keeps retrying.
     async fn list_bookings_awaiting_dispatch(&self, limit: i64) -> anyhow::Result<Vec<MarketplaceBooking>>;
     /// Rejected/cancelled bookings whose dispatch hold was placed and never released.
+    /// Operator cancels are excluded: their release is retried by hand, because
+    /// the sweeper's held-only release would record one that did not happen on a
+    /// dispatched shipment.
     async fn list_bookings_awaiting_hold_release(&self, limit: i64) -> anyhow::Result<Vec<MarketplaceBooking>>;
     /// Narrow write: stamp `hold_released_at` only if still NULL. Never touches
     /// other columns, so it cannot clobber a concurrent compare-and-set write.
@@ -188,6 +191,20 @@ pub trait MarketplaceRepository: Send + Sync {
         pop_id: Option<Uuid>,
         pod_id: Option<Uuid>,
         delivered_at: Option<DateTime<Utc>>,
+    ) -> anyhow::Result<bool>;
+    /// Taken before every assign call to dispatch. Stamps the attempt and
+    /// returns true only while the booking is still accepted, on `driver_id`
+    /// and not dispatched. Does not touch `updated_at`.
+    async fn claim_dispatch_attempt(&self, tenant_id: Uuid, booking_id: Uuid, driver_id: Uuid) -> anyhow::Result<bool>;
+    /// Narrow compare-and-set `accepted -> cancelled` by an operator: writes
+    /// only `status`, `payment_status`, the admin-cancel columns, `refund_due`
+    /// and `updated_at`, and only while the row is still accepted, not picked
+    /// up, at `expected_payment`, with no assign attempted inside
+    /// `DISPATCH_ATTEMPT_WINDOW_SECS`. Returns whether a row was updated.
+    async fn transition_admin_cancel(
+        &self,
+        b: &MarketplaceBooking,
+        expected_payment: BookingPaymentStatus,
     ) -> anyhow::Result<bool>;
     async fn find_booking_by_id(&self, id: Uuid) -> anyhow::Result<Option<MarketplaceBooking>>;
     async fn list_bookings_by_carrier(
