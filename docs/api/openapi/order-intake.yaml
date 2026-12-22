@@ -507,6 +507,11 @@ components:
 
     ShipmentStatus:
       type: string
+      description: |
+        While a neighborhood store has the parcel, `out_for_delivery` follows the
+        store's scan-out to a rider, a failed attempt with attempts left is
+        `delivery_attempted`, the last one is `failed`, and the hub's scan of the
+        returned parcel is `returned`.
       enum:
         - pending
         - confirmed
