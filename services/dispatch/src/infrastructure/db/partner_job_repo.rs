@@ -129,6 +129,9 @@ pub struct JobListRow {
     pub attempt_no: i32,
     pub max_attempts: i16,
     pub rider_user_id: Option<Uuid>,
+    /// First name and last initial.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rider_name: Option<String>,
     pub version: i64,
     pub created_at: DateTime<Utc>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -721,6 +724,8 @@ impl PgPartnerJobRepository {
         let rows = sqlx::query_as::<_, JobListRow>(&format!(
             "SELECT j.id AS job_id, j.shipment_id, j.awb, j.status, j.attempt_no, j.max_attempts,
                     j.rider_user_id, j.version, j.created_at,
+                    NULLIF(concat_ws(' ', NULLIF(btrim(d.first_name), ''),
+                                     NULLIF(left(btrim(d.last_name), 1), '') || '.'), '') AS rider_name,
                     CASE WHEN $4 AND j.status IN {HELD} THEN q.customer_name END AS recipient_name,
                     CASE WHEN $4 AND j.status IN {HELD}
                          THEN concat_ws(', ', NULLIF(q.dest_address_line1, ''), NULLIF(q.dest_city, ''))
@@ -728,6 +733,8 @@ impl PgPartnerJobRepository {
                FROM dispatch.partner_delivery_jobs j
                LEFT JOIN dispatch.dispatch_queue q
                       ON q.shipment_id = j.shipment_id AND q.tenant_id = j.tenant_id
+               LEFT JOIN driver_ops.drivers d
+                      ON d.user_id = j.rider_user_id AND d.tenant_id = j.tenant_id
               WHERE j.tenant_id = $1 AND j.carrier_id = $2 AND ($3::text IS NULL OR j.status = $3)
               ORDER BY j.created_at DESC, j.id
               LIMIT $5 OFFSET $6"

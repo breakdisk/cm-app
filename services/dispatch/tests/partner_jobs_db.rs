@@ -1036,3 +1036,87 @@ async fn releasing_a_reservation_frees_the_shipment_as_it_was() {
     assert_eq!(e.job(shelved).await.0, "at_store");
     e.done().await;
 }
+
+#[tokio::test]
+async fn the_job_list_names_the_rider_without_their_full_name_or_phone() {
+    let Some(e) = Env::new(10).await else { return };
+    let (_, job) = e.shelved(1).await;
+    let (_, shelf) = e.shelved(2).await;
+    let rider = e.rider(e.store).await;
+    sqlx::query("UPDATE driver_ops.drivers SET first_name = 'Ana', last_name = 'Reyes', phone = '+639170000001' WHERE user_id = $1")
+        .bind(rider).execute(&e.pool).await.expect("name");
+    assert!(matches!(e.batch(rider, &[job]).await, BatchOutcome::Assigned { .. }));
+
+    let claims = Claims::new(
+        Uuid::new_v4(), e.tenant, "t".into(), "business".into(), "a@b.c".into(),
+        vec!["store_clerk".into()], vec![permissions::TOTES_READ.into()], 3600,
+    )
+    .with_partner(Some(e.store));
+    let token = JwtService::new(SECRET, 3600, 86400).issue_access_token(claims).expect("jwt");
+    let app = router(e.state());
+    let list = || async {
+        let req = Request::builder()
+            .uri("/v1/partner-delivery/jobs")
+            .header("authorization", format!("Bearer {token}"))
+            .body(Body::empty())
+            .expect("request");
+        let res = app.clone().oneshot(req).await.expect("response");
+        assert_eq!(res.status().as_u16(), 200);
+        let bytes = axum::body::to_bytes(res.into_body(), 1 << 20).await.expect("body");
+        serde_json::from_slice::<serde_json::Value>(&bytes).expect("json")
+    };
+    let row = |body: &serde_json::Value, id: Uuid| {
+        body["data"].as_array().expect("data").iter()
+            .find(|r| r["job_id"] == serde_json::json!(id)).expect("row").clone()
+    };
+
+    let body = list().await;
+    assert_eq!(row(&body, job)["rider_name"], "Ana R.", "{body}");
+    assert!(row(&body, shelf).get("rider_name").is_none(), "{body}");
+    assert!(!body.to_string().contains("Reyes") && !body.to_string().contains("+639170000001"), "{body}");
+
+    sqlx::query("UPDATE driver_ops.drivers SET last_name = '' WHERE user_id = $1")
+        .bind(rider).execute(&e.pool).await.expect("name");
+    assert_eq!(row(&list().await, job)["rider_name"], "Ana");
+
+    // A driver row of another tenant never names this tenant's rider.
+    sqlx::query("UPDATE driver_ops.drivers SET tenant_id = $2 WHERE user_id = $1")
+        .bind(rider).bind(Uuid::new_v4()).execute(&e.pool).await.expect("move");
+    assert!(row(&list().await, job).get("rider_name").is_none());
+    e.done().await;
+}
+
+#[tokio::test]
+async fn a_failed_attempt_is_dated_by_the_server_never_by_the_phone() {
+    let Some(e) = Env::new(10).await else { return };
+    let phone = "2020-01-01T00:00:00Z";
+    for (north, failed_at) in [(1, Some("2026-03-04T05:06:07Z")), (2, None)] {
+        let (shipment, job) = e.shelved(north).await;
+        let rider = e.rider(e.store).await;
+        e.batch(rider, &[job]).await;
+        let task = e.task_of(job).await;
+        e.scan(job, shipment, "with_rider", Some(rider), 2).await;
+        let before = Utc::now();
+        e.outcome(
+            DELIVERY_FAILED,
+            task,
+            rider,
+            serde_json::json!({ "reason": "not home", "device_timestamp": phone, "failed_at": failed_at }),
+        )
+        .await;
+        let at: chrono::DateTime<Utc> = sqlx::query_scalar(
+            "SELECT (payload->'data'->>'occurred_at')::timestamptz FROM dispatch.outbox
+              WHERE payload->'data'->>'job_id' = $1 AND payload->'data'->>'status' = 'failed'",
+        )
+        .bind(job.to_string())
+        .fetch_one(&e.pool)
+        .await
+        .expect("failed event");
+        match failed_at {
+            Some(t) => assert_eq!(at, t.parse::<chrono::DateTime<Utc>>().expect("time")),
+            // The envelope time, set as the event is built.
+            None => assert!(at >= before - chrono::Duration::seconds(1) && at <= Utc::now(), "{at}"),
+        }
+    }
+    e.done().await;
+}

@@ -61,8 +61,6 @@ struct OutcomeData {
     #[serde(default, alias = "gps_lng")]
     lng: Option<f64>,
     #[serde(default)]
-    device_timestamp: Option<DateTime<Utc>>,
-    #[serde(default)]
     failed_at: Option<DateTime<Utc>>,
 }
 
@@ -77,7 +75,8 @@ pub async fn handle_delivery_outcome(
     let failure = (topic != DELIVERY_COMPLETED).then(|| FailedAttempt {
         reason: d.reason,
         gps: d.lat.zip(d.lng),
-        at: d.device_timestamp.or(d.failed_at).unwrap_or(e.time),
+        // Server time only: it sets the pay period of a fee, so not the phone's clock.
+        at: d.failed_at.unwrap_or(e.time),
     });
     jobs.apply_outcome(&DeliveryOutcome { tenant_id: e.tenant_id, task_id, driver_id, failure }).await?;
     Ok(())

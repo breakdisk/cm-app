@@ -512,6 +512,9 @@ components:
         attempt_no: { type: integer }
         max_attempts: { type: integer }
         rider_user_id: { type: string, format: uuid, nullable: true }
+        rider_name:
+          type: string
+          description: First name and last initial, such as "Ana R."; omitted without a rider
         version: { type: integer }
         created_at: { type: string, format: date-time }
         recipient_name: { type: string }
