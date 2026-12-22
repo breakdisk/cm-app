@@ -228,10 +228,12 @@ async fn a_failed_order_round_trips_through_refund_pending_and_refunded() {
     // 1. A courier raised an exception: a flag, nothing else.
     let mut order = repo.find_by_id(tenant, order_id).await.unwrap().unwrap();
     assert!(order.exception_open_at.is_none());
-    order.exception_raised();
+    let exception_id = Uuid::new_v4();
+    order.exception_raised(exception_id);
     repo.save(&order).await.expect("save flagged order");
     let loaded = repo.find_by_id(tenant, order_id).await.unwrap().unwrap();
     assert!(loaded.exception_open_at.is_some());
+    assert_eq!(loaded.exception_open_id, Some(exception_id));
     assert_eq!(loaded.status, OrderStatus::Collecting);
     assert_eq!(loaded.payment_status, PaymentStatus::Captured);
 
@@ -243,6 +245,7 @@ async fn a_failed_order_round_trips_through_refund_pending_and_refunded() {
     assert_eq!(loaded.status, OrderStatus::Failed);
     assert_eq!(loaded.failure_reason.as_deref(), Some("customer_unreachable"));
     assert!(loaded.exception_open_at.is_none(), "clearing the flag must persist");
+    assert_eq!(loaded.exception_open_id, None);
 
     // The refund was never requested, so the sweep's query must find it.
     let owed = repo.find_refund_outstanding().await.expect("query");
