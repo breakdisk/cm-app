@@ -260,10 +260,18 @@ struct MockDispatchQueueRepo {
     /// Test hook: when set, the next marketplace claim LOSES to a concurrent
     /// winner that has fully finished (row dispatched, assignment saved).
     race_winner: Arc<Mutex<Option<(MockAssignmentRepo, DriverAssignment)>>>,
+    /// Scripted answer of the ended-booking release.
+    ended: Arc<Mutex<Option<logisticos_dispatch::infrastructure::db::EndedRelease>>>,
 }
 
 #[async_trait]
 impl DispatchQueueRepository for MockDispatchQueueRepo {
+    async fn release_ended_marketplace_booking(
+        &self, _t: Uuid, _s: Uuid, _b: Uuid,
+    ) -> anyhow::Result<logisticos_dispatch::infrastructure::db::EndedRelease> {
+        Ok(self.ended.lock().unwrap().unwrap_or(logisticos_dispatch::infrastructure::db::EndedRelease::NothingHeld))
+    }
+
     async fn dropped_drivers(&self, shipment_id: Uuid) -> anyhow::Result<Vec<Uuid>> {
         Ok(self.dropped.lock().unwrap().get(&shipment_id).cloned().unwrap_or_default())
     }
@@ -1871,6 +1879,7 @@ mod marketplace_assign {
             booking_id,
             carrier_id: Some(carrier_id),
             driver_id: Some(driver_id),
+            include_dispatched: false,
         };
         Fixture { svc, queue, assignments, avail, brokers, req }
     }
@@ -2170,6 +2179,34 @@ mod marketplace_assign {
         b.body(Body::from(serde_json::json!({
             "tenant_id": f.req.tenant_id, "shipment_id": f.req.shipment_id, "booking_id": f.req.booking_id,
         }).to_string())).unwrap()
+    }
+
+    #[tokio::test]
+    async fn ended_release_route_maps_driver_active_to_409_and_the_rest_to_200() {
+        use logisticos_dispatch::infrastructure::db::EndedRelease;
+        let f = fixture();
+        let app = marketplace_app(&f, "s3cret", false);
+        let req = |f: &Fixture| Request::builder()
+            .method(Method::POST)
+            .uri("/v1/internal/marketplace/holds/release")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(logisticos_auth::internal::HEADER, "s3cret")
+            .body(Body::from(serde_json::json!({
+                "tenant_id": f.req.tenant_id, "shipment_id": f.req.shipment_id,
+                "booking_id": f.req.booking_id, "include_dispatched": true,
+            }).to_string())).unwrap();
+        for (outcome, status, body) in [
+            (EndedRelease::DriverActive, StatusCode::CONFLICT, "DRIVER_ACTIVE"),
+            (EndedRelease::Released, StatusCode::OK, r#""released":true"#),
+            (EndedRelease::NothingHeld, StatusCode::OK, r#""released":false"#),
+        ] {
+            *f.queue.ended.lock().unwrap() = Some(outcome);
+            let resp = send(app.clone(), req(&f)).await;
+            assert_eq!(resp.status(), status, "{outcome:?}");
+            let bytes = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
+            let text = String::from_utf8_lossy(&bytes);
+            assert!(text.contains(body), "{outcome:?}: {text}");
+        }
     }
 
     #[tokio::test]

@@ -66,4 +66,8 @@ pub struct MarketplaceDispatchRequest {
     pub carrier_id: Option<Uuid>,
     #[serde(default)]
     pub driver_id: Option<Uuid>,
+    /// `holds/release` only: the booking is over, so also free a `dispatched`
+    /// row whose assignment has ended.
+    #[serde(default)]
+    pub include_dispatched: bool,
 }

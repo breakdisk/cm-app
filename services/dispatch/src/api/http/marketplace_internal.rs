@@ -19,7 +19,7 @@ use crate::{
         commands::MarketplaceDispatchRequest,
         services::{MarketplaceAssignError, MarketplaceRefusal},
     },
-    infrastructure::db::HoldOutcome,
+    infrastructure::db::{EndedRelease, HoldOutcome},
 };
 
 fn coded(status: StatusCode, code: &str, message: &str) -> Response {
@@ -62,12 +62,31 @@ pub async fn place_hold(
 pub async fn release_hold(
     State(state): State<Arc<AppState>>,
     Json(req): Json<MarketplaceDispatchRequest>,
-) -> Result<Json<serde_json::Value>, AppError> {
-    let released = state.queue_repo
-        .release_marketplace_hold(req.tenant_id, req.shipment_id, req.booking_id)
-        .await
-        .map_err(AppError::Internal)?;
-    Ok(Json(json!({ "data": { "released": released } })))
+) -> Result<Response, AppError> {
+    let released = if req.include_dispatched {
+        let outcome = state.queue_repo
+            .release_ended_marketplace_booking(req.tenant_id, req.shipment_id, req.booking_id)
+            .await
+            .map_err(AppError::Internal)?;
+        match outcome {
+            EndedRelease::Released => true,
+            // Not an error, so a retry after a lost response succeeds.
+            EndedRelease::NothingHeld => false,
+            EndedRelease::DriverActive => {
+                return Ok(coded(
+                    StatusCode::CONFLICT,
+                    "DRIVER_ACTIVE",
+                    "The driver is still assigned to this shipment",
+                ));
+            }
+        }
+    } else {
+        state.queue_repo
+            .release_marketplace_hold(req.tenant_id, req.shipment_id, req.booking_id)
+            .await
+            .map_err(AppError::Internal)?
+    };
+    Ok(Json(json!({ "data": { "released": released } })).into_response())
 }
 
 fn require_driver_and_carrier(req: &MarketplaceDispatchRequest) -> Result<(), AppError> {

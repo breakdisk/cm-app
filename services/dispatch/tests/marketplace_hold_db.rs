@@ -11,7 +11,7 @@ use sqlx::{ConnectOptions, PgPool};
 use uuid::Uuid;
 
 use logisticos_dispatch::infrastructure::db::{
-    ClaimOutcome, DispatchQueueRepository, DispatchQueueRow, HoldOutcome, PgDispatchQueueRepository,
+    ClaimOutcome, DispatchQueueRepository, DispatchQueueRow, EndedRelease, HoldOutcome, PgDispatchQueueRepository,
     PgTaskOfferRepository,
 };
 
@@ -407,8 +407,90 @@ db_test!(drop_requeue_leaves_a_marketplace_row_alone, |pool, repo| {
     let (t, s, b) = booked(&repo).await;
     let (driver, route) = (Uuid::new_v4(), Uuid::new_v4());
     let _ = &pool;
-    repo.requeue_after_drop(t, driver, route, &[s], chrono::Utc::now()).await.unwrap();
+    let other = Uuid::new_v4();
+    repo.upsert(&row(t, other)).await.unwrap();
+    repo.mark_dispatched(other).await.unwrap();
+
+    let requeued = repo.requeue_after_drop(t, driver, route, &[s, other], chrono::Utc::now()).await.unwrap();
+    // The caller logs "back in the queue" and rebroadcasts whatever is returned.
+    assert_eq!(requeued, vec![other]);
     assert_eq!(state(&repo, s).await, ("dispatched".into(), Some(b)));
+    assert_eq!(state(&repo, other).await.0, "pending");
+});
+
+/// A booked row with a driver assignment in `assignment_status`.
+/// Returns (tenant, shipment, booking, assignment).
+async fn booked_with_assignment(
+    pool: &PgPool,
+    repo: &PgDispatchQueueRepository,
+    assignment_status: &str,
+) -> (Uuid, Uuid, Uuid, Uuid) {
+    let (t, s) = queued(repo).await;
+    let (b, asg, driver, route) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+    repo.place_marketplace_hold(t, s, b).await.unwrap();
+    assert!(repo.claim_held_for_marketplace(t, s, b, asg).await.unwrap());
+    sqlx::query("INSERT INTO dispatch.routes (id, tenant_id, driver_id, vehicle_id) VALUES ($1, $2, $3, $4)")
+        .bind(route).bind(t).bind(driver).bind(Uuid::new_v4())
+        .execute(pool).await.unwrap();
+    sqlx::query(
+        "INSERT INTO dispatch.driver_assignments (id, tenant_id, driver_id, route_id, status)
+         VALUES ($1, $2, $3, $4, $5)",
+    )
+    .bind(asg).bind(t).bind(driver).bind(route).bind(assignment_status)
+    .execute(pool).await.unwrap();
+    (t, s, b, asg)
+}
+
+/// (status, booking id, assignment id, dispatched_at is set)
+async fn full_state(pool: &PgPool, s: Uuid) -> (String, Option<Uuid>, Option<Uuid>, bool) {
+    sqlx::query_as(
+        "SELECT status, marketplace_booking_id, marketplace_assignment_id, dispatched_at IS NOT NULL
+           FROM dispatch.dispatch_queue WHERE shipment_id = $1",
+    )
+    .bind(s)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+db_test!(ended_release_frees_a_dispatched_row_whose_assignment_ended, |pool, repo| {
+    for ended in ["cancelled", "rejected"] {
+        let (t, s, b, _asg) = booked_with_assignment(&pool, &repo, ended).await;
+        assert_eq!(repo.release_ended_marketplace_booking(t, s, b).await.unwrap(), EndedRelease::Released, "{ended}");
+        assert_eq!(full_state(&pool, s).await, ("pending".into(), None, None, false));
+        assert!(repo.claim_for_dispatch(s).await.unwrap());
+    }
+});
+
+db_test!(ended_release_refuses_while_the_driver_is_active, |pool, repo| {
+    for active in ["pending", "accepted"] {
+        let (t, s, b, asg) = booked_with_assignment(&pool, &repo, active).await;
+        assert_eq!(repo.release_ended_marketplace_booking(t, s, b).await.unwrap(), EndedRelease::DriverActive, "{active}");
+        assert_eq!(full_state(&pool, s).await, ("dispatched".into(), Some(b), Some(asg), true));
+    }
+});
+
+db_test!(ended_release_frees_a_held_row, |pool, repo| {
+    let (t, s) = queued(&repo).await;
+    let b = Uuid::new_v4();
+    repo.place_marketplace_hold(t, s, b).await.unwrap();
+    assert_eq!(repo.release_ended_marketplace_booking(t, s, b).await.unwrap(), EndedRelease::Released);
+    assert_eq!(full_state(&pool, s).await, ("pending".into(), None, None, false));
+    // A retry after a lost response finds nothing left to do.
+    assert_eq!(repo.release_ended_marketplace_booking(t, s, b).await.unwrap(), EndedRelease::NothingHeld);
+});
+
+db_test!(ended_release_ignores_another_booking_or_tenant, |pool, repo| {
+    let (t, s, b, asg) = booked_with_assignment(&pool, &repo, "cancelled").await;
+    assert_eq!(repo.release_ended_marketplace_booking(t, s, Uuid::new_v4()).await.unwrap(), EndedRelease::NothingHeld);
+    assert_eq!(repo.release_ended_marketplace_booking(Uuid::new_v4(), s, b).await.unwrap(), EndedRelease::NothingHeld);
+    assert_eq!(full_state(&pool, s).await, ("dispatched".into(), Some(b), Some(asg), true));
+});
+
+db_test!(plain_release_never_frees_a_dispatched_row, |pool, repo| {
+    let (t, s, b, asg) = booked_with_assignment(&pool, &repo, "cancelled").await;
+    assert!(!repo.release_marketplace_hold(t, s, b).await.unwrap());
+    assert_eq!(full_state(&pool, s).await, ("dispatched".into(), Some(b), Some(asg), true));
 });
 
 db_test!(claim_for_dispatch_refuses_a_marketplace_row, |pool, repo| {
