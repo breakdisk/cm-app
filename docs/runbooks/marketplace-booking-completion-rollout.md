@@ -18,7 +18,11 @@ document: use the production compose app and your secret store.
 2. `SERVICES__DISPATCH_URL` on carrier (the compose file defaults it to the in-network dispatch
    service on port 8005). Confirm it is present in the deployed environment. Empty means booking
    creation fails closed with 503.
-3. `MARKETPLACE__DISPUTE_WINDOW_HOURS` (optional): default 48, valid 1..=720. An out-of-range value
+3. `SERVICES__ORDER_INTAKE_URL` on carrier (the compose file and Helm values point it at the
+   in-network order-intake service). Booking checks who owns the shipment first; if order-intake
+   cannot be reached, creation fails closed with 503. The built-in default is localhost, so a
+   container without the variable refuses every booking.
+4. `MARKETPLACE__DISPUTE_WINDOW_HOURS` (optional): default 48, valid 1..=720. An out-of-range value
    falls back to 48 with a warning. The engagement email copy says "48 hours" literally, so
    changing this value also needs a copy change in `services/engagement` (event_consumer.rs).
 

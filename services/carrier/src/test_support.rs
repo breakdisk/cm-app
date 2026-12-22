@@ -10,7 +10,7 @@ use logisticos_events::producer::KafkaProducer;
 use logisticos_types::TenantId;
 use uuid::Uuid;
 
-use crate::application::services::{CarrierService, MarketplaceService};
+use crate::application::services::{CarrierService, MarketplaceService, ShipmentDirectory, ShipmentOwner};
 use crate::domain::entities::{
     BookingStatus, Carrier, CarrierId, MarketplaceBooking, SlaRecord, VehicleListing, ZoneSlaRow,
 };
@@ -123,6 +123,45 @@ impl crate::application::services::MarketplaceDispatch for FakeDispatch {
     }
 }
 
+tokio::task_local! {
+    /// `(tenant, user)` of the booking being placed, for `OwnedByBooker`.
+    pub static BOOKER: (Uuid, Uuid);
+}
+
+#[derive(Default, Clone, Copy)]
+pub enum DirectoryAnswer {
+    /// The shipment belongs to whoever is booking it (`BOOKER`); outside a
+    /// `BOOKER` scope there is no such shipment.
+    #[default]
+    OwnedByBooker,
+    Owned(ShipmentOwner),
+    Missing,
+    Down,
+}
+
+#[derive(Default)]
+pub struct FakeDirectory(pub Mutex<DirectoryAnswer>);
+
+impl FakeDirectory {
+    pub fn answering(a: DirectoryAnswer) -> Arc<Self> {
+        Arc::new(Self(Mutex::new(a)))
+    }
+}
+
+#[async_trait]
+impl ShipmentDirectory for FakeDirectory {
+    async fn owner(&self, _shipment_id: Uuid) -> anyhow::Result<Option<ShipmentOwner>> {
+        match *self.0.lock().unwrap() {
+            DirectoryAnswer::OwnedByBooker => Ok(BOOKER
+                .try_with(|&(tenant_id, merchant_id)| ShipmentOwner { tenant_id, merchant_id })
+                .ok()),
+            DirectoryAnswer::Owned(o) => Ok(Some(o)),
+            DirectoryAnswer::Missing => Ok(None),
+            DirectoryAnswer::Down => anyhow::bail!("order-intake down"),
+        }
+    }
+}
+
 pub struct NoSla;
 
 #[async_trait]
@@ -155,7 +194,9 @@ impl MarketplaceRepository for Market {
         self.listings.lock().unwrap().push(l.clone());
         Ok(())
     }
-    async fn find_listing_by_id(&self, _id: Uuid) -> anyhow::Result<Option<VehicleListing>> { Ok(None) }
+    async fn find_listing_by_id(&self, id: Uuid) -> anyhow::Result<Option<VehicleListing>> {
+        Ok(self.listings.lock().unwrap().iter().find(|l| l.id == id).cloned())
+    }
     async fn list_listings_by_carrier(&self, _c: Uuid, _l: i64, _o: i64) -> anyhow::Result<Vec<VehicleListing>> { Ok(vec![]) }
     async fn list_listings_by_tenant(&self, t: Uuid, l: i64, o: i64) -> anyhow::Result<Vec<VehicleListing>> {
         let all = self.listings.lock().unwrap().iter().filter(|x| x.tenant_id == t).cloned().collect();
@@ -382,7 +423,11 @@ pub fn app_state(
             Arc::new(CarrierPublisher::new(kafka.clone())),
             Arc::new(ExternalCarrierClient::new(None)),
         )),
-        marketplace_svc:  Arc::new(MarketplaceService::new(market, kafka).with_dispatch(Arc::new(FakeDispatch::default()))),
+        marketplace_svc:  Arc::new(
+            MarketplaceService::new(market, kafka)
+                .with_dispatch(Arc::new(FakeDispatch::default()))
+                .with_shipments(Arc::new(FakeDirectory::default())),
+        ),
         jwt:              Arc::new(JwtService::new(secret, 300, 600)),
         adapter_registry: Arc::new(adapters),
         storage:          None,

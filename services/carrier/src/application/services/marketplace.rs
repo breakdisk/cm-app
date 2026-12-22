@@ -57,6 +57,22 @@ pub trait MarketplaceDispatch: Send + Sync {
     async fn assign_driver(&self, tenant_id: Uuid, shipment_id: Uuid, booking_id: Uuid, carrier_id: Uuid, driver_id: Uuid) -> Result<AssignedDispatch, DispatchCallError>;
 }
 
+/// Who a shipment belongs to, as order-intake records it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub struct ShipmentOwner {
+    pub tenant_id:   Uuid,
+    /// The id of the user who created the shipment.
+    pub merchant_id: Uuid,
+}
+
+/// Order-intake owns shipments; the carrier asks it whose one is before
+/// booking it, because booking takes the shipment out of platform dispatch.
+#[async_trait::async_trait]
+pub trait ShipmentDirectory: Send + Sync {
+    /// `None` when there is no such shipment. `Err` when that cannot be known.
+    async fn owner(&self, shipment_id: Uuid) -> anyhow::Result<Option<ShipmentOwner>>;
+}
+
 /// A hold opened at `services/payments`, and where to send the merchant to
 /// complete it.
 #[derive(Debug, Clone)]
@@ -257,6 +273,12 @@ pub enum BookingError {
     HoldRefused(String),
     #[error("The dispatch service is unavailable, so this shipment cannot be booked right now. Try again shortly.")]
     DispatchUnavailable,
+    /// Missing, another tenant's or another merchant's: one answer for all
+    /// three, so shipment ids cannot be probed.
+    #[error("shipment {0} not found")]
+    ShipmentNotFound(Uuid),
+    #[error("The shipment service is unavailable, so this shipment cannot be booked right now. Try again shortly.")]
+    DirectoryUnavailable,
     #[error(transparent)]
     Other(#[from] anyhow::Error),
 }
@@ -269,7 +291,10 @@ impl From<BookingError> for AppError {
             BookingError::TooHeavy { .. } | BookingError::OnlineUnavailable =>
                 AppError::BusinessRule(e.to_string()),
             BookingError::HoldRefused(code) => AppError::Conflict(code),
-            BookingError::DispatchUnavailable => AppError::ServiceUnavailable(e.to_string()),
+            BookingError::DispatchUnavailable | BookingError::DirectoryUnavailable =>
+                AppError::ServiceUnavailable(e.to_string()),
+            BookingError::ShipmentNotFound(id) =>
+                AppError::NotFound { resource: "Shipment", id: id.to_string() },
             BookingError::Other(inner) => AppError::internal(inner),
         }
     }
@@ -403,6 +428,9 @@ pub struct MarketplaceService {
     /// `None` when no dispatch URL is configured. Booking then fails closed:
     /// a booking that cannot hold its shipment could be dispatched twice.
     dispatch: Option<Arc<dyn MarketplaceDispatch>>,
+    /// `None` when no order-intake URL is configured. Booking then fails
+    /// closed: without it a caller could reserve someone else's shipment.
+    shipments: Option<Arc<dyn ShipmentDirectory>>,
     /// Source of the carrier's `contact_email` for event refs.
     carriers: Option<Arc<dyn CarrierRepository>>,
     /// Hours after delivery a merchant may still dispute. Always within the
@@ -421,6 +449,7 @@ impl MarketplaceService {
             currency: "AED".into(),
             payment_return_url_base: String::new(),
             dispatch: None,
+            shipments: None,
             carriers: None,
             dispute_window_hours: crate::config::DEFAULT_DISPUTE_WINDOW_HOURS,
             #[cfg(test)]
@@ -430,6 +459,11 @@ impl MarketplaceService {
 
     pub fn with_dispatch(mut self, d: Arc<dyn MarketplaceDispatch>) -> Self {
         self.dispatch = Some(d);
+        self
+    }
+
+    pub fn with_shipments(mut self, d: Arc<dyn ShipmentDirectory>) -> Self {
+        self.shipments = Some(d);
         self
     }
 
@@ -699,6 +733,9 @@ impl MarketplaceService {
         &self,
         tenant_id: Uuid,
         booked_by_user_id: Uuid,
+        // Whether the caller may act on any shipment in the tenant. Derived
+        // from the token by the handler, never from the request body.
+        shipments_tenant_wide: bool,
         booked_by_email: Option<String>,
         cmd: CreateBookingCommand,
     ) -> Result<PlacedBooking, BookingError> {
@@ -736,6 +773,21 @@ impl MarketplaceService {
             BookingPaymentMethod::Online =>
                 Some(self.payments.as_ref().ok_or(BookingError::OnlineUnavailable)?),
         };
+
+        // The hold takes a shipment out of platform dispatch, so only its
+        // owner (or a tenant-wide operator) may cause one.
+        let shipments = self.shipments.as_ref().ok_or(BookingError::DirectoryUnavailable)?;
+        let owner = shipments.owner(cmd.shipment_id).await.map_err(|e| {
+            tracing::error!(shipment_id = %cmd.shipment_id, err = %format!("{e:#}"),
+                "shipment ownership lookup failed; refusing the booking");
+            BookingError::DirectoryUnavailable
+        })?;
+        let may_book = owner.is_some_and(|o| {
+            o.tenant_id == tenant_id && (shipments_tenant_wide || o.merchant_id == booked_by_user_id)
+        });
+        if !may_book {
+            return Err(BookingError::ShipmentNotFound(cmd.shipment_id));
+        }
 
         let mut booking = MarketplaceBooking::place(
             &listing,
@@ -1994,7 +2046,8 @@ mod booking_tests {
         payments: Option<Arc<FakePayments>>,
         dispatch: Option<Arc<crate::test_support::FakeDispatch>>,
     ) -> MarketplaceService {
-        let mut svc = MarketplaceService::new(repo, noop_kafka());
+        let mut svc = MarketplaceService::new(repo, noop_kafka())
+            .with_shipments(Arc::new(crate::test_support::FakeDirectory::default()));
         if let Some(d) = dispatch { svc = svc.with_dispatch(d); }
         match payments {
             Some(p) => svc.with_payments(p, "AED".into(), "https://example.invalid/return".into()),
@@ -2002,9 +2055,94 @@ mod booking_tests {
         }
     }
 
+    /// Places a booking on a shipment the booker owns, as a merchant.
+    async fn book(
+        svc: &MarketplaceService,
+        tenant: Uuid,
+        user: Uuid,
+        email: Option<String>,
+        cmd: CreateBookingCommand,
+    ) -> Result<PlacedBooking, BookingError> {
+        crate::test_support::BOOKER
+            .scope((tenant, user), svc.create_booking(tenant, user, false, email, cmd))
+            .await
+    }
+
+    // ── Shipment ownership ────────────────────────────────────────────────
+
+    /// Books a shipment the directory answers `answer` for.
+    async fn book_answering(
+        answer: DirectoryAnswer,
+        tenant: Uuid,
+        user: Uuid,
+        tenant_wide: bool,
+    ) -> (Result<PlacedBooking, BookingError>, Arc<FakeRepo>, Arc<FakeDispatch>, MarketplaceService) {
+        let l = listing(tenant);
+        let repo = FakeRepo::with_listing(l.clone());
+        let d = Arc::new(FakeDispatch::default());
+        let svc = service_d(repo.clone(), Some(Arc::new(FakePayments::default())), Some(d.clone()))
+            .with_shipments(FakeDirectory::answering(answer));
+        let r = svc
+            .create_booking(tenant, user, tenant_wide, None, cmd(l.id, BookingPaymentMethod::Online))
+            .await;
+        (r, repo, d, svc)
+    }
+
+    fn assert_nothing_happened(repo: &FakeRepo, d: &FakeDispatch, svc: &MarketplaceService) {
+        assert!(d.holds.lock().unwrap().is_empty(), "no hold");
+        assert!(repo.bookings.lock().unwrap().is_empty(), "no booking row, so no payment");
+        assert!(svc.published.lock().unwrap().is_empty(), "no event");
+    }
+
+    #[tokio::test]
+    async fn a_shipment_the_caller_may_not_book_reads_as_missing_and_is_not_held() {
+        let (tenant, user) = (Uuid::new_v4(), Uuid::new_v4());
+        let owned = |tenant_id, merchant_id| DirectoryAnswer::Owned(ShipmentOwner { tenant_id, merchant_id });
+        for (name, answer, tenant_wide) in [
+            ("another merchant", owned(tenant, Uuid::new_v4()), false),
+            ("another tenant", owned(Uuid::new_v4(), user), false),
+            ("another tenant, operator", owned(Uuid::new_v4(), user), true),
+            ("missing", DirectoryAnswer::Missing, false),
+            ("missing, operator", DirectoryAnswer::Missing, true),
+        ] {
+            let (r, repo, d, svc) = book_answering(answer, tenant, user, tenant_wide).await;
+            assert!(matches!(r, Err(BookingError::ShipmentNotFound(_))), "{name}: {r:?}");
+            assert_nothing_happened(&repo, &d, &svc);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_or_unconfigured_directory_refuses_the_booking() {
+        let tenant = Uuid::new_v4();
+        let (r, repo, d, svc) = book_answering(DirectoryAnswer::Down, tenant, Uuid::new_v4(), true).await;
+        assert!(matches!(r, Err(BookingError::DirectoryUnavailable)), "{r:?}");
+        assert_nothing_happened(&repo, &d, &svc);
+
+        let l = listing(tenant);
+        let repo = FakeRepo::with_listing(l.clone());
+        let d = Arc::new(FakeDispatch::default());
+        let svc = MarketplaceService::new(repo.clone(), noop_kafka()).with_dispatch(d.clone());
+        let r = svc
+            .create_booking(tenant, Uuid::new_v4(), true, None, cmd(l.id, BookingPaymentMethod::Invoice))
+            .await;
+        assert!(matches!(r, Err(BookingError::DirectoryUnavailable)), "{r:?}");
+        assert_nothing_happened(&repo, &d, &svc);
+    }
+
+    #[tokio::test]
+    async fn the_owner_and_a_tenant_wide_operator_may_book() {
+        let (tenant, user) = (Uuid::new_v4(), Uuid::new_v4());
+        for (merchant_id, tenant_wide) in [(user, false), (Uuid::new_v4(), true)] {
+            let answer = DirectoryAnswer::Owned(ShipmentOwner { tenant_id: tenant, merchant_id });
+            let (r, _repo, d, _svc) = book_answering(answer, tenant, user, tenant_wide).await;
+            r.expect("may book");
+            assert_eq!(d.holds.lock().unwrap().len(), 1);
+        }
+    }
+
     // ── Dispatch hold ─────────────────────────────────────────────────────
 
-    use crate::test_support::FakeDispatch;
+    use crate::test_support::{DirectoryAnswer, FakeDirectory, FakeDispatch};
 
     fn published(svc: &MarketplaceService, topic: &str) -> Vec<serde_json::Value> {
         svc.published.lock().unwrap().iter().filter(|(t, _)| t == topic).map(|(_, v)| v.clone()).collect()
@@ -2020,7 +2158,7 @@ mod booking_tests {
         let c = cmd(l.id, BookingPaymentMethod::Invoice);
         let shipment = c.shipment_id;
 
-        let placed = svc.create_booking(tenant, Uuid::new_v4(), Some("m@x.test".into()), c).await.unwrap();
+        let placed = book(&svc, tenant, Uuid::new_v4(), Some("m@x.test".into()), c).await.unwrap();
 
         assert_eq!(d.holds.lock().unwrap().as_slice(), &[(tenant, shipment, placed.booking.id)]);
         let stored = repo.booking(placed.booking.id);
@@ -2038,8 +2176,7 @@ mod booking_tests {
         *d.refuse_hold.lock().unwrap() = Some("ALREADY_DISPATCHED".into());
         let svc = service_d(repo.clone(), Some(Arc::new(FakePayments::default())), Some(d.clone()));
 
-        let err = svc
-            .create_booking(tenant, Uuid::new_v4(), None, cmd(l.id, BookingPaymentMethod::Online))
+        let err = book(&svc, tenant, Uuid::new_v4(), None, cmd(l.id, BookingPaymentMethod::Online))
             .await
             .unwrap_err();
         let app: AppError = err.into();
@@ -2067,8 +2204,7 @@ mod booking_tests {
         d.hold_down.store(true, std::sync::atomic::Ordering::SeqCst);
         let svc = service_d(repo.clone(), None, Some(d));
 
-        let err = svc
-            .create_booking(tenant, Uuid::new_v4(), None, cmd(l.id, BookingPaymentMethod::Invoice))
+        let err = book(&svc, tenant, Uuid::new_v4(), None, cmd(l.id, BookingPaymentMethod::Invoice))
             .await
             .unwrap_err();
         assert!(matches!(AppError::from(err), AppError::ServiceUnavailable(_)));
@@ -2082,8 +2218,7 @@ mod booking_tests {
         let repo = FakeRepo::with_listing(l.clone());
         let svc = service_d(repo.clone(), None, None);
 
-        let err = svc
-            .create_booking(tenant, Uuid::new_v4(), None, cmd(l.id, BookingPaymentMethod::Invoice))
+        let err = book(&svc, tenant, Uuid::new_v4(), None, cmd(l.id, BookingPaymentMethod::Invoice))
             .await
             .unwrap_err();
         assert!(matches!(AppError::from(err), AppError::ServiceUnavailable(_)));
@@ -2095,8 +2230,7 @@ mod booking_tests {
         let l = listing(tenant);
         let repo = FakeRepo::with_listing(l.clone());
         let svc = service_d(repo.clone(), None, Some(d));
-        let placed = svc
-            .create_booking(tenant, Uuid::new_v4(), None, cmd(l.id, BookingPaymentMethod::Invoice))
+        let placed = book(&svc, tenant, Uuid::new_v4(), None, cmd(l.id, BookingPaymentMethod::Invoice))
             .await
             .unwrap();
         (repo, svc, placed.booking, l)
@@ -2135,8 +2269,7 @@ mod booking_tests {
         let repo = FakeRepo::with_listing(l.clone());
         let d = Arc::new(FakeDispatch::default());
         let svc = Arc::new(service_d(repo.clone(), Some(Arc::new(FakePayments::default())), Some(d.clone())));
-        let placed = svc
-            .create_booking(tenant, Uuid::new_v4(), None, cmd(l.id, BookingPaymentMethod::Online))
+        let placed = book(&svc, tenant, Uuid::new_v4(), None, cmd(l.id, BookingPaymentMethod::Online))
             .await
             .unwrap();
         let dyn_repo: Arc<dyn MarketplaceRepository> = repo.clone();
@@ -2179,8 +2312,7 @@ mod booking_tests {
         let l = listing(tenant);
         let repo = FakeRepo::with_listing(l.clone());
         let svc = Arc::new(service(repo.clone(), Some(Arc::new(FakePayments::default()))));
-        let placed = svc
-            .create_booking(tenant, Uuid::new_v4(), None, cmd(l.id, BookingPaymentMethod::Online))
+        let placed = book(&svc, tenant, Uuid::new_v4(), None, cmd(l.id, BookingPaymentMethod::Online))
             .await
             .unwrap();
         assert!(published(&svc, topics::MARKETPLACE_BOOKING_REQUESTED).is_empty(),
@@ -2202,7 +2334,7 @@ mod booking_tests {
         repo.fail_create.store(true, std::sync::atomic::Ordering::SeqCst);
         let d = Arc::new(FakeDispatch::default());
         let svc = service_d(repo.clone(), None, Some(d.clone()));
-        let r = svc.create_booking(tenant, Uuid::new_v4(), None, cmd(l.id, BookingPaymentMethod::Invoice)).await;
+        let r = book(&svc, tenant, Uuid::new_v4(), None, cmd(l.id, BookingPaymentMethod::Invoice)).await;
         assert!(r.is_err());
         assert_eq!(d.holds.lock().unwrap().len(), 1);
         assert_eq!(d.releases.lock().unwrap().len(), 1);
@@ -2216,7 +2348,7 @@ mod booking_tests {
         let d = Arc::new(FakeDispatch::default());
         d.hold_down.store(true, std::sync::atomic::Ordering::SeqCst);
         let svc = service_d(repo.clone(), None, Some(d.clone()));
-        let err = svc.create_booking(tenant, Uuid::new_v4(), None, cmd(l.id, BookingPaymentMethod::Invoice)).await.unwrap_err();
+        let err = book(&svc, tenant, Uuid::new_v4(), None, cmd(l.id, BookingPaymentMethod::Invoice)).await.unwrap_err();
         assert!(matches!(AppError::from(err), AppError::ServiceUnavailable(_)));
         assert_eq!(d.releases.lock().unwrap().len(), 1);
         assert!(repo.bookings.lock().unwrap().is_empty());
@@ -2231,7 +2363,7 @@ mod booking_tests {
         let d = Arc::new(FakeDispatch::default());
         *d.refuse_hold.lock().unwrap() = Some("ALREADY_BOOKED".into());
         let svc = service_d(repo, None, Some(d));
-        let err = svc.create_booking(tenant, Uuid::new_v4(), None, cmd(l.id, BookingPaymentMethod::Invoice)).await.unwrap_err();
+        let err = book(&svc, tenant, Uuid::new_v4(), None, cmd(l.id, BookingPaymentMethod::Invoice)).await.unwrap_err();
         assert!(matches!(AppError::from(err), AppError::Conflict(c) if c == "ALREADY_BOOKED"));
     }
 
@@ -2252,7 +2384,7 @@ mod booking_tests {
         let repo = FakeRepo::with_listing(l.clone());
         let user = Uuid::new_v4();
         let svc = Arc::new(service(repo.clone(), Some(Arc::new(FakePayments::default()))));
-        let placed = svc.create_booking(tenant, user, None, cmd(l.id, BookingPaymentMethod::Online)).await.unwrap();
+        let placed = book(&svc, tenant, user, None, cmd(l.id, BookingPaymentMethod::Online)).await.unwrap();
         svc.cancel_booking_by_merchant(placed.booking.id, tenant, user).await.unwrap();
         assert_eq!(published(&svc, topics::MARKETPLACE_BOOKING_CANCELLED).len(), 1);
 
@@ -2301,8 +2433,7 @@ mod booking_tests {
         let repo = FakeRepo::with_listing(l.clone());
         let svc = service(repo.clone(), None);
 
-        let placed = svc
-            .create_booking(tenant, Uuid::new_v4(), None, cmd(l.id, BookingPaymentMethod::Invoice))
+        let placed = book(&svc, tenant, Uuid::new_v4(), None, cmd(l.id, BookingPaymentMethod::Invoice))
             .await
             .expect("invoice booking should succeed with no gateway configured");
 
@@ -2321,8 +2452,7 @@ mod booking_tests {
         let repo = FakeRepo::with_listing(l.clone());
         let svc = service(repo.clone(), Some(Arc::new(FakePayments::default())));
 
-        let placed = svc
-            .create_booking(tenant, Uuid::new_v4(), None, cmd(l.id, BookingPaymentMethod::Online))
+        let placed = book(&svc, tenant, Uuid::new_v4(), None, cmd(l.id, BookingPaymentMethod::Online))
             .await
             .unwrap();
 
@@ -2349,8 +2479,7 @@ mod booking_tests {
         let repo = FakeRepo::with_listing(l.clone());
         let svc = service(repo.clone(), Some(Arc::new(FakePayments::default())));
 
-        let placed = svc
-            .create_booking(tenant, Uuid::new_v4(), None, cmd(l.id, BookingPaymentMethod::Online))
+        let placed = book(&svc, tenant, Uuid::new_v4(), None, cmd(l.id, BookingPaymentMethod::Online))
             .await
             .unwrap();
 
@@ -2364,8 +2493,7 @@ mod booking_tests {
         let tenant = Uuid::new_v4();
         let l = listing(tenant);
         let svc = service(FakeRepo::with_listing(l.clone()), None);
-        let err = svc
-            .create_booking(tenant, Uuid::new_v4(), None, cmd(l.id, BookingPaymentMethod::Online))
+        let err = book(&svc, tenant, Uuid::new_v4(), None, cmd(l.id, BookingPaymentMethod::Online))
             .await
             .expect_err("online must be refused rather than silently downgraded to invoice");
         assert!(matches!(err, BookingError::OnlineUnavailable), "got {err:?}");
@@ -2379,7 +2507,7 @@ mod booking_tests {
         let mut c = cmd(l.id, BookingPaymentMethod::Invoice);
         c.cargo_weight_kg = 9_000.0;
         assert!(matches!(
-            svc.create_booking(tenant, Uuid::new_v4(), None, c).await,
+            book(&svc, tenant, Uuid::new_v4(), None, c).await,
             Err(BookingError::TooHeavy { .. })
         ));
     }
@@ -2390,8 +2518,7 @@ mod booking_tests {
     async fn another_tenants_listing_is_not_bookable_and_reads_as_missing() {
         let l = listing(Uuid::new_v4());
         let svc = service(FakeRepo::with_listing(l.clone()), None);
-        let err = svc
-            .create_booking(Uuid::new_v4(), Uuid::new_v4(), None, cmd(l.id, BookingPaymentMethod::Invoice))
+        let err = book(&svc, Uuid::new_v4(), Uuid::new_v4(), None, cmd(l.id, BookingPaymentMethod::Invoice))
             .await
             .unwrap_err();
         assert!(matches!(err, BookingError::Unavailable(_)), "got {err:?}");
@@ -2406,8 +2533,7 @@ mod booking_tests {
         let l = listing(tenant);
         let repo = FakeRepo::with_listing(l.clone());
         let svc = service(repo.clone(), Some(payments));
-        let placed = svc
-            .create_booking(tenant, Uuid::new_v4(), None, cmd(l.id, BookingPaymentMethod::Online))
+        let placed = book(&svc, tenant, Uuid::new_v4(), None, cmd(l.id, BookingPaymentMethod::Online))
             .await
             .unwrap();
         let mut b = repo.booking(placed.booking.id);
@@ -2426,8 +2552,7 @@ mod booking_tests {
         let pay = Arc::new(FakePayments::default());
         let d = Arc::new(FakeDispatch::default());
         let svc = service_d(repo.clone(), Some(pay.clone()), Some(d.clone()));
-        let placed = svc
-            .create_booking(tenant, Uuid::new_v4(), None, cmd(l.id, BookingPaymentMethod::Online))
+        let placed = book(&svc, tenant, Uuid::new_v4(), None, cmd(l.id, BookingPaymentMethod::Online))
             .await
             .unwrap();
         let mut b = repo.booking(placed.booking.id);
@@ -2803,8 +2928,7 @@ mod booking_tests {
         let l = listing(tenant);
         let repo = FakeRepo::with_listing(l.clone());
         let svc = service(repo.clone(), Some(Arc::new(FakePayments::default())));
-        let placed = svc
-            .create_booking(tenant, Uuid::new_v4(), None, cmd(l.id, BookingPaymentMethod::Online))
+        let placed = book(&svc, tenant, Uuid::new_v4(), None, cmd(l.id, BookingPaymentMethod::Online))
             .await
             .unwrap();
 
@@ -2936,8 +3060,7 @@ mod booking_tests {
         let pay = Arc::new(FakePayments::default());
         let svc = service(repo.clone(), Some(pay.clone()));
         let user = Uuid::new_v4();
-        let placed = svc
-            .create_booking(tenant, user, None, cmd(l.id, BookingPaymentMethod::Online))
+        let placed = book(&svc, tenant, user, None, cmd(l.id, BookingPaymentMethod::Online))
             .await
             .unwrap();
         assert_ne!(repo.booking(placed.booking.id).payment_status, BookingPaymentStatus::Authorized);
@@ -3094,8 +3217,7 @@ mod booking_tests {
         let pay = Arc::new(FakePayments::default());
         let svc = service(repo.clone(), Some(pay.clone()));
         let user = Uuid::new_v4();
-        let placed = svc
-            .create_booking(tenant, user, None, cmd(l.id, BookingPaymentMethod::Online))
+        let placed = book(&svc, tenant, user, None, cmd(l.id, BookingPaymentMethod::Online))
             .await
             .unwrap();
         svc.cancel_booking_by_merchant(placed.booking.id, tenant, user).await.unwrap();
@@ -3210,8 +3332,7 @@ mod booking_tests {
         let repo = FakeRepo::with_listing(l.clone());
         let pay = Arc::new(FakePayments::default());
         let svc = service(repo.clone(), Some(pay.clone()));
-        let placed = svc
-            .create_booking(tenant, Uuid::new_v4(), None, cmd(l.id, BookingPaymentMethod::Online))
+        let placed = book(&svc, tenant, Uuid::new_v4(), None, cmd(l.id, BookingPaymentMethod::Online))
             .await
             .unwrap();
         repo.lose_transitions.store(99, std::sync::atomic::Ordering::SeqCst);
@@ -3256,8 +3377,7 @@ mod booking_tests {
         let repo = FakeRepo::with_listing(l.clone());
         let pay = Arc::new(FakePayments::default());
         let svc = service(repo.clone(), Some(pay.clone()));
-        let placed = svc
-            .create_booking(tenant, Uuid::new_v4(), None, cmd(l.id, BookingPaymentMethod::Online))
+        let placed = book(&svc, tenant, Uuid::new_v4(), None, cmd(l.id, BookingPaymentMethod::Online))
             .await
             .unwrap();
         let dyn_repo: Arc<dyn MarketplaceRepository> = repo.clone();

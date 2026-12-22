@@ -104,6 +104,15 @@ pub async fn run() -> anyhow::Result<()> {
                 crate::infrastructure::dispatch_client::DispatchClient::new(cfg.services.dispatch_url.clone()),
             ));
         }
+        if cfg.services.order_intake_url.is_empty() {
+            tracing::warn!("SERVICES__ORDER_INTAKE_URL empty — marketplace booking fails closed (503)");
+        } else {
+            m = m.with_shipments(Arc::new(
+                crate::infrastructure::order_intake_client::OrderIntakeClient::new(
+                    cfg.services.order_intake_url.clone(),
+                ),
+            ));
+        }
         m
     };
     let marketplace_svc = Arc::new(if cfg.services.payments_url.is_empty() {
