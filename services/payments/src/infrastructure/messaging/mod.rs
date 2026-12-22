@@ -16,3 +16,5 @@ pub mod shipment_cancelled_consumer;
 pub use shipment_cancelled_consumer::ShipmentCancelledConsumer;
 pub mod subscription_payment_consumer;
 pub use subscription_payment_consumer::SubscriptionPaymentConsumer;
+#[cfg(test)]
+pub(crate) mod test_support;

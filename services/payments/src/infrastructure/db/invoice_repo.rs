@@ -9,11 +9,57 @@ use logisticos_types::{
 
 use crate::domain::{
     entities::{BillingPeriod, Invoice, InvoiceAdjustment, InvoiceLineItem, InvoiceStatus},
-    repositories::InvoiceRepository,
+    repositories::{AdjustmentWrite, InvoiceRepository},
 };
 
 pub struct PgInvoiceRepository { pool: PgPool }
-impl PgInvoiceRepository { pub fn new(pool: PgPool) -> Self { Self { pool } } }
+impl PgInvoiceRepository {
+    pub fn new(pool: PgPool) -> Self {
+        Self { pool }
+    }
+
+    /// Inserts `inv`, resolving a clash on the id as `on_conflict` says.
+    /// Returns the rows written.
+    async fn insert(&self, inv: &Invoice, on_conflict: &str) -> anyhow::Result<u64> {
+        let status       = status_str(inv.status);
+        let inv_type     = invoice_type_str(inv.invoice_type);
+        let currency     = inv.currency.to_string();
+        let line_items   = serde_json::to_value(&inv.line_items)?;
+        let adjustments  = serde_json::to_value(&inv.adjustments)?;
+        let inv_num      = inv.invoice_number.to_string();
+        let customer_id  = inv.customer_id.as_ref().map(|c| c.inner());
+
+        let res = sqlx::query(&format!(
+            "INSERT INTO payments.invoices
+                 (id, invoice_number, invoice_type, tenant_id, merchant_id, customer_id,
+                  billing_start, billing_end,
+                  status, line_items, adjustments, currency,
+                  issued_at, due_at, paid_at, created_at, updated_at)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
+             ON CONFLICT (id) {on_conflict}"
+        ))
+        .bind(inv.id.inner())
+        .bind(&inv_num)
+        .bind(inv_type)
+        .bind(inv.tenant_id.inner())
+        .bind(inv.merchant_id.inner())
+        .bind(customer_id)
+        .bind(inv.billing_period.start)
+        .bind(inv.billing_period.end)
+        .bind(status)
+        .bind(line_items)
+        .bind(adjustments)
+        .bind(&currency)
+        .bind(inv.issued_at)
+        .bind(inv.due_at)
+        .bind(inv.paid_at)
+        .bind(inv.created_at)
+        .bind(inv.updated_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected())
+    }
+}
 
 // ── Row type ──────────────────────────────────────────────────────────────────
 
@@ -224,48 +270,74 @@ impl InvoiceRepository for PgInvoiceRepository {
     }
 
     async fn save(&self, inv: &Invoice) -> anyhow::Result<()> {
-        let status       = status_str(inv.status);
-        let inv_type     = invoice_type_str(inv.invoice_type);
-        let currency     = inv.currency.to_string();
-        let line_items   = serde_json::to_value(&inv.line_items)?;
-        let adjustments  = serde_json::to_value(&inv.adjustments)?;
-        let inv_num      = inv.invoice_number.to_string();
-        let customer_id  = inv.customer_id.as_ref().map(|c| c.inner());
-
-        sqlx::query(
-            r#"INSERT INTO payments.invoices
-                   (id, invoice_number, invoice_type, tenant_id, merchant_id, customer_id,
-                    billing_start, billing_end,
-                    status, line_items, adjustments, currency,
-                    issued_at, due_at, paid_at, created_at, updated_at)
-               VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
-               ON CONFLICT (id) DO UPDATE SET
-                   status      = EXCLUDED.status,
-                   line_items  = EXCLUDED.line_items,
-                   adjustments = EXCLUDED.adjustments,
-                   paid_at     = EXCLUDED.paid_at,
-                   customer_id = EXCLUDED.customer_id,
-                   updated_at  = EXCLUDED.updated_at"#,
+        self.insert(
+            inv,
+            "DO UPDATE SET
+                 status      = EXCLUDED.status,
+                 line_items  = EXCLUDED.line_items,
+                 adjustments = EXCLUDED.adjustments,
+                 paid_at     = EXCLUDED.paid_at,
+                 customer_id = EXCLUDED.customer_id,
+                 updated_at  = EXCLUDED.updated_at",
         )
-        .bind(inv.id.inner())
-        .bind(&inv_num)
-        .bind(inv_type)
-        .bind(inv.tenant_id.inner())
-        .bind(inv.merchant_id.inner())
-        .bind(customer_id)
-        .bind(inv.billing_period.start)
-        .bind(inv.billing_period.end)
-        .bind(status)
-        .bind(line_items)
-        .bind(adjustments)
-        .bind(&currency)
-        .bind(inv.issued_at)
-        .bind(inv.due_at)
-        .bind(inv.paid_at)
-        .bind(inv.created_at)
-        .bind(inv.updated_at)
+        .await?;
+        Ok(())
+    }
+
+    async fn insert_if_absent(&self, inv: &Invoice) -> anyhow::Result<bool> {
+        Ok(self.insert(inv, "DO NOTHING").await? == 1)
+    }
+
+    async fn append_adjustment(
+        &self,
+        tenant_id:  &TenantId,
+        adjustment: &InvoiceAdjustment,
+    ) -> anyhow::Result<AdjustmentWrite> {
+        // jsonb containment: any array holding an element with this id.
+        let marker = serde_json::json!([{ "id": adjustment.id }]);
+        let res = sqlx::query(
+            "UPDATE payments.invoices
+                SET adjustments = adjustments || $3, updated_at = NOW()
+              WHERE id = $1 AND tenant_id = $2 AND status IN ('issued', 'overdue')
+                AND NOT adjustments @> $4
+                AND NOT EXISTS (SELECT 1 FROM payments.invoices other
+                                 WHERE other.tenant_id = $2 AND other.adjustments @> $4)",
+        )
+        .bind(adjustment.invoice_id.inner())
+        .bind(tenant_id.inner())
+        .bind(serde_json::to_value([adjustment])?)
+        .bind(&marker)
         .execute(&self.pool)
         .await?;
+        if res.rows_affected() == 1 {
+            return Ok(AdjustmentWrite::Applied);
+        }
+        let seen: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM payments.invoices
+                             WHERE tenant_id = $1 AND adjustments @> $2)",
+        )
+        .bind(tenant_id.inner())
+        .bind(&marker)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(if seen { AdjustmentWrite::Duplicate } else { AdjustmentWrite::NotOpen })
+    }
+
+    async fn is_announced(&self, id: &InvoiceId) -> anyhow::Result<bool> {
+        let announced: Option<bool> = sqlx::query_scalar(
+            "SELECT announced_at IS NOT NULL FROM payments.invoices WHERE id = $1",
+        )
+        .bind(id.inner())
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(announced.unwrap_or(false))
+    }
+
+    async fn mark_announced(&self, id: &InvoiceId) -> anyhow::Result<()> {
+        sqlx::query("UPDATE payments.invoices SET announced_at = NOW() WHERE id = $1")
+            .bind(id.inner())
+            .execute(&self.pool)
+            .await?;
         Ok(())
     }
 }
