@@ -51,6 +51,10 @@ upstream = "identity"
 [[routes]]
 prefix = "/v1/pickup-addresses"
 upstream = "identity"
+
+[[routes]]
+prefix = "/v1/pricing/features"
+upstream = "identity"
 [[routes]]
 prefix = "/v1/public"          # tenant branding before a session exists; also allowlisted in is_public
 upstream = "identity"
