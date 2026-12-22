@@ -850,13 +850,20 @@ async fn position(
     Path(courier_id): Path<Uuid>,
     Json(req): Json<PositionRequest>,
 ) -> Result<StatusCode, StatusCode> {
-    st.dispatch
-        .record_position(claims.tenant_id, courier_id, req.lat, req.lng, req.device_timestamp)
+    let recorded = st
+        .dispatch
+        .record_position(
+            claims.tenant_id, claims.user_id, courier_id,
+            req.lat, req.lng, req.device_timestamp,
+        )
         .await
         .map_err(|e| {
             tracing::error!(err = %e, "position ingest failed");
             StatusCode::INTERNAL_SERVER_ERROR
         })?;
+    if !recorded {
+        return Err(StatusCode::NOT_FOUND);
+    }
     Ok(StatusCode::ACCEPTED)
 }
 
@@ -1185,7 +1192,7 @@ mod exception_input_tests {
 mod authorization_tests {
     use std::sync::{Arc, Mutex};
 
-    use axum::{extract::State, http::StatusCode, Json};
+    use axum::{extract::{Path, State}, http::StatusCode, Json};
     use logisticos_auth::{claims::Claims, jwt::JwtService, middleware::AuthClaims};
     use uuid::Uuid;
 
@@ -1423,5 +1430,54 @@ mod authorization_tests {
 
         assert!(res.is_ok());
         assert_eq!(balances(&store), vec![0, 3_500]);
+    }
+
+    // ── Posting a position ───────────────────────────────────────────────
+
+    async fn post_position(store: &Arc<Store>, user_id: Uuid, courier_id: Uuid)
+        -> Result<StatusCode, StatusCode> {
+        position(
+            state(store),
+            caller(user_id, &[]),
+            Path(courier_id),
+            Json(PositionRequest { lat: 14.5, lng: 121.0, device_timestamp: None }),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_courier_can_post_their_own_position() {
+        let store = Arc::new(Store::default());
+        let me = add_courier(&store);
+
+        let res = post_position(&store, me.user_id, me.id).await;
+
+        assert_eq!(res, Ok(StatusCode::ACCEPTED));
+        assert_eq!(*store.fixes.lock().unwrap(), vec![me.id]);
+        assert_eq!(*store.courier_saves.lock().unwrap(), vec![me.id]);
+    }
+
+    #[tokio::test]
+    async fn posting_another_couriers_position_records_nothing() {
+        let store = Arc::new(Store::default());
+        let me = add_courier(&store);
+        let other = add_courier(&store);
+
+        let res = post_position(&store, me.user_id, other.id).await;
+
+        assert_eq!(res, Err(StatusCode::NOT_FOUND));
+        assert!(store.fixes.lock().unwrap().is_empty());
+        assert!(store.courier_saves.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_caller_who_is_not_a_courier_records_nothing() {
+        let store = Arc::new(Store::default());
+        let user = Uuid::new_v4();
+
+        let res = post_position(&store, user, user).await;
+
+        assert_eq!(res, Err(StatusCode::NOT_FOUND));
+        assert!(store.fixes.lock().unwrap().is_empty());
     }
 }

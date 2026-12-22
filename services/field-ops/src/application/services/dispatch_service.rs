@@ -1104,11 +1104,24 @@ impl DispatchService {
     pub async fn record_position(
         &self,
         tenant_id: Uuid,
+        user_id: Uuid,
         courier_id: Uuid,
         lat: f64,
         lng: f64,
         device_timestamp: Option<chrono::DateTime<chrono::Utc>>,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<bool> {
+        // A position steers dispatch and customer tracking, so only its own
+        // courier may write it. `false` covers "not a courier" and "not you"
+        // alike, so the answer does not reveal which ids exist.
+        let Some(mut courier) = self
+            .couriers
+            .find_by_user(tenant_id, user_id)
+            .await?
+            .filter(|c| c.id == courier_id)
+        else {
+            return Ok(false);
+        };
+
         // The breadcrumb is the authoritative write; it must land first, and a
         // failure here fails the call. What follows is a cache refresh.
         let fix = CourierLocation::new(tenant_id, courier_id, lat, lng, device_timestamp);
@@ -1119,11 +1132,9 @@ impl DispatchService {
         // because only the GiST index there can serve ST_DWithin. These columns
         // exist so a courier list renders without touching the time-series
         // table, and nothing dispatch-critical may depend on them.
-        if let Some(mut c) = self.couriers.find_by_id(tenant_id, courier_id).await? {
-            c.record_position(lat, lng);
-            self.couriers.save(&c).await?;
-        }
-        Ok(())
+        courier.record_position(lat, lng);
+        self.couriers.save(&courier).await?;
+        Ok(true)
     }
 
     /// `position_for_assignment`, gated on who is asking.
