@@ -56,7 +56,11 @@ pub fn resolve_since(
 pub fn is_active_task_status(s: TaskStatus) -> bool {
     match s {
         TaskStatus::Pending | TaskStatus::InProgress => true,
-        TaskStatus::Completed | TaskStatus::Failed | TaskStatus::Skipped | TaskStatus::Cancelled => false,
+        TaskStatus::Completed
+        | TaskStatus::Failed
+        | TaskStatus::Skipped
+        | TaskStatus::Cancelled
+        | TaskStatus::HandedToHub => false,
     }
 }
 
@@ -195,7 +199,7 @@ mod tests {
     #[test]
     fn active_statuses_match_the_db_strings() {
         use TaskStatus::*;
-        let all = [Pending, InProgress, Completed, Failed, Skipped, Cancelled];
+        let all = [Pending, InProgress, Completed, Failed, Skipped, Cancelled, HandedToHub];
         let active: Vec<_> = all.into_iter().filter(|s| is_active_task_status(*s)).collect();
         assert_eq!(active, vec![Pending, InProgress]);
         assert_eq!(ACTIVE_TASK_STATUSES, ["pending", "in_progress"]);

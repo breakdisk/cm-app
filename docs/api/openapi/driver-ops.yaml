@@ -33,6 +33,68 @@ tags:
     description: GPS location updates from driver app
 
 paths:
+  /drivers/hub-drop-fee:
+    get:
+      operationId: getHubDropFee
+      tags: [Drivers]
+      summary: Pickup fee in force for a hub drop
+      description: |
+        Requires `payments:admin`. Partner tokens are refused. The driver who did the
+        pickup earns it once per shipment when the hub scans the parcel in; it is
+        copied onto the task then, and shows in earnings as `hub_drop_fee`.
+      responses:
+        "200":
+          description: "`data` is null when no fee is in force (none is paid)"
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    nullable: true
+                    allOf:
+                      - $ref: "#/components/schemas/HubDropFee"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+    post:
+      operationId: addHubDropFee
+      tags: [Drivers]
+      summary: Add a pickup fee (the history is append-only)
+      description: Requires `payments:admin`. Partner tokens are refused.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [amount_cents, currency]
+              properties:
+                amount_cents:
+                  type: integer
+                  format: int64
+                  minimum: 0
+                currency:
+                  type: string
+                  pattern: "^[A-Z]{3}$"
+                effective_from:
+                  type: string
+                  format: date-time
+                  description: Defaults to now.
+      responses:
+        "201":
+          description: Added
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: "#/components/schemas/HubDropFee"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "422":
+          $ref: "#/components/responses/UnprocessableEntity"
+
   /drivers:
     get:
       operationId: listDrivers
@@ -372,6 +434,18 @@ components:
             $ref: "#/components/schemas/ErrorResponse"
 
   schemas:
+    HubDropFee:
+      type: object
+      properties:
+        amount_cents:
+          type: integer
+          format: int64
+        currency:
+          type: string
+        effective_from:
+          type: string
+          format: date-time
+
     DriverStatus:
       type: string
       enum: [online, offline, on_delivery, on_break]
@@ -433,7 +507,11 @@ components:
 
     TaskStatus:
       type: string
-      enum: [pending, in_progress, completed, failed]
+      description: |
+        `handed_to_hub` ends a delivery leg whose parcel the hub scanned in (tenants
+        with an active neighborhood store). It is neither completed nor failed, is
+        not listed as active work, and is left out of the manifest.
+      enum: [pending, in_progress, completed, failed, cancelled, handed_to_hub]
 
     DeliveryTask:
       type: object

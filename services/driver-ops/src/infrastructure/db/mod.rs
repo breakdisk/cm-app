@@ -15,3 +15,5 @@ pub mod provider_repo;
 pub use provider_repo::{InMemoryProviderStore, PgProviderStore, ProviderStore};
 pub mod idle_repo;
 pub use idle_repo::{IdleDriver, IdleDriverStore, PgIdleDriverStore};
+pub mod hub_drop_repo;
+pub use hub_drop_repo::{HandedTask, HubDropFee, PgHubDropStore};

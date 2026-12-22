@@ -106,7 +106,7 @@ pub async fn list_task_history(
         .filter(|t| {
             matches!(
                 t.status.as_str(),
-                "completed" | "failed" | "cancelled"
+                "completed" | "failed" | "cancelled" | "handed_to_hub"
             )
         })
         .collect();
@@ -131,7 +131,7 @@ pub async fn admin_list_driver_task_history(
         .filter(|t| {
             matches!(
                 t.status.as_str(),
-                "completed" | "failed" | "cancelled"
+                "completed" | "failed" | "cancelled" | "handed_to_hub"
             )
         })
         .collect();

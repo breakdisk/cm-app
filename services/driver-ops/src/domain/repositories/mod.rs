@@ -204,12 +204,15 @@ pub struct JobDrop {
 /// drop fee (negative).
 #[derive(Debug, Clone, Serialize)]
 pub struct EarningAdjustment {
-    /// "waiting_fee" | "drop_fee", or a credit's kind ("survey_fee", …)
+    /// "waiting_fee" | "drop_fee" | "hub_drop_fee", or a credit's kind ("survey_fee", …)
     pub kind:            String,
     pub reference_id:    Uuid,
     pub tracking_number: Option<String>,
     pub amount_cents:    i64,
     pub at:              DateTime<Utc>,
+    /// Set where the line carries its own currency (the hub drop fee).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub currency:        Option<String>,
 }
 
 /// Drops, and the penalty side of earnings and acceptance.

@@ -59,23 +59,18 @@ struct TaskRow {
 
 fn parse_task_status(s: &str) -> TaskStatus {
     match s {
+        "pending"     => TaskStatus::Pending,
         "in_progress" => TaskStatus::InProgress,
         "completed"   => TaskStatus::Completed,
         "failed"      => TaskStatus::Failed,
         "skipped"     => TaskStatus::Skipped,
         "cancelled"   => TaskStatus::Cancelled,
-        _             => TaskStatus::Pending,
-    }
-}
-
-fn status_str(s: TaskStatus) -> &'static str {
-    match s {
-        TaskStatus::Pending    => "pending",
-        TaskStatus::InProgress => "in_progress",
-        TaskStatus::Completed  => "completed",
-        TaskStatus::Failed     => "failed",
-        TaskStatus::Skipped    => "skipped",
-        TaskStatus::Cancelled  => "cancelled",
+        "handed_to_hub" => TaskStatus::HandedToHub,
+        // Never read a status this build does not know as open work.
+        other => {
+            tracing::error!(status = other, "unknown tasks.status; treating as cancelled");
+            TaskStatus::Cancelled
+        }
     }
 }
 
@@ -209,7 +204,7 @@ impl TaskRepository for PgTaskRepository {
     }
 
     async fn save(&self, t: &DriverTask) -> anyhow::Result<()> {
-        let status = status_str(t.status);
+        let status = t.status.as_str();
         let task_type = if matches!(t.task_type, TaskType::Pickup) { "pickup" } else { "delivery" };
         // An ended task stays ended: a driver action read before it was
         // cancelled, completed or failed must not change that.
@@ -326,6 +321,7 @@ impl TaskRepository for PgTaskRepository {
             JOIN driver_ops.drivers d ON d.id = t.driver_id
             CROSS JOIN bounds b
             WHERE d.tenant_id = $2
+              AND t.status <> 'handed_to_hub'
               AND ($3::uuid IS NULL OR d.carrier_id = $3)
               AND (
                   (t.completed_at IS NOT NULL AND t.completed_at >= b.day_start AND t.completed_at < b.day_end)
@@ -371,6 +367,7 @@ impl TaskRepository for PgTaskRepository {
             JOIN driver_ops.drivers d ON d.id = t.driver_id
             CROSS JOIN bounds b
             WHERE d.tenant_id = $2
+              AND t.status <> 'handed_to_hub'
               AND (
                   (t.completed_at IS NOT NULL AND t.completed_at >= b.day_start AND t.completed_at < b.day_end)
                OR (t.started_at   IS NOT NULL AND t.started_at   >= b.day_start AND t.started_at   < b.day_end)
@@ -457,6 +454,11 @@ impl TaskRepository for PgTaskRepository {
                    FROM driver_ops.job_drops jd
                    WHERE jd.driver_id = $1
                      AND jd.fee_cents > 0
+                   UNION ALL
+                   SELECT t.completed_at, t.hub_drop_fee_cents, 0
+                   FROM driver_ops.tasks t
+                   WHERE t.driver_id = $1
+                     AND t.hub_drop_fee_cents > 0
                    UNION ALL
                    SELECT ec.credited_at, ec.amount_cents, 0
                    FROM driver_ops.earning_credits ec

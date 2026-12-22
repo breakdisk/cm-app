@@ -63,6 +63,8 @@ pub struct TaskService {
     location_repo: Arc<dyn LocationRepository>,
     kafka: Arc<KafkaProducer>,
     policy: PenaltyPolicy,
+    /// Ends a delivery leg whose parcel the hub already scanned.
+    hub_drops: Option<crate::infrastructure::db::PgHubDropStore>,
 }
 
 impl TaskService {
@@ -74,7 +76,13 @@ impl TaskService {
         kafka: Arc<KafkaProducer>,
         policy: PenaltyPolicy,
     ) -> Self {
-        Self { task_repo, driver_repo, drop_repo, location_repo, kafka, policy: policy.clamped() }
+        Self { task_repo, driver_repo, drop_repo, location_repo, kafka, policy: policy.clamped(), hub_drops: None }
+    }
+
+    #[must_use]
+    pub fn with_hub_drops(mut self, hub_drops: crate::infrastructure::db::PgHubDropStore) -> Self {
+        self.hub_drops = Some(hub_drops);
+        self
     }
 
     /// Returns the driver's current task queue — pending and in-progress tasks for their active route.
@@ -182,7 +190,11 @@ impl TaskService {
             task_id:           t.id,
             shipment_id:       t.shipment_id,
             sequence:          t.sequence as u32,
-            status:            format!("{:?}", t.status).to_lowercase(),
+            // The app knows "inprogress"; the rest match the stored names.
+            status:            match t.status {
+                TaskStatus::InProgress => "inprogress".to_owned(),
+                other => other.as_str().to_owned(),
+            },
             task_type:         format!("{:?}", t.task_type).to_lowercase(),
             customer_name:     t.customer_name.clone(),
             customer_phone:    t.customer_phone.clone(),
@@ -260,6 +272,15 @@ impl TaskService {
         task.complete(cmd.pod_id, cmd.pop_id);
 
         self.task_repo.save(&task).await.map_err(save_error)?;
+
+        // The hub may have scanned the parcel before this pickup was synced.
+        // Before the publish, so dispatch sees the delivery leg ended. A failure
+        // here does not undo the completion; a repeated scan applies it.
+        if let (TaskType::Pickup, Some(hub_drops)) = (task.task_type, &self.hub_drops) {
+            if let Err(e) = hub_drops.close(tenant_id.inner(), task.shipment_id).await {
+                tracing::error!(shipment_id = %task.shipment_id, err = %e, "hub drop after pickup failed");
+            }
+        }
 
         // Determine event topic based on task type — pickup vs delivery
         let (event_type, topic) = match task.task_type {

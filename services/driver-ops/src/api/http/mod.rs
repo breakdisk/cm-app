@@ -1,5 +1,6 @@
 pub mod credits;
 pub mod drivers;
+pub mod hub_drop;
 pub mod idle;
 pub mod provider;
 pub mod tasks;
@@ -28,6 +29,8 @@ pub struct AppState {
     pub credits: Arc<dyn crate::infrastructure::db::CreditStore>,
     /// Drivers who crossed an idle threshold - read by business-logic poller.
     pub idle: Arc<dyn crate::infrastructure::db::IdleDriverStore>,
+    /// The pickup fee for a hub drop.
+    pub hub_drops: crate::infrastructure::db::PgHubDropStore,
 }
 
 /// Events fanned out to WebSocket subscribers. Tenant-scoped on the server side —
@@ -102,6 +105,7 @@ fn protected_router(state: Arc<AppState>) -> Router<Arc<AppState>> {
         .route("/drivers",              get(drivers::list_drivers).post(drivers::register_driver))
         .route("/drivers/summary",      get(drivers::get_summary))
         .route("/drivers/me",           get(drivers::get_me_driver))
+        .route("/drivers/hub-drop-fee", get(hub_drop::get_fee).post(hub_drop::add_fee))
         .route("/drivers/me/provider",     get(provider::get_my_provider))
         .route("/drivers/me/availability", put(provider::put_my_availability))
         // Static sub-path before /drivers/:id — same matchit ordering rule.

@@ -5,7 +5,7 @@ use tokio::sync::{broadcast, watch};
 use crate::config::Config;
 use crate::application::services::{DriverService, TaskService, LocationService};
 use crate::infrastructure::db::{PgDriverRepository, PgTaskRepository, PgLocationRepository};
-use crate::infrastructure::messaging::{start_task_consumer, start_assignment_rejected_consumer, start_offer_consumer, start_shipment_cancelled_consumer, start_feedback_consumer};
+use crate::infrastructure::messaging::{start_task_consumer, start_assignment_rejected_consumer, start_offer_consumer, start_shipment_cancelled_consumer, start_feedback_consumer, start_hub_drop_consumer};
 use crate::infrastructure::external::FcmClient;
 use crate::api::http::{router, AppState, RosterEvent};
 use logisticos_auth::jwt::JwtService;
@@ -68,6 +68,8 @@ pub async fn run() -> anyhow::Result<()> {
     let fcm_for_rejections = fcm_client.clone();
     let fcm_for_offers = fcm_client.clone();
     let fcm_for_cancels = fcm_client.clone();
+    let fcm_for_hub_drops = fcm_client.clone();
+    let hub_drops = crate::infrastructure::db::PgHubDropStore::new(pool.clone());
 
     // `driver.registered` -> compliance opens the driver's profile.
     let registrations: Arc<dyn crate::infrastructure::messaging::registrations::DriverRegistrations> =
@@ -124,6 +126,23 @@ pub async fn run() -> anyhow::Result<()> {
             shutdown_rx_cancels,
         ).await {
             tracing::error!("Shipment-cancelled consumer crashed: {e}");
+        }
+    });
+
+    // Spawn the hub drop consumer: store projection + hub inbound scans.
+    let store_for_hub_drops = hub_drops.clone();
+    let brokers_for_hub_drops = cfg.kafka.brokers.clone();
+    let group_for_hub_drops   = cfg.kafka.group_id.clone();
+    let shutdown_rx_hub_drops = shutdown_rx.clone();
+    tokio::spawn(async move {
+        if let Err(e) = start_hub_drop_consumer(
+            &brokers_for_hub_drops,
+            &group_for_hub_drops,
+            store_for_hub_drops,
+            fcm_for_hub_drops,
+            shutdown_rx_hub_drops,
+        ).await {
+            tracing::error!("Hub drop consumer crashed: {e}");
         }
     });
 
@@ -187,7 +206,7 @@ pub async fn run() -> anyhow::Result<()> {
             waiting_fee_cents_per_hour: cfg.penalty.waiting_fee_cents_per_hour,
             drop_counts_as_declines:    cfg.penalty.drop_counts_as_declines,
         },
-    ));
+    ).with_hub_drops(hub_drops.clone()));
     let location_service = Arc::new(LocationService::new(
         Arc::clone(&driver_repo) as _,
         Arc::clone(&location_repo) as _,
@@ -241,6 +260,7 @@ pub async fn run() -> anyhow::Result<()> {
         providers: Arc::new(crate::infrastructure::db::PgProviderStore::new(pool.clone())),
         credits,
         idle: Arc::new(crate::infrastructure::db::PgIdleDriverStore::new(pool.clone())),
+        hub_drops,
     });
 
     use tower_http::cors::CorsLayer;

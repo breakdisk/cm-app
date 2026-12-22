@@ -67,6 +67,23 @@ pub enum TaskStatus {
     Skipped,
     /// Taken off the driver: they dropped the job, or an admin cancelled it.
     Cancelled,
+    /// A delivery leg that ended at the hub: not completed, not failed.
+    HandedToHub,
+}
+
+impl TaskStatus {
+    /// As stored.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::InProgress => "in_progress",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Skipped => "skipped",
+            Self::Cancelled => "cancelled",
+            Self::HandedToHub => "handed_to_hub",
+        }
+    }
 }
 
 impl DriverTask {
