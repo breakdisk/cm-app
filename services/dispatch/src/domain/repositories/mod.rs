@@ -15,6 +15,11 @@ pub trait RouteRepository: Send + Sync {
     async fn cancel(&self, id: &RouteId, tenant_id: &TenantId) -> anyhow::Result<bool>;
 }
 
+/// A save that would have changed an assignment no longer `pending`.
+#[derive(Debug, thiserror::Error)]
+#[error("assignment is no longer pending")]
+pub struct AssignmentNotPending;
+
 #[async_trait]
 pub trait DriverAssignmentRepository: Send + Sync {
     async fn find_by_id(&self, id: Uuid) -> anyhow::Result<Option<DriverAssignment>>;
@@ -56,7 +61,12 @@ pub trait DriverAssignmentRepository: Send + Sync {
     /// without its leg count, so the close predicate cannot fall back to the
     /// stop-count rule that closes a quick-dispatch route after its pickup.
     /// Use this wherever legs are emitted for the assignment.
-    async fn save_with_expected_tasks(&self, assignment: &DriverAssignment, expected: i32) -> anyhow::Result<()>;
+    async fn save_with_expected_tasks(
+        &self,
+        assignment: &DriverAssignment,
+        shipment_id: Uuid,
+        expected: i32,
+    ) -> anyhow::Result<()>;
 }
 
 /// Read-only view of driver availability — sourced from the driver-ops service DB

@@ -14,7 +14,10 @@ use crate::{
     domain::{
         entities::{Route, DriverAssignment, RouteStatus},
         events::{RouteCreated, DriverAssigned},
-        repositories::{RouteRepository, DriverAssignmentRepository, DriverAvailabilityRepository},
+        repositories::{
+            AssignmentNotPending, DriverAssignmentRepository, DriverAvailabilityRepository,
+            RouteRepository,
+        },
         value_objects::{DEFAULT_DRIVER_SEARCH_RADIUS_KM, vehicle_can_carry},
     },
 };
@@ -71,6 +74,15 @@ pub enum MarketplaceAssignError {
 
 impl From<MarketplaceRefusal> for MarketplaceAssignError {
     fn from(r: MarketplaceRefusal) -> Self { Self::Refused(r) }
+}
+
+/// An answer to an assignment that was released in the meantime.
+fn answer_error(e: anyhow::Error) -> AppError {
+    if e.is::<AssignmentNotPending>() {
+        AppError::BusinessRule(e.to_string())
+    } else {
+        AppError::Internal(e)
+    }
 }
 
 /// Reads a compliance-cache lookup: a miss or an error is assignable (the
@@ -351,7 +363,7 @@ impl DriverAssignmentService {
         route.status = RouteStatus::InProgress;
         route.started_at = Some(chrono::Utc::now());
 
-        self.assignment_repo.save(&assignment).await.map_err(AppError::Internal)?;
+        self.assignment_repo.save(&assignment).await.map_err(answer_error)?;
         self.route_repo.save(&route).await.map_err(AppError::Internal)?;
 
         tracing::info!(assignment_id = %assignment.id, route_id = %route.id, "Driver accepted route");
@@ -375,7 +387,7 @@ impl DriverAssignmentService {
         assignment.reject(cmd.reason)
             .map_err(|e| AppError::BusinessRule(e.to_string()))?;
 
-        self.assignment_repo.save(&assignment).await.map_err(AppError::Internal)?;
+        self.assignment_repo.save(&assignment).await.map_err(answer_error)?;
 
         // Publish the rejection so driver-ops can maintain the decline counter
         // (automatic ban at the threshold) and future consumers can re-dispatch
@@ -664,7 +676,11 @@ impl DriverAssignmentService {
             }
             // The leg count is recorded in the same INSERT as the assignment.
             self.assignment_repo
-                .save_with_expected_tasks(&assignment, super::assignment_events::expected_leg_count(queue_item))
+                .save_with_expected_tasks(
+                    &assignment,
+                    shipment_id,
+                    super::assignment_events::expected_leg_count(queue_item),
+                )
                 .await
                 .map_err(AppError::Internal)?;
 

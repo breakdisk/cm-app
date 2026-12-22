@@ -6,6 +6,7 @@ pub mod dispatch_queue_repo;
 pub mod driver_profiles_repo;
 pub mod task_offer_repo;
 pub mod home_repo;
+pub mod orphan_repo;
 
 pub use route_repo::PgRouteRepository;
 pub use assignment_repo::PgDriverAssignmentRepository;
@@ -15,3 +16,4 @@ pub use dispatch_queue_repo::{CanEnd, DispatchQueueRepository, EndedRelease, Hol
 pub use driver_profiles_repo::{DriverProfilesRepository, DriverProfileRow, PgDriverProfilesRepository};
 pub use task_offer_repo::{ClaimOutcome, OfferCandidateRow, OpenOfferView, PgTaskOfferRepository, TaskOfferRow};
 pub use home_repo::{HomeRepo, ReserveOutcome, ReservationView};
+pub use orphan_repo::{release_orphaned_assignments, ReleasedAssignment};

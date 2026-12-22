@@ -4,7 +4,7 @@ use logisticos_types::{DriverId, RouteId, TenantId};
 use uuid::Uuid;
 use crate::domain::{
     entities::{DriverAssignment, AssignmentStatus},
-    repositories::DriverAssignmentRepository,
+    repositories::{AssignmentNotPending, DriverAssignmentRepository},
 };
 
 pub struct PgDriverAssignmentRepository {
@@ -292,30 +292,43 @@ impl DriverAssignmentRepository for PgDriverAssignmentRepository {
     }
 
     async fn save(&self, a: &DriverAssignment) -> anyhow::Result<()> {
-        self.upsert(a, None).await
+        self.upsert(a, None, None).await
     }
 
-    async fn save_with_expected_tasks(&self, a: &DriverAssignment, expected: i32) -> anyhow::Result<()> {
-        self.upsert(a, Some(expected)).await
+    async fn save_with_expected_tasks(
+        &self,
+        a: &DriverAssignment,
+        shipment_id: Uuid,
+        expected: i32,
+    ) -> anyhow::Result<()> {
+        self.upsert(a, Some(shipment_id), Some(expected)).await
     }
 }
 
 impl PgDriverAssignmentRepository {
-    /// One statement. `expected_tasks` is written on insert; a later save with
-    /// `None` (accept, reject, cancel) keeps the stored value.
-    async fn upsert(&self, a: &DriverAssignment, expected_tasks: Option<i32>) -> anyhow::Result<()> {
+    /// One statement. `shipment_id` and `expected_tasks` are written on insert;
+    /// a later save with `None` (accept, reject) keeps the stored values. An
+    /// existing row only moves out of `pending`, so an answer read before the
+    /// assignment was released cannot revive it.
+    async fn upsert(
+        &self,
+        a: &DriverAssignment,
+        shipment_id: Option<Uuid>,
+        expected_tasks: Option<i32>,
+    ) -> anyhow::Result<()> {
         let status = status_str(a.status);
-        sqlx::query(
+        let written = sqlx::query(
             r#"INSERT INTO dispatch.driver_assignments
                    (id, tenant_id, driver_id, route_id, status,
-                    assigned_at, accepted_at, rejected_at, rejection_reason, expected_tasks)
-               VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+                    assigned_at, accepted_at, rejected_at, rejection_reason, expected_tasks, shipment_id)
+               VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
                ON CONFLICT (id) DO UPDATE SET
                    status           = EXCLUDED.status,
                    accepted_at      = EXCLUDED.accepted_at,
                    rejected_at      = EXCLUDED.rejected_at,
                    rejection_reason = EXCLUDED.rejection_reason,
-                   expected_tasks   = COALESCE(EXCLUDED.expected_tasks, dispatch.driver_assignments.expected_tasks)"#
+                   expected_tasks   = COALESCE(EXCLUDED.expected_tasks, dispatch.driver_assignments.expected_tasks)
+               WHERE dispatch.driver_assignments.status = 'pending'"#
         )
         .bind(a.id)
         .bind(a.tenant_id.inner())
@@ -327,8 +340,12 @@ impl PgDriverAssignmentRepository {
         .bind(a.rejected_at)
         .bind(&a.rejection_reason)
         .bind(expected_tasks)
+        .bind(shipment_id)
         .execute(&self.pool)
         .await?;
+        if written.rows_affected() == 0 {
+            return Err(AssignmentNotPending.into());
+        }
         Ok(())
     }
 }

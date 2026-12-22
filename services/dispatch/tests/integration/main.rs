@@ -192,7 +192,7 @@ impl DriverAssignmentRepository for MockAssignmentRepo {
         Ok(0)
     }
 
-    async fn save_with_expected_tasks(&self, assignment: &DriverAssignment, _expected: i32) -> anyhow::Result<()> {
+    async fn save_with_expected_tasks(&self, assignment: &DriverAssignment, _shipment_id: Uuid, _expected: i32) -> anyhow::Result<()> {
         self.save(assignment).await
     }
 }
@@ -2219,7 +2219,7 @@ mod marketplace_assign {
             async fn find_route_for_outcome(&self, t: Uuid, a: Option<Uuid>, b: Option<Uuid>) -> anyhow::Result<Option<Uuid>> { self.0.find_route_for_outcome(t, a, b).await }
             async fn close_if_finished(&self, t: Uuid, r: Uuid) -> anyhow::Result<bool> { self.0.close_if_finished(t, r).await }
             async fn close_finished_assignments(&self, l: i64) -> anyhow::Result<u64> { self.0.close_finished_assignments(l).await }
-            async fn save_with_expected_tasks(&self, _a: &DriverAssignment, _e: i32) -> anyhow::Result<()> {
+            async fn save_with_expected_tasks(&self, _a: &DriverAssignment, _s: Uuid, _e: i32) -> anyhow::Result<()> {
                 anyhow::bail!("db down")
             }
         }
