@@ -343,7 +343,7 @@ async fn hub_dispatch_books_nothing_for_a_shipment_that_is_taken() {
     let s = db!();
     let e = env(&s.pool);
     for (name, state) in [
-        ("dispatched", "status = 'dispatched', dispatched_at = NOW()"),
+        ("dispatched", "status = 'dispatched', dispatched_at = NOW() + INTERVAL '1 minute'"),
         ("cancelled", "status = 'cancelled'"),
         ("rescheduled", "not_before = NOW() + INTERVAL '3 days'"),
         ("held", "status = 'held', marketplace_booking_id = gen_random_uuid()"),
@@ -360,6 +360,26 @@ async fn hub_dispatch_books_nothing_for_a_shipment_that_is_taken() {
     s.drop_db().await;
 }
 
+/// The driver who collected the parcel is not the one who delivers it.
+#[tokio::test]
+async fn a_parcel_its_first_driver_brought_to_the_hub_gets_a_carrier_once() {
+    let s = db!();
+    let e = env(&s.pool);
+    e.driver().await;
+    let shipment = Uuid::new_v4();
+    e.pending_row(shipment).await;
+    e.assignment(shipment, "completed").await;
+    e.set(shipment, "status = 'dispatched', dispatched_at = NOW() - INTERVAL '1 day'").await;
+    let event = e.hub_event(shipment);
+
+    e.hub(event.clone()).await.expect("booked");
+    e.hub(event).await.expect("replay");
+
+    assert_eq!(e.carrier_requests(), 1);
+    assert_eq!(e.assignments(shipment).await, 1);
+    s.drop_db().await;
+}
+
 #[tokio::test]
 async fn a_half_finished_dispatch_goes_to_the_dead_letter_topic() {
     let s = db!();
@@ -372,7 +392,7 @@ async fn a_half_finished_dispatch_goes_to_the_dead_letter_topic() {
     // Claimed, and the revert failed too: nobody holds it.
     let stranded = Uuid::new_v4();
     e.pending_row(stranded).await;
-    e.set(stranded, "status = 'dispatched', dispatched_at = NOW()").await;
+    e.set(stranded, "status = 'dispatched', dispatched_at = NOW() + INTERVAL '1 minute'").await;
 
     for shipment in [reverted, stranded] {
         let err = e.hub(e.hub_event(shipment)).await.expect_err("needs a person");

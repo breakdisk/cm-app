@@ -31,7 +31,9 @@ use uuid::Uuid;
 
 use crate::application::commands::QuickDispatchCommand;
 use crate::application::services::DriverAssignmentService;
-use crate::infrastructure::db::dispatch_queue_repo::{DispatchQueueRepository, PgDispatchQueueRepository};
+use crate::infrastructure::db::dispatch_queue_repo::{
+    DispatchQueueRepository, DispatchQueueRow, PgDispatchQueueRepository,
+};
 
 /// Whether a failed own-driver dispatch should escalate to a carrier booking.
 /// Auto routing (window > 0) escalates; OwnDriver (window == 0) does not.
@@ -102,6 +104,8 @@ pub async fn handle_hub_dispatch(
     if let Some(row) = &row {
         let holders = repo.holders(d.shipment_id).await?;
         match row.status.as_str() {
+            // No driver can be assigned, so Auto routing books a carrier.
+            _ if earlier_leg(row, event.time) => {}
             // The revert after a failed assignment failed too.
             "dispatched" if !holders.anyone && row.marketplace_booking_id.is_none() => {
                 return Err(Permanent(anyhow::anyhow!(
@@ -150,7 +154,9 @@ pub async fn handle_hub_dispatch(
     };
 
     // Taken between the read above and the claim.
-    if repo.find_by_shipment(d.shipment_id).await?.is_some_and(|r| r.tenant_id == d.tenant_id && r.status != "pending") {
+    if repo.find_by_shipment(d.shipment_id).await?.is_some_and(|r| {
+        r.tenant_id == d.tenant_id && r.status != "pending" && !earlier_leg(&r, event.time)
+    }) {
         return Ok(());
     }
 
@@ -182,6 +188,14 @@ pub async fn handle_hub_dispatch(
     kafka.publish_event(HUB_CARRIER_BOOKING_REQUESTED, &fallback).await?;
     record(repo, event.id, &d, "carrier").await;
     Ok(())
+}
+
+/// Dispatched before the hub asked: that driver brought the parcel in, and the
+/// last mile still needs somebody.
+fn earlier_leg(row: &DispatchQueueRow, asked_at: chrono::DateTime<chrono::Utc>) -> bool {
+    row.status == "dispatched"
+        && row.marketplace_booking_id.is_none()
+        && row.dispatched_at.is_some_and(|t| t < asked_at)
 }
 
 const CARRIER_BOOKING_ID_SALT: u128 = 0x6875_625f_6361_7272_6965_725f_626f_6f6b;

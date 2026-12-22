@@ -150,7 +150,7 @@ All of dispatch's consumers now use the shared one, with retries on. Group ids a
 | Consumer | What makes a repeat safe |
 |---|---|
 | `shipment.created` | The row and home requirement insert once. Only a row never offered, assigned, dropped, rescheduled or booked is broadcast or dispatched |
-| `hub.shipment.dispatch_requested` | An answered event is recorded (`dispatch.handled_hub_dispatches`), so it books one carrier. A shipment somebody holds is left alone. A half-made assignment is dead-lettered, not made again |
+| `hub.shipment.dispatch_requested` | An answered event is recorded (`dispatch.handled_hub_dispatches`), so it books one carrier. A shipment somebody took after the request is left alone. A half-made assignment is dead-lettered, not made again |
 | `shipment.cancelled` | Every statement is guarded by the state it changes |
 | `job.dropped` | Only a new drop row moves anything, and never a dispatch made after the drop |
 | task outcomes | One statement that closes only what is still open |
@@ -161,7 +161,7 @@ All of dispatch's consumers now use the shared one, with retries on. Group ids a
 Limits:
 
 - A booked hub carrier request is recorded after it is published. If that write fails, only the log says so, and a replay would book again. carrier does not deduplicate these requests itself.
-- A hub request for a shipment already dispatched now books nothing. Before, Auto routing booked a carrier for it.
+- A hub request for a shipment dispatched after the hub asked books nothing. One dispatched before is an earlier leg, and Auto routing still books a carrier for the last one.
 - `driver.available` and `compliance` read from the latest offset before. A partition with no committed offset is now read from the earliest.
 
 ## Alternatives considered
