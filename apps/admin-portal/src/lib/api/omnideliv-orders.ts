@@ -28,6 +28,10 @@ export interface CourierReport {
   id:                string;
   assignment_id:     string;
   courier_id:        string;
+  // Absent until field-ops with these fields is deployed.
+  courier_name?:     string;
+  external_ref?:     string;
+  product?:          string;
   reason:            string;
   note:              string | null;
   goods_disposition: string | null;
