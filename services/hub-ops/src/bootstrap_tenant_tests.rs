@@ -60,9 +60,18 @@ impl HubRepository for FakeHubs {
     async fn save(&self, _h: &Hub) -> anyhow::Result<()> { self.w.note("hub.save"); Ok(()) }
 }
 
+struct NoStores;
+#[async_trait::async_trait]
+impl crate::store_parcels::StoreHold for NoStores {
+    async fn held_shipments(&self, _: Uuid, _: &[Uuid]) -> anyhow::Result<std::collections::HashSet<Uuid>> { Ok(Default::default()) }
+    async fn mark_carrier_routed(&self, _: Uuid, _: Uuid, _: Uuid) -> anyhow::Result<bool> { Ok(true) }
+}
+
 struct FakeInductions;
 #[async_trait::async_trait]
 impl InductionRepository for FakeInductions {
+    async fn insert_new(&self, _: &ParcelInduction) -> anyhow::Result<Option<ParcelInduction>> { Ok(None) }
+    async fn sort(&self, _: &crate::domain::entities::InductionId, _: &TenantId, _: &str, _: &str) -> anyhow::Result<Option<ParcelInduction>> { Ok(None) }
     async fn claim_dispatch(&self, _: &crate::domain::entities::InductionId, _: &TenantId) -> anyhow::Result<DispatchClaim> { Ok(DispatchClaim::NotFound) }
     async fn find_by_id(&self, _: &crate::domain::entities::InductionId, _: &TenantId) -> anyhow::Result<Option<ParcelInduction>> { Ok(None) }
     async fn find_by_shipment(&self, _: Uuid, _: &TenantId) -> anyhow::Result<Option<ParcelInduction>> { Ok(None) }
@@ -263,6 +272,7 @@ fn world() -> World {
             Arc::new(FakeManifests { items: vec![manifest], w: w.clone() }),
             Arc::new(FakeRouting { w: w.clone() }),
             kafka.clone(),
+            Arc::new(NoStores),
         )),
         hub_broadcaster: bc,
         kafka,

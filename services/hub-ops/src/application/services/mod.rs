@@ -8,7 +8,7 @@ pub use hub_transfer_repositories::{
     HubTransferManifestRepository,
 };
 pub mod hub_transfer_service;
-pub use hub_transfer_service::{ClearCustomsCommand, DeconsolidateCommand, HubTransferService};
+pub use hub_transfer_service::{ClearCustomsCommand, DeconsolidateCommand, HubTransferService, TransferEvents};
 
 use std::sync::Arc;
 use serde::Deserialize;
@@ -37,9 +37,20 @@ pub trait InductionRepository: Send + Sync {
     async fn find_by_shipment(&self, shipment_id: Uuid, tenant_id: &TenantId) -> anyhow::Result<Option<ParcelInduction>>;
     async fn list_active(&self, hub_id: &HubId, tenant_id: &TenantId) -> anyhow::Result<Vec<ParcelInduction>>;
     async fn save(&self, induction: &ParcelInduction) -> anyhow::Result<()>;
+    /// Write a new induction together with its pending inbound scan. `Some` is
+    /// the record already there for this shipment and hub; nothing is written.
+    async fn insert_new(&self, induction: &ParcelInduction) -> anyhow::Result<Option<ParcelInduction>>;
     /// Move a waiting parcel out of the hub, unless a store holds its shipment,
     /// as one atomic step.
     async fn claim_dispatch(&self, id: &InductionId, tenant_id: &TenantId) -> anyhow::Result<DispatchClaim>;
+    /// Sort or re-sort a parcel still in the hub. `None` once it has left.
+    async fn sort(
+        &self,
+        id: &InductionId,
+        tenant_id: &TenantId,
+        zone: &str,
+        bay: &str,
+    ) -> anyhow::Result<Option<ParcelInduction>>;
 }
 
 #[derive(Debug)]
@@ -178,8 +189,6 @@ impl HubService {
 
         let previous_load = hub.current_load;
         hub.induct_parcel().map_err(|e| AppError::BusinessRule(e.to_string()))?;
-        self.hub_repo.save(&hub).await.map_err(AppError::internal)?;
-        self.publish_load_changed(&hub, previous_load).await;
 
         let induction = ParcelInduction::new(
             hub_id,
@@ -188,21 +197,29 @@ impl HubService {
             cmd.tracking_number,
             cmd.inducted_by,
         );
-        self.induction_repo.save(&induction).await.map_err(AppError::internal)?;
+        // A repeat that raced this one has already counted the parcel.
+        if let Some(existing) = self.induction_repo.insert_new(&induction).await.map_err(AppError::internal)? {
+            return Ok(existing);
+        }
+        self.hub_repo.save(&hub).await.map_err(AppError::internal)?;
+        self.publish_load_changed(&hub, previous_load).await;
         Ok(induction)
     }
 
     pub async fn sort_parcel(&self, tenant_id: &TenantId, cmd: SortParcelCommand) -> AppResult<ParcelInduction> {
-        let mut induction = self.induction_repo
-            .find_by_id(&InductionId::from_uuid(cmd.induction_id), tenant_id)
+        let id = InductionId::from_uuid(cmd.induction_id);
+        self.induction_repo
+            .find_by_id(&id, tenant_id)
             .await
             .map_err(AppError::internal)?
             .filter(|i| i.tenant_id == *tenant_id)
             .ok_or_else(|| AppError::NotFound { resource: "Induction", id: cmd.induction_id.to_string() })?;
 
-        induction.sort_to(cmd.zone, cmd.bay);
-        self.induction_repo.save(&induction).await.map_err(AppError::internal)?;
-        Ok(induction)
+        self.induction_repo
+            .sort(&id, tenant_id, &cmd.zone, &cmd.bay)
+            .await
+            .map_err(AppError::internal)?
+            .ok_or_else(|| AppError::Conflict("The parcel has already left the hub".to_owned()))
     }
 
     /// `None` when a store holds the parcel: it leaves on the store scan instead.
@@ -337,6 +354,16 @@ mod tenant_isolation_tests {
             *self.saves.lock().unwrap() += 1;
             self.items.lock().unwrap().push(i.clone());
             Ok(())
+        }
+        async fn insert_new(&self, i: &ParcelInduction) -> anyhow::Result<Option<ParcelInduction>> {
+            self.save(i).await?;
+            Ok(None)
+        }
+        async fn sort(&self, id: &InductionId, t: &TenantId, zone: &str, bay: &str) -> anyhow::Result<Option<ParcelInduction>> {
+            let Some(mut i) = self.find_by_id(id, t).await? else { return Ok(None) };
+            i.sort_to(zone.to_owned(), bay.to_owned());
+            self.save(&i).await?;
+            Ok(Some(i))
         }
         async fn claim_dispatch(&self, id: &InductionId, t: &TenantId) -> anyhow::Result<DispatchClaim> {
             let Some(mut i) = self.find_by_id(id, t).await? else { return Ok(DispatchClaim::NotFound) };

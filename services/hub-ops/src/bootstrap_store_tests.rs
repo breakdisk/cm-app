@@ -21,6 +21,8 @@ use logisticos_auth::claims::Claims;
 use logisticos_events::payloads::{PartnerJobChanged, PartnerStoreUpdated};
 
 use super::*;
+use crate::application::services::TransferEvents;
+use logisticos_events::topics;
 use crate::store_parcels::{ParcelEvents, ReservationClient, StoreParcels};
 
 const SECRET: &str = "store-test-secret";
@@ -103,15 +105,47 @@ struct Broker {
     down: AtomicBool,
     /// Keys the broker will never accept.
     poison: Mutex<std::collections::HashSet<String>>,
+    scans: Mutex<Vec<(String, Value)>>,
     sent: Mutex<Vec<(String, Value)>>,
 }
 
 #[async_trait::async_trait]
 impl ParcelEvents for Broker {
+    async fn publish_inbound_scan(&self, key: &str, body: &str) -> anyhow::Result<()> {
+        anyhow::ensure!(!self.down.load(Ordering::SeqCst), "broker down");
+        self.scans.lock().unwrap().push((key.to_owned(), serde_json::from_str(body)?));
+        Ok(())
+    }
+
     async fn publish(&self, key: &str, body: &str) -> anyhow::Result<()> {
         anyhow::ensure!(!self.down.load(Ordering::SeqCst), "broker down");
         anyhow::ensure!(!self.poison.lock().unwrap().contains(key), "refused");
         self.sent.lock().unwrap().push((key.to_owned(), serde_json::from_str(body)?));
+        Ok(())
+    }
+}
+
+/// Stands in for Kafka on the hub-transfer routes.
+struct Feed {
+    pool: sqlx::PgPool,
+    refuse_carrier: AtomicBool,
+    /// Topic, and for a carrier booking whether its mark was already committed.
+    sent: Mutex<Vec<(String, bool)>>,
+}
+
+#[async_trait::async_trait]
+impl TransferEvents for Feed {
+    async fn publish_raw(&self, topic: &str, _key: &str, body: &str) -> anyhow::Result<()> {
+        let mut marked = false;
+        if topic == topics::HUB_CARRIER_BOOKING_REQUESTED {
+            anyhow::ensure!(!self.refuse_carrier.load(Ordering::SeqCst), "broker down");
+            let event: Value = serde_json::from_str(body)?;
+            let shipment: Uuid = serde_json::from_value(event["data"]["shipment_id"].clone())?;
+            marked = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM hub_ops.carrier_routed_shipments WHERE shipment_id = $1)")
+                .bind(shipment).fetch_one(&self.pool).await?;
+        }
+        self.sent.lock().unwrap().push((topic.to_owned(), marked));
         Ok(())
     }
 }
@@ -124,6 +158,7 @@ struct World {
     stores: Arc<StoreParcels>,
     dispatch: Arc<Dispatch>,
     broker: Arc<Broker>,
+    feed: Arc<Feed>,
     jwt: Arc<JwtService>,
     tenant: Uuid,
     hub: Uuid,
@@ -145,6 +180,7 @@ async fn world_with(dispatch_url: Option<&str>) -> Option<World> {
         broker.clone(),
     ));
 
+    let feed = Arc::new(Feed { pool: pool.clone(), refuse_carrier: AtomicBool::new(false), sent: Mutex::default() });
     let hub_repo: Arc<dyn HubRepository> = Arc::new(PgHubRepository { pool: pool.clone() });
     let induction_repo = Arc::new(PgInductionRepository { pool: pool.clone() });
     let kafka = Arc::new(KafkaProducer::new("127.0.0.1:1").expect("producer"));
@@ -168,7 +204,8 @@ async fn world_with(dispatch_url: Option<&str>) -> Option<World> {
             Arc::new(PgHubInventoryRepository::new(pool.clone())),
             Arc::new(PgHubTransferManifestRepository::new(pool.clone())),
             Arc::new(PgHubRoutingConfigRepository::new(pool.clone())),
-            kafka.clone(),
+            feed.clone(),
+            stores.clone(),
         )),
         hub_broadcaster: bc,
         kafka,
@@ -184,7 +221,7 @@ async fn world_with(dispatch_url: Option<&str>) -> Option<World> {
         .bind(hub).bind(tenant).execute(&pool).await.expect("hub");
     Some(World {
         router: build_router(state, jwt.clone()),
-        db, stores, dispatch, broker, jwt, tenant, hub,
+        db, stores, dispatch, broker, feed, jwt, tenant, hub,
         store: Uuid::new_v4(),
     })
 }
@@ -931,5 +968,251 @@ async fn one_unpublishable_parcel_does_not_block_the_others() {
     w.stores.publish_pending(std::time::Duration::ZERO).await.expect_err("the failure is reported");
     assert_eq!(w.broker.sent.lock().unwrap().len(), 3);
     assert_eq!(w.count("SELECT count(*) FROM hub_ops.store_parcel_outbox").await, 1);
+    w.db.drop_db().await;
+}
+
+// ── carrier routing against a store assignment ───────────────────────────────
+
+impl World {
+    async fn route_zone(&self, routing: &str) {
+        sqlx::query(
+            "INSERT INTO hub_ops.hub_routing_configs (tenant_id, hub_id, destination_zone, routing_type, carrier_id)
+             VALUES ($1, $2, 'Z', $3, $4)")
+            .bind(self.tenant).bind(self.hub).bind(routing).bind(Uuid::new_v4())
+            .execute(&self.db.pool).await.expect("routing");
+    }
+
+    async fn released_container(&self) -> Uuid {
+        let id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO hub_ops.containers (id, tenant_id, transport_mode, origin_hub_id, destination_hub_id, status)
+             VALUES ($1, $2, 'road', $3, $3, 'released')")
+            .bind(id).bind(self.tenant).bind(self.hub).execute(&self.db.pool).await.expect("container");
+        id
+    }
+
+    async fn deconsolidate(&self, container: Uuid) -> (StatusCode, Value) {
+        self.post(Who::Hub, &format!("/v1/containers/{container}/deconsolidate"),
+            json!({"destination_zone": "Z", "master_awbs": ["AWB1"]})).await
+    }
+
+    /// The publish-time view of each carrier booking request.
+    fn carrier_requests(&self) -> Vec<bool> {
+        self.feed.sent.lock().unwrap().iter()
+            .filter(|(t, _)| t == topics::HUB_CARRIER_BOOKING_REQUESTED)
+            .map(|(_, marked)| *marked)
+            .collect()
+    }
+
+    async fn marks(&self) -> i64 {
+        self.count("SELECT count(*) FROM hub_ops.carrier_routed_shipments").await
+    }
+}
+
+#[tokio::test]
+async fn an_assignment_that_wins_the_race_stops_the_carrier_booking() {
+    let Some(w) = world().await else { return };
+    w.route_zone("carrier").await;
+    let shipment = w.induct("AWB1").await;
+    let container = w.released_container().await;
+    let gate = w.lock_induction(w.induction_of(shipment).await).await;
+    let (assigned, fanned, ()) = tokio::join!(
+        w.assign("AWB1", "a1"),
+        async {
+            w.blocked(1).await;
+            w.deconsolidate(container).await
+        },
+        async {
+            w.blocked(2).await;
+            gate.commit().await.expect("release");
+        },
+    );
+    assert_eq!(assigned.0, StatusCode::CREATED, "{assigned:?}");
+    assert_eq!(fanned.0, StatusCode::OK, "{fanned:?}");
+    assert!(w.carrier_requests().is_empty());
+    assert_eq!(w.marks().await, 0);
+    w.db.drop_db().await;
+}
+
+#[tokio::test]
+async fn a_carrier_booking_that_wins_the_race_stops_the_assignment() {
+    let Some(w) = world().await else { return };
+    w.route_zone("carrier").await;
+    let shipment = w.induct("AWB1").await;
+    let container = w.released_container().await;
+    let gate = w.lock_induction(w.induction_of(shipment).await).await;
+    let (fanned, assigned, ()) = tokio::join!(
+        w.deconsolidate(container),
+        async {
+            w.blocked(1).await;
+            w.assign("AWB1", "a1").await
+        },
+        async {
+            w.blocked(2).await;
+            gate.commit().await.expect("release");
+        },
+    );
+    assert_eq!(fanned.0, StatusCode::OK, "{fanned:?}");
+    assert_eq!((assigned.0, code(&assigned.1)), (StatusCode::CONFLICT, "routed_to_carrier"), "{assigned:?}");
+    assert_eq!(w.count("SELECT count(*) FROM hub_ops.store_parcels").await, 0);
+    assert_eq!(w.carrier_requests(), [true]);
+    w.db.drop_db().await;
+}
+
+#[tokio::test]
+async fn a_routed_parcel_is_refused_before_dispatch_is_asked() {
+    let Some(w) = world().await else { return };
+    w.route_zone("carrier").await;
+    w.induct("AWB1").await;
+    let container = w.released_container().await;
+    assert_eq!(w.deconsolidate(container).await.0, StatusCode::OK);
+    let (st, b) = w.assign("AWB1", "a1").await;
+    assert_eq!((st, code(&b)), (StatusCode::CONFLICT, "routed_to_carrier"), "{b}");
+    assert!(w.dispatch.jobs.lock().unwrap().is_empty());
+    w.db.drop_db().await;
+}
+
+#[tokio::test]
+async fn a_retried_fan_out_publishes_again_and_marks_once() {
+    let Some(w) = world().await else { return };
+    w.route_zone("carrier").await;
+    w.induct("AWB1").await;
+    let container = w.released_container().await;
+    w.feed.refuse_carrier.store(true, Ordering::SeqCst);
+    assert_eq!(w.deconsolidate(container).await.0, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(w.marks().await, 1);
+    w.feed.refuse_carrier.store(false, Ordering::SeqCst);
+    for _ in 0..2 {
+        sqlx::query("UPDATE hub_ops.containers SET status = 'released'")
+            .execute(&w.db.pool).await.expect("redeliver");
+        assert_eq!(w.deconsolidate(container).await.0, StatusCode::OK);
+    }
+    assert_eq!(w.carrier_requests(), [true, true]);
+    assert_eq!(w.marks().await, 1);
+    w.db.drop_db().await;
+}
+
+#[tokio::test]
+async fn a_shipment_inducted_elsewhere_is_still_marked() {
+    let Some(w) = world().await else { return };
+    w.route_zone("carrier").await;
+    let other = Uuid::new_v4();
+    sqlx::query("INSERT INTO hub_ops.hubs (id, tenant_id, name) VALUES ($1, $2, 'Other')")
+        .bind(other).bind(w.tenant).execute(&w.db.pool).await.expect("hub");
+    w.induct("AWB1").await;
+    sqlx::query("UPDATE hub_ops.parcel_inductions SET hub_id = $1")
+        .bind(other).execute(&w.db.pool).await.expect("move");
+    let container = w.released_container().await;
+    assert_eq!(w.deconsolidate(container).await.0, StatusCode::OK);
+    let (st, b) = w.post(Who::Hub, "/v1/store-parcels",
+        json!({"hub_id": other, "carrier_id": w.store, "awb": "AWB1", "client_ref": "a1"})).await;
+    assert_eq!((st, code(&b)), (StatusCode::CONFLICT, "routed_to_carrier"), "{b}");
+    w.db.drop_db().await;
+}
+
+#[tokio::test]
+async fn own_driver_routing_marks_nothing() {
+    let Some(w) = world().await else { return };
+    w.route_zone("own_driver").await;
+    w.induct("AWB1").await;
+    let container = w.released_container().await;
+    assert_eq!(w.deconsolidate(container).await.0, StatusCode::OK);
+    assert_eq!(w.marks().await, 0);
+    assert_eq!(w.assign("AWB1", "a1").await.0, StatusCode::CREATED);
+    w.db.drop_db().await;
+}
+
+// ── sorting ──────────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn sorting_cannot_bring_a_dispatched_parcel_back() {
+    let Some(w) = world().await else { return };
+    let shipment = w.induct("AWB1").await;
+    let induction = w.induction_of(shipment).await;
+    let sort = |bay: &str| json!({"induction_id": induction, "zone": "Z", "bay": bay});
+    for bay in ["1", "2"] {
+        let (st, b) = w.post(Who::Hub, "/v1/hubs/sort", sort(bay)).await;
+        assert_eq!(st, StatusCode::OK, "{b}");
+    }
+    assert_eq!(w.post(Who::Hub, &hub_dispatch(induction), json!({})).await.0, StatusCode::OK);
+    assert_eq!(w.post(Who::Hub, "/v1/hubs/sort", sort("3")).await.0, StatusCode::CONFLICT);
+    assert_eq!(w.count("SELECT count(*) FROM hub_ops.parcel_inductions WHERE status = 'dispatched' AND bay = '2'").await, 1);
+    w.db.drop_db().await;
+}
+
+// ── the inbound scan an induction publishes ──────────────────────────────────
+
+impl World {
+    async fn store_is(&self, status: &str) {
+        sqlx::query(
+            "INSERT INTO hub_ops.store_projection (tenant_id, carrier_id, name, status, version, updated_at)
+             VALUES ($1, $2, 'S', $3, 1, NOW())")
+            .bind(self.tenant).bind(self.store).bind(status)
+            .execute(&self.db.pool).await.expect("store");
+    }
+
+    async fn induct_route(&self, shipment: Uuid, tracking: &str) -> (StatusCode, Value) {
+        self.post(Who::Hub, "/v1/hubs/induct",
+            json!({"hub_id": self.hub, "shipment_id": shipment, "tracking_number": tracking})).await
+    }
+
+    fn scans(&self) -> Vec<(String, Value)> {
+        self.broker.scans.lock().unwrap().clone()
+    }
+}
+
+#[tokio::test]
+async fn an_induction_publishes_one_inbound_scan_when_a_store_is_active() {
+    let Some(w) = world().await else { return };
+    w.store_is("active").await;
+    let shipment = Uuid::new_v4();
+    let (first, second) = tokio::join!(w.induct_route(shipment, "AWB1"), w.induct_route(shipment, "AWB1"));
+    assert_eq!((first.0, second.0), (StatusCode::CREATED, StatusCode::CREATED), "{first:?} {second:?}");
+    assert_eq!(first.1["id"], second.1["id"]);
+    assert_eq!(w.induct_route(shipment, "AWB1").await.0, StatusCode::CREATED);
+
+    let scans = w.scans();
+    assert_eq!(scans.len(), 1, "{scans:?}");
+    let (key, event) = &scans[0];
+    assert_eq!(key, &w.tenant.to_string());
+    assert_eq!(event["id"], first.1["id"]);
+    assert_eq!(event["tenant_id"], json!(w.tenant));
+    let data = &event["data"];
+    assert_eq!(data["shipment_id"], json!(shipment));
+    assert_eq!(data["hub_id"], json!(w.hub));
+    assert_eq!(data["piece_awb"], "AWB1");
+    assert_eq!(data["master_awb"], "AWB1");
+    assert!(data["scanned_by"].as_str().is_some() && data["device_timestamp"].is_null());
+    assert_eq!(w.count("SELECT count(*) FROM hub_ops.parcel_inductions").await, 1);
+    assert_eq!(w.count("SELECT current_load::bigint FROM hub_ops.hubs").await, 1);
+    assert_eq!(w.count("SELECT count(*) FROM hub_ops.inbound_scan_outbox").await, 0);
+    w.db.drop_db().await;
+}
+
+#[tokio::test]
+async fn an_induction_publishes_nothing_without_an_active_store() {
+    let Some(w) = world().await else { return };
+    assert_eq!(w.induct_route(Uuid::new_v4(), "AWB1").await.0, StatusCode::CREATED);
+    w.store_is("paused").await;
+    assert_eq!(w.induct_route(Uuid::new_v4(), "AWB2").await.0, StatusCode::CREATED);
+    assert!(w.scans().is_empty());
+    assert_eq!(w.count("SELECT count(*) FROM hub_ops.inbound_scan_outbox").await, 0);
+    w.db.drop_db().await;
+}
+
+#[tokio::test]
+async fn an_inbound_scan_survives_a_broker_outage() {
+    let Some(w) = world().await else { return };
+    w.store_is("active").await;
+    w.broker.down.store(true, Ordering::SeqCst);
+    let shipment = Uuid::new_v4();
+    assert_eq!(w.induct_route(shipment, "AWB1").await.0, StatusCode::CREATED);
+    assert!(w.scans().is_empty());
+    assert_eq!(w.count("SELECT count(*) FROM hub_ops.inbound_scan_outbox").await, 1);
+    w.broker.down.store(false, Ordering::SeqCst);
+    w.stores.publish_pending(std::time::Duration::ZERO).await.expect("sweep");
+    w.stores.publish_pending(std::time::Duration::ZERO).await.expect("sweep");
+    assert_eq!(w.induct_route(shipment, "AWB1").await.0, StatusCode::CREATED);
+    assert_eq!(w.scans().len(), 1);
     w.db.drop_db().await;
 }

@@ -87,6 +87,18 @@ impl MockInductionRepository {
 
 #[async_trait::async_trait]
 impl InductionRepository for MockInductionRepository {
+    async fn insert_new(&self, induction: &ParcelInduction) -> anyhow::Result<Option<ParcelInduction>> {
+        self.save(induction).await?;
+        Ok(None)
+    }
+
+    async fn sort(&self, id: &InductionId, tenant_id: &TenantId, zone: &str, bay: &str) -> anyhow::Result<Option<ParcelInduction>> {
+        let Some(mut p) = self.find_by_id(id, tenant_id).await? else { return Ok(None) };
+        p.sort_to(zone.to_owned(), bay.to_owned());
+        self.save(&p).await?;
+        Ok(Some(p))
+    }
+
     async fn claim_dispatch(&self, id: &InductionId, tenant_id: &TenantId) -> anyhow::Result<DispatchClaim> {
         let Some(mut p) = self.find_by_id(id, tenant_id).await? else { return Ok(DispatchClaim::NotFound) };
         p.dispatch();

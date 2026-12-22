@@ -115,6 +115,74 @@ impl From<InductionRow> for ParcelInduction {
     }
 }
 
+pub async fn insert_induction(
+    pool: &PgPool,
+    i: &ParcelInduction,
+) -> anyhow::Result<Option<ParcelInduction>> {
+    let mut tx = pool.begin().await?;
+    // Two scans of one parcel write one induction.
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1::text, 2))")
+        .bind(i.shipment_id)
+        .execute(&mut *tx)
+        .await?;
+    let existing: Option<InductionRow> = sqlx::query_as(
+        "SELECT id, hub_id, tenant_id, shipment_id, tracking_number, status, zone, bay,
+                inducted_by, inducted_at, sorted_at, dispatched_at
+           FROM hub_ops.parcel_inductions
+          WHERE tenant_id = $1 AND shipment_id = $2 AND hub_id = $3 LIMIT 1",
+    )
+    .bind(i.tenant_id.inner())
+    .bind(i.shipment_id)
+    .bind(i.hub_id.inner())
+    .fetch_optional(&mut *tx)
+    .await?;
+    if let Some(row) = existing {
+        return Ok(Some(row.into()));
+    }
+    sqlx::query(
+        "INSERT INTO hub_ops.parcel_inductions
+             (id, hub_id, tenant_id, shipment_id, tracking_number, status, inducted_by, inducted_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+    )
+    .bind(i.id.inner())
+    .bind(i.hub_id.inner())
+    .bind(i.tenant_id.inner())
+    .bind(i.shipment_id)
+    .bind(&i.tracking_number)
+    .bind(induction_status_str(&i.status))
+    .bind(i.inducted_by)
+    .bind(i.inducted_at)
+    .execute(&mut *tx)
+    .await?;
+    crate::store_parcels::enqueue_inbound_scan(&mut tx, i).await?;
+    tx.commit().await?;
+    Ok(None)
+}
+
+/// Conditional, so a sort cannot undo a dispatch that got there first.
+pub async fn sort_induction(
+    pool: &PgPool,
+    id: &InductionId,
+    tenant_id: &TenantId,
+    zone: &str,
+    bay: &str,
+) -> anyhow::Result<Option<ParcelInduction>> {
+    let row: Option<InductionRow> = sqlx::query_as(
+        "UPDATE hub_ops.parcel_inductions
+            SET status = 'sorted', zone = $3, bay = $4, sorted_at = NOW()
+          WHERE id = $1 AND tenant_id = $2 AND status IN ('inducted','sorted')
+          RETURNING id, hub_id, tenant_id, shipment_id, tracking_number, status, zone, bay,
+                    inducted_by, inducted_at, sorted_at, dispatched_at",
+    )
+    .bind(id.inner())
+    .bind(tenant_id.inner())
+    .bind(zone)
+    .bind(bay)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(Into::into))
+}
+
 /// Locks the induction, then looks for an open store parcel. Store assignment
 /// takes the same row lock before it writes, so whichever is second sees the
 /// first. The check must be its own statement, after the lock is held.
@@ -292,6 +360,14 @@ impl PgInductionRepository {
 impl InductionRepository for PgInductionRepository {
     async fn claim_dispatch(&self, id: &InductionId, tenant_id: &TenantId) -> anyhow::Result<DispatchClaim> {
         claim_dispatch(&self.pool, id, tenant_id).await
+    }
+
+    async fn insert_new(&self, induction: &ParcelInduction) -> anyhow::Result<Option<ParcelInduction>> {
+        insert_induction(&self.pool, induction).await
+    }
+
+    async fn sort(&self, id: &InductionId, tenant_id: &TenantId, zone: &str, bay: &str) -> anyhow::Result<Option<ParcelInduction>> {
+        sort_induction(&self.pool, id, tenant_id, zone, bay).await
     }
 
     /// Look up a single parcel induction by primary key.

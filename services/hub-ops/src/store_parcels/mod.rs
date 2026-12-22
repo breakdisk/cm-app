@@ -15,6 +15,7 @@ use logisticos_errors::AppError;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+pub(crate) use outbox::enqueue_inbound_scan;
 pub use outbox::ParcelEvents;
 pub use reservation::ReservationClient;
 pub use service::StoreParcels;
@@ -196,8 +197,12 @@ impl HubView {
     }
 }
 
-/// Which shipments last-mile routing must leave alone.
+/// What keeps last-mile routing and store assignment off each other's parcels.
 #[async_trait::async_trait]
 pub trait StoreHold: Send + Sync {
     async fn held_shipments(&self, tenant_id: Uuid, shipment_ids: &[Uuid]) -> anyhow::Result<HashSet<Uuid>>;
+
+    /// Record that a carrier is being asked for this shipment. `false`, and
+    /// nothing recorded, when a store holds it. Commits before returning.
+    async fn mark_carrier_routed(&self, tenant_id: Uuid, hub_id: Uuid, shipment_id: Uuid) -> anyhow::Result<bool>;
 }

@@ -76,6 +76,19 @@ pub struct DeconsolidateCommand {
     pub sla_hours:        i64,
 }
 
+/// Where transfer events go. `KafkaProducer` outside tests.
+#[async_trait::async_trait]
+pub trait TransferEvents: Send + Sync {
+    async fn publish_raw(&self, topic: &str, key: &str, payload: &str) -> anyhow::Result<()>;
+}
+
+#[async_trait::async_trait]
+impl TransferEvents for KafkaProducer {
+    async fn publish_raw(&self, topic: &str, key: &str, payload: &str) -> anyhow::Result<()> {
+        KafkaProducer::publish_raw(self, topic, key, payload).await
+    }
+}
+
 // ── Service ─────────────────────────────────────────────────────────────────────
 
 pub struct HubTransferService {
@@ -87,9 +100,9 @@ pub struct HubTransferService {
     inventory_repo: Arc<dyn HubInventoryRepository>,
     manifest_repo:  Arc<dyn HubTransferManifestRepository>,
     routing_repo:   Arc<dyn HubRoutingConfigRepository>,
-    kafka:          Arc<KafkaProducer>,
-    /// Shipments a store holds are not routed for last mile again.
-    store_hold:     Option<Arc<dyn StoreHold>>,
+    kafka:          Arc<dyn TransferEvents>,
+    /// Keeps a shipment from getting both a carrier and a store.
+    store_hold:     Arc<dyn StoreHold>,
 }
 
 impl HubTransferService {
@@ -103,7 +116,8 @@ impl HubTransferService {
         inventory_repo: Arc<dyn HubInventoryRepository>,
         manifest_repo:  Arc<dyn HubTransferManifestRepository>,
         routing_repo:   Arc<dyn HubRoutingConfigRepository>,
-        kafka:          Arc<KafkaProducer>,
+        kafka:          Arc<dyn TransferEvents>,
+        store_hold:     Arc<dyn StoreHold>,
     ) -> Self {
         Self {
             hub_repo,
@@ -115,14 +129,13 @@ impl HubTransferService {
             manifest_repo,
             routing_repo,
             kafka,
-            store_hold: None,
+            store_hold,
         }
     }
 
-    #[must_use]
-    pub fn with_store_hold(mut self, hold: Arc<dyn StoreHold>) -> Self {
-        self.store_hold = Some(hold);
-        self
+    async fn publish<T: serde::Serialize>(&self, topic: &str, event: &Event<T>) -> anyhow::Result<()> {
+        let body = serde_json::to_string(event)?;
+        self.kafka.publish_raw(topic, &event.tenant_id.to_string(), &body).await
     }
 
     // ── Scans ───────────────────────────────────────────────────────────────────
@@ -160,8 +173,7 @@ impl HubTransferService {
                     server_timestamp: scan.server_timestamp.to_rfc3339(),
                 },
             );
-            self.kafka
-                .publish_event(topics::HUB_PIECE_SCANNED_INBOUND, &event)
+            self.publish(topics::HUB_PIECE_SCANNED_INBOUND, &event)
                 .await
                 .map_err(AppError::Internal)?;
         }
@@ -209,8 +221,7 @@ impl HubTransferService {
                 arrived_at:   container.arrived_at.unwrap_or_else(Utc::now).to_rfc3339(),
             },
         );
-        self.kafka
-            .publish_event(topics::CONTAINER_ARRIVED_AT_PORT, &event)
+        self.publish(topics::CONTAINER_ARRIVED_AT_PORT, &event)
             .await
             .map_err(AppError::Internal)?;
         Ok(container)
@@ -243,8 +254,7 @@ impl HubTransferService {
                 held_at:      Utc::now().to_rfc3339(),
             },
         );
-        self.kafka
-            .publish_event(topics::CONTAINER_CUSTOMS_HOLD, &event)
+        self.publish(topics::CONTAINER_CUSTOMS_HOLD, &event)
             .await
             .map_err(AppError::Internal)?;
         Ok(container)
@@ -283,8 +293,7 @@ impl HubTransferService {
                 cleared_at:         manifest.cleared_at.unwrap_or_else(Utc::now).to_rfc3339(),
             },
         );
-        self.kafka
-            .publish_event(topics::CONTAINER_CUSTOMS_CLEARED, &event)
+        self.publish(topics::CONTAINER_CUSTOMS_CLEARED, &event)
             .await
             .map_err(AppError::Internal)?;
         Ok(container)
@@ -311,8 +320,7 @@ impl HubTransferService {
                 released_at:  Utc::now().to_rfc3339(),
             },
         );
-        self.kafka
-            .publish_event(topics::CONTAINER_RELEASED_DOMESTIC, &event)
+        self.publish(topics::CONTAINER_RELEASED_DOMESTIC, &event)
             .await
             .map_err(AppError::Internal)?;
         Ok(container)
@@ -360,8 +368,7 @@ impl HubTransferService {
                 deconsolidated_at:  Utc::now().to_rfc3339(),
             },
         );
-        self.kafka
-            .publish_event(topics::CONTAINER_DECONSOLIDATED, &event)
+        self.publish(topics::CONTAINER_DECONSOLIDATED, &event)
             .await
             .map_err(AppError::Internal)?;
 
@@ -393,13 +400,11 @@ impl HubTransferService {
         let window_mins  = config.as_ref().map(|c| c.auto_fallback_window_mins).unwrap_or(0);
         let now = Utc::now().to_rfc3339();
 
-        let held = match &self.store_hold {
-            Some(hold) => hold
-                .held_shipments(tenant_id, shipment_ids)
-                .await
-                .map_err(AppError::Internal)?,
-            None => std::collections::HashSet::new(),
-        };
+        let held = self
+            .store_hold
+            .held_shipments(tenant_id, shipment_ids)
+            .await
+            .map_err(AppError::Internal)?;
 
         for &shipment_id in shipment_ids {
             if held.contains(&shipment_id) {
@@ -408,6 +413,16 @@ impl HubTransferService {
             }
             match routing_type {
                 RoutingType::Carrier => {
+                    // Committed before publishing; a redelivery publishes again.
+                    let free = self
+                        .store_hold
+                        .mark_carrier_routed(tenant_id, hub_id, shipment_id)
+                        .await
+                        .map_err(AppError::Internal)?;
+                    if !free {
+                        tracing::info!(shipment_id = %shipment_id, "held by a store, not routed");
+                        continue;
+                    }
                     let event = Event::new(
                         "hub-ops",
                         "hub.shipment.carrier_booking_requested",
@@ -424,8 +439,7 @@ impl HubTransferService {
                             requested_at: now.clone(),
                         },
                     );
-                    self.kafka
-                        .publish_event(topics::HUB_CARRIER_BOOKING_REQUESTED, &event)
+                    self.publish(topics::HUB_CARRIER_BOOKING_REQUESTED, &event)
                         .await
                         .map_err(AppError::Internal)?;
                 }
@@ -448,8 +462,7 @@ impl HubTransferService {
                             requested_at: now.clone(),
                         },
                     );
-                    self.kafka
-                        .publish_event(topics::HUB_DISPATCH_REQUESTED, &event)
+                    self.publish(topics::HUB_DISPATCH_REQUESTED, &event)
                         .await
                         .map_err(AppError::Internal)?;
                 }

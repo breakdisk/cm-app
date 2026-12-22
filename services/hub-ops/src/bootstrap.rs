@@ -173,6 +173,23 @@ impl InductionRepository for PgInductionRepository {
     ) -> anyhow::Result<DispatchClaim> {
         crate::infrastructure::db::claim_dispatch(&self.pool, id, tenant_id).await
     }
+
+    async fn insert_new(
+        &self,
+        induction: &crate::domain::entities::ParcelInduction,
+    ) -> anyhow::Result<Option<crate::domain::entities::ParcelInduction>> {
+        crate::infrastructure::db::insert_induction(&self.pool, induction).await
+    }
+
+    async fn sort(
+        &self,
+        id: &crate::domain::entities::InductionId,
+        tenant_id: &logisticos_types::TenantId,
+        zone: &str,
+        bay: &str,
+    ) -> anyhow::Result<Option<crate::domain::entities::ParcelInduction>> {
+        crate::infrastructure::db::sort_induction(&self.pool, id, tenant_id, zone, bay).await
+    }
     async fn find_by_id(
         &self,
         id: &crate::domain::entities::InductionId,
@@ -1444,6 +1461,7 @@ async fn induct(State(s): State<AppState>, claims: AuthClaims, Json(mut cmd): Js
     cmd.inducted_by = Some(claims.user_id);
     let tenant_id = logisticos_types::TenantId::from_uuid(claims.tenant_id);
     let induction = s.svc.induct_parcel(&tenant_id, cmd).await?;
+    s.store_parcels.publish_inbound_scan(claims.tenant_id, induction.id.inner()).await;
     Ok::<_, AppError>((StatusCode::CREATED, Json(induction)))
 }
 
@@ -2293,7 +2311,8 @@ pub async fn run() -> anyhow::Result<()> {
         Arc::new(PgHubTransferManifestRepository::new(pool.clone())),
         Arc::new(PgHubRoutingConfigRepository::new(pool.clone())),
         kafka.clone(),
-    ).with_store_hold(store_parcels.clone()));
+        store_parcels.clone(),
+    ));
 
     let payments_url      = cfg.payments.url.clone();
     let pod_url           = cfg.pod.url.clone();

@@ -168,6 +168,11 @@ impl StoreParcels {
             return Err(StoreError::ParcelNotInHub);
         }
 
+        // Checked again under lock below; this spares dispatch a reservation.
+        if carrier_routed(&self.pool, tenant, shipment_id).await? {
+            return Err(StoreError::Refused("routed_to_carrier".to_owned()));
+        }
+
         let job = self
             .reservations
             .reserve(&ReserveRequest {
@@ -184,6 +189,7 @@ impl StoreParcels {
         }
 
         let mut tx = self.pool.begin().await?;
+        lock_shipment(&mut tx, shipment_id).await?;
         // Against a job event for this job arriving while we write the parcel.
         lock_job(&mut tx, job.job_id).await?;
         let early: Option<(String, i64, Option<Uuid>)> = sqlx::query_as(
@@ -211,6 +217,9 @@ impl StoreParcels {
         .await?;
         if still_waiting.is_none() {
             return Err(StoreError::ParcelNotInHub);
+        }
+        if carrier_routed(&mut *tx, tenant, shipment_id).await? {
+            return Err(StoreError::Refused("routed_to_carrier".to_owned()));
         }
         let inserted: Option<Parcel> = sqlx::query_as(concat!(
             "INSERT INTO hub_ops.store_parcels AS p
@@ -628,7 +637,14 @@ impl StoreParcels {
 
     /// Send what an earlier publish left behind.
     pub async fn publish_pending(&self, older_than: Duration) -> anyhow::Result<()> {
-        outbox::sweep(&self.pool, self.events.as_ref(), older_than).await
+        let parcels = outbox::sweep(&self.pool, self.events.as_ref(), older_than).await;
+        let scans = outbox::sweep_scans(&self.pool, self.events.as_ref(), older_than).await;
+        parcels.and(scans)
+    }
+
+    /// Send an induction's inbound scan at once; the sweeper retries it.
+    pub async fn publish_inbound_scan(&self, tenant_id: Uuid, induction_id: Uuid) {
+        outbox::flush_scan_now(&self.pool, self.events.as_ref(), tenant_id, induction_id).await;
     }
 
     async fn recorded_by_awb(
@@ -802,8 +818,68 @@ async fn adjust_load(conn: &mut PgConnection, tenant: Uuid, hub: Uuid, by: i64) 
     Ok(())
 }
 
+/// Shared by assignment and carrier routing, induction row or not. Taken before
+/// any induction row lock.
+async fn lock_shipment(conn: &mut PgConnection, shipment_id: Uuid) -> Result<(), sqlx::Error> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1::text, 1))")
+        .bind(shipment_id)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+async fn carrier_routed<'e>(
+    db: impl sqlx::PgExecutor<'e>,
+    tenant_id: Uuid,
+    shipment_id: Uuid,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM hub_ops.carrier_routed_shipments
+          WHERE tenant_id = $1 AND shipment_id = $2)",
+    )
+    .bind(tenant_id)
+    .bind(shipment_id)
+    .fetch_one(db)
+    .await
+}
+
 #[async_trait::async_trait]
 impl StoreHold for StoreParcels {
+    async fn mark_carrier_routed(&self, tenant_id: Uuid, hub_id: Uuid, shipment_id: Uuid) -> anyhow::Result<bool> {
+        let mut tx = self.pool.begin().await?;
+        lock_shipment(&mut tx, shipment_id).await?;
+        sqlx::query(
+            "SELECT id FROM hub_ops.parcel_inductions
+              WHERE tenant_id = $1 AND shipment_id = $2 ORDER BY id FOR UPDATE",
+        )
+        .bind(tenant_id)
+        .bind(shipment_id)
+        .fetch_all(&mut *tx)
+        .await?;
+        let held: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM hub_ops.store_parcels
+              WHERE tenant_id = $1 AND shipment_id = $2 AND status NOT IN ('delivered','returned'))",
+        )
+        .bind(tenant_id)
+        .bind(shipment_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if held {
+            return Ok(false);
+        }
+        sqlx::query(
+            "INSERT INTO hub_ops.carrier_routed_shipments (tenant_id, shipment_id, hub_id)
+             VALUES ($1, $2, $3) ON CONFLICT (tenant_id, shipment_id) DO NOTHING",
+        )
+        .bind(tenant_id)
+        .bind(shipment_id)
+        .bind(hub_id)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
     async fn held_shipments(&self, tenant_id: Uuid, shipment_ids: &[Uuid]) -> anyhow::Result<HashSet<Uuid>> {
         let held: Vec<Uuid> = sqlx::query_scalar(
             "SELECT shipment_id FROM hub_ops.store_parcels

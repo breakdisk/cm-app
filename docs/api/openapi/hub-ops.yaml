@@ -229,6 +229,9 @@ paths:
         already been inducted, the existing record is returned unchanged with
         status 201.
 
+        In a tenant with an active store, a new induction also publishes
+        `hub.piece.scanned_inbound` for the shipment.
+
         Requires `shipment:update` permission. The hub must belong to the
         caller's tenant.
       requestBody:
@@ -317,6 +320,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/InductionRecord"
+        "409":
+          description: The parcel has already left the hub
         "401":
           $ref: "#/components/responses/Unauthorized"
         "403":
@@ -427,6 +432,7 @@ paths:
             `error.code` is one of dispatch's `store_not_active`, `store_at_capacity`, `no_rate`,
             `cod_not_supported`, `shipment_busy`, `shipment_not_eligible`; or `parcel_not_in_hub`,
             `client_ref_reused`, `job_cancelled` (the reserved job ended before the parcel was written),
+            `routed_to_carrier` (deconsolidation already asked a carrier for this shipment),
             or `parcel_<status>` when the shipment already has an open store parcel.
             If the response is lost, repeat the same request with the same client_ref.
         "503":
