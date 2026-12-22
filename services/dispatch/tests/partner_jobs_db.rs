@@ -988,6 +988,26 @@ async fn a_store_and_a_carrier_never_both_get_a_shipment() {
         .map(|r| r.shipment_id)
         .collect();
     assert_eq!(swept, [waiting], "no driver of ours for a shipment a carrier was asked to take");
+    let offered = queue.list_pending(e.tenant).await.expect("driver available");
+    assert_eq!(offered.iter().map(|r| r.shipment_id).collect::<Vec<_>>(), [waiting]);
+    assert!(!queue.claim_automatically(booked).await.expect("claim"));
+
+    // Listed before the carrier was asked, claimed while the booking is made.
+    let booking = queue.lock_for_carrier_booking(e.tenant, waiting).await.expect("lock").expect("free");
+    let claiming = tokio::spawn({
+        let queue = PgDispatchQueueRepository::new(e.pool.clone());
+        async move { queue.claim_automatically(waiting).await.expect("claim") }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(!claiming.is_finished(), "the claim waits for the booking");
+    booking.commit().await.expect("commit");
+    assert!(!claiming.await.expect("task"));
+    // A booking that fell through leaves the shipment to the drivers.
+    let freed = e.shipment(9).await;
+    drop(queue.lock_for_carrier_booking(e.tenant, freed).await.expect("lock").expect("free"));
+    assert!(queue.claim_automatically(freed).await.expect("claim"));
+    // A person may still choose one of our drivers.
+    assert!(queue.claim_for_dispatch(booked).await.expect("claim"));
 
     let reserved = e.shipment(2).await;
     e.job_of(reserved).await;

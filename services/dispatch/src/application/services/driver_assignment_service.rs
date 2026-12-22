@@ -27,6 +27,8 @@ use crate::{
 enum ClaimMode {
     /// Ordinary dispatch: claims `pending`, reverts to `pending`.
     Pending,
+    /// The same with nobody deciding: not a shipment a carrier was asked to take.
+    Automatic,
     /// Marketplace assign: claims the `held` row owned by this booking, reverts to `held`.
     Marketplace { booking_id: Uuid },
 }
@@ -471,6 +473,23 @@ impl DriverAssignmentService {
         cmd: QuickDispatchCommand,
         agreed_payout_cents: Option<i64>,
     ) -> AppResult<DriverAssignment> {
+        self.dispatch_queued(tenant_id, cmd, agreed_payout_cents, ClaimMode::Pending).await
+    }
+
+    /// A retry over the queue: the nearest driver, unless a carrier was asked
+    /// to take the shipment meanwhile.
+    pub async fn auto_dispatch(&self, tenant_id: TenantId, shipment_id: Uuid) -> AppResult<DriverAssignment> {
+        let cmd = QuickDispatchCommand { shipment_id, preferred_driver_id: None };
+        self.dispatch_queued(tenant_id, cmd, None, ClaimMode::Automatic).await
+    }
+
+    async fn dispatch_queued(
+        &self,
+        tenant_id: TenantId,
+        cmd: QuickDispatchCommand,
+        agreed_payout_cents: Option<i64>,
+        mode: ClaimMode,
+    ) -> AppResult<DriverAssignment> {
         // 1. Load shipment from queue
         let queue_item = self.queue_repo
             .find_by_shipment(cmd.shipment_id)
@@ -574,7 +593,7 @@ impl DriverAssignmentService {
         };
 
         self.dispatch_to_driver(
-            tenant_id, &queue_item, driver_id, agreed_payout_cents, ClaimMode::Pending,
+            tenant_id, &queue_item, driver_id, agreed_payout_cents, mode,
         ).await
     }
 
@@ -643,6 +662,7 @@ impl DriverAssignmentService {
         let assignment_id = Uuid::new_v4();
         let claimed = match mode {
             ClaimMode::Pending => self.queue_repo.claim_for_dispatch(shipment_id).await,
+            ClaimMode::Automatic => self.queue_repo.claim_automatically(shipment_id).await,
             ClaimMode::Marketplace { booking_id } => self.queue_repo
                 .claim_held_for_marketplace(tenant_id.inner(), shipment_id, booking_id, assignment_id)
                 .await,
@@ -651,7 +671,10 @@ impl DriverAssignmentService {
         if !claimed {
             return Err(AppError::BusinessRule(format!(
                 "Shipment {shipment_id} is no longer {} — cannot dispatch",
-                match mode { ClaimMode::Pending => "pending", ClaimMode::Marketplace { .. } => "held for this booking" },
+                match mode {
+                    ClaimMode::Pending | ClaimMode::Automatic => "pending",
+                    ClaimMode::Marketplace { .. } => "held for this booking",
+                },
             )));
         }
 
@@ -713,7 +736,7 @@ impl DriverAssignmentService {
             Ok(a) => a,
             Err(e) => {
                 let reverted = match mode {
-                    ClaimMode::Pending => self.queue_repo
+                    ClaimMode::Pending | ClaimMode::Automatic => self.queue_repo
                         .cancel_dispatch(shipment_id, tenant_id.inner()).await,
                     ClaimMode::Marketplace { booking_id } => self.queue_repo
                         .revert_marketplace_claim(tenant_id.inner(), shipment_id, booking_id).await,

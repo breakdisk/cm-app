@@ -17,7 +17,6 @@ use logisticos_types::TenantId;
 use std::sync::Arc;
 use tokio::sync::watch;
 
-use crate::application::commands::QuickDispatchCommand;
 use crate::application::services::DriverAssignmentService;
 use crate::infrastructure::db::dispatch_queue_repo::{DispatchQueueRepository, PgDispatchQueueRepository};
 use sqlx::PgPool;
@@ -69,12 +68,8 @@ pub async fn handle_driver_available(
 
     for row in pending {
         let shipment_id = row.shipment_id;
-        let cmd = QuickDispatchCommand {
-            shipment_id,
-            preferred_driver_id: None,
-        };
         match dispatch_service
-            .quick_dispatch(TenantId::from_uuid(tenant_id), cmd)
+            .auto_dispatch(TenantId::from_uuid(tenant_id), shipment_id)
             .await
         {
             Ok(assignment) => {

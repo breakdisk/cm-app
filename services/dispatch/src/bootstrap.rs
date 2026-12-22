@@ -407,12 +407,8 @@ pub async fn run() -> anyhow::Result<()> {
             if pending.is_empty() { continue; }
             tracing::info!(count = pending.len(), "dispatch-sweep: retrying pending queue items");
             for row in pending {
-                let cmd = QuickDispatchCommand {
-                    shipment_id:         row.shipment_id,
-                    preferred_driver_id: None,
-                };
                 match dispatch_svc_sweep
-                    .quick_dispatch(TenantId::from_uuid(row.tenant_id), cmd)
+                    .auto_dispatch(TenantId::from_uuid(row.tenant_id), row.shipment_id)
                     .await
                 {
                     Ok(a) => tracing::info!(

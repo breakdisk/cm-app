@@ -131,6 +131,7 @@ const ENDABLE_ROW: &str = "(q.status = 'held'
 pub trait DispatchQueueRepository: Send + Sync {
     async fn upsert(&self, row: &DispatchQueueRow) -> anyhow::Result<()>;
     async fn find_by_shipment(&self, shipment_id: Uuid) -> anyhow::Result<Option<DispatchQueueRow>>;
+    /// What may be given to a driver now without anyone deciding.
     async fn list_pending(&self, tenant_id: Uuid) -> anyhow::Result<Vec<DispatchQueueRow>>;
     /// Filter by status — pass `Some("dispatched")` for the Dispatched tab,
     /// `Some("pending")` for the queue, or `None` for the All tab.
@@ -144,6 +145,11 @@ pub trait DispatchQueueRepository: Send + Sync {
     /// it; false when the row is held, already dispatched, cancelled or absent.
     /// Platform dispatch paths must win this before emitting any event.
     async fn claim_for_dispatch(&self, shipment_id: Uuid) -> anyhow::Result<bool>;
+    /// `claim_for_dispatch` with nobody deciding: refuses a shipment a carrier
+    /// was asked to take.
+    async fn claim_automatically(&self, shipment_id: Uuid) -> anyhow::Result<bool> {
+        self.claim_for_dispatch(shipment_id).await
+    }
     /// Increment attempt counter and record the reason. Called by the
     /// shipment consumer when quick_dispatch fails so the admin console
     /// can visually flag shipments needing manual intervention.
@@ -447,19 +453,23 @@ impl PgDispatchQueueRepository {
         &self.pool
     }
 
-    /// Holds the shipment's queue row until the carrier booking is recorded;
-    /// a store reservation takes the same lock. `None` when a store has it.
+    /// Marks the shipment as a carrier's and holds its queue row until the
+    /// booking is recorded; a store reservation and a driver claim take the
+    /// same lock. `None` when a store has it. Dropping the transaction undoes
+    /// the mark.
     pub async fn lock_for_carrier_booking(
         &self,
         tenant_id: Uuid,
         shipment_id: Uuid,
     ) -> anyhow::Result<Option<sqlx::Transaction<'static, sqlx::Postgres>>> {
         let mut tx = self.pool.begin().await?;
-        sqlx::query("SELECT 1 FROM dispatch.dispatch_queue WHERE shipment_id = $1 AND tenant_id = $2 FOR UPDATE")
-            .bind(shipment_id)
-            .bind(tenant_id)
-            .execute(&mut *tx)
-            .await?;
+        sqlx::query(
+            "UPDATE dispatch.dispatch_queue SET carrier_asked_at = NOW() WHERE shipment_id = $1 AND tenant_id = $2",
+        )
+        .bind(shipment_id)
+        .bind(tenant_id)
+        .execute(&mut *tx)
+        .await?;
         // A new statement: it sees a reservation the lock waited for.
         let with_store: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM dispatch.partner_delivery_jobs
@@ -863,7 +873,14 @@ impl DispatchQueueRepository for PgDispatchQueueRepository {
         // What may be dispatched now; the console's tabs use `list_by_status`.
         let now = chrono::Utc::now();
         let mut rows = self.list_by_status(tenant_id, Some("pending")).await?;
-        rows.retain(|r| r.not_before.is_none_or(|t| t <= now));
+        let with_carrier: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT shipment_id FROM dispatch.dispatch_queue
+              WHERE tenant_id = $1 AND status = 'pending' AND carrier_asked_at IS NOT NULL",
+        )
+        .bind(tenant_id)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.retain(|r| r.not_before.is_none_or(|t| t <= now) && !with_carrier.contains(&r.shipment_id));
         Ok(rows)
     }
 
@@ -934,6 +951,21 @@ impl DispatchQueueRepository for PgDispatchQueueRepository {
              SET status = 'dispatched', dispatched_at = NOW()
              WHERE shipment_id = $1 AND status = 'pending'
                AND marketplace_booking_id IS NULL
+               AND (not_before IS NULL OR not_before <= NOW())",
+        )
+        .bind(shipment_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    async fn claim_automatically(&self, shipment_id: Uuid) -> anyhow::Result<bool> {
+        let result = sqlx::query(
+            "UPDATE dispatch.dispatch_queue
+             SET status = 'dispatched', dispatched_at = NOW()
+             WHERE shipment_id = $1 AND status = 'pending'
+               AND marketplace_booking_id IS NULL
+               AND carrier_asked_at IS NULL
                AND (not_before IS NULL OR not_before <= NOW())",
         )
         .bind(shipment_id)
@@ -1019,12 +1051,7 @@ impl DispatchQueueRepository for PgDispatchQueueRepository {
                -- for that lead; it is never handed to whoever is nearest.
                AND service_type <> 'home_move'
                AND (not_before IS NULL OR not_before <= NOW())
-               -- A carrier was asked to take it from the hub. It stays queued
-               -- so a person can still give it to a driver.
-               AND NOT EXISTS (SELECT 1 FROM dispatch.handled_hub_dispatches h
-                                WHERE h.shipment_id = dispatch_queue.shipment_id
-                                  AND h.tenant_id = dispatch_queue.tenant_id
-                                  AND h.answer = 'carrier')
+               AND carrier_asked_at IS NULL
              ORDER BY queued_at ASC",
         )
         .fetch_all(&self.pool)

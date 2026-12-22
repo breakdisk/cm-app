@@ -80,7 +80,15 @@ CREATE TABLE IF NOT EXISTS dispatch.outbox (
 );
 CREATE INDEX IF NOT EXISTS idx_outbox_unpublished ON dispatch.outbox (seq) WHERE published_at IS NULL;
 
--- Whether a carrier was asked to take a shipment: read by the reservation and
--- by every pass over the queue.
+-- When a carrier was asked to take a shipment from the hub. It stays queued so
+-- a person can still give it to a driver; nothing automatic may. On the row
+-- itself, so that a claim waiting for the row's lock sees it.
+ALTER TABLE dispatch.dispatch_queue ADD COLUMN IF NOT EXISTS carrier_asked_at TIMESTAMPTZ;
+UPDATE dispatch.dispatch_queue q SET carrier_asked_at = h.handled_at
+  FROM dispatch.handled_hub_dispatches h
+ WHERE h.shipment_id = q.shipment_id AND h.tenant_id = q.tenant_id
+   AND h.answer = 'carrier' AND q.carrier_asked_at IS NULL;
+
+-- A reservation asks whether a carrier has the shipment.
 CREATE INDEX IF NOT EXISTS idx_handled_hub_dispatches_shipment
     ON dispatch.handled_hub_dispatches (shipment_id);

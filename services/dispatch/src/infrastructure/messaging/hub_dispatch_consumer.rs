@@ -154,9 +154,7 @@ pub async fn handle_hub_dispatch(
     };
 
     // Taken between the read above and the claim.
-    if repo.find_by_shipment(d.shipment_id).await?.is_some_and(|r| {
-        r.tenant_id == d.tenant_id && r.status != "pending" && !earlier_leg(&r, event.time)
-    }) {
+    if taken(repo, &d, event.time).await? {
         return Ok(());
     }
 
@@ -187,6 +185,10 @@ pub async fn handle_hub_dispatch(
         tracing::info!(shipment_id = %d.shipment_id, "hub dispatch: a store has the shipment — no carrier booked");
         return Ok(());
     };
+    // Under the lock no driver can claim it any more, but one may have just now.
+    if taken(repo, &d, event.time).await? {
+        return Ok(());
+    }
     // The same id on every publish of this request's booking.
     let id = Uuid::from_u128(event.id.as_u128() ^ CARRIER_BOOKING_ID_SALT);
     let fallback = Event::with_id(id, "dispatch", HUB_CARRIER_BOOKING_REQUESTED, d.tenant_id, payload);
@@ -198,6 +200,17 @@ pub async fn handle_hub_dispatch(
             "hub dispatch answered but not recorded — do not replay this event");
     }
     Ok(())
+}
+
+/// Somebody holds the shipment for the last mile.
+async fn taken(
+    repo: &PgDispatchQueueRepository,
+    d: &HubDispatchRequested,
+    asked_at: chrono::DateTime<chrono::Utc>,
+) -> anyhow::Result<bool> {
+    Ok(repo.find_by_shipment(d.shipment_id).await?.is_some_and(|r| {
+        r.tenant_id == d.tenant_id && r.status != "pending" && !earlier_leg(&r, asked_at)
+    }))
 }
 
 /// Dispatched before the hub asked: that driver brought the parcel in, and the
