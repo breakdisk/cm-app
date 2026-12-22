@@ -392,7 +392,10 @@ async fn a_driver_login_is_refused_tenant_wide_hub_reads() {
 #[tokio::test]
 async fn customer_and_merchant_logins_are_refused_every_hub_read() {
     let w = world();
-    for roles in [&["customer"][..], &["merchant"], &["customer", "driver"]] {
+    for roles in [
+        &["customer"][..], &["merchant"], &["customer", "driver"],
+        &["merchant", "finance"], &["customer", "store_clerk"], &["some_future_role"], &[],
+    ] {
         for uri in office_reads(&w) {
             assert_eq!(get_as(&w, roles, &uri).await, StatusCode::FORBIDDEN, "{roles:?} {uri}");
         }
@@ -400,7 +403,7 @@ async fn customer_and_merchant_logins_are_refused_every_hub_read() {
         assert_eq!(ws.expect_err("ws").status(), StatusCode::FORBIDDEN, "{roles:?}");
     }
     let awb = "/v1/hub-transfer/shipment-by-awb?awb=X1";
-    for roles in [&["customer"][..], &["merchant"]] {
+    for roles in [&["customer"][..], &["merchant"], &["merchant", "finance"], &[]] {
         assert_eq!(get_as(&w, roles, awb).await, StatusCode::FORBIDDEN, "{roles:?}");
     }
 }

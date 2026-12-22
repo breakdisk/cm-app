@@ -2407,7 +2407,7 @@ async fn shipment_by_awb_handler(
     // A hub-scanner tool that resolves any tracking number in the tenant. A
     // token bound to a partner, a store rider's included, has no business here.
     logisticos_auth::partner::require_unscoped(&claims, "shipment lookup by AWB")?;
-    driver_scope::refuse_clients(&claims)?;
+    driver_scope::require_office_or_driver(&claims)?;
 
     #[derive(sqlx::FromRow)]
     struct AwbRow {
