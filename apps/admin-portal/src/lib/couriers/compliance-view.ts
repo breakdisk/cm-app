@@ -15,6 +15,7 @@
  * collapses into `null`.
  */
 import type { AdminCourier } from "@/lib/api/couriers";
+import { courierState } from "./approval-view";
 
 export type ComplianceKind = "unsupported" | "not-onboarded" | "known";
 
@@ -123,6 +124,9 @@ const STALE_FIX_MINUTES = 10;
 export function dispatchView(c: AdminCourier, nowMs: number): DispatchView {
   const reason = c.block_reason ?? derivedBlockReason(c);
 
+  if (reason === "awaiting_approval") {
+    return { label: "awaiting approval", tone: "text-amber-300" };
+  }
   if (reason === "suspended") {
     return { label: "suspended by ops", tone: "text-rose-300" };
   }
@@ -159,15 +163,17 @@ export function dispatchView(c: AdminCourier, nowMs: number): DispatchView {
 }
 
 /**
- * The two reasons a legacy payload still makes visible, in the server's order.
+ * The reasons a payload without `block_reason` still makes visible, in the
+ * server's order.
  *
  * `Courier::dispatch_block` checks `!is_active` before `status != Available`
- * before compliance. Reproducing the first two exactly is what makes this
- * fallback safe: it is not a second opinion, it is the same rule over the same
- * two fields, and it stops where the payload stops knowing.
+ * before compliance. Reproducing that order is what makes this fallback safe:
+ * it is not a second opinion, it is the same rule over the same fields, and it
+ * stops where the payload stops knowing.
  */
-function derivedBlockReason(c: AdminCourier): "suspended" | "off_duty" | null {
-  if (!c.is_active) return "suspended";
+function derivedBlockReason(c: AdminCourier): "awaiting_approval" | "suspended" | "off_duty" | null {
+  const state = courierState(c);
+  if (state !== "active") return state;
   if (c.status !== "available") return "off_duty";
   return null;
 }
@@ -176,6 +182,7 @@ export interface CourierCounts {
   total:        number;
   dispatchable: number;
   suspended:    number;
+  awaitingApproval: number;
   /** `null` when no courier in the list carries a compliance verdict. */
   complianceBlocked: number | null;
   /** `null` when no courier in the list carries a compliance verdict. */
@@ -203,7 +210,8 @@ export function courierCounts(couriers: AdminCourier[]): CourierCounts {
   return {
     total:        couriers.length,
     dispatchable: couriers.filter((c) => c.dispatchable).length,
-    suspended:    couriers.filter((c) => !c.is_active).length,
+    suspended:    couriers.filter((c) => courierState(c) === "suspended").length,
+    awaitingApproval: couriers.filter((c) => courierState(c) === "awaiting_approval").length,
     complianceBlocked: known.length === 0
       ? null
       : known.filter((c) => c.compliance_assignable === false).length,
