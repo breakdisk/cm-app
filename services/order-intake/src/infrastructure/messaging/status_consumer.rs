@@ -14,12 +14,14 @@
 //! network. The shipment status must reflect the physical pickup regardless.
 //!
 //! All messages are wrapped in Event<T> by KafkaProducer — unwrap `.data` before using payload.
+//!
+//! A failed event is retried, then dead-lettered (ADR-0020). Retrying is safe
+//! because an event is applied to a shipment once (by event id), a late one
+//! cannot replace a newer status, and driver-ops credits each share once.
 
-use rdkafka::{
-    consumer::{CommitMode, Consumer, StreamConsumer},
-    Message,
-};
-use serde::{Deserialize, Serialize};
+use chrono::{DateTime, Utc};
+use logisticos_events::{consumer::KafkaConsumer, retry::{Permanent, RetryPolicy}};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sqlx::PgPool;
 use uuid::Uuid;
 use logisticos_events::{Event, topics};
@@ -123,71 +125,69 @@ pub async fn start_status_consumer(
     pool: PgPool,
     home: Option<HomeDelivery>,
 ) -> anyhow::Result<()> {
-    use rdkafka::config::ClientConfig;
-    let consumer: StreamConsumer = ClientConfig::new()
-        .set("bootstrap.servers", brokers)
-        .set("group.id", format!("{}-status", group_id))
-        .set("auto.offset.reset", "earliest")
-        .set("enable.auto.commit", "false")
-        .create()?;
+    let consumer = KafkaConsumer::new(
+        brokers,
+        &format!("{}-status", group_id),
+        &[
+            topics::DRIVER_ASSIGNED,
+            topics::PICKUP_COMPLETED,
+            topics::PICKUP_CAPTURED,
+            topics::DELIVERY_ATTEMPTED,
+            topics::DELIVERY_COMPLETED,
+            topics::DELIVERY_FAILED,
+            // Cross-border hub transfer milestones
+            topics::HUB_PIECE_SCANNED_INBOUND,
+            topics::CONTAINER_DEPARTED,
+            topics::CONTAINER_CUSTOMS_HOLD,
+            topics::CONTAINER_CUSTOMS_CLEARED,
+            topics::CONTAINER_DECONSOLIDATED,
+            topics::HUB_DISPATCH_REQUESTED,
+            topics::HUB_CARRIER_BOOKING_REQUESTED,
+            // Consolidation milestones
+            topics::CONSOLIDATION_PLAN_LOADED,
+        ],
+    )?
+    .with_retry(RetryPolicy::idempotent());
 
-    consumer.subscribe(&[
-        topics::DRIVER_ASSIGNED,
-        topics::PICKUP_COMPLETED,
-        topics::PICKUP_CAPTURED,
-        topics::DELIVERY_ATTEMPTED,
-        topics::DELIVERY_COMPLETED,
-        topics::DELIVERY_FAILED,
-        // Cross-border hub transfer milestones
-        topics::HUB_PIECE_SCANNED_INBOUND,
-        topics::CONTAINER_DEPARTED,
-        topics::CONTAINER_CUSTOMS_HOLD,
-        topics::CONTAINER_CUSTOMS_CLEARED,
-        topics::CONTAINER_DECONSOLIDATED,
-        topics::HUB_DISPATCH_REQUESTED,
-        topics::HUB_CARRIER_BOOKING_REQUESTED,
-        // Consolidation milestones
-        topics::CONSOLIDATION_PLAN_LOADED,
-    ])?;
-
-    loop {
-        match consumer.recv().await {
-            Ok(msg) => {
-                let payload = match msg.payload() {
-                    Some(p) => p,
-                    None => {
-                        consumer.commit_message(&msg, CommitMode::Async).ok();
-                        continue;
-                    }
-                };
-                let topic = msg.topic();
-                if let Err(e) = handle(&pool, topic, payload).await {
-                    tracing::warn!(topic, err = %e, "status consumer: handler error (skipping)");
-                }
-                // A delivered home move: the support lead's and the addenda's
-                // shares. Idempotent downstream; a failure waits for ops.
+    let home = home.map(std::sync::Arc::new);
+    consumer
+        .run(move |topic, json| {
+            let pool = pool.clone();
+            let home = home.clone();
+            async move {
+                let payload = serde_json::to_vec(&json)?;
+                handle(&pool, &topic, &payload).await?;
+                // A delivered home move: the support lead's and the addenda's shares.
                 if topic == topics::DELIVERY_COMPLETED {
-                    if let Some(h) = &home {
-                        if let Ok(evt) = serde_json::from_slice::<Event<DeliveryCompletedEvt>>(payload) {
-                            // Credit only a shipment the event's own tenant owns.
-                            let owner = shipment_tenant(&pool, evt.data.shipment_id).await.ok().flatten();
-                            if tenant_gate(evt.tenant_id, owner) != TenantGate::Owned {
-                                tracing::warn!(shipment_id = %evt.data.shipment_id, event_tenant = %evt.tenant_id, shipment_tenant = ?owner,
-                                    "delivery event tenant does not own the shipment - home shares not credited");
-                            } else if let Err(e) = crate::application::services::home_settlement::credit_on_delivery(&pool, &h.teams, &h.rates, evt.data.shipment_id).await {
-                                tracing::error!(shipment_id = %evt.data.shipment_id, err = %e, "home move delivered but its shares were not credited");
-                            }
-                        }
+                    if let Some(h) = home {
+                        credit_home_shares(&pool, &h, &payload).await?;
                     }
                 }
-                consumer.commit_message(&msg, CommitMode::Async).ok();
+                Ok(())
             }
-            Err(e) => {
-                tracing::error!(err = %e, "status consumer: recv error");
-                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-            }
-        }
+        })
+        .await
+}
+
+async fn credit_home_shares(pool: &PgPool, home: &HomeDelivery, payload: &[u8]) -> anyhow::Result<()> {
+    // `handle` has already refused a payload that does not decode.
+    let evt: Event<DeliveryCompletedEvt> = decode(payload)?;
+    // Credit only a shipment the event's own tenant owns.
+    let owner = shipment_tenant(pool, evt.data.shipment_id).await?;
+    if tenant_gate(evt.tenant_id, owner) != TenantGate::Owned {
+        tracing::warn!(shipment_id = %evt.data.shipment_id, event_tenant = %evt.tenant_id, shipment_tenant = ?owner,
+            "delivery event tenant does not own the shipment - home shares not credited");
+        return Ok(());
     }
+    crate::application::services::home_settlement::credit_on_delivery(pool, &home.teams, &home.rates, evt.data.shipment_id)
+        .await
+        .map_err(|e| e.context("home move delivered but its shares were not credited"))?;
+    Ok(())
+}
+
+/// A payload of the wrong shape will not improve with retries.
+fn decode<T: DeserializeOwned>(payload: &[u8]) -> anyhow::Result<T> {
+    serde_json::from_slice(payload).map_err(|e| Permanent(e.into()).into())
 }
 
 /// Statuses past which a shipment can no longer be moved by a downstream event.
@@ -202,24 +202,25 @@ pub async fn handle(pool: &PgPool, topic: &str, payload: &[u8]) -> anyhow::Resul
         tracing::warn!(topic, "status consumer: event carries no usable tenant_id - nothing applied");
         return Ok(());
     };
+    let stamp = EventStamp::of(payload);
     // Cross-border hub transfer events share a uniform forward-only update path.
     if let Some((new_status, key)) = hub_status_mapping(topic) {
-        return apply_hub_status(pool, topic, payload, tenant, new_status, key).await;
+        return apply_hub_status(pool, topic, payload, tenant, &stamp, new_status, key).await;
     }
     match topic {
         topics::DRIVER_ASSIGNED => {
-            let evt = serde_json::from_slice::<Event<DriverAssignedEvt>>(payload)?.data;
+            let evt = decode::<Event<DriverAssignedEvt>>(payload)?.data;
             let n = apply_transition(
-                pool, evt.shipment_id, tenant, "pickup_assigned",
+                pool, &stamp, evt.shipment_id, tenant, "pickup_assigned",
                 &[], &["delivered", "cancelled", "returned"],
                 "assigned", "system", serde_json::json!({}),
             ).await?;
             warn_if_no_op(pool, n, topic, evt.shipment_id, tenant).await;
         }
         topics::PICKUP_COMPLETED => {
-            let evt = serde_json::from_slice::<Event<PickupCompletedEvt>>(payload)?.data;
+            let evt = decode::<Event<PickupCompletedEvt>>(payload)?.data;
             let n = apply_transition(
-                pool, evt.shipment_id, tenant, "picked_up",
+                pool, &stamp, evt.shipment_id, tenant, "picked_up",
                 &["pending", "confirmed", "pickup_assigned"], &[],
                 "status_changed", "driver",
                 serde_json::json!({ "device_timestamp": evt.completed_at }),
@@ -231,9 +232,9 @@ pub async fn handle(pool: &PgPool, topic: &str, payload: &[u8]) -> anyhow::Resul
             // shipment regardless of whether driver-ops also published
             // PICKUP_COMPLETED (it may not if the task wasn't IN_PROGRESS, or the
             // network dropped the completeTask call).
-            let evt = serde_json::from_slice::<Event<PickupCapturedEvt>>(payload)?.data;
+            let evt = decode::<Event<PickupCapturedEvt>>(payload)?.data;
             let n = apply_transition(
-                pool, evt.shipment_id, tenant, "picked_up",
+                pool, &stamp, evt.shipment_id, tenant, "picked_up",
                 &["pending", "confirmed", "pickup_assigned"], &[],
                 "status_changed", "driver",
                 serde_json::json!({
@@ -246,27 +247,27 @@ pub async fn handle(pool: &PgPool, topic: &str, payload: &[u8]) -> anyhow::Resul
             warn_if_no_op(pool, n, topic, evt.shipment_id, tenant).await;
         }
         topics::DELIVERY_COMPLETED => {
-            let evt = serde_json::from_slice::<Event<DeliveryCompletedEvt>>(payload)?.data;
+            let evt = decode::<Event<DeliveryCompletedEvt>>(payload)?.data;
             let n = apply_transition(
-                pool, evt.shipment_id, tenant, "delivered",
+                pool, &stamp, evt.shipment_id, tenant, "delivered",
                 &[], &[],
                 "status_changed", "driver", serde_json::json!({}),
             ).await?;
             warn_if_no_op(pool, n, topic, evt.shipment_id, tenant).await;
         }
         topics::DELIVERY_FAILED => {
-            let evt = serde_json::from_slice::<Event<DeliveryFailedEvt>>(payload)?.data;
+            let evt = decode::<Event<DeliveryFailedEvt>>(payload)?.data;
             let n = apply_transition(
-                pool, evt.shipment_id, tenant, "failed",
+                pool, &stamp, evt.shipment_id, tenant, "failed",
                 &[], &["delivered", "cancelled"],
                 "status_changed", "driver", serde_json::json!({}),
             ).await?;
             warn_if_no_op(pool, n, topic, evt.shipment_id, tenant).await;
         }
         topics::DELIVERY_ATTEMPTED => {
-            let evt = serde_json::from_slice::<Event<DeliveryAttemptedEvt>>(payload)?.data;
+            let evt = decode::<Event<DeliveryAttemptedEvt>>(payload)?.data;
             let n = apply_transition(
-                pool, evt.shipment_id, tenant, "delivery_attempted",
+                pool, &stamp, evt.shipment_id, tenant, "delivery_attempted",
                 &[], &["delivered", "cancelled", "returned"],
                 "status_changed", "driver", serde_json::json!({}),
             ).await?;
@@ -333,6 +334,20 @@ async fn shipment_tenant(pool: &PgPool, shipment_id: Uuid) -> anyhow::Result<Opt
         .await?)
 }
 
+/// The envelope's identity and publish time, recorded on the timeline row so
+/// the same event is not applied twice and an older one cannot undo a newer.
+#[derive(Debug, Default, Deserialize)]
+struct EventStamp {
+    id: Option<Uuid>,
+    time: Option<DateTime<Utc>>,
+}
+
+impl EventStamp {
+    fn of(payload: &[u8]) -> Self {
+        serde_json::from_slice(payload).unwrap_or_default()
+    }
+}
+
 /// Atomically advance a single shipment's status **and** append an immutable
 /// `shipment_events` row stamped with the server time (`created_at`) and a
 /// city-level `location`. Forward-only: the event is written only when the
@@ -342,11 +357,16 @@ async fn shipment_tenant(pool: &PgPool, shipment_id: Uuid) -> anyhow::Result<Opt
 /// * `allow` — if non-empty, the current status must be one of these.
 /// * `deny`  — the current status must not be one of these.
 ///
+/// An event already on the timeline is skipped, and so is one older than an
+/// event already applied. `delivered` is exempt from the age rule: it happened,
+/// whatever else was published since.
+///
 /// Returns the number of shipments advanced (0 or 1).
 // Arity mirrors the record's field count; a params struct would move it, not remove it.
 #[allow(clippy::too_many_arguments)]
 async fn apply_transition(
     pool: &PgPool,
+    stamp: &EventStamp,
     shipment_id: Uuid,
     tenant_id: Uuid,
     new_status: &str,
@@ -367,6 +387,8 @@ async fn apply_transition(
         .bind(actor_type)
         .bind(&extra_metadata)
         .bind(tenant_id)
+        .bind(stamp.id)
+        .bind(stamp.time)
         .execute(pool)
         .await?
         .rows_affected();
@@ -376,8 +398,10 @@ async fn apply_transition(
 /// `apply_transition` keyed by a set of master AWBs (cross-border container
 /// events that fan out to every shipment they carry). Advances all matching
 /// non-terminal shipments and writes one timeline event per shipment.
+#[allow(clippy::too_many_arguments)]
 async fn apply_transition_by_awbs(
     pool: &PgPool,
+    stamp: &EventStamp,
     awbs: &[String],
     tenant_id: Uuid,
     new_status: &str,
@@ -393,6 +417,8 @@ async fn apply_transition_by_awbs(
         .bind(event_type)
         .bind(&extra_metadata)
         .bind(tenant_id)
+        .bind(stamp.id)
+        .bind(stamp.time)
         .execute(pool)
         .await?
         .rows_affected();
@@ -405,6 +431,7 @@ async fn apply_transition_by_awbs(
 
 /// $1 id, $2 new_status, $3 allow[], $4 deny[], $5 event_type, $6 actor_type, $7 metadata,
 /// $8 event tenant: a shipment of another tenant is never selected.
+/// $9 event id, $10 event time (see `EventStamp`).
 const TRANSITION_BY_ID_SQL: &str = concat!(
     "WITH cur AS (\
         SELECT id, tenant_id, status AS from_status, origin_city, dest_city \
@@ -414,19 +441,24 @@ const TRANSITION_BY_ID_SQL: &str = concat!(
         FROM cur WHERE s.id = cur.id \
           AND (cardinality($3::text[]) = 0 OR cur.from_status = ANY($3)) \
           AND NOT (cur.from_status = ANY($4)) \
+          AND NOT EXISTS (SELECT 1 FROM order_intake.shipment_events e \
+                WHERE e.shipment_id = cur.id \
+                  AND (e.metadata->>'source_event_id' = $9::uuid::text \
+                       OR ($2 <> 'delivered' AND (e.metadata->>'source_event_at')::timestamptz > $10))) \
         RETURNING s.id\
      ) \
      INSERT INTO order_intake.shipment_events \
         (tenant_id, shipment_id, event_type, from_status, to_status, actor_type, metadata) \
      SELECT cur.tenant_id, cur.id, $5, cur.from_status, $2, $6, \
-        jsonb_build_object('location', ",
+        jsonb_build_object('source_event_id', $9::uuid, 'source_event_at', $10::timestamptz, 'location', ",
     "CASE WHEN $2 IN ('pending','confirmed','pickup_assigned','picked_up') \
          THEN cur.origin_city ELSE cur.dest_city END",
     ") || $7::jsonb \
      FROM cur JOIN upd ON upd.id = cur.id",
 );
 
-/// $1 awbs[], $2 new_status, $3 deny[], $4 event_type, $5 metadata, $6 event tenant
+/// $1 awbs[], $2 new_status, $3 deny[], $4 event_type, $5 metadata, $6 event tenant,
+/// $7 event id, $8 event time
 const TRANSITION_BY_AWBS_SQL: &str = concat!(
     "WITH cur AS (\
         SELECT id, tenant_id, status AS from_status, origin_city, dest_city \
@@ -434,12 +466,16 @@ const TRANSITION_BY_AWBS_SQL: &str = concat!(
      ), upd AS (\
         UPDATE order_intake.shipments s SET status = $2, updated_at = NOW() \
         FROM cur WHERE s.id = cur.id AND NOT (cur.from_status = ANY($3)) \
+          AND NOT EXISTS (SELECT 1 FROM order_intake.shipment_events e \
+                WHERE e.shipment_id = cur.id \
+                  AND (e.metadata->>'source_event_id' = $7::uuid::text \
+                       OR ($2 <> 'delivered' AND (e.metadata->>'source_event_at')::timestamptz > $8))) \
         RETURNING s.id\
      ) \
      INSERT INTO order_intake.shipment_events \
         (tenant_id, shipment_id, event_type, from_status, to_status, actor_type, metadata) \
      SELECT cur.tenant_id, cur.id, $4, cur.from_status, $2, 'system', \
-        jsonb_build_object('location', ",
+        jsonb_build_object('source_event_id', $7::uuid, 'source_event_at', $8::timestamptz, 'location', ",
     "CASE WHEN $2 IN ('pending','confirmed','pickup_assigned','picked_up') \
          THEN cur.origin_city ELSE cur.dest_city END",
     ") || $5::jsonb \
@@ -454,28 +490,29 @@ async fn apply_hub_status(
     topic: &str,
     payload: &[u8],
     tenant: Uuid,
+    stamp: &EventStamp,
     new_status: &str,
     key: MatchKey,
 ) -> anyhow::Result<()> {
     let metadata = serde_json::json!({ "source": topic });
     let rows = match key {
         MatchKey::ShipmentId => {
-            let envelope: Event<HubShipmentEvt> = serde_json::from_slice(payload)?;
+            let envelope: Event<HubShipmentEvt> = decode(payload)?;
             apply_transition(
-                pool, envelope.data.shipment_id, tenant, new_status,
+                pool, stamp, envelope.data.shipment_id, tenant, new_status,
                 &[], TERMINAL_STATUSES,
                 "status_changed", "system", metadata,
             ).await?
         }
         MatchKey::MasterAwbs => {
-            let envelope: Event<HubAwbsEvt> = serde_json::from_slice(payload)?;
+            let envelope: Event<HubAwbsEvt> = decode(payload)?;
             let awbs = envelope.data.master_awbs;
             if awbs.is_empty() {
                 tracing::warn!(topic, "hub event carried no master_awbs — nothing to update");
                 return Ok(());
             }
             apply_transition_by_awbs(
-                pool, &awbs, tenant, new_status, TERMINAL_STATUSES,
+                pool, stamp, &awbs, tenant, new_status, TERMINAL_STATUSES,
                 "status_changed", metadata,
             ).await?
         }
