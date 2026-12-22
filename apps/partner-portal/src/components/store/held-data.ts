@@ -9,33 +9,22 @@ const HELD: ParcelStatus[] = [
 
 export interface HeldData {
   held: Held;
-  counts: Record<keyof Held, number>;
-  /** True when a state has more parcels than were loaded. */
+  /** True when there are more parcels than were loaded, so counts fall short. */
   truncated: boolean;
   assignedJobs: StoreJob[];
   outJobs: StoreJob[];
 }
 
 export async function loadHeld(): Promise<HeldData> {
-  const [pages, assigned, out] = await Promise.all([
-    Promise.all(HELD.map((status) => fetchAll<StoreParcel>((page) => storeParcelsApi.list(status, page, PER_PAGE)))),
+  const [parcels, assigned, out] = await Promise.all([
+    fetchAll<StoreParcel>((page) => storeParcelsApi.list(HELD, page, PER_PAGE)),
     fetchAll<StoreJob>((page) => storeDeliveryApi.jobs("assigned", page, PER_PAGE)),
     fetchAll<StoreJob>((page) => storeDeliveryApi.jobs("out_for_delivery", page, PER_PAGE)),
   ]);
-  const held = splitHeld(pages.flatMap((p) => p.data), assigned.data);
-  const total = (status: ParcelStatus) => pages[HELD.indexOf(status)].total;
+  const held = splitHeld(parcels.data, assigned.data);
   return {
     held,
-    counts: {
-      onTheWay: total("assigned") + total("in_transit"),
-      shelf: Math.max(total("received") - held.assigned.length, 0),
-      assigned: held.assigned.length,
-      out: total("with_rider"),
-      failed: total("failed"),
-      toHub: total("return_pending"),
-      cases: total("missing") + total("damaged"),
-    },
-    truncated: pages.some((p) => p.total > p.data.length),
+    truncated: parcels.total > parcels.data.length,
     assignedJobs: assigned.data,
     outJobs: out.data,
   };

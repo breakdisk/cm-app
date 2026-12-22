@@ -381,7 +381,7 @@ paths:
       parameters:
         - {name: page, in: query, schema: {type: integer, minimum: 1, default: 1}}
         - {name: per_page, in: query, schema: {type: integer, minimum: 1, maximum: 100, default: 20}}
-        - {name: status, in: query, schema: {$ref: "#/components/schemas/StoreParcelStatus"}}
+        - {name: status, in: query, style: form, explode: false, description: "One status, or several separated by commas.", schema: {type: array, items: {$ref: "#/components/schemas/StoreParcelStatus"}}}
       responses:
         "200":
           description: One page

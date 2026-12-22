@@ -15,7 +15,7 @@ import { useScans } from "./scan-context";
 import { ScanField } from "./ScanField";
 import { ScanLog } from "./ScanLog";
 import { FOCUS, LoadFailed, Loading, PageTitle } from "./ui";
-import { useLoad, useReloadOnReturn } from "./use-load";
+import { useLoad, useReloadOnReturn, useSettled } from "./use-load";
 
 export function TodayScreen() {
   const t = useTranslations("store.today");
@@ -25,8 +25,9 @@ export function TodayScreen() {
   const [tab, setTab] = useState<TodayTab>("receive");
   const [reporting, setReporting] = useState<StoreParcel | null>(null);
   const { entries, answered, submit, retry } = useScans();
-  // Reloads after every answer: a refusal means something may have changed.
-  const { data, loading, failed, reload } = useLoad(loadHeld, answered);
+  // Reloads after an answer, since a refusal also means something may have
+  // changed. A run of scans reloads once: every request counts to the tenant's limit.
+  const { data, loading, failed, reload } = useLoad(loadHeld, useSettled(answered, 1500));
   useReloadOnReturn(reload);
 
   function onTabKey(e: KeyboardEvent) {

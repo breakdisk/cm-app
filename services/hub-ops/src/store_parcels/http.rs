@@ -189,7 +189,17 @@ async fn report(
 struct ListQuery {
     page: Option<u64>,
     per_page: Option<u64>,
-    status: Option<Status>,
+    /// One status, or several separated by commas.
+    status: Option<String>,
+}
+
+fn statuses(raw: &str) -> Result<Vec<Status>, AppError> {
+    raw.split(',')
+        .map(|s| {
+            serde_json::from_value(serde_json::Value::from(s.trim()))
+                .map_err(|_| AppError::Validation("status is not a parcel status".to_owned()))
+        })
+        .collect()
 }
 
 async fn list(State(stores): Stores, claims: AuthClaims, Query(q): Query<ListQuery>) -> Reply {
@@ -206,7 +216,8 @@ async fn list(State(stores): Stores, claims: AuthClaims, Query(q): Query<ListQue
         page: q.page.unwrap_or(default.page).clamp(1, 1_000_000),
         per_page: q.per_page.unwrap_or(default.per_page).clamp(1, MAX_PER_PAGE),
     };
-    let (rows, total) = stores.list(actor.tenant_id, actor.store, q.status, &page).await?;
+    let wanted = q.status.as_deref().map(statuses).transpose()?;
+    let (rows, total) = stores.list(actor.tenant_id, actor.store, wanted.as_deref(), &page).await?;
     let data = rows
         .into_iter()
         .map(|(parcel, name)| {

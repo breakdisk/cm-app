@@ -19,20 +19,16 @@ import { useLoad, useReloadOnReturn } from "./use-load";
 
 async function load() {
   const jobs = (status: StoreJob["status"]) => fetchAll<StoreJob>((p) => storeDeliveryApi.jobs(status, p, PER_PAGE));
-  const parcels = (status: StoreParcel["status"]) =>
-    fetchAll<StoreParcel>((p) => storeParcelsApi.list(status, p, PER_PAGE));
-  const [riders, shelf, assigned, out, missing, damaged, withRider] = await Promise.all([
+  const [riders, shelf, assigned, out, offShelf] = await Promise.all([
     storeDeliveryApi.riders(),
     jobs("at_store"),
     jobs("assigned"),
     jobs("out_for_delivery"),
-    parcels("missing"),
-    parcels("damaged"),
-    parcels("with_rider"),
+    fetchAll<StoreParcel>((p) => storeParcelsApi.list(["missing", "damaged", "with_rider"], p, PER_PAGE)),
   ]);
   // Dispatch refuses a reported parcel, and hears of a scan-out a moment late.
-  const reported = new Set([...missing.data, ...damaged.data].map((p) => p.awb));
-  const scannedOut = new Set(withRider.data.map((p) => p.awb));
+  const scannedOut = new Set(offShelf.data.filter((p) => p.status === "with_rider").map((p) => p.awb));
+  const reported = new Set(offShelf.data.filter((p) => p.status !== "with_rider").map((p) => p.awb));
   return {
     riders: riders.filter((r) => r.is_active),
     shelf: shelf.data.filter((j) => !reported.has(j.awb)),

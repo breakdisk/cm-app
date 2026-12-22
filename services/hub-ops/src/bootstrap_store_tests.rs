@@ -691,6 +691,19 @@ async fn a_store_lists_its_own_parcels_and_sees_nothing_about_the_sender_or_reci
     assert_eq!(body["data"][0]["store_name"], "Corner Shop");
     assert_eq!(body["data"][0]["carrier_id"], json!(w.store));
 
+    assert_eq!(w.scan(Who::Hub, "dispatch", "AWB2", "d").await.0, StatusCode::OK);
+    for (wanted, total) in [("in_transit", 1), ("assigned,in_transit", 3), ("received,failed", 0)] {
+        let uri = format!("/v1/store-parcels?status={wanted}");
+        let (_, body) = w.send(w.tenant, Who::Clerk(w.store), "GET", &uri, None).await;
+        assert_eq!(body["total"], total, "{wanted}");
+        assert_eq!(body["data"].as_array().map(Vec::len), Some(total), "{wanted}");
+    }
+    for bad in ["lost", "assigned,", ""] {
+        let uri = format!("/v1/store-parcels?status={bad}");
+        let (st, _) = w.send(w.tenant, Who::Clerk(w.store), "GET", &uri, None).await;
+        assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{bad}");
+    }
+
     let (_, body) = w.send(w.tenant, Who::Clerk(Uuid::new_v4()), "GET", "/v1/store-parcels", None).await;
     assert_eq!(body["total"], 0);
     let (_, body) = w.send(Uuid::new_v4(), Who::Hub, "GET", "/v1/store-parcels", None).await;

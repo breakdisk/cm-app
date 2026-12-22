@@ -122,7 +122,7 @@
       "empty": "No parcels here.",
       "report": "Report",
       "reportFor": "Report parcel {awb}",
-      "truncated": "Only the newest parcels of each state are listed.",
+      "truncated": "Only the newest parcels are listed, so the numbers are too low.",
       "onTheWay": {
         "title": "On the way",
         "hint": "Assigned to your store. Scan each one in when it arrives."

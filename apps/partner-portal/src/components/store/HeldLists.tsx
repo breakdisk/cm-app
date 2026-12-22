@@ -26,8 +26,8 @@ export function HeldLists({ data, onReport }: { data: HeldData; onReport?: (parc
         <details key={key} className="glass-sm group">
           <summary className={cn("flex min-h-[52px] cursor-pointer list-none items-center gap-3 rounded-xl px-4 [&::-webkit-details-marker]:hidden", FOCUS)}>
             <span className="min-w-0 flex-1 text-sm font-medium text-white">{t(`${key}.title`)}</span>
-            <span className={cn("font-mono text-lg font-bold", data.counts[key] ? "text-green-signal" : "text-white/40")}>
-              {data.counts[key]}
+            <span className={cn("font-mono text-lg font-bold", data.held[key].length ? "text-green-signal" : "text-white/40")}>
+              {data.held[key].length}
             </span>
             <ChevronDown className="h-4 w-4 flex-shrink-0 text-white/60 transition-transform group-open:rotate-180" aria-hidden="true" />
           </summary>

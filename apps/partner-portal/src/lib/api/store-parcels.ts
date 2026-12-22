@@ -29,9 +29,9 @@ export interface ScanStamp {
 }
 
 export const storeParcelsApi = {
-  list: async (status: ParcelStatus, page: number, perPage: number): Promise<PaginatedApiResponse<StoreParcel>> => {
+  list: async (statuses: ParcelStatus[], page: number, perPage: number): Promise<PaginatedApiResponse<StoreParcel>> => {
     const res = await createApiClient().get<PaginatedApiResponse<StoreParcel>>("/v1/store-parcels", {
-      params: { status, page, per_page: perPage },
+      params: { status: statuses.join(","), page, per_page: perPage },
     });
     return res.data;
   },

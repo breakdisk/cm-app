@@ -553,7 +553,7 @@ impl StoreParcels {
         &self,
         tenant: Uuid,
         store: Option<Uuid>,
-        status: Option<Status>,
+        statuses: Option<&[Status]>,
         page: &Pagination,
     ) -> Result<(Vec<(Parcel, Option<String>)>, u64), StoreError> {
         #[derive(sqlx::FromRow)]
@@ -562,14 +562,15 @@ impl StoreParcels {
             #[sqlx(flatten)]
             parcel: Parcel,
         }
+        let statuses: Option<Vec<&str>> = statuses.map(|all| all.iter().map(|s| s.as_str()).collect());
         let total: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM hub_ops.store_parcels
               WHERE tenant_id = $1 AND ($2::uuid IS NULL OR carrier_id = $2)
-                AND ($3::text IS NULL OR status = $3)",
+                AND ($3::text[] IS NULL OR status = ANY($3))",
         )
         .bind(tenant)
         .bind(store)
-        .bind(status.map(Status::as_str))
+        .bind(&statuses)
         .fetch_one(&self.pool)
         .await?;
         let rows: Vec<Row> = sqlx::query_as(concat!(
@@ -579,12 +580,12 @@ impl StoreParcels {
               LEFT JOIN hub_ops.store_projection s
                 ON s.tenant_id = p.tenant_id AND s.carrier_id = p.carrier_id
              WHERE p.tenant_id = $1 AND ($2::uuid IS NULL OR p.carrier_id = $2)
-               AND ($3::text IS NULL OR p.status = $3)
+               AND ($3::text[] IS NULL OR p.status = ANY($3))
              ORDER BY p.created_at DESC, p.id LIMIT $4 OFFSET $5"
         ))
         .bind(tenant)
         .bind(store)
-        .bind(status.map(Status::as_str))
+        .bind(&statuses)
         .bind(page.limit())
         .bind(page.offset())
         .fetch_all(&self.pool)

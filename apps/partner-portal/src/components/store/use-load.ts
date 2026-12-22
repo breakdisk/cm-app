@@ -30,6 +30,16 @@ export function useLoad<T>(load: () => Promise<T>, key: string | number) {
   return { ...state, reload };
 }
 
+/** Follows `value` once it has stayed the same for `ms`. */
+export function useSettled<T>(value: T, ms: number): T {
+  const [settled, setSettled] = useState(value);
+  useEffect(() => {
+    const timer = setTimeout(() => setSettled(value), ms);
+    return () => clearTimeout(timer);
+  }, [value, ms]);
+  return settled;
+}
+
 /** Two people may work at once: reload when the screen is looked at again. */
 export function useReloadOnReturn(reload: () => unknown) {
   const ref = useRef(reload);
