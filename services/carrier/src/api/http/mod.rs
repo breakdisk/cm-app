@@ -127,6 +127,7 @@ pub fn router() -> Router<AppState> {
         .route("/v1/carriers/:id/activate",                    post(activate_carrier))
         .route("/v1/carriers/:id/suspend",                     post(suspend_carrier))
         .route("/v1/carriers/:id/api-key",                     post(generate_api_key))
+        .route("/v1/carriers/:id/members",                     post(link_member))
         .route("/v1/carriers/:id/compliance-documents",        post(upload_compliance_document))
         // SLA reporting
         .route("/v1/carriers/:id/sla-summary",                 get(sla_summary))
@@ -351,6 +352,26 @@ async fn generate_api_key(
             "has_api_key": true,
         })),
     ))
+}
+
+#[derive(Debug, Deserialize)]
+struct LinkMemberBody { user_id: Uuid }
+
+/// POST /v1/carriers/:id/members
+///
+/// Lets a partner user act for this carrier. Operators only. Identity checks the
+/// user (same tenant, partner role, not linked elsewhere); repeating is harmless.
+/// The user's token carries the carrier from their next sign-in or refresh.
+async fn link_member(
+    State(state): State<AppState>,
+    claims: AuthClaims,
+    Path(id): Path<Uuid>,
+    Json(body): Json<LinkMemberBody>,
+) -> impl IntoResponse {
+    claims.require_permission(permissions::CARRIERS_MANAGE)?;
+    load_writable_carrier(&state, &claims, id).await?;
+    let membership = state.identity.link_partner(claims.tenant_id, body.user_id, id).await?;
+    Ok::<_, AppError>((StatusCode::OK, Json(serde_json::json!({ "data": membership }))))
 }
 
 #[derive(Debug, Deserialize)]

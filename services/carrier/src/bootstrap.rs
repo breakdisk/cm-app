@@ -362,6 +362,10 @@ pub async fn run() -> anyhow::Result<()> {
         adapter_registry,
         storage,
         booking_repo: Some(booking_repo as Arc<dyn crate::infrastructure::db::CarrierBookingStore>),
+        identity: Arc::new(crate::infrastructure::identity_client::IdentityClient::new(
+            cfg.services.identity_url.clone(),
+            logisticos_auth::internal::secret(),
+        )),
     };
 
     // Compose the app:

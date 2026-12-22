@@ -112,6 +112,9 @@ fn make_app(repo: InMemoryCarrierRepo) -> Router {
         adapter_registry: Arc::new(AdapterRegistry::new()),
         storage: None,
         booking_repo: None,
+        identity: Arc::new(logisticos_carrier::infrastructure::identity_client::IdentityClient::new(
+            "http://127.0.0.1:1", "test-internal",
+        )),
     };
     // Mounted exactly as bootstrap does: `require_auth` over the /v1 router.
     logisticos_carrier::api::http::router()

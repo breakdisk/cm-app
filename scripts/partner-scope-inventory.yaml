@@ -35,6 +35,7 @@ services/carrier/src/api/http/mod.rs::deliver_booking: scoped  # load_owned_book
 services/carrier/src/api/http/mod.rs::generate_api_key: scoped  # CarrierAuthority: own carrier only, tenant-wide only for operators
 services/carrier/src/api/http/mod.rs::get_carrier: scoped  # load_readable_carrier: own carrier only
 services/carrier/src/api/http/mod.rs::get_my_carrier: scoped  # the caller's own carrier, from the pid claim
+services/carrier/src/api/http/mod.rs::link_member: scoped  # tenant authority only (carriers:manage), on a carrier in the caller's tenant
 services/carrier/src/api/http/mod.rs::list_bookings: scoped  # the caller's own carrier's bookings
 services/carrier/src/api/http/mod.rs::list_carriers: scoped  # a partner lists only its own carrier; operators list the tenant (CarrierAuthority)
 services/carrier/src/api/http/mod.rs::list_listings: scoped  # the caller's own carrier's listings

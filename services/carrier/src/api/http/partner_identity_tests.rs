@@ -16,6 +16,7 @@ use uuid::Uuid;
 
 use crate::domain::entities::{Carrier, ComplianceStatus, SlaCommitment};
 use crate::infrastructure::adapters::AdapterRegistry;
+use crate::infrastructure::identity_client::IdentityClient;
 use crate::test_support::{app_state, Carriers, Market};
 
 const MINE: &str = "ops@mine.test";
@@ -26,6 +27,7 @@ struct World {
     tenant:   Uuid,
     mine:     Uuid,
     rival:    Uuid,
+    identity_url: Option<String>,
 }
 
 fn carrier(tenant: Uuid, code: &str, email: &str) -> Carrier {
@@ -39,7 +41,7 @@ fn world() -> World {
     let tenant = Uuid::new_v4();
     let (a, b) = (carrier(tenant, "MINE", MINE), carrier(tenant, "RIVAL", RIVAL));
     let (mine, rival) = (a.id.inner(), b.id.inner());
-    World { carriers: Arc::new(Carriers(vec![a, b].into())), tenant, mine, rival }
+    World { carriers: Arc::new(Carriers(vec![a, b].into())), tenant, mine, rival, identity_url: None }
 }
 
 impl World {
@@ -58,9 +60,12 @@ impl World {
     fn admin(&self) -> Claims { self.claims("admin", "admin@t.test", None) }
 
     fn app(&self, claims: Claims) -> Router {
-        let state = app_state(
+        let mut state = app_state(
             self.carriers.clone(), Arc::new(Market::default()), AdapterRegistry::new(), "s", None,
         );
+        if let Some(url) = &self.identity_url {
+            state.identity = Arc::new(IdentityClient::new(url.clone(), "test-internal"));
+        }
         super::router()
             .layer(axum::middleware::from_fn(move |mut req: Request<Body>, next: Next| {
                 let claims = claims.clone();
@@ -219,4 +224,107 @@ async fn a_partner_cannot_set_its_own_compliance_status() {
         Some(json!({ "compliance_status": "compliant" }))).await;
     assert_eq!(s, StatusCode::FORBIDDEN);
     assert_eq!(w.stored(w.mine).compliance_status, ComplianceStatus::PendingSubmission);
+}
+
+// ── Linking a portal user ────────────────────────────────────────────────────
+
+/// Calls identity received: the internal secret and the body.
+type Seen = Arc<std::sync::Mutex<Vec<(String, Value)>>>;
+
+/// A stand-in identity that answers every membership call the same way.
+async fn identity_answering(status: u16, body: Value) -> (String, Seen) {
+    let seen: Seen = Arc::default();
+    let log = seen.clone();
+    let app = Router::new().route(
+        "/v1/internal/partner-memberships",
+        axum::routing::post(move |headers: axum::http::HeaderMap, axum::Json(sent): axum::Json<Value>| {
+            let (log, body) = (log.clone(), body.clone());
+            async move {
+                let secret = headers.get("x-internal-secret").and_then(|v| v.to_str().ok()).unwrap_or("").to_owned();
+                log.lock().expect("lock").push((secret, sent));
+                (StatusCode::from_u16(status).expect("status"), axum::Json(body))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let url = format!("http://{}", listener.local_addr().expect("addr"));
+    tokio::spawn(async move { axum::serve(listener, app).await.expect("serve") });
+    (url, seen)
+}
+
+async fn link(w: &World, claims: Claims, carrier: Uuid, user: Uuid) -> (StatusCode, Value) {
+    let uri = format!("/v1/carriers/{carrier}/members");
+    w.send(claims, Method::POST, &uri, Some(json!({ "user_id": user }))).await
+}
+
+#[tokio::test]
+async fn an_operator_links_a_user_and_may_repeat_it() {
+    let mut w = world();
+    let user = Uuid::new_v4();
+    let (url, seen) = identity_answering(200, json!({ "data": { "user_id": user, "status": "active" } })).await;
+    w.identity_url = Some(url);
+
+    for _ in 0..2 {
+        let (s, b) = link(&w, w.admin(), w.mine, user).await;
+        assert_eq!(s, StatusCode::OK, "{b}");
+        assert_eq!(b["data"]["status"], "active");
+    }
+    let seen = seen.lock().expect("lock");
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[0].0, "test-internal");
+    assert_eq!(seen[0].1, json!({ "tenant_id": w.tenant, "user_id": user, "carrier_id": w.mine, "role": "partner" }));
+}
+
+#[tokio::test]
+async fn another_tenants_carrier_is_not_found_and_identity_is_not_asked() {
+    let mut w = world();
+    let foreign = carrier(Uuid::new_v4(), "FOREIGN", "f@x.test");
+    let id = foreign.id.inner();
+    w.carriers.0.lock().expect("lock").push(foreign);
+    let (url, seen) = identity_answering(200, json!({ "data": {} })).await;
+    w.identity_url = Some(url);
+
+    let (s, b) = link(&w, w.admin(), id, Uuid::new_v4()).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "{b}");
+    assert!(seen.lock().expect("lock").is_empty());
+}
+
+#[tokio::test]
+async fn a_partner_cannot_link_users_even_to_its_own_carrier() {
+    let mut w = world();
+    let (url, seen) = identity_answering(200, json!({ "data": {} })).await;
+    w.identity_url = Some(url);
+
+    let (s, b) = link(&w, w.partner(Some(w.mine)), w.mine, Uuid::new_v4()).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
+    assert!(seen.lock().expect("lock").is_empty());
+}
+
+#[tokio::test]
+async fn identitys_refusals_reach_the_operator() {
+    for (answer, expected) in [
+        // Not a partner user, or already linked elsewhere.
+        (409, StatusCode::CONFLICT),
+        // No such user in this tenant.
+        (404, StatusCode::NOT_FOUND),
+        (401, StatusCode::SERVICE_UNAVAILABLE),
+        (500, StatusCode::SERVICE_UNAVAILABLE),
+    ] {
+        let mut w = world();
+        let reason = json!({ "error": { "message": "Conflict: this user already acts for a different partner" } });
+        w.identity_url = Some(identity_answering(answer, reason).await.0);
+        let (s, b) = link(&w, w.admin(), w.mine, Uuid::new_v4()).await;
+        assert_eq!(s, expected, "identity {answer}: {b}");
+        if answer == 409 {
+            assert_eq!(b["error"]["message"], "Conflict: this user already acts for a different partner");
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_unreachable_identity_is_503() {
+    let w = world();
+    let (s, b) = link(&w, w.admin(), w.mine, Uuid::new_v4()).await;
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{b}");
+    assert_eq!(b["error"]["code"], "SERVICE_UNAVAILABLE");
 }

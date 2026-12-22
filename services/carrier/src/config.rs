@@ -87,6 +87,10 @@ pub struct ServicesConfig {
     #[serde(default = "default_order_intake_url")]
     pub order_intake_url: String,
 
+    /// `services/identity`, for linking partner users. Env: SERVICES__IDENTITY_URL.
+    #[serde(default = "default_identity_url")]
+    pub identity_url: String,
+
     /// `services/payments`, for marketplace booking holds.
     ///
     /// Empty disables the `online` payment method entirely: booking still works
@@ -111,6 +115,7 @@ pub struct ServicesConfig {
     pub booking_payment_return_url: String,
 }
 
+fn default_identity_url() -> String { "http://localhost:8001".into() }
 fn default_order_intake_url() -> String { "http://localhost:8004".into() }
 fn default_booking_currency() -> String { "AED".into() }
 fn default_booking_return_url() -> String {

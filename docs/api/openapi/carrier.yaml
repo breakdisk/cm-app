@@ -19,6 +19,10 @@ info:
     and covers profile, rate-card and API-key operations only — onboarding,
     activate/suspend and `compliance_status` writes stay with `carriers:manage`.
 
+    A partner's own carrier is the one named by the `pid` claim on their token.
+    Without it these routes answer 403 `PARTNER_CONTEXT_REQUIRED`. A carrier's
+    contact email is unique within a tenant (409 on create or update).
+
     For a `carriers:manage-own` caller, `GET /v1/carriers` returns just their own
     carrier, and any `/v1/carriers/{id}` route addressing another carrier responds
     `404` rather than `403` so carrier ids cannot be enumerated.
@@ -164,6 +168,8 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "403":
           $ref: "#/components/responses/Forbidden"
+        "409":
+          description: Contact email already used by another carrier in this tenant
         "422":
           description: Carrier code already exists for this tenant
           content:
@@ -346,6 +352,50 @@ paths:
                 $ref: "#/components/schemas/ErrorResponse"
               example:
                 error: "Only active carriers can be suspended"
+
+  /carriers/{id}/members:
+    post:
+      operationId: linkCarrierMember
+      tags: [Carriers]
+      summary: Link a partner user to a carrier
+      description: |
+        Records that a user with the `partner` role acts for this carrier. Requires
+        `carriers:manage`. Idempotent. The user's token names the carrier from their
+        next sign-in or token refresh. A contact email never links anyone.
+      parameters:
+        - $ref: "#/components/parameters/CarrierId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [user_id]
+              properties:
+                user_id:
+                  type: string
+                  format: uuid
+      responses:
+        "200":
+          description: The user is linked (now or already)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    description: The partner membership as identity stores it
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          description: No such carrier or user in the caller's tenant
+        "409":
+          description: The user is not a partner, already acts for another carrier, or their link is suspended
+        "503":
+          description: Identity could not be reached; nothing was written
 
 components:
   securitySchemes:

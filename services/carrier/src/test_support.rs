@@ -18,6 +18,7 @@ use crate::domain::repositories::{
     BreachReasonRow, CarrierRepository, MarketplaceRepository, SlaRecordRepository,
 };
 use crate::infrastructure::adapters::AdapterRegistry;
+use crate::infrastructure::identity_client::IdentityClient;
 use crate::infrastructure::{external::ExternalCarrierClient, messaging::CarrierPublisher};
 use crate::infrastructure::db::{CarrierBookingRecord, CarrierBookingStore};
 use crate::AppState;
@@ -487,5 +488,7 @@ pub fn app_state(
         adapter_registry: Arc::new(adapters),
         storage:          None,
         booking_repo:     bookings.map(|b| b as Arc<dyn CarrierBookingStore>),
+        // Nothing listens here; tests that link a user replace it.
+        identity:         Arc::new(IdentityClient::new("http://127.0.0.1:1", "test-internal")),
     }
 }
