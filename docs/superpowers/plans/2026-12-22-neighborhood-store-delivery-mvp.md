@@ -101,6 +101,8 @@ A normal booking gives one driver the pickup and the delivery. Bringing the parc
 
 - Only in a tenant with at least one `active` store. Everywhere else nothing changes.
 - The hub's inbound scan of a parcel whose pickup is done closes the open delivery task as `handed_to_hub`: not completed, not failed. It emits no delivery event and takes no POD or COD. The driver's assignment closes as for any finished work.
+- The event is `HUB_PIECE_SCANNED_INBOUND`. In a tenant with an active store, `POST /v1/hubs/induct` publishes it too, since that scan creates the induction a store assignment needs.
+- Dispatch does not count a `handed_to_hub` leg as open work: the shipment can be reserved at once, and the driver's assignment closes whether or not they ever tapped accept.
 - The driver earns the pickup fee once per shipment, from `driver_ops.hub_drop_fees` (append-only: tenant, amount, currency, effective from), copied onto the task. No row means no fee, and a log line.
 
 ## Shipment status (order-intake)
@@ -114,6 +116,8 @@ For a shipment with an open store parcel, status comes from these events and not
 | job `return_pending` after a last attempt | `failed` |
 | parcel `returned` | `returned`, also from `failed` |
 | delivered | as today, from the delivery event |
+
+`reason` on a `return_pending` job is exactly `shipment_cancelled`, `missing` or `damaged` when it is not a last failed attempt. order-intake depends on these strings.
 
 ## Events
 
