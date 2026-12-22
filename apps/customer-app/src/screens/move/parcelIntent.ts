@@ -52,6 +52,8 @@ export interface ParcelPrefill {
   /** ZIP or postal code, from a label or what was said. */
   from_zip?: string;
   to_zip?: string;
+  /** For a box going abroad. */
+  freight_mode?: 'sea' | 'air';
   /** One piece's outer size, when stated. */
   length_cm?: number;
   width_cm?: number;

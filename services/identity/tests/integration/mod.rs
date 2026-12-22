@@ -387,7 +387,18 @@ fn build_test_server(
     tenant_repo: Arc<InMemoryTenantRepository>,
     user_repo: Arc<InMemoryUserRepository>,
     api_key_repo: Arc<InMemoryApiKeyRepository>,
-) -> (TestServer, Arc<JwtService>) {
+) -> (TestClient, Arc<JwtService>) {
+    build_test_server_with_members(
+        tenant_repo, user_repo, api_key_repo, Arc::new(NoPartnerMembershipRepository),
+    )
+}
+
+fn build_test_server_with_members(
+    tenant_repo: Arc<InMemoryTenantRepository>,
+    user_repo: Arc<InMemoryUserRepository>,
+    api_key_repo: Arc<InMemoryApiKeyRepository>,
+    members: Arc<dyn PartnerMembershipRepository>,
+) -> (TestClient, Arc<JwtService>) {
     use rdkafka::mocking::MockCluster;
 
     // rdkafka MockCluster — ephemeral, in-process Kafka broker
@@ -461,7 +472,7 @@ fn build_test_server(
         address_repo: Arc::new(PgPickupAddressRepository::new(fake_pool.clone())),
         branding_repo: Arc::new(PgBrandingRepository::new(fake_pool)),
         pricing_feature_repo: Arc::new(EmptyPricingFeatureRepository),
-        partner_membership_repo: Arc::new(NoPartnerMembershipRepository),
+        partner_membership_repo: members,
     });
 
     let app = router(state);
@@ -1492,5 +1503,119 @@ mod token_refresh {
             .await;
 
         assert_eq!(resp.status_code(), 401);
+    }
+}
+
+mod link_partner_member {
+    use super::*;
+
+    const SECRET: &str = "test-internal-secret";
+
+    /// One active membership per user, like the real table.
+    #[derive(Default)]
+    struct Members(Mutex<Vec<NewPartnerMembership>>);
+
+    #[async_trait]
+    impl PartnerMembershipRepository for Members {
+        async fn binding(&self, _t: uuid::Uuid, _u: uuid::Uuid) -> anyhow::Result<PartnerBinding> {
+            Ok(PartnerBinding::Unbound)
+        }
+        async fn find_active(&self, _t: uuid::Uuid, _u: uuid::Uuid) -> anyhow::Result<Option<PartnerMembership>> {
+            Ok(None)
+        }
+        async fn upsert_active(&self, new: &NewPartnerMembership) -> anyhow::Result<UpsertOutcome> {
+            let mut rows = self.0.lock().unwrap();
+            match rows.iter().find(|m| m.user_id == new.user_id) {
+                Some(m) if m.carrier_id != new.carrier_id => return Ok(UpsertOutcome::ConflictsWith(m.carrier_id)),
+                Some(_) => {}
+                None => rows.push(new.clone()),
+            }
+            Ok(UpsertOutcome::Active(PartnerMembership {
+                id: uuid::Uuid::new_v4(), tenant_id: new.tenant_id, user_id: new.user_id,
+                carrier_id: new.carrier_id, role: new.role.clone(), status: "active".into(),
+                created_at: chrono::Utc::now(),
+            }))
+        }
+    }
+
+    struct World {
+        server: TestClient,
+        members: Arc<Members>,
+        tenant: uuid::Uuid,
+        user: uuid::Uuid,
+    }
+
+    fn world(roles: &[&str]) -> World {
+        std::env::set_var("LOGISTICOS_INTERNAL_SECRET", SECRET);
+        let tenant = uuid::Uuid::new_v4();
+        let user = User::new(
+            TenantId::from_uuid(tenant), "p@carrier.test".into(), "x".into(), "P".into(), "U".into(),
+            roles.iter().map(|r| r.to_string()).collect(),
+        );
+        let user_id = user.id.inner();
+        let members = Arc::new(Members::default());
+        let (server, _) = build_test_server_with_members(
+            Arc::new(InMemoryTenantRepository::new()),
+            Arc::new(InMemoryUserRepository::with(vec![user])),
+            Arc::new(InMemoryApiKeyRepository::new()),
+            members.clone(),
+        );
+        World { server, members, tenant, user: user_id }
+    }
+
+    async fn link(w: &World, tenant: uuid::Uuid, carrier: uuid::Uuid, role: &str) -> TestResponse {
+        w.server
+            .post("/v1/internal/partner-memberships")
+            .add_header(
+                axum::http::HeaderName::from_static("x-internal-secret"),
+                axum::http::HeaderValue::from_static(SECRET),
+            )
+            .json(&json!({ "tenant_id": tenant, "user_id": w.user, "carrier_id": carrier, "role": role }))
+            .await
+    }
+
+    #[tokio::test]
+    async fn links_a_partner_user_and_repeats_harmlessly() {
+        let w = world(&["partner"]);
+        let carrier = uuid::Uuid::new_v4();
+        for _ in 0..2 {
+            assert_eq!(link(&w, w.tenant, carrier, "partner").await.status_code(), 200);
+        }
+        assert_eq!(w.members.0.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn another_tenants_user_is_not_found() {
+        let w = world(&["partner"]);
+        let resp = link(&w, uuid::Uuid::new_v4(), uuid::Uuid::new_v4(), "partner").await;
+        assert_eq!(resp.status_code(), 404);
+        assert!(w.members.0.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_user_without_the_partner_role_cannot_be_linked_as_a_partner() {
+        for roles in [vec!["driver"], vec!["store_clerk"], vec![]] {
+            let w = world(&roles);
+            let resp = link(&w, w.tenant, uuid::Uuid::new_v4(), "partner").await;
+            assert_eq!(resp.status_code(), 409, "{roles:?}");
+            assert!(w.members.0.lock().unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn riders_and_store_staff_keep_their_own_labels() {
+        let w = world(&["driver"]);
+        let resp = link(&w, w.tenant, uuid::Uuid::new_v4(), "store_rider").await;
+        assert_eq!(resp.status_code(), 200);
+    }
+
+    #[tokio::test]
+    async fn a_user_linked_to_another_carrier_is_not_moved() {
+        let w = world(&["partner"]);
+        let first = uuid::Uuid::new_v4();
+        link(&w, w.tenant, first, "partner").await;
+        let resp = link(&w, w.tenant, uuid::Uuid::new_v4(), "partner").await;
+        assert_eq!(resp.status_code(), 409);
+        assert_eq!(w.members.0.lock().unwrap()[0].carrier_id, first);
     }
 }

@@ -11,15 +11,6 @@ pub struct GetCarrierByIdQuery {
     pub carrier_id: Uuid,
 }
 
-/// Resolves a carrier by the authenticated user's email — used by the partner
-/// portal `/v1/carriers/me` endpoint so the partner doesn't need to know its
-/// own UUID.
-#[derive(Debug)]
-pub struct GetCarrierByEmailQuery {
-    pub tenant_id: TenantId,
-    pub email:     String,
-}
-
 #[derive(Debug, Deserialize)]
 pub struct ListCarriersQuery {
     pub tenant_id: TenantId,

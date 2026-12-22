@@ -83,6 +83,19 @@ export interface ZoneSlaRow {
   on_time_rate: number;
 }
 
+/**
+ * Lets an invited partner user act for this carrier. Safe to repeat.
+ * Resolves to null when linked, otherwise to the reason it was not.
+ */
+export async function linkPartnerUser(carrierId: string, userId: string): Promise<string | null> {
+  try {
+    await createApiClient().post(`/v1/carriers/${carrierId}/members`, { user_id: userId });
+    return null;
+  } catch (e) {
+    return (e as { message?: string } | undefined)?.message ?? "The link request failed.";
+  }
+}
+
 export function createCarriersApi() {
   const client = createApiClient();
 

@@ -28,7 +28,8 @@ pub fn router() -> Router<AppState> {
         .route("/v1/agents/classify",                  post(classify_prompt))
         // A phone photo is up to 5 MB of image, about 6.7 MB as base64.
         .route("/v1/agents/read-photo",                post(read_photo).layer(DefaultBodyLimit::max(8 * 1024 * 1024)))
-        .route("/v1/agents/read-message",              post(read_message))
+        // Text and a small context: far under the default limit.
+        .route("/v1/agents/read-message",              post(read_message).layer(DefaultBodyLimit::max(32 * 1024)))
         .route("/v1/agents/chat",                      post(chat))
         .route("/v1/agents/chat/:id",                  get(get_chat))
         .route("/v1/agents/run",                       post(run_agent))
@@ -163,6 +164,9 @@ async fn read_photo(
 #[derive(Debug, Deserialize)]
 struct ReadMessageRequest {
     text: String,
+    /// Absent from app versions before the chat.
+    #[serde(default)]
+    context: Option<crate::application::photo_read::ReadContext>,
 }
 
 async fn read_message(
@@ -179,7 +183,9 @@ async fn read_message(
             "text is 1 to {} characters", crate::application::photo_read::MAX_MESSAGE_CHARS
         )));
     }
-    let reading = crate::application::photo_read::read_message(state.classifier.as_ref(), &req.text)
+    let reading = crate::application::photo_read::read_message(
+        state.classifier.as_ref(), &req.text, req.context.as_ref(),
+    )
         .await
         .map_err(|e| {
             tracing::warn!(tenant_id = %claims.tenant_id, err = %e, "message reading failed — the app falls back to its own parse");
@@ -725,4 +731,18 @@ async fn list_tools(State(state): State<AppState>) -> impl IntoResponse {
     })).collect();
 
     (StatusCode::OK, Json(serde_json::json!({"tools": defs, "count": defs.len()})))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_message_without_context_is_still_accepted() {
+        let old: Result<ReadMessageRequest, _> = serde_json::from_str(r#"{"text":"a box"}"#);
+        assert!(old.is_ok_and(|r| r.context.is_none()));
+        let new: Result<ReadMessageRequest, _> =
+            serde_json::from_str(r#"{"text":"a box","context":{"asked":["weight_kg"]}}"#);
+        assert!(new.is_ok_and(|r| r.context.is_some_and(|c| c.asked.len() == 1 && c.current.is_empty())));
+    }
 }

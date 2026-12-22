@@ -18,8 +18,9 @@ import {
   AlertTriangle, CheckCircle2, Clock, Package, Mail, Phone,
   Globe, Shield, Calendar, ChevronRight, X, UserPlus, Users,
 } from "lucide-react";
-import { createCarriersApi, type Carrier, type ZoneSlaRow, type ComplianceStatus } from "@/lib/api/carriers";
+import { createCarriersApi, linkPartnerUser, type Carrier, type ZoneSlaRow, type ComplianceStatus } from "@/lib/api/carriers";
 import { createIdentityApi, type InviteUserResult } from "@/lib/api/identity";
+import { PartnerLinkNotice } from "@/components/carriers/PartnerLinkNotice";
 import { usePermissions } from "@/hooks/usePermissions";
 
 const COMPLIANCE_OPTIONS: { value: ComplianceStatus; label: string; variant: "green" | "cyan" | "amber" | "red" | "muted" }[] = [
@@ -98,6 +99,8 @@ function CarrierDetailInner() {
   const [inviteLastName,  setInviteLastName]  = useState("");
   const [inviting,        setInviting]        = useState(false);
   const [inviteResult,    setInviteResult]    = useState<InviteUserResult | null>(null);
+  const [linkError,       setLinkError]       = useState<string | null>(null);
+  const [linking,         setLinking]         = useState(false);
 
   // Carrier approval
   const [approveOpen,  setApproveOpen]  = useState(false);
@@ -206,14 +209,27 @@ function CarrierDetailInner() {
         last_name:  inviteLastName.trim(),
         roles:      ["partner"],
       });
+      const reason = await linkPartnerUser(carrierId, result.data.user_id);
+      setLinkError(reason);
       setInviteResult(result.data);
       setInviteOpen(false);
-      setActionMsg(`Partner user ${result.data.email} created — ask them to sign in to the Partner Portal with this email.`);
+      setActionMsg(reason === null
+        ? `Partner user ${result.data.email} is linked to this carrier.`
+        : `Partner user ${result.data.email} was created but is not linked to this carrier yet.`);
     } catch (e) {
-      setActionMsg(`Invite failed: ${e instanceof Error ? e.message : "unknown error"}`);
+      setActionMsg(`Invite failed: ${(e as { message?: string }).message ?? "unknown error"}`);
     } finally {
       setInviting(false);
     }
+  };
+
+  const handleRetryLink = async () => {
+    if (!inviteResult) return;
+    setLinking(true);
+    const reason = await linkPartnerUser(carrierId, inviteResult.user_id);
+    setLinkError(reason);
+    if (reason === null) setActionMsg(`Partner user ${inviteResult.email} is linked to this carrier.`);
+    setLinking(false);
   };
 
   const handleApprove = async () => {
@@ -623,7 +639,9 @@ function CarrierDetailInner() {
               </div>
             </div>
             <div className="flex items-center gap-2">
-              {inviteResult && <NeonBadge variant="green" dot>User Created</NeonBadge>}
+              {inviteResult && (linkError === null
+                ? <NeonBadge variant="green" dot>User Linked</NeonBadge>
+                : <NeonBadge variant="amber" dot>Not Linked</NeonBadge>)}
               {!inviteOpen && !inviteResult && canManageCarriers && (
                 <button
                   onClick={() => { setInviteEmail(carrier.contact_email); setInviteOpen(true); }}
@@ -642,10 +660,10 @@ function CarrierDetailInner() {
               <div className="flex items-start gap-3 rounded-xl border border-glass-border bg-glass-100/40 px-4 py-3.5">
                 <Shield size={14} className="text-white/20 mt-0.5 flex-shrink-0" />
                 <p className="text-xs text-white/40 leading-relaxed">
-                  No Partner Portal users are set up for this carrier yet.
                   Inviting a user creates a{" "}
                   <span className="text-purple-plasma/80 font-medium">partner role</span>{" "}
-                  account — they sign in to view their SLA reports, payout summaries, and compliance status.
+                  account and links it to this carrier, so they can view their SLA reports, payout summaries, and compliance status.
+                  To link a partner user who already exists, enter their email.
                 </p>
               </div>
             </div>
@@ -665,9 +683,9 @@ function CarrierDetailInner() {
                   <div className="flex items-start gap-3 rounded-xl border border-cyan-neon/15 bg-cyan-neon/5 px-4 py-3">
                     <Shield size={13} className="text-cyan-neon/60 flex-shrink-0 mt-0.5" />
                     <p className="text-2xs font-mono text-white/40 leading-relaxed">
-                      A temporary password will be generated. Share it with the user — they must sign in via the{" "}
-                      <span className="text-cyan-neon/70">Partner Portal</span> and update it on first login.
-                      Access is scoped to this tenant only.
+                      No password is issued. The user signs in to the{" "}
+                      <span className="text-cyan-neon/70">Partner Portal</span> with this email.
+                      Access is limited to this carrier.
                     </p>
                   </div>
 
@@ -754,21 +772,19 @@ function CarrierDetailInner() {
                 exit={{ opacity: 0, height: 0 }}
                 className="overflow-hidden"
               >
-                <div className="px-5 py-4">
-                  <div className="rounded-xl border border-green-signal/30 bg-green-signal/5 p-5 space-y-4">
-                    <div>
-                      <p className="text-xs font-semibold text-green-signal">Partner user created</p>
-                      <p className="text-2xs font-mono text-white/40 mt-0.5">
-                        Ask <span className="text-white/70">{inviteResult.email}</span> to sign in to the Partner Portal with this email. No password is issued.
-                      </p>
-                    </div>
-                    <button
-                      onClick={() => setInviteResult(null)}
-                      className="w-full rounded-xl border border-glass-border py-2.5 text-2xs font-mono text-white/30 hover:text-white/60 hover:border-white/20 transition-colors"
-                    >
-                      Dismiss
-                    </button>
-                  </div>
+                <div className="px-5 py-4 space-y-3">
+                  <PartnerLinkNotice
+                    email={inviteResult.email}
+                    linkError={linkError}
+                    retrying={linking}
+                    onRetry={handleRetryLink}
+                  />
+                  <button
+                    onClick={() => setInviteResult(null)}
+                    className="w-full rounded-xl border border-glass-border py-2.5 text-2xs font-mono text-white/30 hover:text-white/60 hover:border-white/20 transition-colors"
+                  >
+                    Dismiss
+                  </button>
                 </div>
               </motion.div>
             )}

@@ -32,6 +32,13 @@ export function useVoiceCapture(enabled: boolean) {
     stopListening();
   }, []);
 
+  /** Forget what was heard, once it has been sent. */
+  const reset = useCallback(() => {
+    setSaid(EMPTY_TRANSCRIPT);
+    setListening(false);
+    setError(null);
+  }, []);
+
   useEffect(() => {
     if (!enabled) return;
     const subs = [
@@ -78,5 +85,5 @@ export function useVoiceCapture(enabled: boolean) {
     return () => clearInterval(t);
   }, [listening]);
 
-  return { said, listening, error, secondsLeft, begin, stop };
+  return { said, listening, error, secondsLeft, begin, stop, reset };
 }
