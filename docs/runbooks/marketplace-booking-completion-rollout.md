@@ -38,6 +38,9 @@ is the authority (`--describe` can lie about partition 0).
 
 ## 2. Deploy order
 
+A carrier deployed before dispatch fails **every** booking creation with 503, not only assigns: the
+hold route answers 404, which carrier treats as dispatch unavailable.
+
 1. **Dispatch first** (or together with carrier). Migrations 0021 (`held` queue state, hold
    columns) and 0022. Carrier's client requires `data.driver_id` in dispatch's assign response;
    carrier-first means assigns are treated as Unavailable and retried. That self-heals once
@@ -65,14 +68,26 @@ is the authority (`--describe` can lie about partition 0).
 - [ ] Outside-driver booking: partner uses the portal "mark delivered" button.
 - [ ] Reject (and merchant cancel) of a pending booking releases the hold; the shipment returns to
       normal dispatch.
+- [ ] On a truck job with a driver-app driver, fail a delivery, and on another booking drop the job.
+      In both cases confirm the shipment is NOT offered to a platform driver (no gig offer, no
+      auto-assignment) and its dispatch row stays `dispatched`.
+- [ ] Resolve a dispute as `cancelled`, then use **Release shipment to dispatch** on the admin
+      Marketplace page: the dispatch row returns to `pending`. While the driver's assignment is still
+      active the release is refused with a message saying so.
 - [ ] A shipment event redelivered from Kafka for a held shipment does not auto-assign a platform
       driver (the 90 s sweeper must skip it).
 
 ## 4. Ops notes
 
 - A dispute resolved as **cancelled** KEEPS the shipment held in dispatch, because the cargo was
-  already collected. Ops must re-dispatch or cancel it from the Dispatch console. Disputed-cancelled
-  bookings are excluded from the hold-release sweeper on purpose.
+  already collected. The shipment stays held in dispatch until you release it here (Release shipment
+  to dispatch). "Here" is the booking's row on the admin Marketplace page (needs carrier-management
+  permission). A released shipment goes back to normal dispatch and may be auto-assigned to a
+  platform driver. Disputed-cancelled bookings are excluded from the hold-release sweeper on purpose.
+- The release is **refused while the driver's assignment is still active**. The way out is the driver
+  dropping the job, or an admin cancelling that driver's work, then releasing again. Cancelling the
+  driver's *tasks* (`POST /v1/drivers/:id/cancel-tasks`, the Dispatch console button) does not by
+  itself end the dispatch assignment: also call `POST /v1/drivers/:id/cancel-assignment`.
 - Truck jobs pay the carrier driver `payout_cents = 0` on both legs, and no gig offer is broadcast
   for a held or marketplace row.
 - Driver events for a disputed or cancelled booking are kept as evidence, not dead-lettered.
@@ -103,7 +118,61 @@ exempt, that is a pod policy change.
 ## 6. Rollback
 
 Redeploy the previous images (carrier, dispatch, engagement, portals). Migrations are additive
-except the two CHECK constraints (booking status and dispatch queue status widened), which
-are safe to leave in place with 0 production bookings. Any shipment still `held` after a rollback
-must be released by an operator (clear the hold in dispatch), otherwise old dispatch code will
-not pick it up. Created Kafka topics are harmless and can stay.
+except the two CHECK constraints (booking status and dispatch queue status widened), which are safe
+to leave in place with 0 production bookings. Created Kafka topics are harmless and can stay.
+
+**Check before relying on an image rollback:** the migration runner refuses to start a binary when
+the database records a migration that binary does not contain. Previous carrier and dispatch images
+may therefore fail at startup once 0008 / 0021 / 0022 are applied. This has not been rehearsed;
+confirm it on a non-production database, or plan to roll forward.
+
+Old dispatch code never picks up a `held` row, so free the shipments of ended bookings.
+
+**Before rolling back (preferred):** use **Release shipment to dispatch** on each dispute-cancelled
+booking. Rejected and merchant-cancelled bookings are released by carrier's sweeper. A release is
+refused while the driver's assignment is still active: have the driver drop the job, or cancel that
+driver's tasks and assignment (section 4).
+
+**After rolling back:** edit the databases directly. **Every freed row becomes eligible for platform
+auto-dispatch immediately**, including cargo that was already collected, so check each shipment first
+and cancel rather than free any that must not move.
+
+1. In the **carrier** database, list the ended bookings whose hold was never released:
+
+```sql
+SELECT shipment_id, id AS booking_id, status, dispute_outcome
+  FROM carrier.marketplace_bookings
+ WHERE status IN ('cancelled', 'rejected')
+   AND hold_placed_at IS NOT NULL
+   AND hold_released_at IS NULL;
+```
+
+2. In the **dispatch** database (a different database: do not join across them), paste those
+   `(shipment_id, booking_id)` pairs into the list below. Matching the booking id as well stops a
+   shipment that a newer booking now holds from being freed. It frees `held` rows, and `dispatched`
+   rows only when the linked assignment is no longer `pending` or `accepted`.
+
+```sql
+BEGIN;
+UPDATE dispatch.dispatch_queue q
+   SET status = 'pending',
+       marketplace_booking_id = NULL,
+       marketplace_assignment_id = NULL,
+       dispatched_at = NULL
+  FROM (VALUES
+         ('<shipment_id>'::uuid, '<booking_id>'::uuid)
+       ) AS ended(shipment_id, booking_id)
+ WHERE q.shipment_id = ended.shipment_id
+   AND q.marketplace_booking_id = ended.booking_id
+   AND (q.status = 'held'
+        OR (q.status = 'dispatched'
+            AND NOT EXISTS (SELECT 1 FROM dispatch.driver_assignments a
+                             WHERE a.id = q.marketplace_assignment_id
+                               AND a.status IN ('pending', 'accepted'))))
+RETURNING q.shipment_id;
+-- Compare the returned ids with your list, then COMMIT (or ROLLBACK).
+```
+
+A listed row that is not returned is either still on a live assignment (end it first) or already
+free. Bookings that are still live (pending, accepted, in transit) are not covered: their shipments
+stay `held` or `dispatched` and need a case-by-case decision.
