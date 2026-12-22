@@ -1323,6 +1323,9 @@ mod authorization_tests {
         async fn find_by_id(&self, _: Uuid, _: Uuid) -> anyhow::Result<Option<CourierAssignment>> {
             Ok(None)
         }
+        async fn complete_claimed(&self, _: Uuid, _: Uuid, _: chrono::DateTime<chrono::Utc>) -> anyhow::Result<bool> {
+            Ok(true)
+        }
         async fn record_collected(&self, _: Uuid, _: Uuid, _: Uuid) -> anyhow::Result<bool> {
             Ok(true)
         }

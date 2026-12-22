@@ -6,7 +6,9 @@
 use sqlx::postgres::{PgPool, PgPoolOptions};
 use uuid::Uuid;
 
-use logisticos_field_ops::domain::entities::{Courier, CourierAssignment, ProductKey};
+use logisticos_field_ops::domain::entities::{
+    AssignmentStatus, Courier, CourierAssignment, ProductKey,
+};
 use logisticos_field_ops::domain::repositories::CourierRepository;
 use logisticos_field_ops::infrastructure::db::{
     AssignmentRepository, PgAssignmentRepository, PgCourierRepository,
@@ -122,4 +124,38 @@ async fn an_unclaimed_or_foreign_assignment_is_left_alone() {
     let (repo, claimed, [first, _]) = job(&pool, true).await;
     assert!(!repo.record_collected(Uuid::new_v4(), claimed.id, first).await.expect("foreign"));
     assert!(stored(&repo, &claimed).await.collected_refs.is_empty());
+}
+
+#[tokio::test]
+async fn a_ref_that_was_not_declared_is_not_stored() {
+    let Some(pool) = pool().await else { return };
+    let (repo, a, _) = job(&pool, true).await;
+
+    assert!(!repo.record_collected(a.tenant_id, a.id, Uuid::new_v4()).await.expect("record"));
+    assert!(stored(&repo, &a).await.collected_refs.is_empty());
+}
+
+#[tokio::test]
+async fn only_a_claimed_assignment_of_the_tenant_is_completed() {
+    let Some(pool) = pool().await else { return };
+    let now = chrono::Utc::now();
+
+    let (repo, a, _) = job(&pool, true).await;
+    assert!(!repo.complete_claimed(Uuid::new_v4(), a.id, now).await.expect("foreign"));
+    assert_eq!(stored(&repo, &a).await.status, AssignmentStatus::Claimed);
+    assert!(repo.complete_claimed(a.tenant_id, a.id, now).await.expect("claimed"));
+    let done = stored(&repo, &a).await;
+    assert_eq!(done.status, AssignmentStatus::Completed);
+    assert!(done.completed_at.is_some());
+    assert!(!repo.complete_claimed(a.tenant_id, a.id, chrono::Utc::now()).await.expect("again"));
+    assert_eq!(stored(&repo, &a).await.completed_at, done.completed_at);
+
+    let (repo, a, _) = job(&pool, true).await;
+    let mut failed = stored(&repo, &a).await;
+    failed.status = AssignmentStatus::Failed;
+    repo.save(&failed).await.expect("fail");
+    assert!(!repo.complete_claimed(a.tenant_id, a.id, now).await.expect("failed"));
+    let after = stored(&repo, &a).await;
+    assert_eq!(after.status, AssignmentStatus::Failed);
+    assert!(after.completed_at.is_none());
 }

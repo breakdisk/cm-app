@@ -988,7 +988,11 @@ impl DispatchService {
             return Ok(false);
         }
 
-        if !self.assignments.record_collected(tenant_id, a.id, vendor_id).await? {
+        // Only declared refs are stored, so a job that declared none records
+        // nothing and is only published.
+        if !a.pickup_refs.is_empty()
+            && !self.assignments.record_collected(tenant_id, a.id, vendor_id).await?
+        {
             return Ok(false);
         }
 
@@ -1049,8 +1053,17 @@ impl DispatchService {
             return Ok(refusal);
         }
 
+        // Conditional, not a whole-row save: the status read above may be
+        // stale by now, since asking the product takes time.
         a.complete();
-        self.assignments.save(&a).await?;
+        let completed_at = a.completed_at.unwrap_or_else(chrono::Utc::now);
+        if !self.assignments.complete_claimed(tenant_id, a.id, completed_at).await? {
+            let status = self.assignments.find_by_id(tenant_id, a.id).await?.map(|a| a.status);
+            return Ok(match status {
+                Some(AssignmentStatus::Completed) => DeliveryOutcome::Accepted,
+                _ => DeliveryOutcome::NotFound,
+            });
+        }
 
         // Credit before publishing. A failed credit surfaces as an error the
         // caller retries; publishing first would tell OmniDeliv the job is done
@@ -1423,6 +1436,9 @@ mod claim_authorization {
         async fn find_by_id(&self, _: Uuid, id: Uuid) -> anyhow::Result<Option<CourierAssignment>> {
             Ok(self.rows.lock().unwrap().iter().find(|a| a.id == id).cloned())
         }
+        async fn complete_claimed(&self, _: Uuid, _: Uuid, _: chrono::DateTime<chrono::Utc>) -> anyhow::Result<bool> {
+            Ok(true)
+        }
         async fn record_collected(&self, _: Uuid, _: Uuid, _: Uuid) -> anyhow::Result<bool> {
             Ok(true)
         }
@@ -1658,6 +1674,9 @@ mod payout_rules {
         async fn save(&self, _: &CourierAssignment) -> anyhow::Result<()> { Ok(()) }
         async fn try_claim(&self, _: Uuid, _: Uuid) -> anyhow::Result<ClaimOutcome> { Ok(ClaimOutcome::Lost) }
         async fn find_by_id(&self, _: Uuid, _: Uuid) -> anyhow::Result<Option<CourierAssignment>> { Ok(None) }
+        async fn complete_claimed(&self, _: Uuid, _: Uuid, _: chrono::DateTime<chrono::Utc>) -> anyhow::Result<bool> {
+            Ok(true)
+        }
         async fn record_collected(&self, _: Uuid, _: Uuid, _: Uuid) -> anyhow::Result<bool> {
             Ok(true)
         }
@@ -1988,6 +2007,9 @@ mod position_lookup {
         async fn find_by_id(&self, _: Uuid, id: Uuid) -> anyhow::Result<Option<CourierAssignment>> {
             Ok(self.0.lock().unwrap().iter().find(|a| a.id == id).cloned())
         }
+        async fn complete_claimed(&self, _: Uuid, _: Uuid, _: chrono::DateTime<chrono::Utc>) -> anyhow::Result<bool> {
+            Ok(true)
+        }
         async fn record_collected(&self, _: Uuid, _: Uuid, _: Uuid) -> anyhow::Result<bool> {
             Ok(true)
         }
@@ -2152,6 +2174,18 @@ mod milestone_authorization {
         async fn find_by_id(&self, _: Uuid, id: Uuid) -> anyhow::Result<Option<CourierAssignment>> {
             Ok(self.rows.lock().unwrap().iter().find(|a| a.id == id).cloned())
         }
+        async fn complete_claimed(&self, tenant: Uuid, id: Uuid, at: chrono::DateTime<chrono::Utc>)
+            -> anyhow::Result<bool> {
+            let mut rows = self.rows.lock().unwrap();
+            let Some(a) = rows.iter_mut().find(|a| {
+                a.tenant_id == tenant && a.id == id && a.status == AssignmentStatus::Claimed
+            }) else {
+                return Ok(false);
+            };
+            a.status = AssignmentStatus::Completed;
+            a.completed_at = Some(at);
+            Ok(true)
+        }
         async fn record_collected(&self, tenant: Uuid, id: Uuid, pickup: Uuid) -> anyhow::Result<bool> {
             let mut rows = self.rows.lock().unwrap();
             let Some(a) = rows.iter_mut().find(|a| {
@@ -2159,6 +2193,9 @@ mod milestone_authorization {
             }) else {
                 return Ok(false);
             };
+            if !a.pickup_refs.contains(&pickup) {
+                return Ok(false);
+            }
             if !a.collected_refs.contains(&pickup) {
                 a.collected_refs.push(pickup);
             }
@@ -2188,21 +2225,30 @@ mod milestone_authorization {
 
     /// Records every entry written, so a test can assert nobody was paid.
     #[derive(Default)]
-    struct RecordingLedgers { saved: Mutex<Vec<CourierLedger>> }
+    struct RecordingLedgers {
+        saved: Mutex<Vec<CourierLedger>>,
+        fail_next: std::sync::atomic::AtomicBool,
+    }
 
     #[async_trait::async_trait]
     impl crate::infrastructure::db::CourierLedgerRepository for RecordingLedgers {
         async fn find_open(&self, _: Uuid, _: Uuid, _: &str)
             -> anyhow::Result<Option<CourierLedger>> { Ok(None) }
         async fn save(&self, ledger: &CourierLedger) -> anyhow::Result<()> {
+            if self.fail_next.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                anyhow::bail!("ledger write failed")
+            }
             self.saved.lock().unwrap().push(ledger.clone());
             Ok(())
         }
         async fn cash_held_by_courier(&self, _: Uuid)
             -> anyhow::Result<std::collections::HashMap<Uuid, i64>> { Ok(Default::default()) }
         async fn find_all_open(&self, _: Uuid, _: &str) -> anyhow::Result<Vec<CourierLedger>> { Ok(vec![]) }
-        async fn entry_exists_for_job(&self, _: Uuid, _: Uuid, _: Uuid) -> anyhow::Result<bool> {
-            Ok(false)
+        async fn entry_exists_for_job(&self, _: Uuid, courier: Uuid, job: Uuid) -> anyhow::Result<bool> {
+            Ok(self.saved.lock().unwrap().iter()
+                .filter(|l| l.courier_id == courier)
+                .flat_map(|l| l.entries.iter())
+                .any(|e| e.external_ref == Some(job)))
         }
         async fn entry_exists_for_job_kind(&self, _: Uuid, courier: Uuid,
                 kind: crate::domain::entities::CourierEntryKind, job: Uuid) -> anyhow::Result<bool> {
@@ -2953,6 +2999,8 @@ mod milestone_authorization {
         down: std::sync::atomic::AtomicBool,
         unknown: std::sync::atomic::AtomicBool,
         asked: Mutex<Vec<(Uuid, String, Uuid)>>,
+        /// Ops rules the job failed while the question is being answered.
+        fails_job: Mutex<Option<Arc<Assignments>>>,
     }
 
     #[async_trait::async_trait]
@@ -2962,6 +3010,10 @@ mod milestone_authorization {
         }
         async fn outstanding(&self, t: Uuid, product: &str, job: Uuid) -> anyhow::Result<Vec<Uuid>> {
             self.asked.lock().unwrap().push((t, product.to_owned(), job));
+            tokio::task::yield_now().await;
+            if let Some(assignments) = self.fails_job.lock().unwrap().as_ref() {
+                assignments.rows.lock().unwrap()[0].status = AssignmentStatus::Failed;
+            }
             if self.down.load(std::sync::atomic::Ordering::SeqCst) {
                 anyhow::bail!("product unreachable")
             }
@@ -3107,6 +3159,49 @@ mod milestone_authorization {
         assert_eq!(*f.events.emitted.lock().unwrap(), vec!["collected"]);
         assert_eq!(f.assignments.rows.lock().unwrap()[0].collected_refs, vec![PICKUP_A]);
     }
+
+    #[tokio::test]
+    async fn a_job_failed_while_the_product_is_asked_stays_failed_and_unpaid() {
+        let (f, product) = two_pickups();
+        *product.fails_job.lock().unwrap() = Some(f.assignments.clone());
+
+        assert_eq!(deliver(&f).await, DeliveryOutcome::NotFound);
+
+        assert_eq!(f.assignments.rows.lock().unwrap()[0].status, AssignmentStatus::Failed);
+        assert!(f.ledgers.saved.lock().unwrap().is_empty());
+        assert!(f.events.emitted.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn two_deliveries_at_once_pay_once() {
+        let (f, _product) = two_pickups();
+
+        let (a, b) = tokio::join!(deliver(&f), deliver(&f));
+
+        assert_eq!((a, b), (DeliveryOutcome::Accepted, DeliveryOutcome::Accepted));
+        assert_eq!(f.ledgers.saved.lock().unwrap().len(), 1);
+        assert_eq!(*f.events.emitted.lock().unwrap(), vec!["delivered"]);
+    }
+
+    #[tokio::test]
+    async fn an_undeclared_pickup_is_not_found_and_leaves_no_trace() {
+        let (f, _product) = two_pickups();
+
+        assert!(!collect(&f, Uuid::from_u128(0xc)).await.unwrap());
+
+        assert!(f.assignments.rows.lock().unwrap()[0].collected_refs.is_empty());
+        assert!(f.events.emitted.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_job_that_declares_no_pickups_publishes_and_stores_nothing() {
+        let f = fixture();
+
+        assert!(collect(&f, PICKUP_A).await.unwrap());
+
+        assert_eq!(*f.events.emitted.lock().unwrap(), vec!["collected"]);
+        assert!(f.assignments.rows.lock().unwrap()[0].collected_refs.is_empty());
+    }
 }
 
 
@@ -3171,6 +3266,9 @@ mod credit_idempotency {
         }
         async fn find_by_id(&self, _: Uuid, id: Uuid) -> anyhow::Result<Option<CourierAssignment>> {
             Ok(self.rows.lock().unwrap().iter().find(|a| a.id == id).cloned())
+        }
+        async fn complete_claimed(&self, _: Uuid, _: Uuid, _: chrono::DateTime<chrono::Utc>) -> anyhow::Result<bool> {
+            Ok(true)
         }
         async fn record_collected(&self, _: Uuid, _: Uuid, _: Uuid) -> anyhow::Result<bool> {
             Ok(true)
@@ -3397,6 +3495,9 @@ mod registration_compliance {
         async fn find_by_id(&self, _: Uuid, _: Uuid) -> anyhow::Result<Option<CourierAssignment>> {
             Ok(None)
         }
+        async fn complete_claimed(&self, _: Uuid, _: Uuid, _: chrono::DateTime<chrono::Utc>) -> anyhow::Result<bool> {
+            Ok(true)
+        }
         async fn record_collected(&self, _: Uuid, _: Uuid, _: Uuid) -> anyhow::Result<bool> {
             Ok(true)
         }
@@ -3613,6 +3714,9 @@ mod availability {
         }
         async fn find_by_id(&self, _: Uuid, _: Uuid) -> anyhow::Result<Option<CourierAssignment>> {
             Ok(None)
+        }
+        async fn complete_claimed(&self, _: Uuid, _: Uuid, _: chrono::DateTime<chrono::Utc>) -> anyhow::Result<bool> {
+            Ok(true)
         }
         async fn record_collected(&self, _: Uuid, _: Uuid, _: Uuid) -> anyhow::Result<bool> {
             Ok(true)
@@ -3989,6 +4093,9 @@ mod losing_offers {
         async fn find_by_id(&self, _: Uuid, id: Uuid) -> anyhow::Result<Option<CourierAssignment>> {
             Ok(self.0.lock().unwrap().iter().find(|r| r.id == id).cloned())
         }
+        async fn complete_claimed(&self, _: Uuid, _: Uuid, _: chrono::DateTime<chrono::Utc>) -> anyhow::Result<bool> {
+            Ok(true)
+        }
         async fn record_collected(&self, _: Uuid, _: Uuid, _: Uuid) -> anyhow::Result<bool> {
             Ok(true)
         }
@@ -4298,6 +4405,9 @@ mod courier_admin {
         async fn save(&self, _: &CourierAssignment) -> anyhow::Result<()> { Ok(()) }
         async fn try_claim(&self, _: Uuid, _: Uuid) -> anyhow::Result<ClaimOutcome> { Ok(ClaimOutcome::Lost) }
         async fn find_by_id(&self, _: Uuid, _: Uuid) -> anyhow::Result<Option<CourierAssignment>> { Ok(None) }
+        async fn complete_claimed(&self, _: Uuid, _: Uuid, _: chrono::DateTime<chrono::Utc>) -> anyhow::Result<bool> {
+            Ok(true)
+        }
         async fn record_collected(&self, _: Uuid, _: Uuid, _: Uuid) -> anyhow::Result<bool> {
             Ok(true)
         }

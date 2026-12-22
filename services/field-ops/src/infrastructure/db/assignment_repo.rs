@@ -1,4 +1,5 @@
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
@@ -22,8 +23,18 @@ pub trait AssignmentRepository: Send + Sync {
 
     async fn find_by_id(&self, tenant_id: Uuid, id: Uuid) -> anyhow::Result<Option<CourierAssignment>>;
 
-    /// Add `pickup_ref` to a claimed assignment's collected refs, once.
-    /// `false` when there is no claimed assignment with this id in the tenant.
+    /// Complete an assignment only while it is still claimed. `false` when
+    /// nothing changed.
+    async fn complete_claimed(
+        &self,
+        tenant_id: Uuid,
+        assignment_id: Uuid,
+        completed_at: DateTime<Utc>,
+    ) -> anyhow::Result<bool>;
+
+    /// Add a declared `pickup_ref` to a claimed assignment's collected refs,
+    /// once. `false` when there is no claimed assignment with this id in the
+    /// tenant, or it did not declare the ref.
     async fn record_collected(
         &self,
         tenant_id: Uuid,
@@ -157,6 +168,30 @@ impl AssignmentRepository for PgAssignmentRepository {
         Ok(Some(map_row(&r)?))
     }
 
+    async fn complete_claimed(
+        &self,
+        tenant_id: Uuid,
+        assignment_id: Uuid,
+        completed_at: DateTime<Utc>,
+    ) -> anyhow::Result<bool> {
+        let result = sqlx::query(
+            r#"
+            UPDATE field_ops.courier_assignments
+               SET status = 'completed', completed_at = $3
+             WHERE tenant_id = $1
+               AND id        = $2
+               AND status    = 'claimed'
+            "#,
+        )
+        .bind(tenant_id)
+        .bind(assignment_id)
+        .bind(completed_at)
+        .execute(&self.pool)
+        .await?;
+
+        Ok(result.rows_affected() == 1)
+    }
+
     async fn record_collected(
         &self,
         tenant_id: Uuid,
@@ -172,6 +207,7 @@ impl AssignmentRepository for PgAssignmentRepository {
              WHERE tenant_id = $1
                AND id        = $2
                AND status    = 'claimed'
+               AND $3 = ANY(pickup_refs)
             "#,
         )
         .bind(tenant_id)
