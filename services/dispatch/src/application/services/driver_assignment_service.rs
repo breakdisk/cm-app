@@ -173,6 +173,7 @@ impl DriverAssignmentService {
     ) -> AppResult<DriverAssignment> {
         let route_id = RouteId::from_uuid(cmd.route_id);
         let route = self.route_repo.find_by_id(&route_id).await.map_err(AppError::Internal)?
+            .filter(|r| r.tenant_id.inner() == tenant_id.inner())
             .ok_or_else(|| AppError::NotFound { resource: "Route", id: cmd.route_id.to_string() })?;
 
         if route.status != RouteStatus::Planned {
@@ -463,6 +464,8 @@ impl DriverAssignmentService {
             .find_by_shipment(cmd.shipment_id)
             .await
             .map_err(AppError::Internal)?
+            // Another tenant's row answers exactly like a missing one.
+            .filter(|q| q.tenant_id == tenant_id.inner())
             .ok_or_else(|| AppError::NotFound {
                 resource: "Shipment in dispatch queue",
                 id: cmd.shipment_id.to_string(),

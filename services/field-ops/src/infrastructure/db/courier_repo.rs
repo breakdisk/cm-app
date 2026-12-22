@@ -80,6 +80,23 @@ impl CourierRepository for PgCourierRepository {
         row.as_ref().map(map_row).transpose()
     }
 
+    async fn record_position(&self, tenant_id: Uuid, courier_id: Uuid, lat: f64, lng: f64)
+        -> anyhow::Result<()> {
+        sqlx::query(
+            "UPDATE field_ops.couriers
+                SET last_lat = $3, last_lng = $4, last_seen_at = $5, updated_at = $5
+              WHERE tenant_id = $1 AND id = $2",
+        )
+        .bind(tenant_id)
+        .bind(courier_id)
+        .bind(lat)
+        .bind(lng)
+        .bind(chrono::Utc::now())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
     async fn save(&self, c: &Courier) -> anyhow::Result<()> {
         sqlx::query(
             r#"

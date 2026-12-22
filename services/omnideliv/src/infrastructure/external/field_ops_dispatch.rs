@@ -119,12 +119,12 @@ impl FieldOpsDispatch {
 
     /// A single-purpose token scoped to one tenant.
     ///
-    /// No roles, and exactly two permissions. The offer route reads `tenant_id`
-    /// and nothing else, but the assignment-position route is no longer open to
-    /// any tenant token: it now admits either the courier the assignment is
-    /// addressed to, or a service holding `field-ops:read-position`. OmniDeliv
-    /// is the latter — it reads positions to render customer tracking and has
-    /// no courier identity of its own.
+    /// No roles, and exactly three permissions, one per field-ops route that
+    /// asks for one. Offering and withdrawing jobs are reserved to product
+    /// services. The assignment-position route admits either the courier the
+    /// assignment is addressed to, or a service holding
+    /// `field-ops:read-position`; OmniDeliv is the latter — it reads positions
+    /// to render customer tracking and has no courier identity of its own.
     ///
     /// Granting more than the callee checks would be a standing invitation to
     /// widen the blast radius later, so this list stays pinned by a test that
@@ -141,6 +141,7 @@ impl FieldOpsDispatch {
                 "field-ops:read-position".to_string(),
                 // Withdrawing the open offers of a job every restaurant refused.
                 "field-ops:withdraw-offers".to_string(),
+                "field-ops:offer-jobs".to_string(),
             ],
             SERVICE_TOKEN_TTL_SECS,
         );
@@ -389,22 +390,25 @@ mod tests {
         assert!(other.validate_access_token(&token).is_err());
     }
 
-    /// The token's authority is exactly what the callees read: `tenant_id` for
-    /// the offer route, plus one permission each for the position and
-    /// withdraw routes.
+    /// The token's authority is exactly what the callees check: one permission
+    /// each for the offer, position and withdraw routes.
     ///
     /// Asserted as an **exact set**, never merely non-empty — "not empty" would
     /// stop guarding anything the moment a second permission is added for an
     /// unrelated reason. A future reviewer widening this has to change a test.
     #[test]
-    fn the_service_token_grants_no_roles_and_exactly_two_permissions() {
+    fn the_service_token_grants_no_roles_and_exactly_three_permissions() {
         let d = dispatch();
         let c = d.jwt.validate_access_token(&d.mint(Uuid::new_v4()).unwrap()).unwrap().claims;
 
         assert!(c.roles.is_empty());
         assert_eq!(
             c.permissions,
-            vec!["field-ops:read-position".to_string(), "field-ops:withdraw-offers".to_string()],
+            vec![
+                "field-ops:read-position".to_string(),
+                "field-ops:withdraw-offers".to_string(),
+                "field-ops:offer-jobs".to_string(),
+            ],
         );
         assert_eq!(c.user_id, OMNIDELIV_SERVICE_USER);
     }
