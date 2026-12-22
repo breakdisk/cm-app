@@ -1573,6 +1573,64 @@ mod quick_dispatch {
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
     }
 
+    /// Another tenant's shipment answers exactly like one that does not exist,
+    /// whatever state it is in, and nothing is written.
+    #[tokio::test]
+    async fn another_tenants_shipment_is_not_found_and_untouched() {
+        let token = mint_jwt_token(
+            Uuid::new_v4(),
+            vec![permissions::DISPATCH_ASSIGN.to_owned()],
+        );
+
+        for status in ["pending", "dispatched"] {
+            let shipment_id = Uuid::new_v4();
+            let queue_repo = MockDispatchQueueRepo::default();
+            let mut item = make_queue_item(Uuid::new_v4(), shipment_id);
+            item.status = status.into();
+            queue_repo.store.lock().unwrap().insert(shipment_id, item);
+
+            let driver = AvailableDriver {
+                driver_id:         DriverId::from_uuid(Uuid::new_v4()),
+                name:              String::new(),
+                location:          Coordinates { lat: 14.60, lng: 120.98 },
+                active_stop_count: 0,
+                vehicle_type:      None,
+                distance_km:       0.5,
+            };
+            let route_repo = MockRouteRepo::default();
+            let assignment_repo = MockAssignmentRepo::default();
+            let app = build_test_app_with_queue(
+                route_repo.clone(),
+                assignment_repo.clone(),
+                MockDriverAvailRepo::with_drivers(vec![driver]),
+                queue_repo.clone(),
+            );
+
+            let resp = send(
+                app,
+                json_request(
+                    Method::POST,
+                    &format!("/v1/queue/{shipment_id}/dispatch"),
+                    serde_json::json!({}),
+                    &token,
+                ),
+            )
+            .await;
+
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{status}");
+            let json = body_json(resp).await;
+            assert_eq!(json["error"]["code"], "NOT_FOUND", "{status}");
+            assert_eq!(
+                json["error"]["message"],
+                format!("Not found: Shipment in dispatch queue with id {shipment_id}"),
+                "{status}"
+            );
+            assert_eq!(queue_repo.store.lock().unwrap()[&shipment_id].status, status);
+            assert!(route_repo.store.lock().unwrap().is_empty(), "no route, {status}");
+            assert!(assignment_repo.store.lock().unwrap().is_empty(), "no assignment, {status}");
+        }
+    }
+
     #[tokio::test]
     async fn returns_422_when_no_driver_available() {
         let shipment_id = Uuid::new_v4();
