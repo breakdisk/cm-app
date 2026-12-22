@@ -115,7 +115,8 @@ pub async fn offer_to_couriers(
     dispatch
         .offer(order.tenant_id, order.id, lat, lng, radius_km,
                order.courier_trip_cents, order.tip_cents,
-               order.grand_total_cents,
+               // What is still owed at the door, not the order's value.
+               order.cod_amount_cents(),
                // A retried order is one nobody took, so it needs a card more
                // than a fresh one does -- but this service holds no vendor
                // names. Give what the order itself knows: how many pickups and
@@ -788,6 +789,43 @@ mod sweep_tests {
         assert_eq!(dispatch.cod.lock().unwrap()[0], 4_900,
                    "a re-offer must still declare the cash to collect — a courier                     who takes the retry and collects nothing leaves the order unpaid");
         assert_eq!(escalated, 0, "a retried order is not an escalation");
+    }
+
+    /// Online orders leave the sweep before its Retry arm, so the prepaid
+    /// amount is set on a non-online order here: the arm must read the amount
+    /// still owed, however it came to be paid.
+    #[tokio::test]
+    async fn a_prepaid_order_is_re_offered_by_the_sweep_with_no_cash_to_collect() {
+        let mut o = stuck_order(true);
+        o.prepaid_amount_cents = o.grand_total_cents;
+
+        let (dispatch, _, _) = sweep_with(o, false).await;
+
+        assert_eq!(*dispatch.cod.lock().unwrap(), vec![0]);
+    }
+
+    #[tokio::test]
+    async fn an_ops_reoffer_of_a_prepaid_order_asks_for_no_cash() {
+        let (o, _) = authorized_online_order(1);
+        let (id, tenant) = (o.id, o.tenant_id);
+        let orders = Orders::seeded(vec![o]);
+        let (telemetry, dispatch) = (Telemetry::default(), Dispatch::default());
+
+        reoffer(&orders, &telemetry, &dispatch, tenant, id, None).await.unwrap();
+
+        assert_eq!(*dispatch.cod.lock().unwrap(), vec![0]);
+    }
+
+    #[tokio::test]
+    async fn an_ops_reoffer_of_a_cod_order_asks_for_the_full_total() {
+        let o = stuck_order(true);
+        let (id, tenant, total) = (o.id, o.tenant_id, o.grand_total_cents);
+        let orders = Orders::seeded(vec![o]);
+        let (telemetry, dispatch) = (Telemetry::default(), Dispatch::default());
+
+        reoffer(&orders, &telemetry, &dispatch, tenant, id, None).await.unwrap();
+
+        assert_eq!(*dispatch.cod.lock().unwrap(), vec![total]);
     }
 
     /// Orders placed before migration 0013 have no destination. Re-offering to
