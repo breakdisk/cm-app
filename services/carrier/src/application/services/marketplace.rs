@@ -58,11 +58,13 @@ pub trait MarketplaceDispatch: Send + Sync {
 }
 
 /// Who a shipment belongs to, as order-intake records it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct ShipmentOwner {
     pub tenant_id:   Uuid,
     /// The id of the user who created the shipment.
     pub merchant_id: Uuid,
+    /// The shipment's own tracking number, the only one a booking records.
+    pub awb:         String,
 }
 
 /// Order-intake owns shipments; the carrier asks it whose one is before
@@ -227,6 +229,9 @@ pub struct CreateBookingCommand {
     pub listing_id:      Uuid,
     /// The shipment this vehicle is being booked for.
     pub shipment_id:     Uuid,
+    /// Accepted so existing clients keep working, and ignored: the booking
+    /// records the shipment's own AWB, looked up with its owner.
+    #[serde(default)]
     pub awb:             String,
     #[serde(default)]
     pub consumer_name:   String,
@@ -782,18 +787,23 @@ impl MarketplaceService {
                 "shipment ownership lookup failed; refusing the booking");
             BookingError::DirectoryUnavailable
         })?;
-        let may_book = owner.is_some_and(|o| {
-            o.tenant_id == tenant_id && (shipments_tenant_wide || o.merchant_id == booked_by_user_id)
-        });
-        if !may_book {
-            return Err(BookingError::ShipmentNotFound(cmd.shipment_id));
+        let owner = owner
+            .filter(|o| {
+                o.tenant_id == tenant_id
+                    && (shipments_tenant_wide || o.merchant_id == booked_by_user_id)
+            })
+            .ok_or(BookingError::ShipmentNotFound(cmd.shipment_id))?;
+        if owner.awb.trim().is_empty() {
+            tracing::error!(shipment_id = %cmd.shipment_id,
+                "shipment lookup returned no tracking number; refusing the booking");
+            return Err(BookingError::DirectoryUnavailable);
         }
 
         let mut booking = MarketplaceBooking::place(
             &listing,
             booked_by_user_id,
             cmd.shipment_id,
-            cmd.awb,
+            owner.awb,
             cmd.consumer_name,
             cmd.consumer_phone,
             cmd.pickup_label,
@@ -2097,7 +2107,9 @@ mod booking_tests {
     #[tokio::test]
     async fn a_shipment_the_caller_may_not_book_reads_as_missing_and_is_not_held() {
         let (tenant, user) = (Uuid::new_v4(), Uuid::new_v4());
-        let owned = |tenant_id, merchant_id| DirectoryAnswer::Owned(ShipmentOwner { tenant_id, merchant_id });
+        let owned = |tenant_id, merchant_id| {
+            DirectoryAnswer::Owned(ShipmentOwner { tenant_id, merchant_id, awb: "CM-OWN".into() })
+        };
         for (name, answer, tenant_wide) in [
             ("another merchant", owned(tenant, Uuid::new_v4()), false),
             ("another tenant", owned(Uuid::new_v4(), user), false),
@@ -2133,11 +2145,43 @@ mod booking_tests {
     async fn the_owner_and_a_tenant_wide_operator_may_book() {
         let (tenant, user) = (Uuid::new_v4(), Uuid::new_v4());
         for (merchant_id, tenant_wide) in [(user, false), (Uuid::new_v4(), true)] {
-            let answer = DirectoryAnswer::Owned(ShipmentOwner { tenant_id: tenant, merchant_id });
+            let answer = DirectoryAnswer::Owned(ShipmentOwner {
+                tenant_id: tenant, merchant_id, awb: "CM-OWN".into(),
+            });
             let (r, _repo, d, _svc) = book_answering(answer, tenant, user, tenant_wide).await;
             r.expect("may book");
             assert_eq!(d.holds.lock().unwrap().len(), 1);
         }
+    }
+
+    #[tokio::test]
+    async fn the_booking_carries_the_shipments_awb_not_the_bodys() {
+        let (tenant, user) = (Uuid::new_v4(), Uuid::new_v4());
+        let answer = DirectoryAnswer::Owned(ShipmentOwner {
+            tenant_id: tenant, merchant_id: user, awb: "CM-REAL".into(),
+        });
+        let l = listing(tenant);
+        let repo = FakeRepo::with_listing(l.clone());
+        let svc = service(repo.clone(), None).with_shipments(FakeDirectory::answering(answer));
+        let body = cmd(l.id, BookingPaymentMethod::Invoice);
+        assert_ne!(body.awb, "CM-REAL");
+
+        let placed = svc.create_booking(tenant, user, false, None, body).await.unwrap();
+
+        assert_eq!(placed.booking.awb, "CM-REAL");
+        assert_eq!(repo.booking(placed.booking.id).awb, "CM-REAL");
+        assert_eq!(published(&svc, topics::MARKETPLACE_BOOKING_REQUESTED)[0]["awb"], "CM-REAL");
+    }
+
+    #[tokio::test]
+    async fn a_shipment_without_a_usable_awb_is_a_directory_failure() {
+        let (tenant, user) = (Uuid::new_v4(), Uuid::new_v4());
+        let answer = DirectoryAnswer::Owned(ShipmentOwner {
+            tenant_id: tenant, merchant_id: user, awb: "  ".into(),
+        });
+        let (r, repo, d, svc) = book_answering(answer, tenant, user, false).await;
+        assert!(matches!(r, Err(BookingError::DirectoryUnavailable)), "{r:?}");
+        assert_nothing_happened(&repo, &d, &svc);
     }
 
     // ── Dispatch hold ─────────────────────────────────────────────────────

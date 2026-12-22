@@ -130,7 +130,10 @@ tokio::task_local! {
     pub static BOOKER: (Uuid, Uuid);
 }
 
-#[derive(Default, Clone, Copy)]
+/// The tracking number `OwnedByBooker` shipments carry.
+pub const SHIPMENT_AWB: &str = "CM-PH1-0000001X";
+
+#[derive(Default, Clone)]
 pub enum DirectoryAnswer {
     /// The shipment belongs to whoever is booking it (`BOOKER`); outside a
     /// `BOOKER` scope there is no such shipment.
@@ -153,9 +156,11 @@ impl FakeDirectory {
 #[async_trait]
 impl ShipmentDirectory for FakeDirectory {
     async fn owner(&self, _shipment_id: Uuid) -> anyhow::Result<Option<ShipmentOwner>> {
-        match *self.0.lock().unwrap() {
+        match self.0.lock().unwrap().clone() {
             DirectoryAnswer::OwnedByBooker => Ok(BOOKER
-                .try_with(|&(tenant_id, merchant_id)| ShipmentOwner { tenant_id, merchant_id })
+                .try_with(|&(tenant_id, merchant_id)| ShipmentOwner {
+                    tenant_id, merchant_id, awb: SHIPMENT_AWB.into(),
+                })
                 .ok()),
             DirectoryAnswer::Owned(o) => Ok(Some(o)),
             DirectoryAnswer::Missing => Ok(None),

@@ -974,6 +974,10 @@ mod booking_route_tests {
     const OPERATOR: &[&str] =
         &[permissions::MARKETPLACE_BOOK, permissions::SHIPMENT_CREATE, permissions::SHIPMENT_UPDATE];
 
+    fn owned(tenant_id: Uuid, merchant_id: Uuid) -> DirectoryAnswer {
+        DirectoryAnswer::Owned(ShipmentOwner { tenant_id, merchant_id, awb: "CM-REAL".into() })
+    }
+
     struct Route {
         app:      Router,
         market:   Arc<Market>,
@@ -1022,7 +1026,7 @@ mod booking_route_tests {
     async fn book(r: &Route, shipment: Uuid) -> (StatusCode, serde_json::Value) {
         // `shipments_tenant_wide` in the body is noise the handler must ignore.
         let body = serde_json::json!({
-            "listing_id": r.listing, "shipment_id": shipment, "awb": "CM-TEST",
+            "listing_id": r.listing, "shipment_id": shipment, "awb": "CM-FORGED",
             "cargo_weight_kg": 10.0, "pickup_at": chrono::Utc::now(),
             "consumer_name": "Maria Reyes", "consumer_phone": "+639171234567",
             "shipments_tenant_wide": true,
@@ -1050,8 +1054,8 @@ mod booking_route_tests {
         let mut seen = Vec::new();
         for answer in [
             DirectoryAnswer::Missing,
-            DirectoryAnswer::Owned(ShipmentOwner { tenant_id: Uuid::new_v4(), merchant_id: user }),
-            DirectoryAnswer::Owned(ShipmentOwner { tenant_id: tenant, merchant_id: Uuid::new_v4() }),
+            owned(Uuid::new_v4(), user),
+            owned(tenant, Uuid::new_v4()),
         ] {
             let r = route(tenant, user, MERCHANT, answer);
             let (s, b) = book(&r, shipment).await;
@@ -1067,16 +1071,31 @@ mod booking_route_tests {
     #[tokio::test]
     async fn tenant_wide_authority_comes_from_the_token() {
         let (tenant, user) = (Uuid::new_v4(), Uuid::new_v4());
-        let someone_elses =
-            DirectoryAnswer::Owned(ShipmentOwner { tenant_id: tenant, merchant_id: Uuid::new_v4() });
+        let someone_elses = owned(tenant, Uuid::new_v4());
 
-        let merchant = route(tenant, user, MERCHANT, someone_elses);
+        let merchant = route(tenant, user, MERCHANT, someone_elses.clone());
         assert_eq!(book(&merchant, Uuid::new_v4()).await.0, StatusCode::NOT_FOUND);
 
         let operator = route(tenant, user, OPERATOR, someone_elses);
         let (s, b) = book(&operator, Uuid::new_v4()).await;
         assert_eq!(s, StatusCode::CREATED, "{b}");
         assert_eq!(operator.dispatch.holds.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_body_without_an_awb_is_still_accepted() {
+        let (tenant, user) = (Uuid::new_v4(), Uuid::new_v4());
+        let r = route(tenant, user, MERCHANT, owned(tenant, user));
+        let body = serde_json::json!({
+            "listing_id": r.listing, "shipment_id": Uuid::new_v4(),
+            "cargo_weight_kg": 10.0, "pickup_at": chrono::Utc::now(),
+        });
+        let req = Request::builder().method(Method::POST).uri("/v1/marketplace/bookings")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string())).unwrap();
+        let (s, b) = answer_to(&r, req).await;
+        assert_eq!(s, StatusCode::CREATED, "{b}");
+        assert_eq!(b["booking"]["awb"], "CM-REAL");
     }
 
     #[tokio::test]
@@ -1089,7 +1108,7 @@ mod booking_route_tests {
     #[tokio::test]
     async fn booking_responses_never_carry_the_merchants_email_and_a_reject_is_masked() {
         let (tenant, user, shipment) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
-        let mine = DirectoryAnswer::Owned(ShipmentOwner { tenant_id: tenant, merchant_id: user });
+        let mine = owned(tenant, user);
         let perms: Vec<&str> = MERCHANT.iter().copied().chain([permissions::CARRIERS_READ]).collect();
         let r = route(tenant, user, &perms, mine);
         let mut carrier = Carrier::new(
@@ -1117,6 +1136,7 @@ mod booking_route_tests {
         let (s, rejected) = send(&r, Method::POST, &format!("/v1/marketplace/bookings/{id}/reject")).await;
         assert_eq!(s, StatusCode::OK, "{rejected}");
 
+        assert_eq!(created["booking"]["awb"], "CM-REAL");
         for body in [&created, &listed, &rejected] {
             let text = body.to_string();
             assert!(!text.contains("booked_by_email") && !text.contains("m@t.test"), "{text}");

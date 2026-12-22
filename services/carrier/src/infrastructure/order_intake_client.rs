@@ -2,8 +2,8 @@
 //! (`GET /v1/internal/shipments/:id/billing`), used to check who owns a
 //! shipment before it is booked.
 //!
-//! The response also carries the recipient's phone number, so only the two
-//! owner ids are deserialised and the body is never logged.
+//! The response also carries the recipient's phone number, so only the owner
+//! ids and tracking number are deserialised and the body is never logged.
 
 use std::time::Duration;
 
@@ -78,10 +78,12 @@ mod tests {
     #[tokio::test]
     async fn the_owner_is_read_and_the_rest_of_the_body_ignored() {
         let (t, m) = (Uuid::new_v4(), Uuid::new_v4());
-        let body = serde_json::json!({"tenant_id": t, "merchant_id": m, "customer_phone": "+639000000000"});
+        let body = serde_json::json!({
+            "tenant_id": t, "merchant_id": m, "awb": "CM-REAL", "customer_phone": "+639000000000",
+        });
         let c = serving(StatusCode::OK, body.to_string()).await;
         let owner = c.owner(Uuid::new_v4()).await.expect("answered");
-        assert_eq!(owner, Some(ShipmentOwner { tenant_id: t, merchant_id: m }));
+        assert_eq!(owner, Some(ShipmentOwner { tenant_id: t, merchant_id: m, awb: "CM-REAL".into() }));
     }
 
     #[tokio::test]
@@ -94,6 +96,9 @@ mod tests {
             (StatusCode::UNAUTHORIZED, "{}"),
             (StatusCode::OK, r#"{"tenant_id":"00000000-0000-0000-0000-000000000001"}"#),
             (StatusCode::OK, "<html>"),
+            // Owner ids but no tracking number.
+            (StatusCode::OK, r#"{"tenant_id":"00000000-0000-0000-0000-000000000001","merchant_id":"00000000-0000-0000-0000-000000000002"}"#),
+            (StatusCode::OK, r#"{"tenant_id":"00000000-0000-0000-0000-000000000001","merchant_id":"00000000-0000-0000-0000-000000000002","awb":null}"#),
         ] {
             let c = serving(status, body.to_string()).await;
             assert!(c.owner(Uuid::new_v4()).await.is_err(), "{status} {body}");
