@@ -30,6 +30,7 @@ import {
   type PayoutPreview,
 } from "@/lib/api/courier-payouts";
 import { parseReceived } from "@/lib/finance/cash-handins";
+import { describePayoutRun } from "@/lib/finance/payout-run";
 
 function peso(cents: number): string {
   return `₱${(cents / 100).toFixed(2)}`;
@@ -283,16 +284,10 @@ export function CourierPayouts() {
     try {
       // The period the operator was looking at, not whatever the server would
       // default to — the two clicks must not straddle a week boundary.
-      const result = await runPayout(preview.period);
-      const failed = result.failed.length;
-      toast[failed ? "warning" : "success"](
-        `Paid ${peso(result.paid_cents)} to ${result.paid.length} courier(s)` +
-          (failed ? ` · ${failed} ledger write(s) failed and must be retried` : ""),
-        { id: tid },
-      );
+      const { tone, text } = describePayoutRun(await runPayout(preview.period));
+      toast[tone](text, { id: tid });
+      // Reload after any outcome: the preview is what shows whether it ran.
       await load();
-    } catch (e) {
-      toast.error(e instanceof Error ? e.message : "The batch did not run", { id: tid });
     } finally {
       setRunning(false);
     }

@@ -12,6 +12,7 @@
  */
 import { authFetch } from "@/lib/auth/auth-fetch";
 import { handinErrorMessage } from "@/lib/finance/cash-handins";
+import { readPayoutRun, type PayoutRunOutcome } from "@/lib/finance/payout-run";
 
 const BASE = process.env.NEXT_PUBLIC_API_BASE ?? "";
 
@@ -30,17 +31,6 @@ export interface PayoutPreview {
   period:        string;
   rows:          PayoutPreviewRow[];
   payable_cents: number;
-}
-
-export interface PayoutRunResult {
-  period:                string;
-  batch:                 string;
-  paid_cents:            number;
-  paid:                  [string, number][];
-  skipped_holding_cash:  [string, number][];
-  skipped_nothing_owed:  string[];
-  /** The ledger write failed. Unpaid, and must be retried. */
-  failed:                string[];
 }
 
 async function okJson(r: Response) {
@@ -64,14 +54,18 @@ export async function fetchPayoutPreview(period?: string): Promise<PayoutPreview
  * batch that runs is the one the operator was looking at — the preview and the
  * run must not straddle a week boundary between the two clicks.
  */
-export async function runPayout(period: string): Promise<PayoutRunResult> {
-  return okJson(
-    await authFetch(`${BASE}/v1/field-ops/admin/payouts/run`, {
+export async function runPayout(period: string): Promise<PayoutRunOutcome> {
+  let r: Response;
+  try {
+    r = await authFetch(`${BASE}/v1/field-ops/admin/payouts/run`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ period }),
-    }),
-  );
+    });
+  } catch {
+    return readPayoutRun(null, undefined);
+  }
+  return readPayoutRun(r.status, await r.json().catch(() => undefined));
 }
 
 export interface CashHandin {
