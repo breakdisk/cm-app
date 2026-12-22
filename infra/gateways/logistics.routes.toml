@@ -92,6 +92,9 @@ upstream = "dispatch"
 [[routes]]
 prefix = "/v1/home-moves"
 upstream = "dispatch"
+[[routes]]
+prefix = "/v1/partner-delivery"
+upstream = "dispatch"
 
 # The one dispatch route under driver-ops' /v1/drivers: POST /v1/drivers/<id>/cancel-assignment
 [[routes]]
@@ -143,6 +146,9 @@ upstream = "hub_ops"
 [[routes]]
 prefix = "/v1/hub-transfer"
 upstream = "hub_ops"
+[[routes]]
+prefix = "/v1/store-parcels"
+upstream = "hub_ops"
 
 # --- Carrier & Marketplace ---
 [[routes]]
@@ -150,6 +156,9 @@ prefix = "/v1/carriers"
 upstream = "carrier"
 [[routes]]
 prefix = "/v1/marketplace"
+upstream = "carrier"
+[[routes]]
+prefix = "/v1/store-partners"
 upstream = "carrier"
 
 # --- Proof of Delivery / Pickup ---
@@ -178,6 +187,12 @@ prefix = "/v1/cod"
 upstream = "payments"
 [[routes]]
 prefix = "/v1/subscriptions"
+upstream = "payments"
+[[routes]]
+prefix = "/v1/partner-ledger"
+upstream = "payments"
+[[routes]]
+prefix = "/v1/partner-settlements"
 upstream = "payments"
 
 # --- Analytics ---
