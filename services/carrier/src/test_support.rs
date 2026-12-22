@@ -48,6 +48,9 @@ pub type DispatchCall = (Uuid, Uuid, Uuid, Uuid, Uuid);
 pub struct FakeDispatch {
     pub holds:        Mutex<Vec<(Uuid, Uuid, Uuid)>>,
     pub releases:     Mutex<Vec<(Uuid, Uuid, Uuid)>>,
+    /// `release_ended_booking` calls, and `Some(code)` to refuse them.
+    pub ended_releases: Mutex<Vec<(Uuid, Uuid, Uuid)>>,
+    pub refuse_ended:   Mutex<Option<String>>,
     /// `Some(code)` -> `place_hold` is refused with that code.
     pub refuse_hold:  Mutex<Option<String>>,
     pub hold_down:    std::sync::atomic::AtomicBool,
@@ -85,6 +88,18 @@ impl crate::application::services::MarketplaceDispatch for FakeDispatch {
             return Err(crate::application::services::DispatchCallError::Unavailable(anyhow::anyhow!("dispatch down")));
         }
         self.releases.lock().unwrap().push((t, s, b));
+        Ok(())
+    }
+    async fn release_ended_booking(&self, t: Uuid, s: Uuid, b: Uuid) -> Result<(), crate::application::services::DispatchCallError> {
+        use std::sync::atomic::Ordering::SeqCst;
+        use crate::application::services::DispatchCallError as E;
+        let left = self.release_fail_first.load(SeqCst);
+        if left > 0 {
+            self.release_fail_first.store(left - 1, SeqCst);
+            return Err(E::Unavailable(anyhow::anyhow!("dispatch down")));
+        }
+        if let Some(code) = self.refuse_ended.lock().unwrap().clone() { return Err(E::Refused(code)); }
+        self.ended_releases.lock().unwrap().push((t, s, b));
         Ok(())
     }
     async fn validate_driver(&self, t: Uuid, s: Uuid, b: Uuid, c: Uuid, d: Uuid) -> Result<(), crate::application::services::DispatchCallError> {

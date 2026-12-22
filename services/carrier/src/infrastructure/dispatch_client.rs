@@ -69,6 +69,13 @@ impl MarketplaceDispatch for DispatchClient {
             .await.map(|_| ())
     }
 
+    async fn release_ended_booking(&self, tenant_id: Uuid, shipment_id: Uuid, booking_id: Uuid) -> Result<(), DispatchCallError> {
+        self.post("holds/release", json!({
+            "tenant_id": tenant_id, "shipment_id": shipment_id, "booking_id": booking_id,
+            "include_dispatched": true,
+        })).await.map(|_| ())
+    }
+
     async fn validate_driver(
         &self, tenant_id: Uuid, shipment_id: Uuid, booking_id: Uuid, carrier_id: Uuid, driver_id: Uuid,
     ) -> Result<(), DispatchCallError> {

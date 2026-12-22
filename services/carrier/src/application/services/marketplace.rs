@@ -49,6 +49,10 @@ pub struct AssignedDispatch {
 pub trait MarketplaceDispatch: Send + Sync {
     async fn place_hold(&self, tenant_id: Uuid, shipment_id: Uuid, booking_id: Uuid) -> Result<(), DispatchCallError>;
     async fn release_hold(&self, tenant_id: Uuid, shipment_id: Uuid, booking_id: Uuid) -> Result<(), DispatchCallError>;
+    /// Operator release for a booking that has ended: also frees a shipment
+    /// already dispatched whose driver assignment is over. Refused with
+    /// `DRIVER_ACTIVE` while the driver is still on it.
+    async fn release_ended_booking(&self, tenant_id: Uuid, shipment_id: Uuid, booking_id: Uuid) -> Result<(), DispatchCallError>;
     async fn validate_driver(&self, tenant_id: Uuid, shipment_id: Uuid, booking_id: Uuid, carrier_id: Uuid, driver_id: Uuid) -> Result<(), DispatchCallError>;
     async fn assign_driver(&self, tenant_id: Uuid, shipment_id: Uuid, booking_id: Uuid, carrier_id: Uuid, driver_id: Uuid) -> Result<AssignedDispatch, DispatchCallError>;
 }
@@ -1123,7 +1127,7 @@ impl MarketplaceService {
         let dispatch = self.dispatch.as_ref().ok_or_else(|| {
             AppError::ServiceUnavailable("dispatch is not configured; cannot release the hold".into())
         })?;
-        match dispatch.release_hold(booking.tenant_id, booking.shipment_id, booking.id).await {
+        match dispatch.release_ended_booking(booking.tenant_id, booking.shipment_id, booking.id).await {
             Ok(()) => {}
             Err(DispatchCallError::Refused(code)) => return Err(AppError::Conflict(code)),
             Err(DispatchCallError::Unavailable(e)) => {
@@ -3805,11 +3809,13 @@ mod booking_tests {
 
         assert!(out.hold_released_at.is_some());
         assert!(repo.booking(b.id).hold_released_at.is_some());
-        assert_eq!(d.releases.lock().unwrap().len(), before + 1);
+        assert_eq!(d.ended_releases.lock().unwrap().len(), 1);
+        assert_eq!(d.releases.lock().unwrap().len(), before, "the plain release leaves a dispatched row stuck");
         // A second press is a conflict, not a second dispatch call.
         let again = svc.release_hold_admin(b.id, b.tenant_id).await.unwrap_err();
         assert!(matches!(again, AppError::Conflict(_)), "{again:?}");
-        assert_eq!(d.releases.lock().unwrap().len(), before + 1);
+        assert_eq!(d.ended_releases.lock().unwrap().len(), 1);
+        assert_eq!(d.releases.lock().unwrap().len(), before);
     }
 
     #[tokio::test]
@@ -3824,6 +3830,7 @@ mod booking_tests {
         let e = svc.release_hold_admin(b.id, b.tenant_id).await.unwrap_err();
         assert!(matches!(e, AppError::Conflict(_)), "{e:?}");
         assert_eq!(d.releases.lock().unwrap().len(), before);
+        assert!(d.ended_releases.lock().unwrap().is_empty());
         assert!(repo.booking(b.id).hold_released_at.is_none());
     }
 
@@ -3845,6 +3852,17 @@ mod booking_tests {
         d.release_fail_first.store(1, std::sync::atomic::Ordering::SeqCst);
         let e = svc.release_hold_admin(b.id, b.tenant_id).await.unwrap_err();
         assert!(matches!(e, AppError::ServiceUnavailable(_)), "{e:?}");
+        assert!(repo.booking(b.id).hold_released_at.is_none());
+    }
+
+    #[tokio::test]
+    async fn admin_release_with_an_active_driver_is_a_conflict_and_records_nothing() {
+        let (repo, svc, b, d, _driver) = disputed_booking().await;
+        svc.resolve_dispute(b.id, b.tenant_id, Uuid::new_v4(), resolve_input(DisputeOutcome::Cancelled, "x1")).await.unwrap();
+        *d.refuse_ended.lock().unwrap() = Some("DRIVER_ACTIVE".into());
+        let e = svc.release_hold_admin(b.id, b.tenant_id).await.unwrap_err();
+        assert!(matches!(e, AppError::Conflict(_)), "{e:?}");
+        assert!(e.to_string().contains("DRIVER_ACTIVE"), "{e}");
         assert!(repo.booking(b.id).hold_released_at.is_none());
     }
 
