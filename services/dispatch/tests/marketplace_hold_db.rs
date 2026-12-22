@@ -454,7 +454,8 @@ async fn full_state(pool: &PgPool, s: Uuid) -> (String, Option<Uuid>, Option<Uui
 }
 
 db_test!(ended_release_frees_a_dispatched_row_whose_assignment_ended, |pool, repo| {
-    for ended in ["cancelled", "rejected"] {
+    // 'completed' is what a disputed delivery, or Cancel Active Tasks, ends in.
+    for ended in ["cancelled", "rejected", "completed"] {
         let (t, s, b, _asg) = booked_with_assignment(&pool, &repo, ended).await;
         assert_eq!(repo.release_ended_marketplace_booking(t, s, b).await.unwrap(), EndedRelease::Released, "{ended}");
         assert_eq!(full_state(&pool, s).await, ("pending".into(), None, None, false));
@@ -467,6 +468,23 @@ db_test!(ended_release_refuses_while_the_driver_is_active, |pool, repo| {
         let (t, s, b, asg) = booked_with_assignment(&pool, &repo, active).await;
         assert_eq!(repo.release_ended_marketplace_booking(t, s, b).await.unwrap(), EndedRelease::DriverActive, "{active}");
         assert_eq!(full_state(&pool, s).await, ("dispatched".into(), Some(b), Some(asg), true));
+    }
+});
+
+db_test!(ended_release_refuses_while_the_driver_still_has_an_open_task, |pool, repo| {
+    // cancel-assignment ends the assignment but leaves the tasks in the
+    // driver's app: releasing then would put a second driver on the shipment.
+    for open in ["pending", "in_progress"] {
+        let (t, s, b, asg) = booked_with_assignment(&pool, &repo, "cancelled").await;
+        sqlx::query("INSERT INTO driver_ops.tasks (route_id, shipment_id, status) VALUES ($1, $2, 'completed'), ($1, $2, $3)")
+            .bind(Uuid::new_v4()).bind(s).bind(open)
+            .execute(&pool).await.unwrap();
+        assert_eq!(repo.release_ended_marketplace_booking(t, s, b).await.unwrap(), EndedRelease::DriverActive, "{open}");
+        assert_eq!(full_state(&pool, s).await, ("dispatched".into(), Some(b), Some(asg), true));
+
+        sqlx::query("UPDATE driver_ops.tasks SET status = 'cancelled' WHERE shipment_id = $1 AND status = $2")
+            .bind(s).bind(open).execute(&pool).await.unwrap();
+        assert_eq!(repo.release_ended_marketplace_booking(t, s, b).await.unwrap(), EndedRelease::Released, "{open}");
     }
 });
 

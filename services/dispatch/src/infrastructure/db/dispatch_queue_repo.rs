@@ -73,7 +73,7 @@ pub enum EndedRelease {
     Released,
     /// No held or dispatched row belongs to this booking (e.g. a repeat).
     NothingHeld,
-    /// Still dispatched to a driver with a live assignment.
+    /// Still dispatched to a driver with a live assignment or an open task.
     DriverActive,
 }
 
@@ -147,7 +147,9 @@ pub trait DispatchQueueRepository: Send + Sync {
     }
 
     /// Return the shipment of an ENDED booking to `pending`: a `held` row, or a
-    /// `dispatched` one with no live assignment. Operator-initiated only --
+    /// `dispatched` one with no live assignment and no open driver task (a
+    /// `completed` assignment counts as ended: a disputed delivery, or tasks
+    /// cancelled by ops, ends that way). Operator-initiated only --
     /// automatic callers use `release_marketplace_hold`.
     async fn release_ended_marketplace_booking(
         &self,
@@ -790,7 +792,13 @@ impl DispatchQueueRepository for PgDispatchQueueRepository {
                            SELECT 1 FROM dispatch.driver_assignments a
                             WHERE a.id = q.marketplace_assignment_id
                               AND a.tenant_id = q.tenant_id
-                              AND a.status IN ('pending', 'accepted'))))",
+                              AND a.status IN ('pending', 'accepted'))
+                         -- An assignment can be cancelled with its tasks still
+                         -- open in the driver's app.
+                         AND NOT EXISTS (
+                           SELECT 1 FROM driver_ops.tasks t
+                            WHERE t.shipment_id = q.shipment_id
+                              AND t.status IN ('pending', 'in_progress'))))",
         )
         .bind(tenant_id)
         .bind(shipment_id)

@@ -89,7 +89,8 @@ hold route answers 404, which carrier treats as dispatch unavailable.
   console, then releasing again. That button cancels **all** of the driver's open tasks, not only this
   job. It does not end the assignment at once: dispatch's 90-second sweep closes an accepted
   assignment whose tasks have all ended (needs `DISPATCH__CLOSE_ASSIGNMENTS`, on by default). If the
-  release is still refused after two minutes, call `POST /v1/drivers/:id/cancel-assignment`.
+  release is still refused after two minutes, also call `POST /v1/drivers/:id/cancel-assignment`. That
+  call alone is not enough: the release is refused while the driver has an open task for the shipment.
 - Truck jobs pay the carrier driver `payout_cents = 0` on both legs, and no gig offer is broadcast
   for a held or marketplace row.
 - Driver events for a disputed or cancelled booking are kept as evidence, not dead-lettered.
@@ -152,7 +153,8 @@ SELECT shipment_id, id AS booking_id, status, dispute_outcome
 2. In the **dispatch** database (a different database: do not join across them), paste those
    `(shipment_id, booking_id)` pairs into the list below. Matching the booking id as well stops a
    shipment that a newer booking now holds from being freed. It frees `held` rows, and `dispatched`
-   rows only when the linked assignment is no longer `pending` or `accepted`.
+   rows only when the linked assignment is no longer `pending` or `accepted` and the driver has no
+   open task for the shipment.
 
 ```sql
 BEGIN;
@@ -170,7 +172,10 @@ UPDATE dispatch.dispatch_queue q
         OR (q.status = 'dispatched'
             AND NOT EXISTS (SELECT 1 FROM dispatch.driver_assignments a
                              WHERE a.id = q.marketplace_assignment_id
-                               AND a.status IN ('pending', 'accepted'))))
+                               AND a.status IN ('pending', 'accepted'))
+            AND NOT EXISTS (SELECT 1 FROM driver_ops.tasks t
+                             WHERE t.shipment_id = q.shipment_id
+                               AND t.status IN ('pending', 'in_progress'))))
 RETURNING q.shipment_id;
 -- Compare the returned ids with your list, then COMMIT (or ROLLBACK).
 ```
