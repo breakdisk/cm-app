@@ -285,7 +285,25 @@ pub async fn run() -> anyhow::Result<()> {
             }
         });
     }
-    let app = router(state);
+    // Neighborhood store earnings and settlements: their own routes and state.
+    let partner_ledger = crate::infrastructure::db::PartnerLedgerRepo::new(pool.clone());
+    let app = router(state).merge(crate::api::http::partner_ledger::router(
+        partner_ledger.clone(),
+        Arc::clone(&jwt),
+    ));
+
+    // Fees a store earns from dispatch's job events. Constructed inside the
+    // spawn — see the PodConsumer comment below for why.
+    {
+        let brokers = cfg.kafka.brokers.clone();
+        let group_id = cfg.kafka.group_id.clone();
+        tokio::spawn(async move {
+            match crate::infrastructure::messaging::PartnerJobConsumer::new(&brokers, &group_id, partner_ledger) {
+                Ok(consumer) => consumer.run().await,
+                Err(e) => tracing::error!("PartnerJobConsumer could not start: {e}"),
+            }
+        });
+    }
 
     // Monthly merchant billing cron — runs on the 1st of each month and issues
     // shipment-charges invoices for every (tenant, merchant) pair configured in

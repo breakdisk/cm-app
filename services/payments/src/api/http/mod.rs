@@ -12,6 +12,7 @@ pub mod withdrawal_requests;
 pub mod payment_intents;
 pub mod payment_webhooks;
 pub mod subscriptions;
+pub mod partner_ledger;
 
 use axum::{Router, routing::{get, post}};
 use std::sync::Arc;
