@@ -21,6 +21,7 @@ android {
 dependencies {
     implementation(project(":core:network"))
     implementation(project(":core:database"))
+    implementation(project(":core:location"))
     implementation(project(":core:common"))
     implementation(project(":core:designsystem"))
     implementation(platform(libs.compose.bom))

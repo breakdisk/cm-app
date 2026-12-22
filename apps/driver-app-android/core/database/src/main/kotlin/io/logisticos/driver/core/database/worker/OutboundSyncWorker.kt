@@ -176,7 +176,21 @@ class OutboundSyncWorker @AssistedInject constructor(
                         TaskSyncBus.requestSync()  // backend now excludes this task — refresh Home
                     }
                     "FAILED"      -> {
-                        driverOpsApi.failTask(taskId, FailTaskRequest(reason = reason ?: "unknown"))
+                        // The values stored at confirmation, never the position now.
+                        // Entries from older app versions have none; their queueing
+                        // time stops the server dating them to this sync.
+                        driverOpsApi.failTask(
+                            taskId,
+                            FailTaskRequest(
+                                reason = reason ?: "unknown",
+                                lat = payload["lat"]?.jsonPrimitive?.contentOrNull?.toDoubleOrNull(),
+                                lng = payload["lng"]?.jsonPrimitive?.contentOrNull?.toDoubleOrNull(),
+                                deviceTimestamp = payload["deviceTimestamp"]?.jsonPrimitive?.contentOrNull
+                                    ?: DateTimeFormatter.ISO_OFFSET_DATE_TIME.format(
+                                        Instant.ofEpochMilli(item.createdAt).atOffset(ZoneOffset.UTC)
+                                    ),
+                            )
+                        )
                     }
                     else -> syncQueueDao.remove(item.id)
                 }

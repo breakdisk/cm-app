@@ -54,7 +54,12 @@ data class CompleteTaskRequest(
 
 @Serializable
 data class FailTaskRequest(
-    val reason: String
+    val reason: String,
+    /** Where the driver stood on confirming; null when there was no fix. */
+    val lat: Double? = null,
+    val lng: Double? = null,
+    /** ISO 8601, the phone's clock at that moment. */
+    @SerialName("device_timestamp") val deviceTimestamp: String? = null,
 )
 
 @Serializable

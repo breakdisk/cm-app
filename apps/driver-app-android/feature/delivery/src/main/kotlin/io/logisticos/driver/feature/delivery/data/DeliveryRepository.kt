@@ -16,6 +16,7 @@ import io.logisticos.driver.core.database.entity.SyncQueueEntity
 import io.logisticos.driver.core.database.entity.TaskEntity
 import io.logisticos.driver.core.database.entity.TaskStatus
 import io.logisticos.driver.core.database.worker.OutboundSyncWorker
+import io.logisticos.driver.core.location.LocationRepository
 import io.logisticos.driver.core.network.service.AttachPhotoRequest
 import io.logisticos.driver.core.network.service.AttachSignatureRequest
 import io.logisticos.driver.core.network.service.CompleteTaskRequest
@@ -35,6 +36,11 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.File
+import java.time.Instant
+import java.time.ZoneOffset
+import java.time.format.DateTimeFormatter
+import kotlin.coroutines.cancellation.CancellationException
+import kotlinx.coroutines.withTimeoutOrNull
 import javax.inject.Inject
 import javax.inject.Named
 
@@ -53,7 +59,12 @@ class DeliveryRepository @Inject constructor(
     private val podApi: PodApiService,
     /** Dedicated client for R2 presigned PUT uploads — longer timeouts, no API interceptors. */
     @Named("r2_upload") private val r2HttpClient: OkHttpClient,
+    private val locationRepo: LocationRepository,
 ) {
+    private companion object {
+        const val FIX_TIMEOUT_MS = 5_000L
+    }
+
     /** Enqueue an item AND immediately kick a one-time worker so it ships
      *  within seconds of network return — not 15 min later on the next
      *  periodic tick. */
@@ -312,20 +323,51 @@ class DeliveryRepository @Inject constructor(
      * Fail a delivery task — calls backend directly then enqueues for retry.
      */
     suspend fun failTask(taskId: String, reason: String) {
+        // Both are read as the driver confirms, and a queued retry re-sends them.
+        val deviceTimestamp = DateTimeFormatter.ISO_OFFSET_DATE_TIME.format(
+            Instant.ofEpochMilli(System.currentTimeMillis()).atOffset(ZoneOffset.UTC)
+        )
         val task = taskDao.getById(taskId) ?: return
         if (!TaskStateMachine.canTransition(task.status, TaskStatus.FAILED)) return
+        // Before anything is written, and never for long: no fix is not an error.
+        val fix = withTimeoutOrNull(FIX_TIMEOUT_MS) {
+            try {
+                locationRepo.getFixNow()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                null
+            }
+        }
         taskDao.updateStatus(taskId, TaskStatus.FAILED)
         taskDao.updateFailureReason(taskId, reason)
         taskDao.incrementAttemptCount(taskId)
 
         try {
-            driverOpsApi.failTask(taskId, io.logisticos.driver.core.network.service.FailTaskRequest(reason = reason))
+            driverOpsApi.failTask(
+                taskId,
+                io.logisticos.driver.core.network.service.FailTaskRequest(
+                    reason = reason,
+                    lat = fix?.lat,
+                    lng = fix?.lng,
+                    deviceTimestamp = deviceTimestamp,
+                )
+            )
         } catch (e: Exception) {
             enqueueAndKick(
                 SyncQueueEntity(
                     action = SyncAction.TASK_STATUS_UPDATE,
                     payloadJson = Json.encodeToString(
-                        mapOf("taskId" to taskId, "status" to TaskStatus.FAILED.name, "reason" to reason)
+                        buildMap {
+                            put("taskId", taskId)
+                            put("status", TaskStatus.FAILED.name)
+                            put("reason", reason)
+                            put("deviceTimestamp", deviceTimestamp)
+                            fix?.let {
+                                put("lat", it.lat.toString())
+                                put("lng", it.lng.toString())
+                            }
+                        }
                     ),
                     createdAt = System.currentTimeMillis()
                 )
