@@ -55,6 +55,23 @@ fn dev_otp_enabled() -> bool {
     explicitly_allowed && !is_production
 }
 
+/// Accounts a one-time code may open. An allow-list, so a role added later is
+/// refused until someone decides otherwise. Everyone else signs in with a
+/// password or Firebase.
+fn otp_may_open(roles: &[String]) -> bool {
+    !roles.is_empty()
+        && roles.iter().all(|r| matches!(r.as_str(), "customer" | "driver" | "hub_scanner"))
+}
+
+/// The role a new number registers with. The caller chooses it, so it can only
+/// be one that carries no office authority.
+fn otp_registration_role(role: Option<&str>) -> AppResult<&str> {
+    match role.unwrap_or("driver") {
+        r @ ("customer" | "driver") => Ok(r),
+        _ => Err(AppError::Validation("role must be customer or driver".into())),
+    }
+}
+
 /// every other API call returns 403 `onboarding_required` until
 /// `POST /v1/tenants/me/finalize` promotes the tenant to `active`.
 const ONBOARDING_PERMISSIONS: &[&str] = &[
@@ -450,16 +467,23 @@ impl AuthService {
         use validator::Validate;
         cmd.validate().map_err(|e| AppError::Validation(e.to_string()))?;
 
-        // Require at least one of phone_number or email
-        let identifier = cmd.identifier()
-            .ok_or_else(|| AppError::Validation("phone_number or email is required".into()))?;
+        let (Some(key_id), Some(identifier)) = (cmd.otp_key_id(), cmd.identifier()) else {
+            return Err(AppError::Validation("exactly one of phone_number or email is required".into()));
+        };
+        otp_registration_role(cmd.role.as_deref())?;
 
         // Generate a 6-digit OTP
         use rand::Rng;
         let otp: String = format!("{:06}", rand::thread_rng().gen_range(0..1_000_000u32));
 
-        self.redis_cache.store_otp(identifier, &otp).await
+        let stored = self.redis_cache.store_otp(&key_id, &otp).await
             .map_err(|e| AppError::Internal(anyhow::anyhow!("Redis: {e}")))?;
+        if !stored {
+            // AppError has no 429 variant.
+            return Err(AppError::BusinessRule(
+                "Too many codes requested. Please try again in a few minutes.".into(),
+            ));
+        }
 
         if cmd.email.is_some() {
             // Email-based OTP — publish to engagement engine for delivery.
@@ -516,8 +540,10 @@ impl AuthService {
         use validator::Validate;
         cmd.validate().map_err(|e| AppError::Validation(e.to_string()))?;
 
-        let identifier = cmd.identifier()
-            .ok_or_else(|| AppError::Validation("phone_number or email is required".into()))?;
+        let (Some(key_id), Some(identifier)) = (cmd.otp_key_id(), cmd.identifier()) else {
+            return Err(AppError::Validation("exactly one of phone_number or email is required".into()));
+        };
+        let role = otp_registration_role(cmd.role.as_deref())?;
 
         let tenant_slug = cmd.tenant_slug.as_deref().unwrap_or("demo");
 
@@ -525,7 +551,7 @@ impl AuthService {
         let otp_valid = if dev_otp_enabled() && cmd.otp_code == "123456" {
             true
         } else {
-            self.redis_cache.verify_otp(identifier, &cmd.otp_code).await
+            self.redis_cache.verify_otp(&key_id, &cmd.otp_code).await
                 .map_err(|e| AppError::Internal(anyhow::anyhow!("Redis: {e}")))?
         };
 
@@ -538,8 +564,6 @@ impl AuthService {
             .find_by_slug(tenant_slug).await
             .map_err(AppError::Internal)?
             .ok_or_else(|| AppError::NotFound { resource: "Tenant", id: tenant_slug.to_owned() })?;
-
-        let role = cmd.role.as_deref().unwrap_or("driver");
 
         // ── Email-based OTP: look up directly by email ───────────────────────
         // Short-circuit the phone-based lookup path for email logins (customer app,
@@ -628,6 +652,13 @@ impl AuthService {
                 }
             }
         };
+
+        if !otp_may_open(&user.roles) {
+            tracing::warn!(user_id = %user.id, tenant_id = %tenant.id,
+                "one-time code refused: the account holds a staff role");
+            // Worded like a wrong code, so it does not point out staff accounts.
+            return Err(AppError::Unauthorized("Invalid or expired OTP".into()));
+        }
 
         // Issue tokens
         let permissions: Vec<String> = user.roles.iter()
