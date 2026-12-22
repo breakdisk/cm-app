@@ -31,7 +31,9 @@ impl CarrierRepository for Carriers {
         Ok(self.0.lock().unwrap().iter().find(|c| c.id == *id).cloned())
     }
     async fn find_by_code(&self, _t: &TenantId, _c: &str) -> anyhow::Result<Option<Carrier>> { Ok(None) }
-    async fn find_by_contact_email(&self, _t: &TenantId, _e: &str) -> anyhow::Result<Option<Carrier>> { Ok(None) }
+    async fn find_by_contact_email(&self, t: &TenantId, e: &str) -> anyhow::Result<Option<Carrier>> {
+        Ok(self.0.lock().unwrap().iter().find(|c| c.tenant_id == *t && c.contact_email == e).cloned())
+    }
     async fn list(&self, _t: &TenantId, _l: i64, _o: i64) -> anyhow::Result<Vec<Carrier>> { Ok(vec![]) }
     async fn list_active(&self, _t: &TenantId) -> anyhow::Result<Vec<Carrier>> { Ok(vec![]) }
     async fn save(&self, c: &Carrier) -> anyhow::Result<()> {

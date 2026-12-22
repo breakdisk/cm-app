@@ -2165,6 +2165,7 @@ mod booking_tests {
         assert!(stored.hold_placed_at.is_some());
         assert_eq!(stored.booked_by_email.as_deref(), Some("m@x.test"));
         assert_eq!(published(&svc, topics::MARKETPLACE_BOOKING_REQUESTED).len(), 1);
+        assert_eq!(published(&svc, topics::MARKETPLACE_BOOKING_REQUESTED)[0]["merchant_email"], "m@x.test");
     }
 
     #[tokio::test]

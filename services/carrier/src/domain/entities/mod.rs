@@ -640,6 +640,8 @@ pub struct MarketplaceBooking {
     pub delivery_notes:     Option<String>,
     pub pop_id:             Option<Uuid>,
     pub pod_id:             Option<Uuid>,
+    /// For event refs only. Never serialised: booking JSON is read by carriers.
+    #[serde(default, skip_serializing)]
     pub booked_by_email:    Option<String>,
     pub dispute_reason:     Option<String>,
     pub disputed_at:        Option<DateTime<Utc>>,
