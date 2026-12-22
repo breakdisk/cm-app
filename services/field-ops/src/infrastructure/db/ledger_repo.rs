@@ -201,6 +201,20 @@ impl CourierLedgerRepository for PgCourierLedgerRepository {
             .await?;
         }
 
+        // The log is the truth. A writer holding an older read can still pass the
+        // version gate by appending several entries, and its `balance_cents`
+        // would drop a hand-in confirmed in between.
+        sqlx::query(
+            "UPDATE field_ops.courier_ledgers
+                SET balance_cents = (SELECT COALESCE(SUM(amount_cents), 0)::BIGINT
+                                       FROM field_ops.courier_ledger_entries
+                                      WHERE ledger_id = $1)
+              WHERE id = $1",
+        )
+        .bind(l.id)
+        .execute(&mut *tx)
+        .await?;
+
         tx.commit().await?;
         Ok(())
     }

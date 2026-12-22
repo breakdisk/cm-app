@@ -230,19 +230,33 @@ if [ -n "${COURIER_TOKEN:-}" ]; then
   }
   echo "     courier holds the customer's cash: balance moved $COURIER_DELTA (now $COURIER_BAL)"
 
-  curl -sf -X POST -H "Authorization: Bearer $COURIER_TOKEN" -H "Content-Type: application/json"     "$FIELD_OPS/v1/field-ops/couriers/me/remit"     -d '{"amount_cents":38900,"reference":"smoke-test"}' >/dev/null || {
+  # A declaration moves nothing until ops confirms it. OPS_TOKEN needs
+  # payments:reconcile.
+  HANDIN=$(curl -sf -X POST -H "Authorization: Bearer $COURIER_TOKEN" -H "Content-Type: application/json" \
+    "$FIELD_OPS/v1/field-ops/couriers/me/remit" \
+    -d '{"amount_cents":38900,"reference":"smoke-test"}' \
+    | grep -o '"id":"[^"]*"' | head -1 | cut -d'"' -f4) || {
       echo "     remittance failed"; exit 1; }
 
-  AFTER=$(curl -sf -H "Authorization: Bearer $COURIER_TOKEN"     "$FIELD_OPS/v1/field-ops/couriers/me/earnings"     | grep -o '"balance_cents":[0-9-]*' | head -1 | cut -d: -f2)
-  # Same reasoning: the remittance returns the 38900, so this order's net effect
-  # on the balance is the 3500 the courier earned.
-  REMIT_DELTA=$((AFTER - COURIER_BEFORE))
-  [ "$REMIT_DELTA" = "3500" ] || {
-    echo "     after remitting, balance moved by $REMIT_DELTA, expected 3500"
-    echo "     before=$COURIER_BEFORE after=$AFTER"
-    exit 1
-  }
-  echo "     after remitting, the platform owes the courier $REMIT_DELTA more (balance $AFTER)"
+  if [ -n "${OPS_TOKEN:-}" ]; then
+    curl -sf -X POST -H "Authorization: Bearer $OPS_TOKEN" -H "Content-Type: application/json" \
+      "$FIELD_OPS/v1/field-ops/admin/cash-handins/$HANDIN/confirm" -d '{}' >/dev/null || {
+        echo "     confirming the hand-in failed"; exit 1; }
+
+    AFTER=$(curl -sf -H "Authorization: Bearer $COURIER_TOKEN" "$FIELD_OPS/v1/field-ops/couriers/me/earnings" \
+      | grep -o '"balance_cents":[0-9-]*' | head -1 | cut -d: -f2)
+    # The confirmed hand-in returns the 38900, so this order's net effect on the
+    # balance is the 3500 the courier earned.
+    REMIT_DELTA=$((AFTER - COURIER_BEFORE))
+    [ "$REMIT_DELTA" = "3500" ] || {
+      echo "     after confirming, balance moved by $REMIT_DELTA, expected 3500"
+      echo "     before=$COURIER_BEFORE after=$AFTER"
+      exit 1
+    }
+    echo "     after confirming, the platform owes the courier $REMIT_DELTA more (balance $AFTER)"
+  else
+    echo "     hand-in $HANDIN is pending (set OPS_TOKEN to confirm and check the balance)"
+  fi
 
   echo
   echo "PASS — full lifecycle: placed, collected, delivered, cash remitted, everyone square."

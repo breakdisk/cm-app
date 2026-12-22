@@ -8,7 +8,7 @@ use crate::api::http::{router, AppState};
 use crate::application::services::{CompliancePolicy, DispatchService, PayBounds};
 use crate::config::Config;
 use crate::infrastructure::db::{
-    PgAssignmentRepository, PgCourierLedgerRepository, PgCourierRepository, PgExceptionRepository,
+    PgAssignmentRepository, PgCashHandinRepository, PgCourierLedgerRepository, PgCourierRepository, PgExceptionRepository,
     PgLocationRepository,
 };
 use crate::infrastructure::messaging::{
@@ -129,7 +129,7 @@ pub async fn run() -> anyhow::Result<()> {
     let addr = format!("0.0.0.0:{}", cfg.app.port);
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     tracing::info!(%addr, "field-ops listening");
-    axum::serve(listener, router(state)).await?;
+    axum::serve(listener, router(state, PgCashHandinRepository::new(pool))).await?;
 
     // Only reached on a clean server shutdown; tells the consumer to stop
     // rather than leaving it to be killed mid-message.
