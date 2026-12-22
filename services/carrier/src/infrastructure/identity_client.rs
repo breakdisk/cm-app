@@ -6,8 +6,17 @@ use std::time::Duration;
 
 use logisticos_auth::internal;
 use logisticos_errors::{AppError, AppResult};
+use serde::Deserialize;
 use serde_json::{json, Value};
 use uuid::Uuid;
+
+#[derive(Debug, Deserialize)]
+pub struct Membership {
+    pub carrier_id:  Uuid,
+    pub role:        String,
+    pub status:      String,
+    pub user_active: bool,
+}
 
 pub struct IdentityClient {
     base_url: String,
@@ -20,8 +29,36 @@ impl IdentityClient {
         Self { base_url: base_url.into(), secret: secret.into(), http: reqwest::Client::new() }
     }
 
+    /// Read only: `None` without a membership. Linking is not a check, because
+    /// it creates a membership that had been removed.
+    pub async fn membership(&self, tenant_id: Uuid, user_id: Uuid) -> AppResult<Option<Membership>> {
+        let url = format!("{}/v1/internal/partner-memberships/{user_id}", self.base_url.trim_end_matches('/'));
+        let resp = self.http
+            .get(&url)
+            .query(&[("tenant_id", tenant_id)])
+            .header(internal::HEADER, &self.secret)
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await
+            .map_err(|e| unavailable(&e.to_string()))?;
+        match resp.status().as_u16() {
+            404 => Ok(None),
+            200 => {
+                #[derive(Deserialize)]
+                struct Body { data: Membership }
+                resp.json::<Body>().await.map(|b| Some(b.data)).map_err(|e| unavailable(&e.to_string()))
+            }
+            other => Err(unavailable(&format!("status {other}"))),
+        }
+    }
+
     /// Idempotent. Returns the membership as identity stores it.
     pub async fn link_partner(&self, tenant_id: Uuid, user_id: Uuid, carrier_id: Uuid) -> AppResult<Value> {
+        self.link(tenant_id, user_id, carrier_id, "partner").await
+    }
+
+    /// [`Self::link_partner`] with the membership role given.
+    pub async fn link(&self, tenant_id: Uuid, user_id: Uuid, carrier_id: Uuid, role: &str) -> AppResult<Value> {
         let url = format!("{}/v1/internal/partner-memberships", self.base_url.trim_end_matches('/'));
         let resp = self.http
             .post(&url)
@@ -29,7 +66,7 @@ impl IdentityClient {
             .timeout(Duration::from_secs(10))
             .json(&json!({
                 "tenant_id": tenant_id, "user_id": user_id,
-                "carrier_id": carrier_id, "role": "partner",
+                "carrier_id": carrier_id, "role": role,
             }))
             .send()
             .await

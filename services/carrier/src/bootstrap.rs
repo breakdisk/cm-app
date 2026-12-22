@@ -355,6 +355,20 @@ pub async fn run() -> anyhow::Result<()> {
     // needs its own Arc handle and `with_state` consumes `state`.
     let carrier_svc_for_grpc = Arc::clone(&carrier_svc);
 
+    let stores = Arc::new(crate::store_partners::StoreService::new(
+        pool.clone(),
+        kafka_producer.clone(),
+        Arc::new(crate::infrastructure::identity_client::IdentityClient::new(
+            cfg.services.identity_url.clone(),
+            logisticos_auth::internal::secret(),
+        )),
+        Arc::new(crate::infrastructure::driver_ops_client::DriverOpsClient::new(
+            cfg.services.driver_ops_url.clone(),
+            logisticos_auth::internal::secret(),
+        )),
+    ));
+    tokio::spawn(Arc::clone(&stores).run_sweeper(shutdown_rx.clone()));
+
     let state = AppState {
         carrier_svc,
         marketplace_svc,
@@ -368,22 +382,7 @@ pub async fn run() -> anyhow::Result<()> {
         )),
     };
 
-    // Compose the app:
-    //   • JWT-protected routes (all /v1/* except webhooks)
-    //   • MCP server routes (/mcp/*) — protected by the same JWT middleware
-    //   • Unauthenticated webhook routes (/v1/webhooks/*)
-    // Both share AppState; `propagate_request_id` and TraceLayer wrap the whole app.
-    let app = http::router()
-        .merge(crate::mcp::router::mcp_router())
-        .layer(axum::middleware::from_fn_with_state(jwt, logisticos_auth::middleware::require_auth))
-        .merge(http::observability_router())
-        .merge(http::webhook_router())
-        // Mesh-internal, mounted after the JWT layer so Istio mTLS is the only
-        // gate — order-intake calls this to price a consumer move.
-        .merge(http::internal_router())
-        .layer(axum::middleware::from_fn(propagate_request_id))
-        .layer(tower_http::trace::TraceLayer::new_for_http())
-        .with_state(state);
+    let app = app(state, stores);
 
     let addr: SocketAddr = format!("{}:{}", cfg.app.host, cfg.app.port).parse()?;
     tracing::info!(addr = %addr, "carrier HTTP service listening");
@@ -413,6 +412,28 @@ pub async fn run() -> anyhow::Result<()> {
         .with_graceful_shutdown(shutdown_signal(shutdown_tx))
         .await?;
     Ok(())
+}
+
+/// Every route of the service with its auth layers, as served.
+pub(crate) fn app(state: AppState, stores: Arc<crate::store_partners::StoreService>) -> axum::Router {
+    let jwt = Arc::clone(&state.jwt);
+    // Compose the app:
+    //   • JWT-protected routes (all /v1/* except webhooks)
+    //   • MCP server routes (/mcp/*) — protected by the same JWT middleware
+    //   • Unauthenticated webhook routes (/v1/webhooks/*)
+    // Both share AppState; `propagate_request_id` and TraceLayer wrap the whole app.
+    http::router()
+        .merge(crate::store_partners::http::router(stores))
+        .merge(crate::mcp::router::mcp_router())
+        .layer(axum::middleware::from_fn_with_state(jwt, logisticos_auth::middleware::require_auth))
+        .merge(http::observability_router())
+        .merge(http::webhook_router())
+        // Mesh-internal, mounted after the JWT layer so Istio mTLS is the only
+        // gate — order-intake calls this to price a consumer move.
+        .merge(http::internal_router())
+        .layer(axum::middleware::from_fn(propagate_request_id))
+        .layer(tower_http::trace::TraceLayer::new_for_http())
+        .with_state(state)
 }
 
 async fn shutdown_signal(shutdown_tx: watch::Sender<bool>) {

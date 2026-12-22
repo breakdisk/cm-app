@@ -67,6 +67,11 @@ impl TryFrom<CarrierRow> for Carrier {
     }
 }
 
+/// A neighborhood store is a carriers row with a store profile. Ordinary
+/// carrier work never sees one; `store_partners` reads them itself.
+const NOT_A_STORE: &str = "NOT EXISTS (SELECT 1 FROM carrier.store_partner_profiles s \
+    WHERE s.carrier_id = carriers.id AND s.tenant_id = carriers.tenant_id)";
+
 pub struct PgCarrierRepository {
     pool: PgPool,
 }
@@ -78,11 +83,11 @@ impl PgCarrierRepository {
 #[async_trait]
 impl CarrierRepository for PgCarrierRepository {
     async fn find_by_id(&self, id: &CarrierId) -> anyhow::Result<Option<Carrier>> {
-        let row = sqlx::query_as::<_, CarrierRow>(
+        let row = sqlx::query_as::<_, CarrierRow>(&format!(
             "SELECT id, tenant_id, name, code, contact_email, contact_phone, api_endpoint, api_key_hash, \
              status, compliance_status, sla, rate_cards, total_shipments, on_time_count, failed_count, performance_grade, \
-             onboarded_at, updated_at FROM carrier.carriers WHERE id = $1"
-        ).bind(id.inner()).fetch_optional(&self.pool).await?;
+             onboarded_at, updated_at FROM carrier.carriers WHERE id = $1 AND {NOT_A_STORE}"
+        )).bind(id.inner()).fetch_optional(&self.pool).await?;
         row.map(Carrier::try_from).transpose()
     }
 
@@ -110,23 +115,23 @@ impl CarrierRepository for PgCarrierRepository {
     }
 
     async fn list(&self, tenant_id: &TenantId, limit: i64, offset: i64) -> anyhow::Result<Vec<Carrier>> {
-        let rows = sqlx::query_as::<_, CarrierRow>(
+        let rows = sqlx::query_as::<_, CarrierRow>(&format!(
             "SELECT id, tenant_id, name, code, contact_email, contact_phone, api_endpoint, api_key_hash, \
              status, compliance_status, sla, rate_cards, total_shipments, on_time_count, failed_count, performance_grade, \
              onboarded_at, updated_at FROM carrier.carriers \
-             WHERE tenant_id = $1 AND status != 'deactivated' \
+             WHERE tenant_id = $1 AND status != 'deactivated' AND {NOT_A_STORE} \
              ORDER BY name ASC LIMIT $2 OFFSET $3"
-        ).bind(tenant_id.inner()).bind(limit).bind(offset).fetch_all(&self.pool).await?;
+        )).bind(tenant_id.inner()).bind(limit).bind(offset).fetch_all(&self.pool).await?;
         rows.into_iter().map(Carrier::try_from).collect()
     }
 
     async fn list_active(&self, tenant_id: &TenantId) -> anyhow::Result<Vec<Carrier>> {
-        let rows = sqlx::query_as::<_, CarrierRow>(
+        let rows = sqlx::query_as::<_, CarrierRow>(&format!(
             "SELECT id, tenant_id, name, code, contact_email, contact_phone, api_endpoint, api_key_hash, \
              status, compliance_status, sla, rate_cards, total_shipments, on_time_count, failed_count, performance_grade, \
              onboarded_at, updated_at FROM carrier.carriers \
-             WHERE tenant_id = $1 AND status = 'active'"
-        ).bind(tenant_id.inner()).fetch_all(&self.pool).await?;
+             WHERE tenant_id = $1 AND status = 'active' AND {NOT_A_STORE}"
+        )).bind(tenant_id.inner()).fetch_all(&self.pool).await?;
         rows.into_iter().map(Carrier::try_from).collect()
     }
 
