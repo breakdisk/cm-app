@@ -1,12 +1,12 @@
-//! `GET /v1/internal/partner-memberships/:user_id`, through the real router on a
-//! real database. Skipped locally when DATABASE_URL or REDIS_URL is unset;
+//! Partner membership routes and the refused-invite audit entry, through the
+//! real router on a real database. Skipped locally when DATABASE_URL or REDIS_URL is unset;
 //! fatal in CI.
 
 use std::sync::Arc;
 
 use axum::{body::Body, http::{Request, StatusCode}, Router};
 use http_body_util::BodyExt;
-use logisticos_auth::{internal, jwt::JwtService};
+use logisticos_auth::{claims::Claims, internal, jwt::JwtService};
 use logisticos_events::producer::KafkaProducer;
 use logisticos_identity::api::http::{router, AppState};
 use logisticos_identity::application::services::{
@@ -31,11 +31,13 @@ fn url(name: &str) -> Option<String> {
     v
 }
 
+const JWT_KEY: &str = "test-only-signing-key-0123456789abcdef";
+
 async fn world() -> Option<(Router, PgPool)> {
     let (db, redis) = (url("DATABASE_URL")?, url("REDIS_URL")?);
     std::env::set_var(internal::SECRET_ENV, SECRET);
     let pool = PgPool::connect(&db).await.expect("connect");
-    let jwt = Arc::new(JwtService::new("test-only-signing-key-0123456789abcdef", 3600, 86_400));
+    let jwt = Arc::new(JwtService::new(JWT_KEY, 3600, 86_400));
     let kafka = Arc::new(KafkaProducer::new("localhost:1").expect("producer"));
     let tenants = Arc::new(PgTenantRepository::new(pool.clone()));
     let users = Arc::new(PgUserRepository::new(pool.clone()));
@@ -180,4 +182,121 @@ async fn without_the_internal_secret_it_is_refused() {
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{secret:?}");
         assert!(body["data"].is_null());
     }
+}
+
+async fn post(app: &Router, uri: &str, auth: (&str, String), body: serde_json::Value) -> StatusCode {
+    let req = Request::builder()
+        .method("POST")
+        .uri(uri)
+        .header("content-type", "application/json")
+        .header(auth.0, auth.1)
+        .body(Body::from(body.to_string()))
+        .expect("request");
+    app.clone().oneshot(req).await.expect("response").status()
+}
+
+async fn set_roles(pool: &PgPool, user: Uuid, roles: &[&str]) {
+    let roles: Vec<String> = roles.iter().map(|r| (*r).to_owned()).collect();
+    sqlx::query("UPDATE identity.users SET roles = $2 WHERE id = $1")
+        .bind(user).bind(roles).execute(pool).await.expect("roles");
+}
+
+async fn link(app: &Router, tenant: Uuid, user: Uuid, carrier: Uuid, role: &str) -> StatusCode {
+    let body = serde_json::json!({ "tenant_id": tenant, "user_id": user, "carrier_id": carrier, "role": role });
+    post(app, "/v1/internal/partner-memberships", (internal::HEADER, SECRET.into()), body).await
+}
+
+#[tokio::test]
+async fn a_membership_needs_the_matching_platform_role() {
+    let Some((app, pool)) = world().await else { return };
+    for (label, right, wrong) in [
+        ("store_manager", "store_manager", "store_clerk"),
+        ("store_clerk", "store_clerk", "store_manager"),
+        ("store_rider", "driver", "store_clerk"),
+    ] {
+        let (tenant, id) = user(&pool, true).await;
+        set_roles(&pool, id, &[wrong]).await;
+        assert_eq!(link(&app, tenant, id, Uuid::new_v4(), label).await, StatusCode::CONFLICT, "{label}");
+        assert!(rows(&pool, id).await.is_empty());
+        set_roles(&pool, id, &[right]).await;
+        assert_eq!(link(&app, tenant, id, Uuid::new_v4(), label).await, StatusCode::OK, "{label}");
+    }
+}
+
+#[tokio::test]
+async fn a_revoked_role_no_longer_counts() {
+    let Some((app, pool)) = world().await else { return };
+    let (tenant, id) = user(&pool, true).await;
+    membership(&pool, tenant, id, Uuid::new_v4(), "active").await;
+    for (roles, counts) in [(&["store_manager"][..], true), (&["store_clerk"], false), (&[], false)] {
+        set_roles(&pool, id, roles).await;
+        let (_, body) = get(&app, id, tenant, Some(SECRET)).await;
+        assert_eq!(body["data"]["user_active"], counts, "{roles:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_clerk_asked_for_as_manager_is_promoted_and_nothing_else_changes() {
+    let Some((app, pool)) = world().await else { return };
+    let role_of = |id: Uuid| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_as::<_, (String, String)>("SELECT role, status FROM identity.partner_memberships WHERE user_id = $1")
+                .bind(id).fetch_one(&pool).await.expect("membership")
+        }
+    };
+    let both = ["store_manager", "store_clerk"];
+
+    // Promoted, then never demoted.
+    let (tenant, id) = user(&pool, true).await;
+    set_roles(&pool, id, &both).await;
+    let carrier = Uuid::new_v4();
+    for (asked, then) in [("store_clerk", "store_clerk"), ("store_manager", "store_manager"), ("store_clerk", "store_manager")] {
+        assert_eq!(link(&app, tenant, id, carrier, asked).await, StatusCode::OK);
+        assert_eq!(role_of(id).await.0, then, "asked {asked}");
+    }
+    // Another partner is still a conflict and changes nothing.
+    assert_eq!(link(&app, tenant, id, Uuid::new_v4(), "store_manager").await, StatusCode::CONFLICT);
+
+    // A suspended clerk is neither revived nor promoted.
+    let (tenant, id) = user(&pool, true).await;
+    set_roles(&pool, id, &both).await;
+    assert_eq!(link(&app, tenant, id, carrier, "store_clerk").await, StatusCode::OK);
+    sqlx::query("UPDATE identity.partner_memberships SET status = 'suspended' WHERE user_id = $1")
+        .bind(id).execute(&pool).await.expect("suspend");
+    assert_eq!(link(&app, tenant, id, carrier, "store_manager").await, StatusCode::CONFLICT);
+    assert_eq!(role_of(id).await, ("store_clerk".into(), "suspended".into()));
+
+    // Other labels are left alone.
+    let (tenant, id) = user(&pool, true).await;
+    set_roles(&pool, id, &["driver", "store_manager"]).await;
+    assert_eq!(link(&app, tenant, id, carrier, "store_rider").await, StatusCode::OK);
+    assert_eq!(link(&app, tenant, id, carrier, "store_manager").await, StatusCode::OK);
+    assert_eq!(role_of(id).await.0, "store_rider");
+}
+
+#[tokio::test]
+async fn a_refused_invite_is_audited_without_the_address() {
+    let Some((app, pool)) = world().await else { return };
+    let (_, holder) = user(&pool, true).await;
+    let taken = format!("{}@test.invalid", holder.simple());
+    let (tenant, admin) = user(&pool, true).await;
+    let claims = Claims::new(
+        admin, tenant, "t".into(), "starter".into(), "admin@test.invalid".into(),
+        vec!["admin".into()], vec!["users:invite".into()], 3600,
+    );
+    let token = JwtService::new(JWT_KEY, 3600, 86_400).issue_access_token(claims).expect("token");
+    let body = |email: &str| serde_json::json!({
+        "email": email, "first_name": "F", "last_name": "L", "roles": ["store_clerk"]
+    });
+    let auth = || ("authorization", format!("Bearer {token}"));
+    let free = format!("{}@test.invalid", Uuid::new_v4().simple());
+    assert_eq!(post(&app, "/v1/users", auth(), body(&free)).await, StatusCode::OK);
+    assert_eq!(post(&app, "/v1/users", auth(), body(&taken)).await, StatusCode::CONFLICT);
+
+    let entries: Vec<(Uuid, String, String, String)> = sqlx::query_as(
+        "SELECT actor_id, actor_email, action, resource FROM identity.tenant_audit_log WHERE tenant_id = $1",
+    )
+    .bind(tenant).fetch_all(&pool).await.expect("audit");
+    assert_eq!(entries, [(admin, "admin@test.invalid".into(), "user.invite_refused".into(), "email_in_use".into())]);
 }

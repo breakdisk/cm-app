@@ -46,10 +46,11 @@ pub enum RoleChange {
 }
 
 /// Decide an invite given everyone already on that address, in any tenant.
-/// `None` means the user can be created.
-pub fn invite_conflict(new: &User, holders: &[User]) -> Option<InviteOutcome> {
+/// `claimed` says a store login there has signed in; until then it is only a
+/// pending invite and refuses nobody else. `None` means the user can be created.
+pub fn invite_conflict(new: &User, holders: &[User], claimed: bool) -> Option<InviteOutcome> {
     if !is_store_user(&new.roles) {
-        return holders.iter().any(|h| is_store_user(&h.roles)).then_some(InviteOutcome::EmailTaken);
+        return claimed.then_some(InviteOutcome::EmailTaken);
     }
     match holders {
         [] => None,
@@ -141,10 +142,16 @@ pub trait UserRepository: Send + Sync {
         Ok(self.find_by_email_global(email).await?.filter(|u| is_store_user(&u.roles)))
     }
 
+    /// The newest account on this address that is not a store login.
+    async fn find_non_store_user_by_email(&self, email: &str) -> anyhow::Result<Option<User>> {
+        Ok(self.find_by_email_global(email).await?.filter(|u| !is_store_user(&u.roles)))
+    }
+
     /// Create an invited user unless `invite_conflict` refuses it.
     async fn insert_invited(&self, user: &User) -> anyhow::Result<InviteOutcome> {
         let holders: Vec<User> = self.find_by_email_global(&user.email).await?.into_iter().collect();
-        if let Some(refused) = invite_conflict(user, &holders) {
+        let claimed = holders.iter().any(|h| is_store_user(&h.roles));
+        if let Some(refused) = invite_conflict(user, &holders, claimed) {
             return Ok(refused);
         }
         self.save(user).await?;
@@ -206,4 +213,12 @@ pub trait AuthIdentityRepository: Send + Sync {
     async fn list_for_user(&self, user_id: &UserId) -> anyhow::Result<Vec<AuthIdentity>>;
 
     async fn insert(&self, identity: &AuthIdentity) -> anyhow::Result<()>;
+
+    /// A store login's first sign-in, which makes `email` its own. Writes
+    /// nothing and returns false if another kind of account holds it.
+    async fn insert_claiming_address(&self, identity: &AuthIdentity, email: &str) -> anyhow::Result<bool> {
+        let _ = email;
+        self.insert(identity).await?;
+        Ok(true)
+    }
 }

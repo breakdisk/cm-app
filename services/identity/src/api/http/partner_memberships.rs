@@ -47,13 +47,27 @@ fn ensure_scopable(roles: &[String]) -> Result<(), AppError> {
     }
 }
 
-/// A `partner` membership is for someone who holds the partner role. The other
-/// labels belong to store staff and riders, who do not.
-fn ensure_partner_role(membership_role: &str, roles: &[String]) -> Result<(), AppError> {
-    if membership_role != "partner" || roles.iter().any(|r| r == "partner") {
+/// The platform role a membership label stands for. A rider is a driver; the
+/// others are named alike.
+fn platform_role_for(membership_role: &str) -> &str {
+    match membership_role {
+        "store_rider" => "driver",
+        other => other,
+    }
+}
+
+fn holds_role_for(membership_role: &str, roles: &[String]) -> bool {
+    roles.iter().any(|r| r == platform_role_for(membership_role))
+}
+
+fn ensure_membership_role(membership_role: &str, roles: &[String]) -> Result<(), AppError> {
+    if holds_role_for(membership_role, roles) {
         Ok(())
     } else {
-        Err(AppError::Conflict("this user does not hold the partner role and cannot be linked as a partner".into()))
+        Err(AppError::Conflict(format!(
+            "this user does not hold the {} role and cannot be linked as {membership_role}",
+            platform_role_for(membership_role)
+        )))
     }
 }
 
@@ -93,6 +107,10 @@ pub struct TenantQuery {
 /// `GET /v1/internal/partner-memberships/:user_id?tenant_id=`: the user's
 /// membership as it stands, suspended ones included. Never writes, so asking
 /// cannot give a removed person their access back.
+///
+/// `user_active` is true only if the account is active and still holds the
+/// platform role the membership stands for: a manager whose role was revoked no
+/// longer counts.
 pub async fn get_internal(
     State(state): State<Arc<AppState>>,
     Path(user_id): Path<Uuid>,
@@ -110,7 +128,9 @@ pub async fn get_internal(
         .find_by_id(&logisticos_types::UserId::from_uuid(user_id))
         .await
         .map_err(AppError::Internal)?
-        .is_some_and(|u| u.tenant_id.inner() == q.tenant_id && u.is_active);
+        .is_some_and(|u| {
+            u.tenant_id.inner() == q.tenant_id && u.is_active && holds_role_for(&membership.role, &u.roles)
+        });
     Ok(Json(serde_json::json!({ "data": {
         "carrier_id": membership.carrier_id,
         "role": membership.role,
@@ -124,8 +144,8 @@ pub async fn get_internal(
 /// `(tenant_id, user_id, carrier_id)`.
 ///
 /// Identity validates the role label and that the user exists in the tenant,
-/// holds only partner-scopable roles and, for a `partner` membership, holds the
-/// partner role. It cannot read the carrier database, so
+/// holds only partner-scopable roles and holds the platform role the label
+/// stands for. It cannot read the carrier database, so
 /// that `carrier_id` belongs to `tenant_id` is the mesh caller's responsibility.
 pub async fn upsert_internal(
     State(state): State<Arc<AppState>>,
@@ -138,7 +158,7 @@ pub async fn upsert_internal(
         .await?
         .ok_or(AppError::NotFound { resource: "User", id: req.user_id.to_string() })?;
     ensure_scopable(&roles)?;
-    ensure_partner_role(&req.role, &roles)?;
+    ensure_membership_role(&req.role, &roles)?;
     let outcome = state
         .partner_membership_repo
         .upsert_active(&NewPartnerMembership {

@@ -199,7 +199,7 @@ paths:
 
         A store login (`store_manager`, `store_clerk`) holds store roles only
         (422 otherwise) and needs an email address no other user of the platform
-        has (409). It signs in through the `partner` option and gets no token
+        has (409). It owns that address only once the person has signed in. It signs in through the `partner` option and gets no token
         until it has an active partner membership (403 `store_not_linked`).
       requestBody:
         required: true
@@ -380,8 +380,10 @@ paths:
 
         Identity checks that the user exists in `tenant_id` (404 otherwise) and
         holds only the platform roles `partner`, `store_manager`, `store_clerk`
-        and `driver`; an admin, ops or finance user is refused with 409. A
-        membership with role `partner` also requires the `partner` platform role.
+        and `driver`; an admin, ops or finance user is refused with 409. The
+        membership role also requires the matching platform role (`store_rider`
+        requires `driver`). A repeat asking for `store_manager` on an active
+        `store_clerk` membership promotes it; nothing else changes a role.
         Identity cannot read the carrier database, so that `carrier_id` belongs
         to `tenant_id` is **the calling service's responsibility**.
       security: []
@@ -442,7 +444,9 @@ paths:
                       carrier_id: { type: string, format: uuid }
                       role: { type: string, enum: [partner, store_manager, store_clerk, store_rider] }
                       status: { type: string, enum: [active, suspended] }
-                      user_active: { type: boolean }
+                      user_active:
+                        type: boolean
+                        description: Account active and still holding the role the membership stands for
         "401":
           description: Missing or wrong internal secret
         "404":

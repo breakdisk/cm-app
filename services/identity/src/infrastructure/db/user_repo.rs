@@ -52,7 +52,7 @@ impl From<UserRow> for User {
 }
 
 /// Serialises everything that decides who may hold an address.
-async fn lock_email(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, email: &str) -> anyhow::Result<()> {
+pub(super) async fn lock_email(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, email: &str) -> anyhow::Result<()> {
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('identity.users.email:' || lower($1), 0))")
         .bind(email)
         .execute(&mut **tx)
@@ -187,11 +187,36 @@ impl UserRepository for PgUserRepository {
         Ok(row.map(User::from))
     }
 
+    async fn find_non_store_user_by_email(&self, email: &str) -> anyhow::Result<Option<User>> {
+        let row = sqlx::query_as::<_, UserRow>(
+            r#"SELECT id, tenant_id, email, password_hash, first_name, last_name,
+                      roles, is_active, email_verified, phone_number,
+                      last_login_at, created_at, updated_at
+               FROM identity.users
+               WHERE email = $1 AND NOT (roles && $2)
+               ORDER BY created_at DESC LIMIT 1"#
+        )
+        .bind(email)
+        .bind(STORE_ROLES)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(User::from))
+    }
+
     async fn insert_invited(&self, user: &User) -> anyhow::Result<InviteOutcome> {
         let mut tx = self.pool.begin().await?;
         lock_email(&mut tx, &user.email).await?;
         let holders = holders_of(&mut tx, &user.email).await?;
-        if let Some(refused) = invite_conflict(user, &holders) {
+        let claimed: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM identity.users u
+                              JOIN identity.auth_identities a ON a.user_id = u.id
+                             WHERE lower(u.email) = lower($1) AND u.roles && $2)",
+        )
+        .bind(&user.email)
+        .bind(STORE_ROLES)
+        .fetch_one(&mut *tx)
+        .await?;
+        if let Some(refused) = invite_conflict(user, &holders, claimed) {
             return Ok(refused);
         }
         upsert(&mut *tx, user).await?;

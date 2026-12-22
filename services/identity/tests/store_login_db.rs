@@ -205,17 +205,85 @@ async fn a_store_email_must_be_new_to_the_whole_platform() {
 }
 
 #[tokio::test]
-async fn a_store_email_cannot_be_taken_by_a_later_invite() {
+async fn a_signed_in_store_email_cannot_be_taken_by_a_later_invite() {
     let Some(w) = world().await else { return };
     let (a, _) = w.tenant().await;
     let (b, _) = w.tenant().await;
     let e = email();
-    w.invite(a, &e, &["store_manager"]).await.expect("store");
+    let u = w.invite(a, &e, &["store_manager"]).await.expect("store");
+    w.link(a, u.id.inner()).await;
+    w.exchange(&uid(), &e, "partner").await.expect("first sign-in");
     for r in ["partner", "admin", "merchant", "store_manager"] {
         let got = w.invite(b, &e, &[r]).await;
         assert!(matches!(got, Err(AppError::Conflict(_))), "{r}: {got:?}");
     }
     assert_eq!(w.users_with(&e).await, 1);
+}
+
+#[tokio::test]
+async fn a_pending_store_invite_refuses_nobody_else() {
+    let Some(w) = world().await else { return };
+    let (a, _) = w.tenant().await;
+    let (b, _) = w.tenant().await;
+    for r in ["partner", "admin", "merchant"] {
+        let e = email();
+        w.invite(a, &e, &["store_manager"]).await.expect("store");
+        w.invite(b, &e, &[r]).await.unwrap_or_else(|err| panic!("{r}: {err:?}"));
+        assert_eq!(w.users_with(&e).await, 2);
+    }
+}
+
+#[tokio::test]
+async fn a_pending_store_invite_does_not_change_another_portals_onboarding() {
+    let Some(w) = world().await else { return };
+    let (t, _) = w.tenant().await;
+
+    let e = email();
+    w.invite(t, &e, &["store_clerk"]).await.expect("store");
+    let c = w.exchange(&uid(), &e, "merchant").await.expect("merchant onboarding");
+    assert_eq!(c.roles, roles(&["merchant"]));
+    assert_ne!(c.tenant_id, t);
+
+    let e = email();
+    w.invite(t, &e, &["store_clerk"]).await.expect("store");
+    for role in ["admin", "tenant_admin"] {
+        assert_refused(w.exchange(&uid(), &e, role).await, "user_not_invited");
+    }
+    // The inviting company's own customer link must not land on the invite.
+    assert_refused(w.exchange(&uid(), &e, "customer").await, "tenant_required");
+    assert_eq!(w.users_with(&e).await, 1);
+}
+
+#[tokio::test]
+async fn another_account_on_the_address_wins_over_a_pending_invite() {
+    let Some(w) = world().await else { return };
+    let (a, _) = w.tenant().await;
+    let (b, _) = w.tenant().await;
+    let e = email();
+    let store = w.invite(a, &e, &["store_clerk"]).await.expect("store");
+    w.link(a, store.id.inner()).await;
+    w.invite(b, &e, &["partner"]).await.expect("partner elsewhere");
+    let c = w.exchange(&uid(), &e, "partner").await.expect("partner sign-in");
+    assert_eq!((c.tenant_id, c.roles), (b, roles(&["partner"])));
+}
+
+#[tokio::test]
+async fn a_suspended_company_links_nobody() {
+    let Some(w) = world().await else { return };
+    let (t, _) = w.tenant().await;
+    for r in ["partner", "store_clerk"] {
+        let e = email();
+        let u = w.invite(t, &e, &[r]).await.expect("user");
+        sqlx::query("UPDATE identity.tenants SET is_active = FALSE WHERE id = $1")
+            .bind(t).execute(&w.pool).await.expect("suspend");
+        let got = w.exchange(&uid(), &e, "partner").await;
+        assert!(matches!(got, Err(AppError::BusinessRule(_))), "{r}: {got:?}");
+        let linked: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM identity.auth_identities WHERE user_id = $1")
+            .bind(u.id.inner()).fetch_one(&w.pool).await.expect("count");
+        assert_eq!(linked, 0, "{r}");
+        sqlx::query("UPDATE identity.tenants SET is_active = TRUE WHERE id = $1")
+            .bind(t).execute(&w.pool).await.expect("restore");
+    }
 }
 
 #[tokio::test]
@@ -326,15 +394,13 @@ async fn a_store_user_asking_for_another_portal_is_refused() {
     let (e, uid) = (email(), uid());
     let u = w.invite(t, &e, &["store_manager"]).await.expect("store");
     w.link(t, u.id.inner()).await;
-    let other = ["admin", "tenant_admin", "merchant", "customer"];
-    for role in other {
+    w.exchange(&uid, &e, "partner").await.expect("linked");
+    for role in ["admin", "tenant_admin", "merchant", "customer"] {
         assert_refused(w.exchange(&uid, &e, role).await, "role_mismatch");
+        // Nor with another identity on the same address.
+        assert_refused(w.exchange(&self::uid(), &e, role).await, "role_mismatch");
     }
     assert_eq!(w.users_with(&e).await, 1, "no merchant account may be provisioned");
-    w.exchange(&uid, &e, "partner").await.expect("linked");
-    for role in other {
-        assert_refused(w.exchange(&uid, &e, role).await, "role_mismatch");
-    }
 }
 
 #[tokio::test]
@@ -421,6 +487,7 @@ async fn a_newer_account_on_the_same_email_does_not_take_over_the_store_sign_in(
     let e = email();
     let u = w.invite(a, &e, &["store_clerk"]).await.expect("store");
     let carrier = w.link(a, u.id.inner()).await;
+    w.exchange(&uid(), &e, "partner").await.expect("first sign-in");
     sqlx::query(
         "INSERT INTO identity.users (id, tenant_id, email, password_hash, first_name, last_name, roles, email_verified)
          VALUES ($1, $2, $3, 'x', 'F', 'L', '{driver}', TRUE)",

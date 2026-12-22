@@ -772,13 +772,14 @@ impl AuthService {
             return self.mint_for_existing_user(identity.user_id, &cmd.role).await;
         }
 
-        // 2. A store login owns its address: it is linked through the partner
-        //    option and nothing else is provisioned on it.
-        if self.user_repo.find_store_user_by_email(&cmd.email).await.map_err(AppError::Internal)?.is_some() {
-            return match cmd.role.as_str() {
-                "partner" => self.link_invited_user(&cmd).await,
-                _ => Err(AppError::Forbidden { resource: "role_mismatch".into() }),
-            };
+        // 2. A store login that has signed in owns its address: nothing else is
+        //    linked or provisioned on it. A pending invite changes nothing here.
+        if cmd.role != "partner" {
+            if let Some(store) = self.user_repo.find_store_user_by_email(&cmd.email).await.map_err(AppError::Internal)? {
+                if self.has_signed_in(&store).await? {
+                    return Err(AppError::Forbidden { resource: "role_mismatch".into() });
+                }
+            }
         }
 
         // 3. No identity yet → lazy onboarding by role.
@@ -794,14 +795,31 @@ impl AuthService {
         }
     }
 
+    async fn has_signed_in(&self, user: &User) -> AppResult<bool> {
+        let identities = self.auth_identity_repo.list_for_user(&user.id).await.map_err(AppError::Internal)?;
+        Ok(!identities.is_empty())
+    }
+
     async fn link_invited_user(
         &self,
         cmd: &ExchangeFirebaseCommand,
     ) -> AppResult<ExchangeFirebaseResult> {
-        // A newer account on the same address must not take a store's sign-in.
-        let user = match self.user_repo.find_store_user_by_email(&cmd.email).await.map_err(AppError::Internal)? {
-            Some(store_user) => Some(store_user),
-            None => self.user_repo.find_by_email_global(&cmd.email).await.map_err(AppError::Internal)?,
+        // A store login that has signed in keeps its address whatever is added
+        // later. A pending one is used only through the partner option, and
+        // only when no other account is on the address.
+        let store = self.user_repo.find_store_user_by_email(&cmd.email).await.map_err(AppError::Internal)?;
+        let claimed = match &store {
+            Some(s) => self.has_signed_in(s).await?,
+            None => false,
+        };
+        let user = match store {
+            Some(s) if claimed => Some(s),
+            pending => self
+                .user_repo
+                .find_non_store_user_by_email(&cmd.email)
+                .await
+                .map_err(AppError::Internal)?
+                .or_else(|| pending.filter(|_| cmd.role == "partner")),
         }
         .ok_or_else(|| AppError::Forbidden { resource: "user_not_invited".into() })?;
 
@@ -827,7 +845,7 @@ impl AuthService {
             .map_err(AppError::Internal)?
             .ok_or_else(|| AppError::Internal(anyhow::anyhow!("invited user points to missing tenant")))?;
 
-        if is_store_user(&user.roles) && !tenant.is_active {
+        if !tenant.is_active {
             return Err(AppError::BusinessRule("Tenant account is suspended".into()));
         }
 
@@ -837,7 +855,13 @@ impl AuthService {
             cmd.firebase_uid.clone(),
             cmd.email.clone(),
         );
-        self.auth_identity_repo.insert(&identity).await.map_err(AppError::Internal)?;
+        if is_store_user(&user.roles) && !claimed {
+            if !self.auth_identity_repo.insert_claiming_address(&identity, &cmd.email).await.map_err(AppError::Internal)? {
+                return Err(AppError::BusinessRule("Please try signing in again.".into()));
+            }
+        } else {
+            self.auth_identity_repo.insert(&identity).await.map_err(AppError::Internal)?;
+        }
 
         tracing::info!(
             user_id = %user.id,
@@ -991,6 +1015,10 @@ impl AuthService {
             .await
             .map_err(AppError::Internal)?
         {
+            // This company's own pending store invite: never made a customer.
+            Some(u) if is_store_user(&u.roles) => {
+                return Err(AppError::Forbidden { resource: "role_mismatch".into() });
+            }
             Some(u) => u,
             None => {
                 let (first_name, last_name) = split_display_name(cmd.display_name.as_deref(), &cmd.email);

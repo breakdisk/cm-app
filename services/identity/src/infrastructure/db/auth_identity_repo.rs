@@ -3,8 +3,9 @@ use sqlx::PgPool;
 use logisticos_types::UserId;
 use uuid::Uuid;
 
+use super::user_repo::lock_email;
 use crate::domain::{
-    entities::{AuthIdentity, AuthProvider},
+    entities::{AuthIdentity, AuthProvider, STORE_ROLES},
     repositories::AuthIdentityRepository,
 };
 
@@ -78,19 +79,41 @@ impl AuthIdentityRepository for PgAuthIdentityRepository {
     }
 
     async fn insert(&self, identity: &AuthIdentity) -> anyhow::Result<()> {
-        sqlx::query(
-            r#"INSERT INTO identity.auth_identities
-                   (id, user_id, provider, provider_subject, email_at_link, linked_at)
-               VALUES ($1, $2, $3, $4, $5, $6)"#,
-        )
-        .bind(identity.id)
-        .bind(identity.user_id.inner())
-        .bind(identity.provider.as_str())
-        .bind(&identity.provider_subject)
-        .bind(&identity.email_at_link)
-        .bind(identity.linked_at)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
+        insert_row(&self.pool, identity).await
     }
+
+    async fn insert_claiming_address(&self, identity: &AuthIdentity, email: &str) -> anyhow::Result<bool> {
+        let mut tx = self.pool.begin().await?;
+        lock_email(&mut tx, email).await?;
+        let held: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM identity.users WHERE email = $1 AND NOT (roles && $2))",
+        )
+        .bind(email)
+        .bind(STORE_ROLES)
+        .fetch_one(&mut *tx)
+        .await?;
+        if held {
+            return Ok(false);
+        }
+        insert_row(&mut *tx, identity).await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+}
+
+async fn insert_row<'e>(db: impl sqlx::PgExecutor<'e>, identity: &AuthIdentity) -> anyhow::Result<()> {
+    sqlx::query(
+        r#"INSERT INTO identity.auth_identities
+               (id, user_id, provider, provider_subject, email_at_link, linked_at)
+           VALUES ($1, $2, $3, $4, $5, $6)"#,
+    )
+    .bind(identity.id)
+    .bind(identity.user_id.inner())
+    .bind(identity.provider.as_str())
+    .bind(&identity.provider_subject)
+    .bind(&identity.email_at_link)
+    .bind(identity.linked_at)
+    .execute(db)
+    .await?;
+    Ok(())
 }

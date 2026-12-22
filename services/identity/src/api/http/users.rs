@@ -5,7 +5,7 @@ use uuid::Uuid;
 use logisticos_auth::middleware::AuthClaims;
 use logisticos_auth::require_permission;
 use logisticos_errors::AppError;
-use crate::{api::http::AppState, application::commands::{InviteUserCommand, UpdateUserSelfCommand}};
+use crate::{api::http::AppState, application::commands::{InviteUserCommand, UpdateUserSelfCommand}, infrastructure::db::NewAuditEntry};
 
 pub async fn get_me(
     AuthClaims(claims): AuthClaims,
@@ -46,7 +46,26 @@ pub async fn invite_user(
 ) -> Result<Json<serde_json::Value>, AppError> {
     require_permission!(claims, logisticos_auth::rbac::permissions::USERS_INVITE);
     let tenant_id = logisticos_types::TenantId::from_uuid(claims.tenant_id);
-    let user = state.tenant_service.invite_user(&tenant_id, cmd).await?;
+    let user = match state.tenant_service.invite_user(&tenant_id, cmd).await {
+        Ok(user) => user,
+        Err(e) => {
+            // A refused address is worth seeing; the address itself is not kept.
+            if matches!(e, AppError::Conflict(_)) {
+                tracing::warn!(tenant_id = %claims.tenant_id, actor_id = %claims.user_id, "invite refused: email in use");
+                let entry = NewAuditEntry {
+                    tenant_id:   claims.tenant_id,
+                    actor_id:    claims.user_id,
+                    actor_email: claims.email.clone(),
+                    action:      "user.invite_refused".into(),
+                    resource:    "email_in_use".into(),
+                };
+                if let Err(err) = state.audit_log.append(&entry).await {
+                    tracing::warn!(err = %err, "could not write the audit entry");
+                }
+            }
+            return Err(e);
+        }
+    };
     // No credential is ever returned: invitees sign in via Firebase exchange
     // (admin/partner) or phone OTP (drivers).
     Ok(Json(serde_json::json!({ "data": { "user_id": user.id, "email": user.email } })))

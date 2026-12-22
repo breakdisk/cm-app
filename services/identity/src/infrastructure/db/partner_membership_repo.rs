@@ -111,6 +111,22 @@ impl PartnerMembershipRepository for PgPartnerMembershipRepository {
         }
         inserted?;
 
+        // First link wins the role, except that a clerk asked for as manager is
+        // promoted: a one-person shop is both. Never the other way, and never a
+        // suspended row.
+        if new.role == "store_manager" {
+            sqlx::query(
+                "UPDATE identity.partner_memberships SET role = 'store_manager' \
+                 WHERE tenant_id = $1 AND user_id = $2 AND carrier_id = $3 \
+                   AND status = 'active' AND role = 'store_clerk'",
+            )
+            .bind(new.tenant_id)
+            .bind(new.user_id)
+            .bind(new.carrier_id)
+            .execute(&self.pool)
+            .await?;
+        }
+
         let row = sqlx::query_as::<_, Row>(&format!(
             "SELECT {COLUMNS} FROM identity.partner_memberships \
              WHERE tenant_id = $1 AND user_id = $2 AND carrier_id = $3"
