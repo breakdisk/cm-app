@@ -436,9 +436,11 @@ pub struct CourierRow {
     /// work only when `is_active` **and** `status = available` — and, once
     /// enforcement is on, when compliance clears them too.
     pub dispatchable: bool,
+    /// When ops first approved them; null if never.
+    pub approved_at: Option<chrono::DateTime<chrono::Utc>>,
     /// Which of the several independent reasons is keeping this courier from
-    /// being offered work: `suspended`, `off_duty`, `compliance`, or absent
-    /// when nothing is. They look identical from outside, and answering "why is
+    /// being offered work: `awaiting_approval`, `suspended`, `off_duty`,
+    /// `compliance`, or absent when nothing is. They look identical from outside, and answering "why is
     /// this courier not getting jobs?" is the whole job of this screen.
     ///
     /// Note it does **not** cover a stale GPS fix. `find_available_near` joins
@@ -502,6 +504,7 @@ async fn list_couriers(
                 phone:        c.phone,
                 status:       c.status.as_str().to_string(),
                 is_active:    c.is_active,
+                approved_at:  c.approved_at,
                 vehicle_type: c.vehicle_type,
                 zone:         c.zone,
                 last_lat:     c.last_lat,
@@ -512,7 +515,7 @@ async fn list_couriers(
     }))
 }
 
-/// Suspend or reinstate a courier.
+/// Approve, suspend or reinstate a courier.
 ///
 /// Not the same lever as the courier's own duty toggle, and deliberately so:
 /// `is_dispatchable` requires both, so a suspended courier can go on duty all
@@ -537,7 +540,7 @@ async fn set_courier_active(
 
     let updated = st
         .dispatch
-        .set_courier_active(claims.tenant_id, courier_id, req.active)
+        .set_courier_active(claims.tenant_id, courier_id, req.active, claims.user_id)
         .await
         .map_err(|e| {
             tracing::error!(err = %e, "suspending or reinstating a courier failed");
@@ -672,6 +675,7 @@ async fn register(
         })?;
 
     Ok(Json(CourierProfile {
+        awaiting_approval: c.awaiting_approval(),
         id: c.id,
         first_name: c.first_name,
         last_name: c.last_name,
@@ -693,6 +697,7 @@ struct CourierProfile {
     first_name: String,
     last_name:  String,
     status:     String,
+    awaiting_approval: bool,
 }
 
 /// `POST /v1/field-ops/admin/payouts/run` — pay everyone in the caller's
@@ -1225,6 +1230,18 @@ mod authorization_tests {
 
     #[async_trait::async_trait]
     impl CourierRepository for Store {
+        async fn set_active(&self, t: Uuid, id: Uuid, active: bool, actor: Uuid) -> anyhow::Result<bool> {
+            let mut rows = self.couriers.lock().unwrap();
+            let Some(c) = rows.iter_mut().find(|c| c.tenant_id == t && c.id == id) else { return Ok(false) };
+            c.set_active(active, actor, chrono::Utc::now());
+            Ok(true)
+        }
+        async fn set_status(&self, t: Uuid, id: Uuid, status: crate::domain::entities::CourierStatus) -> anyhow::Result<bool> {
+            let mut rows = self.couriers.lock().unwrap();
+            let Some(c) = rows.iter_mut().find(|c| c.tenant_id == t && c.id == id) else { return Ok(false) };
+            c.status = status;
+            Ok(true)
+        }
         async fn record_position(&self, t: Uuid, id: Uuid, lat: f64, lng: f64) -> anyhow::Result<()> {
             let mut v = self.couriers.lock().unwrap();
             if let Some(c) = v.iter_mut().find(|c| c.tenant_id == t && c.id == id) {
@@ -1242,11 +1259,14 @@ mod authorization_tests {
         }
         async fn save(&self, c: &Courier) -> anyhow::Result<()> {
             let mut v = self.couriers.lock().unwrap();
-            if let Some(slot) = v.iter_mut().find(|x| x.id == c.id) { *slot = c.clone(); }
+            match v.iter_mut().find(|x| x.id == c.id) {
+                Some(slot) => *slot = c.clone(),
+                None => v.push(c.clone()),
+            }
             Ok(())
         }
-        async fn list_for_tenant(&self, _: Uuid, _: i64, _: i64) -> anyhow::Result<Vec<Courier>> {
-            Ok(vec![])
+        async fn list_for_tenant(&self, t: Uuid, _: i64, _: i64) -> anyhow::Result<Vec<Courier>> {
+            Ok(self.couriers.lock().unwrap().iter().filter(|c| c.tenant_id == t).cloned().collect())
         }
         async fn update_compliance(&self, _: Uuid, _: Uuid, _: &str, _: bool) -> anyhow::Result<bool> {
             Ok(false)
@@ -1342,7 +1362,8 @@ mod authorization_tests {
     }
 
     fn add_courier(store: &Store) -> Courier {
-        let c = Courier::new(TENANT, Uuid::new_v4(), "A".into(), "B".into(), "+63".into());
+        let mut c = Courier::new(TENANT, Uuid::new_v4(), "A".into(), "B".into(), "+63".into());
+        c.set_active(true, Uuid::new_v4(), chrono::Utc::now());
         store.couriers.lock().unwrap().push(c.clone());
         c
     }
@@ -1357,6 +1378,95 @@ mod authorization_tests {
 
     fn stored(store: &Store, id: Uuid) -> Courier {
         store.couriers.lock().unwrap().iter().find(|c| c.id == id).cloned().expect("courier")
+    }
+
+    // ── Approval ─────────────────────────────────────────────────────────
+
+    fn add_signup(store: &Store, tenant: Uuid) -> Courier {
+        let c = Courier::new(tenant, Uuid::new_v4(), "N".into(), "S".into(), "+63".into());
+        store.couriers.lock().unwrap().push(c.clone());
+        c
+    }
+
+    async fn approve(store: &Arc<Store>, who: AuthClaims, id: Uuid) -> Result<StatusCode, StatusCode> {
+        set_courier_active(state(store), who, Path(id), Json(SetActiveRequest { active: true })).await
+    }
+
+    #[tokio::test]
+    async fn approving_without_driver_manage_is_refused_and_changes_nothing() {
+        let store = Arc::new(Store::default());
+        let c = add_signup(&store, TENANT);
+
+        let res = approve(&store, caller(Uuid::new_v4(), &["drivers:read"]), c.id).await;
+
+        assert_eq!(res, Err(StatusCode::FORBIDDEN));
+        assert!(stored(&store, c.id).awaiting_approval());
+    }
+
+    #[tokio::test]
+    async fn approving_stamps_the_operator() {
+        let store = Arc::new(Store::default());
+        let c = add_signup(&store, TENANT);
+        let ops = Uuid::new_v4();
+        let manage = logisticos_auth::rbac::permissions::DRIVER_MANAGE;
+
+        let res = approve(&store, caller(ops, &[manage]), c.id).await;
+
+        assert_eq!(res, Ok(StatusCode::NO_CONTENT));
+        assert!(stored(&store, c.id).is_active);
+        assert_eq!(stored(&store, c.id).approved_by, Some(ops));
+    }
+
+    #[tokio::test]
+    async fn another_tenants_signup_reads_as_not_found() {
+        let store = Arc::new(Store::default());
+        let theirs = add_signup(&store, Uuid::from_u128(2));
+        let manage = logisticos_auth::rbac::permissions::DRIVER_MANAGE;
+
+        let res = approve(&store, caller(Uuid::new_v4(), &[manage]), theirs.id).await;
+
+        assert_eq!(res, Err(StatusCode::NOT_FOUND));
+        assert!(stored(&store, theirs.id).awaiting_approval());
+    }
+
+    #[tokio::test]
+    async fn register_tells_the_courier_they_await_approval() {
+        let store = Arc::new(Store::default());
+
+        let Json(profile) = register(
+            state(&store),
+            caller(Uuid::new_v4(), &[]),
+            Json(RegisterRequest {
+                first_name: "N".into(), last_name: "S".into(), phone: "+63".into(),
+            }),
+        )
+        .await
+        .expect("registered");
+
+        let body = serde_json::to_value(&profile).expect("json");
+        assert_eq!(body["awaiting_approval"], serde_json::json!(true));
+    }
+
+    #[tokio::test]
+    async fn the_roster_reports_approval() {
+        let store = Arc::new(Store::default());
+        add_signup(&store, TENANT);
+        let approved = add_courier(&store);
+        let read = logisticos_auth::rbac::permissions::DRIVER_READ;
+
+        let Json(roster) = list_couriers(
+            state(&store),
+            caller(Uuid::new_v4(), &[read]),
+            Query(RosterQuery { limit: 50, offset: 0 }),
+        )
+        .await
+        .expect("roster");
+
+        let body = serde_json::to_value(&roster).expect("json");
+        assert_eq!(body["couriers"][0]["block_reason"], "awaiting_approval");
+        assert_eq!(body["couriers"][0]["approved_at"], serde_json::Value::Null);
+        assert_eq!(body["couriers"][1]["id"], serde_json::json!(approved.id));
+        assert!(body["couriers"][1]["approved_at"].is_string());
     }
 
     // ── Offering a job ───────────────────────────────────────────────────

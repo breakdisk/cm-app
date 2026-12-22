@@ -64,7 +64,8 @@ async fn fixture(url: &str) -> Fx {
 
     let tenant = Uuid::new_v4();
     let couriers = PgCourierRepository::new(pool.clone(), false);
-    let courier = Courier::new(tenant, Uuid::new_v4(), "Res".into(), "Olve".into(), "+639170000012".into());
+    let mut courier = Courier::new(tenant, Uuid::new_v4(), "Res".into(), "Olve".into(), "+639170000012".into());
+    courier.set_active(true, Uuid::new_v4(), chrono::Utc::now());
     couriers.save(&courier).await.expect("save courier");
 
     Fx {

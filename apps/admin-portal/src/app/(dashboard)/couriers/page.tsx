@@ -13,8 +13,8 @@
  *
  * The column that earns its place is **Dispatchable**, because it is the
  * question ops actually asks — "why is this person not getting jobs?" — and it
- * has four independent answers that look identical from the outside: suspended
- * by ops, off duty, a GPS fix older than the ten minutes the proximity search
+ * has five independent answers that look identical from the outside: not yet
+ * approved, suspended by ops, off duty, a GPS fix older than the ten minutes the proximity search
  * will consider, and now compliance.
  *
  * Compliance ships in observe-only mode, so `dispatchable` and
@@ -49,6 +49,7 @@ import { variants } from "@/lib/design-system/tokens";
 import { GlassCard } from "@/components/ui/glass-card";
 import { fetchCouriers, setCourierActive, type AdminCourier } from "@/lib/api/couriers";
 import { complianceView, dispatchView, courierCounts } from "@/lib/couriers/compliance-view";
+import { courierState, sortAwaitingFirst, toggleCopy } from "@/lib/couriers/approval-view";
 
 function DutyPill({ status }: { status: string }) {
   const base = "rounded-full px-2 py-0.5 text-[11px] font-medium";
@@ -121,7 +122,7 @@ export default function CouriersPage() {
   const load = useCallback(async () => {
     setLoading(true);
     try {
-      setCouriers(await fetchCouriers());
+      setCouriers(sortAwaitingFirst(await fetchCouriers()));
       setNowMs(Date.now());
       setError(null);
     } catch (e) {
@@ -138,16 +139,16 @@ export default function CouriersPage() {
   const counts = useMemo(() => courierCounts(couriers), [couriers]);
 
   async function toggle(c: AdminCourier) {
-    const next = !c.is_active;
+    const { activate, pending, done } = toggleCopy(c);
     setBusy(c.id);
-    const tid = toast.loading(next ? "Reinstating courier…" : "Suspending courier…");
+    const tid = toast.loading(pending);
     try {
-      await setCourierActive(c.id, next);
+      await setCourierActive(c.id, activate);
       // Refetch rather than patching in place: `dispatchable` is computed
       // server-side from two flags, and recomputing it here is how the two
       // definitions drift.
       await load();
-      toast.success(next ? "Courier reinstated" : "Courier suspended", { id: tid });
+      toast.success(done, { id: tid });
     } catch (e) {
       toast.error(e instanceof Error ? e.message : "That did not work", { id: tid });
     } finally {
@@ -180,7 +181,7 @@ export default function CouriersPage() {
         </button>
       </header>
 
-      <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
+      <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
         {/*
           A `null` count renders as an em dash, never as `0`. Zero is a claim,
           and the claim it makes — nobody is blocked, nobody needs onboarding —
@@ -191,6 +192,7 @@ export default function CouriersPage() {
         {([
           ["Couriers", counts.total, "text-white", undefined],
           ["Receiving offers", counts.dispatchable, "text-emerald-300", undefined],
+          ["Awaiting approval", counts.awaitingApproval, "text-amber-300", undefined],
           ["Suspended", counts.suspended, "text-rose-300", undefined],
           ["Compliance blocked", counts.complianceBlocked, "text-amber-300",
             "This deployment's field-ops reports nothing about compliance, so this cannot be counted."],
@@ -242,7 +244,7 @@ export default function CouriersPage() {
                 </tr>
               )}
               {couriers.map((c) => (
-                <tr key={c.id} className={c.is_active ? "" : "opacity-60"}>
+                <tr key={c.id} className={courierState(c) === "suspended" ? "opacity-60" : ""}>
                   <td className="px-4 py-3 text-white">
                     {c.first_name} {c.last_name}
                     <div className="font-mono text-[10px] text-white/30">{c.id.slice(0, 8)}</div>
@@ -263,8 +265,9 @@ export default function CouriersPage() {
                       }`}
                     >
                       {c.is_active
-                        ? <><ShieldOff className="h-3.5 w-3.5" /> Suspend</>
-                        : <><ShieldCheck className="h-3.5 w-3.5" /> Reinstate</>}
+                        ? <ShieldOff className="h-3.5 w-3.5" />
+                        : <ShieldCheck className="h-3.5 w-3.5" />}
+                      {toggleCopy(c).action}
                     </button>
                   </td>
                 </tr>

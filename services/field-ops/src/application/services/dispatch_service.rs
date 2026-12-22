@@ -4,7 +4,7 @@ use uuid::Uuid;
 
 use crate::domain::entities::{
     AssignmentException, AssignmentStatus, Courier, CourierAssignment, CourierEntryKind,
-    CourierLocation, DispatchBlock, ExceptionReason, ExceptionResolution, ProductKey,
+    CourierLocation, CourierStatus, DispatchBlock, ExceptionReason, ExceptionResolution, ProductKey,
     ResolveOutcome, ResolvedException,
 };
 use crate::domain::repositories::CourierRepository;
@@ -553,6 +553,9 @@ impl DispatchService {
             // caller asked what work they have, and the answer is none.
             return Ok(Vec::new());
         };
+        if !courier.is_active {
+            return Ok(Vec::new());
+        }
         self.assignments
             .find_offered_for_courier(tenant_id, courier.id)
             .await
@@ -590,7 +593,8 @@ impl DispatchService {
         self.couriers.list_for_tenant(tenant_id, limit.clamp(1, 200), offset.max(0)).await
     }
 
-    /// Suspend or reinstate a courier. Ops' lever, not the courier's.
+    /// Approve, suspend or reinstate a courier. Ops' lever, not the courier's.
+    /// The first activation is the approval and records `actor_user_id`.
     ///
     /// Deliberately separate from [`set_availability`]: `is_dispatchable`
     /// requires **both** flags, so a suspended courier can flip themselves on
@@ -606,14 +610,9 @@ impl DispatchService {
         tenant_id: Uuid,
         courier_id: Uuid,
         active: bool,
+        actor_user_id: Uuid,
     ) -> anyhow::Result<bool> {
-        let Some(mut courier) = self.couriers.find_by_id(tenant_id, courier_id).await? else {
-            return Ok(false);
-        };
-        courier.is_active = active;
-        courier.updated_at = chrono::Utc::now();
-        self.couriers.save(&courier).await?;
-        Ok(true)
+        self.couriers.set_active(tenant_id, courier_id, active, actor_user_id).await
     }
 
     /// Take back every still-open offer for one job: the offering product says
@@ -658,17 +657,12 @@ impl DispatchService {
         user_id: Uuid,
         available: bool,
     ) -> anyhow::Result<bool> {
-        let Some(mut courier) = self.couriers.find_by_user(tenant_id, user_id).await? else {
+        let Some(courier) = self.couriers.find_by_user(tenant_id, user_id).await? else {
             return Ok(false);
         };
 
-        if available {
-            courier.go_available();
-        } else {
-            courier.go_offline();
-        }
-        self.couriers.save(&courier).await?;
-        Ok(true)
+        let status = if available { CourierStatus::Available } else { CourierStatus::Offline };
+        self.couriers.set_status(tenant_id, courier.id, status).await
     }
 
     /// A courier accepts an offer. Returns `false` when another courier got
@@ -687,6 +681,9 @@ impl DispatchService {
         let Some(courier) = self.couriers.find_by_user(tenant_id, user_id).await? else {
             return Ok(false);
         };
+        if !courier.is_active {
+            return Ok(false);
+        }
         match self.assignments.find_by_id(tenant_id, assignment_id).await? {
             // Same answer as losing the race, deliberately: a caller probing
             // ids should not be able to tell "not yours" from "already taken".
@@ -1283,6 +1280,12 @@ mod claim_authorization {
 
     #[async_trait::async_trait]
     impl CourierRepository for Couriers {
+        async fn set_active(&self, _: Uuid, _: Uuid, _: bool, _: Uuid) -> anyhow::Result<bool> {
+            Ok(false)
+        }
+        async fn set_status(&self, _: Uuid, _: Uuid, _: crate::domain::entities::CourierStatus) -> anyhow::Result<bool> {
+            Ok(false)
+        }
         async fn record_position(&self, _: Uuid, _: Uuid, _: f64, _: f64)
             -> anyhow::Result<()> { Ok(()) }
 
@@ -1366,7 +1369,9 @@ mod claim_authorization {
     }
 
     fn courier() -> Courier {
-        Courier::new(TENANT, Uuid::new_v4(), "A".into(), "B".into(), "+63".into())
+        let mut c = Courier::new(TENANT, Uuid::new_v4(), "A".into(), "B".into(), "+63".into());
+        c.set_active(true, Uuid::new_v4(), chrono::Utc::now());
+        c
     }
 
     /// (service, assignment_id, owner_user, other_user, assignments)
@@ -1425,6 +1430,35 @@ mod claim_authorization {
         assert!(!svc.claim(TENANT, Uuid::new_v4(), id).await.unwrap());
     }
 
+    /// An offer made before a suspension must not outlive it.
+    #[tokio::test]
+    async fn an_inactive_courier_can_neither_see_nor_claim_an_open_offer() {
+        let owner_user = Uuid::new_v4();
+        let mut owner = courier();
+        owner.set_active(false, Uuid::new_v4(), chrono::Utc::now());
+        let a = CourierAssignment::offer_with_earnings(
+            TENANT, owner.id, ProductKey::new("omnideliv".to_string()),
+            Uuid::new_v4(), 3_500, 0, 0,
+        );
+        let id = a.id;
+        let assignments = Arc::new(Assignments::default());
+        assignments.rows.lock().unwrap().push(a);
+        let svc = DispatchService::new(
+            Arc::new(Couriers { by_user: vec![(owner_user, owner)] }),
+            assignments.clone(),
+            Arc::new(NoLocations),
+            Arc::new(NoLedgers),
+            Arc::new(crate::infrastructure::messaging::NoopCourierEvents),
+            Arc::new(NoExceptions),
+            PayBounds::default(),
+            CompliancePolicy::default(),
+        );
+
+        assert!(svc.offers_for_user(TENANT, owner_user).await.unwrap().is_empty());
+        assert!(!svc.claim(TENANT, owner_user, id).await.unwrap());
+        assert!(assignments.attempted.lock().unwrap().is_empty());
+    }
+
     #[tokio::test]
     async fn offers_are_listed_only_for_the_courier_they_belong_to() {
         let (svc, id, owner, other, _) = fixture();
@@ -1479,6 +1513,12 @@ mod payout_rules {
     struct NoCouriers;
     #[async_trait::async_trait]
     impl CourierRepository for NoCouriers {
+        async fn set_active(&self, _: Uuid, _: Uuid, _: bool, _: Uuid) -> anyhow::Result<bool> {
+            Ok(false)
+        }
+        async fn set_status(&self, _: Uuid, _: Uuid, _: crate::domain::entities::CourierStatus) -> anyhow::Result<bool> {
+            Ok(false)
+        }
         async fn record_position(&self, _: Uuid, _: Uuid, _: f64, _: f64)
             -> anyhow::Result<()> { Ok(()) }
 
@@ -1652,6 +1692,12 @@ mod position_lookup {
     struct TwoCouriers { by_user: Vec<(Uuid, Courier)> }
     #[async_trait::async_trait]
     impl CourierRepository for TwoCouriers {
+        async fn set_active(&self, _: Uuid, _: Uuid, _: bool, _: Uuid) -> anyhow::Result<bool> {
+            Ok(false)
+        }
+        async fn set_status(&self, _: Uuid, _: Uuid, _: crate::domain::entities::CourierStatus) -> anyhow::Result<bool> {
+            Ok(false)
+        }
         async fn record_position(&self, _: Uuid, _: Uuid, _: f64, _: f64)
             -> anyhow::Result<()> { Ok(()) }
 
@@ -1759,6 +1805,12 @@ mod position_lookup {
     struct NoCouriers;
     #[async_trait::async_trait]
     impl CourierRepository for NoCouriers {
+        async fn set_active(&self, _: Uuid, _: Uuid, _: bool, _: Uuid) -> anyhow::Result<bool> {
+            Ok(false)
+        }
+        async fn set_status(&self, _: Uuid, _: Uuid, _: crate::domain::entities::CourierStatus) -> anyhow::Result<bool> {
+            Ok(false)
+        }
         async fn record_position(&self, _: Uuid, _: Uuid, _: f64, _: f64)
             -> anyhow::Result<()> { Ok(()) }
 
@@ -1914,6 +1966,12 @@ mod milestone_authorization {
 
     #[async_trait::async_trait]
     impl CourierRepository for Couriers {
+        async fn set_active(&self, _: Uuid, _: Uuid, _: bool, _: Uuid) -> anyhow::Result<bool> {
+            Ok(false)
+        }
+        async fn set_status(&self, _: Uuid, _: Uuid, _: crate::domain::entities::CourierStatus) -> anyhow::Result<bool> {
+            Ok(false)
+        }
         async fn record_position(&self, _: Uuid, _: Uuid, _: f64, _: f64)
             -> anyhow::Result<()> { Ok(()) }
 
@@ -2584,6 +2642,12 @@ mod credit_idempotency {
 
     #[async_trait::async_trait]
     impl CourierRepository for Couriers {
+        async fn set_active(&self, _: Uuid, _: Uuid, _: bool, _: Uuid) -> anyhow::Result<bool> {
+            Ok(false)
+        }
+        async fn set_status(&self, _: Uuid, _: Uuid, _: crate::domain::entities::CourierStatus) -> anyhow::Result<bool> {
+            Ok(false)
+        }
         async fn record_position(&self, _: Uuid, _: Uuid, _: f64, _: f64)
             -> anyhow::Result<()> { Ok(()) }
 
@@ -2766,6 +2830,18 @@ mod registration_compliance {
 
     #[async_trait::async_trait]
     impl CourierRepository for Couriers {
+        async fn set_active(&self, _: Uuid, id: Uuid, active: bool, actor: Uuid) -> anyhow::Result<bool> {
+            let mut rows = self.0.lock().unwrap();
+            let Some(c) = rows.iter_mut().find(|c| c.id == id) else { return Ok(false) };
+            c.set_active(active, actor, chrono::Utc::now());
+            Ok(true)
+        }
+        async fn set_status(&self, _: Uuid, id: Uuid, status: crate::domain::entities::CourierStatus) -> anyhow::Result<bool> {
+            let mut rows = self.0.lock().unwrap();
+            let Some(c) = rows.iter_mut().find(|c| c.id == id) else { return Ok(false) };
+            c.status = status;
+            Ok(true)
+        }
         async fn record_position(&self, _: Uuid, _: Uuid, _: f64, _: f64)
             -> anyhow::Result<()> { Ok(()) }
         async fn find_by_id(&self, _: Uuid, id: Uuid) -> anyhow::Result<Option<Courier>> {
@@ -2985,6 +3061,18 @@ mod availability {
 
     #[async_trait::async_trait]
     impl CourierRepository for Couriers {
+        async fn set_active(&self, _: Uuid, id: Uuid, active: bool, actor: Uuid) -> anyhow::Result<bool> {
+            let mut rows = self.0.lock().unwrap();
+            let Some(c) = rows.iter_mut().map(|(_, c)| c).find(|c| c.id == id) else { return Ok(false) };
+            c.set_active(active, actor, chrono::Utc::now());
+            Ok(true)
+        }
+        async fn set_status(&self, _: Uuid, id: Uuid, status: crate::domain::entities::CourierStatus) -> anyhow::Result<bool> {
+            let mut rows = self.0.lock().unwrap();
+            let Some(c) = rows.iter_mut().map(|(_, c)| c).find(|c| c.id == id) else { return Ok(false) };
+            c.status = status;
+            Ok(true)
+        }
         async fn record_position(&self, _: Uuid, _: Uuid, _: f64, _: f64)
             -> anyhow::Result<()> { Ok(()) }
 
@@ -3078,9 +3166,10 @@ mod availability {
 
     fn fixture_with(enforce: bool) -> (DispatchService, Arc<Couriers>, Uuid) {
         let user = Uuid::new_v4();
-        let courier = Courier::new(
+        let mut courier = Courier::new(
             TENANT, user, "Ave".into(), "Test".into(), "+639170000009".into(),
         );
+        courier.set_active(true, Uuid::new_v4(), chrono::Utc::now());
         let couriers = Arc::new(Couriers(Mutex::new(vec![(user, courier)]), enforce));
         let svc = DispatchService::new(
             couriers.clone(),
@@ -3104,6 +3193,43 @@ mod availability {
 
     fn only(couriers: &Couriers) -> Courier {
         couriers.0.lock().unwrap()[0].1.clone()
+    }
+
+    fn unapprove(couriers: &Couriers) {
+        let mut rows = couriers.0.lock().unwrap();
+        let c = &mut rows[0].1;
+        c.is_active = false;
+        c.approved_at = None;
+        c.approved_by = None;
+    }
+
+    #[tokio::test]
+    async fn going_on_duty_does_not_approve_a_new_courier() {
+        let (svc, couriers, user) = fixture();
+        unapprove(&couriers);
+
+        assert!(svc.set_availability(TENANT, user, true).await.unwrap());
+
+        assert!(only(&couriers).awaiting_approval());
+        assert_eq!(only(&couriers).status, CourierStatus::Available);
+        assert!(svc.couriers.find_available_near(TENANT, 0.0, 0.0, 5.0, 5).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn registering_again_neither_approves_nor_unapproves() {
+        let (svc, couriers, user) = fixture();
+        let register = || svc.register_courier(TENANT, user, "X".into(), "Y".into(), "+63".into());
+
+        unapprove(&couriers);
+        assert!(register().await.unwrap().awaiting_approval());
+        assert!(only(&couriers).awaiting_approval());
+
+        couriers.0.lock().unwrap()[0].1.set_active(true, Uuid::new_v4(), chrono::Utc::now());
+        let approved_at = only(&couriers).approved_at;
+        let again = register().await.unwrap();
+        assert!(again.is_active);
+        assert_eq!(again.approved_at, approved_at);
+        assert_eq!(only(&couriers).approved_at, approved_at);
     }
 
     /// The whole point. `register` leaves a courier `offline` and, before this
@@ -3304,6 +3430,12 @@ mod losing_offers {
 
     #[async_trait::async_trait]
     impl CourierRepository for Couriers {
+        async fn set_active(&self, _: Uuid, _: Uuid, _: bool, _: Uuid) -> anyhow::Result<bool> {
+            Ok(false)
+        }
+        async fn set_status(&self, _: Uuid, _: Uuid, _: crate::domain::entities::CourierStatus) -> anyhow::Result<bool> {
+            Ok(false)
+        }
         async fn record_position(&self, _: Uuid, _: Uuid, _: f64, _: f64)
             -> anyhow::Result<()> { Ok(()) }
 
@@ -3415,9 +3547,10 @@ mod losing_offers {
 
         for i in 0..5u128 {
             let user = Uuid::from_u128(100 + i);
-            let courier = Courier::new(
+            let mut courier = Courier::new(
                 TENANT, user, format!("C{i}"), "Test".into(), format!("+639170000{i:03}"),
             );
+            courier.set_active(true, Uuid::new_v4(), chrono::Utc::now());
             let a = CourierAssignment::offer_with_earnings(
                 TENANT, courier.id, product.clone(), job, 3_500, 0, 0,
             );
@@ -3598,11 +3731,24 @@ mod courier_admin {
 
     const TENANT: Uuid = Uuid::from_u128(21);
     const OTHER_TENANT: Uuid = Uuid::from_u128(22);
+    const OPS: Uuid = Uuid::from_u128(23);
 
     struct Couriers(Mutex<Vec<Courier>>);
 
     #[async_trait::async_trait]
     impl CourierRepository for Couriers {
+        async fn set_active(&self, t: Uuid, id: Uuid, active: bool, actor: Uuid) -> anyhow::Result<bool> {
+            let mut rows = self.0.lock().unwrap();
+            let Some(c) = rows.iter_mut().find(|c| c.tenant_id == t && c.id == id) else { return Ok(false) };
+            c.set_active(active, actor, chrono::Utc::now());
+            Ok(true)
+        }
+        async fn set_status(&self, t: Uuid, id: Uuid, status: crate::domain::entities::CourierStatus) -> anyhow::Result<bool> {
+            let mut rows = self.0.lock().unwrap();
+            let Some(c) = rows.iter_mut().find(|c| c.tenant_id == t && c.id == id) else { return Ok(false) };
+            c.status = status;
+            Ok(true)
+        }
         async fn record_position(&self, _: Uuid, _: Uuid, _: f64, _: f64)
             -> anyhow::Result<()> { Ok(()) }
 
@@ -3676,15 +3822,17 @@ mod courier_admin {
         let mut mine = Courier::new(
             TENANT, Uuid::new_v4(), "Ana".into(), "Cruz".into(), "+639170000021".into(),
         );
+        mine.set_active(true, OPS, chrono::Utc::now());
         mine.go_available();
         let id = mine.id;
 
         // A courier belonging to somebody else entirely. field-ops has no
         // row-level security — the tenant bound into each query is the whole of
         // the isolation — so every list has to prove it.
-        let theirs = Courier::new(
+        let mut theirs = Courier::new(
             OTHER_TENANT, Uuid::new_v4(), "Ben".into(), "Reyes".into(), "+639170000022".into(),
         );
+        theirs.set_active(true, OPS, chrono::Utc::now());
 
         let couriers = Arc::new(Couriers(Mutex::new(vec![mine, theirs])));
         let svc = DispatchService::new(
@@ -3698,6 +3846,24 @@ mod courier_admin {
             CompliancePolicy::default(),
         );
         (svc, couriers, id)
+    }
+
+    #[tokio::test]
+    async fn approving_a_signup_records_who_and_when_once() {
+        let (svc, couriers, _) = fixture();
+        let new = svc.register_courier(TENANT, Uuid::new_v4(), "N".into(), "S".into(), "+63".into())
+            .await.unwrap();
+        assert!(new.awaiting_approval());
+        let stored = || couriers.0.lock().unwrap().iter().find(|c| c.id == new.id).unwrap().clone();
+
+        assert!(svc.set_courier_active(TENANT, new.id, true, OPS).await.unwrap());
+        let approved_at = stored().approved_at;
+        assert!(approved_at.is_some());
+        assert_eq!(stored().approved_by, Some(OPS));
+
+        svc.set_courier_active(TENANT, new.id, false, Uuid::new_v4()).await.unwrap();
+        svc.set_courier_active(TENANT, new.id, true, Uuid::new_v4()).await.unwrap();
+        assert_eq!((stored().approved_at, stored().approved_by), (approved_at, Some(OPS)));
     }
 
     #[tokio::test]
@@ -3717,7 +3883,7 @@ mod courier_admin {
     async fn suspending_a_courier_takes_them_out_of_dispatch_without_touching_duty() {
         let (svc, couriers, id) = fixture();
 
-        assert!(svc.set_courier_active(TENANT, id, false).await.unwrap());
+        assert!(svc.set_courier_active(TENANT, id, false, OPS).await.unwrap());
 
         let stored = couriers.0.lock().unwrap().iter().find(|c| c.id == id).unwrap().clone();
         assert!(!stored.is_active);
@@ -3732,9 +3898,9 @@ mod courier_admin {
     #[tokio::test]
     async fn reinstating_puts_a_courier_back_into_dispatch() {
         let (svc, couriers, id) = fixture();
-        svc.set_courier_active(TENANT, id, false).await.unwrap();
+        svc.set_courier_active(TENANT, id, false, OPS).await.unwrap();
 
-        assert!(svc.set_courier_active(TENANT, id, true).await.unwrap());
+        assert!(svc.set_courier_active(TENANT, id, true, OPS).await.unwrap());
 
         let stored = couriers.0.lock().unwrap().iter().find(|c| c.id == id).unwrap().clone();
         assert!(stored.is_dispatchable(false));
@@ -3749,7 +3915,7 @@ mod courier_admin {
         let theirs = couriers.0.lock().unwrap()
             .iter().find(|c| c.tenant_id == OTHER_TENANT).unwrap().id;
 
-        assert!(!svc.set_courier_active(TENANT, theirs, false).await.unwrap());
+        assert!(!svc.set_courier_active(TENANT, theirs, false, OPS).await.unwrap());
 
         assert!(
             couriers.0.lock().unwrap().iter().find(|c| c.id == theirs).unwrap().is_active,

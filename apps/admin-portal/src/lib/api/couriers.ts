@@ -27,8 +27,13 @@ export interface AdminCourier {
   phone:         string;
   /** `offline | available | assigned | on_break` — the courier's own duty flag. */
   status:        string;
-  /** Ops' flag. Suspension lives here, not in `status`. */
+  /** Ops' flag. Approval and suspension live here, not in `status`. */
   is_active:     boolean;
+  /**
+   * When ops first approved them; `null` means never. **Optional on the wire**:
+   * an older field-ops omits it, which says nothing about approval.
+   */
+  approved_at?:  string | null;
   vehicle_type:  string | null;
   zone:          string | null;
   last_lat:      number | null;
@@ -45,7 +50,8 @@ export interface AdminCourier {
   dispatchable:  boolean;
   /**
    * Which of the independent reasons is withholding work, or `null` when
-   * nothing is: `"suspended"`, `"off_duty"`, `"compliance"`.
+   * nothing is: `"awaiting_approval"`, `"suspended"`, `"off_duty"`,
+   * `"compliance"`.
    *
    * Read this rather than re-deriving it from `is_active`/`status`. The server
    * also weighs compliance, and whether compliance *blocks* depends on a
@@ -65,7 +71,7 @@ export interface AdminCourier {
    * `undefined` is assignable everywhere. `lib/couriers/compliance-view.ts` and
    * its tests are the gate.
    */
-  block_reason?: "suspended" | "off_duty" | "compliance" | null;
+  block_reason?: "awaiting_approval" | "suspended" | "off_duty" | "compliance" | null;
   /**
    * What the compliance service last said, verbatim — `compliant`,
    * `pending_submission`, `under_review`, `expiring_soon`, `expired`,
@@ -117,7 +123,7 @@ export async function fetchCouriers(): Promise<AdminCourier[]> {
 }
 
 /**
- * Suspend or reinstate.
+ * Approve, suspend or reinstate.
  *
  * 404 means the courier is not in this tenant. field-ops has no row-level
  * security — the tenant bound into each query is the whole of it — so a foreign

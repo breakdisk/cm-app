@@ -206,10 +206,15 @@ impl AssignmentRepository for PgAssignmentRepository {
         // or a unique violation (lost the index race).
         let result = sqlx::query(
             r#"
-            UPDATE field_ops.courier_assignments
+            UPDATE field_ops.courier_assignments a
                SET status = 'claimed', claimed_at = NOW(), heartbeat_at = NOW()
-             WHERE id = $1 AND tenant_id = $2 AND status = 'offered'
-            RETURNING id
+             WHERE a.id = $1 AND a.tenant_id = $2 AND a.status = 'offered'
+               -- An offer made before a suspension must not outlive it.
+               AND EXISTS (
+                   SELECT 1 FROM field_ops.couriers c
+                    WHERE c.id = a.courier_id AND c.tenant_id = a.tenant_id AND c.is_active
+               )
+            RETURNING a.id
             "#,
         )
         .bind(assignment_id)
