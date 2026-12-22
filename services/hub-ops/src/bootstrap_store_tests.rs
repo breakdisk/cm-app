@@ -7,6 +7,7 @@ use std::sync::{
 };
 
 use axum::{
+    extract::Path,
     body::Body,
     http::{header, HeaderMap, Request, StatusCode},
     routing::post,
@@ -72,10 +73,29 @@ struct Dispatch {
     refuse: Mutex<Option<&'static str>>,
     status: Mutex<Option<&'static str>>,
     calls: Mutex<Vec<Value>>,
+    /// (job id, tenant id) of each release asked for.
+    released: Mutex<Vec<(Uuid, Value)>>,
+    release_fails: AtomicBool,
 }
 
 async fn fake_dispatch(state: Arc<Dispatch>) -> String {
-    let app = Router::new().route(
+    let releasing = state.clone();
+    let release = post(move |Path(job): Path<Uuid>, headers: HeaderMap, Json(body): Json<Value>| {
+        let d = releasing.clone();
+        async move {
+            if headers.get("x-internal-secret").and_then(|v| v.to_str().ok()) != Some(INTERNAL) {
+                return StatusCode::UNAUTHORIZED;
+            }
+            d.released.lock().unwrap().push((job, body["tenant_id"].clone()));
+            if d.release_fails.load(Ordering::SeqCst) {
+                return StatusCode::INTERNAL_SERVER_ERROR;
+            }
+            // The shipment is free: the next reservation is a new job.
+            d.jobs.lock().unwrap().retain(|_, j| *j != job);
+            StatusCode::OK
+        }
+    });
+    let app = Router::new().route("/v1/internal/partner-jobs/:job_id/release", release).route(
         "/v1/internal/partner-jobs/reserve",
         post(move |headers: HeaderMap, Json(body): Json<Value>| {
             let d = state.clone();
@@ -1214,5 +1234,134 @@ async fn an_inbound_scan_survives_a_broker_outage() {
     w.stores.publish_pending(std::time::Duration::ZERO).await.expect("sweep");
     assert_eq!(w.induct_route(shipment, "AWB1").await.0, StatusCode::CREATED);
     assert_eq!(w.scans().len(), 1);
+    w.db.drop_db().await;
+}
+
+// ── releasing a reservation that got no parcel ───────────────────────────────
+
+impl World {
+    /// Induct AWB1 with a job id the test knows, and hold its induction.
+    async fn held_up(&self) -> (Uuid, Uuid, sqlx::Transaction<'static, sqlx::Postgres>) {
+        let shipment = self.induct("AWB1").await;
+        let job = Uuid::new_v4();
+        self.dispatch.jobs.lock().unwrap().insert(shipment.to_string(), job);
+        let gate = self.lock_induction(self.induction_of(shipment).await).await;
+        (shipment, job, gate)
+    }
+
+    async fn mark_routed(&self, shipment: Uuid) {
+        sqlx::query("INSERT INTO hub_ops.carrier_routed_shipments (tenant_id, shipment_id, hub_id) VALUES ($1, $2, $3)")
+            .bind(self.tenant).bind(shipment).bind(self.hub).execute(&self.db.pool).await.expect("mark");
+    }
+
+    fn released(&self) -> Vec<Uuid> {
+        self.dispatch.released.lock().unwrap().iter().map(|(job, _)| *job).collect()
+    }
+
+    async fn other_parcel(&self, c: &mut sqlx::PgConnection, shipment: Uuid, job: Uuid) {
+        sqlx::query(
+            "INSERT INTO hub_ops.store_parcels (id, tenant_id, shipment_id, awb, hub_id, carrier_id, job_id, status)
+             VALUES ($1, $2, $3, 'AWB1', $4, $5, $6, 'assigned')")
+            .bind(Uuid::new_v4()).bind(self.tenant).bind(shipment).bind(self.hub).bind(Uuid::new_v4()).bind(job)
+            .execute(c).await.expect("parcel");
+    }
+}
+
+#[tokio::test]
+async fn a_reservation_refused_for_a_carrier_or_a_departed_parcel_is_released() {
+    for (change, expected) in [("mark", "routed_to_carrier"), ("leave", "parcel_not_in_hub")] {
+        let Some(w) = world().await else { return };
+        let (shipment, job, mut gate) = w.held_up().await;
+        let (assigned, ()) = tokio::join!(w.assign("AWB1", "a1"), async {
+            w.blocked(1).await;
+            if change == "mark" {
+                w.mark_routed(shipment).await;
+            } else {
+                sqlx::query("UPDATE hub_ops.parcel_inductions SET status = 'dispatched'")
+                    .execute(&mut *gate).await.expect("leave");
+            }
+            gate.commit().await.expect("release");
+        });
+        assert_eq!((assigned.0, code(&assigned.1)), (StatusCode::CONFLICT, expected), "{assigned:?}");
+        assert_eq!(w.released(), [job]);
+        assert_eq!(w.dispatch.released.lock().unwrap()[0].1, json!(w.tenant));
+        w.db.drop_db().await;
+    }
+}
+
+#[tokio::test]
+async fn a_failed_release_still_answers_with_the_refusal() {
+    let Some(w) = world().await else { return };
+    w.dispatch.release_fails.store(true, Ordering::SeqCst);
+    let (shipment, job, gate) = w.held_up().await;
+    let (assigned, ()) = tokio::join!(w.assign("AWB1", "a1"), async {
+        w.blocked(1).await;
+        w.mark_routed(shipment).await;
+        gate.commit().await.expect("release");
+    });
+    assert_eq!((assigned.0, code(&assigned.1)), (StatusCode::CONFLICT, "routed_to_carrier"), "{assigned:?}");
+    assert_eq!(w.released(), [job]);
+    w.db.drop_db().await;
+}
+
+#[tokio::test]
+async fn two_copies_of_one_request_release_nothing_when_one_writes_the_parcel() {
+    let Some(w) = world().await else { return };
+    let (_, _, gate) = w.held_up().await;
+    let (a, b, ()) = tokio::join!(w.assign("AWB1", "a1"), w.assign("AWB1", "a1"), async {
+        w.blocked(2).await;
+        gate.commit().await.expect("release");
+    });
+    assert_eq!((a.0, b.0), (StatusCode::CREATED, StatusCode::CREATED), "{a:?} {b:?}");
+    assert!(w.released().is_empty());
+    assert_eq!(w.count("SELECT count(*) FROM hub_ops.store_parcels").await, 1);
+    w.db.drop_db().await;
+}
+
+#[tokio::test]
+async fn two_copies_of_a_refused_request_both_get_the_refusal() {
+    let Some(w) = world().await else { return };
+    let (shipment, job, gate) = w.held_up().await;
+    let (a, b, ()) = tokio::join!(w.assign("AWB1", "a1"), w.assign("AWB1", "a1"), async {
+        w.blocked(2).await;
+        w.mark_routed(shipment).await;
+        gate.commit().await.expect("release");
+    });
+    for r in [&a, &b] {
+        assert_eq!((r.0, code(&r.1)), (StatusCode::CONFLICT, "routed_to_carrier"), "{r:?}");
+    }
+    assert!(!w.released().is_empty() && w.released().iter().all(|j| *j == job));
+    w.db.drop_db().await;
+}
+
+#[tokio::test]
+async fn only_a_job_no_parcel_uses_is_released() {
+    for same_job in [false, true] {
+        let Some(w) = world().await else { return };
+        let (shipment, job, mut gate) = w.held_up().await;
+        let (assigned, ()) = tokio::join!(w.assign("AWB1", "a1"), async {
+            w.blocked(1).await;
+            w.other_parcel(&mut gate, shipment, if same_job { job } else { Uuid::new_v4() }).await;
+            gate.commit().await.expect("release");
+        });
+        assert_eq!((assigned.0, code(&assigned.1)), (StatusCode::CONFLICT, "parcel_assigned"), "{assigned:?}");
+        assert_eq!(w.released(), if same_job { vec![] } else { vec![job] });
+        w.db.drop_db().await;
+    }
+}
+
+#[tokio::test]
+async fn a_failed_commit_releases_nothing() {
+    let Some(w) = world().await else { return };
+    w.induct("AWB1").await;
+    for sql in [
+        "CREATE FUNCTION hub_ops.fail() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE 'no'; END $$",
+        "CREATE CONSTRAINT TRIGGER fail_at_commit AFTER INSERT ON hub_ops.store_parcels
+             DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION hub_ops.fail()",
+    ] {
+        sqlx::query(sql).execute(&w.db.pool).await.expect("trigger");
+    }
+    assert_eq!(w.assign("AWB1", "a1").await.0, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(w.released().is_empty());
     w.db.drop_db().await;
 }

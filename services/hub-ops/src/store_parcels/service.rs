@@ -189,87 +189,71 @@ impl StoreParcels {
         }
 
         let mut tx = self.pool.begin().await?;
-        lock_shipment(&mut tx, shipment_id).await?;
-        // Against a job event for this job arriving while we write the parcel.
-        lock_job(&mut tx, job.job_id).await?;
-        let early: Option<(String, i64, Option<Uuid>)> = sqlx::query_as(
-            "SELECT status, version, rider_user_id FROM hub_ops.store_job_inbox
-              WHERE tenant_id = $1 AND job_id = $2",
-        )
-        .bind(tenant)
-        .bind(job.job_id)
-        .fetch_optional(&mut *tx)
-        .await?;
-        if let Some((status, ..)) = &early {
-            if matches!(status.as_str(), "cancelled" | "return_pending" | "returned" | "delivered") {
-                return Err(StoreError::Refused("job_cancelled".to_owned()));
+        let new = NewParcel { actor, req: &req, shipment_id, induction_id, job_id: job.job_id };
+        let refusal = match write_parcel(&mut tx, &new).await {
+            Ok(Some(parcel)) => {
+                // A failed commit may still have landed: keep the job for the retry.
+                tx.commit().await?;
+                self.flush(tenant, parcel.id).await;
+                return Ok(parcel);
             }
+            Ok(None) => None,
+            Err(e) => Some(e),
+        };
+        if let Err(e) = tx.rollback().await {
+            tracing::warn!(job_id = %job.job_id, "rollback failed: {e}");
         }
-        let (job_status, job_version, rider) = early.unwrap_or(("reserved".to_owned(), 0, None));
-        // Holds off a normal hub dispatch of this induction until we commit.
-        let still_waiting: Option<Uuid> = sqlx::query_scalar(
-            "SELECT id FROM hub_ops.parcel_inductions
-              WHERE id = $1 AND tenant_id = $2 AND status IN ('inducted','sorted') FOR UPDATE",
-        )
-        .bind(induction_id)
-        .bind(tenant)
-        .fetch_optional(&mut *tx)
-        .await?;
-        if still_waiting.is_none() {
-            return Err(StoreError::ParcelNotInHub);
+        // The other copy of this request may have written it.
+        if let Some(done) = self.replayed_assign(tenant, &req).await? {
+            return Ok(done);
         }
-        if carrier_routed(&mut *tx, tenant, shipment_id).await? {
-            return Err(StoreError::Refused("routed_to_carrier".to_owned()));
-        }
-        let inserted: Option<Parcel> = sqlx::query_as(concat!(
-            "INSERT INTO hub_ops.store_parcels AS p
-                 (id, tenant_id, shipment_id, awb, hub_id, carrier_id, job_id, status,
-                  job_status, job_version, rider_user_id)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, 'assigned', $8, $9, $10)
-             ON CONFLICT DO NOTHING
-             RETURNING ",
-            parcel_columns!()
-        ))
-        .bind(Uuid::new_v4())
-        .bind(tenant)
-        .bind(shipment_id)
-        .bind(&req.awb)
-        .bind(req.hub_id)
-        .bind(req.carrier_id)
-        .bind(job.job_id)
-        .bind(job_status)
-        .bind(job_version)
-        .bind(rider)
-        .fetch_optional(&mut *tx)
-        .await?;
-        let Some(parcel) = inserted else {
-            drop(tx);
-            if let Some(done) = self.replayed_assign(tenant, &req).await? {
-                return Ok(done);
-            }
-            return Err(match self.open_status(tenant, shipment_id).await? {
+        let refusal = match refusal {
+            Some(e) => e,
+            None => match self.open_status(tenant, shipment_id).await? {
                 Some(open) => StoreError::State(open),
                 None => StoreError::Refused("shipment_busy".to_owned()),
-            });
+            },
         };
-        sqlx::query("DELETE FROM hub_ops.store_job_inbox WHERE tenant_id = $1 AND job_id = $2")
-            .bind(tenant)
-            .bind(job.job_id)
-            .execute(&mut *tx)
-            .await?;
-        record(&mut tx, tenant, &parcel, Change {
-            action: "assign",
-            from: None,
-            actor_id: Some(actor.user_id),
-            actor_type: "hub",
-            client_ref: Some(&req.stamp.client_ref),
-            device_timestamp: req.stamp.device_timestamp,
-            note: None,
-        })
+        // A job that already ended needs no release.
+        if !matches!(&refusal, StoreError::Refused(code) if code == "job_cancelled") {
+            if let Err(e) = self.release_unused(tenant, job.job_id).await {
+                tracing::warn!(job_id = %job.job_id, "reservation not released: {e:#}");
+            }
+        }
+        Err(refusal)
+    }
+
+    /// Release a reservation unless some parcel uses it. The job lock keeps a
+    /// copy of the same request from writing one in between.
+    async fn release_unused(&self, tenant: Uuid, job_id: Uuid) -> anyhow::Result<()> {
+        let mut tx = self.pool.begin().await?;
+        lock_job(&mut tx, job_id).await?;
+        let used: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM hub_ops.store_parcels
+              WHERE tenant_id = $1 AND job_id = $2)",
+        )
+        .bind(tenant)
+        .bind(job_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if used {
+            return Ok(());
+        }
+        self.reservations.release(tenant, job_id).await?;
+        // A copy that reserved before the release must not write onto this job.
+        sqlx::query(
+            "INSERT INTO hub_ops.store_job_inbox (tenant_id, job_id, status, version)
+             VALUES ($1, $2, 'cancelled', $3)
+             ON CONFLICT (tenant_id, job_id) DO UPDATE
+                SET status = 'cancelled', version = EXCLUDED.version, updated_at = NOW()",
+        )
+        .bind(tenant)
+        .bind(job_id)
+        .bind(i64::MAX)
+        .execute(&mut *tx)
         .await?;
         tx.commit().await?;
-        self.flush(tenant, parcel.id).await;
-        Ok(parcel)
+        Ok(())
     }
 
     async fn replayed_assign(&self, tenant: Uuid, req: &Assign) -> Result<Option<Parcel>, StoreError> {
@@ -684,6 +668,91 @@ async fn recorded_on(
     .bind(client_ref)
     .fetch_optional(conn)
     .await?)
+}
+
+struct NewParcel<'a> {
+    actor: Actor,
+    req: &'a Assign,
+    shipment_id: Uuid,
+    induction_id: Uuid,
+    job_id: Uuid,
+}
+
+/// Everything assignment writes, short of the commit. `None`: another row got
+/// there first.
+async fn write_parcel(conn: &mut PgConnection, new: &NewParcel<'_>) -> Result<Option<Parcel>, StoreError> {
+    let NewParcel { ref actor, req, shipment_id, induction_id, job_id } = *new;
+    let tenant = actor.tenant_id;
+    lock_shipment(&mut *conn, shipment_id).await?;
+    // Against a job event for this job arriving while we write the parcel.
+    lock_job(&mut *conn, job_id).await?;
+    let early: Option<(String, i64, Option<Uuid>)> = sqlx::query_as(
+        "SELECT status, version, rider_user_id FROM hub_ops.store_job_inbox
+          WHERE tenant_id = $1 AND job_id = $2",
+    )
+    .bind(tenant)
+    .bind(job_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let (job_status, job_version, rider) = early.clone().unwrap_or(("reserved".to_owned(), 0, None));
+    // Holds off a normal hub dispatch of this induction until we commit.
+    let still_waiting: Option<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM hub_ops.parcel_inductions
+          WHERE id = $1 AND tenant_id = $2 AND status IN ('inducted','sorted') FOR UPDATE",
+    )
+    .bind(induction_id)
+    .bind(tenant)
+    .fetch_optional(&mut *conn)
+    .await?;
+    if still_waiting.is_none() {
+        return Err(StoreError::ParcelNotInHub);
+    }
+    if carrier_routed(&mut *conn, tenant, shipment_id).await? {
+        return Err(StoreError::Refused("routed_to_carrier".to_owned()));
+    }
+    if let Some((status, ..)) = &early {
+        if matches!(status.as_str(), "cancelled" | "return_pending" | "returned" | "delivered") {
+            return Err(StoreError::Refused("job_cancelled".to_owned()));
+        }
+    }
+    let inserted: Option<Parcel> = sqlx::query_as(concat!(
+        "INSERT INTO hub_ops.store_parcels AS p
+             (id, tenant_id, shipment_id, awb, hub_id, carrier_id, job_id, status,
+              job_status, job_version, rider_user_id)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, 'assigned', $8, $9, $10)
+         ON CONFLICT DO NOTHING
+         RETURNING ",
+        parcel_columns!()
+    ))
+    .bind(Uuid::new_v4())
+    .bind(tenant)
+    .bind(shipment_id)
+    .bind(&req.awb)
+    .bind(req.hub_id)
+    .bind(req.carrier_id)
+    .bind(job_id)
+    .bind(job_status)
+    .bind(job_version)
+    .bind(rider)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some(parcel) = inserted else { return Ok(None) };
+    sqlx::query("DELETE FROM hub_ops.store_job_inbox WHERE tenant_id = $1 AND job_id = $2")
+        .bind(tenant)
+        .bind(job_id)
+        .execute(&mut *conn)
+        .await?;
+    record(&mut *conn, tenant, &parcel, Change {
+        action: "assign",
+        from: None,
+        actor_id: Some(actor.user_id),
+        actor_type: "hub",
+        client_ref: Some(&req.stamp.client_ref),
+        device_timestamp: req.stamp.device_timestamp,
+        note: None,
+    })
+    .await?;
+    Ok(Some(parcel))
 }
 
 /// Serialises assignment and job events for one job, until commit.

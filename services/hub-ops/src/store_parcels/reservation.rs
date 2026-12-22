@@ -1,4 +1,4 @@
-//! `POST /v1/internal/partner-jobs/reserve` on dispatch.
+//! Dispatch's partner-job reservation and release calls.
 
 use std::time::Duration;
 
@@ -45,7 +45,7 @@ impl ReservationClient {
     pub fn new(dispatch_url: String, secret: String) -> anyhow::Result<Self> {
         Ok(Self {
             http: reqwest::Client::builder().timeout(TIMEOUT).build()?,
-            url: format!("{}/v1/internal/partner-jobs/reserve", dispatch_url.trim_end_matches('/')),
+            url: format!("{}/v1/internal/partner-jobs", dispatch_url.trim_end_matches('/')),
             secret,
         })
     }
@@ -59,7 +59,7 @@ impl ReservationClient {
         };
         let res = self
             .http
-            .post(&self.url)
+            .post(format!("{}/reserve", self.url))
             .header(internal::HEADER, &self.secret)
             .json(req)
             .send()
@@ -73,5 +73,18 @@ impl ReservationClient {
             }
             s => Err(hold(format!("dispatch answered {s}"))),
         }
+    }
+
+    /// Give back a job that got no parcel. An error means it may still be held.
+    pub(super) async fn release(&self, tenant_id: Uuid, job_id: Uuid) -> anyhow::Result<()> {
+        let res = self
+            .http
+            .post(format!("{}/{job_id}/release", self.url))
+            .header(internal::HEADER, &self.secret)
+            .json(&serde_json::json!({ "tenant_id": tenant_id }))
+            .send()
+            .await?;
+        anyhow::ensure!(res.status().is_success(), "dispatch answered {}", res.status());
+        Ok(())
     }
 }
