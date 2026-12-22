@@ -1,0 +1,706 @@
+//! Store parcel custody through the live router, against real Postgres and a
+//! fake dispatch. Skipped when DATABASE_URL is unset; fatal if CI is set.
+
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
+};
+
+use axum::{
+    body::Body,
+    http::{header, HeaderMap, Request, StatusCode},
+    routing::post,
+    Json, Router,
+};
+use serde_json::{json, Value};
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use sqlx::{ConnectOptions, PgPool};
+use tower::ServiceExt;
+
+use logisticos_auth::claims::Claims;
+use logisticos_events::payloads::{PartnerJobChanged, PartnerStoreUpdated};
+
+use super::*;
+use crate::store_parcels::{ParcelEvents, ReservationClient, StoreParcels};
+
+const SECRET: &str = "store-test-secret";
+const INTERNAL: &str = "store-test-internal";
+
+// ── scratch database ─────────────────────────────────────────────────────────
+
+static MIGRATE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+struct Scratch {
+    admin: PgPool,
+    name: String,
+    pool: PgPool,
+}
+
+impl Scratch {
+    async fn create() -> Option<Self> {
+        let Ok(url) = std::env::var("DATABASE_URL") else {
+            assert!(std::env::var("CI").is_err(), "DATABASE_URL is unset while CI is set");
+            eprintln!("skipping: DATABASE_URL not set");
+            return None;
+        };
+        let base: PgConnectOptions = url.parse().expect("DATABASE_URL parses");
+        let admin = PgPoolOptions::new().max_connections(1).connect_with(base.clone()).await.expect("admin");
+        let name = format!("hub_store_{}", Uuid::new_v4().simple());
+        let _guard = MIGRATE_LOCK.lock().await;
+        sqlx::query(&format!("CREATE DATABASE {name}")).execute(&admin).await.expect("create db");
+        let opts = base.database(&name).disable_statement_logging();
+        let pool = PgPoolOptions::new().max_connections(8).connect_with(opts).await.expect("pool");
+        sqlx::query("CREATE SCHEMA IF NOT EXISTS hub_ops").execute(&pool).await.expect("schema");
+        sqlx::migrate!("./migrations").run(&pool).await.expect("migrate");
+        Some(Self { admin, name, pool })
+    }
+
+    async fn drop_db(self) {
+        self.pool.close().await;
+        let _ = sqlx::query(&format!("DROP DATABASE {} WITH (FORCE)", self.name)).execute(&self.admin).await;
+    }
+}
+
+// ── fake dispatch and broker ─────────────────────────────────────────────────
+
+#[derive(Default)]
+struct Dispatch {
+    /// shipment -> open job, so a repeat gets the same one.
+    jobs: Mutex<std::collections::HashMap<String, Uuid>>,
+    refuse: Mutex<Option<&'static str>>,
+    status: Mutex<Option<&'static str>>,
+    calls: Mutex<Vec<Value>>,
+}
+
+async fn fake_dispatch(state: Arc<Dispatch>) -> String {
+    let app = Router::new().route(
+        "/v1/internal/partner-jobs/reserve",
+        post(move |headers: HeaderMap, Json(body): Json<Value>| {
+            let d = state.clone();
+            async move {
+                if headers.get("x-internal-secret").and_then(|v| v.to_str().ok()) != Some(INTERNAL) {
+                    return (StatusCode::UNAUTHORIZED, Json(json!({})));
+                }
+                d.calls.lock().unwrap().push(body.clone());
+                if let Some(code) = *d.refuse.lock().unwrap() {
+                    return (StatusCode::CONFLICT, Json(json!({"error": {"code": code}})));
+                }
+                let key = body["shipment_id"].as_str().unwrap_or_default().to_owned();
+                let job = *d.jobs.lock().unwrap().entry(key).or_insert_with(Uuid::new_v4);
+                let status = d.status.lock().unwrap().unwrap_or("reserved");
+                (StatusCode::OK, Json(json!({"job_id": job, "status": status, "max_attempts": 3})))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    format!("http://{addr}")
+}
+
+#[derive(Default)]
+struct Broker {
+    down: AtomicBool,
+    sent: Mutex<Vec<(String, Value)>>,
+}
+
+#[async_trait::async_trait]
+impl ParcelEvents for Broker {
+    async fn publish(&self, key: &str, body: &str) -> anyhow::Result<()> {
+        anyhow::ensure!(!self.down.load(Ordering::SeqCst), "broker down");
+        self.sent.lock().unwrap().push((key.to_owned(), serde_json::from_str(body)?));
+        Ok(())
+    }
+}
+
+// ── world ────────────────────────────────────────────────────────────────────
+
+struct World {
+    db: Scratch,
+    router: Router,
+    stores: Arc<StoreParcels>,
+    dispatch: Arc<Dispatch>,
+    broker: Arc<Broker>,
+    jwt: Arc<JwtService>,
+    tenant: Uuid,
+    hub: Uuid,
+    store: Uuid,
+}
+
+async fn world_with(dispatch_url: Option<&str>) -> Option<World> {
+    let db = Scratch::create().await?;
+    let pool = db.pool.clone();
+    let dispatch = Arc::new(Dispatch::default());
+    let url = match dispatch_url {
+        Some(u) => u.to_owned(),
+        None => fake_dispatch(dispatch.clone()).await,
+    };
+    let broker = Arc::new(Broker::default());
+    let stores = Arc::new(StoreParcels::new(
+        pool.clone(),
+        ReservationClient::new(url, INTERNAL.to_owned()).expect("client"),
+        broker.clone(),
+    ));
+
+    let hub_repo: Arc<dyn HubRepository> = Arc::new(PgHubRepository { pool: pool.clone() });
+    let induction_repo = Arc::new(PgInductionRepository { pool: pool.clone() });
+    let kafka = Arc::new(KafkaProducer::new("127.0.0.1:1").expect("producer"));
+    let pallet_repo: Arc<dyn crate::application::services::pallet_service::PalletRepository> =
+        Arc::new(PgPalletRepository::new(pool.clone()));
+    let ctr = Arc::new(PgPalletContainerRepository::new(pool.clone()));
+    let bc = HubBroadcaster::new();
+    let state = AppState {
+        svc: Arc::new(HubService::new(hub_repo.clone(), induction_repo)),
+        containers: Arc::new(PgContainerRepository { pool: pool.clone() }),
+        consolidation_svc: Arc::new(ConsolidationService::new(
+            Arc::new(PgTruckSpecRepository { pool: pool.clone() }),
+            Arc::new(PgConsolidationPlanRepository { pool: pool.clone() }),
+            bc.clone(),
+        )),
+        pallet_svc: Arc::new(PalletService::new(pallet_repo.clone(), ctr.clone(), kafka.clone())),
+        hub_transfer_svc: Arc::new(HubTransferService::new(
+            hub_repo, pallet_repo, ctr,
+            Arc::new(PgHubScanRepository::new(pool.clone())),
+            Arc::new(PgHubLocationRepository::new(pool.clone())),
+            Arc::new(PgHubInventoryRepository::new(pool.clone())),
+            Arc::new(PgHubTransferManifestRepository::new(pool.clone())),
+            Arc::new(PgHubRoutingConfigRepository::new(pool.clone())),
+            kafka.clone(),
+        )),
+        hub_broadcaster: bc,
+        kafka,
+        payments_url: String::new(),
+        pod_url: String::new(),
+        order_intake_url: String::new(),
+        store_parcels: stores.clone(),
+        store_hold: stores.clone(),
+        pool: pool.clone(),
+    };
+    let jwt = Arc::new(JwtService::new(SECRET, 3600, 86400));
+    let (tenant, hub) = (Uuid::new_v4(), Uuid::new_v4());
+    sqlx::query("INSERT INTO hub_ops.hubs (id, tenant_id, name) VALUES ($1, $2, 'H')")
+        .bind(hub).bind(tenant).execute(&pool).await.expect("hub");
+    Some(World {
+        router: build_router(state, jwt.clone()),
+        db, stores, dispatch, broker, jwt, tenant, hub,
+        store: Uuid::new_v4(),
+    })
+}
+
+async fn world() -> Option<World> {
+    world_with(None).await
+}
+
+#[derive(Clone, Copy)]
+enum Who {
+    Hub,
+    Clerk(Uuid),
+    Manager(Uuid),
+}
+
+impl World {
+    fn token(&self, tenant: Uuid, who: Who) -> String {
+        let (role, pid) = match who {
+            Who::Hub => ("admin", None),
+            Who::Clerk(p) => ("store_clerk", Some(p)),
+            Who::Manager(p) => ("store_manager", Some(p)),
+        };
+        let perms = logisticos_auth::rbac::default_permissions_for_role(role);
+        let claims = Claims::new(
+            Uuid::new_v4(), tenant, "t".into(), "enterprise".into(), "u@test.local".into(),
+            vec![role.into()], perms.iter().map(|p| (*p).to_owned()).collect(), 3600,
+        )
+        .with_partner(pid);
+        self.jwt.issue_access_token(claims).expect("token")
+    }
+
+    async fn send(&self, tenant: Uuid, who: Who, method: &str, uri: &str, body: Option<Value>) -> (StatusCode, Value) {
+        let req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::AUTHORIZATION, format!("Bearer {}", self.token(tenant, who)))
+            .header(header::CONTENT_TYPE, "application/json");
+        let body = body.map_or_else(Body::empty, |b| Body::from(b.to_string()));
+        let res = self.router.clone().oneshot(req.body(body).expect("request")).await.expect("response");
+        let status = res.status();
+        let bytes = axum::body::to_bytes(res.into_body(), 1 << 20).await.expect("body");
+        (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    }
+
+    async fn post(&self, who: Who, uri: &str, body: Value) -> (StatusCode, Value) {
+        self.send(self.tenant, who, "POST", uri, Some(body)).await
+    }
+
+    async fn induct(&self, awb: &str) -> Uuid {
+        let shipment = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO hub_ops.parcel_inductions (id, hub_id, tenant_id, shipment_id, tracking_number)
+             VALUES ($1, $2, $3, $4, $5)",
+        )
+        .bind(Uuid::new_v4()).bind(self.hub).bind(self.tenant).bind(shipment).bind(awb)
+        .execute(&self.db.pool).await.expect("induct");
+        shipment
+    }
+
+    async fn assign(&self, awb: &str, client_ref: &str) -> (StatusCode, Value) {
+        self.post(Who::Hub, "/v1/store-parcels",
+            json!({"hub_id": self.hub, "carrier_id": self.store, "awb": awb, "client_ref": client_ref})).await
+    }
+
+    async fn scan(&self, who: Who, step: &str, awb: &str, client_ref: &str) -> (StatusCode, Value) {
+        self.post(who, &format!("/v1/store-parcels/{step}"), scan_body(awb, client_ref)).await
+    }
+
+    async fn release(&self, awb: &str, rider: Uuid, client_ref: &str) -> (StatusCode, Value) {
+        let mut b = scan_body(awb, client_ref);
+        b["rider_user_id"] = json!(rider);
+        self.post(Who::Clerk(self.store), "/v1/store-parcels/release", b).await
+    }
+
+    async fn count(&self, sql: &str) -> i64 {
+        sqlx::query_scalar(sql).fetch_one(&self.db.pool).await.expect("count")
+    }
+
+    async fn job_id(&self, awb: &str) -> Uuid {
+        sqlx::query_scalar("SELECT job_id FROM hub_ops.store_parcels WHERE awb = $1 ORDER BY created_at DESC LIMIT 1")
+            .bind(awb).fetch_one(&self.db.pool).await.expect("job")
+    }
+
+    async fn status_of(&self, awb: &str) -> String {
+        sqlx::query_scalar("SELECT status FROM hub_ops.store_parcels WHERE awb = $1 ORDER BY created_at DESC LIMIT 1")
+            .bind(awb).fetch_one(&self.db.pool).await.expect("status")
+    }
+
+    async fn job_event(&self, awb: &str, status: &str, version: i64, rider: Option<Uuid>) {
+        let event = PartnerJobChanged {
+            job_id: self.job_id(awb).await,
+            tenant_id: self.tenant,
+            shipment_id: Uuid::new_v4(),
+            awb: awb.into(),
+            carrier_id: self.store,
+            status: status.into(),
+            attempt_no: 1,
+            rider_user_id: rider,
+            rate_id: Uuid::new_v4(),
+            delivery_fee_cents: 1,
+            failed_attempt_fee_cents: 0,
+            currency: "PHP".into(),
+            evidence_ok: false,
+            reason: None,
+            version,
+            occurred_at: chrono::Utc::now(),
+        };
+        self.stores.apply_job_changed(&event).await.expect("job event");
+    }
+
+    /// Assigned, dispatched and received by the store.
+    async fn received(&self, awb: &str) {
+        self.induct(awb).await;
+        assert_eq!(self.assign(awb, "a").await.0, StatusCode::CREATED);
+        assert_eq!(self.scan(Who::Hub, "dispatch", awb, "d").await.0, StatusCode::OK);
+        assert_eq!(self.scan(Who::Clerk(self.store), "receive", awb, "r").await.0, StatusCode::OK);
+    }
+}
+
+fn scan_body(awb: &str, client_ref: &str) -> Value {
+    json!({"awb": awb, "client_ref": client_ref, "device_timestamp": "2026-12-22T01:02:03Z"})
+}
+
+fn code(body: &Value) -> &str {
+    body["error"]["code"].as_str().unwrap_or("")
+}
+
+// ── the flow ─────────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn a_parcel_goes_from_hub_to_rider_and_is_closed_by_delivery() {
+    let Some(w) = world().await else { return };
+    let shipment = w.induct("AWB1").await;
+
+    let (st, body) = w.assign("AWB1", "a1").await;
+    assert_eq!(st, StatusCode::CREATED, "{body}");
+    assert_eq!(body["status"], "assigned");
+    assert_eq!(body["version"], 1);
+    assert_eq!(body["shipment_id"], json!(shipment));
+    let call = w.dispatch.calls.lock().unwrap()[0].clone();
+    assert_eq!(call, json!({"tenant_id": w.tenant, "shipment_id": shipment, "awb": "AWB1",
+                            "carrier_id": w.store, "hub_id": w.hub}));
+
+    let (st, body) = w.scan(Who::Hub, "dispatch", "AWB1", "d1").await;
+    assert_eq!((st, body["status"].as_str()), (StatusCode::OK, Some("in_transit")), "{body}");
+    assert_eq!(w.count("SELECT count(*) FROM hub_ops.parcel_inductions WHERE status = 'dispatched'").await, 1);
+
+    let (st, body) = w.scan(Who::Clerk(w.store), "receive", "AWB1", "r1").await;
+    assert_eq!((st, body["status"].as_str()), (StatusCode::OK, Some("received")), "{body}");
+
+    let rider = Uuid::new_v4();
+    w.job_event("AWB1", "assigned", 2, Some(rider)).await;
+    let (st, body) = w.release("AWB1", rider, "x1").await;
+    assert_eq!((st, body["status"].as_str()), (StatusCode::OK, Some("with_rider")), "{body}");
+
+    w.job_event("AWB1", "delivered", 4, Some(rider)).await;
+    assert_eq!(w.status_of("AWB1").await, "delivered");
+
+    let sent = w.broker.sent.lock().unwrap().clone();
+    let states: Vec<_> = sent.iter().map(|(_, e)| e["data"]["status"].as_str().unwrap_or("").to_owned()).collect();
+    assert_eq!(states, ["assigned", "in_transit", "received", "with_rider", "delivered"]);
+    let versions: Vec<_> = sent.iter().map(|(_, e)| e["data"]["version"].as_i64().unwrap_or(0)).collect();
+    assert_eq!(versions, [1, 2, 3, 4, 5]);
+    assert!(sent.iter().all(|(k, _)| *k == shipment.to_string()), "keyed by shipment");
+    assert_eq!(sent[1].1["data"]["device_timestamp"], "2026-12-22T01:02:03Z");
+    assert!(sent[4].1["data"]["device_timestamp"].is_null());
+    w.db.drop_db().await;
+}
+
+#[tokio::test]
+async fn a_failed_parcel_is_scanned_back_in_and_a_last_failure_goes_back_to_the_hub() {
+    let Some(w) = world().await else { return };
+    w.received("AWB1").await;
+    let rider = Uuid::new_v4();
+    w.job_event("AWB1", "assigned", 2, Some(rider)).await;
+    w.release("AWB1", rider, "x1").await;
+
+    let (st, body) = w.scan(Who::Clerk(w.store), "receive", "AWB1", "early").await;
+    assert_eq!((st, code(&body)), (StatusCode::CONFLICT, "parcel_with_rider"));
+
+    w.job_event("AWB1", "failed", 4, Some(rider)).await;
+    assert_eq!(w.status_of("AWB1").await, "failed");
+    // The same ref works now: a refused scan records nothing.
+    assert_eq!(w.scan(Who::Clerk(w.store), "receive", "AWB1", "early").await.0, StatusCode::OK);
+
+    let (st, body) = w.release("AWB1", rider, "x2").await;
+    assert_eq!((st, code(&body)), (StatusCode::CONFLICT, "not_assigned_to_rider"), "failed job is not assigned");
+
+    w.job_event("AWB1", "at_store", 5, None).await;
+    w.job_event("AWB1", "assigned", 6, Some(rider)).await;
+    w.release("AWB1", rider, "x3").await;
+    // Late copy of the first failure.
+    w.job_event("AWB1", "failed", 4, Some(rider)).await;
+    assert_eq!(w.status_of("AWB1").await, "with_rider");
+
+    w.job_event("AWB1", "return_pending", 8, None).await;
+    assert_eq!(w.status_of("AWB1").await, "return_pending");
+    w.job_event("AWB1", "some_new_state", 9, None).await;
+    assert_eq!(w.status_of("AWB1").await, "return_pending");
+
+    let (st, body) = w.scan(Who::Hub, "return", "AWB1", "ret").await;
+    assert_eq!((st, body["status"].as_str()), (StatusCode::OK, Some("returned")), "{body}");
+    assert_eq!(w.count("SELECT count(*) FROM hub_ops.parcel_inductions WHERE status = 'inducted'").await, 1);
+    // Closed, so the shipment can be given out again.
+    w.dispatch.jobs.lock().unwrap().clear();
+    assert_eq!(w.assign("AWB1", "a2").await.0, StatusCode::CREATED);
+    w.db.drop_db().await;
+}
+
+#[tokio::test]
+async fn a_cancelled_job_the_hub_still_holds_closes_the_parcel() {
+    let Some(w) = world().await else { return };
+    w.induct("AWB1").await;
+    w.assign("AWB1", "a1").await;
+    w.job_event("AWB1", "cancelled", 2, None).await;
+    assert_eq!(w.status_of("AWB1").await, "returned");
+
+    w.received("AWB2").await;
+    w.job_event("AWB2", "cancelled", 2, None).await;
+    assert_eq!(w.status_of("AWB2").await, "return_pending", "a store still holds it");
+    w.db.drop_db().await;
+}
+
+// ── replays ──────────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn a_repeated_client_ref_returns_the_original_result_even_after_the_parcel_moved() {
+    let Some(w) = world().await else { return };
+    w.induct("AWB1").await;
+    let first_assign = w.assign("AWB1", "a1").await;
+    let first = w.scan(Who::Hub, "dispatch", "AWB1", "d1").await;
+    w.scan(Who::Clerk(w.store), "receive", "AWB1", "r1").await;
+    let rider = Uuid::new_v4();
+    w.job_event("AWB1", "assigned", 2, Some(rider)).await;
+    let released = w.release("AWB1", rider, "x1").await;
+    w.job_event("AWB1", "delivered", 3, None).await;
+    let events = w.count("SELECT count(*) FROM hub_ops.store_custody_events").await;
+
+    assert_eq!(w.assign("AWB1", "a1").await, first_assign);
+    assert_eq!(w.scan(Who::Hub, "dispatch", "AWB1", "d1").await, first);
+    assert_eq!(w.release("AWB1", rider, "x1").await, released);
+    assert_eq!(w.count("SELECT count(*) FROM hub_ops.store_custody_events").await, events);
+    assert_eq!(w.dispatch.calls.lock().unwrap().len(), 1, "a replay does not reserve");
+
+    let (st, body) = w.release("AWB1", Uuid::new_v4(), "x1").await;
+    assert_eq!((st, code(&body)), (StatusCode::CONFLICT, "client_ref_reused"));
+    let (st, body) = w.scan(Who::Clerk(w.store), "receive", "AWB1", "x1").await;
+    assert_eq!((st, code(&body)), (StatusCode::CONFLICT, "client_ref_reused"));
+    w.db.drop_db().await;
+}
+
+#[tokio::test]
+async fn two_copies_at_once_make_one_change() {
+    let Some(w) = world().await else { return };
+    for i in 0..5 {
+        let awb = format!("AWB{i}");
+        w.induct(&awb).await;
+        let (a, b) = tokio::join!(w.assign(&awb, "a"), w.assign(&awb, "a"));
+        assert_eq!(a.0, StatusCode::CREATED, "{a:?}");
+        assert_eq!(a, b);
+        let (a, b) = tokio::join!(w.scan(Who::Hub, "dispatch", &awb, "d"), w.scan(Who::Hub, "dispatch", &awb, "d"));
+        assert_eq!(a.0, StatusCode::OK, "{a:?}");
+        assert_eq!(a, b);
+        // Different refs at once: one wins, the other is told the state.
+        let clerk = Who::Clerk(w.store);
+        let (a, b) = tokio::join!(w.scan(clerk, "receive", &awb, "r1"), w.scan(clerk, "receive", &awb, "r2"));
+        let mut got = [a.0, b.0];
+        got.sort();
+        assert_eq!(got, [StatusCode::OK, StatusCode::CONFLICT], "{a:?} {b:?}");
+    }
+    assert_eq!(w.count("SELECT count(*) FROM hub_ops.store_custody_events").await, 15);
+    assert_eq!(w.count("SELECT count(*) FROM hub_ops.store_parcels").await, 5);
+    w.db.drop_db().await;
+}
+
+// ── reservation ──────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn a_refused_reservation_passes_its_code_through_and_writes_nothing() {
+    let Some(w) = world().await else { return };
+    w.induct("AWB1").await;
+    *w.dispatch.refuse.lock().unwrap() = Some("store_at_capacity");
+    let (st, body) = w.assign("AWB1", "a1").await;
+    assert_eq!((st, code(&body)), (StatusCode::CONFLICT, "store_at_capacity"));
+    *w.dispatch.refuse.lock().unwrap() = None;
+    *w.dispatch.status.lock().unwrap() = Some("return_pending");
+    let (st, body) = w.assign("AWB1", "a2").await;
+    assert_eq!((st, code(&body)), (StatusCode::CONFLICT, "shipment_busy"), "dispatch is ahead of us");
+    assert_eq!(w.count("SELECT count(*) FROM hub_ops.store_parcels").await, 0);
+
+    let (st, _) = w.assign("NOPE", "a3").await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    w.db.drop_db().await;
+}
+
+#[tokio::test]
+async fn dispatch_unreachable_or_silent_means_hold_the_parcel() {
+    // Accepts connections and never answers.
+    let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let silent_url = format!("http://{}", silent.local_addr().expect("addr"));
+    for url in ["http://127.0.0.1:1", silent_url.as_str()] {
+        let Some(w) = world_with(Some(url)).await else { return };
+        w.induct("AWB1").await;
+        let started = std::time::Instant::now();
+        let (st, body) = w.assign("AWB1", "a1").await;
+        assert_eq!((st, code(&body)), (StatusCode::SERVICE_UNAVAILABLE, "hold_parcel"));
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert_eq!(w.count("SELECT count(*) FROM hub_ops.store_parcels").await, 0);
+        w.db.drop_db().await;
+    }
+}
+
+#[tokio::test]
+async fn a_repeat_recovers_when_dispatch_reserved_but_our_write_failed() {
+    let Some(w) = world().await else { return };
+    w.induct("AWB1").await;
+    sqlx::raw_sql(
+        "CREATE FUNCTION hub_ops.boom() RETURNS TRIGGER LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'boom'; END $$;
+         CREATE TRIGGER boom BEFORE INSERT ON hub_ops.store_custody_events FOR EACH ROW EXECUTE FUNCTION hub_ops.boom();",
+    )
+    .execute(&w.db.pool).await.expect("trigger");
+    assert_eq!(w.assign("AWB1", "a1").await.0, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(w.count("SELECT count(*) FROM hub_ops.store_parcels").await, 0);
+    sqlx::raw_sql("DROP TRIGGER boom ON hub_ops.store_custody_events").execute(&w.db.pool).await.expect("drop");
+
+    let (st, body) = w.assign("AWB1", "a1").await;
+    assert_eq!(st, StatusCode::CREATED, "{body}");
+    assert_eq!(body["job_id"], json!(w.dispatch.jobs.lock().unwrap().values().next()));
+    w.db.drop_db().await;
+}
+
+// ── who may do what ──────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn a_store_reaches_only_its_own_parcels_and_no_hub_route() {
+    let Some(w) = world().await else { return };
+    w.induct("AWB1").await;
+    w.assign("AWB1", "a1").await;
+    w.scan(Who::Hub, "dispatch", "AWB1", "d1").await;
+    let other = Uuid::new_v4();
+
+    let unknown = w.scan(Who::Clerk(other), "receive", "NOPE", "r").await;
+    let foreign = w.scan(Who::Clerk(other), "receive", "AWB1", "r").await;
+    assert_eq!(foreign.0, StatusCode::NOT_FOUND);
+    assert_eq!(code(&foreign.1), code(&unknown.1));
+    // Nor can it replay the owner's ref.
+    w.scan(Who::Clerk(w.store), "receive", "AWB1", "mine").await;
+    assert_eq!(w.scan(Who::Clerk(other), "receive", "AWB1", "mine").await.0, StatusCode::NOT_FOUND);
+    // Another tenant, same store id.
+    let (st, _) = w.send(Uuid::new_v4(), Who::Clerk(w.store), "POST", "/v1/store-parcels/receive",
+        Some(scan_body("AWB1", "mine"))).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    for step in ["dispatch", "return"] {
+        assert_eq!(w.scan(Who::Clerk(w.store), step, "AWB1", "s").await.0, StatusCode::FORBIDDEN, "{step}");
+    }
+    let (st, _) = w.post(Who::Clerk(w.store), "/v1/store-parcels",
+        json!({"hub_id": w.hub, "carrier_id": w.store, "awb": "AWB1", "client_ref": "z"})).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    assert_eq!(w.send(w.tenant, Who::Clerk(w.store), "GET", "/v1/hubs", None).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(w.scan(Who::Hub, "receive", "AWB1", "h").await.0, StatusCode::FORBIDDEN);
+    // A manager receives but does not release.
+    let mut b = scan_body("AWB1", "m");
+    b["rider_user_id"] = json!(Uuid::new_v4());
+    assert_eq!(w.post(Who::Manager(w.store), "/v1/store-parcels/release", b).await.0, StatusCode::FORBIDDEN);
+
+    let (st, _) = w.send(Uuid::new_v4(), Who::Hub, "POST", "/v1/store-parcels/return", Some(scan_body("AWB1", "t"))).await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "another tenant's hub");
+    w.db.drop_db().await;
+}
+
+#[tokio::test]
+async fn reports_open_a_case_from_a_held_state() {
+    let Some(w) = world().await else { return };
+    w.induct("AWB1").await;
+    let id = w.assign("AWB1", "a1").await.1["id"].as_str().unwrap_or("").to_owned();
+    let uri = format!("/v1/store-parcels/{id}/report");
+    let body = |kind: &str, r: &str| json!({"kind": kind, "client_ref": r, "device_timestamp": "2026-12-22T01:02:03Z"});
+
+    let (st, b) = w.post(Who::Clerk(w.store), &uri, body("missing", "s0")).await;
+    assert_eq!((st, code(&b)), (StatusCode::CONFLICT, "parcel_assigned"), "the store never had it");
+    w.scan(Who::Hub, "dispatch", "AWB1", "d1").await;
+    assert_eq!(w.post(Who::Clerk(Uuid::new_v4()), &uri, body("missing", "s1")).await.0, StatusCode::NOT_FOUND);
+    let first = w.post(Who::Clerk(w.store), &uri, body("damaged", "s2")).await;
+    assert_eq!((first.0, first.1["status"].as_str()), (StatusCode::OK, Some("damaged")), "{first:?}");
+    assert_eq!(w.post(Who::Clerk(w.store), &uri, body("damaged", "s2")).await, first);
+    let (st, b) = w.post(Who::Hub, &uri, body("missing", "h1")).await;
+    assert_eq!((st, code(&b)), (StatusCode::CONFLICT, "parcel_damaged"));
+    assert_eq!(w.post(Who::Hub, &uri, body("lost", "h2")).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    w.db.drop_db().await;
+}
+
+// ── listing ──────────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn a_store_lists_its_own_parcels_and_sees_nothing_about_the_sender_or_recipient() {
+    let Some(w) = world().await else { return };
+    for awb in ["AWB1", "AWB2", "AWB3"] {
+        w.induct(awb).await;
+        w.assign(awb, "a").await;
+    }
+    w.stores.apply_store_updated(&store_updated(&w, "Corner Shop", "active", 2)).await.expect("upsert");
+    w.stores.apply_store_updated(&store_updated(&w, "Old Name", "paused", 1)).await.expect("older");
+    w.stores.apply_store_updated(&store_updated(&w, "Odd", "brand_new_state", 3)).await.expect("unknown");
+
+    let (st, body) = w.send(w.tenant, Who::Clerk(w.store), "GET", "/v1/store-parcels?per_page=2", None).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert_eq!((body["total"].as_u64(), body["total_pages"].as_u64()), (Some(3), Some(2)));
+    let row = body["data"][0].as_object().expect("row");
+    let mut keys: Vec<_> = row.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(keys, ["assigned_at", "awb", "id", "rider_user_id", "status", "updated_at"]);
+
+    let (_, body) = w.send(w.tenant, Who::Hub, "GET", "/v1/store-parcels?per_page=1000", None).await;
+    assert_eq!(body["per_page"], 100);
+    assert_eq!(body["data"][0]["store_name"], "Corner Shop");
+    assert_eq!(body["data"][0]["carrier_id"], json!(w.store));
+
+    let (_, body) = w.send(w.tenant, Who::Clerk(Uuid::new_v4()), "GET", "/v1/store-parcels", None).await;
+    assert_eq!(body["total"], 0);
+    let (_, body) = w.send(Uuid::new_v4(), Who::Hub, "GET", "/v1/store-parcels", None).await;
+    assert_eq!(body["total"], 0);
+    w.db.drop_db().await;
+}
+
+fn store_updated(w: &World, name: &str, status: &str, version: i64) -> PartnerStoreUpdated {
+    PartnerStoreUpdated {
+        carrier_id: w.store,
+        tenant_id: w.tenant,
+        name: name.into(),
+        status: status.into(),
+        lat: 0.0,
+        lng: 0.0,
+        daily_capacity: 10,
+        max_weight_g: 1000,
+        rate: None,
+        version,
+        updated_at: chrono::Utc::now(),
+    }
+}
+
+// ── storage guarantees ───────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn custody_events_cannot_be_changed_or_removed() {
+    let Some(w) = world().await else { return };
+    w.induct("AWB1").await;
+    w.assign("AWB1", "a1").await;
+    for sql in [
+        "UPDATE hub_ops.store_custody_events SET to_status = 'delivered'",
+        "DELETE FROM hub_ops.store_custody_events",
+        "TRUNCATE hub_ops.store_custody_events",
+    ] {
+        let err = sqlx::query(sql).execute(&w.db.pool).await.expect_err(sql);
+        assert!(err.to_string().contains("append-only"), "{err}");
+    }
+    w.db.drop_db().await;
+}
+
+#[tokio::test]
+async fn an_unpublished_change_is_kept_and_sent_later_in_order() {
+    let Some(w) = world().await else { return };
+    w.induct("AWB1").await;
+    w.broker.down.store(true, Ordering::SeqCst);
+    assert_eq!(w.assign("AWB1", "a1").await.0, StatusCode::CREATED, "the change stands");
+    assert_eq!(w.scan(Who::Hub, "dispatch", "AWB1", "d1").await.0, StatusCode::OK);
+    assert_eq!(w.count("SELECT count(*) FROM hub_ops.store_parcel_outbox").await, 2);
+
+    w.broker.down.store(false, Ordering::SeqCst);
+    w.stores.publish_pending(std::time::Duration::ZERO).await.expect("sweep");
+    let versions: Vec<_> = w.broker.sent.lock().unwrap().iter().map(|(_, e)| e["data"]["version"].clone()).collect();
+    assert_eq!(versions, [json!(1), json!(2)]);
+    assert_eq!(w.count("SELECT count(*) FROM hub_ops.store_parcel_outbox").await, 0);
+    w.db.drop_db().await;
+}
+
+// ── the normal hub dispatch path ─────────────────────────────────────────────
+
+#[tokio::test]
+async fn a_parcel_that_belongs_to_a_store_is_not_dispatched_from_the_hub_as_usual() {
+    let Some(w) = world().await else { return };
+    let shipment = w.induct("AWB1").await;
+    let induction: Uuid = sqlx::query_scalar("SELECT id FROM hub_ops.parcel_inductions WHERE shipment_id = $1")
+        .bind(shipment).fetch_one(&w.db.pool).await.expect("induction");
+    w.assign("AWB1", "a1").await;
+    let (st, body) = w.post(Who::Hub, &format!("/v1/hubs/dispatch/{induction}"), json!({})).await;
+    assert_eq!((st, code(&body)), (StatusCode::CONFLICT, "parcel_with_store"), "{body}");
+
+    let held = StoreHold::held_shipments(w.stores.as_ref(), w.tenant, &[shipment, Uuid::new_v4()]).await.expect("held");
+    assert_eq!(held.into_iter().collect::<Vec<_>>(), [shipment]);
+
+    w.job_event("AWB1", "cancelled", 2, None).await;
+    let (st, body) = w.post(Who::Hub, &format!("/v1/hubs/dispatch/{induction}"), json!({})).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    w.db.drop_db().await;
+}
+
+// ── consumers ────────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn the_consumers_take_the_shared_envelope_and_are_safe_to_repeat() {
+    use crate::store_parcels::consumers;
+    use logisticos_events::{envelope::Event, retry::Permanent};
+
+    let Some(w) = world().await else { return };
+    let store = |tenant| {
+        let e = Event::new("carrier", "partner.store.updated", tenant, store_updated(&w, "Corner", "active", 1));
+        serde_json::to_value(e).expect("json")
+    };
+    consumers::store_updated(&w.stores, store(w.tenant)).await.expect("first");
+    consumers::store_updated(&w.stores, store(w.tenant)).await.expect("repeat");
+    assert_eq!(w.count("SELECT count(*) FROM hub_ops.store_projection").await, 1);
+
+    for bad in [store(Uuid::new_v4()), json!({"nonsense": true})] {
+        let err = consumers::store_updated(&w.stores, bad).await.expect_err("refused");
+        assert!(Permanent::is(&err), "{err}");
+    }
+    let err = consumers::job_changed(&w.stores, json!({})).await.expect_err("refused");
+    assert!(Permanent::is(&err), "{err}");
+    w.db.drop_db().await;
+}

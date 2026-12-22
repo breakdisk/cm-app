@@ -12,6 +12,17 @@ pub struct Config {
     pub pod: PodConfig,
     #[serde(default)]
     pub order_intake: OrderIntakeConfig,
+    #[serde(default)]
+    pub services: ServicesConfig,
+}
+
+/// `SERVICES__*` base URLs.
+#[derive(Debug, Deserialize, Clone, Default)]
+pub struct ServicesConfig {
+    /// Dispatch, which reserves a partner job before a store gets a parcel.
+    /// Unset means every assignment answers "hold this parcel".
+    #[serde(default)]
+    pub dispatch_url: String,
 }
 
 /// Downstream payments service config for billing clearance checks.

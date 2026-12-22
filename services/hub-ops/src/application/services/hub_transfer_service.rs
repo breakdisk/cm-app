@@ -17,6 +17,7 @@
 use std::sync::Arc;
 
 use chrono::Utc;
+use crate::store_parcels::StoreHold;
 use logisticos_errors::{AppError, AppResult};
 use logisticos_events::{
     envelope::Event,
@@ -87,6 +88,8 @@ pub struct HubTransferService {
     manifest_repo:  Arc<dyn HubTransferManifestRepository>,
     routing_repo:   Arc<dyn HubRoutingConfigRepository>,
     kafka:          Arc<KafkaProducer>,
+    /// Shipments a store holds are not routed for last mile again.
+    store_hold:     Option<Arc<dyn StoreHold>>,
 }
 
 impl HubTransferService {
@@ -112,7 +115,14 @@ impl HubTransferService {
             manifest_repo,
             routing_repo,
             kafka,
+            store_hold: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_store_hold(mut self, hold: Arc<dyn StoreHold>) -> Self {
+        self.store_hold = Some(hold);
+        self
     }
 
     // ── Scans ───────────────────────────────────────────────────────────────────
@@ -383,7 +393,19 @@ impl HubTransferService {
         let window_mins  = config.as_ref().map(|c| c.auto_fallback_window_mins).unwrap_or(0);
         let now = Utc::now().to_rfc3339();
 
+        let held = match &self.store_hold {
+            Some(hold) => hold
+                .held_shipments(tenant_id, shipment_ids)
+                .await
+                .map_err(AppError::Internal)?,
+            None => std::collections::HashSet::new(),
+        };
+
         for &shipment_id in shipment_ids {
+            if held.contains(&shipment_id) {
+                tracing::info!(shipment_id = %shipment_id, "held by a store, not routed");
+                continue;
+            }
             match routing_type {
                 RoutingType::Carrier => {
                     let event = Event::new(
