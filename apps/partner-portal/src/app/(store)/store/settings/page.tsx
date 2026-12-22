@@ -1,5 +1,5 @@
-import { Placeholder } from "@/components/store/Placeholder";
+import { SettingsScreen } from "@/components/store/SettingsScreen";
 
 export default function StoreSettingsPage() {
-  return <Placeholder section="settings" />;
+  return <SettingsScreen />;
 }

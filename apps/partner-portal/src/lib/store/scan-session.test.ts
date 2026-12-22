@@ -1,3 +1,4 @@
+import { describe, expect, it, jest } from "@jest/globals";
 import { createScanSession, type ScanEntry } from "./scan-session";
 
 function setup() {

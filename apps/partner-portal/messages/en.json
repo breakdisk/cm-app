@@ -34,14 +34,8 @@
       "offboarded": "Closed"
     },
     "notice": {
-      "suspended": "This store is suspended. Contact your administrator.",
-      "offboarded": "This store is closed. Contact your administrator."
-    },
-    "placeholder": {
-      "today": "Receiving and handing over parcels is not available here yet.",
-      "riders": "Assigning parcels to riders is not available here yet.",
-      "earnings": "Balances and settlements are not shown here yet.",
-      "settings": "Your store profile is not shown here yet. To change it, contact your administrator."
+      "suspended": "This store is suspended and cannot send out new batches. Parcels it holds can still be scanned. Contact your administrator.",
+      "offboarded": "This store is closed and cannot send out new batches. Parcels it holds can still be scanned. Contact your administrator."
     },
     "refusal": {
       "NOT_FOUND": "No parcel with this number is held for your store. Check the label and scan again.",
@@ -72,6 +66,198 @@
       "rate_limited": "Too many requests. Wait a moment, then try again.",
       "no_answer": "No answer from the server. It may not have been recorded. Retry: it will not be counted twice.",
       "unknown": "The parcel was not recorded. Try again, and contact your administrator if it keeps happening."
+    },
+    "common": {
+      "loading": "Loading…",
+      "loadFailed": "This could not be loaded.",
+      "retry": "Try again",
+      "refresh": "Refresh",
+      "previous": "Previous",
+      "next": "Next",
+      "pageOf": "Page {page} of {pages}"
+    },
+    "scan": {
+      "placeholder": "Tracking number",
+      "submit": "Enter",
+      "useCamera": "Use camera",
+      "stopCamera": "Stop camera",
+      "useKeyboard": "Type instead",
+      "cameraFailed": "The camera could not be started. Type the number or use a scanner.",
+      "preview": "Camera view"
+    },
+    "log": {
+      "title": "Scans this session",
+      "empty": "No scans yet.",
+      "sending": "Waiting for the server…",
+      "retry": "Retry",
+      "showAll": "Show all {count}",
+      "showLess": "Show fewer",
+      "state": {
+        "sending": "Sending",
+        "done": "Recorded",
+        "refused": "Not recorded",
+        "unconfirmed": "Not confirmed"
+      },
+      "action": {
+        "receive": "Scan in",
+        "release": "Hand over",
+        "report": "Report"
+      },
+      "done": {
+        "receive": "Received. Put it on the shelf.",
+        "release": "Handed to {rider}.",
+        "missing": "Reported missing.",
+        "damaged": "Reported damaged. Keep it aside for the hub."
+      }
+    },
+    "today": {
+      "title": "Today",
+      "scanIn": "Scan a parcel in",
+      "tabs": {
+        "receive": "Scan in",
+        "handover": "Hand over"
+      }
+    },
+    "lists": {
+      "empty": "No parcels here.",
+      "report": "Report",
+      "reportFor": "Report parcel {awb}",
+      "truncated": "Only the newest parcels of each state are listed.",
+      "onTheWay": {
+        "title": "On the way",
+        "hint": "Assigned to your store. Scan each one in when it arrives."
+      },
+      "shelf": {
+        "title": "On the shelf",
+        "hint": "Received and not yet assigned to a rider."
+      },
+      "assigned": {
+        "title": "Assigned",
+        "hint": "On the shelf, waiting for the rider to take them."
+      },
+      "out": {
+        "title": "Out with riders",
+        "hint": "Scanned out for delivery."
+      },
+      "failed": {
+        "title": "Not delivered: scan back in",
+        "hint": "When the rider brings it back, scan it in."
+      },
+      "toHub": {
+        "title": "To go back to the hub",
+        "hint": "Keep these aside until the hub collects them."
+      },
+      "cases": {
+        "title": "Reported",
+        "hint": "Missing or damaged. Give damaged parcels back to the hub."
+      },
+      "status": {
+        "assigned": "Still at the hub",
+        "in_transit": "Left the hub",
+        "missing": "Missing",
+        "damaged": "Damaged"
+      }
+    },
+    "report": {
+      "title": "Report a parcel",
+      "what": "What happened?",
+      "damaged": "Damaged",
+      "missing": "Missing",
+      "note": "Note (optional)",
+      "warning": "This cannot be undone from here.",
+      "cancel": "Cancel",
+      "confirm": "Send report"
+    },
+    "handover": {
+      "chooseRider": "Who is collecting?",
+      "noRiders": "No parcels are waiting for a rider.",
+      "unnamed": "Rider {number} (name not available)",
+      "parcels": "{count, plural, one {# parcel} other {# parcels}}",
+      "scanLabel": "Scan a parcel out to {name}",
+      "thisRider": "this rider",
+      "toScan": "Still to scan out ({count})",
+      "noneLeft": "Nothing left to scan out for this rider.",
+      "otherRider": "This parcel is assigned to {name}. Keep it for them."
+    },
+    "riders": {
+      "title": "Riders",
+      "chooseRider": "Choose a rider",
+      "noRiders": "No riders are linked to this store. Your administrator adds them.",
+      "state": {
+        "free": "Free",
+        "busy": "Busy",
+        "onRoute": "On a route"
+      },
+      "shelf": "Parcels on the shelf",
+      "shelfEmpty": "Nothing on the shelf to assign.",
+      "shelfTruncated": "Only the newest parcels are listed.",
+      "attempts": "Attempts so far: {done} of {max}",
+      "selected": "{count} of {max} chosen",
+      "pickRider": "Choose a free rider and parcels",
+      "assignTo": "Assign to {name}",
+      "assigning": "Assigning…",
+      "assigned": "{count, plural, one {# parcel} other {# parcels}} assigned to {name}.",
+      "blocked": "Your store cannot send out new batches now. Contact your administrator.",
+      "noAnswer": "No answer from the server. Check the lists below before trying again.",
+      "notDone": "That was not done. Try again, and contact your administrator if it keeps happening.",
+      "line": {
+        "assigned": "Assigned",
+        "off_shelf": "No longer on the shelf",
+        "not_sent": "Not assigned, still on the shelf"
+      },
+      "notScannedOut": "Assigned, not yet scanned out",
+      "noneAssigned": "No parcels are waiting for a rider.",
+      "takeBack": "Take back",
+      "takingBack": "Taking back…",
+      "takeBackFor": "Take back parcel {awb}",
+      "takenBack": "Parcel {awb} is back on the shelf."
+    },
+    "earnings": {
+      "title": "Earnings",
+      "balance": "Balance",
+      "noBalance": "No balance yet.",
+      "entries": "Entries",
+      "noEntries": "No entries.",
+      "settlements": "Settlements",
+      "noSettlements": "No settlements yet.",
+      "entryPages": "Entry pages",
+      "settlementPages": "Settlement pages",
+      "period": "{from} to {to}",
+      "entryCount": "{count, plural, one {# entry} other {# entries}}",
+      "bankReference": "Bank reference:",
+      "showEntries": "Show entries",
+      "hideEntries": "Hide entries",
+      "type": {
+        "delivery_fee": "Delivery fee",
+        "failed_attempt_fee": "Failed attempt fee",
+        "adjustment": "Adjustment",
+        "payout": "Payout"
+      },
+      "settlementStatus": {
+        "draft": "Being prepared",
+        "approved": "Approved",
+        "paid": "Paid",
+        "cancelled": "Cancelled"
+      }
+    },
+    "settings": {
+      "title": "Settings",
+      "readOnly": "Your company's administrator changes these.",
+      "status": "Status",
+      "reason": "Reason",
+      "profile": "Store profile",
+      "name": "Name",
+      "email": "Email",
+      "phone": "Phone",
+      "location": "Location",
+      "capacity": "Parcels per day",
+      "maxWeight": "Heaviest parcel",
+      "kilograms": "{value} kg",
+      "rate": "Current rate",
+      "deliveryFee": "Per delivered parcel",
+      "failedFee": "Per failed attempt",
+      "since": "In force since",
+      "noRate": "No rate is in force."
     }
   }
 }

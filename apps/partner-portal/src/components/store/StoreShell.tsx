@@ -10,6 +10,8 @@ import { StoreProvider, useStore } from "@/contexts/store-context";
 import { clearAuthCache } from "@/lib/auth/auth-fetch";
 import { storeSections, type StoreSectionKey } from "@/lib/auth/session";
 import { cn } from "@/lib/design-system/cn";
+import { ScanProvider } from "./scan-context";
+import { FOCUS } from "./ui";
 
 const ICONS: Record<StoreSectionKey, React.ElementType> = {
   today: PackageCheck,
@@ -17,8 +19,6 @@ const ICONS: Record<StoreSectionKey, React.ElementType> = {
   earnings: DollarSign,
   settings: Settings,
 };
-
-const FOCUS = "focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-green-signal";
 
 const STATUS_STYLE: Record<string, string> = {
   active:     "border-green-signal/40 text-green-signal",
@@ -104,7 +104,7 @@ function Frame({ permissions, children }: { permissions: string[]; children: Rea
           </button>
         </header>
 
-        <main id="store-main" tabIndex={-1} className="flex-1 p-4 pb-24 md:p-6">
+        <main id="store-main" tabIndex={-1} className="flex-1 p-4 pb-[calc(6rem+env(safe-area-inset-bottom))] md:p-6">
           {failed && (
             <div role="alert" className="mb-4 flex flex-wrap items-center gap-3 rounded-xl border border-red-signal/30 bg-red-surface px-4 py-3 text-sm text-white/80">
               <span className="min-w-0 flex-1">{t("loadFailed")}</span>
@@ -135,8 +135,10 @@ function Frame({ permissions, children }: { permissions: string[]; children: Rea
 
 export function StoreShell({ permissions, children }: { permissions: string[]; children: ReactNode }) {
   return (
-    <StoreProvider>
-      <Frame permissions={permissions}>{children}</Frame>
+    <StoreProvider permissions={permissions}>
+      <ScanProvider>
+        <Frame permissions={permissions}>{children}</Frame>
+      </ScanProvider>
     </StoreProvider>
   );
 }

@@ -1,5 +1,5 @@
-import { Placeholder } from "@/components/store/Placeholder";
+import { RidersScreen } from "@/components/store/RidersScreen";
 
 export default function StoreRidersPage() {
-  return <Placeholder section="riders" />;
+  return <RidersScreen />;
 }

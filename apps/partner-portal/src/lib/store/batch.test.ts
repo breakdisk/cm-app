@@ -1,3 +1,4 @@
+import { describe, expect, it } from "@jest/globals";
 import { batchOutcome, MAX_BATCH, toggleSelected } from "./batch";
 
 const ids = (n: number) => Array.from({ length: n }, (_, i) => `job-${i}`);

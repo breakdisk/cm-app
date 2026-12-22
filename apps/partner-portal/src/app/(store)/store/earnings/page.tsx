@@ -1,5 +1,5 @@
-import { Placeholder } from "@/components/store/Placeholder";
+import { EarningsScreen } from "@/components/store/EarningsScreen";
 
 export default function StoreEarningsPage() {
-  return <Placeholder section="earnings" />;
+  return <EarningsScreen />;
 }

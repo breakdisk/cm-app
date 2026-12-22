@@ -1,5 +1,5 @@
-import { Placeholder } from "@/components/store/Placeholder";
+import { TodayScreen } from "@/components/store/TodayScreen";
 
 export default function StoreTodayPage() {
-  return <Placeholder section="today" />;
+  return <TodayScreen />;
 }

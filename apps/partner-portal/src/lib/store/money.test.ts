@@ -1,3 +1,4 @@
+import { describe, expect, it } from "@jest/globals";
 import { formatMoney } from "./money";
 
 const plain = (s: string) => s.replace(/\u00a0/g, " ");

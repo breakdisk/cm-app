@@ -1,7 +1,7 @@
 "use client";
 /**
- * The signed-in store, fetched once for the store screens. The counterpart of
- * CarrierContext, which is for carriers only.
+ * The signed-in store, fetched once for the store screens, and what this
+ * session may do. The counterpart of CarrierContext, which is for carriers only.
  */
 import { createContext, useCallback, useContext, useEffect, useState, type ReactNode } from "react";
 import { storePartnersApi, type StoreProfile } from "@/lib/api/store-partners";
@@ -12,11 +12,13 @@ export interface StoreContextValue {
   loading: boolean;
   failed: boolean;
   reload: () => Promise<void>;
+  /** From the token: chooses what to show. The services enforce it. */
+  permissions: string[];
 }
 
 const StoreContext = createContext<StoreContextValue | null>(null);
 
-export function StoreProvider({ children }: { children: ReactNode }) {
+export function StoreProvider({ permissions, children }: { permissions: string[]; children: ReactNode }) {
   const [store,   setStore]   = useState<StoreProfile | null>(null);
   const [loading, setLoading] = useState(true);
   const [failed,  setFailed]  = useState(false);
@@ -36,7 +38,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   useEffect(() => { load(); }, [load]);
 
   return (
-    <StoreContext.Provider value={{ store, loading, failed, reload: load }}>{children}</StoreContext.Provider>
+    <StoreContext.Provider value={{ store, loading, failed, reload: load, permissions }}>{children}</StoreContext.Provider>
   );
 }
 
