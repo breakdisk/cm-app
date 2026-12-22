@@ -32,6 +32,10 @@ env:
   # SLA breach check interval in seconds.
   - name: SLA_CHECK_INTERVAL_SECS
     value: "60"
+  # Booking checks shipment ownership here; the built-in default (localhost)
+  # would refuse every booking.
+  - name: SERVICES__ORDER_INTAKE_URL
+    value: "http://order-intake:8004"
 
 resources:
   limits:

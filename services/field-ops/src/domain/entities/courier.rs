@@ -190,13 +190,6 @@ impl Courier {
         self.status = status;
         self.updated_at = Utc::now();
     }
-
-    pub fn record_position(&mut self, lat: f64, lng: f64) {
-        self.last_lat = Some(lat);
-        self.last_lng = Some(lng);
-        self.last_seen_at = Some(Utc::now());
-        self.updated_at = Utc::now();
-    }
 }
 
 #[cfg(test)]
@@ -338,15 +331,6 @@ mod tests {
         assert!(cleared.is_dispatchable(true));
         assert_eq!(unknown.compliance_status, None);
         assert_eq!(cleared.compliance_status.as_deref(), Some("compliant"));
-    }
-
-    #[test]
-    fn recording_a_position_updates_last_seen() {
-        let mut c = courier();
-        assert!(c.last_seen_at.is_none());
-        c.record_position(14.5995, 120.9842);
-        assert_eq!(c.last_lat, Some(14.5995));
-        assert!(c.last_seen_at.is_some());
     }
 
     /// The status strings are a database contract: the CHECK constraint in

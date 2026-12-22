@@ -11,7 +11,7 @@
 //! `CARRIERS_MANAGE_OWN`, so they cannot reach another carrier's rows here.
 
 use axum::{
-    extract::{Query, State},
+    extract::{Path, Query, State},
     http::StatusCode,
     response::{IntoResponse, Json},
 };
@@ -85,6 +85,39 @@ pub async fn admin_list_bookings(
     Ok::<_, AppError>((StatusCode::OK, Json(serde_json::json!({
         "bookings": bookings, "count": count, "total": total, "limit": limit, "offset": offset,
     }))))
+}
+
+/// POST /v1/marketplace/bookings/:booking_id/resolve-dispute
+///
+/// An operator settles a disputed booking as delivered or cancelled. Tenant
+/// comes from the token; a booking in another tenant answers like a missing one.
+pub async fn admin_resolve_dispute(
+    State(state): State<AppState>,
+    claims: AuthClaims,
+    Path(booking_id): Path<Uuid>,
+    Json(input): Json<crate::application::services::ResolveDisputeInput>,
+) -> impl IntoResponse {
+    claims.require_permission(permissions::CARRIERS_MANAGE)?;
+    let booking = state.marketplace_svc
+        .resolve_dispute(booking_id, claims.tenant_id, claims.user_id, input)
+        .await?;
+    Ok::<_, AppError>((StatusCode::OK, Json(serde_json::json!({ "booking": booking }))))
+}
+
+/// POST /v1/marketplace/bookings/:booking_id/release-hold
+///
+/// An operator releases a terminal (cancelled / rejected) booking's shipment
+/// back to normal dispatch. 409 unless its hold is still outstanding.
+pub async fn admin_release_hold(
+    State(state): State<AppState>,
+    claims: AuthClaims,
+    Path(booking_id): Path<Uuid>,
+) -> impl IntoResponse {
+    claims.require_permission(permissions::CARRIERS_MANAGE)?;
+    let booking = state.marketplace_svc
+        .release_hold_admin(booking_id, claims.tenant_id)
+        .await?;
+    Ok::<_, AppError>((StatusCode::OK, Json(serde_json::json!({ "booking": booking }))))
 }
 
 /// POST /v1/marketplace/admin/listings
@@ -335,6 +368,138 @@ mod tests {
             &[permissions::CARRIERS_READ, permissions::CARRIERS_MANAGE_OWN],
         );
         let (s, _) = call(f.app, get("/v1/marketplace/admin/listings")).await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+    }
+    // ── Dispute resolution ────────────────────────────────────────────────
+
+    fn disputed_in(tenant: Uuid) -> crate::domain::entities::MarketplaceBooking {
+        let mut b = booking_in(tenant, false);
+        b.status = crate::domain::entities::BookingStatus::Disputed;
+        b.disputed_at = Some(Utc::now());
+        b.dispute_reason = Some("empty box".into());
+        b
+    }
+
+    fn post_resolve(booking_id: Uuid) -> Request<Body> {
+        let body = serde_json::json!({ "outcome": "delivered", "resolution_notes": "checked the POD" });
+        Request::builder().method(Method::POST)
+            .uri(format!("/v1/marketplace/bookings/{booking_id}/resolve-dispute"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(serde_json::to_vec(&body).unwrap())).unwrap()
+    }
+
+    #[tokio::test]
+    async fn resolve_requires_carriers_manage() {
+        let tenant = Uuid::new_v4();
+        let f = fixture(tenant, &[permissions::CARRIERS_READ]);
+        let b = disputed_in(tenant);
+        f.market.bookings.lock().unwrap().push(b.clone());
+
+        let (s, _) = call(f.app, post_resolve(b.id)).await;
+
+        assert_eq!(s, StatusCode::FORBIDDEN);
+        let stored = f.market.bookings.lock().unwrap()[0].clone();
+        assert_eq!(stored.status, crate::domain::entities::BookingStatus::Disputed);
+    }
+
+    #[tokio::test]
+    async fn a_partner_with_manage_own_cannot_resolve_a_dispute() {
+        let tenant = Uuid::new_v4();
+        let f = fixture(tenant, &[permissions::CARRIERS_READ, permissions::CARRIERS_MANAGE_OWN]);
+        let b = disputed_in(tenant);
+        f.market.bookings.lock().unwrap().push(b.clone());
+        let (s, _) = call(f.app, post_resolve(b.id)).await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn resolve_for_another_tenant_is_not_found() {
+        let f = fixture(Uuid::new_v4(), &[permissions::CARRIERS_MANAGE]);
+        let foreign = disputed_in(Uuid::new_v4());
+        f.market.bookings.lock().unwrap().push(foreign.clone());
+
+        let (s_foreign, b_foreign) = call(f.app.clone(), post_resolve(foreign.id)).await;
+        let (s_missing, b_missing) = call(f.app, post_resolve(Uuid::new_v4())).await;
+
+        assert_eq!((s_foreign, s_missing), (StatusCode::NOT_FOUND, StatusCode::NOT_FOUND));
+        assert_eq!(b_foreign["error"]["code"], b_missing["error"]["code"]);
+        let stored = f.market.bookings.lock().unwrap()[0].clone();
+        assert_eq!(stored.status, crate::domain::entities::BookingStatus::Disputed);
+    }
+
+    #[tokio::test]
+    async fn an_admin_resolves_a_disputed_booking_over_http() {
+        let tenant = Uuid::new_v4();
+        let f = fixture(tenant, &[permissions::CARRIERS_MANAGE]);
+        let b = disputed_in(tenant);
+        f.market.bookings.lock().unwrap().push(b.clone());
+
+        let (s, body) = call(f.app, post_resolve(b.id)).await;
+
+        assert_eq!(s, StatusCode::OK, "{body}");
+        assert_eq!(body["booking"]["status"], "delivered");
+        assert_eq!(body["booking"]["dispute_outcome"], "delivered");
+        let stored = f.market.bookings.lock().unwrap()[0].clone();
+        assert_eq!(stored.status, crate::domain::entities::BookingStatus::Delivered);
+        assert!(stored.dispute_resolved_by.is_some());
+    }
+
+    fn post_release(booking_id: Uuid) -> Request<Body> {
+        Request::builder().method(Method::POST)
+            .uri(format!("/v1/marketplace/bookings/{booking_id}/release-hold"))
+            .body(Body::empty()).unwrap()
+    }
+
+    fn held_cancelled_in(tenant: Uuid) -> crate::domain::entities::MarketplaceBooking {
+        let mut b = booking_in(tenant, false);
+        b.status = crate::domain::entities::BookingStatus::Cancelled;
+        b.hold_placed_at = Some(Utc::now());
+        b
+    }
+
+    #[tokio::test]
+    async fn release_hold_requires_carriers_manage() {
+        let tenant = Uuid::new_v4();
+        let f = fixture(tenant, &[permissions::CARRIERS_READ, permissions::CARRIERS_MANAGE_OWN]);
+        let b = held_cancelled_in(tenant);
+        f.market.bookings.lock().unwrap().push(b.clone());
+        let (s, _) = call(f.app, post_release(b.id)).await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn release_hold_for_another_tenant_is_not_found() {
+        let f = fixture(Uuid::new_v4(), &[permissions::CARRIERS_MANAGE]);
+        let foreign = held_cancelled_in(Uuid::new_v4());
+        f.market.bookings.lock().unwrap().push(foreign.clone());
+        let (s1, b1) = call(f.app.clone(), post_release(foreign.id)).await;
+        let (s2, b2) = call(f.app, post_release(Uuid::new_v4())).await;
+        assert_eq!((s1, s2), (StatusCode::NOT_FOUND, StatusCode::NOT_FOUND));
+        assert_eq!(b1["error"]["code"], b2["error"]["code"]);
+    }
+
+    #[tokio::test]
+    async fn release_hold_on_an_accepted_booking_is_a_conflict() {
+        let tenant = Uuid::new_v4();
+        let f = fixture(tenant, &[permissions::CARRIERS_MANAGE]);
+        let mut b = held_cancelled_in(tenant);
+        b.status = crate::domain::entities::BookingStatus::Accepted;
+        f.market.bookings.lock().unwrap().push(b.clone());
+        let (s, _) = call(f.app, post_release(b.id)).await;
+        assert_eq!(s, StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn dispute_requires_marketplace_book() {
+        let tenant = Uuid::new_v4();
+        let f = fixture(tenant, &[permissions::CARRIERS_MANAGE]);
+        let b = booking_in(tenant, false);
+        f.market.bookings.lock().unwrap().push(b.clone());
+        let req = Request::builder().method(Method::POST)
+            .uri(format!("/v1/marketplace/bookings/{}/dispute", b.id))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"reason":"x"}"#)).unwrap();
+        let (s, _) = call(f.app, req).await;
         assert_eq!(s, StatusCode::FORBIDDEN);
     }
 }

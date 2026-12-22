@@ -11,14 +11,14 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use logisticos_auth::middleware::AuthClaims;
-use logisticos_auth::rbac::permissions;
+use logisticos_auth::rbac::{permissions, shipments_tenant_wide};
 use logisticos_errors::AppError;
 
 use crate::application::authz::{
     authorize_carrier_read, authorize_carrier_target, CarrierAuthority,
 };
 use crate::application::services::{
-    CreateBookingCommand, CreateListingCommand, OnboardCarrierCommand, PlacedBooking,
+    parse_accept_body, DeliverBookingInput, CreateBookingCommand, CreateListingCommand, OnboardCarrierCommand, PlacedBooking,
     RecordPickupInput, UpdateCarrierCommand, UpdateListingPatch,
 };
 use crate::domain::entities::{Carrier, SlaRecord};
@@ -150,9 +150,14 @@ pub fn router() -> Router<AppState> {
         .route("/v1/marketplace/bookings",                     get(list_bookings).post(create_booking))
         .route("/v1/marketplace/my-bookings",                  get(list_my_bookings))
         .route("/v1/marketplace/bookings/:booking_id/cancel",  post(cancel_booking))
+        .route("/v1/marketplace/bookings/:booking_id/dispute", post(dispute_booking))
+        .route("/v1/marketplace/bookings/:booking_id/resolve-dispute", post(admin_marketplace::admin_resolve_dispute))
+        .route("/v1/marketplace/bookings/:booking_id/release-hold", post(admin_marketplace::admin_release_hold))
         .route("/v1/marketplace/bookings/:booking_id/accept",  post(accept_booking))
+        .route("/v1/marketplace/bookings/:booking_id/driver",  post(change_booking_driver))
         .route("/v1/marketplace/bookings/:booking_id/reject",  post(reject_booking))
         .route("/v1/marketplace/bookings/:booking_id/pickup",  post(record_pickup))
+        .route("/v1/marketplace/bookings/:booking_id/deliver", post(deliver_booking))
         // Internal — called by dispatch when allocating a carrier to a shipment.
         // JWT-protected like the rest of router(); body tenant_id must match it.
         .route("/v1/internal/sla-records",                     post(create_sla_record))
@@ -667,7 +672,17 @@ async fn create_booking(
     // booking under a colleague's name.
     let PlacedBooking { booking, checkout_url } = state
         .marketplace_svc
-        .create_booking(claims.tenant_id, claims.user_id, cmd)
+        .create_booking(
+            claims.tenant_id,
+            claims.user_id,
+            // The rule order-intake applies to by-id shipment actions.
+            shipments_tenant_wide(
+                claims.has_permission(permissions::SHIPMENT_CREATE),
+                claims.has_permission(permissions::SHIPMENT_UPDATE),
+            ),
+            Some(claims.email.clone()),
+            cmd,
+        )
         .await?;
 
     Ok::<_, AppError>((
@@ -694,6 +709,23 @@ async fn cancel_booking(
     let booking = state
         .marketplace_svc
         .cancel_booking_by_merchant(booking_id, claims.tenant_id, claims.user_id)
+        .await?;
+    Ok::<_, AppError>((StatusCode::OK, Json(serde_json::json!({ "booking": booking }))))
+}
+
+/// POST /v1/marketplace/bookings/:booking_id/dispute
+/// The merchant who placed a booking disputes it (in transit, or inside the
+/// post-delivery window). Not the booker -> 404, like a missing booking.
+async fn dispute_booking(
+    State(state): State<AppState>,
+    claims: AuthClaims,
+    Path(booking_id): Path<Uuid>,
+    Json(input): Json<crate::application::services::DisputeBookingInput>,
+) -> impl IntoResponse {
+    claims.require_permission(permissions::MARKETPLACE_BOOK)?;
+    let booking = state
+        .marketplace_svc
+        .dispute_booking(booking_id, claims.tenant_id, claims.user_id, input)
         .await?;
     Ok::<_, AppError>((StatusCode::OK, Json(serde_json::json!({ "booking": booking }))))
 }
@@ -745,12 +777,40 @@ async fn accept_booking(
     State(state): State<AppState>,
     claims: AuthClaims,
     Path(booking_id): Path<Uuid>,
+    body: axum::body::Bytes,
 ) -> impl IntoResponse {
     use logisticos_types::TenantId;
     claims.require_permission(permissions::CARRIERS_READ)?;
     let tenant_id = TenantId::from_uuid(claims.tenant_id);
     let carrier   = state.carrier_svc.get_by_email(&tenant_id, &claims.email).await?;
-    let booking   = state.marketplace_svc.accept_booking(booking_id, carrier.id.inner()).await?;
+    // An empty body means "outside driver": the carrier completes it by hand.
+    // A malformed or misspelled body is refused, never read as "no driver":
+    // this call takes the merchant's money.
+    let input = parse_accept_body(&body)?;
+    let booking   = state.marketplace_svc.accept_booking(booking_id, carrier.id.inner(), input).await?;
+    Ok::<_, AppError>((StatusCode::OK, Json(booking)))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChangeDriverBody {
+    /// `null` / absent switches the booking to an outside driver.
+    #[serde(default)]
+    driver_id: Option<Uuid>,
+}
+
+/// POST /v1/marketplace/bookings/:booking_id/driver
+async fn change_booking_driver(
+    State(state): State<AppState>,
+    claims: AuthClaims,
+    Path(booking_id): Path<Uuid>,
+    Json(body): Json<ChangeDriverBody>,
+) -> impl IntoResponse {
+    use logisticos_types::TenantId;
+    claims.require_permission(permissions::CARRIERS_READ)?;
+    let tenant_id = TenantId::from_uuid(claims.tenant_id);
+    let carrier   = state.carrier_svc.get_by_email(&tenant_id, &claims.email).await?;
+    let booking   = state.marketplace_svc.change_driver(booking_id, carrier.id.inner(), body.driver_id).await?;
     Ok::<_, AppError>((StatusCode::OK, Json(booking)))
 }
 
@@ -765,6 +825,8 @@ async fn reject_booking(
     let tenant_id = TenantId::from_uuid(claims.tenant_id);
     let carrier   = state.carrier_svc.get_by_email(&tenant_id, &claims.email).await?;
     let booking   = state.marketplace_svc.reject_booking(booking_id, carrier.id.inner()).await?;
+    // A rejected booking is not this carrier's job: same masking as the list.
+    let booking   = crate::application::services::MarketplaceService::apply_pii_mask(booking);
     Ok::<_, AppError>((StatusCode::OK, Json(booking)))
 }
 
@@ -780,6 +842,21 @@ async fn record_pickup(
     let tenant_id = TenantId::from_uuid(claims.tenant_id);
     let carrier   = state.carrier_svc.get_by_email(&tenant_id, &claims.email).await?;
     let booking   = state.marketplace_svc.record_pickup(booking_id, carrier.id.inner(), body).await?;
+    Ok::<_, AppError>((StatusCode::OK, Json(booking)))
+}
+
+/// POST /v1/marketplace/bookings/:booking_id/deliver
+async fn deliver_booking(
+    State(state): State<AppState>,
+    claims: AuthClaims,
+    Path(booking_id): Path<Uuid>,
+    Json(body): Json<DeliverBookingInput>,
+) -> impl IntoResponse {
+    use logisticos_types::TenantId;
+    claims.require_permission(permissions::CARRIERS_READ)?;
+    let tenant_id = TenantId::from_uuid(claims.tenant_id);
+    let carrier   = state.carrier_svc.get_by_email(&tenant_id, &claims.email).await?;
+    let booking   = state.marketplace_svc.deliver_by_portal(booking_id, carrier.id.inner(), body).await?;
     Ok::<_, AppError>((StatusCode::OK, Json(booking)))
 }
 
@@ -868,5 +945,203 @@ mod sla_route_tests {
         assert!(ensure_body_tenant(a, a, carrier).is_ok());
         let err = ensure_body_tenant(b, a, carrier).expect_err("another tenant's id is refused");
         assert!(matches!(err, AppError::NotFound { resource: "Carrier", .. }), "got {err:?}");
+    }
+}
+
+#[cfg(test)]
+mod booking_route_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    use axum::{
+        body::Body,
+        http::{header, Method, Request},
+        middleware::Next,
+    };
+    use chrono::Duration;
+    use logisticos_auth::claims::Claims;
+    use tower::ServiceExt;
+
+    use crate::application::services::{MarketplaceService, ShipmentOwner};
+    use crate::domain::entities::{SizeClass, VehicleListing};
+    use crate::infrastructure::adapters::AdapterRegistry;
+    use crate::test_support::{
+        app_state, noop_kafka, Carriers, DirectoryAnswer, FakeDirectory, FakeDispatch, Market,
+    };
+
+    /// What a merchant holds, and what an operator holds on top of it.
+    const MERCHANT: &[&str] = &[permissions::MARKETPLACE_BOOK, permissions::SHIPMENT_CREATE];
+    const OPERATOR: &[&str] =
+        &[permissions::MARKETPLACE_BOOK, permissions::SHIPMENT_CREATE, permissions::SHIPMENT_UPDATE];
+
+    fn owned(tenant_id: Uuid, merchant_id: Uuid) -> DirectoryAnswer {
+        DirectoryAnswer::Owned(ShipmentOwner { tenant_id, merchant_id, awb: "CM-REAL".into() })
+    }
+
+    struct Route {
+        app:      Router,
+        market:   Arc<Market>,
+        carriers: Arc<Carriers>,
+        dispatch: Arc<FakeDispatch>,
+        listing:  Uuid,
+    }
+
+    /// The real router, with the caller's claims injected the way
+    /// `require_auth` would.
+    fn route(tenant: Uuid, user: Uuid, perms: &[&str], answer: DirectoryAnswer) -> Route {
+        let market = Arc::new(Market::default());
+        let now = chrono::Utc::now();
+        let listing = VehicleListing::new(
+            tenant, Uuid::new_v4(), "ABC-123".into(), SizeClass::Van, 1000.0, None, 5000, 200, None,
+            "Metro".into(), now - Duration::hours(1), now + Duration::hours(8), 15,
+        );
+        let listing_id = listing.id;
+        market.listings.lock().unwrap().push(listing);
+        let dispatch = Arc::new(FakeDispatch::default());
+        let carriers = Arc::new(Carriers::default());
+        let mut state = app_state(
+            carriers.clone(), market.clone(), AdapterRegistry::new(), "test-secret", None,
+        );
+        state.marketplace_svc = Arc::new(
+            MarketplaceService::new(market.clone(), noop_kafka())
+                .with_dispatch(dispatch.clone())
+                .with_shipments(FakeDirectory::answering(answer)),
+        );
+        let claims = Claims::new(
+            user, tenant, "t".into(), "enterprise".into(), "m@t.test".into(),
+            vec![], perms.iter().map(|p| p.to_string()).collect(), 300,
+        );
+        let app = router()
+            .layer(axum::middleware::from_fn(move |mut req: Request<Body>, next: Next| {
+                let claims = claims.clone();
+                async move {
+                    req.extensions_mut().insert(claims);
+                    next.run(req).await
+                }
+            }))
+            .with_state(state);
+        Route { app, market, carriers, dispatch, listing: listing_id }
+    }
+
+    async fn book(r: &Route, shipment: Uuid) -> (StatusCode, serde_json::Value) {
+        // `shipments_tenant_wide` in the body is noise the handler must ignore.
+        let body = serde_json::json!({
+            "listing_id": r.listing, "shipment_id": shipment, "awb": "CM-FORGED",
+            "cargo_weight_kg": 10.0, "pickup_at": chrono::Utc::now(),
+            "consumer_name": "Maria Reyes", "consumer_phone": "+639171234567",
+            "shipments_tenant_wide": true,
+        });
+        let req = Request::builder().method(Method::POST).uri("/v1/marketplace/bookings")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string())).unwrap();
+        answer_to(r, req).await
+    }
+
+    async fn send(r: &Route, method: Method, uri: &str) -> (StatusCode, serde_json::Value) {
+        answer_to(r, Request::builder().method(method).uri(uri).body(Body::empty()).unwrap()).await
+    }
+
+    async fn answer_to(r: &Route, req: Request<Body>) -> (StatusCode, serde_json::Value) {
+        let resp = r.app.clone().oneshot(req).await.unwrap();
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null))
+    }
+
+    #[tokio::test]
+    async fn the_three_refusals_are_the_same_404() {
+        let (tenant, user, shipment) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let mut seen = Vec::new();
+        for answer in [
+            DirectoryAnswer::Missing,
+            owned(Uuid::new_v4(), user),
+            owned(tenant, Uuid::new_v4()),
+        ] {
+            let r = route(tenant, user, MERCHANT, answer);
+            let (s, b) = book(&r, shipment).await;
+            assert_eq!(s, StatusCode::NOT_FOUND, "{b}");
+            assert!(r.dispatch.holds.lock().unwrap().is_empty());
+            assert!(r.market.bookings.lock().unwrap().is_empty());
+            seen.push(b);
+        }
+        assert_eq!(seen[0], seen[1]);
+        assert_eq!(seen[0], seen[2]);
+    }
+
+    #[tokio::test]
+    async fn tenant_wide_authority_comes_from_the_token() {
+        let (tenant, user) = (Uuid::new_v4(), Uuid::new_v4());
+        let someone_elses = owned(tenant, Uuid::new_v4());
+
+        let merchant = route(tenant, user, MERCHANT, someone_elses.clone());
+        assert_eq!(book(&merchant, Uuid::new_v4()).await.0, StatusCode::NOT_FOUND);
+
+        let operator = route(tenant, user, OPERATOR, someone_elses);
+        let (s, b) = book(&operator, Uuid::new_v4()).await;
+        assert_eq!(s, StatusCode::CREATED, "{b}");
+        assert_eq!(operator.dispatch.holds.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_body_without_an_awb_is_still_accepted() {
+        let (tenant, user) = (Uuid::new_v4(), Uuid::new_v4());
+        let r = route(tenant, user, MERCHANT, owned(tenant, user));
+        let body = serde_json::json!({
+            "listing_id": r.listing, "shipment_id": Uuid::new_v4(),
+            "cargo_weight_kg": 10.0, "pickup_at": chrono::Utc::now(),
+        });
+        let req = Request::builder().method(Method::POST).uri("/v1/marketplace/bookings")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string())).unwrap();
+        let (s, b) = answer_to(&r, req).await;
+        assert_eq!(s, StatusCode::CREATED, "{b}");
+        assert_eq!(b["booking"]["awb"], "CM-REAL");
+    }
+
+    #[tokio::test]
+    async fn a_directory_outage_is_a_503_and_holds_nothing() {
+        let r = route(Uuid::new_v4(), Uuid::new_v4(), OPERATOR, DirectoryAnswer::Down);
+        assert_eq!(book(&r, Uuid::new_v4()).await.0, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(r.dispatch.holds.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn booking_responses_never_carry_the_merchants_email_and_a_reject_is_masked() {
+        let (tenant, user, shipment) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let mine = owned(tenant, user);
+        let perms: Vec<&str> = MERCHANT.iter().copied().chain([permissions::CARRIERS_READ]).collect();
+        let r = route(tenant, user, &perms, mine);
+        let mut carrier = Carrier::new(
+            logisticos_types::TenantId::from_uuid(tenant), "Acme".into(), "ACME".into(), "m@t.test".into(),
+            crate::domain::entities::SlaCommitment {
+                on_time_target_pct: 90.0, max_delivery_days: 2, penalty_per_breach: 100,
+            },
+        );
+        carrier.id = crate::domain::entities::CarrierId::from_uuid(
+            r.market.listings.lock().unwrap()[0].carrier_id,
+        );
+        r.carriers.0.lock().unwrap().push(carrier);
+
+        let (s, created) = book(&r, shipment).await;
+        assert_eq!(s, StatusCode::CREATED, "{created}");
+        let id = created["booking"]["id"].as_str().expect("id").to_string();
+        assert_eq!(
+            r.market.bookings.lock().unwrap()[0].booked_by_email.as_deref(),
+            Some("m@t.test"),
+            "still kept for event refs",
+        );
+
+        let (s, listed) = send(&r, Method::GET, "/v1/marketplace/bookings").await;
+        assert_eq!(s, StatusCode::OK, "{listed}");
+        let (s, rejected) = send(&r, Method::POST, &format!("/v1/marketplace/bookings/{id}/reject")).await;
+        assert_eq!(s, StatusCode::OK, "{rejected}");
+
+        assert_eq!(created["booking"]["awb"], "CM-REAL");
+        for body in [&created, &listed, &rejected] {
+            let text = body.to_string();
+            assert!(!text.contains("booked_by_email") && !text.contains("m@t.test"), "{text}");
+        }
+        assert_eq!(rejected["consumer_name"], "M. R.");
+        assert!(rejected["consumer_phone"].is_null(), "{rejected}");
     }
 }

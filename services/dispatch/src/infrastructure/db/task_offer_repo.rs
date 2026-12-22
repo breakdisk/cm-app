@@ -164,14 +164,19 @@ impl PgTaskOfferRepository {
         // unclaimed expiry the sweeper resets it to 'pending' for 1:1 fallback;
         // on a winning claim it stays 'dispatched'.
         if park_queue {
-            sqlx::query(
+            let parked = sqlx::query(
                 "UPDATE dispatch.dispatch_queue
                  SET status = 'dispatched', dispatched_at = NOW()
-                 WHERE shipment_id = $1 AND status = 'pending'",
+                 WHERE shipment_id = $1 AND tenant_id = $2 AND status = 'pending'",
             )
             .bind(offer.shipment_id)
+            .bind(offer.tenant_id)
             .execute(&mut *tx)
             .await?;
+            // Taken since the caller read it: dropping `tx` rolls the offer back.
+            if parked.rows_affected() == 0 {
+                anyhow::bail!("shipment {} is no longer pending — offer not created", offer.shipment_id);
+            }
         }
 
         tx.commit().await?;
@@ -283,14 +288,24 @@ impl PgTaskOfferRepository {
             return Err(e.into());
         }
 
-        sqlx::query(
+        // A broadcast parks the row as 'dispatched' while the offer is live, so
+        // 'pending' or 'dispatched' is expected here. 'held' (a marketplace
+        // booking took the shipment) or 'cancelled' means the grab must fail.
+        // A booked row also reads 'dispatched' once the carrier's driver is
+        // assigned, so the booking id is checked too.
+        let queued = sqlx::query(
             "UPDATE dispatch.dispatch_queue
              SET status = 'dispatched', dispatched_at = NOW()
-             WHERE shipment_id = $1",
+             WHERE shipment_id = $1 AND status IN ('pending', 'dispatched')
+               AND marketplace_booking_id IS NULL",
         )
         .bind(shipment_id)
         .execute(&mut *tx)
         .await?;
+        if queued.rows_affected() == 0 {
+            tx.rollback().await?;
+            return Ok(ClaimOutcome::Expired);
+        }
 
         tx.commit().await?;
 

@@ -201,8 +201,172 @@ fn get_mapping(event_type: &str) -> Option<EventNotificationMapping> {
             priority: NotificationPriority::High,
             channels: &["push"],
         }),
+        // Truck-marketplace bookings (email only). Fanned out per recipient in
+        // `notify_for_event`; see `marketplace_recipients`.
+        topics::MARKETPLACE_BOOKING_REQUESTED => Some(EventNotificationMapping {
+            template_id: "marketplace_booking_requested",
+            priority:    NotificationPriority::Normal,
+            channels:    &["email"],
+        }),
+        topics::MARKETPLACE_BOOKING_ACCEPTED => Some(EventNotificationMapping {
+            template_id: "marketplace_booking_accepted",
+            priority:    NotificationPriority::Normal,
+            channels:    &["email"],
+        }),
+        topics::MARKETPLACE_BOOKING_REJECTED => Some(EventNotificationMapping {
+            template_id: "marketplace_booking_rejected",
+            priority:    NotificationPriority::Normal,
+            channels:    &["email"],
+        }),
+        topics::MARKETPLACE_PICKUP_RECORDED => Some(EventNotificationMapping {
+            template_id: "marketplace_pickup_recorded",
+            priority:    NotificationPriority::Normal,
+            channels:    &["email"],
+        }),
+        topics::MARKETPLACE_BOOKING_DELIVERED => Some(EventNotificationMapping {
+            template_id: "marketplace_booking_delivered",
+            priority:    NotificationPriority::Normal,
+            channels:    &["email"],
+        }),
+        topics::MARKETPLACE_BOOKING_CANCELLED => Some(EventNotificationMapping {
+            template_id: "marketplace_booking_cancelled",
+            priority:    NotificationPriority::High,
+            channels:    &["email"],
+        }),
+        topics::MARKETPLACE_BOOKING_DISPUTED => Some(EventNotificationMapping {
+            template_id: "marketplace_booking_disputed",
+            priority:    NotificationPriority::High,
+            channels:    &["email"],
+        }),
+        topics::MARKETPLACE_BOOKING_DISPUTE_RESOLVED => Some(EventNotificationMapping {
+            template_id: "marketplace_dispute_resolved",
+            priority:    NotificationPriority::High,
+            channels:    &["email"],
+        }),
         _ => None,
     }
+}
+
+fn is_marketplace_event(event_type: &str) -> bool {
+    matches!(
+        event_type,
+        topics::MARKETPLACE_BOOKING_REQUESTED
+            | topics::MARKETPLACE_BOOKING_ACCEPTED
+            | topics::MARKETPLACE_BOOKING_REJECTED
+            | topics::MARKETPLACE_PICKUP_RECORDED
+            | topics::MARKETPLACE_BOOKING_DELIVERED
+            | topics::MARKETPLACE_BOOKING_CANCELLED
+            | topics::MARKETPLACE_BOOKING_DISPUTED
+            | topics::MARKETPLACE_BOOKING_DISPUTE_RESOLVED
+    )
+}
+
+fn str_field<'a>(data: &'a serde_json::Value, key: &str) -> Option<&'a str> {
+    data[key].as_str().map(str::trim).filter(|v| !v.is_empty())
+}
+
+/// Who a marketplace event is emailed to. Empty means "send nothing": the
+/// recipient is missing, or the event is one nobody needs telling about.
+/// Addresses are trimmed, deduplicated and never empty.
+fn marketplace_recipients(event_type: &str, data: &serde_json::Value) -> Vec<String> {
+    let merchant = str_field(data, "merchant_email");
+    let carrier  = str_field(data, "carrier_email");
+    let picked: Vec<Option<&str>> = match event_type {
+        topics::MARKETPLACE_BOOKING_REQUESTED | topics::MARKETPLACE_BOOKING_DISPUTED => vec![carrier],
+        topics::MARKETPLACE_BOOKING_ACCEPTED
+        | topics::MARKETPLACE_BOOKING_REJECTED
+        | topics::MARKETPLACE_PICKUP_RECORDED => vec![merchant],
+        // A resolved dispute is announced by the dispute_resolved email, and a
+        // resolved booking cannot be disputed again, so the "dispute within 48
+        // hours" invitation would be false.
+        topics::MARKETPLACE_BOOKING_DELIVERED => {
+            if data["via_dispute_resolution"].as_bool().unwrap_or(false) { vec![] } else { vec![merchant] }
+        }
+        // "merchant": they did it themselves. "hold_refused": the merchant got a
+        // 409 at booking time and the carrier never saw the request.
+        topics::MARKETPLACE_BOOKING_CANCELLED => match data["reason"].as_str() {
+            Some("merchant") | Some("hold_refused") => vec![],
+            _ => vec![merchant],
+        },
+        topics::MARKETPLACE_BOOKING_DISPUTE_RESOLVED => vec![merchant, carrier],
+        _ => vec![],
+    };
+    let mut out: Vec<String> = Vec::new();
+    for addr in picked.into_iter().flatten() {
+        if !out.iter().any(|a| a.eq_ignore_ascii_case(addr)) {
+            out.push(addr.to_owned());
+        }
+    }
+    out
+}
+
+/// Template variables for a marketplace event, or `None` when the payload lacks
+/// something the email's wording needs (the caller skips it with a warning).
+fn marketplace_vars(event_type: &str, data: &serde_json::Value) -> Option<serde_json::Value> {
+    let booking_id = str_field(data, "booking_id")?;
+    let awb = str_field(data, "awb")?;
+    let pickup = str_field(data, "pickup_label")?;
+    let dropoff = str_field(data, "dropoff_label")?;
+    let mut vars = serde_json::json!({
+        "booking_id": booking_id,
+        "awb": awb,
+        "pickup_label": pickup,
+        "dropoff_label": dropoff,
+    });
+    let extra = |vars: &mut serde_json::Value, k: &str, v: &str| { vars[k] = serde_json::Value::from(v); };
+    match event_type {
+        topics::MARKETPLACE_BOOKING_CANCELLED => {
+            let why = match str_field(data, "reason")? {
+                "expired" => "the carrier did not answer in time, so the request expired",
+                "payment_failed" => "the payment for the booking could not be completed",
+                _ => return None,
+            };
+            extra(&mut vars, "reason_text", why);
+        }
+        topics::MARKETPLACE_BOOKING_DISPUTED => {
+            extra(&mut vars, "reason", str_field(data, "reason")?);
+        }
+        topics::MARKETPLACE_BOOKING_DISPUTE_RESOLVED => {
+            let outcome = match str_field(data, "outcome")? {
+                "delivered" => "The delivery was upheld and the booking stays completed.",
+                "cancelled" => "The booking was cancelled.",
+                _ => return None,
+            };
+            extra(&mut vars, "outcome_text", outcome);
+            extra(&mut vars, "resolution_notes", str_field(data, "resolution_notes")?);
+            let refund = data["refund_due"].as_bool()?;
+            extra(&mut vars, "refund_text", if refund { "A refund is due to the merchant." } else { "No refund is due." });
+        }
+        _ => {}
+    }
+    // The email body is sent as HTML and the renderer does a plain, multi-pass
+    // string replace, so every value is escaped here — including `{`/`}` so a
+    // value can never form a `{{placeholder}}`.
+    if let Some(obj) = vars.as_object_mut() {
+        for v in obj.values_mut() {
+            if let Some(t) = v.as_str() {
+                *v = serde_json::Value::from(escape_for_email(t));
+            }
+        }
+    }
+    Some(vars)
+}
+
+fn escape_for_email(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            '{' => out.push_str("&#123;"),
+            '}' => out.push_str("&#125;"),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// Fan-out handler for container milestone events. A container covers many
@@ -284,6 +448,27 @@ pub async fn notify_for_event(
         return;
     };
 
+    // Marketplace bookings: one email per recipient. Validate once, then
+    // re-enter with `_recipient` set so each send goes through the common path.
+    if is_marketplace_event(event_type) && data.get("_recipient").is_none() {
+        let recipients = marketplace_recipients(event_type, data);
+        if recipients.is_empty() {
+            info!(event_type, "marketplace event has no recipient to email — skipping");
+            return;
+        }
+        if marketplace_vars(event_type, data).is_none() {
+            warn!(event_type, "marketplace event missing a field its email needs — skipping");
+            return;
+        }
+        for recipient in recipients {
+            let mut data_one = data.clone();
+            data_one["_recipient"] = serde_json::Value::from(recipient);
+            let synthetic = serde_json::json!({ "tenant_id": tenant_id.to_string(), "data": data_one });
+            Box::pin(notify_for_event(event_type, &synthetic, db, notification_service)).await;
+        }
+        return;
+    }
+
     // Invoice events branch on recipient_type ("merchant" | "customer").
     // All other events address the delivery customer directly.
     let is_invoice_event      = event_type == topics::INVOICE_GENERATED;
@@ -339,6 +524,17 @@ pub async fn notify_for_event(
         // Filed under the vendor: `customer_id` is the notification's audit key
         // for whoever it addressed, as it is for a merchant's invoice.
         (alert.vendor_id, alert.phone.clone(), String::new(), alert.vars())
+    } else if is_marketplace_event(event_type) {
+        let (Some(vars), Some(to), Some(booking_id)) = (
+            marketplace_vars(event_type, data),
+            str_field(data, "_recipient"),
+            str_field(data, "booking_id").and_then(|s| s.parse::<uuid::Uuid>().ok()),
+        ) else {
+            warn!(event_type, "marketplace event missing booking_id, recipient or a template field — skipping");
+            return;
+        };
+        // The booking is the notification's audit key.
+        (booking_id, String::new(), to.to_owned(), vars)
     } else if is_home_notice {
         let Some(account_id) = data["account_id"].as_str().and_then(|s| s.parse::<uuid::Uuid>().ok()) else {
             warn!(event_type, "HOME_NOTICE missing account_id — skipping notification");
@@ -800,6 +996,83 @@ pub async fn notify_for_event(
                  If you have questions, please contact our partner support team.\n\
                  You can submit a new request from the CargoMarket Partner Portal.\n\n\
                  — CargoMarket Finance".to_owned(),
+            ),
+            // Truck-marketplace bookings.
+            "marketplace_booking_requested" => (
+                Some(format!("New truck booking {} needs your answer", vars["awb"].as_str().unwrap_or(""))),
+                "A merchant has requested your truck.\n\n\
+                 Booking: {{awb}}\n\
+                 Pickup:  {{pickup_label}}\n\
+                 Drop-off: {{dropoff_label}}\n\n\
+                 Open the Partner Portal to accept it with one of your drivers, or decline it. \
+                 Requests that go unanswered expire.\n\n\
+                 — CargoMarket".to_owned(),
+            ),
+            "marketplace_booking_accepted" => (
+                Some(format!("Your truck booking {} was accepted", vars["awb"].as_str().unwrap_or(""))),
+                "Good news — the carrier accepted your truck booking.\n\n\
+                 Booking: {{awb}}\n\
+                 Pickup:  {{pickup_label}}\n\
+                 Drop-off: {{dropoff_label}}\n\n\
+                 A driver has been assigned and will collect your cargo.\n\n\
+                 — CargoMarket".to_owned(),
+            ),
+            "marketplace_booking_rejected" => (
+                Some(format!("Your truck booking {} was declined", vars["awb"].as_str().unwrap_or(""))),
+                "The carrier declined your truck booking.\n\n\
+                 Booking: {{awb}}\n\
+                 Pickup:  {{pickup_label}}\n\
+                 Drop-off: {{dropoff_label}}\n\n\
+                 Any amount held for it is released. You can book another truck from the \
+                 Merchant Portal.\n\n\
+                 — CargoMarket".to_owned(),
+            ),
+            "marketplace_pickup_recorded" => (
+                Some(format!("Cargo for {} has been collected", vars["awb"].as_str().unwrap_or(""))),
+                "Your cargo has been collected and is on its way.\n\n\
+                 Booking: {{awb}}\n\
+                 Pickup:  {{pickup_label}}\n\
+                 Drop-off: {{dropoff_label}}\n\n\
+                 — CargoMarket".to_owned(),
+            ),
+            "marketplace_booking_delivered" => (
+                Some(format!("Truck booking {} delivered", vars["awb"].as_str().unwrap_or(""))),
+                "Your truck booking has been delivered.\n\n\
+                 Booking: {{awb}}\n\
+                 Pickup:  {{pickup_label}}\n\
+                 Drop-off: {{dropoff_label}}\n\n\
+                 If something is wrong, you can raise a dispute within 48 hours of delivery \
+                 from the Merchant Portal.\n\n\
+                 — CargoMarket".to_owned(),
+            ),
+            "marketplace_booking_cancelled" => (
+                Some(format!("Truck booking {} was cancelled", vars["awb"].as_str().unwrap_or(""))),
+                "Your truck booking was cancelled because {{reason_text}}.\n\n\
+                 Booking: {{awb}}\n\
+                 Pickup:  {{pickup_label}}\n\
+                 Drop-off: {{dropoff_label}}\n\n\
+                 — CargoMarket".to_owned(),
+            ),
+            "marketplace_booking_disputed" => (
+                Some(format!("Dispute raised on truck booking {}", vars["awb"].as_str().unwrap_or(""))),
+                "The merchant has disputed this delivery.\n\n\
+                 Booking: {{awb}}\n\
+                 Pickup:  {{pickup_label}}\n\
+                 Drop-off: {{dropoff_label}}\n\n\
+                 Reason given: {{reason}}\n\n\
+                 Our team will review it and write to you with the outcome.\n\n\
+                 — CargoMarket".to_owned(),
+            ),
+            "marketplace_dispute_resolved" => (
+                Some(format!("Dispute on truck booking {} resolved", vars["awb"].as_str().unwrap_or(""))),
+                "The dispute on this truck booking has been resolved.\n\n\
+                 Booking: {{awb}}\n\
+                 Pickup:  {{pickup_label}}\n\
+                 Drop-off: {{dropoff_label}}\n\n\
+                 Outcome: {{outcome_text}}\n\
+                 {{refund_text}}\n\n\
+                 Notes from our team: {{resolution_notes}}\n\n\
+                 — CargoMarket".to_owned(),
             ),
             "campaign_message" => (
                 data.get("subject").and_then(|v| v.as_str()).map(|s| s.to_owned()),
@@ -1392,5 +1665,159 @@ mod home_notice_tests {
         assert_eq!(home_notice_template("waitlist_offered"), Some("home_waitlist_offered"));
         assert_eq!(home_notice_template("addendum_pending"), Some("home_addendum_pending"));
         assert_eq!(home_notice_template("something_new"), None);
+    }
+}
+
+#[cfg(test)]
+mod marketplace_tests {
+    use super::*;
+    use serde_json::json;
+
+    const ALL: [&str; 8] = [
+        topics::MARKETPLACE_BOOKING_REQUESTED,
+        topics::MARKETPLACE_BOOKING_ACCEPTED,
+        topics::MARKETPLACE_BOOKING_REJECTED,
+        topics::MARKETPLACE_PICKUP_RECORDED,
+        topics::MARKETPLACE_BOOKING_DELIVERED,
+        topics::MARKETPLACE_BOOKING_CANCELLED,
+        topics::MARKETPLACE_BOOKING_DISPUTED,
+        topics::MARKETPLACE_BOOKING_DISPUTE_RESOLVED,
+    ];
+
+    fn base() -> serde_json::Value {
+        json!({
+            "booking_id": "11111111-1111-1111-1111-111111111111",
+            "awb": "CM-PH1-T0000001X",
+            "pickup_label": "Cebu",
+            "dropoff_label": "Manila",
+            "merchant_email": "m@example.com",
+            "carrier_email": "c@example.com",
+            "reason": "expired",
+            "outcome": "delivered",
+            "refund_due": false,
+            "resolution_notes": "Checked the POD",
+        })
+    }
+
+    #[test]
+    fn each_marketplace_event_maps_to_an_email_template() {
+        let expected = [
+            "marketplace_booking_requested", "marketplace_booking_accepted",
+            "marketplace_booking_rejected", "marketplace_pickup_recorded",
+            "marketplace_booking_delivered", "marketplace_booking_cancelled",
+            "marketplace_booking_disputed", "marketplace_dispute_resolved",
+        ];
+        for (topic, tpl) in ALL.iter().zip(expected) {
+            let m = get_mapping(topic).unwrap_or_else(|| panic!("no mapping for {topic}"));
+            assert_eq!(m.template_id, tpl);
+            assert_eq!(m.channels, &["email"]);
+        }
+    }
+
+    #[test]
+    fn a_marketplace_event_without_the_recipient_email_is_skipped() {
+        let mut d = base();
+        d.as_object_mut().unwrap().remove("merchant_email");
+        assert!(marketplace_recipients(topics::MARKETPLACE_BOOKING_ACCEPTED, &d).is_empty());
+        assert_eq!(
+            marketplace_recipients(topics::MARKETPLACE_BOOKING_DISPUTE_RESOLVED, &d),
+            vec!["c@example.com".to_owned()]
+        );
+        let full = base();
+        assert_eq!(
+            marketplace_recipients(topics::MARKETPLACE_BOOKING_DISPUTE_RESOLVED, &full),
+            vec!["m@example.com".to_owned(), "c@example.com".to_owned()]
+        );
+        assert_eq!(
+            marketplace_recipients(topics::MARKETPLACE_BOOKING_REQUESTED, &full),
+            vec!["c@example.com".to_owned()]
+        );
+        let mut by_merchant = base();
+        by_merchant["reason"] = json!("merchant");
+        assert!(marketplace_recipients(topics::MARKETPLACE_BOOKING_CANCELLED, &by_merchant).is_empty());
+        let mut blank = base();
+        blank["merchant_email"] = json!("  ");
+        assert!(marketplace_recipients(topics::MARKETPLACE_BOOKING_ACCEPTED, &blank).is_empty());
+    }
+
+    #[test]
+    fn same_address_for_both_parties_is_sent_once() {
+        let mut d = base();
+        d["carrier_email"] = json!("M@example.com");
+        assert_eq!(marketplace_recipients(topics::MARKETPLACE_BOOKING_DISPUTE_RESOLVED, &d).len(), 1);
+    }
+
+    #[test]
+    fn hold_refused_cancellation_sends_nothing() {
+        let mut d = base();
+        d["reason"] = json!("hold_refused");
+        assert!(marketplace_recipients(topics::MARKETPLACE_BOOKING_CANCELLED, &d).is_empty());
+    }
+
+    #[test]
+    fn a_delivery_via_dispute_resolution_sends_nothing() {
+        let mut d = base();
+        d["via_dispute_resolution"] = json!(true);
+        assert!(marketplace_recipients(topics::MARKETPLACE_BOOKING_DELIVERED, &d).is_empty());
+        d["via_dispute_resolution"] = json!(false);
+        assert_eq!(marketplace_recipients(topics::MARKETPLACE_BOOKING_DELIVERED, &d).len(), 1);
+        d.as_object_mut().unwrap().remove("via_dispute_resolution");
+        assert_eq!(marketplace_recipients(topics::MARKETPLACE_BOOKING_DELIVERED, &d).len(), 1);
+    }
+
+    #[test]
+    fn a_payload_missing_a_template_field_yields_no_vars() {
+        for topic in ALL {
+            assert!(marketplace_vars(topic, &base()).is_some(), "{topic}");
+            for key in ["awb", "pickup_label", "dropoff_label", "booking_id"] {
+                let mut d = base();
+                d.as_object_mut().unwrap().remove(key);
+                assert!(marketplace_vars(topic, &d).is_none(), "{topic} without {key}");
+            }
+        }
+        let mut d = base();
+        d.as_object_mut().unwrap().remove("resolution_notes");
+        assert!(marketplace_vars(topics::MARKETPLACE_BOOKING_DISPUTE_RESOLVED, &d).is_none());
+        let mut d = base();
+        d.as_object_mut().unwrap().remove("reason");
+        assert!(marketplace_vars(topics::MARKETPLACE_BOOKING_DISPUTED, &d).is_none());
+        assert!(marketplace_vars(topics::MARKETPLACE_BOOKING_CANCELLED, &d).is_none());
+    }
+
+    #[test]
+    fn marketplace_vars_escape_user_text() {
+        let evil = r#"<a href="x">click</a> & {{awb}}"#;
+        let mut d = base();
+        d["reason"] = json!(evil);
+        d["resolution_notes"] = json!(evil);
+        d["pickup_label"] = json!(evil);
+        d["dropoff_label"] = json!(evil);
+        d["awb"] = json!(evil);
+        for topic in [topics::MARKETPLACE_BOOKING_DISPUTED, topics::MARKETPLACE_BOOKING_DISPUTE_RESOLVED] {
+            let vars = marketplace_vars(topic, &d).unwrap();
+            for (k, v) in vars.as_object().unwrap() {
+                let v = v.as_str().unwrap();
+                assert!(!v.contains('<') && !v.contains('>') && !v.contains('"')
+                        && !v.contains('{') && !v.contains('}'), "{topic} {k}: {v}");
+            }
+        }
+        let vars = marketplace_vars(topics::MARKETPLACE_BOOKING_DISPUTED, &d).unwrap();
+        assert!(vars["reason"].as_str().unwrap().contains("&amp;"));
+    }
+
+    #[test]
+    fn a_rendered_disputed_body_has_no_raw_markup() {
+        use crate::domain::entities::template::{NotificationChannel, NotificationTemplate};
+        let mut d = base();
+        d["reason"] = json!(r#"<a href="http://evil">click</a> {{awb}}"#);
+        let vars = marketplace_vars(topics::MARKETPLACE_BOOKING_DISPUTED, &d).unwrap();
+        let t = NotificationTemplate {
+            id: uuid::Uuid::new_v4(), tenant_id: None, template_id: "t".into(),
+            channel: NotificationChannel::Email, language: "en".into(), subject: None,
+            body: "Booking {{awb}}\nReason given: {{reason}}".into(),
+            variables: vars.as_object().unwrap().keys().cloned().collect(), is_active: true,
+        };
+        let out = t.render(&vars).unwrap();
+        assert!(!out.contains("<a") && !out.contains("{{"), "{out}");
     }
 }

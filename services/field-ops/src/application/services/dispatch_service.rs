@@ -407,10 +407,15 @@ impl DispatchService {
     /// Skipped couriers are returned rather than silently omitted: a payout run
     /// that quietly pays fewer people than expected is indistinguishable from
     /// one that worked.
-    pub async fn run_payout(&self, period: &str, batch: &str) -> anyhow::Result<PayoutRun> {
+    pub async fn run_payout(
+        &self,
+        tenant_id: Uuid,
+        period: &str,
+        batch: &str,
+    ) -> anyhow::Result<PayoutRun> {
         let mut run = PayoutRun { period: period.to_string(), batch: batch.to_string(), ..Default::default() };
 
-        for mut ledger in self.ledgers.find_all_open(period).await? {
+        for mut ledger in self.ledgers.find_all_open(tenant_id, period).await? {
             // The same call the ops preview makes. Two copies of this rule is
             // how a screen ends up promising a payout the run then refuses.
             let amount = match payout_disposition(ledger.balance_cents, ledger.cash_held_cents()) {
@@ -565,12 +570,9 @@ impl DispatchService {
     ) -> anyhow::Result<Vec<(CourierLedger, PayoutDisposition)>> {
         Ok(self
             .ledgers
-            .find_all_open(period)
+            .find_all_open(tenant_id, period)
             .await?
             .into_iter()
-            // `find_all_open` spans tenants — it is what the payout worker runs
-            // on. An ops screen must never show one tenant another's ledgers.
-            .filter(|l| l.tenant_id == tenant_id)
             .map(|l| {
                 let d = payout_disposition(l.balance_cents, l.cash_held_cents());
                 (l, d)
@@ -1102,11 +1104,24 @@ impl DispatchService {
     pub async fn record_position(
         &self,
         tenant_id: Uuid,
+        user_id: Uuid,
         courier_id: Uuid,
         lat: f64,
         lng: f64,
         device_timestamp: Option<chrono::DateTime<chrono::Utc>>,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<bool> {
+        // A position steers dispatch and customer tracking, so only its own
+        // courier may write it. `false` covers "not a courier" and "not you"
+        // alike, so the answer does not reveal which ids exist.
+        let Some(courier) = self
+            .couriers
+            .find_by_user(tenant_id, user_id)
+            .await?
+            .filter(|c| c.id == courier_id)
+        else {
+            return Ok(false);
+        };
+
         // The breadcrumb is the authoritative write; it must land first, and a
         // failure here fails the call. What follows is a cache refresh.
         let fix = CourierLocation::new(tenant_id, courier_id, lat, lng, device_timestamp);
@@ -1117,11 +1132,8 @@ impl DispatchService {
         // because only the GiST index there can serve ST_DWithin. These columns
         // exist so a courier list renders without touching the time-series
         // table, and nothing dispatch-critical may depend on them.
-        if let Some(mut c) = self.couriers.find_by_id(tenant_id, courier_id).await? {
-            c.record_position(lat, lng);
-            self.couriers.save(&c).await?;
-        }
-        Ok(())
+        self.couriers.record_position(tenant_id, courier.id, lat, lng).await?;
+        Ok(true)
     }
 
     /// `position_for_assignment`, gated on who is asking.
@@ -1271,6 +1283,8 @@ mod claim_authorization {
 
     #[async_trait::async_trait]
     impl CourierRepository for Couriers {
+        async fn record_position(&self, _: Uuid, _: Uuid, _: f64, _: f64)
+            -> anyhow::Result<()> { Ok(()) }
 
         /// No compliance state in this fake. `false` is the honest answer —
         /// "no row matched" — and matches what the real repository returns for
@@ -1345,7 +1359,7 @@ mod claim_authorization {
         async fn find_open(&self, _: Uuid, _: Uuid, _: &str)
             -> anyhow::Result<Option<CourierLedger>> { Ok(None) }
         async fn save(&self, _: &CourierLedger) -> anyhow::Result<()> { Ok(()) }
-        async fn find_all_open(&self, _: &str) -> anyhow::Result<Vec<CourierLedger>> { Ok(vec![]) }
+        async fn find_all_open(&self, _: Uuid, _: &str) -> anyhow::Result<Vec<CourierLedger>> { Ok(vec![]) }
         async fn entry_exists_for_job(&self, _: Uuid, _: Uuid, _: Uuid) -> anyhow::Result<bool> { Ok(false) }
         async fn entry_exists_for_job_kind(&self, _: Uuid, _: Uuid, _: crate::domain::entities::CourierEntryKind, _: Uuid)
             -> anyhow::Result<bool> { Ok(false) }
@@ -1439,6 +1453,7 @@ mod payout_rules {
     use std::sync::Mutex;
 
     const PERIOD: &str = "2026-W32";
+    const TENANT: Uuid = Uuid::from_u128(1);
 
     struct Ledgers(Mutex<Vec<CourierLedger>>);
 
@@ -1453,8 +1468,8 @@ mod payout_rules {
             if let Some(slot) = v.iter_mut().find(|x| x.id == l.id) { *slot = l.clone(); }
             Ok(())
         }
-        async fn find_all_open(&self, _: &str) -> anyhow::Result<Vec<CourierLedger>> {
-            Ok(self.0.lock().unwrap().clone())
+        async fn find_all_open(&self, tenant: Uuid, _: &str) -> anyhow::Result<Vec<CourierLedger>> {
+            Ok(self.0.lock().unwrap().iter().filter(|l| l.tenant_id == tenant).cloned().collect())
         }
         async fn entry_exists_for_job(&self, _: Uuid, _: Uuid, _: Uuid) -> anyhow::Result<bool> { Ok(false) }
         async fn entry_exists_for_job_kind(&self, _: Uuid, _: Uuid, _: crate::domain::entities::CourierEntryKind, _: Uuid)
@@ -1464,6 +1479,8 @@ mod payout_rules {
     struct NoCouriers;
     #[async_trait::async_trait]
     impl CourierRepository for NoCouriers {
+        async fn record_position(&self, _: Uuid, _: Uuid, _: f64, _: f64)
+            -> anyhow::Result<()> { Ok(()) }
 
         /// No compliance state in this fake. `false` is the honest answer —
         /// "no row matched" — and matches what the real repository returns for
@@ -1517,7 +1534,7 @@ mod payout_rules {
     }
 
     fn ledger_owed(amount: i64) -> CourierLedger {
-        let mut l = CourierLedger::open(Uuid::new_v4(), Uuid::new_v4(), PERIOD.into());
+        let mut l = CourierLedger::open(TENANT, Uuid::new_v4(), PERIOD.into());
         l.credit_trip(amount, 1, Uuid::new_v4());
         l
     }
@@ -1525,7 +1542,7 @@ mod payout_rules {
     #[tokio::test]
     async fn a_courier_who_is_owed_money_gets_paid_and_lands_at_zero() {
         let ledgers = Arc::new(Ledgers(Mutex::new(vec![ledger_owed(3_500)])));
-        let run = svc(ledgers.clone()).run_payout(PERIOD, "b1").await.unwrap();
+        let run = svc(ledgers.clone()).run_payout(TENANT, PERIOD, "b1").await.unwrap();
 
         assert_eq!(run.paid.len(), 1);
         assert_eq!(run.paid_cents, 3_500);
@@ -1544,7 +1561,7 @@ mod payout_rules {
         assert_eq!(l.balance_cents, 2_000, "precondition: in credit overall");
 
         let ledgers = Arc::new(Ledgers(Mutex::new(vec![l])));
-        let run = svc(ledgers.clone()).run_payout(PERIOD, "b1").await.unwrap();
+        let run = svc(ledgers.clone()).run_payout(TENANT, PERIOD, "b1").await.unwrap();
 
         assert!(run.paid.is_empty(), "must not pay while our cash is out");
         assert_eq!(run.skipped_holding_cash, vec![(ledgers.0.lock().unwrap()[0].courier_id, 3_000)]);
@@ -1562,7 +1579,7 @@ mod payout_rules {
         assert!(l.balance_cents < 0);
 
         let ledgers = Arc::new(Ledgers(Mutex::new(vec![l])));
-        let run = svc(ledgers).run_payout(PERIOD, "b1").await.unwrap();
+        let run = svc(ledgers).run_payout(TENANT, PERIOD, "b1").await.unwrap();
 
         assert!(run.paid.is_empty());
         assert_eq!(run.skipped_nothing_owed.len(), 1);
@@ -1575,8 +1592,8 @@ mod payout_rules {
         let ledgers = Arc::new(Ledgers(Mutex::new(vec![ledger_owed(3_500)])));
         let s = svc(ledgers.clone());
 
-        let first  = s.run_payout(PERIOD, "b1").await.unwrap();
-        let second = s.run_payout(PERIOD, "b2").await.unwrap();
+        let first  = s.run_payout(TENANT, PERIOD, "b1").await.unwrap();
+        let second = s.run_payout(TENANT, PERIOD, "b2").await.unwrap();
 
         assert_eq!(first.paid_cents, 3_500);
         assert_eq!(second.paid_cents, 0, "a repeated run must not pay again");
@@ -1591,10 +1608,10 @@ mod payout_rules {
         let ledgers = Arc::new(Ledgers(Mutex::new(vec![l])));
         let s = svc(ledgers.clone());
 
-        assert!(s.run_payout(PERIOD, "b1").await.unwrap().paid.is_empty());
+        assert!(s.run_payout(TENANT, PERIOD, "b1").await.unwrap().paid.is_empty());
 
         ledgers.0.lock().unwrap()[0].record_cod_remitted(3_000, None);
-        let after = s.run_payout(PERIOD, "b2").await.unwrap();
+        let after = s.run_payout(TENANT, PERIOD, "b2").await.unwrap();
 
         assert_eq!(after.paid_cents, 5_000, "the full earning, once we have our cash back");
     }
@@ -1635,6 +1652,8 @@ mod position_lookup {
     struct TwoCouriers { by_user: Vec<(Uuid, Courier)> }
     #[async_trait::async_trait]
     impl CourierRepository for TwoCouriers {
+        async fn record_position(&self, _: Uuid, _: Uuid, _: f64, _: f64)
+            -> anyhow::Result<()> { Ok(()) }
 
         /// No compliance state in this fake. `false` is the honest answer —
         /// "no row matched" — and matches what the real repository returns for
@@ -1740,6 +1759,8 @@ mod position_lookup {
     struct NoCouriers;
     #[async_trait::async_trait]
     impl CourierRepository for NoCouriers {
+        async fn record_position(&self, _: Uuid, _: Uuid, _: f64, _: f64)
+            -> anyhow::Result<()> { Ok(()) }
 
         /// No compliance state in this fake. `false` is the honest answer —
         /// "no row matched" — and matches what the real repository returns for
@@ -1762,7 +1783,7 @@ mod position_lookup {
         async fn find_open(&self, _: Uuid, _: Uuid, _: &str)
             -> anyhow::Result<Option<CourierLedger>> { Ok(None) }
         async fn save(&self, _: &CourierLedger) -> anyhow::Result<()> { Ok(()) }
-        async fn find_all_open(&self, _: &str) -> anyhow::Result<Vec<CourierLedger>> { Ok(vec![]) }
+        async fn find_all_open(&self, _: Uuid, _: &str) -> anyhow::Result<Vec<CourierLedger>> { Ok(vec![]) }
         async fn entry_exists_for_job(&self, _: Uuid, _: Uuid, _: Uuid) -> anyhow::Result<bool> { Ok(false) }
         async fn entry_exists_for_job_kind(&self, _: Uuid, _: Uuid, _: crate::domain::entities::CourierEntryKind, _: Uuid)
             -> anyhow::Result<bool> { Ok(false) }
@@ -1893,6 +1914,8 @@ mod milestone_authorization {
 
     #[async_trait::async_trait]
     impl CourierRepository for Couriers {
+        async fn record_position(&self, _: Uuid, _: Uuid, _: f64, _: f64)
+            -> anyhow::Result<()> { Ok(()) }
 
         /// No compliance state in this fake. `false` is the honest answer —
         /// "no row matched" — and matches what the real repository returns for
@@ -1963,7 +1986,7 @@ mod milestone_authorization {
             self.saved.lock().unwrap().push(ledger.clone());
             Ok(())
         }
-        async fn find_all_open(&self, _: &str) -> anyhow::Result<Vec<CourierLedger>> { Ok(vec![]) }
+        async fn find_all_open(&self, _: Uuid, _: &str) -> anyhow::Result<Vec<CourierLedger>> { Ok(vec![]) }
         async fn entry_exists_for_job(&self, _: Uuid, _: Uuid, _: Uuid) -> anyhow::Result<bool> {
             Ok(false)
         }
@@ -2561,6 +2584,8 @@ mod credit_idempotency {
 
     #[async_trait::async_trait]
     impl CourierRepository for Couriers {
+        async fn record_position(&self, _: Uuid, _: Uuid, _: f64, _: f64)
+            -> anyhow::Result<()> { Ok(()) }
 
         /// No compliance state in this fake. `false` is the honest answer —
         /// "no row matched" — and matches what the real repository returns for
@@ -2655,7 +2680,7 @@ mod credit_idempotency {
             }
             Ok(())
         }
-        async fn find_all_open(&self, _: &str) -> anyhow::Result<Vec<CourierLedger>> { Ok(vec![]) }
+        async fn find_all_open(&self, _: Uuid, _: &str) -> anyhow::Result<Vec<CourierLedger>> { Ok(vec![]) }
         async fn entry_exists_for_job(&self, tenant_id: Uuid, courier_id: Uuid, external_ref: Uuid)
             -> anyhow::Result<bool> {
             Ok(self.all_entries.lock().unwrap().iter()
@@ -2741,6 +2766,8 @@ mod registration_compliance {
 
     #[async_trait::async_trait]
     impl CourierRepository for Couriers {
+        async fn record_position(&self, _: Uuid, _: Uuid, _: f64, _: f64)
+            -> anyhow::Result<()> { Ok(()) }
         async fn find_by_id(&self, _: Uuid, id: Uuid) -> anyhow::Result<Option<Courier>> {
             Ok(self.0.lock().unwrap().iter().find(|c| c.id == id).cloned())
         }
@@ -2825,7 +2852,7 @@ mod registration_compliance {
         async fn find_open(&self, _: Uuid, _: Uuid, _: &str)
             -> anyhow::Result<Option<CourierLedger>> { Ok(None) }
         async fn save(&self, _: &CourierLedger) -> anyhow::Result<()> { Ok(()) }
-        async fn find_all_open(&self, _: &str) -> anyhow::Result<Vec<CourierLedger>> { Ok(vec![]) }
+        async fn find_all_open(&self, _: Uuid, _: &str) -> anyhow::Result<Vec<CourierLedger>> { Ok(vec![]) }
         async fn entry_exists_for_job(&self, _: Uuid, _: Uuid, _: Uuid) -> anyhow::Result<bool> {
             Ok(false)
         }
@@ -2958,6 +2985,8 @@ mod availability {
 
     #[async_trait::async_trait]
     impl CourierRepository for Couriers {
+        async fn record_position(&self, _: Uuid, _: Uuid, _: f64, _: f64)
+            -> anyhow::Result<()> { Ok(()) }
 
         /// No compliance state in this fake. `false` is the honest answer —
         /// "no row matched" — and matches what the real repository returns for
@@ -3029,7 +3058,7 @@ mod availability {
         async fn find_open(&self, _: Uuid, _: Uuid, _: &str)
             -> anyhow::Result<Option<CourierLedger>> { Ok(None) }
         async fn save(&self, _: &CourierLedger) -> anyhow::Result<()> { Ok(()) }
-        async fn find_all_open(&self, _: &str) -> anyhow::Result<Vec<CourierLedger>> { Ok(vec![]) }
+        async fn find_all_open(&self, _: Uuid, _: &str) -> anyhow::Result<Vec<CourierLedger>> { Ok(vec![]) }
         async fn entry_exists_for_job(&self, _: Uuid, _: Uuid, _: Uuid) -> anyhow::Result<bool> { Ok(false) }
         async fn entry_exists_for_job_kind(&self, _: Uuid, _: Uuid, _: crate::domain::entities::CourierEntryKind, _: Uuid)
             -> anyhow::Result<bool> { Ok(false) }
@@ -3275,6 +3304,8 @@ mod losing_offers {
 
     #[async_trait::async_trait]
     impl CourierRepository for Couriers {
+        async fn record_position(&self, _: Uuid, _: Uuid, _: f64, _: f64)
+            -> anyhow::Result<()> { Ok(()) }
 
         /// No compliance state in this fake. `false` is the honest answer —
         /// "no row matched" — and matches what the real repository returns for
@@ -3368,7 +3399,7 @@ mod losing_offers {
         async fn find_open(&self, _: Uuid, _: Uuid, _: &str)
             -> anyhow::Result<Option<CourierLedger>> { Ok(None) }
         async fn save(&self, _: &CourierLedger) -> anyhow::Result<()> { Ok(()) }
-        async fn find_all_open(&self, _: &str) -> anyhow::Result<Vec<CourierLedger>> { Ok(vec![]) }
+        async fn find_all_open(&self, _: Uuid, _: &str) -> anyhow::Result<Vec<CourierLedger>> { Ok(vec![]) }
         async fn entry_exists_for_job(&self, _: Uuid, _: Uuid, _: Uuid) -> anyhow::Result<bool> { Ok(false) }
         async fn entry_exists_for_job_kind(&self, _: Uuid, _: Uuid, _: crate::domain::entities::CourierEntryKind, _: Uuid)
             -> anyhow::Result<bool> { Ok(false) }
@@ -3572,6 +3603,8 @@ mod courier_admin {
 
     #[async_trait::async_trait]
     impl CourierRepository for Couriers {
+        async fn record_position(&self, _: Uuid, _: Uuid, _: f64, _: f64)
+            -> anyhow::Result<()> { Ok(()) }
 
         /// No compliance state in this fake. `false` is the honest answer —
         /// "no row matched" — and matches what the real repository returns for
@@ -3633,7 +3666,7 @@ mod courier_admin {
         async fn find_open(&self, _: Uuid, _: Uuid, _: &str)
             -> anyhow::Result<Option<CourierLedger>> { Ok(None) }
         async fn save(&self, _: &CourierLedger) -> anyhow::Result<()> { Ok(()) }
-        async fn find_all_open(&self, _: &str) -> anyhow::Result<Vec<CourierLedger>> { Ok(vec![]) }
+        async fn find_all_open(&self, _: Uuid, _: &str) -> anyhow::Result<Vec<CourierLedger>> { Ok(vec![]) }
         async fn entry_exists_for_job(&self, _: Uuid, _: Uuid, _: Uuid) -> anyhow::Result<bool> { Ok(false) }
         async fn entry_exists_for_job_kind(&self, _: Uuid, _: Uuid, _: crate::domain::entities::CourierEntryKind, _: Uuid)
             -> anyhow::Result<bool> { Ok(false) }

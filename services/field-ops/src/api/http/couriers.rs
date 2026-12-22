@@ -224,6 +224,9 @@ async fn offer(
     claims: AuthClaims,
     Json(req): Json<OfferRequest>,
 ) -> Result<Json<OfferResponse>, StatusCode> {
+    if !claims.has_permission(OFFER_JOBS) {
+        return Err(StatusCode::FORBIDDEN);
+    }
     if req.attempt_fee_cents < 0 {
         return Err(StatusCode::BAD_REQUEST);
     }
@@ -247,6 +250,10 @@ async fn offer(
 /// Permission a product service needs to withdraw offers. Couriers never hold
 /// it: a courier able to withdraw a job could empty other couriers' inboxes.
 pub const WITHDRAW_OFFERS: &str = "field-ops:withdraw-offers";
+
+/// Permission a product service needs to offer a job. The offer declares what
+/// the courier is paid and collects, so no user role carries it.
+pub const OFFER_JOBS: &str = "field-ops:offer-jobs";
 
 #[derive(Debug, Deserialize)]
 pub struct WithdrawRequest {
@@ -688,25 +695,26 @@ struct CourierProfile {
     status:     String,
 }
 
-/// `POST /v1/field-ops/admin/payouts/run` — pay everyone who is owed.
+/// `POST /v1/field-ops/admin/payouts/run` — pay everyone in the caller's
+/// tenant who is owed.
 ///
-/// An operator action, not a courier one. It reports who was skipped and why,
+/// An operator action, not a courier one, so it needs `payments:reconcile`.
+/// It reports who was skipped and why,
 /// because a run that quietly pays fewer people than expected looks exactly
 /// like one that worked.
-///
-/// NOTE: gated only by `require_auth` today, so any authenticated user in the
-/// tenant can trigger it. Per-role authorization is the platform's open RBAC
-/// question (ADR-0004's "Support Agent can't call assign_driver"); this route
-/// should be in the first batch that gets it.
 async fn run_payout(
     State(st): State<Arc<AppState>>,
-    _claims: AuthClaims,
+    claims: AuthClaims,
     Json(req): Json<PayoutRunRequest>,
 ) -> Result<Json<PayoutRunResponse>, StatusCode> {
+    if !claims.has_permission(logisticos_auth::rbac::permissions::PAYMENTS_RECONCILE) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+
     let period = req.period.unwrap_or_else(crate::application::services::current_period);
     let batch  = req.batch.unwrap_or_else(|| format!("payout-{period}"));
 
-    let run = st.dispatch.run_payout(&period, &batch).await.map_err(|e| {
+    let run = st.dispatch.run_payout(claims.tenant_id, &period, &batch).await.map_err(|e| {
         tracing::error!(err = %e, "payout run failed");
         StatusCode::INTERNAL_SERVER_ERROR
     })?;
@@ -842,13 +850,20 @@ async fn position(
     Path(courier_id): Path<Uuid>,
     Json(req): Json<PositionRequest>,
 ) -> Result<StatusCode, StatusCode> {
-    st.dispatch
-        .record_position(claims.tenant_id, courier_id, req.lat, req.lng, req.device_timestamp)
+    let recorded = st
+        .dispatch
+        .record_position(
+            claims.tenant_id, claims.user_id, courier_id,
+            req.lat, req.lng, req.device_timestamp,
+        )
         .await
         .map_err(|e| {
             tracing::error!(err = %e, "position ingest failed");
             StatusCode::INTERNAL_SERVER_ERROR
         })?;
+    if !recorded {
+        return Err(StatusCode::NOT_FOUND);
+    }
     Ok(StatusCode::ACCEPTED)
 }
 
@@ -1170,5 +1185,332 @@ mod exception_input_tests {
         assert!(!exception_input_is_bounded(None, None, Some((91.0, 0.0))));
         assert!(!exception_input_is_bounded(None, None, Some((0.0, -180.5))));
         assert!(!exception_input_is_bounded(None, None, Some((f64::NAN, 0.0))));
+    }
+}
+
+#[cfg(test)]
+mod authorization_tests {
+    use std::sync::{Arc, Mutex};
+
+    use axum::{extract::{Path, State}, http::StatusCode, Json};
+    use logisticos_auth::{claims::Claims, jwt::JwtService, middleware::AuthClaims};
+    use uuid::Uuid;
+
+    use super::*;
+    use crate::application::services::PayBounds;
+    use crate::application::services::dispatch_service::{CompliancePolicy, DispatchService};
+    use crate::domain::entities::{
+        AssignmentException, Courier, CourierAssignment, CourierEntryKind, CourierLedger,
+        CourierLocation,
+    };
+    use crate::domain::repositories::CourierRepository;
+    use crate::infrastructure::db::{
+        AssignmentRepository, ClaimOutcome, CourierLedgerRepository, ExceptionRepository,
+        LocationRepository,
+    };
+
+    const TENANT: Uuid = Uuid::from_u128(1);
+
+    /// One in-memory store behind every repository, so a test can see exactly
+    /// what a request wrote.
+    #[derive(Default)]
+    struct Store {
+        couriers: Mutex<Vec<Courier>>,
+        /// Ops suspends the courier while the breadcrumb is being written.
+        suspend_during_fix: std::sync::atomic::AtomicBool,
+        offers: Mutex<Vec<CourierAssignment>>,
+        fixes: Mutex<Vec<Uuid>>,
+        ledgers: Mutex<Vec<CourierLedger>>,
+    }
+
+    #[async_trait::async_trait]
+    impl CourierRepository for Store {
+        async fn record_position(&self, t: Uuid, id: Uuid, lat: f64, lng: f64) -> anyhow::Result<()> {
+            let mut v = self.couriers.lock().unwrap();
+            if let Some(c) = v.iter_mut().find(|c| c.tenant_id == t && c.id == id) {
+                c.last_lat = Some(lat);
+                c.last_lng = Some(lng);
+                c.last_seen_at = Some(chrono::Utc::now());
+            }
+            Ok(())
+        }
+        async fn find_by_id(&self, t: Uuid, id: Uuid) -> anyhow::Result<Option<Courier>> {
+            Ok(self.couriers.lock().unwrap().iter().find(|c| c.tenant_id == t && c.id == id).cloned())
+        }
+        async fn find_by_user(&self, t: Uuid, u: Uuid) -> anyhow::Result<Option<Courier>> {
+            Ok(self.couriers.lock().unwrap().iter().find(|c| c.tenant_id == t && c.user_id == u).cloned())
+        }
+        async fn save(&self, c: &Courier) -> anyhow::Result<()> {
+            let mut v = self.couriers.lock().unwrap();
+            if let Some(slot) = v.iter_mut().find(|x| x.id == c.id) { *slot = c.clone(); }
+            Ok(())
+        }
+        async fn list_for_tenant(&self, _: Uuid, _: i64, _: i64) -> anyhow::Result<Vec<Courier>> {
+            Ok(vec![])
+        }
+        async fn update_compliance(&self, _: Uuid, _: Uuid, _: &str, _: bool) -> anyhow::Result<bool> {
+            Ok(false)
+        }
+        async fn find_available_near(&self, t: Uuid, _: f64, _: f64, _: f64, _: i64)
+            -> anyhow::Result<Vec<Courier>> {
+            Ok(self.couriers.lock().unwrap().iter().filter(|c| c.tenant_id == t).cloned().collect())
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl AssignmentRepository for Store {
+        async fn save(&self, a: &CourierAssignment) -> anyhow::Result<()> {
+            self.offers.lock().unwrap().push(a.clone());
+            Ok(())
+        }
+        async fn try_claim(&self, _: Uuid, _: Uuid) -> anyhow::Result<ClaimOutcome> {
+            Ok(ClaimOutcome::Lost)
+        }
+        async fn find_by_id(&self, _: Uuid, _: Uuid) -> anyhow::Result<Option<CourierAssignment>> {
+            Ok(None)
+        }
+        async fn find_offered_for_courier(&self, _: Uuid, _: Uuid)
+            -> anyhow::Result<Vec<CourierAssignment>> { Ok(vec![]) }
+        async fn expire_other_offers(&self, _: Uuid, _: &ProductKey, _: Uuid, _: Uuid)
+            -> anyhow::Result<u64> { Ok(0) }
+    }
+
+    #[async_trait::async_trait]
+    impl LocationRepository for Store {
+        async fn record(&self, l: &CourierLocation) -> anyhow::Result<()> {
+            self.fixes.lock().unwrap().push(l.courier_id);
+            if self.suspend_during_fix.load(std::sync::atomic::Ordering::SeqCst) {
+                for c in self.couriers.lock().unwrap().iter_mut() { c.is_active = false; }
+            }
+            Ok(())
+        }
+        async fn latest(&self, _: Uuid, _: Uuid) -> anyhow::Result<Option<CourierLocation>> { Ok(None) }
+        async fn recent(&self, _: Uuid, _: Uuid, _: i64) -> anyhow::Result<Vec<CourierLocation>> {
+            Ok(vec![])
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl CourierLedgerRepository for Store {
+        async fn find_open(&self, _: Uuid, _: Uuid, _: &str) -> anyhow::Result<Option<CourierLedger>> {
+            Ok(None)
+        }
+        async fn save(&self, l: &CourierLedger) -> anyhow::Result<()> {
+            let mut v = self.ledgers.lock().unwrap();
+            if let Some(slot) = v.iter_mut().find(|x| x.id == l.id) { *slot = l.clone(); }
+            Ok(())
+        }
+        async fn find_all_open(&self, tenant: Uuid, _: &str) -> anyhow::Result<Vec<CourierLedger>> {
+            Ok(self.ledgers.lock().unwrap().iter().filter(|l| l.tenant_id == tenant).cloned().collect())
+        }
+        async fn entry_exists_for_job(&self, _: Uuid, _: Uuid, _: Uuid) -> anyhow::Result<bool> {
+            Ok(false)
+        }
+        async fn entry_exists_for_job_kind(&self, _: Uuid, _: Uuid, _: CourierEntryKind, _: Uuid)
+            -> anyhow::Result<bool> { Ok(false) }
+    }
+
+    #[async_trait::async_trait]
+    impl ExceptionRepository for Store {
+        async fn record(&self, _: &AssignmentException) -> anyhow::Result<bool> { Ok(true) }
+        async fn list_open(&self, _: Uuid, _: i64) -> anyhow::Result<Vec<AssignmentException>> {
+            Ok(vec![])
+        }
+        async fn resolve(&self, _: Uuid, _: Uuid, _: ExceptionResolution, _: Option<&str>, _: Uuid)
+            -> anyhow::Result<ResolveOutcome> { Ok(ResolveOutcome::NotFound) }
+    }
+
+    fn state(store: &Arc<Store>) -> State<Arc<AppState>> {
+        let dispatch = DispatchService::new(
+            store.clone(), store.clone(), store.clone(), store.clone(),
+            Arc::new(crate::infrastructure::messaging::NoopCourierEvents),
+            store.clone(),
+            PayBounds::default(),
+            CompliancePolicy::default(),
+        );
+        State(Arc::new(AppState {
+            dispatch: Arc::new(dispatch),
+            jwt: Arc::new(JwtService::new("test-secret-that-is-at-least-32-bytes!!", 3600, 86400)),
+        }))
+    }
+
+    fn caller(user_id: Uuid, permissions: &[&str]) -> AuthClaims {
+        AuthClaims(Claims::new(
+            user_id, TENANT, "demo".into(), "internal".into(), "u@example.test".into(),
+            Vec::new(), permissions.iter().map(|p| p.to_string()).collect(), 3600,
+        ))
+    }
+
+    fn add_courier(store: &Store) -> Courier {
+        let c = Courier::new(TENANT, Uuid::new_v4(), "A".into(), "B".into(), "+63".into());
+        store.couriers.lock().unwrap().push(c.clone());
+        c
+    }
+
+    fn offer_request() -> Json<OfferRequest> {
+        Json(serde_json::from_value(serde_json::json!({
+            "product": "omnideliv", "external_ref": Uuid::new_v4(),
+            "lat": 14.5, "lng": 121.0, "trip_cents": 3_500,
+        }))
+        .expect("offer request"))
+    }
+
+    fn stored(store: &Store, id: Uuid) -> Courier {
+        store.couriers.lock().unwrap().iter().find(|c| c.id == id).cloned().expect("courier")
+    }
+
+    // ── Offering a job ───────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn offering_without_the_permission_is_refused_and_offers_nothing() {
+        let store = Arc::new(Store::default());
+        add_courier(&store);
+
+        let res = offer(state(&store), caller(Uuid::new_v4(), &[]), offer_request()).await;
+
+        assert_eq!(res.err(), Some(StatusCode::FORBIDDEN));
+        assert!(store.offers.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_permission_is_checked_before_the_request_is_validated() {
+        let store = Arc::new(Store::default());
+        let mut req = offer_request();
+        req.attempt_fee_cents = -1;
+
+        let res = offer(state(&store), caller(Uuid::new_v4(), &[]), req).await;
+
+        assert_eq!(res.err(), Some(StatusCode::FORBIDDEN));
+    }
+
+    #[tokio::test]
+    async fn a_holder_of_the_permission_can_offer() {
+        let store = Arc::new(Store::default());
+        add_courier(&store);
+
+        let res = offer(
+            state(&store),
+            caller(Uuid::new_v4(), &["field-ops:offer-jobs"]),
+            offer_request(),
+        )
+        .await;
+
+        assert!(res.is_ok());
+        assert_eq!(store.offers.lock().unwrap().len(), 1);
+    }
+
+    // ── Running a payout ─────────────────────────────────────────────────
+
+    const PERIOD: &str = "2026-W32";
+
+    fn add_owed_ledger(store: &Store, tenant: Uuid) {
+        let mut l = CourierLedger::open(tenant, Uuid::new_v4(), PERIOD.into());
+        l.credit_trip(3_500, 1, Uuid::new_v4());
+        store.ledgers.lock().unwrap().push(l);
+    }
+
+    fn balances(store: &Store) -> Vec<i64> {
+        store.ledgers.lock().unwrap().iter().map(|l| l.balance_cents).collect()
+    }
+
+    fn payout_request() -> Json<PayoutRunRequest> {
+        Json(PayoutRunRequest { period: Some(PERIOD.into()), batch: None })
+    }
+
+    #[tokio::test]
+    async fn running_a_payout_without_the_permission_is_refused_and_pays_nothing() {
+        let store = Arc::new(Store::default());
+        add_owed_ledger(&store, TENANT);
+
+        let res = run_payout(
+            state(&store),
+            caller(Uuid::new_v4(), &["payments:read"]),
+            payout_request(),
+        )
+        .await;
+
+        assert_eq!(res.err(), Some(StatusCode::FORBIDDEN));
+        assert_eq!(balances(&store), vec![3_500]);
+    }
+
+    #[tokio::test]
+    async fn a_payout_run_pays_the_callers_tenant_and_no_other() {
+        let store = Arc::new(Store::default());
+        add_owed_ledger(&store, TENANT);
+        add_owed_ledger(&store, Uuid::from_u128(2));
+
+        let res = run_payout(
+            state(&store),
+            caller(Uuid::new_v4(), &["payments:reconcile"]),
+            payout_request(),
+        )
+        .await;
+
+        assert!(res.is_ok());
+        assert_eq!(balances(&store), vec![0, 3_500]);
+    }
+
+    // ── Posting a position ───────────────────────────────────────────────
+
+    async fn post_position(store: &Arc<Store>, user_id: Uuid, courier_id: Uuid)
+        -> Result<StatusCode, StatusCode> {
+        position(
+            state(store),
+            caller(user_id, &[]),
+            Path(courier_id),
+            Json(PositionRequest { lat: 14.5, lng: 121.0, device_timestamp: None }),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_courier_can_post_their_own_position() {
+        let store = Arc::new(Store::default());
+        let me = add_courier(&store);
+
+        let res = post_position(&store, me.user_id, me.id).await;
+
+        assert_eq!(res, Ok(StatusCode::ACCEPTED));
+        assert_eq!(*store.fixes.lock().unwrap(), vec![me.id]);
+        assert_eq!(stored(&store, me.id).last_lat, Some(14.5));
+        assert_eq!(stored(&store, me.id).last_lng, Some(121.0));
+        assert!(stored(&store, me.id).last_seen_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_suspension_made_while_a_fix_is_written_survives_it() {
+        let store = Arc::new(Store::default());
+        let me = add_courier(&store);
+        store.suspend_during_fix.store(true, std::sync::atomic::Ordering::SeqCst);
+
+        let res = post_position(&store, me.user_id, me.id).await;
+
+        assert_eq!(res, Ok(StatusCode::ACCEPTED));
+        assert!(!stored(&store, me.id).is_active);
+        assert_eq!(stored(&store, me.id).last_lat, Some(14.5));
+    }
+
+    #[tokio::test]
+    async fn posting_another_couriers_position_records_nothing() {
+        let store = Arc::new(Store::default());
+        let me = add_courier(&store);
+        let other = add_courier(&store);
+
+        let res = post_position(&store, me.user_id, other.id).await;
+
+        assert_eq!(res, Err(StatusCode::NOT_FOUND));
+        assert!(store.fixes.lock().unwrap().is_empty());
+        assert_eq!(stored(&store, other.id).last_lat, None);
+    }
+
+    #[tokio::test]
+    async fn a_caller_who_is_not_a_courier_records_nothing() {
+        let store = Arc::new(Store::default());
+        let user = Uuid::new_v4();
+
+        let res = post_position(&store, user, user).await;
+
+        assert_eq!(res, Err(StatusCode::NOT_FOUND));
+        assert!(store.fixes.lock().unwrap().is_empty());
     }
 }

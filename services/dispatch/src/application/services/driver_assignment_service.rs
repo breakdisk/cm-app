@@ -9,7 +9,7 @@ use crate::infrastructure::db::{ComplianceCache, DispatchQueueRepository};
 use crate::{
     application::commands::{
         CreateRouteCommand, AutoAssignDriverCommand, AcceptAssignmentCommand,
-        RejectAssignmentCommand, RouteView, QuickDispatchCommand,
+        RejectAssignmentCommand, RouteView, QuickDispatchCommand, MarketplaceDispatchRequest,
     },
     domain::{
         entities::{Route, DriverAssignment, RouteStatus},
@@ -18,6 +18,76 @@ use crate::{
         value_objects::{DEFAULT_DRIVER_SEARCH_RADIUS_KM, vehicle_can_carry},
     },
 };
+
+/// Which queue-row state a dispatch claims, and where a failed one puts it back.
+#[derive(Clone, Copy)]
+enum ClaimMode {
+    /// Ordinary dispatch: claims `pending`, reverts to `pending`.
+    Pending,
+    /// Marketplace assign: claims the `held` row owned by this booking, reverts to `held`.
+    Marketplace { booking_id: Uuid },
+}
+
+/// Why a marketplace booking's driver or hold was refused. `code()` is the
+/// exact string the carrier service matches on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MarketplaceRefusal {
+    DriverNotFound,
+    DriverNotCarriers,
+    DriverInactive,
+    DriverNotCompliant,
+    DriverBusy,
+    HoldMissing,
+}
+
+impl MarketplaceRefusal {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::DriverNotFound => "DRIVER_NOT_FOUND",
+            Self::DriverNotCarriers => "DRIVER_NOT_CARRIERS",
+            Self::DriverInactive => "DRIVER_INACTIVE",
+            Self::DriverNotCompliant => "DRIVER_NOT_COMPLIANT",
+            Self::DriverBusy => "DRIVER_BUSY",
+            Self::HoldMissing => "HOLD_MISSING",
+        }
+    }
+}
+
+/// What a marketplace assign produced: the assignment and the driver actually
+/// on it. The driver can differ from the one in the request on an idempotent
+/// repeat, and the caller must record the one dispatch really used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MarketplaceAssignment {
+    pub assignment_id: Uuid,
+    pub driver_id:     Uuid,
+}
+
+/// A marketplace validate/assign either refuses with a reason code or fails.
+#[derive(Debug)]
+pub enum MarketplaceAssignError {
+    Refused(MarketplaceRefusal),
+    Other(AppError),
+}
+
+impl From<MarketplaceRefusal> for MarketplaceAssignError {
+    fn from(r: MarketplaceRefusal) -> Self { Self::Refused(r) }
+}
+
+/// Reads a compliance-cache lookup: a miss or an error is assignable (the
+/// gate is advisory when the cache cannot answer).
+fn assignable_from_cache(driver_id: &DriverId, status: anyhow::Result<Option<(String, bool)>>) -> bool {
+    match status {
+        Ok(Some((_, assignable))) => assignable,
+        Ok(None) => true,
+        Err(e) => {
+            tracing::warn!(
+                driver_id = %driver_id,
+                "Compliance cache error — defaulting to assignable: {e}"
+            );
+            true
+        }
+    }
+}
 
 pub struct DriverAssignmentService {
     route_repo: Arc<dyn RouteRepository>,
@@ -103,6 +173,7 @@ impl DriverAssignmentService {
     ) -> AppResult<DriverAssignment> {
         let route_id = RouteId::from_uuid(cmd.route_id);
         let route = self.route_repo.find_by_id(&route_id).await.map_err(AppError::Internal)?
+            .filter(|r| r.tenant_id.inner() == tenant_id.inner())
             .ok_or_else(|| AppError::NotFound { resource: "Route", id: cmd.route_id.to_string() })?;
 
         if route.status != RouteStatus::Planned {
@@ -393,6 +464,8 @@ impl DriverAssignmentService {
             .find_by_shipment(cmd.shipment_id)
             .await
             .map_err(AppError::Internal)?
+            // Another tenant's row answers exactly like a missing one.
+            .filter(|q| q.tenant_id == tenant_id.inner())
             .ok_or_else(|| AppError::NotFound {
                 resource: "Shipment in dispatch queue",
                 id: cmd.shipment_id.to_string(),
@@ -481,24 +554,35 @@ impl DriverAssignmentService {
             }
         };
 
+        self.dispatch_to_driver(
+            tenant_id, &queue_item, driver_id, agreed_payout_cents, ClaimMode::Pending,
+        ).await
+    }
+
+    /// Whether the compliance cache lets this driver be assigned. A miss or a
+    /// cache error is assignable; skipped (assignable) where there is no cache.
+    async fn driver_is_assignable(&self, driver_id: &DriverId) -> bool {
+        let Some(ref cc) = self.compliance_cache else { return true };
+        let mut cache = cc.lock().await;
+        assignable_from_cache(driver_id, cache.get_status(driver_id.inner()).await)
+    }
+
+    /// Shared tail of `quick_dispatch_paying` and the marketplace assign:
+    /// compliance and busy guards, payout and carrier snapshot, the claim of the
+    /// queue row, then route + assignment + events. `mode` picks which row state
+    /// is claimed and where a failed attempt puts it back.
+    async fn dispatch_to_driver(
+        &self,
+        tenant_id: TenantId,
+        queue_item: &crate::infrastructure::db::DispatchQueueRow,
+        driver_id: DriverId,
+        agreed_payout_cents: Option<i64>,
+        mode: ClaimMode,
+    ) -> AppResult<DriverAssignment> {
+        let shipment_id = queue_item.shipment_id;
+
         // 3. Compliance gate (skipped in test environments where compliance_cache is None)
-        let is_assignable = if let Some(ref cc) = self.compliance_cache {
-            let mut cache = cc.lock().await;
-            match cache.get_status(driver_id.inner()).await {
-                Ok(Some((_, assignable))) => assignable,
-                Ok(None) => true,
-                Err(e) => {
-                    tracing::warn!(
-                        driver_id = %driver_id,
-                        "Compliance cache error — defaulting to assignable: {e}"
-                    );
-                    true
-                }
-            }
-        } else {
-            true
-        };
-        if !is_assignable {
+        if !self.driver_is_assignable(&driver_id).await {
             return Err(AppError::BusinessRule(format!(
                 "Driver {driver_id} is not compliance-cleared for assignment"
             )));
@@ -533,56 +617,245 @@ impl DriverAssignmentService {
             });
 
         // 4. Create a minimal single-stop route (vehicle_id = nil, stop added by driver-ops)
-        let route_id = RouteId::new();
-        let route = Route {
-            id: route_id.clone(),
-            tenant_id: tenant_id.clone(),
-            driver_id: driver_id.clone(),
-            vehicle_id: VehicleId::from_uuid(Uuid::nil()),
-            stops: vec![],
-            status: RouteStatus::Planned,
-            total_distance_km: 0.0,
-            estimated_duration_minutes: 0,
-            created_at: chrono::Utc::now(),
-            started_at: None,
-            completed_at: None,
+        // Win the row BEFORE saving a route or emitting anything: a marketplace
+        // hold (or another dispatcher) may have taken it since the check above.
+        // The claim is a conditional UPDATE. A marketplace claim also records the
+        // assignment id on the row, so a repeated assign can return it.
+        let assignment_id = Uuid::new_v4();
+        let claimed = match mode {
+            ClaimMode::Pending => self.queue_repo.claim_for_dispatch(shipment_id).await,
+            ClaimMode::Marketplace { booking_id } => self.queue_repo
+                .claim_held_for_marketplace(tenant_id.inner(), shipment_id, booking_id, assignment_id)
+                .await,
+        }
+        .map_err(AppError::Internal)?;
+        if !claimed {
+            return Err(AppError::BusinessRule(format!(
+                "Shipment {shipment_id} is no longer {} — cannot dispatch",
+                match mode { ClaimMode::Pending => "pending", ClaimMode::Marketplace { .. } => "held for this booking" },
+            )));
+        }
+
+        // If a later step fails, put the row back so it is not stranded as
+        // 'dispatched' with no assignment (best effort): to pending for a
+        // platform dispatch, but to held for a marketplace one — a failed assign
+        // must never release the shipment to platform auto-dispatch.
+        let built = async {
+            let route_id = RouteId::new();
+            let route = Route {
+                id: route_id.clone(),
+                tenant_id: tenant_id.clone(),
+                driver_id: driver_id.clone(),
+                vehicle_id: VehicleId::from_uuid(Uuid::nil()),
+                stops: vec![],
+                status: RouteStatus::Planned,
+                total_distance_km: 0.0,
+                estimated_duration_minutes: 0,
+                created_at: chrono::Utc::now(),
+                started_at: None,
+                completed_at: None,
+            };
+            self.route_repo.save(&route).await.map_err(AppError::Internal)?;
+
+            // 5. Create assignment
+            let mut assignment = DriverAssignment::new(tenant_id.clone(), driver_id.clone(), route_id.clone());
+            if matches!(mode, ClaimMode::Marketplace { .. }) {
+                assignment.id = assignment_id;
+            }
+            // The leg count is recorded in the same INSERT as the assignment.
+            self.assignment_repo
+                .save_with_expected_tasks(&assignment, super::assignment_events::expected_leg_count(queue_item))
+                .await
+                .map_err(AppError::Internal)?;
+
+            // 6+7. Emit TASK_ASSIGNED (per leg) + DRIVER_ASSIGNED via the shared
+            //      helper — the same emission the gig offer claim path uses, so
+            //      the two assignment flows can never drift.
+            super::assignment_events::emit_assignment_events(
+                &self.kafka,
+                queue_item,
+                tenant_id.inner(),
+                driver_id.inner(),
+                assignment.id,
+                route_id.inner(),
+                shipment_id,
+                payout_cents,
+                driver_carrier_id,
+            ).await.map_err(AppError::Internal)?;
+            Ok::<DriverAssignment, AppError>(assignment)
+
+        }
+        .await;
+        let assignment = match built {
+            Ok(a) => a,
+            Err(e) => {
+                let reverted = match mode {
+                    ClaimMode::Pending => self.queue_repo
+                        .cancel_dispatch(shipment_id, tenant_id.inner()).await,
+                    ClaimMode::Marketplace { booking_id } => self.queue_repo
+                        .revert_marketplace_claim(tenant_id.inner(), shipment_id, booking_id).await,
+                };
+                if let Err(re) = reverted {
+                    tracing::warn!(shipment_id = %shipment_id, err = %re, "could not revert claim after failed dispatch");
+                }
+                return Err(e);
+            }
         };
-        self.route_repo.save(&route).await.map_err(AppError::Internal)?;
-
-        // 5. Create assignment
-        let assignment = DriverAssignment::new(tenant_id.clone(), driver_id.clone(), route_id.clone());
-        // The leg count is recorded in the same INSERT as the assignment.
-        self.assignment_repo
-            .save_with_expected_tasks(&assignment, super::assignment_events::expected_leg_count(&queue_item))
-            .await
-            .map_err(AppError::Internal)?;
-
-        // 6+7. Emit TASK_ASSIGNED (per leg) + DRIVER_ASSIGNED via the shared
-        //      helper — the same emission the gig offer claim path uses, so
-        //      the two assignment flows can never drift.
-        super::assignment_events::emit_assignment_events(
-            &self.kafka,
-            &queue_item,
-            tenant_id.inner(),
-            driver_id.inner(),
-            assignment.id,
-            route_id.inner(),
-            cmd.shipment_id,
-            payout_cents,
-            driver_carrier_id,
-        ).await.map_err(AppError::Internal)?;
-
-        // 8. Mark queue item as dispatched
-        self.queue_repo.mark_dispatched(cmd.shipment_id).await
-            .map_err(AppError::Internal)?;
 
         tracing::info!(
-            shipment_id = %cmd.shipment_id,
+            shipment_id = %shipment_id,
             driver_id   = %driver_id,
             assignment_id = %assignment.id,
             "Quick dispatch complete"
         );
         Ok(assignment)
+    }
+
+    /// Checks a carrier-chosen driver can take a marketplace booking's held
+    /// shipment, without changing anything. Tenant-safe: the queue row and the
+    /// driver must both belong to `tenant_id`, else they read as absent.
+    pub async fn validate_marketplace_driver(
+        &self,
+        tenant_id: TenantId,
+        req: &MarketplaceDispatchRequest,
+    ) -> Result<(), MarketplaceAssignError> {
+        let driver_uuid = req.driver_id.ok_or(MarketplaceRefusal::DriverNotFound)?;
+        let driver_id = DriverId::from_uuid(driver_uuid);
+
+        let driver = self.driver_avail_repo.marketplace_driver(&driver_id).await
+            .map_err(|e| MarketplaceAssignError::Other(AppError::Internal(e)))?
+            .ok_or(MarketplaceRefusal::DriverNotFound)?;
+        if driver.tenant_id != tenant_id.inner() {
+            return Err(MarketplaceRefusal::DriverNotFound.into());
+        }
+        match (driver.carrier_id, req.carrier_id) {
+            (Some(have), Some(want)) if have == want => {}
+            _ => return Err(MarketplaceRefusal::DriverNotCarriers.into()),
+        }
+        if !driver.is_active {
+            return Err(MarketplaceRefusal::DriverInactive.into());
+        }
+        if !self.driver_is_assignable(&driver_id).await {
+            return Err(MarketplaceRefusal::DriverNotCompliant.into());
+        }
+        let busy = self.assignment_repo.find_active_by_driver(&driver_id).await
+            .map_err(|e| MarketplaceAssignError::Other(AppError::Internal(e)))?;
+        if busy.is_some() {
+            return Err(MarketplaceRefusal::DriverBusy.into());
+        }
+
+        let row = self.queue_repo.find_by_shipment(req.shipment_id).await
+            .map_err(|e| MarketplaceAssignError::Other(AppError::Internal(e)))?;
+        match row {
+            Some(r) if r.tenant_id == tenant_id.inner()
+                && r.status == "held"
+                && r.marketplace_booking_id == Some(req.booking_id) => Ok(()),
+            _ => Err(MarketplaceRefusal::HoldMissing.into()),
+        }
+    }
+
+    /// Dispatches a marketplace booking's held shipment to the carrier's own
+    /// driver as a zero-payout truck job. Idempotent per booking: a repeat
+    /// returns the assignment already made, emitting nothing.
+    pub async fn assign_marketplace_driver(
+        &self,
+        tenant_id: TenantId,
+        req: &MarketplaceDispatchRequest,
+    ) -> Result<MarketplaceAssignment, MarketplaceAssignError> {
+        let internal = |e: anyhow::Error| MarketplaceAssignError::Other(AppError::Internal(e));
+        let retry = || MarketplaceAssignError::Other(AppError::ServiceUnavailable(
+            "marketplace assignment for this booking is in flight — retry".into(),
+        ));
+
+        // The assignment this booking already has, once it truly exists. The
+        // claim commits before route/assignment/events, so an id on the row
+        // alone is not proof; a half-done assign is "in flight", not done.
+        if let Some(done) = self.finished_marketplace_assignment(&tenant_id, req).await.map_err(internal)? {
+            return Ok(done);
+        }
+        if self.marketplace_claimed(&tenant_id, req).await.map_err(internal)? {
+            return Err(retry());
+        }
+
+        if let Err(e) = self.validate_marketplace_driver(tenant_id.clone(), req).await {
+            // A concurrent assign for this booking may have won between the
+            // read above and validate (row now dispatched, driver now busy).
+            if matches!(
+                e,
+                MarketplaceAssignError::Refused(MarketplaceRefusal::HoldMissing)
+                    | MarketplaceAssignError::Refused(MarketplaceRefusal::DriverBusy)
+            ) {
+                if let Some(done) = self.finished_marketplace_assignment(&tenant_id, req).await.map_err(internal)? {
+                    return Ok(done);
+                }
+                if self.marketplace_claimed(&tenant_id, req).await.map_err(internal)? {
+                    return Err(retry());
+                }
+            }
+            return Err(e);
+        }
+        let driver_uuid = req.driver_id.ok_or(MarketplaceRefusal::DriverNotFound)?;
+
+        let queue_item = self.queue_repo.find_by_shipment(req.shipment_id).await
+            .map_err(internal)?
+            .ok_or(MarketplaceRefusal::HoldMissing)?;
+        // Truck job: the carrier is paid through the booking, not a gig rate.
+        let result = self.dispatch_to_driver(
+            tenant_id.clone(),
+            &queue_item,
+            DriverId::from_uuid(driver_uuid),
+            Some(0),
+            ClaimMode::Marketplace { booking_id: req.booking_id },
+        ).await;
+        match result {
+            Ok(assignment) => Ok(MarketplaceAssignment {
+                assignment_id: assignment.id,
+                driver_id:     assignment.driver_id.inner(),
+            }),
+            Err(e) => {
+                // Lost the claim or the busy guard to a concurrent assign for
+                // this same booking: hand back the winner's id, or say retry.
+                if let Some(done) = self.finished_marketplace_assignment(&tenant_id, req).await.map_err(internal)? {
+                    return Ok(done);
+                }
+                match e {
+                    AppError::BusinessRule(_) => Err(retry()),
+                    other => Err(MarketplaceAssignError::Other(other)),
+                }
+            }
+        }
+    }
+
+    /// The booking's assignment id, only once the assignment itself is saved.
+    async fn finished_marketplace_assignment(
+        &self,
+        tenant_id: &TenantId,
+        req: &MarketplaceDispatchRequest,
+    ) -> anyhow::Result<Option<MarketplaceAssignment>> {
+        let Some(id) = self.queue_repo
+            .marketplace_assignment_id(tenant_id.inner(), req.shipment_id, req.booking_id)
+            .await?
+        else {
+            return Ok(None);
+        };
+        Ok(self.assignment_repo.find_by_id(id).await?.map(|a| MarketplaceAssignment {
+            assignment_id: a.id,
+            driver_id:     a.driver_id.inner(),
+        }))
+    }
+
+    /// True while the row is dispatched for this booking (claim won, so an
+    /// assign is running or just finished).
+    async fn marketplace_claimed(
+        &self,
+        tenant_id: &TenantId,
+        req: &MarketplaceDispatchRequest,
+    ) -> anyhow::Result<bool> {
+        Ok(self.queue_repo.find_by_shipment(req.shipment_id).await?.is_some_and(|r| {
+            r.tenant_id == tenant_id.inner()
+                && r.status == "dispatched"
+                && r.marketplace_booking_id == Some(req.booking_id)
+        }))
     }
 
     /// Admin operation: cancel a planned or in-progress route.
@@ -643,7 +916,16 @@ impl DriverAssignmentService {
 
 #[cfg(test)]
 mod tests {
-    
+    use super::*;
+
+    #[test]
+    fn compliance_cache_says_not_assignable_is_refused_but_miss_and_error_are_not() {
+        let d = DriverId::new();
+        assert!(!assignable_from_cache(&d, Ok(Some(("suspended".into(), false)))));
+        assert!(assignable_from_cache(&d, Ok(Some(("cleared".into(), true)))));
+        assert!(assignable_from_cache(&d, Ok(None)));
+        assert!(assignable_from_cache(&d, Err(anyhow::anyhow!("redis down"))));
+    }
 
     #[test]
     fn task_assigned_event_has_required_fields() {

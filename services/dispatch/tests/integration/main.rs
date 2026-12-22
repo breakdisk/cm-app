@@ -203,12 +203,15 @@ impl DriverAssignmentRepository for MockAssignmentRepo {
 #[derive(Default, Clone)]
 struct MockDriverAvailRepo {
     drivers: Arc<Mutex<Vec<AvailableDriver>>>,
+    /// user_id -> marketplace view of the driver (tenant, carrier, active).
+    marketplace: Arc<Mutex<HashMap<Uuid, logisticos_dispatch::domain::repositories::MarketplaceDriverRow>>>,
 }
 
 impl MockDriverAvailRepo {
     fn with_drivers(drivers: Vec<AvailableDriver>) -> Self {
         Self {
             drivers: Arc::new(Mutex::new(drivers)),
+            marketplace: Arc::default(),
         }
     }
 }
@@ -234,6 +237,13 @@ impl DriverAvailabilityRepository for MockDriverAvailRepo {
         // Mock fleet is full-time — no payout snapshot.
         Ok(None)
     }
+
+    async fn marketplace_driver(
+        &self,
+        driver_id: &DriverId,
+    ) -> anyhow::Result<Option<logisticos_dispatch::domain::repositories::MarketplaceDriverRow>> {
+        Ok(self.marketplace.lock().unwrap().get(&driver_id.inner()).cloned())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -245,10 +255,23 @@ struct MockDispatchQueueRepo {
     store: Arc<Mutex<HashMap<Uuid, DispatchQueueRow>>>,
     /// shipment_id → drivers who dropped it.
     dropped: Arc<Mutex<HashMap<Uuid, Vec<Uuid>>>>,
+    /// shipment_id → assignment id recorded by a marketplace claim.
+    assignments: Arc<Mutex<HashMap<Uuid, Uuid>>>,
+    /// Test hook: when set, the next marketplace claim LOSES to a concurrent
+    /// winner that has fully finished (row dispatched, assignment saved).
+    race_winner: Arc<Mutex<Option<(MockAssignmentRepo, DriverAssignment)>>>,
+    /// Scripted answer of the ended-booking release.
+    ended: Arc<Mutex<Option<logisticos_dispatch::infrastructure::db::EndedRelease>>>,
 }
 
 #[async_trait]
 impl DispatchQueueRepository for MockDispatchQueueRepo {
+    async fn release_ended_marketplace_booking(
+        &self, _t: Uuid, _s: Uuid, _b: Uuid,
+    ) -> anyhow::Result<logisticos_dispatch::infrastructure::db::EndedRelease> {
+        Ok(self.ended.lock().unwrap().unwrap_or(logisticos_dispatch::infrastructure::db::EndedRelease::NothingHeld))
+    }
+
     async fn dropped_drivers(&self, shipment_id: Uuid) -> anyhow::Result<Vec<Uuid>> {
         Ok(self.dropped.lock().unwrap().get(&shipment_id).cloned().unwrap_or_default())
     }
@@ -295,6 +318,17 @@ impl DispatchQueueRepository for MockDispatchQueueRepo {
         }
     }
 
+    async fn claim_for_dispatch(&self, shipment_id: Uuid) -> anyhow::Result<bool> {
+        let mut guard = self.store.lock().unwrap();
+        match guard.get_mut(&shipment_id) {
+            Some(row) if row.status == "pending" => {
+                row.status = "dispatched".to_string();
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
     async fn record_failed_attempt(&self, shipment_id: Uuid, error: &str) -> anyhow::Result<()> {
         let mut guard = self.store.lock().unwrap();
         if let Some(row) = guard.get_mut(&shipment_id) {
@@ -335,6 +369,73 @@ impl DispatchQueueRepository for MockDispatchQueueRepo {
             .cloned()
             .collect();
         Ok(rows)
+    }
+
+    async fn claim_held_for_marketplace(
+        &self,
+        tenant_id: Uuid,
+        shipment_id: Uuid,
+        booking_id: Uuid,
+        assignment_id: Uuid,
+    ) -> anyhow::Result<bool> {
+        let mut guard = self.store.lock().unwrap();
+        if let Some((repo, winner)) = self.race_winner.lock().unwrap().take() {
+            if let Some(row) = guard.get_mut(&shipment_id) {
+                row.status = "dispatched".to_string();
+            }
+            self.assignments.lock().unwrap().insert(shipment_id, winner.id);
+            repo.store.lock().unwrap().insert(winner.id, winner);
+            return Ok(false);
+        }
+        match guard.get_mut(&shipment_id) {
+            Some(row)
+                if row.tenant_id == tenant_id
+                    && row.status == "held"
+                    && row.marketplace_booking_id == Some(booking_id) =>
+            {
+                row.status = "dispatched".to_string();
+                self.assignments.lock().unwrap().insert(shipment_id, assignment_id);
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    async fn revert_marketplace_claim(
+        &self,
+        tenant_id: Uuid,
+        shipment_id: Uuid,
+        booking_id: Uuid,
+    ) -> anyhow::Result<bool> {
+        let mut guard = self.store.lock().unwrap();
+        match guard.get_mut(&shipment_id) {
+            Some(row)
+                if row.tenant_id == tenant_id
+                    && row.status == "dispatched"
+                    && row.marketplace_booking_id == Some(booking_id) =>
+            {
+                row.status = "held".to_string();
+                self.assignments.lock().unwrap().remove(&shipment_id);
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    async fn marketplace_assignment_id(
+        &self,
+        tenant_id: Uuid,
+        shipment_id: Uuid,
+        booking_id: Uuid,
+    ) -> anyhow::Result<Option<Uuid>> {
+        let guard = self.store.lock().unwrap();
+        Ok(match guard.get(&shipment_id) {
+            Some(r) if r.tenant_id == tenant_id
+                && r.status == "dispatched"
+                && r.marketplace_booking_id == Some(booking_id) =>
+                self.assignments.lock().unwrap().get(&shipment_id).copied(),
+            _ => None,
+        })
     }
 }
 
@@ -1390,6 +1491,7 @@ mod quick_dispatch {
             last_attempt_at:        None,
             queued_at:              None,
             dispatched_at:          None,
+            marketplace_booking_id: None,
         }
     }
 
@@ -1573,6 +1675,64 @@ mod quick_dispatch {
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
     }
 
+    /// Another tenant's shipment answers exactly like one that does not exist,
+    /// whatever state it is in, and nothing is written.
+    #[tokio::test]
+    async fn another_tenants_shipment_is_not_found_and_untouched() {
+        let token = mint_jwt_token(
+            Uuid::new_v4(),
+            vec![permissions::DISPATCH_ASSIGN.to_owned()],
+        );
+
+        for status in ["pending", "dispatched"] {
+            let shipment_id = Uuid::new_v4();
+            let queue_repo = MockDispatchQueueRepo::default();
+            let mut item = make_queue_item(Uuid::new_v4(), shipment_id);
+            item.status = status.into();
+            queue_repo.store.lock().unwrap().insert(shipment_id, item);
+
+            let driver = AvailableDriver {
+                driver_id:         DriverId::from_uuid(Uuid::new_v4()),
+                name:              String::new(),
+                location:          Coordinates { lat: 14.60, lng: 120.98 },
+                active_stop_count: 0,
+                vehicle_type:      None,
+                distance_km:       0.5,
+            };
+            let route_repo = MockRouteRepo::default();
+            let assignment_repo = MockAssignmentRepo::default();
+            let app = build_test_app_with_queue(
+                route_repo.clone(),
+                assignment_repo.clone(),
+                MockDriverAvailRepo::with_drivers(vec![driver]),
+                queue_repo.clone(),
+            );
+
+            let resp = send(
+                app,
+                json_request(
+                    Method::POST,
+                    &format!("/v1/queue/{shipment_id}/dispatch"),
+                    serde_json::json!({}),
+                    &token,
+                ),
+            )
+            .await;
+
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{status}");
+            let json = body_json(resp).await;
+            assert_eq!(json["error"]["code"], "NOT_FOUND", "{status}");
+            assert_eq!(
+                json["error"]["message"],
+                format!("Not found: Shipment in dispatch queue with id {shipment_id}"),
+                "{status}"
+            );
+            assert_eq!(queue_repo.store.lock().unwrap()[&shipment_id].status, status);
+            assert!(route_repo.store.lock().unwrap().is_empty(), "no route, {status}");
+            assert!(assignment_repo.store.lock().unwrap().is_empty(), "no assignment, {status}");
+        }
+    }
+
     #[tokio::test]
     async fn returns_422_when_no_driver_available() {
         let shipment_id = Uuid::new_v4();
@@ -1678,5 +1838,479 @@ mod partner_scope {
             let resp = send(build_app_with_drivers(vec![]), auth_request(Method::GET, uri, &token)).await;
             assert_eq!(resp.status(), StatusCode::OK, "{uri}");
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Marketplace internal assign — service level
+// ---------------------------------------------------------------------------
+
+mod marketplace_assign {
+    use super::*;
+    use logisticos_dispatch::application::{
+        commands::MarketplaceDispatchRequest,
+        services::{MarketplaceAssignError, MarketplaceRefusal},
+    };
+    use logisticos_dispatch::domain::repositories::MarketplaceDriverRow;
+    use rdkafka::consumer::{BaseConsumer, Consumer};
+    use rdkafka::{ClientConfig, Message};
+
+    const OTHER_TENANT: Uuid = Uuid::from_u128(0x_dead_beef_0000_0000_0000_0000_0000_0002);
+
+    struct Fixture {
+        svc: DriverAssignmentService,
+        queue: MockDispatchQueueRepo,
+        assignments: MockAssignmentRepo,
+        avail: MockDriverAvailRepo,
+        brokers: String,
+        req: MarketplaceDispatchRequest,
+    }
+
+    fn held_row(tenant_id: Uuid, shipment_id: Uuid, booking_id: Uuid) -> DispatchQueueRow {
+        DispatchQueueRow {
+            id: Uuid::new_v4(),
+            tenant_id,
+            shipment_id,
+            customer_id: Uuid::new_v4(),
+            customer_name: "Test Customer".into(),
+            customer_phone: "+63912345678".into(),
+            customer_email: None,
+            tracking_number: Some("CM-PH1-T0000001X".into()),
+            dest_address_line1: "456 Delivery St".into(),
+            dest_city: "Manila".into(),
+            dest_province: "Metro Manila".into(),
+            dest_postal_code: "1000".into(),
+            dest_lat: Some(14.5995),
+            dest_lng: Some(120.9842),
+            origin_address_line1: "123 Pickup Ave".into(),
+            origin_city: "Quezon City".into(),
+            origin_province: "Metro Manila".into(),
+            origin_postal_code: "1100".into(),
+            origin_lat: Some(14.6760),
+            origin_lng: Some(121.0437),
+            cod_amount_cents: None,
+            special_instructions: None,
+            service_type: "standard".into(),
+            merchant_name: "Test Merchant".into(),
+            delivery_category: "truck".into(),
+            weight_grams: 500_000,
+            status: "held".into(),
+            auto_dispatch_attempts: 0,
+            last_dispatch_error: None,
+            last_attempt_at: None,
+            queued_at: None,
+            dispatched_at: None,
+            marketplace_booking_id: Some(booking_id),
+        }
+    }
+
+    fn fixture() -> Fixture {
+        let tenant = TEST_TENANT_ID;
+        let (shipment_id, booking_id, carrier_id, driver_id) =
+            (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+
+        let cluster = rdkafka::mocking::MockCluster::new(1).expect("mock kafka cluster");
+        let brokers = cluster.bootstrap_servers();
+        Box::leak(Box::new(cluster));
+        let kafka = Arc::new(logisticos_events::producer::KafkaProducer::new(&brokers).expect("producer"));
+
+        let queue = MockDispatchQueueRepo::default();
+        queue.store.lock().unwrap().insert(shipment_id, held_row(tenant, shipment_id, booking_id));
+        let assignments = MockAssignmentRepo::default();
+        let avail = MockDriverAvailRepo::default();
+        avail.marketplace.lock().unwrap().insert(
+            driver_id,
+            MarketplaceDriverRow { tenant_id: tenant, carrier_id: Some(carrier_id), is_active: true },
+        );
+
+        let svc = DriverAssignmentService::new(
+            Arc::new(MockRouteRepo::default()) as _,
+            Arc::new(assignments.clone()) as _,
+            Arc::new(avail.clone()) as _,
+            kafka,
+            None,
+            Arc::new(queue.clone()) as _,
+        );
+        let req = MarketplaceDispatchRequest {
+            tenant_id: tenant,
+            shipment_id,
+            booking_id,
+            carrier_id: Some(carrier_id),
+            driver_id: Some(driver_id),
+            include_dispatched: false,
+        };
+        Fixture { svc, queue, assignments, avail, brokers, req }
+    }
+
+    fn tenant() -> TenantId { TenantId::from_uuid(TEST_TENANT_ID) }
+
+    fn refused(r: Result<(), MarketplaceAssignError>) -> MarketplaceRefusal {
+        match r {
+            Err(MarketplaceAssignError::Refused(x)) => x,
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+
+    fn status(f: &Fixture) -> String {
+        f.queue.store.lock().unwrap().get(&f.req.shipment_id).map(|r| r.status.clone()).unwrap_or_default()
+    }
+
+    /// Everything on `topic` from the start of the mock cluster.
+    fn read_topic(brokers: &str, topic: &str) -> Vec<serde_json::Value> {
+        let consumer: BaseConsumer = ClientConfig::new()
+            .set("bootstrap.servers", brokers)
+            .set("group.id", Uuid::new_v4().to_string())
+            .set("auto.offset.reset", "earliest")
+            .set("enable.auto.commit", "false")
+            .create()
+            .expect("consumer");
+        consumer.subscribe(&[topic]).expect("subscribe");
+        let mut out = Vec::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        let mut quiet_since = std::time::Instant::now();
+        while std::time::Instant::now() < deadline {
+            match consumer.poll(std::time::Duration::from_millis(200)) {
+                Some(Ok(m)) => {
+                    if let Some(p) = m.payload() {
+                        out.push(serde_json::from_slice(p).expect("json"));
+                    }
+                    quiet_since = std::time::Instant::now();
+                }
+                _ => {
+                    if !out.is_empty() && quiet_since.elapsed() > std::time::Duration::from_secs(1) { break; }
+                }
+            }
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn validate_accepts_a_good_driver() {
+        let f = fixture();
+        f.svc.validate_marketplace_driver(tenant(), &f.req).await.expect("valid");
+        assert_eq!(status(&f), "held", "validate must not change anything");
+    }
+
+    #[tokio::test]
+    async fn validate_refuses_a_driver_of_another_carrier() {
+        let mut f = fixture();
+        f.req.carrier_id = Some(Uuid::new_v4());
+        assert_eq!(refused(f.svc.validate_marketplace_driver(tenant(), &f.req).await), MarketplaceRefusal::DriverNotCarriers);
+        // A driver with no carrier at all is a platform driver, never a carrier's.
+        let d = f.req.driver_id.unwrap();
+        f.avail.marketplace.lock().unwrap().get_mut(&d).unwrap().carrier_id = None;
+        assert_eq!(refused(f.svc.validate_marketplace_driver(tenant(), &f.req).await), MarketplaceRefusal::DriverNotCarriers);
+    }
+
+    #[tokio::test]
+    async fn validate_refuses_unknown_and_other_tenant_drivers_as_not_found() {
+        let mut f = fixture();
+        let d = f.req.driver_id.unwrap();
+        f.avail.marketplace.lock().unwrap().get_mut(&d).unwrap().tenant_id = OTHER_TENANT;
+        assert_eq!(refused(f.svc.validate_marketplace_driver(tenant(), &f.req).await), MarketplaceRefusal::DriverNotFound);
+        f.req.driver_id = Some(Uuid::new_v4());
+        assert_eq!(refused(f.svc.validate_marketplace_driver(tenant(), &f.req).await), MarketplaceRefusal::DriverNotFound);
+    }
+
+    #[tokio::test]
+    async fn validate_refuses_an_inactive_driver() {
+        let f = fixture();
+        let d = f.req.driver_id.unwrap();
+        f.avail.marketplace.lock().unwrap().get_mut(&d).unwrap().is_active = false;
+        assert_eq!(refused(f.svc.validate_marketplace_driver(tenant(), &f.req).await), MarketplaceRefusal::DriverInactive);
+    }
+
+    #[tokio::test]
+    async fn validate_refuses_a_driver_with_an_active_assignment() {
+        let f = fixture();
+        let d = DriverId::from_uuid(f.req.driver_id.unwrap());
+        let a = DriverAssignment::new(tenant(), d, RouteId::new());
+        f.assignments.save(&a).await.unwrap();
+        assert_eq!(refused(f.svc.validate_marketplace_driver(tenant(), &f.req).await), MarketplaceRefusal::DriverBusy);
+    }
+
+    #[tokio::test]
+    async fn validate_refuses_when_the_hold_is_not_this_bookings() {
+        let f = fixture();
+        // Other booking holds it.
+        let mut other = f.req.clone();
+        other.booking_id = Uuid::new_v4();
+        assert_eq!(refused(f.svc.validate_marketplace_driver(tenant(), &other).await), MarketplaceRefusal::HoldMissing);
+        // Row back to pending (hold released).
+        f.queue.store.lock().unwrap().get_mut(&f.req.shipment_id).unwrap().status = "pending".into();
+        assert_eq!(refused(f.svc.validate_marketplace_driver(tenant(), &f.req).await), MarketplaceRefusal::HoldMissing);
+        // Row belongs to another tenant.
+        {
+            let mut g = f.queue.store.lock().unwrap();
+            let r = g.get_mut(&f.req.shipment_id).unwrap();
+            r.status = "held".into();
+            r.tenant_id = OTHER_TENANT;
+        }
+        assert_eq!(refused(f.svc.validate_marketplace_driver(tenant(), &f.req).await), MarketplaceRefusal::HoldMissing);
+        // No row at all.
+        f.queue.store.lock().unwrap().clear();
+        assert_eq!(refused(f.svc.validate_marketplace_driver(tenant(), &f.req).await), MarketplaceRefusal::HoldMissing);
+    }
+
+    #[tokio::test]
+    async fn assign_creates_one_assignment_with_zero_payout() {
+        let f = fixture();
+        let id = f.svc.assign_marketplace_driver(tenant(), &f.req).await.expect("assigned").assignment_id;
+
+        assert_eq!(status(&f), "dispatched");
+        let stored = f.assignments.store.lock().unwrap().clone();
+        assert_eq!(stored.len(), 1);
+        let a = stored.get(&id).expect("assignment saved under the returned id");
+        assert_eq!(a.driver_id.inner(), f.req.driver_id.unwrap());
+
+        let tasks = read_topic(&f.brokers, logisticos_events::topics::TASK_ASSIGNED);
+        assert_eq!(tasks.len(), 2, "pickup + delivery legs");
+        for t in &tasks {
+            let p = &t["data"];
+            assert_eq!(p["payout_cents"], serde_json::json!(0), "{t}");
+            assert_eq!(p["driver_id"], serde_json::json!(f.req.driver_id.unwrap().to_string()));
+            assert_eq!(p["assignment_id"], serde_json::json!(id.to_string()));
+            assert_eq!(p["driver_carrier_id"], serde_json::Value::Null, "mock driver repo has no carrier link");
+        }
+    }
+
+    #[tokio::test]
+    async fn assign_is_idempotent_per_booking() {
+        let f = fixture();
+        let first = f.svc.assign_marketplace_driver(tenant(), &f.req).await.expect("first");
+        let second = f.svc.assign_marketplace_driver(tenant(), &f.req).await.expect("second");
+        assert_eq!(first, second);
+        assert_eq!(f.assignments.store.lock().unwrap().len(), 1);
+        let tasks = read_topic(&f.brokers, logisticos_events::topics::TASK_ASSIGNED);
+        assert_eq!(tasks.len(), 2, "the repeat emitted nothing new");
+        let assigned = read_topic(&f.brokers, logisticos_events::topics::DRIVER_ASSIGNED);
+        assert_eq!(assigned.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_idempotent_repeat_with_another_driver_reports_the_original_driver() {
+        let mut f = fixture();
+        let first = f.svc.assign_marketplace_driver(tenant(), &f.req).await.expect("first");
+        assert_eq!(first.driver_id, f.req.driver_id.unwrap());
+        f.req.driver_id = Some(Uuid::new_v4());
+        let repeat = f.svc.assign_marketplace_driver(tenant(), &f.req).await.expect("repeat");
+        assert_eq!(repeat.assignment_id, first.assignment_id);
+        assert_eq!(repeat.driver_id, first.driver_id, "the driver actually on the assignment");
+        assert_eq!(f.assignments.store.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_refused_assign_changes_nothing() {
+        let mut f = fixture();
+        f.req.carrier_id = Some(Uuid::new_v4());
+        match f.svc.assign_marketplace_driver(tenant(), &f.req).await {
+            Err(MarketplaceAssignError::Refused(MarketplaceRefusal::DriverNotCarriers)) => {}
+            other => panic!("unexpected {other:?}"),
+        }
+        assert_eq!(status(&f), "held");
+        assert!(f.assignments.store.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn assign_does_not_touch_an_ordinary_pending_row() {
+        let f = fixture();
+        {
+            let mut g = f.queue.store.lock().unwrap();
+            let r = g.get_mut(&f.req.shipment_id).unwrap();
+            r.status = "pending".into();
+            r.marketplace_booking_id = None;
+        }
+        assert_eq!(
+            refused(f.svc.assign_marketplace_driver(tenant(), &f.req).await.map(|_| ())),
+            MarketplaceRefusal::HoldMissing
+        );
+        assert_eq!(status(&f), "pending");
+    }
+
+    #[tokio::test]
+    async fn a_failed_assign_returns_the_row_to_held_not_pending() {
+        // Make the assignment save fail after the claim.
+        struct FailingAssignments(MockAssignmentRepo);
+        #[async_trait]
+        impl DriverAssignmentRepository for FailingAssignments {
+            async fn find_by_id(&self, id: Uuid) -> anyhow::Result<Option<DriverAssignment>> { self.0.find_by_id(id).await }
+            async fn find_active_by_driver(&self, d: &DriverId) -> anyhow::Result<Option<DriverAssignment>> { self.0.find_active_by_driver(d).await }
+            async fn save(&self, a: &DriverAssignment) -> anyhow::Result<()> { self.0.save(a).await }
+            async fn cancel_active_for_driver(&self, d: &DriverId) -> anyhow::Result<bool> { self.0.cancel_active_for_driver(d).await }
+            async fn cancel_active_for_route(&self, t: Uuid, r: Uuid) -> anyhow::Result<bool> { self.0.cancel_active_for_route(t, r).await }
+            async fn find_route_for_outcome(&self, t: Uuid, a: Option<Uuid>, b: Option<Uuid>) -> anyhow::Result<Option<Uuid>> { self.0.find_route_for_outcome(t, a, b).await }
+            async fn close_if_finished(&self, t: Uuid, r: Uuid) -> anyhow::Result<bool> { self.0.close_if_finished(t, r).await }
+            async fn close_finished_assignments(&self, l: i64) -> anyhow::Result<u64> { self.0.close_finished_assignments(l).await }
+            async fn save_with_expected_tasks(&self, _a: &DriverAssignment, _e: i32) -> anyhow::Result<()> {
+                anyhow::bail!("db down")
+            }
+        }
+        let f = fixture();
+        let svc = DriverAssignmentService::new(
+            Arc::new(MockRouteRepo::default()) as _,
+            Arc::new(FailingAssignments(f.assignments.clone())) as _,
+            Arc::new(f.avail.clone()) as _,
+            Arc::new(logisticos_events::producer::KafkaProducer::new(&f.brokers).expect("producer")),
+            None,
+            Arc::new(f.queue.clone()) as _,
+        );
+        match svc.assign_marketplace_driver(tenant(), &f.req).await {
+            Err(MarketplaceAssignError::Other(_)) => {}
+            other => panic!("unexpected {other:?}"),
+        }
+        assert_eq!(status(&f), "held", "a failed assign must not release the shipment to platform dispatch");
+        assert!(f.queue.assignments.lock().unwrap().is_empty());
+        // And the same booking can retry successfully afterwards.
+        f.svc.assign_marketplace_driver(tenant(), &f.req).await.expect("retry");
+    }
+    #[tokio::test]
+    async fn losing_the_claim_to_a_finished_concurrent_assign_returns_the_winners_id() {
+        let f = fixture();
+        let driver = DriverId::from_uuid(f.req.driver_id.unwrap());
+        let winner = DriverAssignment::new(tenant(), driver, RouteId::new());
+        let winner_id = winner.id;
+        *f.queue.race_winner.lock().unwrap() = Some((f.assignments.clone(), winner));
+        let got = f.svc.assign_marketplace_driver(tenant(), &f.req).await.expect("winner's id, not a refusal");
+        assert_eq!(got.assignment_id, winner_id);
+        assert_eq!(f.assignments.store.lock().unwrap().len(), 1, "the loser created nothing");
+    }
+
+    #[tokio::test]
+    async fn an_in_flight_claim_is_retryable_never_a_refusal_or_a_phantom_id() {
+        let f = fixture();
+        // Winner claimed (row dispatched, id recorded) but has not saved the assignment yet.
+        {
+            f.queue.store.lock().unwrap().get_mut(&f.req.shipment_id).unwrap().status = "dispatched".into();
+            f.queue.assignments.lock().unwrap().insert(f.req.shipment_id, Uuid::new_v4());
+        }
+        match f.svc.assign_marketplace_driver(tenant(), &f.req).await {
+            Err(MarketplaceAssignError::Other(logisticos_errors::AppError::ServiceUnavailable(_))) => {}
+            other => panic!("expected a retryable 503, got {other:?}"),
+        }
+        assert!(f.assignments.store.lock().unwrap().is_empty());
+    }
+
+    // -- internal secret on the route --------------------------------------
+
+    fn marketplace_app(f: &Fixture, secret: &str, report_only: bool) -> Router {
+        let kafka = create_noop_kafka();
+        let queue_arc: Arc<dyn DispatchQueueRepository> = Arc::new(f.queue.clone());
+        let avail_arc: Arc<dyn DriverAvailabilityRepository> = Arc::new(f.avail.clone());
+        let offer_pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://unused:unused@127.0.0.1:1/unused")
+            .expect("lazy");
+        let svc = Arc::new(DriverAssignmentService::new(
+            Arc::new(MockRouteRepo::default()) as _,
+            Arc::new(f.assignments.clone()) as _,
+            Arc::clone(&avail_arc),
+            Arc::clone(&kafka),
+            None,
+            Arc::clone(&queue_arc),
+        ));
+        let state = Arc::new(AppState {
+            home: None,
+            dispatch_service: svc,
+            offer_service: Arc::new(OfferService::new(
+                Arc::new(PgTaskOfferRepository::new(offer_pool)),
+                Arc::clone(&queue_arc),
+                avail_arc,
+                kafka,
+                None,
+            )),
+            jwt: Arc::new(JwtService::new(TEST_JWT_SECRET, 3600, 86400)),
+            queue_repo: queue_arc,
+            drivers_repo: Arc::new(MockDriverProfilesRepo),
+        });
+        logisticos_dispatch::api::http::marketplace_router(
+            logisticos_auth::internal::InternalGuard::new(secret, report_only),
+        ).with_state(state)
+    }
+
+    fn post_release(f: &Fixture, header: Option<&str>) -> Request<Body> {
+        let mut b = Request::builder()
+            .method(Method::POST)
+            .uri("/v1/internal/marketplace/holds/release")
+            .header(header::CONTENT_TYPE, "application/json");
+        if let Some(h) = header {
+            b = b.header(logisticos_auth::internal::HEADER, h);
+        }
+        b.body(Body::from(serde_json::json!({
+            "tenant_id": f.req.tenant_id, "shipment_id": f.req.shipment_id, "booking_id": f.req.booking_id,
+        }).to_string())).unwrap()
+    }
+
+    #[tokio::test]
+    async fn ended_release_route_maps_driver_active_to_409_and_the_rest_to_200() {
+        use logisticos_dispatch::infrastructure::db::EndedRelease;
+        let f = fixture();
+        let app = marketplace_app(&f, "s3cret", false);
+        let req = |f: &Fixture| Request::builder()
+            .method(Method::POST)
+            .uri("/v1/internal/marketplace/holds/release")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(logisticos_auth::internal::HEADER, "s3cret")
+            .body(Body::from(serde_json::json!({
+                "tenant_id": f.req.tenant_id, "shipment_id": f.req.shipment_id,
+                "booking_id": f.req.booking_id, "include_dispatched": true,
+            }).to_string())).unwrap();
+        for (outcome, status, body) in [
+            (EndedRelease::DriverActive, StatusCode::CONFLICT, "DRIVER_ACTIVE"),
+            (EndedRelease::Released, StatusCode::OK, r#""released":true"#),
+            (EndedRelease::NothingHeld, StatusCode::OK, r#""released":false"#),
+        ] {
+            *f.queue.ended.lock().unwrap() = Some(outcome);
+            let resp = send(app.clone(), req(&f)).await;
+            assert_eq!(resp.status(), status, "{outcome:?}");
+            let bytes = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
+            let text = String::from_utf8_lossy(&bytes);
+            assert!(text.contains(body), "{outcome:?}: {text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn marketplace_routes_need_the_internal_secret_even_in_report_mode() {
+        let f = fixture();
+        // Enforced even when the guard is built report-only? No: the router is
+        // built enforcing by `router()`; here the guard itself is enforcing.
+        let app = marketplace_app(&f, "s3cret", false);
+        assert_eq!(send(app.clone(), post_release(&f, None)).await.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(send(app.clone(), post_release(&f, Some("wrong"))).await.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(send(app, post_release(&f, Some("s3cret"))).await.status(), StatusCode::OK);
+        // An unset secret refuses everyone.
+        let app = marketplace_app(&f, "", false);
+        assert_eq!(send(app.clone(), post_release(&f, None)).await.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(send(app, post_release(&f, Some(""))).await.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn the_real_router_refuses_marketplace_calls_when_report_mode_is_on() {
+        // internal_router uses InternalGuard::from_env (honours report mode);
+        // the marketplace routes must not. Report mode set, no header, no secret.
+        std::env::set_var(logisticos_auth::internal::MODE_ENV, "report");
+        std::env::remove_var(logisticos_auth::internal::SECRET_ENV);
+        let f = fixture();
+        let state_app = {
+            let jwt = Arc::new(JwtService::new(TEST_JWT_SECRET, 3600, 86400));
+            let kafka = create_noop_kafka();
+            let queue_arc: Arc<dyn DispatchQueueRepository> = Arc::new(f.queue.clone());
+            let avail_arc: Arc<dyn DriverAvailabilityRepository> = Arc::new(f.avail.clone());
+            let pool = sqlx::postgres::PgPoolOptions::new()
+                .connect_lazy("postgres://unused:unused@127.0.0.1:1/unused").expect("lazy");
+            router(Arc::new(AppState {
+                home: None,
+                dispatch_service: Arc::new(DriverAssignmentService::new(
+                    Arc::new(MockRouteRepo::default()) as _,
+                    Arc::new(f.assignments.clone()) as _,
+                    Arc::clone(&avail_arc), Arc::clone(&kafka), None, Arc::clone(&queue_arc))),
+                offer_service: Arc::new(OfferService::new(
+                    Arc::new(PgTaskOfferRepository::new(pool)), Arc::clone(&queue_arc), avail_arc, kafka, None)),
+                jwt,
+                queue_repo: queue_arc,
+                drivers_repo: Arc::new(MockDriverProfilesRepo),
+            }))
+        };
+        let status = send(state_app, post_release(&f, None)).await.status();
+        std::env::remove_var(logisticos_auth::internal::MODE_ENV);
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
     }
 }

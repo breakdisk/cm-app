@@ -16,6 +16,12 @@ pub trait CourierRepository: Send + Sync {
     async fn find_by_user(&self, tenant_id: Uuid, user_id: Uuid) -> anyhow::Result<Option<Courier>>;
     async fn save(&self, courier: &Courier) -> anyhow::Result<()>;
 
+    /// Refresh only the cached position. A position arrives every few seconds,
+    /// so writing the whole row from an earlier read would undo a suspension or
+    /// status change made in between.
+    async fn record_position(&self, tenant_id: Uuid, courier_id: Uuid, lat: f64, lng: f64)
+        -> anyhow::Result<()>;
+
     /// Every courier in the tenant, newest first. The ops roster.
     ///
     /// Deliberately unfiltered by status: the surface that manages couriers has

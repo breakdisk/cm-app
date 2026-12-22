@@ -5,11 +5,6 @@
  * booking from `accepted` to `in_transit` and stamps driver + timestamp +
  * optional notes. No printable artifact (shipment receipt is the customer
  * handover document); this modal only captures the state transition.
- *
- * Production: POST /v1/marketplace/bookings/{id}/pickup with
- * { picked_up_by, pickup_notes }; server emits `shipment.picked_up` on Kafka
- * and the engagement engine fires the customer's "driver has your package"
- * notification.
  */
 
 import { useState } from "react";
@@ -138,7 +133,7 @@ export function PickupModal({ open, onClose, booking, onConfirm }: Props) {
             </div>
 
             {/* Actions */}
-            <div className="flex items-center justify-end gap-2 border-t border-glass-border px-5 py-3">
+            <div className="flex flex-wrap items-center justify-end gap-2 border-t border-glass-border px-5 py-3">
               <button
                 onClick={onClose}
                 disabled={busy}
