@@ -1037,7 +1037,13 @@ impl DispatchService {
         // duplicate stops here rather than relying on the consumer to absorb
         // it, and an offline queue is not told to park a milestone that
         // succeeded.
+        // The exception is an earlier attempt that completed the job and then
+        // failed to credit it: finish that here. The store credits a job once,
+        // and `Delivered` is published by whichever attempt wrote the credit.
         if a.status == AssignmentStatus::Completed {
+            if self.credit_courier(&a).await? {
+                self.emit_delivered(&a, device_timestamp).await;
+            }
             return Ok(DeliveryOutcome::Accepted);
         }
         // Being offered a job is not carrying it. `offer_to_nearest` addresses
@@ -1073,19 +1079,24 @@ impl DispatchService {
         // in the courier's hand the moment the door closes, and a delivery
         // recorded without it would show them in credit for money they are
         // holding — which is what a payout run would then hand them again.
-        if a.trip_cents > 0 || a.tip_cents > 0 || a.cod_amount_cents > 0 {
-            self.credit_courier(&a).await?;
-        }
+        self.credit_courier(&a).await?;
+        self.emit_delivered(&a, device_timestamp).await;
+        Ok(DeliveryOutcome::Accepted)
+    }
 
+    async fn emit_delivered(
+        &self,
+        a: &CourierAssignment,
+        device_timestamp: Option<chrono::DateTime<chrono::Utc>>,
+    ) {
         self.emit(CourierEvent::Delivered {
-            tenant_id,
+            tenant_id: a.tenant_id,
             product: a.product.as_str().to_string(),
             external_ref: a.external_ref,
             courier_id: a.courier_id,
             device_timestamp,
         })
         .await;
-        Ok(DeliveryOutcome::Accepted)
     }
 
     /// Why this job cannot be completed yet, if a declared pickup was never
@@ -1150,7 +1161,14 @@ impl DispatchService {
     /// The amounts come from the assignment, which is where the offering
     /// product declared them — field-ops never computes pay, because that would
     /// mean a platform tier knowing every product's tariff.
-    async fn credit_courier(&self, a: &CourierAssignment) -> anyhow::Result<()> {
+    ///
+    /// Returns whether this call wrote the credit: `false` when the job pays
+    /// and collects nothing, or was already credited.
+    async fn credit_courier(&self, a: &CourierAssignment) -> anyhow::Result<bool> {
+        if a.trip_cents <= 0 && a.tip_cents <= 0 && a.cod_amount_cents <= 0 {
+            return Ok(false);
+        }
+
         let period = current_period();
         let mut ledger = match self
             .ledgers
@@ -1176,7 +1194,7 @@ impl DispatchService {
             .entry_exists_for_job(a.tenant_id, a.courier_id, a.external_ref)
             .await?
         {
-            return Ok(());
+            return Ok(false);
         }
 
         // Guarded rather than unconditional: a cash-only job with no trip pay
@@ -1192,7 +1210,8 @@ impl DispatchService {
         if a.cod_amount_cents > 0 {
             ledger.record_cod_collected(a.cod_amount_cents, a.external_ref);
         }
-        self.ledgers.save(&ledger).await
+        self.ledgers.save(&ledger).await?;
+        Ok(true)
     }
 
     /// Fire-and-forget. The state change is already committed; failing it
@@ -3179,6 +3198,22 @@ mod milestone_authorization {
         let (a, b) = tokio::join!(deliver(&f), deliver(&f));
 
         assert_eq!((a, b), (DeliveryOutcome::Accepted, DeliveryOutcome::Accepted));
+        assert_eq!(f.ledgers.saved.lock().unwrap().len(), 1);
+        assert_eq!(*f.events.emitted.lock().unwrap(), vec!["delivered"]);
+    }
+
+    #[tokio::test]
+    async fn a_credit_that_failed_is_written_by_the_retry_and_only_once() {
+        let f = fixture();
+        f.ledgers.fail_next.store(true, std::sync::atomic::Ordering::SeqCst);
+
+        assert!(f.svc.mark_delivered(TENANT, f.holder, f.assignment, None).await.is_err());
+        assert!(f.ledgers.saved.lock().unwrap().is_empty());
+        assert!(f.events.emitted.lock().unwrap().is_empty());
+
+        assert_eq!(deliver(&f).await, DeliveryOutcome::Accepted);
+        assert_eq!(deliver(&f).await, DeliveryOutcome::Accepted);
+
         assert_eq!(f.ledgers.saved.lock().unwrap().len(), 1);
         assert_eq!(*f.events.emitted.lock().unwrap(), vec!["delivered"]);
     }
