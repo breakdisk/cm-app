@@ -66,6 +66,7 @@ const NAV_ITEMS: NavItem[] = [
   { label: "Carriers",         href: "/carriers",    icon: Boxes,      requiredPermission: "carriers:read"      },
   { label: "Marketplace",      href: "/marketplace", icon: Store                                                },
   { label: "OmniDeliv Vendors",href: "/vendors",     icon: Store,      requiredPermission: "vendors:manage"     },
+  { label: "Delivery orders",  href: "/omnideliv-orders", icon: Store, requiredPermission: "vendors:manage" },
   // Table QR ordering. Operator-owned on purpose: a foodcourt venue spans
   // many vendors, each a separate merchant account this same permission
   // approved, so no single merchant can own the link between them.
