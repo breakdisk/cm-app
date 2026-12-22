@@ -36,6 +36,7 @@ pub struct Fee {
     pub kind:         FeeKind,
     pub tenant_id:    Uuid,
     pub carrier_id:   Uuid,
+    pub job_id:       Uuid,
     pub shipment_id:  Uuid,
     pub awb:          String,
     pub attempt_no:   i32,
@@ -45,11 +46,12 @@ pub struct Fee {
 }
 
 impl Fee {
-    /// One delivery fee per shipment for its whole life; one failed fee per attempt.
+    /// One delivery fee per shipment for its whole life; one failed fee per
+    /// attempt of a job, since a returned shipment can become a new job.
     pub fn idempotency_key(&self) -> String {
         match self.kind {
             FeeKind::Delivery => format!("fee:{}", self.shipment_id),
-            FeeKind::FailedAttempt => format!("failfee:{}:{}", self.shipment_id, self.attempt_no),
+            FeeKind::FailedAttempt => format!("failfee:{}:{}", self.job_id, self.attempt_no),
         }
     }
 }
@@ -81,6 +83,7 @@ pub fn fee_for(job: &PartnerJobChanged) -> Result<Option<Fee>, String> {
         kind,
         tenant_id:    job.tenant_id,
         carrier_id:   job.carrier_id,
+        job_id:       job.job_id,
         shipment_id:  job.shipment_id,
         awb:          job.awb.clone(),
         attempt_no:   job.attempt_no,
@@ -220,6 +223,6 @@ mod tests {
         assert_eq!(f.idempotency_key(), format!("fee:{}", j.shipment_id));
         let j = job("failed", 1, 1, true);
         let f = fee_for(&j).expect("ok").expect("fee");
-        assert_eq!(f.idempotency_key(), format!("failfee:{}:2", j.shipment_id));
+        assert_eq!(f.idempotency_key(), format!("failfee:{}:2", j.job_id));
     }
 }

@@ -75,6 +75,7 @@ mod tests {
     use uuid::Uuid;
 
     struct Job {
+        id:       Uuid,
         tenant:   Uuid,
         carrier:  Uuid,
         shipment: Uuid,
@@ -82,12 +83,12 @@ mod tests {
 
     impl Job {
         fn new() -> Self {
-            Self { tenant: Uuid::new_v4(), carrier: Uuid::new_v4(), shipment: Uuid::new_v4() }
+            Self { id: Uuid::new_v4(), tenant: Uuid::new_v4(), carrier: Uuid::new_v4(), shipment: Uuid::new_v4() }
         }
 
         fn event(&self, status: &str, attempt: i32, fee: i64, evidence_ok: bool) -> serde_json::Value {
             let data = serde_json::json!({
-                "job_id": Uuid::new_v4(), "tenant_id": self.tenant, "shipment_id": self.shipment,
+                "job_id": self.id, "tenant_id": self.tenant, "shipment_id": self.shipment,
                 "awb": "AWB-1", "carrier_id": self.carrier, "status": status, "attempt_no": attempt,
                 "rate_id": Uuid::new_v4(), "delivery_fee_cents": fee,
                 "failed_attempt_fee_cents": 700, "currency": "PHP", "evidence_ok": evidence_ok,
@@ -130,6 +131,27 @@ mod tests {
             job.ledger(&repo).await,
             vec![("delivery_fee".to_owned(), 2500), ("failed_attempt_fee".to_owned(), 700)]
         );
+    }
+
+    #[tokio::test]
+    async fn each_job_of_a_shipment_earns_its_own_failed_fee() {
+        let Some(pool) = pool().await else { return };
+        let repo = PartnerLedgerRepo::new(pool);
+        let first = Job::new();
+        // The shipment came back and went to another store as a new job.
+        let second = Job { id: Uuid::new_v4(), carrier: Uuid::new_v4(), ..first };
+        for job in [&first, &second] {
+            for status in ["failed", "return_pending", "failed"] {
+                handle(&repo, job.event(status, 1, 2500, true)).await.expect("handled");
+            }
+        }
+        for job in [&first, &second] {
+            assert_eq!(job.ledger(&repo).await, vec![("failed_attempt_fee".to_owned(), 700)]);
+        }
+
+        handle(&repo, first.event("delivered", 2, 2500, false)).await.expect("handled");
+        handle(&repo, second.event("delivered", 2, 2500, false)).await.expect("handled");
+        assert_eq!(second.ledger(&repo).await.len(), 1, "one delivery fee per shipment");
     }
 
     #[tokio::test]
