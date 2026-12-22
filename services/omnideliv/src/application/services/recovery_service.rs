@@ -10,7 +10,7 @@ use std::sync::Arc;
 use chrono::{DateTime, Duration, Utc};
 
 use crate::application::services::order_payments::OrderPayments;
-use crate::application::services::order_refunds::{request_refund, RefundPolicy};
+use crate::application::services::order_refunds::{request_refund, settle_payment, RefundPolicy};
 use crate::application::services::{offer_withdrawal, CourierDispatch};
 use crate::infrastructure::messaging::{NoopOrderEvents, OrderEvents};
 use crate::domain::entities::{
@@ -235,9 +235,9 @@ impl RecoveryService {
         self
     }
 
-    /// Retries every refund that is owed and not yet confirmed: failed or
-    /// cancelled orders whose payment is still `Captured` (the request never
-    /// succeeded) or `RefundPending` (payments accepted it but we never saw
+    /// Retries every release or refund that is owed and not yet confirmed:
+    /// failed or cancelled orders whose payment is still `Authorized` (the void
+    /// never landed), `Captured` (the request never succeeded) or `RefundPending` (payments accepted it but we never saw
     /// `payment.intent.refunded`).
     ///
     /// Safe to repeat without limit. Payments treats a repeated refund request as
@@ -261,9 +261,17 @@ impl RecoveryService {
                 None => "order_cancelled".to_string(),
             };
 
-            if let Err(e) = request_refund(
-                &mut order, &*self.payments, &*self.telemetry, self.refund_policy, &reason,
-            ).await {
+            // A hold still open on an ended order is voided, not refunded.
+            let released = if was == PaymentStatus::Authorized {
+                settle_payment(
+                    &mut order, &*self.payments, &*self.telemetry, self.refund_policy, &reason,
+                ).await
+            } else {
+                request_refund(
+                    &mut order, &*self.payments, &*self.telemetry, self.refund_policy, &reason,
+                ).await
+            };
+            if let Err(e) = released {
                 tracing::error!(%order_id, err = %e, "refund retry failed — will retry next sweep tick");
                 continue;
             }
@@ -643,7 +651,8 @@ mod sweep_tests {
         async fn find_refund_outstanding(&self) -> anyhow::Result<Vec<Order>> {
             Ok(self.0.lock().unwrap().iter()
                 .filter(|o| matches!(o.status, OrderStatus::Failed | OrderStatus::Cancelled)
-                    && matches!(o.payment_status, PaymentStatus::Captured | PaymentStatus::RefundPending))
+                    && matches!(o.payment_status, PaymentStatus::Authorized
+                        | PaymentStatus::Captured | PaymentStatus::RefundPending))
                 .cloned()
                 .collect())
         }
@@ -919,6 +928,25 @@ mod sweep_tests {
         svc.sweep().await.unwrap();
         assert_eq!(dispatch.withdrawn.lock().unwrap().as_slice(), &[id]);
         assert!(orders.2.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_ended_order_still_holding_an_authorization_is_voided() {
+        let (mut order, intent_id) = authorized_online_order(0);
+        order.status = OrderStatus::Cancelled;
+        let id = order.id;
+        let orders = Arc::new(Orders::seeded(vec![order]));
+        let payments = Arc::new(Payments::default());
+        let svc = RecoveryService::new(
+            orders.clone(), Arc::new(Telemetry::default()), Arc::new(Dispatch::default()),
+            payments.clone(), TEST_TIMEOUT_MINS,
+        );
+        // The fake lists every order as awaiting a courier; the status keeps
+        // this one out of the no-courier timeout.
+        svc.sweep().await.unwrap();
+
+        assert_eq!(payments.void_calls.lock().unwrap().as_slice(), &[intent_id]);
+        assert_eq!(orders.get(id).payment_status, PaymentStatus::Voided);
     }
 
     /// Still inside the window — must not void yet, and must not fall through

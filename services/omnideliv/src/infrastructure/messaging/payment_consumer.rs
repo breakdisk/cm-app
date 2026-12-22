@@ -26,6 +26,9 @@
 //!   payments): move the order's payment to `Refunded`, record the amount, and
 //!   tell the customer.
 //!
+//! An authorization that lands on an order already cancelled or failed is
+//! released at once; the recovery sweep retries a release that fails.
+//!
 //! Every handler is idempotent against Kafka's at-least-once redelivery.
 
 use std::sync::Arc;
@@ -38,9 +41,11 @@ use logisticos_events::{
 };
 use uuid::Uuid;
 
+use crate::application::services::order_payments::OrderPayments;
+use crate::application::services::order_refunds::{settle_payment, RefundPolicy};
 use crate::application::services::{CourierDispatch, FIRST_OFFER_RADIUS_KM};
 use crate::domain::entities::telemetry::event_type;
-use crate::domain::entities::{OrderStatus, PaymentStatus, TelemetryEvent};
+use crate::domain::entities::{Order, OrderStatus, PaymentStatus, TelemetryEvent};
 use crate::domain::repositories::{OrderRepository, TelemetryRepository};
 
 /// Purpose tag `CheckoutService::place`'s `Online` branch stamps on every
@@ -53,6 +58,7 @@ const OMNIDELIV_ORDER_PURPOSE: &str = "omnideliv_order";
 /// that topic, and filters to `purpose == "omnideliv_order"` before acting —
 /// any other purpose (order-intake's `shipping_fee`, or a future one) is a
 /// silent no-op here, not an error.
+#[allow(clippy::too_many_arguments)]
 pub async fn handle(
     topic: &str,
     json: serde_json::Value,
@@ -61,6 +67,7 @@ pub async fn handle(
     dispatch: &Arc<dyn CourierDispatch>,
     vendor_events: &Arc<dyn super::VendorLegEvents>,
     order_events: &Arc<dyn super::OrderEvents>,
+    payments: &Arc<dyn OrderPayments>,
 ) -> anyhow::Result<()> {
     match topic {
         topics::PAYMENT_INTENT_AUTHORIZED => {
@@ -69,7 +76,10 @@ pub async fn handle(
             if evt.data.purpose != OMNIDELIV_ORDER_PURPOSE {
                 return Ok(());
             }
-            handle_authorized(evt.tenant_id, evt.data.reference_id, evt.data.intent_id, orders, telemetry, dispatch, vendor_events).await
+            handle_authorized(
+                evt.tenant_id, evt.data.reference_id, evt.data.intent_id,
+                orders, telemetry, dispatch, vendor_events, payments,
+            ).await
         }
         topics::PAYMENT_INTENT_FAILED => {
             let evt: Event<PaymentIntentFailed> = serde_json::from_value(json)
@@ -155,6 +165,7 @@ async fn handle_refunded(
 /// resolved some other way since) is a no-op on the offer, though the
 /// (already-idempotent) `payment_authorized` transition still runs so a
 /// stale `payment_intent_id`/`payment_authorized_at` is never left behind.
+#[allow(clippy::too_many_arguments)]
 async fn handle_authorized(
     tenant_id: Uuid,
     order_id: Uuid,
@@ -163,6 +174,7 @@ async fn handle_authorized(
     telemetry: &Arc<dyn TelemetryRepository>,
     dispatch: &Arc<dyn CourierDispatch>,
     vendor_events: &Arc<dyn super::VendorLegEvents>,
+    payments: &Arc<dyn OrderPayments>,
 ) -> anyhow::Result<()> {
     let Some(mut order) = orders.find_by_id(tenant_id, order_id).await? else {
         // Not an error: the order may have been purged, or this is a replay
@@ -170,6 +182,10 @@ async fn handle_authorized(
         tracing::warn!(%order_id, "payment.intent.authorized for an unknown order");
         return Ok(());
     };
+
+    if matches!(order.status, OrderStatus::Cancelled | OrderStatus::Failed) {
+        return release_ended(order, intent_id, orders, telemetry, payments).await;
+    }
 
     let already_offered = order.status != OrderStatus::Placed;
 
@@ -249,6 +265,35 @@ async fn handle_authorized(
     Ok(())
 }
 
+/// The order ended before its hold landed: release it.
+async fn release_ended(
+    mut order: Order,
+    intent_id: Uuid,
+    orders: &Arc<dyn OrderRepository>,
+    telemetry: &Arc<dyn TelemetryRepository>,
+    payments: &Arc<dyn OrderPayments>,
+) -> anyhow::Result<()> {
+    match order.payment_status {
+        // Recorded before the release, so the sweep can find it if that fails.
+        PaymentStatus::Pending => {
+            order.payment_authorized(intent_id).map_err(|e| anyhow::anyhow!("{e}"))?;
+            orders.save(&order).await?;
+        }
+        PaymentStatus::Authorized => {}
+        status => {
+            tracing::info!(order_id = %order.id, ?status,
+                "authorization for an ended order whose payment already resolved");
+            return Ok(());
+        }
+    }
+
+    settle_payment(
+        &mut order, &**payments, &**telemetry, RefundPolicy::default(),
+        "order_ended_before_authorization",
+    ).await?;
+    orders.save(&order).await
+}
+
 /// The hold never landed (declined) or expired unused — cancel the order.
 /// Idempotent: an order whose payment already resolved (captured, voided, or
 /// already failed by an earlier delivery of this same event) is a no-op.
@@ -301,7 +346,84 @@ mod tests {
     use super::*;
     use std::sync::Mutex;
 
-    use crate::domain::entities::{Order, PaymentMethod, VendorLeg};
+    use crate::domain::entities::{PaymentMethod, VendorLeg};
+
+    #[derive(Default)]
+    struct Payments { voids: Mutex<Vec<Uuid>>, fails: std::sync::atomic::AtomicBool }
+    #[async_trait::async_trait]
+    impl OrderPayments for Payments {
+        async fn authorize(&self, _: Uuid, _: Uuid, _: i64, _: &str, _: &str)
+            -> anyhow::Result<crate::application::services::order_payments::AuthorizedIntent> { unreachable!() }
+        async fn capture(&self, _: Uuid, _: Option<i64>) -> anyhow::Result<()> { unreachable!() }
+        async fn void(&self, intent_id: Uuid) -> anyhow::Result<()> {
+            if self.fails.load(std::sync::atomic::Ordering::SeqCst) { anyhow::bail!("payments unreachable") }
+            self.voids.lock().unwrap().push(intent_id);
+            Ok(())
+        }
+        async fn refund(&self, _: Uuid, _: Option<i64>, _: &str) -> anyhow::Result<()> { unreachable!() }
+    }
+
+    fn no_payments() -> Arc<dyn OrderPayments> {
+        Arc::new(Payments::default())
+    }
+
+    /// Delivers `payment.intent.authorized` for `order` `times` times.
+    async fn authorize_ended(order: Order, payments: Arc<Payments>, times: usize)
+        -> (Vec<anyhow::Result<()>>, Order, usize, Uuid) {
+        let (order_id, intent) = (order.id, Uuid::new_v4());
+        let orders: Arc<dyn OrderRepository> = Arc::new(Orders(Mutex::new(vec![order])));
+        let telemetry: Arc<dyn TelemetryRepository> = Arc::new(Telemetry::default());
+        let dispatch = Arc::new(Dispatch::default());
+        let dispatch_trait: Arc<dyn CourierDispatch> = dispatch.clone();
+        let vendor_events: Arc<dyn super::super::VendorLegEvents> =
+            Arc::new(super::super::NoopVendorLegEvents);
+        let payments: Arc<dyn OrderPayments> = payments;
+        let mut results = Vec::new();
+        for _ in 0..times {
+            results.push(handle(
+                topics::PAYMENT_INTENT_AUTHORIZED, authorized_event(order_id, intent),
+                &orders, &telemetry, &dispatch_trait, &vendor_events, &noop_events(), &payments,
+            ).await);
+        }
+        let saved = orders.find_by_id(TENANT, order_id).await.unwrap().unwrap();
+        let offers = dispatch.calls.lock().unwrap().len();
+        (results, saved, offers, intent)
+    }
+
+    #[tokio::test]
+    async fn a_hold_that_lands_on_an_ended_order_is_released_once() {
+        let mut cancelled = online_order();
+        cancelled.cancel().unwrap();
+        let mut failed = online_order();
+        failed.fail("no vendor").unwrap();
+        let mut table = online_order().for_dine_in();
+        table.cancel().unwrap();
+
+        for order in [cancelled, failed, table] {
+            let status = order.status;
+            let payments = Arc::new(Payments::default());
+            let (results, saved, offers, intent) = authorize_ended(order, payments.clone(), 2).await;
+
+            assert!(results.iter().all(Result::is_ok), "{results:?}");
+            assert_eq!(payments.voids.lock().unwrap().as_slice(), &[intent]);
+            assert_eq!((saved.status, saved.payment_status), (status, PaymentStatus::Voided));
+            assert_eq!(offers, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_release_is_recorded_for_the_sweep() {
+        let mut order = online_order();
+        order.cancel().unwrap();
+        let payments = Arc::new(Payments::default());
+        payments.fails.store(true, std::sync::atomic::Ordering::SeqCst);
+
+        let (results, saved, _, intent) = authorize_ended(order, payments, 1).await;
+
+        assert!(results[0].is_err());
+        assert_eq!(saved.payment_status, PaymentStatus::Authorized);
+        assert_eq!(saved.payment_intent_id, Some(intent));
+    }
 
     fn noop_events() -> Arc<dyn super::super::OrderEvents> {
         Arc::new(super::super::NoopOrderEvents)
@@ -438,7 +560,7 @@ mod tests {
 
         let intent = Uuid::new_v4();
         handle(topics::PAYMENT_INTENT_AUTHORIZED, authorized_event(order_id, intent),
-               &orders, &telemetry, &dispatch_trait, &vendor_events, &noop_events()).await.unwrap();
+               &orders, &telemetry, &dispatch_trait, &vendor_events, &noop_events(), &no_payments()).await.unwrap();
 
         assert_eq!(dispatch.calls.lock().unwrap().len(), 1, "the courier must be offered exactly once");
         let saved = orders.find_by_id(TENANT, order_id).await.unwrap().unwrap();
@@ -464,9 +586,9 @@ mod tests {
 
         let intent = Uuid::new_v4();
         handle(topics::PAYMENT_INTENT_AUTHORIZED, authorized_event(order_id, intent),
-               &orders, &telemetry, &dispatch_trait, &vendor_events, &noop_events()).await.unwrap();
+               &orders, &telemetry, &dispatch_trait, &vendor_events, &noop_events(), &no_payments()).await.unwrap();
         handle(topics::PAYMENT_INTENT_AUTHORIZED, authorized_event(order_id, intent),
-               &orders, &telemetry, &dispatch_trait, &vendor_events, &noop_events()).await.unwrap();
+               &orders, &telemetry, &dispatch_trait, &vendor_events, &noop_events(), &no_payments()).await.unwrap();
 
         assert_eq!(dispatch.calls.lock().unwrap().len(), 1, "a redelivery must not offer a second time");
     }
@@ -487,7 +609,7 @@ mod tests {
             Arc::new(super::super::NoopVendorLegEvents);
 
         handle(topics::PAYMENT_INTENT_FAILED, failed_event(order_id, "card_declined"),
-               &orders, &telemetry, &dispatch_trait, &vendor_events, &noop_events()).await.unwrap();
+               &orders, &telemetry, &dispatch_trait, &vendor_events, &noop_events(), &no_payments()).await.unwrap();
 
         assert!(dispatch.calls.lock().unwrap().is_empty(), "a failed payment must never offer a courier");
         let saved = orders.find_by_id(TENANT, order_id).await.unwrap().unwrap();
@@ -517,7 +639,7 @@ mod tests {
             },
         )).unwrap();
 
-        handle(topics::PAYMENT_INTENT_AUTHORIZED, evt, &orders, &telemetry, &dispatch_trait, &vendor_events, &noop_events())
+        handle(topics::PAYMENT_INTENT_AUTHORIZED, evt, &orders, &telemetry, &dispatch_trait, &vendor_events, &noop_events(), &no_payments())
             .await.unwrap();
 
         assert!(dispatch.calls.lock().unwrap().is_empty());
@@ -555,7 +677,7 @@ mod tests {
         let telemetry: Arc<dyn TelemetryRepository> = Arc::new(Telemetry::default());
         let dispatch: Arc<dyn CourierDispatch> = Arc::new(Dispatch::default());
         let vendor_events: Arc<dyn super::super::VendorLegEvents> = Arc::new(super::super::NoopVendorLegEvents);
-        handle(topics::PAYMENT_INTENT_REFUNDED, evt, orders, &telemetry, &dispatch, &vendor_events, events)
+        handle(topics::PAYMENT_INTENT_REFUNDED, evt, orders, &telemetry, &dispatch, &vendor_events, events, &no_payments())
             .await.unwrap();
     }
 

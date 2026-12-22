@@ -184,7 +184,8 @@ impl OrderRepository for PgOrderRepository {
         let rows = sqlx::query(
             "SELECT * FROM omnideliv.orders
               WHERE status IN ('failed', 'cancelled')
-                AND payment_status IN ('captured', 'refund_pending')
+                AND (payment_status IN ('captured', 'refund_pending')
+                     OR (payment_status = 'authorized' AND payment_method = 'online'))
                 AND payment_intent_id IS NOT NULL
               ORDER BY placed_at ASC
               LIMIT 200",

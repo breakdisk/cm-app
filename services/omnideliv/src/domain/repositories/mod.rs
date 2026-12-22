@@ -372,8 +372,9 @@ pub trait OrderRepository: Send + Sync {
     /// the sweep only runs for tenants someone remembered to enumerate.
     async fn find_awaiting_courier(&self) -> anyhow::Result<Vec<Order>>;
 
-    /// Failed (or ops-cancelled) orders whose captured payment has not yet been
-    /// confirmed back to the customer: `payment_status` is `captured` (the
+    /// Failed (or cancelled) orders whose money has not yet been confirmed back
+    /// to the customer: `payment_status` is `authorized` on an online order (the
+    /// hold was never released), `captured` (the
     /// refund request never succeeded) or `refund_pending` (payments accepted
     /// it but `payment.intent.refunded` was never seen).
     ///

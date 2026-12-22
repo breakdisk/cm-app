@@ -242,3 +242,18 @@ async fn a_queued_offer_withdrawal_survives_a_save_and_is_listed_until_cleared()
     f.repo.set_offer_withdrawal_pending(f.tenant, o.id, false).await.unwrap();
     assert!(!queued(f.repo.find_offer_withdrawals_pending().await.unwrap()));
 }
+
+#[tokio::test]
+async fn an_ended_order_still_holding_an_authorization_is_listed_for_the_sweep() {
+    let Some(url) = database_url() else { return };
+    let f = Fixture::new(&url).await;
+    let mut ended = f.order(&[Pending], PaymentMethod::Online, true).await;
+    ended.cancel().expect("cancel");
+    f.repo.save(&ended).await.expect("save");
+    let live = f.order(&[Pending], PaymentMethod::Online, true).await;
+
+    let owed: Vec<Uuid> = f.repo.find_refund_outstanding().await.unwrap()
+        .into_iter().filter(|o| o.tenant_id == f.tenant).map(|o| o.id).collect();
+
+    assert_eq!(owed, vec![ended.id], "not {}", live.id);
+}
