@@ -4,8 +4,8 @@ use uuid::Uuid;
 
 use crate::domain::entities::{
     AssignmentException, AssignmentStatus, Courier, CourierAssignment, CourierEntryKind,
-    CourierLocation, CourierStatus, DispatchBlock, ExceptionReason, ExceptionResolution, ProductKey,
-    ResolveOutcome, ResolvedException,
+    CourierLocation, CourierStatus, DispatchBlock, ExceptionReason, ExceptionResolution,
+    OpenException, ProductKey, ResolveOutcome, ResolvedException,
 };
 use crate::domain::repositories::CourierRepository;
 use crate::domain::entities::CourierLedger;
@@ -94,7 +94,7 @@ struct NoExceptions;
 #[async_trait::async_trait]
 impl ExceptionRepository for NoExceptions {
     async fn record(&self, _: &AssignmentException) -> anyhow::Result<bool> { Ok(true) }
-    async fn list_open(&self, _: Uuid, _: i64) -> anyhow::Result<Vec<AssignmentException>> {
+    async fn list_open(&self, _: Uuid, _: i64) -> anyhow::Result<Vec<OpenException>> {
         Ok(vec![])
     }
     async fn resolve(&self, _: Uuid, _: Uuid, _: ExceptionResolution, _: Option<&str>, _: Uuid)
@@ -770,7 +770,7 @@ impl DispatchService {
 
     /// The ops queue: unresolved exceptions, oldest first.
     pub async fn open_exceptions(&self, tenant_id: Uuid, limit: i64)
-        -> anyhow::Result<Vec<AssignmentException>> {
+        -> anyhow::Result<Vec<OpenException>> {
         self.exceptions.list_open(tenant_id, limit).await
     }
 
@@ -2172,10 +2172,16 @@ mod milestone_authorization {
             Ok(true)
         }
         async fn list_open(&self, tenant_id: Uuid, _: i64)
-            -> anyhow::Result<Vec<AssignmentException>> {
+            -> anyhow::Result<Vec<OpenException>> {
             Ok(self.rows.lock().unwrap().iter()
                 .filter(|e| e.tenant_id == tenant_id && e.resolved_at.is_none())
-                .cloned().collect())
+                .map(|e| OpenException {
+                    exception: e.clone(),
+                    external_ref: Uuid::nil(),
+                    product: String::new(),
+                    courier_name: String::new(),
+                })
+                .collect())
         }
         async fn resolve(&self, tenant_id: Uuid, id: Uuid, resolution: ExceptionResolution,
                          _: Option<&str>, by: Uuid) -> anyhow::Result<ResolveOutcome> {
@@ -2388,8 +2394,8 @@ mod milestone_authorization {
         ).await.unwrap();
 
         let open = f.svc.open_exceptions(TENANT, 50).await.unwrap();
-        assert_eq!(open[0].goods_disposition.as_deref(), Some("left with the building concierge"));
-        assert_eq!(open[0].capture_lat, Some(14.5995));
+        assert_eq!(open[0].exception.goods_disposition.as_deref(), Some("left with the building concierge"));
+        assert_eq!(open[0].exception.capture_lat, Some(14.5995));
     }
 
     /// The assignment ids are handed to the dispatching product, so they are
@@ -2510,7 +2516,7 @@ mod milestone_authorization {
             None, None, None, Uuid::new_v4(), None,
         ).await.unwrap());
         f.events.emitted.lock().unwrap().clear();
-        f.svc.open_exceptions(TENANT, 50).await.unwrap()[0].id
+        f.svc.open_exceptions(TENANT, 50).await.unwrap()[0].exception.id
     }
 
     const OPS: Uuid = Uuid::from_u128(99);

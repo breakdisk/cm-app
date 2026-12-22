@@ -105,6 +105,17 @@ pub enum ResolveOutcome {
     AssignmentNotClaimed,
 }
 
+/// An unresolved exception as ops needs to read it: the report plus the job and
+/// courier behind it.
+#[derive(Debug, Clone)]
+pub struct OpenException {
+    pub exception: AssignmentException,
+    /// The offering product's job id, returned as it was given.
+    pub external_ref: Uuid,
+    pub product: String,
+    pub courier_name: String,
+}
+
 /// One report from a courier that a delivery could not be completed.
 ///
 /// Append-only in practice: nothing in Phase 1 updates a row after it is

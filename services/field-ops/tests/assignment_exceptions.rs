@@ -125,10 +125,10 @@ async fn a_replayed_client_ref_inserts_exactly_once() {
 
     let open = exceptions.list_open(tenant, 50).await.expect("list");
     assert_eq!(open.len(), 1);
-    assert_eq!(open[0].reason, ExceptionReason::CannotPay);
-    assert_eq!(open[0].note.as_deref(), Some("no cash at the door"));
-    assert_eq!(open[0].capture_lat, Some(14.5995));
-    assert!(open[0].resolved_at.is_none(), "a new exception is open");
+    assert_eq!(open[0].exception.reason, ExceptionReason::CannotPay);
+    assert_eq!(open[0].exception.note.as_deref(), Some("no cash at the door"));
+    assert_eq!(open[0].exception.capture_lat, Some(14.5995));
+    assert!(open[0].exception.resolved_at.is_none(), "a new exception is open");
 }
 
 /// The index keys on `(assignment_id, client_ref)`, not on the assignment

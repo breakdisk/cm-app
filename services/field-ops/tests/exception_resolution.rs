@@ -276,3 +276,21 @@ async fn an_unmarked_resolution_is_listed_until_marked_published() {
     fx.exceptions.mark_resolution_published(fx.tenant, e.id).await.expect("mark");
     assert!(listed().await.is_none());
 }
+
+/// Ops reads the queue by order, courier and product, not by short ids.
+#[tokio::test]
+async fn an_open_exception_names_its_job_and_courier_within_the_tenant() {
+    let Some(url) = database_url() else { return };
+    let fx = fixture(&url).await;
+    let other = fixture(&url).await;
+    let (a, e) = claimed_with_exception(&fx, 0).await;
+    claimed_with_exception(&other, 0).await;
+
+    let open = fx.exceptions.list_open(fx.tenant, 50).await.expect("list");
+
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0].exception.id, e.id);
+    assert_eq!(open[0].external_ref, a.external_ref);
+    assert_eq!(open[0].product, "omnideliv");
+    assert_eq!(open[0].courier_name, "Res Olve");
+}
