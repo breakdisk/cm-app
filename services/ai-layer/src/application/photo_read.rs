@@ -94,7 +94,7 @@ Copy only what is actually there: never invent or complete a name, phone number,
 postal code. Leave a field out when it is not there; never write a stand-in such as UNKNOWN or N/A. weight_kg only when a weight is stated; never \
 estimate one. dimensions_cm only when a size is stated, converted to centimetres (inches x 2.54); \
 never estimate one. country is a two-letter ISO code only when the address makes it plain. \
-postal_code is the ZIP or postal code exactly as written. Split an address line into its parts: the postal code goes in postal_code and the town or city in city, not left inside address (in 'PUROK 4 BRGY TIMMAGUAB STA. IGNACIA 2303 TARLAC', city is Sta. Ignacia, postal_code is 2303, the province Tarlac stays in address). Phones keep their country code.";
+postal_code is the ZIP or postal code exactly as written. Split an address line into its parts: the postal code goes in postal_code and the town or city in city, not left inside address (in 'PUROK 9 BRGY HALIMBAWA SAN KUNWARI 0000 SAMPLE PROVINCE', city is San Kunwari, postal_code is 0000, the province stays in address). Phones keep their country code.";
 
 const SYSTEM_PHOTO: &str = "You read one photo taken in a delivery app. It may show a parcel, a \
 shipping label or airway bill, a handwritten note with addresses, a document or envelope, a \
@@ -356,14 +356,14 @@ mod tests {
     fn a_stand_in_for_a_missing_field_is_a_blank() {
         let r = normalise(&json!({
             "kind": "parcel", "confidence": 0.9, "pieces": 1,
-            "sender": { "name": "<UNKNOWN>", "city": "N/A", "address": "RM.109 A3 BLDG", "postal_code": "<UNKNOWN>" },
-            "receiver": { "name": "Maribel De Leon", "city": "not provided" }
+            "sender": { "name": "<UNKNOWN>", "city": "N/A", "address": "UNIT 5 SAMPLE BLDG", "postal_code": "<UNKNOWN>" },
+            "receiver": { "name": "Testa Mockford", "city": "not provided" }
         }));
         assert_eq!(r.sender.name, "");
         assert_eq!(r.sender.city, "");
         assert_eq!(r.sender.postal_code, "");
-        assert_eq!(r.sender.address, "RM.109 A3 BLDG");
-        assert_eq!(r.receiver.name, "Maribel De Leon");
+        assert_eq!(r.sender.address, "UNIT 5 SAMPLE BLDG");
+        assert_eq!(r.receiver.name, "Testa Mockford");
         assert_eq!(r.receiver.city, "");
     }
 
