@@ -55,6 +55,28 @@ pub struct DispatchQueueRow {
     /// Set while the row is `held` for a marketplace (spot truck) booking.
     #[serde(default)]
     pub marketplace_booking_id: Option<Uuid>,
+    /// The customer's rescheduled date: not dispatched before it.
+    #[serde(default)]
+    pub not_before:             Option<chrono::DateTime<chrono::Utc>>,
+}
+
+/// What a customer's reschedule did to the queue.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RescheduleOutcome {
+    /// Back to `pending`; open offers closed, as `(offer_id, candidate ids)`.
+    Requeued { offers: Vec<(Uuid, Vec<Uuid>)> },
+    /// This event was applied before.
+    Duplicate,
+    /// Dispatch has no queue row for it under this tenant.
+    NotQueued,
+    /// A truck booking owns the row.
+    Booked,
+    Cancelled,
+    Delivered,
+    /// The shipment was dispatched after the request was made.
+    Superseded,
+    /// A driver has it now.
+    Active,
 }
 
 /// Result of trying to reserve a shipment for a marketplace booking.
@@ -479,6 +501,144 @@ impl PgDispatchQueueRepository {
     }
 }
 
+impl PgDispatchQueueRepository {
+    /// A customer asked for another delivery: put the shipment back in the
+    /// queue, not to be dispatched before `not_before`, in one transaction.
+    /// Refused while a driver has it. A new request is a fresh start, so the
+    /// attempt count goes back to zero.
+    pub async fn requeue_rescheduled(
+        &self,
+        tenant_id: Uuid,
+        event_id: Uuid,
+        requested_at: chrono::DateTime<chrono::Utc>,
+        shipment_id: Uuid,
+        not_before: chrono::DateTime<chrono::Utc>,
+    ) -> anyhow::Result<RescheduleOutcome> {
+        let mut tx = self.pool.begin().await?;
+
+        let fresh = sqlx::query(
+            "INSERT INTO dispatch.handled_reschedules (event_id, tenant_id, shipment_id)
+             VALUES ($1, $2, $3) ON CONFLICT (event_id) DO NOTHING",
+        )
+        .bind(event_id)
+        .bind(tenant_id)
+        .bind(shipment_id)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if fresh == 0 {
+            return Ok(RescheduleOutcome::Duplicate);
+        }
+
+        let row: Option<(String, Option<Uuid>, Option<chrono::DateTime<chrono::Utc>>)> = sqlx::query_as(
+            "SELECT status, marketplace_booking_id, dispatched_at FROM dispatch.dispatch_queue
+              WHERE shipment_id = $1 AND tenant_id = $2
+              FOR UPDATE",
+        )
+        .bind(shipment_id)
+        .bind(tenant_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+
+        // Every refusal below still records the event: it has been answered.
+        let refusal = match row {
+            None => Some(RescheduleOutcome::NotQueued),
+            Some((_, Some(_), _)) => Some(RescheduleOutcome::Booked),
+            Some((status, _, _)) if status == "held" => Some(RescheduleOutcome::Booked),
+            Some((status, _, _)) if status == "cancelled" => Some(RescheduleOutcome::Cancelled),
+            Some((_, _, Some(dispatched))) if dispatched > requested_at => Some(RescheduleOutcome::Superseded),
+            Some(_) => None,
+        };
+        if let Some(outcome) = refusal {
+            tx.commit().await?;
+            return Ok(outcome);
+        }
+
+        // (status, route has a failed leg for this shipment)
+        let tasks: Vec<(String, String, bool)> = sqlx::query_as(
+            "SELECT t.task_type, t.status,
+                    EXISTS (SELECT 1 FROM driver_ops.tasks f
+                             WHERE f.route_id = t.route_id AND f.shipment_id = t.shipment_id
+                               AND f.status = 'failed')
+               FROM driver_ops.tasks t
+              WHERE t.shipment_id = $1
+                FOR UPDATE OF t",
+        )
+        .bind(shipment_id)
+        .fetch_all(&mut *tx)
+        .await?;
+        if tasks.iter().any(|(kind, status, _)| kind == "delivery" && status == "completed") {
+            tx.commit().await?;
+            return Ok(RescheduleOutcome::Delivered);
+        }
+        // A leg still pending after its sibling failed is left over, not work.
+        let under_way = tasks
+            .iter()
+            .any(|(_, status, failed)| status == "in_progress" || (status == "pending" && !failed));
+        // Assigned, but driver-ops has not written the legs yet.
+        let in_flight: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+                SELECT 1 FROM dispatch.driver_assignments a
+                 WHERE a.tenant_id = $2 AND a.status IN ('pending', 'accepted')
+                   AND (a.shipment_id = $1
+                        OR EXISTS (SELECT 1 FROM dispatch.route_stops s
+                                    WHERE s.route_id = a.route_id AND s.shipment_id = $1))
+                   AND NOT EXISTS (SELECT 1 FROM driver_ops.tasks t
+                                    WHERE t.route_id = a.route_id AND t.shipment_id = $1))",
+        )
+        .bind(shipment_id)
+        .bind(tenant_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if under_way || in_flight {
+            tx.commit().await?;
+            return Ok(RescheduleOutcome::Active);
+        }
+
+        sqlx::query(
+            "UPDATE driver_ops.tasks SET status = 'cancelled'
+              WHERE shipment_id = $1 AND status = 'pending'",
+        )
+        .bind(shipment_id)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query(
+            "UPDATE dispatch.dispatch_queue
+                SET status = 'pending', dispatched_at = NULL, not_before = $3,
+                    auto_dispatch_attempts = 0, last_dispatch_error = NULL, last_attempt_at = NULL
+              WHERE shipment_id = $1 AND tenant_id = $2",
+        )
+        .bind(shipment_id)
+        .bind(tenant_id)
+        .bind(not_before)
+        .execute(&mut *tx)
+        .await?;
+
+        let offer_ids: Vec<Uuid> = sqlx::query_scalar(
+            "UPDATE dispatch.task_offers SET status = 'cancelled'
+              WHERE shipment_id = $1 AND tenant_id = $2 AND status = 'open'
+              RETURNING id",
+        )
+        .bind(shipment_id)
+        .bind(tenant_id)
+        .fetch_all(&mut *tx)
+        .await?;
+        let mut offers = Vec::with_capacity(offer_ids.len());
+        for offer_id in offer_ids {
+            let candidates: Vec<Uuid> =
+                sqlx::query_scalar("SELECT driver_id FROM dispatch.task_offer_candidates WHERE offer_id = $1")
+                    .bind(offer_id)
+                    .fetch_all(&mut *tx)
+                    .await?;
+            offers.push((offer_id, candidates));
+        }
+
+        tx.commit().await?;
+        Ok(RescheduleOutcome::Requeued { offers })
+    }
+}
+
 #[async_trait]
 impl DispatchQueueRepository for PgDispatchQueueRepository {
     async fn is_cancelled(&self, shipment_id: Uuid) -> anyhow::Result<bool> {
@@ -556,7 +716,7 @@ impl DispatchQueueRepository for PgDispatchQueueRepository {
                     cod_amount_cents, special_instructions, service_type, status,
                     merchant_name, delivery_category, weight_grams,
                     auto_dispatch_attempts, last_dispatch_error, last_attempt_at,
-                    queued_at, dispatched_at, marketplace_booking_id
+                    queued_at, dispatched_at, marketplace_booking_id, not_before
              FROM dispatch.dispatch_queue WHERE shipment_id = $1",
         )
         .bind(shipment_id)
@@ -566,7 +726,11 @@ impl DispatchQueueRepository for PgDispatchQueueRepository {
     }
 
     async fn list_pending(&self, tenant_id: Uuid) -> anyhow::Result<Vec<DispatchQueueRow>> {
-        self.list_by_status(tenant_id, Some("pending")).await
+        // What may be dispatched now; the console's tabs use `list_by_status`.
+        let now = chrono::Utc::now();
+        let mut rows = self.list_by_status(tenant_id, Some("pending")).await?;
+        rows.retain(|r| r.not_before.is_none_or(|t| t <= now));
+        Ok(rows)
     }
 
     async fn list_by_status(
@@ -583,7 +747,7 @@ impl DispatchQueueRepository for PgDispatchQueueRepository {
                            cod_amount_cents, special_instructions, service_type, status,
                            merchant_name, delivery_category, weight_grams,
                            auto_dispatch_attempts, last_dispatch_error, last_attempt_at,
-                           queued_at, dispatched_at, marketplace_booking_id
+                           queued_at, dispatched_at, marketplace_booking_id, not_before
                     FROM dispatch.dispatch_queue
                     WHERE tenant_id = $1";
         // Pending stays FIFO (oldest first) so dispatchers naturally work
@@ -635,7 +799,8 @@ impl DispatchQueueRepository for PgDispatchQueueRepository {
             "UPDATE dispatch.dispatch_queue
              SET status = 'dispatched', dispatched_at = NOW()
              WHERE shipment_id = $1 AND status = 'pending'
-               AND marketplace_booking_id IS NULL",
+               AND marketplace_booking_id IS NULL
+               AND (not_before IS NULL OR not_before <= NOW())",
         )
         .bind(shipment_id)
         .execute(&self.pool)
@@ -713,12 +878,13 @@ impl DispatchQueueRepository for PgDispatchQueueRepository {
                     cod_amount_cents, special_instructions, service_type, status,
                     merchant_name, delivery_category, weight_grams,
                     auto_dispatch_attempts, last_dispatch_error, last_attempt_at,
-                    queued_at, dispatched_at, marketplace_booking_id
+                    queued_at, dispatched_at, marketplace_booking_id, not_before
              FROM dispatch.dispatch_queue
              WHERE status = 'pending'
                -- A home move goes to a lead who claims it, then is activated
                -- for that lead; it is never handed to whoever is nearest.
                AND service_type <> 'home_move'
+               AND (not_before IS NULL OR not_before <= NOW())
              ORDER BY queued_at ASC",
         )
         .fetch_all(&self.pool)

@@ -11,7 +11,7 @@ use crate::{
         events::{TaskCompleted, TaskFailed},
         repositories::{
             DailyEarning, DriverRepository, EarningAdjustment, EarningEntry, JobDrop, JobDropRepository,
-            LocationRepository, TaskRepository, TenantTaskSummary,
+            LocationRepository, TaskRepository, TaskEnded, TenantTaskSummary,
         },
         value_objects::leave_policy::{
             acceptance_pct, at_the_stop, drop_fee_cents, leave_mode, minutes_past, waiting_fee_cents,
@@ -45,6 +45,15 @@ struct JobView {
     goods_aboard: bool,
     /// The contractual payout the drop fee is a share of. 0 for full-time drivers.
     payout_cents: i64,
+}
+
+/// The task ended (often: was withdrawn) while the driver was acting on it.
+fn save_error(e: anyhow::Error) -> AppError {
+    if e.is::<TaskEnded>() {
+        AppError::Conflict("TASK_CLOSED".into())
+    } else {
+        AppError::Internal(e)
+    }
 }
 
 pub struct TaskService {
@@ -219,7 +228,7 @@ impl TaskService {
         if self.is_at_stop(&task, now).await {
             task.mark_arrived(self.policy.grace_deadline(now));
         }
-        self.task_repo.save(&task).await.map_err(AppError::Internal)?;
+        self.task_repo.save(&task).await.map_err(save_error)?;
         tracing::info!(task_id = %task.id, driver_id = %driver_id, "Task started");
         Ok(())
     }
@@ -250,7 +259,7 @@ impl TaskService {
 
         task.complete(cmd.pod_id, cmd.pop_id);
 
-        self.task_repo.save(&task).await.map_err(AppError::Internal)?;
+        self.task_repo.save(&task).await.map_err(save_error)?;
 
         // Determine event topic based on task type — pickup vs delivery
         let (event_type, topic) = match task.task_type {
@@ -297,7 +306,7 @@ impl TaskService {
         }
 
         task.fail(cmd.reason.clone());
-        self.task_repo.save(&task).await.map_err(AppError::Internal)?;
+        self.task_repo.save(&task).await.map_err(save_error)?;
 
         // Publish event — business-logic service will apply ECA rules (retry, re-assign, notify)
         let event = Event::new("driver-ops", "delivery.failed", tenant_id.inner(), TaskFailed {
@@ -346,7 +355,7 @@ impl TaskService {
             && self.is_at_stop(&task, now).await
             && task.mark_arrived(self.policy.grace_deadline(now))
         {
-            self.task_repo.save(&task).await.map_err(AppError::Internal)?;
+            self.task_repo.save(&task).await.map_err(save_error)?;
             tracing::info!(task_id = %task.id, driver_id = %driver_id, "Arrived — grace clock started");
         }
         self.leave_quote(driver_id, task_id).await
@@ -456,12 +465,12 @@ impl TaskService {
             LeaveMode::Release => {
                 let mut stop = job.stop.clone();
                 stop.release(RELEASE_REASON.into(), quote.waiting_fee_cents);
-                self.task_repo.save(&stop).await.map_err(AppError::Internal)?;
+                self.task_repo.save(&stop).await.map_err(save_error)?;
                 // Nobody handed over the load, so there is nothing to deliver.
                 if stop.task_type == TaskType::Pickup {
                     for mut rest in job.open_tasks.into_iter().filter(|t| t.id != stop.id) {
                         rest.status = TaskStatus::Cancelled;
-                        self.task_repo.save(&rest).await.map_err(AppError::Internal)?;
+                        self.task_repo.save(&rest).await.map_err(save_error)?;
                     }
                 }
                 let event = Event::new("driver-ops", "delivery.failed", tenant_id.inner(), TaskFailed {

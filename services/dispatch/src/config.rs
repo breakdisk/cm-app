@@ -17,6 +17,13 @@ pub struct DispatchConfig {
     /// `completed` (an older image would read it as an active assignment).
     #[serde(default)]
     pub close_assignments: bool,
+    /// `DISPATCH__RELEASE_UNANSWERED`. Takes a job back from a driver who has
+    /// not answered or started it within `ORPHAN_CLEANUP_AGE_MINUTES`, and
+    /// requeues the shipment. Keep false until that age suits how drivers work
+    /// (they start jobs hours later without answering), and until driver-ops
+    /// refuses a task whose assignment is already marked `orphaned: released`.
+    #[serde(default)]
+    pub release_unanswered: bool,
 }
 
 #[derive(Debug, Deserialize, Clone)]

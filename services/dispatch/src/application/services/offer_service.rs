@@ -320,6 +320,12 @@ impl OfferService {
                 shipment_id, queue_item.status
             )));
         }
+        if let Some(t) = queue_item.not_before.filter(|t| *t > Utc::now()) {
+            return Err(AppError::BusinessRule(format!(
+                "Shipment {shipment_id} is rescheduled for {} — it cannot be offered before then",
+                t.date_naive()
+            )));
+        }
 
         if queue_item.service_type == "home_move" {
             let home = self.home.as_ref().ok_or_else(|| {

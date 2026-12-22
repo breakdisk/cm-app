@@ -5,6 +5,11 @@ use serde::Serialize;
 use uuid::Uuid;
 use crate::domain::entities::{Driver, DriverTask, DriverLocation, DutySession};
 
+/// A save that would have changed how an ended task ended.
+#[derive(Debug, thiserror::Error)]
+#[error("task has already ended")]
+pub struct TaskEnded;
+
 /// Tenant-wide task counts for the admin summary KPI strip.
 #[derive(Debug, Clone, Serialize)]
 pub struct TenantTaskSummary {

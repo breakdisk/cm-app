@@ -141,6 +141,7 @@ fn row(tenant: Uuid, shipment: Uuid) -> DispatchQueueRow {
         queued_at: None,
         dispatched_at: None,
         marketplace_booking_id: None,
+        not_before: None,
     }
 }
 

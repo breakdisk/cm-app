@@ -524,6 +524,8 @@ services:
       # Writes `completed` assignments when work finishes. On since 2026-11-30; needs every dispatch replica at
       # >= 83045370. Roll back: set DISPATCH__CLOSE_ASSIGNMENTS=false in the deploy env BEFORE any older image.
       DISPATCH__CLOSE_ASSIGNMENTS: "${DISPATCH__CLOSE_ASSIGNMENTS:-true}"
+      # Takes unanswered jobs back from drivers. Read the note in services/dispatch/src/config.rs before turning it on.
+      DISPATCH__RELEASE_UNANSWERED: "${DISPATCH__RELEASE_UNANSWERED:-false}"
       APP__HOST: "0.0.0.0"
       APP__PORT: "8005"
       APP__ENV: development

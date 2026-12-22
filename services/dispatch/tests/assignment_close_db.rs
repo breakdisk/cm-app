@@ -594,7 +594,7 @@ async fn quick_dispatch_assignment_is_born_with_its_leg_count() {
         logisticos_types::DriverId::from_uuid(driver),
         RouteId::from_uuid(route),
     );
-    repo.save_with_expected_tasks(&a, 2).await.expect("save");
+    repo.save_with_expected_tasks(&a, Uuid::new_v4(), 2).await.expect("save");
     let n: Option<i32> = sqlx::query_scalar("SELECT expected_tasks FROM dispatch.driver_assignments WHERE id = $1")
         .bind(a.id).fetch_one(&db.pool).await.expect("read");
     assert_eq!(n, Some(2));
@@ -626,7 +626,7 @@ async fn a_failed_assignment_insert_leaves_neither_assignment_nor_count() {
         logisticos_types::DriverId::from_uuid(f.driver),
         RouteId::from_uuid(route2),
     );
-    assert!(repo.save_with_expected_tasks(&a, 2).await.is_err(), "busy rider refuses the second assignment");
+    assert!(repo.save_with_expected_tasks(&a, Uuid::new_v4(), 2).await.is_err(), "busy rider refuses the second assignment");
     let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM dispatch.driver_assignments WHERE route_id = $1")
         .bind(route2).fetch_one(&db.pool).await.expect("count");
     assert_eq!(rows, 0);

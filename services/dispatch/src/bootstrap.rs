@@ -10,12 +10,13 @@ use crate::infrastructure::db::{
     PgDispatchQueueRepository, PgDriverProfilesRepository,
 };
 use crate::infrastructure::messaging::compliance_consumer::start_compliance_consumer;
-use crate::infrastructure::messaging::{start_driver_available_consumer, start_hub_dispatch_consumer, start_job_dropped_consumer, start_shipment_cancelled_consumer, start_shipment_consumer, start_task_outcome_consumer, start_user_consumer};
+use crate::infrastructure::messaging::{start_driver_available_consumer, start_hub_dispatch_consumer, start_job_dropped_consumer, start_shipment_cancelled_consumer, start_shipment_consumer, start_shipment_rescheduled_consumer, start_task_outcome_consumer, start_user_consumer};
 use crate::application::commands::QuickDispatchCommand;
 use crate::api::http::{router, AppState};
 use logisticos_types::TenantId;
 use logisticos_auth::jwt::JwtService;
-use logisticos_events::producer::KafkaProducer;
+use logisticos_events::{envelope::Event, payloads::JobDropped, producer::KafkaProducer, topics};
+use crate::infrastructure::db::{clean_up_unanswered, ReleasedAssignment};
 
 pub async fn run() -> anyhow::Result<()> {
     let cfg = Config::load().context("Failed to load dispatch config")?;
@@ -29,6 +30,7 @@ pub async fn run() -> anyhow::Result<()> {
     })?;
     logisticos_auth::partner::log_partner_scope_mode();
     tracing::info!(close_assignments = cfg.dispatch.close_assignments, "assignment close mode (DISPATCH__CLOSE_ASSIGNMENTS)");
+    tracing::info!(release_unanswered = cfg.dispatch.release_unanswered, "unanswered jobs taken back (DISPATCH__RELEASE_UNANSWERED)");
 
     tracing::info!(env = %cfg.app.env, "dispatch service starting");
 
@@ -307,16 +309,39 @@ pub async fn run() -> anyhow::Result<()> {
         }
     });
 
+    // Spawn shipment-rescheduled consumer — puts a rescheduled shipment back
+    // in the queue for the date the customer asked for.
+    let pool_for_reschedules  = pool.clone();
+    let brokers_reschedules   = cfg.kafka.brokers.clone();
+    let group_reschedules     = cfg.kafka.group_id.clone();
+    let offer_svc_reschedules = Arc::clone(&offer_service);
+    let mut shutdown_rx_reschedules = shutdown_tx.subscribe();
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = shutdown_rx_reschedules.changed() => {}
+            r = start_shipment_rescheduled_consumer(
+                &brokers_reschedules,
+                &group_reschedules,
+                pool_for_reschedules,
+                offer_svc_reschedules,
+            ) => {
+                if let Err(e) = r {
+                    tracing::error!("Shipment-rescheduled consumer crashed: {e}");
+                }
+            }
+        }
+    });
+
     // Orphan-assignment cleanup tick. Drivers reinstall the app, lose their
     // session, leave a `pending` row in dispatch.driver_assignments behind.
     // The unique index `uq_driver_active_assignment` then blocks every new
-    // dispatch to that driver. Cancel any pending assignment older than
-    // 30 minutes that was never accepted.
-    //
-    // 30 min is generous — a real driver who accepted a route but hasn't
-    // started moving toward it should not be cleaned up. Tune via
-    // ORPHAN_CLEANUP_AGE_MINUTES env var if needed.
+    // dispatch to that driver. Any pending assignment older than
+    // ORPHAN_CLEANUP_AGE_MINUTES (30) is cancelled, which frees the driver and
+    // leaves the job with them. DISPATCH__RELEASE_UNANSWERED also puts the
+    // shipment back in the queue; see the config before turning it on.
     let pool_for_cleanup = pool.clone();
+    let kafka_cleanup = Arc::clone(&kafka);
+    let release_unanswered = cfg.dispatch.release_unanswered;
     let cleanup_age_minutes: i32 = std::env::var("ORPHAN_CLEANUP_AGE_MINUTES")
         .ok()
         .and_then(|s| s.parse().ok())
@@ -325,26 +350,19 @@ pub async fn run() -> anyhow::Result<()> {
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
         loop {
             tick.tick().await;
-            // Use INTERVAL '1 minute' * $1 (standard PostgreSQL multiplication order).
-            // This avoids make_interval function which may not be available in all PG versions.
-            let res = sqlx::query(
-                "UPDATE dispatch.driver_assignments
-                 SET    status = 'cancelled', rejection_reason = 'orphaned: pending > stale threshold'
-                 WHERE  status = 'pending'
-                   AND  accepted_at IS NULL
-                   AND  assigned_at < NOW() - (INTERVAL '1 minute' * $1)"
-            )
-            .bind(cleanup_age_minutes)
-            .execute(&pool_for_cleanup)
-            .await;
-            match res {
-                Ok(r) if r.rows_affected() > 0 => tracing::info!(
-                    rows = r.rows_affected(),
-                    age_minutes = cleanup_age_minutes,
-                    "orphan-cleanup: cancelled stale pending assignments"
-                ),
+            match clean_up_unanswered(&pool_for_cleanup, cleanup_age_minutes, release_unanswered).await {
+                Ok(released) => {
+                    for r in released {
+                        tracing::info!(
+                            assignment_id = %r.assignment_id,
+                            driver_id = %r.driver_id,
+                            requeued = r.requeued.len(),
+                            "orphan-cleanup: released unanswered assignment"
+                        );
+                        announce_release(&kafka_cleanup, &r).await;
+                    }
+                }
                 Err(e) => tracing::warn!(err = %e, "orphan-cleanup: query failed"),
-                _ => {}
             }
         }
     });
@@ -457,6 +475,27 @@ pub async fn run() -> anyhow::Result<()> {
     }
 
     Ok(())
+}
+
+/// Tells delivery-experience to take the driver off the tracking page, with the
+/// event a dropped job already uses. Dispatch's own consumer of it finds the
+/// drop recorded and does nothing more.
+async fn announce_release(kafka: &KafkaProducer, r: &ReleasedAssignment) {
+    if r.requeued.is_empty() {
+        return;
+    }
+    let event = Event::new("dispatch", "job.dropped", r.tenant_id, JobDropped {
+        tenant_id:    r.tenant_id,
+        driver_id:    r.driver_id,
+        route_id:     r.route_id,
+        shipment_ids: r.requeued.clone(),
+        reason_code:  "no_response".into(),
+        fee_cents:    0,
+        dropped_at:   chrono::Utc::now(),
+    });
+    if let Err(e) = kafka.publish_event(topics::JOB_DROPPED, &event).await {
+        tracing::warn!(assignment_id = %r.assignment_id, err = %e, "orphan-cleanup: job.dropped publish failed");
+    }
 }
 
 async fn shutdown_signal() {
