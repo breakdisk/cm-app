@@ -979,6 +979,15 @@ async fn a_store_and_a_carrier_never_both_get_a_shipment() {
     hub_asks(&e, booked).await;
     assert_eq!(carrier_bookings(&e, booked).await, 1);
     assert_eq!(e.reserve(booked).await, Reserve::Refused(Refusal::ShipmentBusy));
+    let waiting = e.shipment(7).await;
+    let queue = PgDispatchQueueRepository::new(e.pool.clone());
+    let swept: Vec<Uuid> = queue
+        .list_all_pending().await.expect("sweep")
+        .into_iter()
+        .filter(|r| r.tenant_id == e.tenant)
+        .map(|r| r.shipment_id)
+        .collect();
+    assert_eq!(swept, [waiting], "no driver of ours for a shipment a carrier was asked to take");
 
     let reserved = e.shipment(2).await;
     e.job_of(reserved).await;

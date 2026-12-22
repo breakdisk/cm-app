@@ -79,3 +79,8 @@ CREATE TABLE IF NOT EXISTS dispatch.outbox (
     published_at TIMESTAMPTZ
 );
 CREATE INDEX IF NOT EXISTS idx_outbox_unpublished ON dispatch.outbox (seq) WHERE published_at IS NULL;
+
+-- Whether a carrier was asked to take a shipment: read by the reservation and
+-- by every pass over the queue.
+CREATE INDEX IF NOT EXISTS idx_handled_hub_dispatches_shipment
+    ON dispatch.handled_hub_dispatches (shipment_id);

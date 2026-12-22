@@ -1019,6 +1019,12 @@ impl DispatchQueueRepository for PgDispatchQueueRepository {
                -- for that lead; it is never handed to whoever is nearest.
                AND service_type <> 'home_move'
                AND (not_before IS NULL OR not_before <= NOW())
+               -- A carrier was asked to take it from the hub. It stays queued
+               -- so a person can still give it to a driver.
+               AND NOT EXISTS (SELECT 1 FROM dispatch.handled_hub_dispatches h
+                                WHERE h.shipment_id = dispatch_queue.shipment_id
+                                  AND h.tenant_id = dispatch_queue.tenant_id
+                                  AND h.answer = 'carrier')
              ORDER BY queued_at ASC",
         )
         .fetch_all(&self.pool)
