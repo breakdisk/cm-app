@@ -493,6 +493,37 @@ impl PgDispatchQueueRepository {
         Ok((!with_store).then_some(tx))
     }
 
+    /// Keeps the first time, so a replay changes nothing. An offer made after the
+    /// carrier was asked is somebody's decision and stays open.
+    pub async fn mark_carrier_asked(
+        &self,
+        tenant_id: Uuid,
+        shipment_id: Uuid,
+        asked_at: chrono::DateTime<chrono::Utc>,
+    ) -> anyhow::Result<()> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(
+            "UPDATE dispatch.dispatch_queue SET carrier_asked_at = $3
+              WHERE shipment_id = $1 AND tenant_id = $2 AND carrier_asked_at IS NULL",
+        )
+        .bind(shipment_id)
+        .bind(tenant_id)
+        .bind(asked_at)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "UPDATE dispatch.task_offers SET status = 'cancelled'
+              WHERE shipment_id = $1 AND tenant_id = $2 AND status = 'open' AND created_at < $3",
+        )
+        .bind(shipment_id)
+        .bind(tenant_id)
+        .bind(asked_at)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     pub async fn record_hub_dispatch(
         event_id: Uuid,
         tenant_id: Uuid,

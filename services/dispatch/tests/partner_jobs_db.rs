@@ -23,7 +23,7 @@ use logisticos_dispatch::infrastructure::db::{
     PgRouteRepository, PgTaskOfferRepository, StoreReserveOutcome as Reserve,
     StoreReserveRefusal as Refusal, StoreReserveRequest, UnassignOutcome,
 };
-use logisticos_dispatch::infrastructure::messaging::hub_dispatch_consumer::handle_hub_dispatch;
+use logisticos_dispatch::infrastructure::messaging::hub_dispatch_consumer::{handle_carrier_asked, handle_hub_dispatch};
 use logisticos_dispatch::infrastructure::messaging::partner_consumers::{
     handle_delivery_outcome, handle_parcel_changed, handle_store_updated,
 };
@@ -1061,6 +1061,34 @@ async fn a_store_and_a_carrier_never_both_get_a_shipment() {
         let store = i64::from(matches!(out, Reserve::Reserved { .. }));
         assert_eq!(store + carrier_bookings(&e, shipment).await, 1, "{out:?}");
     }
+    e.done().await;
+}
+
+#[tokio::test]
+async fn a_shipment_the_hub_sent_straight_to_a_carrier_goes_to_no_driver() {
+    let Some(e) = Env::new(1).await else { return };
+    let queue = PgDispatchQueueRepository::new(e.pool.clone());
+    let asked = |tenant: Uuid, shipment: Uuid| {
+        envelope(tenant, serde_json::json!({
+            "shipment_id": shipment, "tenant_id": tenant, "hub_id": Uuid::new_v4(),
+            "destination_zone": "Z", "carrier_id": Uuid::new_v4(), "service_level": "standard",
+            "sla_hours": 24, "total_cost_cents": 0, "requested_at": Utc::now().to_rfc3339(),
+        }))
+    };
+    let shipment = e.shipment(1).await;
+    handle_carrier_asked(asked(Uuid::new_v4(), shipment), &queue).await.expect("another tenant");
+    assert_eq!(queue.list_pending(e.tenant).await.expect("pending").len(), 1);
+    for _ in 0..2 {
+        handle_carrier_asked(asked(e.tenant, shipment), &queue).await.expect("asked");
+        assert!(queue.list_pending(e.tenant).await.expect("pending").is_empty());
+        assert!(!queue.claim_automatically(shipment).await.expect("claim"));
+    }
+
+    let offered = e.shipment(2).await;
+    let (offer, driver) = gig_offer(&e, offered).await;
+    handle_carrier_asked(asked(e.tenant, offered), &queue).await.expect("asked");
+    let late = PgTaskOfferRepository::new(e.pool.clone()).claim(offer, driver).await.expect("claim");
+    assert!(matches!(late, ClaimOutcome::Expired), "{late:?}");
     e.done().await;
 }
 

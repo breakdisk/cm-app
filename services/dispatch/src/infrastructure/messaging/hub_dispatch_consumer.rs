@@ -9,6 +9,9 @@
 //! and the own-driver assignment cannot be fulfilled, we escalate by publishing
 //! `hub.shipment.carrier_booking_requested` so the carrier service books a 3PL.
 //!
+//! Carrier routing: hub-ops publishes that event itself. It is consumed here too,
+//! so that no driver of ours is given a shipment a carrier was asked to take.
+//!
 //! NOTE: the fallback currently fires on immediate assignment failure rather than
 //! after a wall-clock timer. A delayed re-check (waiting the full window before
 //! escalating) is a future enhancement; escalating on immediate failure preserves
@@ -66,18 +69,30 @@ pub async fn start_hub_dispatch_consumer(
     kafka: Arc<KafkaProducer>,
     shutdown: watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
-    let consumer = KafkaConsumer::new(brokers, &format!("{group_id}-hub-dispatch"), &[HUB_DISPATCH_REQUESTED])?
+    let consumer = KafkaConsumer::new(brokers, &format!("{group_id}-hub-dispatch"), &[HUB_DISPATCH_REQUESTED, HUB_CARRIER_BOOKING_REQUESTED])?
         // Safe to run again: an answered request is recorded, a shipment
         // somebody holds is left alone, and a half-made assignment is not
         // made a second time.
         .with_retry(RetryPolicy::idempotent());
     let repo = Arc::new(PgDispatchQueueRepository::new(pool));
 
-    super::until_shutdown(shutdown, consumer.run(move |_topic, json| {
+    super::until_shutdown(shutdown, consumer.run(move |topic, json| {
         let (repo, dispatch, kafka) = (Arc::clone(&repo), Arc::clone(&dispatch_service), Arc::clone(&kafka));
-        async move { handle_hub_dispatch(json, &repo, &dispatch, &kafka).await }
+        async move {
+            if topic == HUB_CARRIER_BOOKING_REQUESTED {
+                return handle_carrier_asked(json, &repo).await;
+            }
+            handle_hub_dispatch(json, &repo, &dispatch, &kafka).await
+        }
     }))
     .await
+}
+
+/// A carrier was asked, by hub-ops or by this service, to take the last mile.
+pub async fn handle_carrier_asked(json: serde_json::Value, repo: &PgDispatchQueueRepository) -> anyhow::Result<()> {
+    let event: Event<HubCarrierBookingRequested> =
+        serde_json::from_value(json).map_err(|e| Permanent(e.into()))?;
+    repo.mark_carrier_asked(event.data.tenant_id, event.data.shipment_id, event.time).await
 }
 
 pub async fn handle_hub_dispatch(
