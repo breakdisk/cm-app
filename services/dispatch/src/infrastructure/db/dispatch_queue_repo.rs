@@ -77,6 +77,32 @@ pub enum EndedRelease {
     DriverActive,
 }
 
+/// Whether a booking that is still live could be ended now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CanEnd {
+    /// Includes "nothing is held for this booking".
+    Clear,
+    /// The same condition as `EndedRelease::DriverActive`.
+    DriverActive,
+    /// A driver completed the pickup under this booking's assignment.
+    AlreadyCollected,
+}
+
+/// Over `dispatch.dispatch_queue q`: a row whose booking may be ended. Shared
+/// by the release and the read-only check so the two cannot drift.
+const ENDABLE_ROW: &str = "(q.status = 'held'
+     OR (q.status = 'dispatched' AND NOT EXISTS (
+           SELECT 1 FROM dispatch.driver_assignments a
+            WHERE a.id = q.marketplace_assignment_id
+              AND a.tenant_id = q.tenant_id
+              AND a.status IN ('pending', 'accepted'))
+         -- An assignment can be cancelled with its tasks still
+         -- open in the driver's app.
+         AND NOT EXISTS (
+           SELECT 1 FROM driver_ops.tasks t
+            WHERE t.shipment_id = q.shipment_id
+              AND t.status IN ('pending', 'in_progress'))))";
+
 #[async_trait]
 pub trait DispatchQueueRepository: Send + Sync {
     async fn upsert(&self, row: &DispatchQueueRow) -> anyhow::Result<()>;
@@ -158,6 +184,16 @@ pub trait DispatchQueueRepository: Send + Sync {
         _booking_id: Uuid,
     ) -> anyhow::Result<EndedRelease> {
         Ok(EndedRelease::NothingHeld)
+    }
+
+    /// Read-only: could the booking's shipment be ended now?
+    async fn can_end_marketplace_booking(
+        &self,
+        _tenant_id: Uuid,
+        _shipment_id: Uuid,
+        _booking_id: Uuid,
+    ) -> anyhow::Result<CanEnd> {
+        Ok(CanEnd::Clear)
     }
 
     /// Take a `held` row owned by `booking_id` to `dispatched`, recording the
@@ -781,25 +817,14 @@ impl DispatchQueueRepository for PgDispatchQueueRepository {
         shipment_id: Uuid,
         booking_id: Uuid,
     ) -> anyhow::Result<EndedRelease> {
-        let result = sqlx::query(
+        let result = sqlx::query(&format!(
             "UPDATE dispatch.dispatch_queue q
                 SET status = 'pending', marketplace_booking_id = NULL,
                     marketplace_assignment_id = NULL, dispatched_at = NULL
               WHERE q.shipment_id = $2 AND q.tenant_id = $1
                 AND q.marketplace_booking_id = $3
-                AND (q.status = 'held'
-                     OR (q.status = 'dispatched' AND NOT EXISTS (
-                           SELECT 1 FROM dispatch.driver_assignments a
-                            WHERE a.id = q.marketplace_assignment_id
-                              AND a.tenant_id = q.tenant_id
-                              AND a.status IN ('pending', 'accepted'))
-                         -- An assignment can be cancelled with its tasks still
-                         -- open in the driver's app.
-                         AND NOT EXISTS (
-                           SELECT 1 FROM driver_ops.tasks t
-                            WHERE t.shipment_id = q.shipment_id
-                              AND t.status IN ('pending', 'in_progress'))))",
-        )
+                AND {ENDABLE_ROW}",
+        ))
         .bind(tenant_id)
         .bind(shipment_id)
         .bind(booking_id)
@@ -819,6 +844,37 @@ impl DispatchQueueRepository for PgDispatchQueueRepository {
         .fetch_one(&self.pool)
         .await?;
         Ok(if still_dispatched { EndedRelease::DriverActive } else { EndedRelease::NothingHeld })
+    }
+
+    async fn can_end_marketplace_booking(
+        &self,
+        tenant_id: Uuid,
+        shipment_id: Uuid,
+        booking_id: Uuid,
+    ) -> anyhow::Result<CanEnd> {
+        // "Collected" is read through the booking's own assignment and its
+        // route, so a pickup from before this booking cannot match.
+        let row: Option<(bool, bool)> = sqlx::query_as(&format!(
+            "SELECT EXISTS (SELECT 1 FROM dispatch.driver_assignments a
+                              JOIN driver_ops.tasks t ON t.route_id = a.route_id
+                             WHERE a.id = q.marketplace_assignment_id
+                               AND a.tenant_id = q.tenant_id
+                               AND t.shipment_id = q.shipment_id
+                               AND t.task_type = 'pickup' AND t.status = 'completed'),
+                    q.status = 'dispatched' AND NOT {ENDABLE_ROW}
+               FROM dispatch.dispatch_queue q
+              WHERE q.shipment_id = $2 AND q.tenant_id = $1 AND q.marketplace_booking_id = $3",
+        ))
+        .bind(tenant_id)
+        .bind(shipment_id)
+        .bind(booking_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(match row {
+            Some((true, _)) => CanEnd::AlreadyCollected,
+            Some((_, true)) => CanEnd::DriverActive,
+            _ => CanEnd::Clear,
+        })
     }
 
     async fn claim_held_for_marketplace(

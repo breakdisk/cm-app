@@ -262,10 +262,17 @@ struct MockDispatchQueueRepo {
     race_winner: Arc<Mutex<Option<(MockAssignmentRepo, DriverAssignment)>>>,
     /// Scripted answer of the ended-booking release.
     ended: Arc<Mutex<Option<logisticos_dispatch::infrastructure::db::EndedRelease>>>,
+    can_end: Arc<Mutex<Option<logisticos_dispatch::infrastructure::db::CanEnd>>>,
 }
 
 #[async_trait]
 impl DispatchQueueRepository for MockDispatchQueueRepo {
+    async fn can_end_marketplace_booking(
+        &self, _t: Uuid, _s: Uuid, _b: Uuid,
+    ) -> anyhow::Result<logisticos_dispatch::infrastructure::db::CanEnd> {
+        Ok(self.can_end.lock().unwrap().unwrap_or(logisticos_dispatch::infrastructure::db::CanEnd::Clear))
+    }
+
     async fn release_ended_marketplace_booking(
         &self, _t: Uuid, _s: Uuid, _b: Uuid,
     ) -> anyhow::Result<logisticos_dispatch::infrastructure::db::EndedRelease> {
@@ -2265,6 +2272,34 @@ mod marketplace_assign {
             let text = String::from_utf8_lossy(&bytes);
             assert!(text.contains(body), "{outcome:?}: {text}");
         }
+    }
+
+    #[tokio::test]
+    async fn can_end_route_maps_each_outcome_and_needs_the_secret() {
+        use logisticos_dispatch::infrastructure::db::CanEnd;
+        let f = fixture();
+        let app = marketplace_app(&f, "s3cret", false);
+        let req = |f: &Fixture, secret: &str| Request::builder()
+            .method(Method::POST)
+            .uri("/v1/internal/marketplace/holds/can-end")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(logisticos_auth::internal::HEADER, secret)
+            .body(Body::from(serde_json::json!({
+                "tenant_id": f.req.tenant_id, "shipment_id": f.req.shipment_id, "booking_id": f.req.booking_id,
+            }).to_string())).unwrap();
+        for (outcome, status, body) in [
+            (CanEnd::Clear, StatusCode::OK, r#""can_end":true"#),
+            (CanEnd::DriverActive, StatusCode::CONFLICT, "DRIVER_ACTIVE"),
+            (CanEnd::AlreadyCollected, StatusCode::CONFLICT, "ALREADY_COLLECTED"),
+        ] {
+            *f.queue.can_end.lock().unwrap() = Some(outcome);
+            let resp = send(app.clone(), req(&f, "s3cret")).await;
+            assert_eq!(resp.status(), status, "{outcome:?}");
+            let bytes = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
+            let text = String::from_utf8_lossy(&bytes);
+            assert!(text.contains(body), "{outcome:?}: {text}");
+        }
+        assert_eq!(send(app, req(&f, "wrong")).await.status(), StatusCode::UNAUTHORIZED);
     }
 
     #[tokio::test]

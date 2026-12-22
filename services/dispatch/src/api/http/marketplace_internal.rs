@@ -19,7 +19,7 @@ use crate::{
         commands::MarketplaceDispatchRequest,
         services::{MarketplaceAssignError, MarketplaceRefusal},
     },
-    infrastructure::db::{EndedRelease, HoldOutcome},
+    infrastructure::db::{CanEnd, EndedRelease, HoldOutcome},
 };
 
 fn coded(status: StatusCode, code: &str, message: &str) -> Response {
@@ -87,6 +87,25 @@ pub async fn release_hold(
             .map_err(AppError::Internal)?
     };
     Ok(Json(json!({ "data": { "released": released } })).into_response())
+}
+
+/// POST /v1/internal/marketplace/holds/can-end
+///
+/// Read-only: asked before an operator cancels an accepted booking.
+pub async fn can_end(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<MarketplaceDispatchRequest>,
+) -> Result<Response, AppError> {
+    let outcome = state.queue_repo
+        .can_end_marketplace_booking(req.tenant_id, req.shipment_id, req.booking_id)
+        .await
+        .map_err(AppError::Internal)?;
+    let (code, message) = match outcome {
+        CanEnd::Clear => return Ok(Json(json!({ "data": { "can_end": true } })).into_response()),
+        CanEnd::DriverActive => ("DRIVER_ACTIVE", "The driver is still assigned to this shipment"),
+        CanEnd::AlreadyCollected => ("ALREADY_COLLECTED", "The cargo has already been collected"),
+    };
+    Ok(coded(StatusCode::CONFLICT, code, message))
 }
 
 fn require_driver_and_carrier(req: &MarketplaceDispatchRequest) -> Result<(), AppError> {

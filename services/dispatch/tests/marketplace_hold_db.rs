@@ -11,7 +11,7 @@ use sqlx::{ConnectOptions, PgPool};
 use uuid::Uuid;
 
 use logisticos_dispatch::infrastructure::db::{
-    ClaimOutcome, DispatchQueueRepository, DispatchQueueRow, EndedRelease, HoldOutcome, PgDispatchQueueRepository,
+    CanEnd, ClaimOutcome, DispatchQueueRepository, DispatchQueueRow, EndedRelease, HoldOutcome, PgDispatchQueueRepository,
     PgTaskOfferRepository,
 };
 
@@ -86,6 +86,7 @@ impl Scratch {
                 id          UUID PRIMARY KEY DEFAULT gen_random_uuid(),
                 route_id    UUID NOT NULL,
                 shipment_id UUID NOT NULL,
+                task_type   TEXT NOT NULL DEFAULT 'delivery',
                 status      TEXT NOT NULL DEFAULT 'pending'
              )",
         )
@@ -550,4 +551,71 @@ db_test!(gig_claim_refuses_a_marketplace_row, |pool, repo| {
             .fetch_one(&pool).await.unwrap();
     assert_eq!(assignments, 0);
     assert_eq!(full_state(&pool, s).await, before);
+});
+
+// ── can-end: the read-only question asked before an operator cancels ────────
+
+async fn task(pool: &PgPool, route: Uuid, shipment: Uuid, kind: &str, status: &str) {
+    sqlx::query("INSERT INTO driver_ops.tasks (route_id, shipment_id, task_type, status) VALUES ($1, $2, $3, $4)")
+        .bind(route).bind(shipment).bind(kind).bind(status)
+        .execute(pool).await.unwrap();
+}
+
+async fn route_of(pool: &PgPool, assignment: Uuid) -> Uuid {
+    sqlx::query_scalar("SELECT route_id FROM dispatch.driver_assignments WHERE id = $1")
+        .bind(assignment).fetch_one(pool).await.unwrap()
+}
+
+db_test!(can_end_a_held_row_and_leave_it_held, |_pool, repo| {
+    let (t, s) = queued(&repo).await;
+    let b = Uuid::new_v4();
+    repo.place_marketplace_hold(t, s, b).await.unwrap();
+    assert_eq!(repo.can_end_marketplace_booking(t, s, b).await.unwrap(), CanEnd::Clear);
+    assert_eq!(state(&repo, s).await, ("held".into(), Some(b)));
+});
+
+db_test!(can_end_when_nothing_is_held_for_the_booking, |_pool, repo| {
+    let (t, s, b) = booked(&repo).await;
+    assert_eq!(repo.can_end_marketplace_booking(t, s, Uuid::new_v4()).await.unwrap(), CanEnd::Clear);
+    assert_eq!(repo.can_end_marketplace_booking(Uuid::new_v4(), s, b).await.unwrap(), CanEnd::Clear);
+    assert_eq!(repo.can_end_marketplace_booking(t, Uuid::new_v4(), b).await.unwrap(), CanEnd::Clear);
+});
+
+db_test!(can_end_refuses_exactly_when_the_ended_release_would, |pool, repo| {
+    for (assignment, open_task, expected) in [
+        ("pending", None, CanEnd::DriverActive),
+        ("accepted", None, CanEnd::DriverActive),
+        ("cancelled", Some("pending"), CanEnd::DriverActive),
+        ("completed", Some("in_progress"), CanEnd::DriverActive),
+        ("cancelled", None, CanEnd::Clear),
+        ("completed", None, CanEnd::Clear),
+    ] {
+        let (t, s, b, asg) = booked_with_assignment(&pool, &repo, assignment).await;
+        if let Some(status) = open_task {
+            task(&pool, route_of(&pool, asg).await, s, "delivery", status).await;
+        }
+        assert_eq!(repo.can_end_marketplace_booking(t, s, b).await.unwrap(), expected, "{assignment} {open_task:?}");
+        assert_eq!(full_state(&pool, s).await, ("dispatched".into(), Some(b), Some(asg), true), "read only");
+        let released = repo.release_ended_marketplace_booking(t, s, b).await.unwrap();
+        assert_eq!(released == EndedRelease::DriverActive, expected == CanEnd::DriverActive, "{assignment} {open_task:?}");
+    }
+});
+
+db_test!(can_end_refuses_once_the_cargo_was_collected, |pool, repo| {
+    // Collected wins over "driver active": cancelling the driver's job would
+    // not bring the cargo back.
+    for (assignment, delivery) in [("accepted", "pending"), ("cancelled", "cancelled")] {
+        let (t, s, b, asg) = booked_with_assignment(&pool, &repo, assignment).await;
+        let route = route_of(&pool, asg).await;
+        task(&pool, route, s, "pickup", "completed").await;
+        task(&pool, route, s, "delivery", delivery).await;
+        assert_eq!(repo.can_end_marketplace_booking(t, s, b).await.unwrap(), CanEnd::AlreadyCollected, "{assignment}");
+    }
+});
+
+db_test!(can_end_ignores_a_pickup_from_another_assignment, |pool, repo| {
+    // The same shipment collected earlier, on a route that is not this booking's.
+    let (t, s, b, _asg) = booked_with_assignment(&pool, &repo, "cancelled").await;
+    task(&pool, Uuid::new_v4(), s, "pickup", "completed").await;
+    assert_eq!(repo.can_end_marketplace_booking(t, s, b).await.unwrap(), CanEnd::Clear);
 });
