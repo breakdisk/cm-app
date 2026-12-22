@@ -695,25 +695,26 @@ struct CourierProfile {
     status:     String,
 }
 
-/// `POST /v1/field-ops/admin/payouts/run` — pay everyone who is owed.
+/// `POST /v1/field-ops/admin/payouts/run` — pay everyone in the caller's
+/// tenant who is owed.
 ///
-/// An operator action, not a courier one. It reports who was skipped and why,
+/// An operator action, not a courier one, so it needs `payments:reconcile`.
+/// It reports who was skipped and why,
 /// because a run that quietly pays fewer people than expected looks exactly
 /// like one that worked.
-///
-/// NOTE: gated only by `require_auth` today, so any authenticated user in the
-/// tenant can trigger it. Per-role authorization is the platform's open RBAC
-/// question (ADR-0004's "Support Agent can't call assign_driver"); this route
-/// should be in the first batch that gets it.
 async fn run_payout(
     State(st): State<Arc<AppState>>,
-    _claims: AuthClaims,
+    claims: AuthClaims,
     Json(req): Json<PayoutRunRequest>,
 ) -> Result<Json<PayoutRunResponse>, StatusCode> {
+    if !claims.has_permission(logisticos_auth::rbac::permissions::PAYMENTS_RECONCILE) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+
     let period = req.period.unwrap_or_else(crate::application::services::current_period);
     let batch  = req.batch.unwrap_or_else(|| format!("payout-{period}"));
 
-    let run = st.dispatch.run_payout(&period, &batch).await.map_err(|e| {
+    let run = st.dispatch.run_payout(claims.tenant_id, &period, &batch).await.map_err(|e| {
         tracing::error!(err = %e, "payout run failed");
         StatusCode::INTERNAL_SERVER_ERROR
     })?;
@@ -1278,8 +1279,8 @@ mod authorization_tests {
             if let Some(slot) = v.iter_mut().find(|x| x.id == l.id) { *slot = l.clone(); }
             Ok(())
         }
-        async fn find_all_open(&self, _: &str) -> anyhow::Result<Vec<CourierLedger>> {
-            Ok(self.ledgers.lock().unwrap().clone())
+        async fn find_all_open(&self, tenant: Uuid, _: &str) -> anyhow::Result<Vec<CourierLedger>> {
+            Ok(self.ledgers.lock().unwrap().iter().filter(|l| l.tenant_id == tenant).cloned().collect())
         }
         async fn entry_exists_for_job(&self, _: Uuid, _: Uuid, _: Uuid) -> anyhow::Result<bool> {
             Ok(false)
@@ -1371,5 +1372,56 @@ mod authorization_tests {
 
         assert!(res.is_ok());
         assert_eq!(store.offers.lock().unwrap().len(), 1);
+    }
+
+    // ── Running a payout ─────────────────────────────────────────────────
+
+    const PERIOD: &str = "2026-W32";
+
+    fn add_owed_ledger(store: &Store, tenant: Uuid) {
+        let mut l = CourierLedger::open(tenant, Uuid::new_v4(), PERIOD.into());
+        l.credit_trip(3_500, 1, Uuid::new_v4());
+        store.ledgers.lock().unwrap().push(l);
+    }
+
+    fn balances(store: &Store) -> Vec<i64> {
+        store.ledgers.lock().unwrap().iter().map(|l| l.balance_cents).collect()
+    }
+
+    fn payout_request() -> Json<PayoutRunRequest> {
+        Json(PayoutRunRequest { period: Some(PERIOD.into()), batch: None })
+    }
+
+    #[tokio::test]
+    async fn running_a_payout_without_the_permission_is_refused_and_pays_nothing() {
+        let store = Arc::new(Store::default());
+        add_owed_ledger(&store, TENANT);
+
+        let res = run_payout(
+            state(&store),
+            caller(Uuid::new_v4(), &["payments:read"]),
+            payout_request(),
+        )
+        .await;
+
+        assert_eq!(res.err(), Some(StatusCode::FORBIDDEN));
+        assert_eq!(balances(&store), vec![3_500]);
+    }
+
+    #[tokio::test]
+    async fn a_payout_run_pays_the_callers_tenant_and_no_other() {
+        let store = Arc::new(Store::default());
+        add_owed_ledger(&store, TENANT);
+        add_owed_ledger(&store, Uuid::from_u128(2));
+
+        let res = run_payout(
+            state(&store),
+            caller(Uuid::new_v4(), &["payments:reconcile"]),
+            payout_request(),
+        )
+        .await;
+
+        assert!(res.is_ok());
+        assert_eq!(balances(&store), vec![0, 3_500]);
     }
 }

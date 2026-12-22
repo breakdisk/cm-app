@@ -160,3 +160,27 @@ async fn two_different_jobs_in_one_week_are_both_credited() {
         .expect("ledger");
     assert_eq!(stored.recomputed_balance_cents(), 7_600);
 }
+
+/// The tenant filter lives in SQL, so only a real database can prove it.
+#[tokio::test]
+async fn open_ledgers_are_listed_for_one_tenant_only() {
+    let Some(_) = database_url() else { return };
+    let pool = pool().await;
+    let couriers = PgCourierRepository::new(pool.clone(), false);
+    let ledgers = PgCourierLedgerRepository::new(pool.clone());
+    let period = "2026-W32";
+
+    let mine = Uuid::new_v4();
+    for tenant in [mine, Uuid::new_v4()] {
+        let c = Courier::new(tenant, Uuid::new_v4(), "A".into(), "B".into(), "+63".into());
+        couriers.save(&c).await.expect("courier");
+        let mut l = CourierLedger::open(tenant, c.id, period.into());
+        l.credit_trip(3_500, 1, Uuid::new_v4());
+        ledgers.save(&l).await.expect("ledger");
+    }
+
+    let open = ledgers.find_all_open(mine, period).await.expect("list");
+
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0].tenant_id, mine);
+}
