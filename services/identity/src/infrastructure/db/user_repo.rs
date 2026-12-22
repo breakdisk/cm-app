@@ -1,7 +1,10 @@
 use async_trait::async_trait;
 use sqlx::{PgPool, Row};
 use logisticos_types::{TenantId, UserId};
-use crate::domain::{entities::User, repositories::UserRepository};
+use crate::domain::{
+    entities::{User, STORE_ROLES},
+    repositories::{apply_role_change, invite_conflict, InviteOutcome, RoleChange, UserRepository},
+};
 
 pub struct PgUserRepository {
     pool: PgPool,
@@ -46,6 +49,65 @@ impl From<UserRow> for User {
             updated_at:     r.updated_at,
         }
     }
+}
+
+/// Serialises everything that decides who may hold an address.
+async fn lock_email(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, email: &str) -> anyhow::Result<()> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('identity.users.email:' || lower($1), 0))")
+        .bind(email)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+async fn holders_of(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, email: &str) -> anyhow::Result<Vec<User>> {
+    let rows = sqlx::query_as::<_, UserRow>(
+        r#"SELECT id, tenant_id, email, password_hash, first_name, last_name,
+                  roles, is_active, email_verified, phone_number,
+                  last_login_at, created_at, updated_at
+           FROM identity.users WHERE lower(email) = lower($1)"#
+    )
+    .bind(email)
+    .fetch_all(&mut **tx)
+    .await?;
+    Ok(rows.into_iter().map(User::from).collect())
+}
+
+async fn upsert<'e>(db: impl sqlx::PgExecutor<'e>, user: &User) -> anyhow::Result<()> {
+    sqlx::query(
+        r#"INSERT INTO identity.users
+               (id, tenant_id, email, password_hash, first_name, last_name,
+                roles, is_active, email_verified, phone_number,
+                last_login_at, created_at, updated_at)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+           ON CONFLICT (id) DO UPDATE SET
+               email          = EXCLUDED.email,
+               password_hash  = EXCLUDED.password_hash,
+               first_name     = EXCLUDED.first_name,
+               last_name      = EXCLUDED.last_name,
+               roles          = EXCLUDED.roles,
+               is_active      = EXCLUDED.is_active,
+               email_verified = EXCLUDED.email_verified,
+               phone_number   = EXCLUDED.phone_number,
+               last_login_at  = EXCLUDED.last_login_at,
+               updated_at     = EXCLUDED.updated_at"#
+    )
+    .bind(user.id.inner())
+    .bind(user.tenant_id.inner())
+    .bind(&user.email)
+    .bind(&user.password_hash)
+    .bind(&user.first_name)
+    .bind(&user.last_name)
+    .bind(&user.roles)
+    .bind(user.is_active)
+    .bind(user.email_verified)
+    .bind(&user.phone_number)
+    .bind(user.last_login_at)
+    .bind(user.created_at)
+    .bind(user.updated_at)
+    .execute(db)
+    .await?;
+    Ok(())
 }
 
 #[async_trait]
@@ -106,40 +168,58 @@ impl UserRepository for PgUserRepository {
     }
 
     async fn save(&self, user: &User) -> anyhow::Result<()> {
-        sqlx::query(
-            r#"INSERT INTO identity.users
-                   (id, tenant_id, email, password_hash, first_name, last_name,
-                    roles, is_active, email_verified, phone_number,
-                    last_login_at, created_at, updated_at)
-               VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
-               ON CONFLICT (id) DO UPDATE SET
-                   email          = EXCLUDED.email,
-                   password_hash  = EXCLUDED.password_hash,
-                   first_name     = EXCLUDED.first_name,
-                   last_name      = EXCLUDED.last_name,
-                   roles          = EXCLUDED.roles,
-                   is_active      = EXCLUDED.is_active,
-                   email_verified = EXCLUDED.email_verified,
-                   phone_number   = EXCLUDED.phone_number,
-                   last_login_at  = EXCLUDED.last_login_at,
-                   updated_at     = EXCLUDED.updated_at"#
+        upsert(&self.pool, user).await
+    }
+
+    async fn find_store_user_by_email(&self, email: &str) -> anyhow::Result<Option<User>> {
+        let row = sqlx::query_as::<_, UserRow>(
+            r#"SELECT id, tenant_id, email, password_hash, first_name, last_name,
+                      roles, is_active, email_verified, phone_number,
+                      last_login_at, created_at, updated_at
+               FROM identity.users
+               WHERE lower(email) = lower($1) AND roles && $2
+               ORDER BY created_at DESC LIMIT 1"#
         )
-        .bind(user.id.inner())
-        .bind(user.tenant_id.inner())
-        .bind(&user.email)
-        .bind(&user.password_hash)
-        .bind(&user.first_name)
-        .bind(&user.last_name)
-        .bind(&user.roles)
-        .bind(user.is_active)
-        .bind(user.email_verified)
-        .bind(&user.phone_number)
-        .bind(user.last_login_at)
-        .bind(user.created_at)
-        .bind(user.updated_at)
-        .execute(&self.pool)
+        .bind(email.trim())
+        .bind(STORE_ROLES)
+        .fetch_optional(&self.pool)
         .await?;
-        Ok(())
+        Ok(row.map(User::from))
+    }
+
+    async fn insert_invited(&self, user: &User) -> anyhow::Result<InviteOutcome> {
+        let mut tx = self.pool.begin().await?;
+        lock_email(&mut tx, &user.email).await?;
+        let holders = holders_of(&mut tx, &user.email).await?;
+        if let Some(refused) = invite_conflict(user, &holders) {
+            return Ok(refused);
+        }
+        upsert(&mut *tx, user).await?;
+        tx.commit().await?;
+        Ok(InviteOutcome::Created)
+    }
+
+    async fn change_role(&self, tenant_id: &TenantId, id: &UserId, role: &str, assign: bool) -> anyhow::Result<RoleChange> {
+        let mut tx = self.pool.begin().await?;
+        let row = sqlx::query_as::<_, UserRow>(
+            r#"SELECT id, tenant_id, email, password_hash, first_name, last_name,
+                      roles, is_active, email_verified, phone_number,
+                      last_login_at, created_at, updated_at
+               FROM identity.users WHERE id = $1 AND tenant_id = $2 FOR UPDATE"#
+        )
+        .bind(id.inner())
+        .bind(tenant_id.inner())
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(user) = row.map(User::from) else { return Ok(RoleChange::NotFound) };
+        lock_email(&mut tx, &user.email).await?;
+        let shared = holders_of(&mut tx, &user.email).await?.iter().any(|h| h.id != user.id);
+        let change = apply_role_change(user, role, assign, shared);
+        if let RoleChange::Changed(u) = &change {
+            upsert(&mut *tx, u).await?;
+            tx.commit().await?;
+        }
+        Ok(change)
     }
 
     async fn list_by_tenant(&self, tenant_id: &TenantId) -> anyhow::Result<Vec<User>> {

@@ -75,7 +75,9 @@ fn internal_router() -> Router<Arc<AppState>> {
         // permission no role holds -- see `tenants::set_tier_internal`.
         .route("/v1/internal/tenants/:id/tier", put(tenants::set_tier_internal))
         // Created by carrier when it approves a store, and by the backfill.
-        .route("/v1/internal/partner-memberships", post(partner_memberships::upsert_internal)),
+        .route("/v1/internal/partner-memberships", post(partner_memberships::upsert_internal))
+        // Carrier checks a store's manager with this; unlike the POST it never writes.
+        .route("/v1/internal/partner-memberships/:user_id", get(partner_memberships::get_internal)),
         InternalGuard::new(secret(), false))
 }
 

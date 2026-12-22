@@ -14,4 +14,4 @@ pub use partner_membership::{NewPartnerMembership, PartnerMembership, MEMBERSHIP
 pub use pickup_address::PickupAddress;
 pub use pricing_feature::PricingFeature;
 pub use tenant::{Tenant, TenantStatus};
-pub use user::User;
+pub use user::{is_store_user, mixes_store_and_other_roles, User, STORE_ROLES};

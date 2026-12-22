@@ -71,6 +71,19 @@ impl PartnerMembershipRepository for PgPartnerMembershipRepository {
         Ok(row.map(Into::into))
     }
 
+    async fn current(&self, tenant_id: Uuid, user_id: Uuid) -> anyhow::Result<Option<PartnerMembership>> {
+        let row = sqlx::query_as::<_, Row>(&format!(
+            "SELECT {COLUMNS} FROM identity.partner_memberships \
+             WHERE tenant_id = $1 AND user_id = $2 \
+             ORDER BY (status = 'active') DESC, created_at DESC LIMIT 1"
+        ))
+        .bind(tenant_id)
+        .bind(user_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(Into::into))
+    }
+
     async fn upsert_active(&self, new: &NewPartnerMembership) -> anyhow::Result<UpsertOutcome> {
         let inserted = sqlx::query(
             "INSERT INTO identity.partner_memberships (tenant_id, user_id, carrier_id, role, status) \

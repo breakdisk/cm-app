@@ -1,4 +1,4 @@
-use axum::{extract::State, Json};
+use axum::{extract::{Path, Query, State}, Json};
 use serde::Deserialize;
 use std::sync::Arc;
 use uuid::Uuid;
@@ -83,6 +83,40 @@ pub async fn get_my(
         .map_err(AppError::Internal)?
         .ok_or(AppError::NotFound { resource: "PartnerMembership", id: claims.user_id.to_string() })?;
     Ok(Json(serde_json::json!({ "data": membership })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct TenantQuery {
+    pub tenant_id: Uuid,
+}
+
+/// `GET /v1/internal/partner-memberships/:user_id?tenant_id=`: the user's
+/// membership as it stands, suspended ones included. Never writes, so asking
+/// cannot give a removed person their access back.
+pub async fn get_internal(
+    State(state): State<Arc<AppState>>,
+    Path(user_id): Path<Uuid>,
+    Query(q): Query<TenantQuery>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let membership = state
+        .partner_membership_repo
+        .current(q.tenant_id, user_id)
+        .await
+        .map_err(AppError::Internal)?
+        .ok_or(AppError::NotFound { resource: "PartnerMembership", id: user_id.to_string() })?;
+    let user_active = state
+        .tenant_service
+        .user_repo_ref()
+        .find_by_id(&logisticos_types::UserId::from_uuid(user_id))
+        .await
+        .map_err(AppError::Internal)?
+        .is_some_and(|u| u.tenant_id.inner() == q.tenant_id && u.is_active);
+    Ok(Json(serde_json::json!({ "data": {
+        "carrier_id": membership.carrier_id,
+        "role": membership.role,
+        "status": membership.status,
+        "user_active": user_active,
+    } })))
 }
 
 /// `POST /v1/internal/partner-memberships`: create a membership. Mesh-internal,

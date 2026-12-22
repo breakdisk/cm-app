@@ -1,0 +1,183 @@
+//! `GET /v1/internal/partner-memberships/:user_id`, through the real router on a
+//! real database. Skipped locally when DATABASE_URL or REDIS_URL is unset;
+//! fatal in CI.
+
+use std::sync::Arc;
+
+use axum::{body::Body, http::{Request, StatusCode}, Router};
+use http_body_util::BodyExt;
+use logisticos_auth::{internal, jwt::JwtService};
+use logisticos_events::producer::KafkaProducer;
+use logisticos_identity::api::http::{router, AppState};
+use logisticos_identity::application::services::{
+    api_key_service::ApiKeyService, auth_service::AuthService, tenant_service::TenantService,
+};
+use logisticos_identity::infrastructure::{cache::RedisCache, db::*, external::email::LogEmailAdapter};
+use sqlx::PgPool;
+use tower::ServiceExt;
+use uuid::Uuid;
+
+const SECRET: &str = "test-only-internal-secret";
+
+fn url(name: &str) -> Option<String> {
+    let v = std::env::var(name).ok();
+    assert!(
+        v.is_some() || std::env::var("CI").is_err(),
+        "{name} is unset while CI is set; these tests must not be skipped here."
+    );
+    if v.is_none() {
+        eprintln!("skipping: {name} not set (this is fatal when CI is set)");
+    }
+    v
+}
+
+async fn world() -> Option<(Router, PgPool)> {
+    let (db, redis) = (url("DATABASE_URL")?, url("REDIS_URL")?);
+    std::env::set_var(internal::SECRET_ENV, SECRET);
+    let pool = PgPool::connect(&db).await.expect("connect");
+    let jwt = Arc::new(JwtService::new("test-only-signing-key-0123456789abcdef", 3600, 86_400));
+    let kafka = Arc::new(KafkaProducer::new("localhost:1").expect("producer"));
+    let tenants = Arc::new(PgTenantRepository::new(pool.clone()));
+    let users = Arc::new(PgUserRepository::new(pool.clone()));
+    let pricing = Arc::new(PgPricingFeatureRepository::new(pool.clone()));
+    let memberships = Arc::new(PgPartnerMembershipRepository::new(pool.clone()));
+    let reset = Arc::new(PgPasswordResetTokenRepository::new(pool.clone()));
+    let verification = Arc::new(PgEmailVerificationTokenRepository::new(pool.clone()));
+    let auth = AuthService::new(
+        tenants.clone(),
+        users.clone(),
+        Arc::new(PgAuthIdentityRepository::new(pool.clone())),
+        pricing.clone(),
+        memberships.clone(),
+        jwt.clone(),
+        reset.clone(),
+        verification.clone(),
+        Arc::new(RedisCache::new(&redis).expect("redis url")),
+        Arc::new(LogEmailAdapter),
+        "http://localhost".into(),
+        kafka.clone(),
+    );
+    let state = Arc::new(AppState {
+        auth_service: Arc::new(auth),
+        tenant_service: Arc::new(TenantService::new(
+            tenants,
+            users,
+            kafka,
+            Arc::new(PgDriverInviteTokenRepository::new(pool.clone())),
+        )),
+        api_key_service: Arc::new(ApiKeyService::new(Arc::new(PgApiKeyRepository::new(pool.clone())))),
+        jwt,
+        reset_token_repo: reset,
+        email_verification_token_repo: verification,
+        push_token_repo: Arc::new(PgPushTokenRepository::new(pool.clone())),
+        audit_log: Arc::new(PgAuditLogRepository::new(pool.clone())),
+        address_repo: Arc::new(PgPickupAddressRepository::new(pool.clone())),
+        branding_repo: Arc::new(PgBrandingRepository::new(pool.clone())),
+        pricing_feature_repo: pricing,
+        partner_membership_repo: memberships,
+    });
+    Some((router(state), pool))
+}
+
+async fn user(pool: &PgPool, active: bool) -> (Uuid, Uuid) {
+    let (tenant, user) = (Uuid::new_v4(), Uuid::new_v4());
+    let slug = format!("t-{}", tenant.simple());
+    sqlx::query("INSERT INTO identity.tenants (id, name, slug, owner_email) VALUES ($1, 'T', $2, 'o@test.invalid')")
+        .bind(tenant).bind(&slug).execute(pool).await.expect("tenant");
+    sqlx::query(
+        "INSERT INTO identity.users (id, tenant_id, email, password_hash, first_name, last_name, roles, is_active)
+         VALUES ($1, $2, $3, 'x', 'F', 'L', '{store_manager}', $4)",
+    )
+    .bind(user).bind(tenant).bind(format!("{}@test.invalid", user.simple())).bind(active)
+    .execute(pool).await.expect("user");
+    (tenant, user)
+}
+
+async fn membership(pool: &PgPool, tenant: Uuid, user: Uuid, carrier: Uuid, status: &str) {
+    sqlx::query(
+        "INSERT INTO identity.partner_memberships (tenant_id, user_id, carrier_id, role, status)
+         VALUES ($1, $2, $3, 'store_manager', $4)",
+    )
+    .bind(tenant).bind(user).bind(carrier).bind(status)
+    .execute(pool).await.expect("membership");
+}
+
+async fn get(app: &Router, user: Uuid, tenant: Uuid, secret: Option<&str>) -> (StatusCode, serde_json::Value) {
+    let mut req = Request::builder().uri(format!("/v1/internal/partner-memberships/{user}?tenant_id={tenant}"));
+    if let Some(s) = secret {
+        req = req.header(internal::HEADER, s);
+    }
+    let res = app.clone().oneshot(req.body(Body::empty()).expect("request")).await.expect("response");
+    let status = res.status();
+    let bytes = res.into_body().collect().await.expect("body").to_bytes();
+    (status, serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null))
+}
+
+async fn rows(pool: &PgPool, user: Uuid) -> Vec<(String, String)> {
+    sqlx::query_as(
+        "SELECT status, xmin::text FROM identity.partner_memberships WHERE user_id = $1 ORDER BY id",
+    )
+    .bind(user).fetch_all(pool).await.expect("rows")
+}
+
+#[tokio::test]
+async fn an_active_membership_is_reported() {
+    let Some((app, pool)) = world().await else { return };
+    let (tenant, id) = user(&pool, true).await;
+    let carrier = Uuid::new_v4();
+    membership(&pool, tenant, id, Uuid::new_v4(), "suspended").await;
+    membership(&pool, tenant, id, carrier, "active").await;
+    let before = rows(&pool, id).await;
+    let (status, body) = get(&app, id, tenant, Some(SECRET)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body["data"],
+        serde_json::json!({ "carrier_id": carrier, "role": "store_manager", "status": "active", "user_active": true })
+    );
+    assert_eq!(rows(&pool, id).await, before, "a read must not write");
+}
+
+#[tokio::test]
+async fn a_suspended_membership_is_shown_and_stays_suspended() {
+    let Some((app, pool)) = world().await else { return };
+    let (tenant, id) = user(&pool, true).await;
+    membership(&pool, tenant, id, Uuid::new_v4(), "suspended").await;
+    let before = rows(&pool, id).await;
+    let (status, body) = get(&app, id, tenant, Some(SECRET)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["data"]["status"], "suspended");
+    assert_eq!(rows(&pool, id).await, before);
+}
+
+#[tokio::test]
+async fn an_inactive_user_is_marked() {
+    let Some((app, pool)) = world().await else { return };
+    let (tenant, id) = user(&pool, false).await;
+    membership(&pool, tenant, id, Uuid::new_v4(), "active").await;
+    let (status, body) = get(&app, id, tenant, Some(SECRET)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["data"]["user_active"], false);
+}
+
+#[tokio::test]
+async fn no_membership_in_this_tenant_is_not_found() {
+    let Some((app, pool)) = world().await else { return };
+    let (tenant, id) = user(&pool, true).await;
+    assert_eq!(get(&app, id, tenant, Some(SECRET)).await.0, StatusCode::NOT_FOUND);
+    assert!(rows(&pool, id).await.is_empty(), "a read must not create one");
+
+    membership(&pool, tenant, id, Uuid::new_v4(), "active").await;
+    assert_eq!(get(&app, id, Uuid::new_v4(), Some(SECRET)).await.0, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn without_the_internal_secret_it_is_refused() {
+    let Some((app, pool)) = world().await else { return };
+    let (tenant, id) = user(&pool, true).await;
+    membership(&pool, tenant, id, Uuid::new_v4(), "active").await;
+    for secret in [None, Some("wrong")] {
+        let (status, body) = get(&app, id, tenant, secret).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{secret:?}");
+        assert!(body["data"].is_null());
+    }
+}

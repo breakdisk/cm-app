@@ -136,41 +136,15 @@ pub async fn patch_user_roles(
 ) -> Result<Json<serde_json::Value>, AppError> {
     require_permission!(claims, logisticos_auth::rbac::permissions::USERS_MANAGE);
 
-    let user_id = logisticos_types::UserId::from_uuid(id);
-    let repo    = state.tenant_service.user_repo_ref();
-
-    let mut user = repo.find_by_id(&user_id)
-        .await
-        .map_err(AppError::Internal)?
-        .ok_or(AppError::NotFound { resource: "User", id: id.to_string() })?;
-
-    // Tenant isolation
-    if user.tenant_id.inner() != claims.tenant_id {
-        return Err(AppError::NotFound { resource: "User", id: id.to_string() });
-    }
-
-    // Only roles in this allowlist may be assigned or revoked through this endpoint.
-    // Prevents privilege escalation via a compromised admin account.
-    const ASSIGNABLE_ROLES: &[&str] = &[
-        "hub_scanner", "driver", "readonly", "dispatcher", "store_manager", "store_clerk",
-    ];
-    if !ASSIGNABLE_ROLES.contains(&body.role.as_str()) {
-        return Err(AppError::Validation(
-            format!("Role '{}' cannot be managed via this endpoint", body.role)
-        ));
-    }
-
-    match body.action.as_str() {
-        "assign" => user.assign_role(&body.role),
-        "revoke" => user.revoke_role(&body.role),
+    let assign = match body.action.as_str() {
+        "assign" => true,
+        "revoke" => false,
         other    => return Err(AppError::Validation(
             format!("Unknown action '{}'; expected 'assign' or 'revoke'", other)
         )),
-    }
-
-    repo.save(&user)
-        .await
-        .map_err(AppError::Internal)?;
+    };
+    let tenant_id = logisticos_types::TenantId::from_uuid(claims.tenant_id);
+    let user = state.tenant_service.change_user_role(&tenant_id, id, &body.role, assign).await?;
 
     Ok(Json(serde_json::json!({ "data": user })))
 }
