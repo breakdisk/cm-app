@@ -379,6 +379,22 @@ paths:
                 notes:
                   type: string
                   nullable: true
+                lat:
+                  type: number
+                  minimum: -90
+                  maximum: 90
+                  description: Where the driver stood on confirming. Send with `lng` or not at all.
+                lng:
+                  type: number
+                  minimum: -180
+                  maximum: 180
+                device_timestamp:
+                  type: string
+                  format: date-time
+                  description: |
+                    The phone's clock on confirming. An unreadable or future value is ignored.
+                    Without a position the driver's last fix is used if under five minutes old
+                    and taken within five minutes of this time.
               required: [reason]
       responses:
         "200":

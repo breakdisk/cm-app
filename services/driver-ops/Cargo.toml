@@ -65,3 +65,7 @@ path = "tests/unit/mod.rs"
 [[test]]
 name = "feedback_rating_db"
 path = "tests/feedback_rating_db.rs"
+
+[[test]]
+name = "failure_position_db"
+path = "tests/failure_position_db.rs"

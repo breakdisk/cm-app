@@ -13,6 +13,7 @@ use crate::{
             DailyEarning, DriverRepository, EarningAdjustment, EarningEntry, JobDrop, JobDropRepository,
             LocationRepository, TaskRepository, TaskEnded, TenantTaskSummary,
         },
+        value_objects::failure_position::{device_time, on_the_map, usable_fix},
         value_objects::leave_policy::{
             acceptance_pct, at_the_stop, drop_fee_cents, leave_mode, minutes_past, waiting_fee_cents,
             LeaveMode, LeaveQuote, LeaveRefusal, PenaltyPolicy, StopState,
@@ -326,6 +327,14 @@ impl TaskService {
             return Err(AppError::BusinessRule("Can only fail an active task".into()));
         }
 
+        let now = chrono::Utc::now();
+        let sent = on_the_map(cmd.lat, cmd.lng);
+        if sent.is_none() && (cmd.lat.is_some() || cmd.lng.is_some()) {
+            return Err(AppError::Validation("lat and lng go together, within range".into()));
+        }
+        let device_timestamp = device_time(cmd.device_timestamp.as_ref(), now);
+        let position = self.position_or_last_fix(sent, &task.driver_id, device_timestamp, now).await;
+
         task.fail(cmd.reason.clone());
         self.task_repo.save(&task).await.map_err(save_error)?;
 
@@ -342,6 +351,9 @@ impl TaskService {
             tracking_number: task.tracking_number.clone().unwrap_or_default(),
             customer_id: task.customer_id,
             waiting_fee_cents: None,
+            gps_lat: position.map(|p| p.0),
+            gps_lng: position.map(|p| p.1),
+            device_timestamp,
         });
         self.kafka.publish_event(topics::DELIVERY_FAILED, &event).await
             .map_err(AppError::Internal)?;
@@ -380,6 +392,23 @@ impl TaskService {
             tracing::info!(task_id = %task.id, driver_id = %driver_id, "Arrived — grace clock started");
         }
         self.leave_quote(driver_id, task_id).await
+    }
+
+    /// The position the app sent, else the driver's last fix if recent enough.
+    async fn position_or_last_fix(
+        &self,
+        sent: Option<(f64, f64)>,
+        driver_id: &DriverId,
+        failed_at: Option<chrono::DateTime<chrono::Utc>>,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Option<(f64, f64)> {
+        if sent.is_some() {
+            return sent;
+        }
+        let fix = self.location_repo.latest(driver_id).await
+            .ok().flatten()
+            .map(|l| (l.lat, l.lng, l.recorded_at));
+        usable_fix(fix, failed_at, now)
     }
 
     /// The driver's last fix, under five minutes old, inside the stop's geofence.
@@ -484,6 +513,9 @@ impl TaskService {
                 );
             }
             LeaveMode::Release => {
+                let position = self
+                    .position_or_last_fix(on_the_map(cmd.lat, cmd.lng), &job.stop.driver_id, None, now)
+                    .await;
                 let mut stop = job.stop.clone();
                 stop.release(RELEASE_REASON.into(), quote.waiting_fee_cents);
                 self.task_repo.save(&stop).await.map_err(save_error)?;
@@ -506,6 +538,9 @@ impl TaskService {
                     tracking_number: stop.tracking_number.clone().unwrap_or_default(),
                     customer_id: stop.customer_id,
                     waiting_fee_cents: Some(quote.waiting_fee_cents),
+                    gps_lat: position.map(|p| p.0),
+                    gps_lng: position.map(|p| p.1),
+                    device_timestamp: None,
                 });
                 self.kafka.publish_event(topics::DELIVERY_FAILED, &event).await
                     .map_err(AppError::Internal)?;
