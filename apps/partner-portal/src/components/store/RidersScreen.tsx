@@ -9,6 +9,7 @@ import { storeDeliveryApi, type StoreJob, type StoreRider } from "@/lib/api/stor
 import { storeParcelsApi, type StoreParcel } from "@/lib/api/store-parcels";
 import { batchOutcome, MAX_BATCH, toggleSelected, type BatchLine } from "@/lib/store/batch";
 import { fetchAll, PER_PAGE, riderState } from "@/lib/store/held";
+import { isolate } from "@/lib/store/isolate";
 import { storeCan } from "@/lib/store/permissions";
 import { describeFailure } from "@/lib/store/refusals";
 import { singleFlight } from "@/lib/store/single-flight";
@@ -91,7 +92,7 @@ export function RidersScreen() {
         setRiderId(null);
         setReport({
           tone: "ok",
-          text: t("assigned", { count: done.job_ids.length, name: fullName(rider) }),
+          text: t("assigned", { count: done.job_ids.length, name: isolate(fullName(rider)) }),
           lines: lines(done.job_ids.map((jobId) => ({ jobId, result: "assigned" as const }))),
         });
         await reload();
@@ -174,7 +175,7 @@ export function RidersScreen() {
                           picked ? "border-green-signal bg-green-surface text-white" : "border-glass-border-bright text-white/80",
                         )}
                       >
-                        <span className="min-w-0 flex-1 font-medium">{fullName(r)}</span>
+                        <span className="min-w-0 flex-1 font-medium"><bdi>{fullName(r)}</bdi></span>
                         <span className={cn("flex items-center gap-1 text-xs", state === "free" ? "text-green-signal" : "text-amber-signal")}>
                           <Icon className="h-4 w-4" aria-hidden="true" />
                           {t(`state.${state}`)}
@@ -203,13 +204,13 @@ export function RidersScreen() {
                           checked={checked}
                           disabled={!can.assign || (!checked && chosen.length >= MAX_BATCH)}
                           onChange={() => setSelected(toggleSelected(chosen, job.job_id))}
-                          className={cn("h-6 w-6 flex-shrink-0 accent-green-signal", FOCUS)}
+                          className={cn("h-6 w-6 flex-shrink-0 scroll-mb-48 accent-green-signal", FOCUS)}
                         />
                         <span className="min-w-0 flex-1">
                           <Code>{job.awb}</Code>
                           {(job.recipient_name || job.recipient_address) && (
                             <span className="block text-xs text-white/60">
-                              {[job.recipient_name, job.recipient_address].filter(Boolean).join(" · ")}
+                              <bdi>{[job.recipient_name, job.recipient_address].filter(Boolean).join(" · ")}</bdi>
                             </span>
                           )}
                           {job.attempt_no > 0 && (
@@ -235,7 +236,7 @@ export function RidersScreen() {
             {t("selected", { count: chosen.length, max: MAX_BATCH })}
           </p>
           <Button tone="primary" className="w-full" disabled={blocked || !rider || chosen.length === 0 || sending !== null} onClick={assign}>
-            {sending === "assign" ? t("assigning") : rider ? t("assignTo", { name: fullName(rider) }) : t("pickRider")}
+            {sending === "assign" ? t("assigning") : rider ? t("assignTo", { name: isolate(fullName(rider)) }) : t("pickRider")}
           </Button>
         </div>
       )}
@@ -250,7 +251,7 @@ export function RidersScreen() {
                 <li key={job.job_id} className="flex min-h-[56px] items-center gap-3 py-2">
                   <div className="min-w-0 flex-1">
                     <Code>{job.awb}</Code>
-                    {job.rider_name && <p className="text-xs text-white/60">{job.rider_name}</p>}
+                    {job.rider_name && <p className="text-xs text-white/60"><bdi>{job.rider_name}</bdi></p>}
                   </div>
                   {can.assign && (
                     <Button disabled={sending !== null} onClick={() => takeBack(job)} aria-label={t("takeBackFor", { awb: job.awb })}>

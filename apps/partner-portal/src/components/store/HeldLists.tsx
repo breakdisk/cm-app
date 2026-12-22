@@ -42,7 +42,7 @@ export function HeldLists({ data, onReport }: { data: HeldData; onReport?: (parc
                     <div className="min-w-0 flex-1">
                       <Code>{parcel.awb}</Code>
                       {(key === "assigned" || key === "out") && riderOf.has(parcel.awb) && (
-                        <p className="text-xs text-white/60">{riderOf.get(parcel.awb)}</p>
+                        <p className="text-xs text-white/60"><bdi>{riderOf.get(parcel.awb)}</bdi></p>
                       )}
                       {(key === "cases" || key === "onTheWay") && (
                         <p className="text-xs text-white/60">{t(`status.${parcel.status}`)}</p>

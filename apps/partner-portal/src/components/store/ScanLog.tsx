@@ -4,6 +4,7 @@
 import { useState } from "react";
 import { useLocale, useTranslations } from "next-intl";
 import { AlertTriangle, CheckCircle2, Clock, XCircle } from "lucide-react";
+import { isolate } from "@/lib/store/isolate";
 import type { ScanEntry } from "@/lib/store/scan-session";
 import { cn } from "@/lib/design-system/cn";
 import { Button, Code, Panel } from "./ui";
@@ -27,7 +28,7 @@ function useSentence(explain: Props["explain"]) {
   return (entry: ScanEntry) => {
     if (entry.state === "sending") return t("log.sending");
     if (entry.state === "done") {
-      if (entry.action === "release") return t("log.done.release", { rider: entry.riderName ?? t("handover.thisRider") });
+      if (entry.action === "release") return t("log.done.release", { rider: isolate(entry.riderName ?? t("handover.thisRider")) });
       return t(`log.done.${entry.action === "report" ? entry.kind! : "receive"}`);
     }
     return explain?.(entry) ?? t(`refusal.${entry.refusal}`);

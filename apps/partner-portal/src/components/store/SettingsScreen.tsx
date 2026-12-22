@@ -39,13 +39,13 @@ export function SettingsScreen() {
           <Panel title={t("status")}>
             <dl className="divide-y divide-glass-border">
               <Row label={t("status")}>{STATUSES.includes(store.status) ? ts(store.status) : store.status}</Row>
-              {store.status_reason && <Row label={t("reason")}>{store.status_reason}</Row>}
+              {store.status_reason && <Row label={t("reason")}><bdi>{store.status_reason}</bdi></Row>}
             </dl>
           </Panel>
 
           <Panel title={t("profile")}>
             <dl className="divide-y divide-glass-border">
-              <Row label={t("name")}>{store.name}</Row>
+              <Row label={t("name")}><bdi>{store.name}</bdi></Row>
               <Row label={t("email")}><bdi dir="ltr">{store.contact_email}</bdi></Row>
               {store.contact_phone && <Row label={t("phone")}><bdi dir="ltr">{store.contact_phone}</bdi></Row>}
               {store.lat !== undefined && store.lng !== undefined && (

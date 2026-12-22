@@ -5,6 +5,7 @@ import { useState } from "react";
 import { useTranslations } from "next-intl";
 import { Check } from "lucide-react";
 import { ridersHolding, type HoldingRider } from "@/lib/store/held";
+import { isolate } from "@/lib/store/isolate";
 import type { ScanEntry } from "@/lib/store/scan-session";
 import { cn } from "@/lib/design-system/cn";
 import type { HeldData } from "./held-data";
@@ -31,7 +32,7 @@ export function HandOver({ data }: { data: HeldData }) {
     const other = [...data.assignedJobs, ...data.outJobs].find(
       (j) => j.awb === entry.awb && j.rider_user_id !== entry.riderUserId,
     );
-    return other?.rider_name ? t("otherRider", { name: other.rider_name }) : undefined;
+    return other?.rider_name ? t("otherRider", { name: isolate(other.rider_name) }) : undefined;
   }
 
   return (
@@ -56,7 +57,7 @@ export function HandOver({ data }: { data: HeldData }) {
                     )}
                   >
                     <Check className={cn("h-4 w-4 flex-shrink-0", !selected && "invisible")} aria-hidden="true" />
-                    <span className="min-w-0 flex-1 font-medium">{nameOf(rider, index)}</span>
+                    <span className="min-w-0 flex-1 font-medium"><bdi>{nameOf(rider, index)}</bdi></span>
                     <span className="text-xs text-white/60">{t("parcels", { count: rider.count })}</span>
                   </button>
                 </li>
@@ -70,7 +71,7 @@ export function HandOver({ data }: { data: HeldData }) {
         <>
           <ScanField
             key={chosen.userId}
-            label={t("scanLabel", { name: chosen.name ?? t("thisRider") })}
+            label={t("scanLabel", { name: isolate(chosen.name ?? t("thisRider")) })}
             onScan={(awb) => void submit({ action: "release", awb, riderUserId: chosen.userId, riderName: chosen.name })}
           />
           <ScanLog entries={entries.filter((e) => e.action === "release")} onRetry={(ref) => void retry(ref)} explain={explain} />

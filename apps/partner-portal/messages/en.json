@@ -105,7 +105,7 @@
       },
       "done": {
         "receive": "Received. Put it on the shelf.",
-        "release": "Handed to {rider}.",
+        "release": "Handed over to {rider}",
         "missing": "Reported missing.",
         "damaged": "Reported damaged. Keep it aside for the hub."
       }
@@ -177,7 +177,7 @@
       "thisRider": "this rider",
       "toScan": "Still to scan out ({count})",
       "noneLeft": "Nothing left to scan out for this rider.",
-      "otherRider": "This parcel is assigned to {name}. Keep it for them."
+      "otherRider": "Keep this parcel on the shelf. It is assigned to {name}"
     },
     "riders": {
       "title": "Riders",

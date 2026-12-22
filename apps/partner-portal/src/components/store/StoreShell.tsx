@@ -85,8 +85,8 @@ function Frame({ permissions, children }: { permissions: string[]; children: Rea
       <div className="flex min-w-0 flex-1 flex-col">
         <header className="flex min-h-[64px] items-center justify-between gap-3 border-b border-glass-border px-4 py-2 md:px-6">
           <div className="min-w-0">
-            <p className="truncate font-heading text-sm font-bold text-white">
-              {loading ? t("loading") : store?.name ?? t("fallbackName")}
+            <p dir="auto" className="truncate text-start font-heading text-sm font-bold text-white">
+              <bdi>{loading ? t("loading") : store?.name ?? t("fallbackName")}</bdi>
             </p>
             {known && (
               <span className={cn("mt-1 inline-block rounded-full border px-2 py-0.5 text-xs", STATUS_STYLE[store.status] ?? "border-amber-signal/40 text-amber-signal")}>
