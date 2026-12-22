@@ -3525,8 +3525,8 @@ mod booking_tests {
         assert_eq!(repo.booking(booking_id).payment_status, BookingPaymentStatus::Pending);
     }
 
-    /// The consumer loop commits regardless, so this error is not redelivered:
-    /// three attempts are all the hold gets, and nothing is recorded.
+    /// One run of the handler gives the hold three attempts, and records
+    /// nothing if they all fail.
     #[tokio::test]
     async fn a_late_hold_void_that_fails_all_three_attempts_errors_and_records_nothing() {
         use crate::infrastructure::booking_payment_consumer::handle_authorized;

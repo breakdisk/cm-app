@@ -202,10 +202,20 @@ fn page<T>(all: Vec<T>, limit: i64, offset: i64) -> Vec<T> {
         .collect()
 }
 
+/// Consumes one of the counted failures, if any are left.
+fn take_one(left: &std::sync::atomic::AtomicUsize) -> bool {
+    use std::sync::atomic::Ordering::SeqCst;
+    left.fetch_update(SeqCst, SeqCst, |n| n.checked_sub(1)).is_ok()
+}
+
 #[derive(Default)]
 pub struct Market {
     pub listings: Mutex<Vec<VehicleListing>>,
     pub bookings: Mutex<Vec<MarketplaceBooking>>,
+    /// The next N `find_booking_by_id` calls fail -- a database blip.
+    pub fail_finds: std::sync::atomic::AtomicUsize,
+    /// The next N `transition_booking` calls lose the compare-and-set.
+    pub lose_transitions: std::sync::atomic::AtomicUsize,
 }
 
 #[async_trait]
@@ -242,6 +252,9 @@ impl MarketplaceRepository for Market {
             .filter(|b| b.status == BookingStatus::Pending).cloned().collect(), l, 0))
     }
     async fn find_booking_by_id(&self, id: Uuid) -> anyhow::Result<Option<MarketplaceBooking>> {
+        if take_one(&self.fail_finds) {
+            anyhow::bail!("connection reset by peer");
+        }
         Ok(self.bookings.lock().unwrap().iter().find(|b| b.id == id).cloned())
     }
     async fn find_booking_for_driver_event(&self, shipment_id: Uuid) -> anyhow::Result<Option<MarketplaceBooking>> {
@@ -391,6 +404,9 @@ impl MarketplaceRepository for Market {
         expected_status: &crate::domain::entities::BookingStatus,
         expected_payment: crate::domain::entities::BookingPaymentStatus,
     ) -> anyhow::Result<bool> {
+        if take_one(&self.lose_transitions) {
+            return Ok(false);
+        }
         let mut all = self.bookings.lock().unwrap();
         match all.iter_mut().find(|x| {
             x.id == b.id && x.tenant_id == b.tenant_id
