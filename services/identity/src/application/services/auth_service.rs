@@ -32,6 +32,20 @@ fn is_synthesized_login_email(email: &str) -> bool {
     SYNTHESIZED_EMAIL_DOMAINS.iter().any(|d| email.ends_with(d))
 }
 
+/// Password attempts per address before it must wait out the window.
+const MAX_LOGIN_ATTEMPTS: u32 = 5;
+
+/// Phone accounts were once created with a password built from the number. Those
+/// hashes are still stored, and follow the account if its email changes, so the
+/// pattern itself is refused.
+fn is_phone_derived_password(password: &str) -> bool {
+    password
+        .strip_prefix("Cust")
+        .or_else(|| password.strip_prefix("Drv"))
+        .and_then(|rest| rest.strip_suffix("!Lgx"))
+        .is_some_and(|digits| digits.chars().all(|c| c.is_ascii_digit()))
+}
+
 /// Is the fixed development OTP (`123456`) accepted, and may generated codes be
 /// written to the log?
 ///
@@ -158,6 +172,24 @@ impl AuthService {
     }
 
     pub async fn login(&self, cmd: LoginCommand) -> AppResult<LoginResult> {
+        // Counted before the password is looked at, so parallel guesses cannot
+        // slip past the limit. Without Redis sign-in still works, uncounted.
+        let attempt_id = cmd.email.trim().to_lowercase();
+        match self.redis_cache.increment_login_attempts(&cmd.tenant_slug, &attempt_id).await {
+            Ok(n) if n > MAX_LOGIN_ATTEMPTS => {
+                return Err(AppError::BusinessRule(
+                    "Too many sign-in attempts. Please try again in 15 minutes.".into(),
+                ));
+            }
+            Ok(_) => {}
+            Err(e) => tracing::error!(err = %e, "could not count a sign-in attempt"),
+        }
+
+        // Phone accounts sign in with a one-time code only.
+        if is_synthesized_login_email(&attempt_id) || is_phone_derived_password(&cmd.password) {
+            return Err(AppError::Unauthorized("Invalid credentials".into()));
+        }
+
         let tenant = self.tenant_repo
             .find_by_slug(&cmd.tenant_slug).await
             .map_err(AppError::Internal)?
@@ -209,6 +241,9 @@ impl AuthService {
 
         user.record_login();
         self.user_repo.save(&user).await.map_err(AppError::Internal)?;
+        if let Err(e) = self.redis_cache.reset_login_attempts(&cmd.tenant_slug, &attempt_id).await {
+            tracing::warn!(err = %e, "could not clear the sign-in attempt count");
+        }
         tracing::info!(user_id = %user.id, tenant_id = %tenant.id, "User logged in");
 
         Ok(LoginResult { access_token, refresh_token, expires_in: self.jwt.access_expiry_seconds(), token_type: "Bearer".into() })
@@ -565,6 +600,10 @@ impl AuthService {
             .map_err(AppError::Internal)?
             .ok_or_else(|| AppError::NotFound { resource: "Tenant", id: tenant_slug.to_owned() })?;
 
+        if !tenant.is_active {
+            return Err(AppError::Unauthorized("Invalid or expired OTP".into()));
+        }
+
         // ── Email-based OTP: look up directly by email ───────────────────────
         // Short-circuit the phone-based lookup path for email logins (customer app,
         // ops portal). The OTP was keyed on the email address in otp_send.
@@ -617,22 +656,16 @@ impl AuthService {
                     );
                 }
                 let digits: String = normalised_phone.chars().filter(|c| c.is_ascii_digit()).collect();
-                let (email, password, first_name) = match role {
-                    "customer" => (
-                        format!("{digits}@customer.logisticos.app"),
-                        format!("Cust{digits}!Lgx"),
-                        "Customer".to_owned(),
-                    ),
-                    _ => (
-                        format!("{digits}@driver.logisticos.app"),
-                        format!("Drv{digits}!Lgx"),
-                        "Driver".to_owned(),
-                    ),
+                let (email, first_name) = match role {
+                    "customer" => (format!("{digits}@customer.logisticos.app"), "Customer".to_owned()),
+                    _ => (format!("{digits}@driver.logisticos.app"), "Driver".to_owned()),
                 };
 
                 match self.user_repo.find_by_email(&tenant.id, &email).await.map_err(AppError::Internal)? {
                     Some(u) => u,
                     None => {
+                        // Nobody is told this password: the account signs in by code.
+                        let password = format!("{}{}", uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
                         let password_hash = logisticos_auth::password::hash_password(&password)
                             .map_err(|e| AppError::Internal(anyhow::anyhow!(e.to_string())))?;
                         let mut new_user = crate::domain::entities::User::new(
@@ -653,6 +686,11 @@ impl AuthService {
             }
         };
 
+        if !user.is_active {
+            tracing::warn!(user_id = %user.id, tenant_id = %tenant.id,
+                "one-time code refused: the account is deactivated");
+            return Err(AppError::Unauthorized("Invalid or expired OTP".into()));
+        }
         if !otp_may_open(&user.roles) {
             tracing::warn!(user_id = %user.id, tenant_id = %tenant.id,
                 "one-time code refused: the account holds a staff role");
