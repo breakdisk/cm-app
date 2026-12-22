@@ -21,7 +21,10 @@ use logisticos_auth::jwt::JwtService;
 
 use crate::{
     config::Config,
-    proxy::ProxyClient,
+    proxy::{
+        path::{is_ambiguous_path, upstream_url},
+        ProxyClient,
+    },
     ratelimit::{
         check_public_rate_limit, check_rate_limit, client_ip, limit_for_tier, parse_trusted_ips,
         public_bucket,
@@ -129,6 +132,12 @@ async fn proxy_handler(
     // short-circuit here so the handler doesn't return 401.
     if req.method() == Method::OPTIONS {
         return StatusCode::NO_CONTENT.into_response();
+    }
+
+    // Every check below reads the raw path, so refuse one that could be
+    // forwarded as something else.
+    if is_ambiguous_path(req.uri().path()) {
+        return invalid_path();
     }
 
     // 1. Extract JWT from Authorization: Bearer <token>
@@ -284,7 +293,9 @@ async fn proxy_handler(
     };
 
     // 4. Forward request to upstream service.
-    let upstream_url = build_upstream_url(&upstream_base, req.uri());
+    let Some(upstream_url) = upstream_url(&upstream_base, req.uri()) else {
+        return invalid_path();
+    };
     let method = req.method().clone();
     let headers = req.headers().clone();
     let body_bytes = match axum::body::to_bytes(req.into_body(), 16 * 1024 * 1024).await {
@@ -299,7 +310,7 @@ async fn proxy_handler(
     let mut upstream_req: reqwest::RequestBuilder = state
         .proxy
         .client
-        .request(map_method(&method), &upstream_url)
+        .request(map_method(&method), upstream_url.clone())
         .body(body_bytes);
 
     // Forward safe headers; inject X-Tenant-Id for downstream services.
@@ -487,13 +498,8 @@ async fn health_handler(State(state): State<AppState>) -> impl IntoResponse {
 // Helpers
 // ---------------------------------------------------------------------------
 
-fn build_upstream_url(base: &str, uri: &axum::http::Uri) -> String {
-    let base = base.trim_end_matches('/');
-    let path = uri.path();
-    match uri.query() {
-        Some(q) => format!("{}{}?{}", base, path, q),
-        None => format!("{}{}", base, path),
-    }
+fn invalid_path() -> Response {
+    (StatusCode::BAD_REQUEST, Json(json!({"error": "Invalid request path"}))).into_response()
 }
 
 fn map_method(m: &Method) -> reqwest::Method {

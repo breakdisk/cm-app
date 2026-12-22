@@ -1,6 +1,7 @@
 //! Reverse proxy layer: forwards validated requests to downstream services.
 //! Uses reqwest for HTTP proxying. In production this is replaced/augmented by Envoy sidecar.
 
+pub mod path;
 pub mod routes;
 
 use crate::config::ServicesConfig;
