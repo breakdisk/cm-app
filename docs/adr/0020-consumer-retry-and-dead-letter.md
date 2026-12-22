@@ -129,6 +129,20 @@ Rolling back needs nothing: offsets are ordinary, and unread dead letters stay u
 
 ---
 
+## Moved since (2026-12-22)
+
+These left their own loops for the shared consumer, all with retries on. Group ids did not change.
+
+| Consumer | What makes a repeat safe |
+|---|---|
+| order-intake status | The envelope id and time are kept on the timeline row. An event applies once, and an older one does not replace a newer status (`delivered` is exempt). Home shares are credited once by driver-ops |
+| driver-ops `task.assigned` | Both inserts skip existing rows; the push is sent only by the run that created the task |
+| carrier booking payments | Compare-and-set on the booking; a settled booking is left alone |
+| payments `weight_discrepancy` | The adjustment takes the event id and is appended only if no invoice of the tenant has it |
+| payments `customs_cleared` | Invoice id derived from the clearance and shipment; `invoices.announced_at` records the publish |
+
+`scripts/create-kafka-topics.sh` must be run again before these images (rollout step 1).
+
 ## Alternatives considered
 
 | Alternative | Why not |
