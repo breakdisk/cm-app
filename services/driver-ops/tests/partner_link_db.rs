@@ -12,6 +12,7 @@ use uuid::Uuid;
 use logisticos_driver_ops::api::http::{router, AppState};
 use logisticos_driver_ops::application::services::{DriverService, LocationService, TaskService};
 use logisticos_driver_ops::domain::entities::HosPolicy;
+use logisticos_driver_ops::domain::repositories::DriverRepository;
 use logisticos_driver_ops::domain::value_objects::leave_policy::PenaltyPolicy;
 use logisticos_driver_ops::infrastructure::db::{
     InMemoryProviderStore, PgCreditStore, PgDriverRepository, PgDutySessionRepository, PgHubDropStore,
@@ -195,4 +196,17 @@ async fn refused_without_the_internal_secret_even_in_report_mode() {
         assert_eq!(env.link(driver, tenant, Uuid::new_v4(), secret).await.0, 401);
     }
     assert_eq!(env.carrier_of(driver).await, None);
+}
+
+#[tokio::test]
+async fn a_save_read_before_the_link_does_not_undo_it() {
+    let Some(env) = env().await else { return };
+    let (tenant, store) = (Uuid::new_v4(), Uuid::new_v4());
+    let driver = env.driver(tenant, None).await;
+    let repo = PgDriverRepository::new(env.pool.clone());
+    let stale = repo.find_by_user_id(driver).await.expect("read").expect("driver");
+    assert_eq!(env.link(driver, tenant, store, Some(SECRET)).await.0, 200);
+
+    repo.save(&stale).await.expect("save");
+    assert_eq!(env.carrier_of(driver).await, Some(store));
 }
