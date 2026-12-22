@@ -51,6 +51,8 @@ services/carrier/src/api/http/mod.rs::suspend_carrier: scoped  # tenant authorit
 services/carrier/src/api/http/mod.rs::update_carrier: scoped  # CarrierAuthority: own carrier only, no compliance override for a partner
 services/carrier/src/api/http/mod.rs::update_listing: scoped  # only the caller's own carrier's listings
 services/carrier/src/api/http/mod.rs::upload_compliance_document: scoped  # load_writable_carrier: own carrier only
+services/carrier/src/store_partners/http.rs::directory: denied  # tenant staff only; partner-bound tokens refused
+services/carrier/src/store_partners/http.rs::my_store: scoped  # the store named by the token's pid
 
 # ── delivery-experience: tenant-wide tracking ────────────────────────────────
 services/delivery-experience/src/api/http/mod.rs::get_by_shipment_id: denied  # tracking carries the driver's phone and position; owner-scoped for merchants, so partners are refused

@@ -13,3 +13,4 @@ identity|/v1/internal/partner-memberships
 payments|/v1/partner-ledger
 payments|/v1/partner-settlements
 carrier|/v1/carriers/:id/members
+carrier|/v1/store-partners
