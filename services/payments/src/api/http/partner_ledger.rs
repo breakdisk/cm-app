@@ -39,7 +39,9 @@ pub fn router(repo: PartnerLedgerRepo, jwt: Arc<JwtService>) -> Router {
         .route("/v1/partner-ledger/me", get(my_ledger))
         .route("/v1/partner-ledger/adjustments", post(create_adjustment))
         .route("/v1/partner-settlements/me", get(my_settlements))
+        .route("/v1/partner-settlements/me/:id", get(my_settlement))
         .route("/v1/partner-settlements", get(list_settlements).post(create_settlement))
+        .route("/v1/partner-settlements/:id", get(get_settlement))
         .route("/v1/partner-settlements/:id/approve", post(approve_settlement))
         .route("/v1/partner-settlements/:id/pay", post(pay_settlement))
         .route("/v1/partner-settlements/:id/cancel", post(cancel_settlement))
@@ -103,6 +105,35 @@ async fn my_settlements(
     let (rows, total) = repo.settlements(claims.tenant_id, Some(store), None, &page).await?;
     let rows = rows.into_iter().map(Settlement::for_store).collect();
     Ok(Json(PaginatedResponse::new(rows, total, &page)))
+}
+
+/// A settlement and one page of the entries it pays.
+async fn detail(repo: &PartnerLedgerRepo, tenant: Uuid, s: Settlement, q: PageQuery) -> AppResult<Json<Value>> {
+    let page = pagination(q.page, q.per_page);
+    let (entries, total) = repo.settlement_entries(tenant, s.id, &page).await?;
+    Ok(Json(json!({ "data": s, "entries": PaginatedResponse::new(entries, total, &page) })))
+}
+
+async fn get_settlement(
+    AuthClaims(claims): AuthClaims,
+    State(repo): Repo,
+    Path(id): Path<Uuid>,
+    Query(q): Query<PageQuery>,
+) -> AppResult<Json<Value>> {
+    finance(&claims)?;
+    let s = repo.settlement(claims.tenant_id, id, None).await?;
+    detail(&repo, claims.tenant_id, s, q).await
+}
+
+async fn my_settlement(
+    AuthClaims(claims): AuthClaims,
+    State(repo): Repo,
+    Path(id): Path<Uuid>,
+    Query(q): Query<PageQuery>,
+) -> AppResult<Json<Value>> {
+    let store = own_store(&claims)?;
+    let s = repo.settlement(claims.tenant_id, id, Some(store)).await?;
+    detail(&repo, claims.tenant_id, s.for_store(), q).await
 }
 
 #[derive(Debug, Deserialize)]

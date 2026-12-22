@@ -60,10 +60,11 @@ impl Api {
     }
 }
 
-fn finance_calls() -> [(&'static str, String); 6] {
+fn finance_calls() -> [(&'static str, String); 7] {
     let id = Uuid::new_v4();
     [
         ("GET", "/v1/partner-settlements".to_owned()),
+        ("GET", format!("/v1/partner-settlements/{id}")),
         ("POST", "/v1/partner-settlements".to_owned()),
         ("POST", format!("/v1/partner-settlements/{id}/approve")),
         ("POST", format!("/v1/partner-settlements/{id}/pay")),
@@ -210,4 +211,59 @@ async fn bad_input_is_refused() {
     body["period_end"] = (Utc::now() + chrono::Duration::days(1)).to_rfc3339().into();
     let (status, _) = api.call("POST", "/v1/partner-settlements", &finance, body).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+#[tokio::test]
+async fn a_settlement_shows_its_entries_to_finance_and_to_its_own_store() {
+    let Some(api) = api().await else { return };
+    let store = Uuid::new_v4();
+    let finance = api.token("finance", None);
+    for amount in [500, -20, 7] {
+        assert_eq!(api.adjust(store, amount, "PHP").await.0, StatusCode::CREATED);
+    }
+    let draft = json!({
+        "carrier_id": store, "currency": "PHP",
+        "period_start": "2026-01-01T00:00:00Z", "period_end": Utc::now().to_rfc3339(),
+    });
+    let (_, created) = api.call("POST", "/v1/partner-settlements", &finance, draft).await;
+    let id = created["data"]["id"].as_str().expect("id").to_owned();
+    // Not part of the draft.
+    assert_eq!(api.adjust(store, 1000, "PHP").await.0, StatusCode::CREATED);
+
+    let uri = format!("/v1/partner-settlements/{id}");
+    let (status, body) = api.call("GET", &format!("{uri}?per_page=2"), &finance, Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["total_cents"], 487);
+    assert!(body["data"]["created_by"].is_string());
+    let entries = &body["entries"];
+    assert_eq!((entries["total"].as_i64(), entries["total_pages"].as_i64()), (Some(3), Some(2)));
+    let first = entries["data"][0].as_object().expect("entry");
+    for field in ["awb", "entry_type", "amount_cents", "attempt_no", "reason", "occurred_at"] {
+        assert!(first.contains_key(field), "{field}: {first:?}");
+    }
+    assert!(!first.contains_key("actor_id"));
+    let (_, next) = api.call("GET", &format!("{uri}?per_page=2&page=2"), &finance, Value::Null).await;
+    assert_eq!(next["entries"]["data"].as_array().map(Vec::len), Some(1));
+    let (_, capped) = api.call("GET", &format!("{uri}?per_page=1000"), &finance, Value::Null).await;
+    assert_eq!(capped["entries"]["per_page"], 100);
+
+    let mine = format!("/v1/partner-settlements/me/{id}");
+    let owner = api.token("store_manager", Some(store));
+    let (status, body) = api.call("GET", &mine, &owner, Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["entries"]["total"], 3);
+    for field in ["created_by", "approved_by", "paid_by"] {
+        assert!(body["data"].get(field).is_none(), "{field}: {body}");
+    }
+
+    let other_store = api.token("store_manager", Some(Uuid::new_v4()));
+    assert_eq!(api.call("GET", &mine, &other_store, Value::Null).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(api.call("GET", &mine, &finance, Value::Null).await.0, StatusCode::FORBIDDEN);
+
+    // Another tenant, over the same database.
+    let Some(stranger) = super::tests::api().await else { return };
+    let token = stranger.token("finance", None);
+    assert_eq!(stranger.call("GET", &uri, &token, Value::Null).await.0, StatusCode::NOT_FOUND);
+    let token = stranger.token("store_manager", Some(store));
+    assert_eq!(stranger.call("GET", &mine, &token, Value::Null).await.0, StatusCode::NOT_FOUND);
 }

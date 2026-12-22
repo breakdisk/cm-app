@@ -34,6 +34,7 @@ impl Store {
             kind: FeeKind::Delivery,
             tenant_id: self.tenant,
             carrier_id: self.carrier,
+            job_id: Uuid::new_v4(),
             shipment_id: shipment,
             awb: "AWB".into(),
             attempt_no: 1,
@@ -139,11 +140,16 @@ async fn entries_cannot_be_changed_or_removed() {
         let err = sqlx::query(sql).bind(s.tenant).execute(&s.pool).await.expect_err(sql);
         assert!(err.to_string().contains("append-only"), "{err}");
     }
-    let err = sqlx::query("TRUNCATE payments.partner_ledger_entries CASCADE")
-        .execute(&s.pool)
-        .await
-        .expect_err("truncate");
-    assert!(err.to_string().contains("append-only"), "{err}");
+    // Checked in the catalog: a real TRUNCATE locks out the tests beside this one.
+    // Bit 32 of tgtype is TRUNCATE.
+    let guards: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM pg_trigger \
+         WHERE tgrelid = 'payments.partner_ledger_entries'::regclass AND tgtype & 32 <> 0",
+    )
+    .fetch_one(&s.pool)
+    .await
+    .expect("triggers");
+    assert_eq!(guards, 1);
 }
 
 #[tokio::test]

@@ -187,6 +187,49 @@ impl PartnerLedgerRepo {
         Ok((rows, total.unsigned_abs()))
     }
 
+    /// One settlement of the tenant; `carrier` also limits it to that store.
+    pub async fn settlement(&self, tenant: Uuid, id: Uuid, carrier: Option<Uuid>) -> AppResult<Settlement> {
+        sqlx::query_as::<_, Settlement>(&format!(
+            "SELECT {SETTLEMENT} FROM payments.partner_settlements \
+             WHERE tenant_id = $1 AND id = $2 AND ($3::uuid IS NULL OR carrier_id = $3)"
+        ))
+        .bind(tenant)
+        .bind(id)
+        .bind(carrier)
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or_else(|| AppError::NotFound { resource: "Settlement", id: id.to_string() })
+    }
+
+    /// The entries a settlement pays, oldest first. The caller checks the
+    /// settlement is one it may see.
+    pub async fn settlement_entries(
+        &self,
+        tenant: Uuid,
+        id: Uuid,
+        page: &Pagination,
+    ) -> AppResult<(Vec<LedgerEntry>, u64)> {
+        let total: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM payments.partner_settlement_entries \
+             WHERE tenant_id = $1 AND settlement_id = $2",
+        )
+        .bind(tenant)
+        .bind(id)
+        .fetch_one(&self.pool)
+        .await?;
+        let rows = sqlx::query_as::<_, LedgerEntry>(&format!(
+            "SELECT {ENTRY} FROM {ENTRY_JOINS} WHERE e.tenant_id = $1 AND l.settlement_id = $2 \
+             ORDER BY e.occurred_at, e.id LIMIT $3 OFFSET $4"
+        ))
+        .bind(tenant)
+        .bind(id)
+        .bind(page.limit())
+        .bind(page.offset())
+        .fetch_all(&self.pool)
+        .await?;
+        Ok((rows, total.unsigned_abs()))
+    }
+
     /// A draft over every unsettled entry of the store before `period_end`.
     /// Asking again for the same period returns the same settlement (`false`).
     pub async fn create_draft(&self, new: &NewSettlement) -> AppResult<(Settlement, bool)> {
