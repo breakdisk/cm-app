@@ -16,6 +16,7 @@ use logisticos_dispatch::api::http::{partner_internal_router, router, AppState};
 use logisticos_dispatch::application::services::{DriverAssignmentService, OfferService, PartnerDelivery};
 use logisticos_dispatch::application::services::NearestNeighbour;
 use logisticos_dispatch::domain::entities::partner_job::JobStatus;
+use logisticos_dispatch::domain::repositories::DriverAssignmentRepository;
 use logisticos_dispatch::infrastructure::db::{
     BatchOutcome, BatchRefusal, DispatchQueueRepository, PgDispatchQueueRepository,
     PgDriverAssignmentRepository, PgDriverAvailabilityRepository, PgDriverProfilesRepository,
@@ -201,6 +202,43 @@ impl Env {
         sqlx::query_scalar(sql).fetch_one(&self.pool).await.expect("count")
     }
 
+    /// What driver-ops does with TASK_ASSIGNED: the insert loses to a row
+    /// already there.
+    async fn consume(&self, task: Uuid, rider: Uuid, shipment: Uuid) {
+        sqlx::query(
+            "INSERT INTO driver_ops.tasks
+                (id, driver_id, route_id, shipment_id, task_type, sequence, status, address_line1, city,
+                 customer_name, customer_phone)
+             VALUES ($1, $2, gen_random_uuid(), $3, 'delivery', 1, 'pending', 'a', 'b', 'Ana', 'p')
+             ON CONFLICT (id) DO NOTHING",
+        )
+        .bind(task)
+        .bind(rider)
+        .bind(shipment)
+        .execute(&self.pool)
+        .await
+        .expect("consume");
+    }
+
+    async fn task_row(&self, task: Uuid) -> (String, String) {
+        sqlx::query_as("SELECT status, customer_name FROM driver_ops.tasks WHERE id = $1")
+            .bind(task)
+            .fetch_one(&self.pool)
+            .await
+            .expect("task row")
+    }
+
+    async fn last_reason(&self, job: Uuid) -> Option<String> {
+        sqlx::query_scalar(
+            "SELECT payload->'data'->>'reason' FROM dispatch.outbox
+              WHERE payload->'data'->>'job_id' = $1 ORDER BY seq DESC LIMIT 1",
+        )
+        .bind(job.to_string())
+        .fetch_one(&self.pool)
+        .await
+        .expect("reason")
+    }
+
     fn state(&self) -> Arc<AppState> {
         let queue: Arc<dyn DispatchQueueRepository> =
             Arc::new(PgDispatchQueueRepository::new(self.pool.clone()));
@@ -220,7 +258,7 @@ impl Env {
             self.kafka.clone(),
             None,
         ));
-        let state = Arc::new(AppState {
+        Arc::new(AppState {
             dispatch_service: dispatch,
             offer_service: offers,
             jwt: Arc::new(JwtService::new(SECRET, 3600, 86400)),
@@ -228,8 +266,7 @@ impl Env {
             drivers_repo: Arc::new(PgDriverProfilesRepository::new(self.pool.clone())),
             home: None,
             partner: Some(self.delivery.clone()),
-        });
-        state
+        })
     }
 
     /// The reservation route behind a known secret.
@@ -398,9 +435,11 @@ async fn a_batch_is_all_or_nothing_and_only_for_the_stores_own_rider() {
         refused(BatchRefusal::JobNotAssignable(waiting))
     );
     assert_eq!(e.batch(rider, &[shelved, Uuid::new_v4()]).await, refused(BatchRefusal::JobNotFound));
+    let neighbour = Uuid::new_v4();
+    e.publish_store(neighbour, "active", 10, 1).await;
     let elsewhere = e
         .delivery.jobs
-        .create_batch(e.tenant, Uuid::new_v4(), rider, &[shelved], &NearestNeighbour)
+        .create_batch(e.tenant, neighbour, rider, &[shelved], &NearestNeighbour)
         .await
         .expect("batch");
     assert_eq!(elsewhere, refused(BatchRefusal::JobNotFound), "another store's job");
@@ -676,5 +715,226 @@ async fn the_routes_scope_to_the_tokens_store_and_the_reservation_needs_the_secr
     let (status, answer) = call("POST", reserve, ("x-internal-secret", "k".into()), body).await;
     assert_eq!(status, 200, "{answer}");
     assert_eq!(answer["job_id"], serde_json::json!(job));
+    e.done().await;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Delivery {
+    Unpublished,
+    Published,
+    Consumed,
+}
+
+#[tokio::test]
+async fn a_task_taken_back_never_comes_alive_wherever_its_message_is() {
+    let Some(e) = Env::new(50).await else { return };
+    let queue = PgDispatchQueueRepository::new(e.pool.clone());
+    let mut north = 0;
+    for cancel in [false, true] {
+        for stage in [Delivery::Unpublished, Delivery::Published, Delivery::Consumed] {
+            north += 1;
+            let (shipment, job) = e.shelved(north).await;
+            let rider = e.rider(e.store).await;
+            e.batch(rider, &[job]).await;
+            let task = e.task_of(job).await;
+            if stage != Delivery::Unpublished {
+                e.delivery.flush().await;
+            }
+            if stage == Delivery::Consumed {
+                e.consume(task, rider, shipment).await;
+            }
+            if cancel {
+                queue.cancel_for_shipment(e.tenant, shipment).await.expect("cancel");
+            } else {
+                let out = e.delivery.jobs.unassign(e.tenant, e.store, job).await.expect("unassign");
+                assert_eq!(out, UnassignOutcome::Unassigned);
+            }
+            // The message arrives, or arrives again, afterwards.
+            e.consume(task, rider, shipment).await;
+            let (status, name) = e.task_row(task).await;
+            assert_eq!(status, "cancelled", "cancel={cancel} {stage:?}");
+            if stage != Delivery::Consumed {
+                assert_eq!(name, "", "a tombstone carries no contact");
+            }
+        }
+    }
+    e.done().await;
+}
+
+#[tokio::test]
+async fn taking_a_task_back_does_not_wait_for_a_publish_in_progress() {
+    let Some(e) = Env::new(10).await else { return };
+    let (shipment, job) = e.shelved(1).await;
+    let rider = e.rider(e.store).await;
+    e.batch(rider, &[job]).await;
+    let task = e.task_of(job).await;
+
+    // As the relay holds it while a slow broker answers.
+    let mut relay = e.pool.begin().await.expect("tx");
+    sqlx::query("SELECT seq FROM dispatch.outbox WHERE task_id = $1 FOR UPDATE")
+        .bind(task)
+        .execute(&mut *relay)
+        .await
+        .expect("lock");
+    let out = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        e.delivery.jobs.unassign(e.tenant, e.store, job),
+    )
+    .await
+    .expect("did not wait")
+    .expect("unassign");
+    assert_eq!(out, UnassignOutcome::Unassigned);
+    relay.rollback().await.expect("rollback");
+    e.consume(task, rider, shipment).await;
+    assert_eq!(e.task_row(task).await.0, "cancelled");
+    e.done().await;
+}
+
+#[tokio::test]
+async fn only_an_active_or_paused_store_sends_riders_out() {
+    let Some(e) = Env::new(10).await else { return };
+    let mut version = 1;
+    for (north, (status, may)) in
+        [("active", true), ("paused", true), ("suspended", false), ("offboarded", false)].into_iter().enumerate()
+    {
+        version += 2;
+        e.publish_store(e.store, "active", 10, version).await;
+        let (_, job) = e.shelved(i32::try_from(north).expect("small") + 1).await;
+        e.publish_store(e.store, status, 10, version + 1).await;
+        let out = e.batch(e.rider(e.store).await, &[job]).await;
+        if may {
+            assert!(matches!(out, BatchOutcome::Assigned { .. }), "{status}: {out:?}");
+        } else {
+            assert_eq!(out, BatchOutcome::Refused(BatchRefusal::StoreNotActive), "{status}");
+        }
+    }
+    e.done().await;
+}
+
+#[tokio::test]
+async fn a_suspension_in_progress_is_seen_by_the_batch() {
+    let Some(e) = Env::new(10).await else { return };
+    let (_, job) = e.shelved(1).await;
+    let rider = e.rider(e.store).await;
+
+    let mut suspension = e.pool.begin().await.expect("tx");
+    sqlx::query("UPDATE dispatch.store_projection SET status = 'suspended' WHERE carrier_id = $1")
+        .bind(e.store)
+        .execute(&mut *suspension)
+        .await
+        .expect("suspend");
+    let jobs = [job];
+    let (out, ()) = tokio::join!(e.batch(rider, &jobs), async {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        suspension.commit().await.expect("commit");
+    });
+    assert_eq!(out, BatchOutcome::Refused(BatchRefusal::StoreNotActive));
+    assert_eq!(e.job(job).await.0, "at_store");
+    e.done().await;
+}
+
+#[tokio::test]
+async fn a_leg_handed_to_the_hub_does_not_keep_the_parcel_from_a_store() {
+    let Some(e) = Env::new(10).await else { return };
+    let shipment = e.shipment(1).await;
+    let (driver, route) = (Uuid::new_v4(), Uuid::new_v4());
+    sqlx::query("UPDATE dispatch.dispatch_queue SET status = 'dispatched', dispatched_at = NOW()
+                  WHERE shipment_id = $1")
+        .bind(shipment).execute(&e.pool).await.expect("dispatched");
+    task(&e.pool, e.tenant, driver, route, shipment, "pickup", "completed").await;
+    task(&e.pool, e.tenant, driver, route, shipment, "delivery", "handed_to_hub").await;
+    sqlx::query("UPDATE driver_ops.tasks SET completed_at = NOW() WHERE shipment_id = $1")
+        .bind(shipment).execute(&e.pool).await.expect("ended");
+    // The assignment the sweep has not closed yet.
+    sqlx::query(
+        "INSERT INTO dispatch.routes (id, tenant_id, driver_id, vehicle_id, status, total_distance_km,
+            estimated_duration_minutes, created_at) VALUES ($1, $2, $3, $3, 'in_progress', 0, 0, NOW())",
+    )
+    .bind(route).bind(e.tenant).bind(driver).execute(&e.pool).await.expect("route");
+    sqlx::query(
+        "INSERT INTO dispatch.driver_assignments (id, tenant_id, driver_id, route_id, status, assigned_at, shipment_id)
+         VALUES (gen_random_uuid(), $1, $2, $3, 'pending', NOW(), $4)",
+    )
+    .bind(e.tenant).bind(driver).bind(route).bind(shipment).execute(&e.pool).await.expect("assignment");
+
+    let out = e.reserve(shipment).await;
+    assert!(matches!(out, Reserve::Reserved { .. }), "{out:?}");
+    e.done().await;
+}
+
+#[tokio::test]
+async fn the_sweep_closes_an_unaccepted_assignment_only_once_all_its_tasks_exist_and_ended() {
+    let Some(e) = Env::new(10).await else { return };
+    let repo = PgDriverAssignmentRepository::new(e.pool.clone());
+    let assignment = |expected: i32| {
+        let (pool, tenant) = (e.pool.clone(), e.tenant);
+        async move {
+            let (id, driver, route) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+            sqlx::query(
+                "INSERT INTO dispatch.routes (id, tenant_id, driver_id, vehicle_id, status, total_distance_km,
+                    estimated_duration_minutes, created_at) VALUES ($1, $2, $3, $3, 'in_progress', 0, 0, NOW())",
+            )
+            .bind(route).bind(tenant).bind(driver).execute(&pool).await.expect("route");
+            sqlx::query(
+                "INSERT INTO dispatch.driver_assignments (id, tenant_id, driver_id, route_id, status, assigned_at, expected_tasks)
+                 VALUES ($1, $2, $3, $4, 'pending', NOW(), $5)",
+            )
+            .bind(id).bind(tenant).bind(driver).bind(route).bind(expected)
+            .execute(&pool).await.expect("assignment");
+            (id, driver, route)
+        }
+    };
+    let ended = assignment(2).await;
+    let half = assignment(2).await;
+    let none = assignment(2).await;
+    let open = assignment(2).await;
+    let s = Uuid::new_v4();
+    task(&e.pool, e.tenant, ended.1, ended.2, s, "pickup", "completed").await;
+    task(&e.pool, e.tenant, ended.1, ended.2, s, "delivery", "handed_to_hub").await;
+    task(&e.pool, e.tenant, half.1, half.2, s, "pickup", "completed").await;
+    task(&e.pool, e.tenant, open.1, open.2, s, "pickup", "completed").await;
+    task(&e.pool, e.tenant, open.1, open.2, s, "delivery", "pending").await;
+
+    assert_eq!(repo.close_finished_assignments(100).await.expect("sweep"), 1);
+    for (a, want) in [(ended.0, "completed"), (half.0, "pending"), (none.0, "pending"), (open.0, "pending")] {
+        let got: String = sqlx::query_scalar("SELECT status FROM dispatch.driver_assignments WHERE id = $1")
+            .bind(a).fetch_one(&e.pool).await.expect("status");
+        assert_eq!(got, want);
+    }
+    e.done().await;
+}
+
+#[tokio::test]
+async fn a_return_that_was_not_a_last_attempt_names_one_of_three_reasons() {
+    let Some(e) = Env::new(10).await else { return };
+    let queue = PgDispatchQueueRepository::new(e.pool.clone());
+    let rider = e.rider(e.store).await;
+
+    let (shipment, job) = e.shelved(1).await;
+    queue.cancel_for_shipment(e.tenant, shipment).await.expect("cancel");
+    assert_eq!(e.last_reason(job).await.as_deref(), Some("shipment_cancelled"));
+
+    // Lost on the shelf, then cancelled: the cancellation is why it returns.
+    for (north, kind) in [(2, "missing"), (3, "damaged")] {
+        let (shipment, job) = e.shelved(north).await;
+        e.scan(job, shipment, kind, None, 5).await;
+        queue.cancel_for_shipment(e.tenant, shipment).await.expect("cancel");
+        assert_eq!(e.last_reason(job).await.as_deref(), Some("shipment_cancelled"));
+    }
+
+    // Cancelled while out: the same word, and the rider's report adds nothing.
+    let (shipment, job) = e.shelved(4).await;
+    e.batch(rider, &[job]).await;
+    e.scan(job, shipment, "with_rider", Some(rider), 2).await;
+    queue.cancel_for_shipment(e.tenant, shipment).await.expect("cancel");
+    assert_eq!(e.last_reason(job).await.as_deref(), Some("shipment_cancelled"));
+
+    // Cancelled before it moved, then scanned out of the hub after all.
+    let shipment = e.shipment(6).await;
+    let job = e.job_of(shipment).await;
+    queue.cancel_for_shipment(e.tenant, shipment).await.expect("cancel");
+    e.scan(job, shipment, "in_transit", None, 1).await;
+    assert_eq!(e.job(job).await.0, "return_pending");
+    assert_eq!(e.last_reason(job).await.as_deref(), Some("shipment_cancelled"));
     e.done().await;
 }

@@ -92,7 +92,7 @@ fn finished_predicate(route: &str) -> String {
     )
 }
 
-/// An accepted assignment whose work looks finished.
+/// A live assignment whose work looks finished.
 struct Candidate {
     assignment_id: Uuid,
     route_id:      Uuid,
@@ -275,7 +275,9 @@ impl DriverAssignmentRepository for PgDriverAssignmentRepository {
         let sql = format!(
             r#"SELECT a.id, a.route_id, a.tenant_id
                  FROM dispatch.driver_assignments a
-                WHERE a.status = 'accepted' AND {pred}
+                -- Pending too: drivers often never tap accept. The predicate
+                -- holds it open until every expected task exists and has ended.
+                WHERE a.status IN ('pending', 'accepted') AND {pred}
                 ORDER BY a.id
                 LIMIT $1"#,
             pred = finished_predicate("a.route_id"),

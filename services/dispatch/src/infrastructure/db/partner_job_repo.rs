@@ -1,5 +1,7 @@
 //! Store delivery jobs. Every change runs in one transaction with the event
 //! that reports it, against rows locked for that transaction.
+//!
+//! Lock order, everywhere: store, queue row, job, then driver or assignment.
 
 use chrono::{DateTime, Utc};
 use logisticos_events::{
@@ -93,7 +95,7 @@ pub enum BatchRefusal {
     JobNotAssignable(Uuid),
     RiderNotInStore,
     RiderBusy,
-    StoreUnknown,
+    StoreNotActive,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -235,7 +237,8 @@ async fn lock_job(
     .transpose()
 }
 
-/// Takes the job's stop and unstarted task off its rider.
+/// Takes the job's stop and unstarted task off its rider, wherever the
+/// message that creates the task has got to.
 async fn take_from_rider(conn: &mut PgConnection, job: &PartnerJob) -> anyhow::Result<()> {
     if let Some(route_id) = job.route_id {
         sqlx::query("DELETE FROM dispatch.route_stops WHERE route_id = $1 AND shipment_id = $2 AND tenant_id = $3")
@@ -245,20 +248,50 @@ async fn take_from_rider(conn: &mut PgConnection, job: &PartnerJob) -> anyhow::R
             .execute(&mut *conn)
             .await?;
     }
-    if let Some(task_id) = job.task_id {
+    if let (Some(task_id), Some(route_id), Some(rider)) = (job.task_id, job.route_id, job.rider_user_id) {
+        // A cancelled row under the task's id: driver-ops inserts with ON
+        // CONFLICT DO NOTHING, so a message still on its way creates nothing.
+        // It carries no contact. Waits for an insert already in progress.
         sqlx::query(
-            "UPDATE driver_ops.tasks SET status = 'cancelled'
-              WHERE id = $1 AND shipment_id = $2 AND status IN ('pending', 'in_progress')",
+            "INSERT INTO driver_ops.tasks
+                (id, driver_id, route_id, shipment_id, task_type, sequence, status, address_line1, city,
+                 customer_name, customer_phone, tracking_number)
+             SELECT $1, d.id, $3, $4, 'delivery', 0, 'cancelled', '', '', '', '', $6
+               FROM driver_ops.drivers d WHERE d.id = $2 AND d.tenant_id = $5
+             ON CONFLICT (id) DO NOTHING",
+        )
+        .bind(task_id)
+        .bind(rider)
+        .bind(route_id)
+        .bind(job.shipment_id)
+        .bind(job.tenant_id)
+        .bind(&job.awb)
+        .execute(&mut *conn)
+        .await?;
+        // A second statement, so it sees a row the insert waited for.
+        sqlx::query(
+            "UPDATE driver_ops.tasks t SET status = 'cancelled'
+               FROM driver_ops.drivers d
+              WHERE t.driver_id = d.id AND d.tenant_id = $3
+                AND t.id = $1 AND t.shipment_id = $2 AND t.status IN ('pending', 'in_progress')",
         )
         .bind(task_id)
         .bind(job.shipment_id)
+        .bind(job.tenant_id)
         .execute(&mut *conn)
         .await?;
-        // Not published yet: the task is then never created.
-        sqlx::query("DELETE FROM dispatch.outbox WHERE task_id = $1 AND published_at IS NULL")
-            .bind(task_id)
-            .execute(&mut *conn)
-            .await?;
+        // Drop what is not being published right now, without waiting for
+        // the broker. The cancelled row covers the rest.
+        sqlx::query(
+            "DELETE FROM dispatch.outbox WHERE tenant_id = $2 AND seq IN (
+                SELECT seq FROM dispatch.outbox
+                 WHERE tenant_id = $2 AND task_id = $1 AND published_at IS NULL
+                 FOR UPDATE SKIP LOCKED)",
+        )
+        .bind(task_id)
+        .bind(job.tenant_id)
+        .execute(&mut *conn)
+        .await?;
     }
     Ok(())
 }
@@ -302,6 +335,37 @@ async fn close_if_idle(conn: &mut PgConnection, tenant_id: Uuid, route_id: Uuid)
     Ok(())
 }
 
+async fn lock_queue_rows(conn: &mut PgConnection, tenant_id: Uuid, shipment_ids: &[Uuid]) -> anyhow::Result<()> {
+    sqlx::query(
+        "SELECT shipment_id FROM dispatch.dispatch_queue
+          WHERE tenant_id = $1 AND shipment_id = ANY($2) ORDER BY shipment_id FOR UPDATE",
+    )
+    .bind(tenant_id)
+    .bind(shipment_ids)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Takes the queue rows, then the open jobs, before a caller touches anything
+/// that comes after them in the lock order.
+pub(crate) async fn lock_shipments(
+    conn: &mut PgConnection,
+    tenant_id: Uuid,
+    shipment_ids: &[Uuid],
+) -> anyhow::Result<()> {
+    lock_queue_rows(&mut *conn, tenant_id, shipment_ids).await?;
+    sqlx::query(&format!(
+        "SELECT id FROM dispatch.partner_delivery_jobs
+          WHERE tenant_id = $1 AND shipment_id = ANY($2) AND {OPEN} ORDER BY id FOR UPDATE"
+    ))
+    .bind(tenant_id)
+    .bind(shipment_ids)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
 /// The shipment was cancelled. A parcel the hub still holds ends here; one that
 /// has left must come back first. Called inside the cancellation's transaction.
 pub(crate) async fn cancel_in_tx(conn: &mut PgConnection, tenant_id: Uuid, shipment_id: Uuid) -> anyhow::Result<()> {
@@ -315,7 +379,7 @@ pub(crate) async fn cancel_in_tx(conn: &mut PgConnection, tenant_id: Uuid, shipm
         && !job.parcel_reported()
         && job.parcel_status.as_deref() != Some("in_transit");
     job.status = if at_hub { JobStatus::Cancelled } else { JobStatus::ReturnPending };
-    // driver-ops cancels the rider's task from the same cancellation.
+    take_from_rider(conn, &job).await?;
     job.task_id = None;
     let route = job.route_id;
     change(conn, &mut job, from, false, Some("shipment_cancelled".into()), Utc::now()).await?;
@@ -497,6 +561,11 @@ impl PgPartnerJobRepository {
                 EXISTS (SELECT 1 FROM driver_ops.tasks t WHERE t.shipment_id = $1
                           AND t.status IN ('pending', 'in_progress')) AS open_task,
                 EXISTS (SELECT 1 FROM driver_ops.tasks t WHERE t.shipment_id = $1) AS had_task,
+                -- The hub scan ended the first driver's leg after the last dispatch.
+                EXISTS (SELECT 1 FROM driver_ops.tasks t JOIN dispatch.dispatch_queue q
+                          ON q.shipment_id = t.shipment_id AND q.tenant_id = $2
+                         WHERE t.shipment_id = $1 AND t.status = 'handed_to_hub'
+                           AND (q.dispatched_at IS NULL OR t.completed_at >= q.dispatched_at)) AS handed_over,
                 EXISTS (SELECT 1 FROM dispatch.task_offers o WHERE o.shipment_id = $1
                           AND o.tenant_id = $2 AND o.status = 'open') AS open_offer,
                 -- Assigned, but driver-ops has not written the task yet.
@@ -519,6 +588,7 @@ impl PgPartnerJobRepository {
         // A `dispatched` row with nothing to show may be a dispatch in progress.
         let claimed_only = status == "dispatched"
             && !busy.try_get::<bool, _>("was_returned")?
+            && !busy.try_get::<bool, _>("handed_over")?
             && !(q.try_get::<bool, _>("settled")? && busy.try_get::<bool, _>("had_task")?);
         if claimed_only
             || busy.try_get::<bool, _>("open_task")?
@@ -637,6 +707,22 @@ impl PgPartnerJobRepository {
         use BatchOutcome::Refused;
         let mut tx = self.pool.begin().await?;
 
+        // Shared lock: a suspension waits for this batch, or is seen by it.
+        let store: Option<(String, String, f64, f64)> = sqlx::query_as(
+            "SELECT status, name, lat, lng FROM dispatch.store_projection
+              WHERE carrier_id = $1 AND tenant_id = $2 FOR SHARE",
+        )
+        .bind(carrier_id)
+        .bind(tenant_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        // A paused store finishes what it holds.
+        let Some((_, store_name, store_lat, store_lng)) =
+            store.filter(|s| matches!(s.0.as_str(), "active" | "paused"))
+        else {
+            return Ok(Refused(BatchRefusal::StoreNotActive));
+        };
+
         let rows = sqlx::query(&format!(
             "SELECT {JOB_COLUMNS} FROM dispatch.partner_delivery_jobs
               WHERE tenant_id = $1 AND carrier_id = $2 AND id = ANY($3)
@@ -654,17 +740,6 @@ impl PgPartnerJobRepository {
         if let Some(j) = jobs.iter().find(|j| j.status != JobStatus::AtStore || j.parcel_reported()) {
             return Ok(Refused(BatchRefusal::JobNotAssignable(j.id)));
         }
-
-        let store: Option<(String, f64, f64)> = sqlx::query_as(
-            "SELECT name, lat, lng FROM dispatch.store_projection WHERE carrier_id = $1 AND tenant_id = $2",
-        )
-        .bind(carrier_id)
-        .bind(tenant_id)
-        .fetch_optional(&mut *tx)
-        .await?;
-        let Some((store_name, store_lat, store_lng)) = store else {
-            return Ok(Refused(BatchRefusal::StoreUnknown));
-        };
 
         let member: Option<Uuid> = sqlx::query_scalar(
             "SELECT user_id FROM driver_ops.drivers
@@ -842,6 +917,7 @@ impl PgPartnerJobRepository {
     /// Applies a custody scan. Returns `true` if the job changed state.
     pub async fn apply_parcel(&self, p: &StoreParcelChanged) -> anyhow::Result<bool> {
         let mut tx = self.pool.begin().await?;
+        lock_queue_rows(&mut tx, p.tenant_id, &[p.shipment_id]).await?;
         let Some(mut job) = lock_job(&mut tx, p.tenant_id, "id = $2", p.job_id)
             .await?
             .filter(|j| j.carrier_id == p.carrier_id && j.shipment_id == p.shipment_id)
@@ -886,6 +962,7 @@ impl PgPartnerJobRepository {
                 .bind(job.tenant_id)
                 .fetch_one(&mut *tx)
                 .await?;
+                reason = Some("shipment_cancelled".into());
                 (!replaced).then_some(S::ReturnPending)
             }
             ("with_rider", S::Assigned) if p.rider_user_id == job.rider_user_id => {

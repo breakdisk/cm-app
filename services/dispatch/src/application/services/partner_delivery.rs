@@ -32,6 +32,16 @@ impl PartnerDelivery {
         }
     }
 
+    /// Publishes in the background: a request never waits on the broker.
+    pub fn kick(&self) {
+        let (pool, kafka) = (self.pool.clone(), Arc::clone(&self.kafka));
+        tokio::spawn(async move {
+            if let Err(e) = outbox::relay(&pool, &kafka).await {
+                tracing::warn!(err = %e, "outbox: relay failed, will retry");
+            }
+        });
+    }
+
     /// The relay loop: catches whatever a request or consumer did not publish.
     pub async fn run_relay(&self) {
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
@@ -40,7 +50,7 @@ impl PartnerDelivery {
             tick.tick().await;
             self.flush().await;
             ticks = ticks.wrapping_add(1);
-            if ticks % 1800 == 0 {
+            if ticks.is_multiple_of(1800) {
                 if let Err(e) = outbox::prune(&self.pool).await {
                     tracing::warn!(err = %e, "outbox: prune failed");
                 }

@@ -79,7 +79,7 @@ pub async fn reserve(
         .map_err(AppError::Internal)?;
     Ok(match outcome {
         StoreReserveOutcome::Reserved { job_id, status, max_attempts } => {
-            delivery.flush().await;
+            delivery.kick();
             Json(json!({ "job_id": job_id, "status": status.as_str(), "max_attempts": max_attempts }))
                 .into_response()
         }
@@ -163,7 +163,7 @@ pub async fn create_batch(
         .map_err(AppError::Internal)?;
     Ok(match outcome {
         BatchOutcome::Assigned { route_id, assignment_id, stops } => {
-            delivery.flush().await;
+            delivery.kick();
             tracing::info!(user_id = %claims.user_id, store = %store, %route_id, stops = stops.len(),
                 "store batch assigned");
             (
@@ -192,7 +192,7 @@ pub async fn create_batch(
             BatchRefusal::RiderBusy => {
                 coded(StatusCode::CONFLICT, "rider_busy", "The rider already has a batch")
             }
-            BatchRefusal::StoreUnknown => {
+            BatchRefusal::StoreNotActive => {
                 coded(StatusCode::CONFLICT, "store_not_active", "This store is not set up yet")
             }
         },
@@ -215,7 +215,7 @@ pub async fn unassign(
         .map_err(AppError::Internal)?;
     Ok(match outcome {
         UnassignOutcome::Unassigned => {
-            delivery.flush().await;
+            delivery.kick();
             tracing::info!(user_id = %claims.user_id, store = %store, %job_id, "store job unassigned");
             Json(json!({ "data": { "job_id": job_id, "status": "at_store" } })).into_response()
         }

@@ -300,6 +300,8 @@ impl PgDispatchQueueRepository {
             return Ok(fresh);
         }
 
+        super::partner_job_repo::lock_shipments(&mut tx, tenant_id, &fresh).await?;
+
         sqlx::query("DELETE FROM dispatch.route_stops WHERE route_id = $1 AND shipment_id = ANY($2)")
             .bind(route_id)
             .bind(&fresh)
@@ -507,6 +509,8 @@ impl PgDispatchQueueRepository {
         .bind(tenant_id)
         .execute(&mut *tx)
         .await?;
+
+        super::partner_job_repo::lock_shipments(&mut tx, tenant_id, &[shipment_id]).await?;
 
         let offer_ids: Vec<Uuid> = sqlx::query_scalar(
             "UPDATE dispatch.task_offers SET status = 'cancelled'

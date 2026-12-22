@@ -32,24 +32,27 @@ pub async fn enqueue<T: Serialize>(
 }
 
 /// Publishes what is waiting, oldest first, and stops at the first failure so
-/// one job's events stay in order. One relay runs at a time.
+/// one job's events stay in order. One relay publishes at a time.
+///
+/// Each row is locked while it is sent, one per transaction, so it cannot be
+/// deleted under the publish and a lock is held for one send at most.
 pub async fn relay(pool: &PgPool, kafka: &KafkaProducer) -> anyhow::Result<usize> {
-    let mut tx = pool.begin().await?;
-    let mine: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(hashtext('dispatch.outbox'))")
-        .fetch_one(&mut *tx)
-        .await?;
-    if !mine {
-        return Ok(0);
-    }
-    let rows: Vec<(i64, String, String, serde_json::Value)> = sqlx::query_as(
-        "SELECT seq, topic, msg_key, payload FROM dispatch.outbox
-          WHERE published_at IS NULL ORDER BY seq LIMIT $1",
-    )
-    .bind(BATCH)
-    .fetch_all(&mut *tx)
-    .await?;
     let mut sent = 0;
-    for (seq, topic, key, payload) in rows {
+    for _ in 0..BATCH {
+        let mut tx = pool.begin().await?;
+        let mine: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(hashtext('dispatch.outbox'))")
+            .fetch_one(&mut *tx)
+            .await?;
+        if !mine {
+            break;
+        }
+        let row: Option<(i64, String, String, serde_json::Value)> = sqlx::query_as(
+            "SELECT seq, topic, msg_key, payload FROM dispatch.outbox
+              WHERE published_at IS NULL ORDER BY seq LIMIT 1 FOR UPDATE",
+        )
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((seq, topic, key, payload)) = row else { break };
         if let Err(e) = kafka.publish_raw(&topic, &key, &payload.to_string()).await {
             tracing::warn!(seq, topic, err = %e, "outbox: publish failed, will retry");
             break;
@@ -58,9 +61,9 @@ pub async fn relay(pool: &PgPool, kafka: &KafkaProducer) -> anyhow::Result<usize
             .bind(seq)
             .execute(&mut *tx)
             .await?;
+        tx.commit().await?;
         sent += 1;
     }
-    tx.commit().await?;
     Ok(sent)
 }
 
