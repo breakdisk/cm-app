@@ -16,4 +16,4 @@ pub use dispatch_queue_repo::{CanEnd, DispatchQueueRepository, EndedRelease, Hol
 pub use driver_profiles_repo::{DriverProfilesRepository, DriverProfileRow, PgDriverProfilesRepository};
 pub use task_offer_repo::{ClaimOutcome, OfferCandidateRow, OpenOfferView, PgTaskOfferRepository, TaskOfferRow};
 pub use home_repo::{HomeRepo, ReserveOutcome, ReservationView};
-pub use orphan_repo::{release_orphaned_assignments, ReleasedAssignment};
+pub use orphan_repo::{clean_up_unanswered, release_orphaned_assignments, ReleasedAssignment};

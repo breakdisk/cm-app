@@ -8,7 +8,7 @@ use uuid::Uuid;
 
 use logisticos_dispatch::domain::repositories::DriverAssignmentRepository;
 use logisticos_dispatch::infrastructure::db::{
-    release_orphaned_assignments, DispatchQueueRepository, PgDispatchQueueRepository,
+    clean_up_unanswered, release_orphaned_assignments, DispatchQueueRepository, PgDispatchQueueRepository,
     PgDriverAssignmentRepository,
 };
 use support::*;
@@ -82,13 +82,43 @@ macro_rules! db {
     }};
 }
 
+/// Drivers start jobs without ever answering the assignment, often hours later.
+/// Unless told otherwise the cleanup only frees the driver for new work.
+#[tokio::test]
+async fn by_default_an_unanswered_job_stays_with_its_driver() {
+    let s = db!();
+    let j = job(&s.pool, 45).await;
+    legs(&s.pool, &j, "pending", "pending").await;
+
+    let released = clean_up_unanswered(&s.pool, 30, false).await.expect("cleanup");
+
+    assert!(released.is_empty(), "nothing to announce");
+    assert_eq!(assignment_status(&s.pool, &j).await, "cancelled", "the driver can be given other work");
+    assert_eq!(queue_state(&s.pool, j.shipment).await, ("dispatched".into(), 0));
+    assert_eq!(task_statuses(&s.pool, j.shipment).await, ["pending", "pending"]);
+    s.drop_db().await;
+}
+
+#[tokio::test]
+async fn an_answered_or_recent_assignment_is_not_cleaned_up() {
+    let s = db!();
+    let recent = job(&s.pool, 5).await;
+    let answered = job(&s.pool, 45).await;
+    sqlx::query("UPDATE dispatch.driver_assignments SET status = 'accepted', accepted_at = NOW() WHERE id = $1")
+        .bind(answered.assignment).execute(&s.pool).await.expect("accept");
+    clean_up_unanswered(&s.pool, 30, false).await.expect("cleanup");
+    assert_eq!(assignment_status(&s.pool, &recent).await, "pending");
+    assert_eq!(assignment_status(&s.pool, &answered).await, "accepted");
+    s.drop_db().await;
+}
+
 #[tokio::test]
 async fn an_unanswered_assignment_releases_queue_row_tasks_and_route() {
     let s = db!();
     let j = job(&s.pool, 45).await;
     legs(&s.pool, &j, "pending", "pending").await;
 
-    let released = release_orphaned_assignments(&s.pool, 30).await.expect("release");
+    let released = clean_up_unanswered(&s.pool, 30, true).await.expect("release");
 
     assert_eq!(released.len(), 1);
     assert_eq!(released[0].requeued, vec![j.shipment]);

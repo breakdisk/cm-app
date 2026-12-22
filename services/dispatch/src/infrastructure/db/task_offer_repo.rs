@@ -260,8 +260,8 @@ impl PgTaskOfferRepository {
         // this offer stays open for everyone else).
         let assignment_insert = sqlx::query(
             r#"INSERT INTO dispatch.driver_assignments
-                   (id, tenant_id, driver_id, route_id, status, assigned_at, accepted_at, expected_tasks)
-               VALUES ($1,$2,$3,$4,'accepted',NOW(),NOW(),
+                   (id, tenant_id, driver_id, route_id, status, assigned_at, accepted_at, shipment_id, expected_tasks)
+               VALUES ($1,$2,$3,$4,'accepted',NOW(),NOW(),$5,
                        -- Same legs `emit_assignment_events` publishes: delivery, plus
                        -- pickup when the queue row carries origin data. Recorded in this
                        -- INSERT so the assignment never exists without its leg count.

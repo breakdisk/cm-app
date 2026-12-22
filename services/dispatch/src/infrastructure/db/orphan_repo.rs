@@ -1,12 +1,17 @@
-//! Releases assignments the driver never answered.
+//! Cleans up assignments the driver never answered.
+//!
+//! By default that only cancels the assignment, which frees the driver for new
+//! work and leaves the job with them: drivers start jobs without answering,
+//! often hours later. With `DISPATCH__RELEASE_UNANSWERED` the shipment is taken
+//! back as well.
 //!
 //! Cancelling the assignment alone leaves the queue row `dispatched` and the
 //! driver's tasks open, so nothing ever retries the shipment. Everything is
 //! released in one transaction per assignment, the same way a dropped job is
 //! (`requeue_after_drop`): back to `pending`, and not handed straight back.
 //!
-//! A released assignment is marked [`RELEASED_REASON`], which driver-ops reads
-//! to refuse a task that arrives late.
+//! A released assignment is marked [`RELEASED_REASON`], so a task that arrives
+//! late can be told apart. driver-ops does not check it yet.
 
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -29,6 +34,33 @@ pub struct ReleasedAssignment {
 
 /// (tenant, driver, route, shipment, assigned_at)
 type AssignmentRow = (Uuid, Uuid, Uuid, Option<Uuid>, chrono::DateTime<chrono::Utc>);
+
+/// One cleanup tick. Returns what was taken back from drivers, which is nothing
+/// unless `release` is set.
+pub async fn clean_up_unanswered(
+    pool: &PgPool,
+    stale_minutes: i32,
+    release: bool,
+) -> anyhow::Result<Vec<ReleasedAssignment>> {
+    if release {
+        return release_orphaned_assignments(pool, stale_minutes).await;
+    }
+    let freed = sqlx::query(
+        "UPDATE dispatch.driver_assignments
+            SET status = 'cancelled', rejection_reason = $2
+          WHERE status = 'pending' AND accepted_at IS NULL
+            AND assigned_at < NOW() - (INTERVAL '1 minute' * $1)",
+    )
+    .bind(stale_minutes)
+    .bind(FREED_REASON)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    if freed > 0 {
+        tracing::info!(rows = freed, age_minutes = stale_minutes, "orphan-cleanup: cancelled stale pending assignments");
+    }
+    Ok(Vec::new())
+}
 
 pub async fn release_orphaned_assignments(
     pool: &PgPool,

@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 use logisticos_dispatch::infrastructure::db::dispatch_queue_repo::RescheduleOutcome;
 use logisticos_dispatch::infrastructure::db::{
-    DispatchQueueRepository, OfferCandidateRow, PgDispatchQueueRepository, PgTaskOfferRepository, TaskOfferRow,
+    ClaimOutcome, DispatchQueueRepository, OfferCandidateRow, PgDispatchQueueRepository, PgTaskOfferRepository, TaskOfferRow,
 };
 use logisticos_dispatch::infrastructure::messaging::shipment_rescheduled_consumer::handle_shipment_rescheduled;
 use logisticos_events::retry::Permanent;
@@ -70,6 +70,17 @@ async fn send(f: &Fixture, days: i64) -> RescheduleOutcome {
         .expect("handled")
 }
 
+fn offer(f: &Fixture) -> TaskOfferRow {
+    TaskOfferRow {
+        id: Uuid::new_v4(), tenant_id: f.tenant, shipment_id: f.shipment, queue_id: Uuid::new_v4(),
+        status: "open".into(), wave: 1, expires_at: Utc::now() + Duration::seconds(30), claimed_by: None,
+        merchant_name: "m".into(), delivery_category: "parcel".into(), weight_grams: 1,
+        tracking_number: "t".into(), customer_name: "c".into(), pickup_address: "a".into(),
+        delivery_address: "b".into(), cod_amount_cents: None,
+        pickup_lat: None, pickup_lng: None, delivery_lat: None, delivery_lng: None,
+    }
+}
+
 async fn swept(f: &Fixture) -> bool {
     f.repo.list_all_pending().await.expect("sweep").iter().any(|r| r.shipment_id == f.shipment)
 }
@@ -108,17 +119,36 @@ async fn nothing_dispatches_it_before_the_preferred_date() {
         "ops still sees it"
     );
 
-    let offer = TaskOfferRow {
-        id: Uuid::new_v4(), tenant_id: f.tenant, shipment_id: f.shipment, queue_id: Uuid::new_v4(),
-        status: "open".into(), wave: 1, expires_at: Utc::now() + Duration::seconds(30), claimed_by: None,
-        merchant_name: "m".into(), delivery_category: "parcel".into(), weight_grams: 1,
-        tracking_number: "t".into(), customer_name: "c".into(), pickup_address: "a".into(),
-        delivery_address: "b".into(), cod_amount_cents: None,
-        pickup_lat: None, pickup_lng: None, delivery_lat: None, delivery_lng: None,
-    };
+    let offer = offer(&f);
     let offers = PgTaskOfferRepository::new(s.pool.clone());
     let candidates = [OfferCandidateRow { driver_id: Uuid::new_v4(), payout_cents: None }];
     assert!(offers.create_offer(&offer, &candidates).await.is_err(), "gig offer");
+    s.drop_db().await;
+}
+
+/// A gig courier who claimed seconds ago has no tasks and no route stops yet.
+#[tokio::test]
+async fn a_shipment_just_claimed_from_an_offer_is_left_alone() {
+    let s = db!();
+    let f = Fixture {
+        repo: PgDispatchQueueRepository::new(s.pool.clone()),
+        tenant: Uuid::new_v4(),
+        shipment: Uuid::new_v4(),
+    };
+    queue_row(&s.pool, f.tenant, f.shipment, "pending").await;
+    let driver = Uuid::new_v4();
+    let offers = PgTaskOfferRepository::new(s.pool.clone());
+    let offer = offer(&f);
+    let candidates = [OfferCandidateRow { driver_id: driver, payout_cents: None }];
+    offers.create_offer(&offer, &candidates).await.expect("offer");
+    let claimed = offers.claim(offer.id, driver).await.expect("claim");
+    assert!(matches!(claimed, ClaimOutcome::Won { .. }), "{claimed:?}");
+    // Asked for after the claim, so the event is not simply out of date.
+    sqlx::query("UPDATE dispatch.dispatch_queue SET dispatched_at = NOW() - INTERVAL '1 minute' WHERE shipment_id = $1")
+        .bind(f.shipment).execute(&s.pool).await.expect("dispatched_at");
+
+    assert_eq!(send(&f, 0).await, RescheduleOutcome::Active);
+    assert_eq!(queue_state(&s.pool, f.shipment).await.0, "dispatched");
     s.drop_db().await;
 }
 

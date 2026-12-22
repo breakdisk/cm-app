@@ -16,7 +16,7 @@ use crate::api::http::{router, AppState};
 use logisticos_types::TenantId;
 use logisticos_auth::jwt::JwtService;
 use logisticos_events::{envelope::Event, payloads::JobDropped, producer::KafkaProducer, topics};
-use crate::infrastructure::db::{release_orphaned_assignments, ReleasedAssignment};
+use crate::infrastructure::db::{clean_up_unanswered, ReleasedAssignment};
 
 pub async fn run() -> anyhow::Result<()> {
     let cfg = Config::load().context("Failed to load dispatch config")?;
@@ -30,6 +30,7 @@ pub async fn run() -> anyhow::Result<()> {
     })?;
     logisticos_auth::partner::log_partner_scope_mode();
     tracing::info!(close_assignments = cfg.dispatch.close_assignments, "assignment close mode (DISPATCH__CLOSE_ASSIGNMENTS)");
+    tracing::info!(release_unanswered = cfg.dispatch.release_unanswered, "unanswered jobs taken back (DISPATCH__RELEASE_UNANSWERED)");
 
     tracing::info!(env = %cfg.app.env, "dispatch service starting");
 
@@ -334,15 +335,13 @@ pub async fn run() -> anyhow::Result<()> {
     // Orphan-assignment cleanup tick. Drivers reinstall the app, lose their
     // session, leave a `pending` row in dispatch.driver_assignments behind.
     // The unique index `uq_driver_active_assignment` then blocks every new
-    // dispatch to that driver. Any pending assignment older than 30 minutes
-    // that nobody is working is released, shipment and all, for the sweep
-    // below to retry.
-    //
-    // 30 min is generous — a real driver who accepted a route but hasn't
-    // started moving toward it should not be cleaned up. Tune via
-    // ORPHAN_CLEANUP_AGE_MINUTES env var if needed.
+    // dispatch to that driver. Any pending assignment older than
+    // ORPHAN_CLEANUP_AGE_MINUTES (30) is cancelled, which frees the driver and
+    // leaves the job with them. DISPATCH__RELEASE_UNANSWERED also puts the
+    // shipment back in the queue; see the config before turning it on.
     let pool_for_cleanup = pool.clone();
     let kafka_cleanup = Arc::clone(&kafka);
+    let release_unanswered = cfg.dispatch.release_unanswered;
     let cleanup_age_minutes: i32 = std::env::var("ORPHAN_CLEANUP_AGE_MINUTES")
         .ok()
         .and_then(|s| s.parse().ok())
@@ -351,7 +350,7 @@ pub async fn run() -> anyhow::Result<()> {
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
         loop {
             tick.tick().await;
-            match release_orphaned_assignments(&pool_for_cleanup, cleanup_age_minutes).await {
+            match clean_up_unanswered(&pool_for_cleanup, cleanup_age_minutes, release_unanswered).await {
                 Ok(released) => {
                     for r in released {
                         tracing::info!(
