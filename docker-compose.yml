@@ -287,8 +287,12 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
+    # The landing app is a separate Dokploy application and signs people in through
+    # identity's internal exchange route. It has no public route to it, so it
+    # needs this network and IDENTITY_SERVICE_URL=http://logisticos-identity:8001.
     networks:
       - logisticos
+      - dokploy-network
     healthcheck:
       test:
         - CMD-SHELL
