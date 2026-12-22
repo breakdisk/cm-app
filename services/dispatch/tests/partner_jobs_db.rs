@@ -18,7 +18,7 @@ use logisticos_dispatch::application::services::NearestNeighbour;
 use logisticos_dispatch::domain::entities::partner_job::JobStatus;
 use logisticos_dispatch::domain::repositories::DriverAssignmentRepository;
 use logisticos_dispatch::infrastructure::db::{
-    BatchOutcome, BatchRefusal, DispatchQueueRepository, PgDispatchQueueRepository,
+    BatchOutcome, BatchRefusal, ClaimOutcome, DispatchQueueRepository, PgDispatchQueueRepository,
     PgDriverAssignmentRepository, PgDriverAvailabilityRepository, PgDriverProfilesRepository,
     PgRouteRepository, PgTaskOfferRepository, StoreReserveOutcome as Reserve,
     StoreReserveRefusal as Refusal, StoreReserveRequest, UnassignOutcome,
@@ -943,6 +943,10 @@ async fn a_return_that_was_not_a_last_attempt_names_one_of_three_reasons() {
 /// The hub consumer's Auto fallback for one shipment: nobody is free, so a
 /// carrier is booked.
 async fn hub_asks(e: &Env, shipment: Uuid) {
+    hub_asked_at(e, shipment, Utc::now()).await;
+}
+
+async fn hub_asked_at(e: &Env, shipment: Uuid, asked: chrono::DateTime<Utc>) {
     let queue = Arc::new(PgDispatchQueueRepository::new(e.pool.clone()));
     let dispatch = DriverAssignmentService::new(
         Arc::new(PgRouteRepository::new(e.pool.clone())),
@@ -958,7 +962,26 @@ async fn hub_asks(e: &Env, shipment: Uuid) {
         "sla_hours": 24, "total_cost_cents": 0, "fallback_carrier_id": Uuid::new_v4(),
         "requested_at": Utc::now().to_rfc3339(),
     });
-    handle_hub_dispatch(envelope(e.tenant, data), &queue, &dispatch, &e.kafka).await.expect("hub dispatch");
+    let mut event = envelope(e.tenant, data);
+    event["time"] = serde_json::json!(asked);
+    handle_hub_dispatch(event, &queue, &dispatch, &e.kafka).await.expect("hub dispatch");
+}
+
+/// An open gig offer for the shipment, as a broadcast makes it, and its candidate.
+async fn gig_offer(e: &Env, shipment: Uuid) -> (Uuid, Uuid) {
+    let (offer, driver) = (Uuid::new_v4(), Uuid::new_v4());
+    for sql in [
+        "INSERT INTO dispatch.task_offers (id, tenant_id, shipment_id, queue_id, expires_at)
+         SELECT $1, tenant_id, shipment_id, id, NOW() + INTERVAL '5 minutes'
+           FROM dispatch.dispatch_queue WHERE shipment_id = $2 AND $3::uuid IS NOT NULL",
+        "INSERT INTO dispatch.task_offer_candidates (offer_id, driver_id)
+         SELECT $1, $3 WHERE $2::uuid IS NOT NULL",
+        "UPDATE dispatch.dispatch_queue SET status = 'dispatched', dispatched_at = NOW()
+          WHERE shipment_id = $2 AND $1::uuid IS NOT NULL AND $3::uuid IS NOT NULL",
+    ] {
+        sqlx::query(sql).bind(offer).bind(shipment).bind(driver).execute(&e.pool).await.expect("gig offer");
+    }
+    (offer, driver)
 }
 
 async fn carrier_bookings(e: &Env, shipment: Uuid) -> i64 {
@@ -1008,6 +1031,23 @@ async fn a_store_and_a_carrier_never_both_get_a_shipment() {
     assert!(queue.claim_automatically(freed).await.expect("claim"));
     // A person may still choose one of our drivers.
     assert!(queue.claim_for_dispatch(booked).await.expect("claim"));
+
+    // Offered to gig drivers before the hub asked: the booking ends the offer,
+    // and a claim made since the hub asked keeps the carrier away.
+    let offers = PgTaskOfferRepository::new(e.pool.clone());
+    let open = e.shipment(10).await;
+    let (offer, driver) = gig_offer(&e, open).await;
+    hub_asks(&e, open).await;
+    assert_eq!(carrier_bookings(&e, open).await, 1);
+    let late = offers.claim(offer, driver).await.expect("claim");
+    assert!(matches!(late, ClaimOutcome::Expired), "{late:?}");
+    let grabbed = e.shipment(11).await;
+    let asked = Utc::now();
+    let (offer, driver) = gig_offer(&e, grabbed).await;
+    let won = offers.claim(offer, driver).await.expect("claim");
+    assert!(matches!(won, ClaimOutcome::Won { .. }), "{won:?}");
+    hub_asked_at(&e, grabbed, asked).await;
+    assert_eq!(carrier_bookings(&e, grabbed).await, 0);
 
     let reserved = e.shipment(2).await;
     e.job_of(reserved).await;

@@ -480,6 +480,16 @@ impl PgDispatchQueueRepository {
         .bind(tenant_id)
         .fetch_one(&mut *tx)
         .await?;
+        // As for a marketplace hold: no gig offer may outlive the booking. One
+        // claimed first has moved the row's `dispatched_at`, which the caller checks.
+        sqlx::query(
+            "UPDATE dispatch.task_offers SET status = 'cancelled'
+              WHERE shipment_id = $1 AND tenant_id = $2 AND status = 'open'",
+        )
+        .bind(shipment_id)
+        .bind(tenant_id)
+        .execute(&mut *tx)
+        .await?;
         Ok((!with_store).then_some(tx))
     }
 
