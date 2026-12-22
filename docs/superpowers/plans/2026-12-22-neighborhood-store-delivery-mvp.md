@@ -95,6 +95,29 @@ Every scan carries `client_ref` and `device_timestamp`. A repeated `client_ref` 
 - Nothing pays out automatically. Nothing nets against the wallet, `vendor_ledger` or `DriverLedger`.
 - Store: `GET /v1/partner-ledger/me`, `GET /v1/partner-settlements/me`. Finance: `GET, POST /v1/partner-settlements`, `GET /v1/partner-settlements/:id` with its entries, `POST /v1/partner-settlements/:id/approve`, `POST /v1/partner-settlements/:id/pay`.
 
+## Store profile and rates (carrier)
+
+A store is a carrier row plus `carrier.store_partner_profiles`, one-to-one. In the first release the tenant's admin adds it, so `origin_product` is `admin` and `origin_ref` the carrier id. Rates are append-only in `carrier.store_partner_rates`, one default rate per store, no territories.
+
+- A store never takes part in ordinary carrier work: allocation, rate shopping, booking, marketplace and carrier lists leave it out.
+- Status: `applied → active ↔ paused`, `active | paused → suspended → active`, any `→ offboarded` (final). `active` needs a location, a capacity, a rate in force and at least one `store_manager` member.
+- Every change to profile, status or rate raises `version` by one and publishes `PARTNER_STORE_UPDATED` from an outbox, keyed by carrier id. A rate with a later `effective_from` is published when it takes effect.
+- Currency comes from the token's tenant currency and is never defaulted or taken from the body.
+
+| Route | Who |
+|---|---|
+| `GET, POST /v1/store-partners`, `GET, PATCH /v1/store-partners/:id` | tenant admin (`carriers:manage`) |
+| `POST /v1/store-partners/:id/status` `{ status, reason }` | tenant admin |
+| `GET, POST /v1/store-partners/:id/rates` | tenant admin |
+| `GET, POST /v1/store-partners/:id/members` `{ user_id, role }`, role `store_manager`, `store_clerk` or `store_rider` | tenant admin |
+| `GET /v1/store-partners/me` | the store, from its `pid`: own profile and current rate |
+
+## Store login (identity, landing, partner portal)
+
+- `store_manager` and `store_clerk` are invited like a partner, on an email no other user of the platform has, and sign in through the partner option on the login page. A user holds store roles only, never together with `partner`, `merchant` or `admin`. A one-person shop holds both store roles.
+- Sign-in for a store user without an active membership is refused with its own reason, since the token would have no `pid`.
+- The partner portal shows a store user the store screens only, and a partner user the partner screens only, by permission. The services enforce the same.
+
 ## First driver's hub drop (driver-ops)
 
 A normal booking gives one driver the pickup and the delivery. Bringing the parcel to the hub must end that driver's delivery leg, or the parcel can never be reserved for a store.
