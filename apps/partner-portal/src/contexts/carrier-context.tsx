@@ -3,9 +3,8 @@
  * CarrierContext — single source of truth for the authenticated partner's
  * carrier record within the partner portal dashboard.
  *
- * Fetches once via GET /v1/carriers/me (which resolves the carrier by
- * matching the JWT email against carrier.contact_email — the email-based
- * workaround until ADR-0013 adds a `pid` JWT claim).
+ * Fetches once via GET /v1/carriers/me, which returns the carrier named by the
+ * `pid` claim on the session token.
  *
  * Consumed by:
  *  • (dashboard)/layout.tsx  — sidebar name, status badge, status gate (D)

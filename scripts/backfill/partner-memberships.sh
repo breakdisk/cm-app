@@ -8,9 +8,10 @@
 # enforce (see docs/superpowers/plans/...-phase-0-partner-safety.md, Task 0.17).
 #
 # What it matches: a user holding the `partner` role whose lower-cased email
-# equals a carrier's lower-cased `contact_email` in the same tenant. That is the
-# same rule the partner portal's GET /v1/carriers/me already applies, so it
-# grants exactly the binding the portal assumes today. With --riders it also
+# equals a carrier's lower-cased `contact_email` in the same tenant. That was the
+# rule GET /v1/carriers/me applied before it read the `pid` claim, so it grants
+# the binding those logins had. It is a one-off: read the report, since a contact
+# email can have been edited since. With --riders it also
 # binds `driver_ops.drivers` rows that carry a carrier_id.
 #
 # Safety: dry-run unless --apply. A user who maps to more than one carrier is
