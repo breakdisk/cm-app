@@ -5,7 +5,7 @@
  * SUPPORT_HINTS, and only with an active job) or into the planner.
  */
 import React, { useCallback, useState } from 'react';
-import { KeyboardAvoidingView, Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, View, Alert } from 'react-native';
+import { KeyboardAvoidingView, Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
 import { keyboardOpen, useKeyboardHeight } from '../../hooks/useKeyboardHeight';
 import { useFocusEffect } from '@react-navigation/native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -14,8 +14,7 @@ import { Ionicons } from '@expo/vector-icons';
 import type { RootState } from '../../store';
 import { useShipments } from '../../hooks/useShipments';
 import { speechAvailable } from './voice';
-import * as ImagePicker from 'expo-image-picker';
-import { processKycImage } from '../../utils/imageProcessing';
+import { choosePhoto } from './photoPick';
 import { AgentIntakePanel, type IntakeStart } from './AgentIntakePanel';
 import { unreadCount } from '../../services/api/inbox';
 import { resetDraft } from './home/homeDraft';
@@ -88,37 +87,7 @@ export function MoveHomeScreen({ navigation }: { navigation: any }) {
   // A photo of the parcel, its label or a note with the addresses: read
   // into the booking form. Whatever is typed goes along with it.
   const [readingPhoto, setReadingPhoto] = useState(false);
-  async function pickPhoto(source: 'camera' | 'library') {
-    try {
-      const perm = source === 'camera'
-        ? await ImagePicker.requestCameraPermissionsAsync()
-        : await ImagePicker.requestMediaLibraryPermissionsAsync();
-      if (!perm.granted) {
-        Alert.alert('Permission needed', `Allow ${source === 'camera' ? 'camera' : 'photo'} access in Settings, or type it instead.`);
-        return;
-      }
-      const result = source === 'camera'
-        ? await ImagePicker.launchCameraAsync({ quality: 1, base64: false })
-        : await ImagePicker.launchImageLibraryAsync({ mediaTypes: ['images'] as any, quality: 1, base64: false });
-      if (result.canceled || !result.assets?.length) return;
-      setReadingPhoto(true);
-      const uri = result.assets[0]!.uri;
-      // Down to 1280px: a label stays legible and the upload stays small.
-      const { base64, contentType } = await processKycImage(uri);
-      setIntake({ mode: 'photo', photo: { uri, base64, mediaType: contentType } });
-    } catch {
-      Alert.alert('Photo', "Couldn't open that photo. Try again, or type it instead.");
-    } finally {
-      setReadingPhoto(false);
-    }
-  }
-  function choosePhoto() {
-    Alert.alert('Add a photo', 'The parcel, its label, or a note with both addresses.', [
-      { text: 'Take a photo', onPress: () => pickPhoto('camera') },
-      { text: 'Choose from photos', onPress: () => pickPhoto('library') },
-      { text: 'Cancel', style: 'cancel' },
-    ]);
-  }
+  const addPhoto = () => choosePhoto((photo) => setIntake({ mode: 'photo', photo }), setReadingPhoto);
 
   return (
     <KeyboardAvoidingView style={s.root} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
@@ -230,7 +199,7 @@ export function MoveHomeScreen({ navigation }: { navigation: any }) {
         />
         <View style={s.composerRow}>
           <Pressable
-            onPress={choosePhoto}
+            onPress={addPhoto}
             disabled={readingPhoto}
             accessibilityRole="button"
             accessibilityLabel="Add a photo of the parcel or its label"

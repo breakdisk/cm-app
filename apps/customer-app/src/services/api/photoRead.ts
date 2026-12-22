@@ -91,12 +91,20 @@ export async function readShipmentPhoto(
 /** A spoken request reads quicker than a photo but still waits on the model. */
 export const MESSAGE_READ_TIMEOUT_MS = 20_000;
 
+/** What the agent had just asked and what the card held, so a short answer
+ *  can be placed. A server that does not know the field ignores it. */
+export interface ReadContext {
+  asked: string[];
+  current: Record<string, string>;
+}
+
 /**
  * The same reading from what the customer said or typed —
  * AI layer `POST /v1/agents/read-message`. Never throws; see ReadOutcome.
  */
 export async function readShipmentMessage(
   text: string,
+  context?: ReadContext,
   timeoutMs: number = MESSAGE_READ_TIMEOUT_MS,
 ): Promise<ReadOutcome> {
   const trimmed = text.trim();
@@ -104,7 +112,7 @@ export async function readShipmentMessage(
   try {
     const response = await getAiClient().post<{ data: PhotoReading }>(
       '/v1/agents/read-message',
-      { text: trimmed },
+      context ? { text: trimmed, context } : { text: trimmed },
       { timeout: timeoutMs },
     );
     const reading = response.data?.data ?? null;
