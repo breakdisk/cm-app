@@ -145,7 +145,7 @@ pub async fn handle_hub_dispatch(
                 zone        = %d.destination_zone,
                 "Hub last-mile dispatched to own driver"
             );
-            record(repo, event.id, &d, "driver").await;
+            record(event.id, &d, "driver", repo.pool()).await;
             return Ok(());
         }
         // No driver can be had. Anything else is a fault worth another try.
@@ -182,11 +182,21 @@ pub async fn handle_hub_dispatch(
         err         = %refusal,
         "Own-driver dispatch failed under Auto routing — escalating to carrier"
     );
+    // Takes turns with a store reservation of the same shipment.
+    let Some(mut tx) = repo.lock_for_carrier_booking(d.tenant_id, d.shipment_id).await? else {
+        tracing::info!(shipment_id = %d.shipment_id, "hub dispatch: a store has the shipment — no carrier booked");
+        return Ok(());
+    };
     // The same id on every publish of this request's booking.
     let id = Uuid::from_u128(event.id.as_u128() ^ CARRIER_BOOKING_ID_SALT);
     let fallback = Event::with_id(id, "dispatch", HUB_CARRIER_BOOKING_REQUESTED, d.tenant_id, payload);
     kafka.publish_event(HUB_CARRIER_BOOKING_REQUESTED, &fallback).await?;
-    record(repo, event.id, &d, "carrier").await;
+    // Recorded before the lock is let go, so a reservation sees it.
+    record(event.id, &d, "carrier", &mut *tx).await;
+    if let Err(e) = tx.commit().await {
+        tracing::error!(shipment_id = %d.shipment_id, err = %e,
+            "hub dispatch answered but not recorded — do not replay this event");
+    }
     Ok(())
 }
 
@@ -202,8 +212,10 @@ const CARRIER_BOOKING_ID_SALT: u128 = 0x6875_625f_6361_7272_6965_725f_626f_6f6b;
 
 /// Never fails the event: the driver or the carrier has been asked, and a
 /// retry would ask again.
-async fn record(repo: &PgDispatchQueueRepository, event_id: Uuid, d: &HubDispatchRequested, answer: &str) {
-    if let Err(e) = repo.record_hub_dispatch(event_id, d.tenant_id, d.shipment_id, answer).await {
+async fn record(event_id: Uuid, d: &HubDispatchRequested, answer: &str, executor: impl sqlx::PgExecutor<'_>) {
+    let written =
+        PgDispatchQueueRepository::record_hub_dispatch(event_id, d.tenant_id, d.shipment_id, answer, executor).await;
+    if let Err(e) = written {
         tracing::error!(shipment_id = %d.shipment_id, answer, err = %e,
             "hub dispatch answered but not recorded — do not replay this event");
     }

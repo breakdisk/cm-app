@@ -346,6 +346,40 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/CodedError" }
 
+  /internal/partner-jobs/{job_id}/release:
+    post:
+      operationId: releasePartnerJob
+      tags: [Neighborhood Stores]
+      summary: Undo a reservation the hub could not use (service to service)
+      description: |
+        Behind the internal secret, always enforced. A job still reserved becomes
+        cancelled and the shipment is free again. Repeating is harmless.
+      security:
+        - internalSecret: []
+      parameters:
+        - { name: job_id, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [tenant_id]
+              properties:
+                tenant_id: { type: string, format: uuid }
+      responses:
+        "200":
+          description: The job is cancelled
+        "401":
+          description: Missing or wrong internal secret
+        "404":
+          description: job_not_found
+        "409":
+          description: job_not_releasable
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CodedError" }
+
   /partner-delivery/jobs:
     get:
       operationId: listPartnerJobs

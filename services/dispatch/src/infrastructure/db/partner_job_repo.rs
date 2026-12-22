@@ -106,6 +106,14 @@ pub enum BatchOutcome {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReleaseOutcome {
+    Released,
+    NotFound,
+    /// The parcel has moved on: only custody and delivery close the job now.
+    TooLate,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnassignOutcome {
     Unassigned,
     NotFound,
@@ -554,6 +562,19 @@ impl PgPartnerJobRepository {
             return Ok(Refused(R::ShipmentNotEligible("The parcel is too heavy for this store")));
         }
 
+        // Under the queue row's lock, which the carrier fallback also takes.
+        let with_carrier: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM dispatch.handled_hub_dispatches
+                             WHERE shipment_id = $1 AND tenant_id = $2 AND answer = 'carrier')",
+        )
+        .bind(req.shipment_id)
+        .bind(req.tenant_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if with_carrier {
+            return Ok(Refused(R::ShipmentBusy));
+        }
+
         let busy = sqlx::query(
             "SELECT
                 EXISTS (SELECT 1 FROM driver_ops.tasks t WHERE t.shipment_id = $1
@@ -615,8 +636,9 @@ impl PgPartnerJobRepository {
         let row = sqlx::query(&format!(
             "INSERT INTO dispatch.partner_delivery_jobs
                 (tenant_id, shipment_id, awb, carrier_id, hub_id, status, rate_id,
-                 delivery_fee_cents, failed_attempt_fee_cents, currency, dest_lat, dest_lng)
-             VALUES ($1,$2,$3,$4,$5,'reserved',$6,$7,$8,$9,$10,$11)
+                 delivery_fee_cents, failed_attempt_fee_cents, currency, dest_lat, dest_lng,
+                 prior_queue_status)
+             VALUES ($1,$2,$3,$4,$5,'reserved',$6,$7,$8,$9,$10,$11,$12)
              RETURNING {JOB_COLUMNS}"
         ))
         .bind(req.tenant_id)
@@ -630,6 +652,7 @@ impl PgPartnerJobRepository {
         .bind(currency)
         .bind(dest_lat)
         .bind(dest_lng)
+        .bind(&status)
         .fetch_one(&mut *tx)
         .await?;
         let job = job_from(&row)?;
@@ -644,6 +667,42 @@ impl PgPartnerJobRepository {
         announce(&mut tx, &job, false, None, Utc::now()).await?;
         tx.commit().await?;
         Ok(StoreReserveOutcome::Reserved { job_id: job.id, status: job.status, max_attempts: job.max_attempts })
+    }
+
+    /// Undoes a reservation the hub could not use. Harmless to repeat.
+    pub async fn release(&self, tenant_id: Uuid, job_id: Uuid) -> anyhow::Result<ReleaseOutcome> {
+        let mut tx = self.pool.begin().await?;
+        let shipment: Option<Uuid> = sqlx::query_scalar(
+            "SELECT shipment_id FROM dispatch.partner_delivery_jobs WHERE id = $1 AND tenant_id = $2",
+        )
+        .bind(job_id)
+        .bind(tenant_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(shipment) = shipment else { return Ok(ReleaseOutcome::NotFound) };
+        lock_queue_rows(&mut tx, tenant_id, &[shipment]).await?;
+        let Some(mut job) = lock_job(&mut tx, tenant_id, "id = $2", job_id).await? else {
+            return Ok(ReleaseOutcome::NotFound);
+        };
+        match job.status {
+            JobStatus::Cancelled => return Ok(ReleaseOutcome::Released),
+            JobStatus::Reserved => {}
+            _ => return Ok(ReleaseOutcome::TooLate),
+        }
+        job.status = JobStatus::Cancelled;
+        change(&mut tx, &mut job, JobStatus::Reserved, false, Some("released".into()), Utc::now()).await?;
+        sqlx::query(
+            "UPDATE dispatch.dispatch_queue q SET status = j.prior_queue_status
+               FROM dispatch.partner_delivery_jobs j
+              WHERE j.id = $1 AND j.tenant_id = $2 AND q.shipment_id = j.shipment_id
+                AND q.tenant_id = j.tenant_id AND q.status = 'partner_fulfilment'",
+        )
+        .bind(job_id)
+        .bind(tenant_id)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(ReleaseOutcome::Released)
     }
 
     /// One store's jobs, newest first. Recipient name and address only for

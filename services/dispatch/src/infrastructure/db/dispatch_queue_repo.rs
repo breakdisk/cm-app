@@ -443,12 +443,42 @@ impl PgDispatchQueueRepository {
         .await?)
     }
 
-    pub async fn record_hub_dispatch(
+    pub fn pool(&self) -> &PgPool {
+        &self.pool
+    }
+
+    /// Holds the shipment's queue row until the carrier booking is recorded;
+    /// a store reservation takes the same lock. `None` when a store has it.
+    pub async fn lock_for_carrier_booking(
         &self,
+        tenant_id: Uuid,
+        shipment_id: Uuid,
+    ) -> anyhow::Result<Option<sqlx::Transaction<'static, sqlx::Postgres>>> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SELECT 1 FROM dispatch.dispatch_queue WHERE shipment_id = $1 AND tenant_id = $2 FOR UPDATE")
+            .bind(shipment_id)
+            .bind(tenant_id)
+            .execute(&mut *tx)
+            .await?;
+        // A new statement: it sees a reservation the lock waited for.
+        let with_store: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM dispatch.partner_delivery_jobs
+                             WHERE shipment_id = $1 AND tenant_id = $2
+                               AND status NOT IN ('delivered', 'returned', 'cancelled'))",
+        )
+        .bind(shipment_id)
+        .bind(tenant_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        Ok((!with_store).then_some(tx))
+    }
+
+    pub async fn record_hub_dispatch(
         event_id: Uuid,
         tenant_id: Uuid,
         shipment_id: Uuid,
         answer: &str,
+        executor: impl sqlx::PgExecutor<'_>,
     ) -> anyhow::Result<()> {
         sqlx::query(
             "INSERT INTO dispatch.handled_hub_dispatches (event_id, tenant_id, shipment_id, answer)
@@ -458,7 +488,7 @@ impl PgDispatchQueueRepository {
         .bind(tenant_id)
         .bind(shipment_id)
         .bind(answer)
-        .execute(&self.pool)
+        .execute(executor)
         .await?;
         Ok(())
     }

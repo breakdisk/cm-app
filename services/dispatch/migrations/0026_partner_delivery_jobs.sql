@@ -33,6 +33,8 @@ CREATE TABLE IF NOT EXISTS dispatch.partner_delivery_jobs (
     hub_id                   UUID             NOT NULL,
     tote_id                  UUID,
     status                   TEXT             NOT NULL,
+    -- The queue row's status before the reservation, put back on release.
+    prior_queue_status       TEXT             NOT NULL,
     -- Delivery attempts made: counted when the parcel goes out.
     attempt_no               INT              NOT NULL DEFAULT 0,
     rider_user_id            UUID,

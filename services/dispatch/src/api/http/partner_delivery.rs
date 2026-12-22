@@ -26,7 +26,7 @@ use crate::{
     api::http::AppState,
     application::services::PartnerDelivery,
     domain::entities::partner_job::{JobStatus, MAX_BATCH},
-    infrastructure::db::{BatchOutcome, BatchRefusal, StoreReserveOutcome, StoreReserveRequest, UnassignOutcome},
+    infrastructure::db::{BatchOutcome, BatchRefusal, StoreReserveOutcome, StoreReserveRequest, ReleaseOutcome, UnassignOutcome},
 };
 
 fn coded(status: StatusCode, code: &str, message: &str) -> Response {
@@ -84,6 +84,31 @@ pub async fn reserve(
                 .into_response()
         }
         StoreReserveOutcome::Refused(r) => coded(StatusCode::CONFLICT, r.code(), r.message()),
+    })
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ReleaseBody {
+    pub tenant_id: Uuid,
+}
+
+/// POST /v1/internal/partner-jobs/:job_id/release
+pub async fn release(
+    Path(job_id): Path<Uuid>,
+    State(state): State<Arc<AppState>>,
+    Json(b): Json<ReleaseBody>,
+) -> Result<Response, AppError> {
+    let delivery = delivery(&state)?;
+    let outcome = delivery.jobs.release(b.tenant_id, job_id).await.map_err(AppError::Internal)?;
+    Ok(match outcome {
+        ReleaseOutcome::Released => {
+            delivery.kick();
+            Json(json!({ "job_id": job_id, "status": JobStatus::Cancelled.as_str() })).into_response()
+        }
+        ReleaseOutcome::NotFound => coded(StatusCode::NOT_FOUND, "job_not_found", "No such job"),
+        ReleaseOutcome::TooLate => {
+            coded(StatusCode::CONFLICT, "job_not_releasable", "The parcel has already moved on")
+        }
     })
 }
 

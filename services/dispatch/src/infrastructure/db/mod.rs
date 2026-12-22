@@ -11,7 +11,7 @@ pub mod outbox;
 pub mod partner_job_repo;
 pub use partner_job_repo::{
     BatchOutcome, BatchRefusal, DeliveryOutcome, FailedAttempt, JobListRow, PgPartnerJobRepository,
-    StoreReserveOutcome, StoreReserveRefusal, StoreReserveRequest, UnassignOutcome,
+    StoreReserveOutcome, StoreReserveRefusal, StoreReserveRequest, ReleaseOutcome, UnassignOutcome,
 };
 
 pub use route_repo::PgRouteRepository;

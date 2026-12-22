@@ -55,7 +55,9 @@ fn enforced_guard() -> logisticos_auth::internal::InternalGuard {
 /// The hub's reservation call trusts the tenant in the body: always enforced.
 pub fn partner_internal_router(guard: logisticos_auth::internal::InternalGuard) -> Router<Arc<AppState>> {
     logisticos_auth::internal::protect_with(
-        Router::new().route("/v1/internal/partner-jobs/reserve", post(partner_delivery::reserve)),
+        Router::new()
+            .route("/v1/internal/partner-jobs/reserve", post(partner_delivery::reserve))
+            .route("/v1/internal/partner-jobs/:job_id/release", post(partner_delivery::release)),
         guard,
     )
 }

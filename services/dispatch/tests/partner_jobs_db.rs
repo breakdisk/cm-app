@@ -23,6 +23,7 @@ use logisticos_dispatch::infrastructure::db::{
     PgRouteRepository, PgTaskOfferRepository, StoreReserveOutcome as Reserve,
     StoreReserveRefusal as Refusal, StoreReserveRequest, UnassignOutcome,
 };
+use logisticos_dispatch::infrastructure::messaging::hub_dispatch_consumer::handle_hub_dispatch;
 use logisticos_dispatch::infrastructure::messaging::partner_consumers::{
     handle_delivery_outcome, handle_parcel_changed, handle_store_updated,
 };
@@ -936,5 +937,102 @@ async fn a_return_that_was_not_a_last_attempt_names_one_of_three_reasons() {
     e.scan(job, shipment, "in_transit", None, 1).await;
     assert_eq!(e.job(job).await.0, "return_pending");
     assert_eq!(e.last_reason(job).await.as_deref(), Some("shipment_cancelled"));
+    e.done().await;
+}
+
+/// The hub consumer's Auto fallback for one shipment: nobody is free, so a
+/// carrier is booked.
+async fn hub_asks(e: &Env, shipment: Uuid) {
+    let queue = Arc::new(PgDispatchQueueRepository::new(e.pool.clone()));
+    let dispatch = DriverAssignmentService::new(
+        Arc::new(PgRouteRepository::new(e.pool.clone())),
+        Arc::new(PgDriverAssignmentRepository::new(e.pool.clone())),
+        Arc::new(PgDriverAvailabilityRepository::new(e.pool.clone())),
+        e.kafka.clone(),
+        None,
+        queue.clone(),
+    );
+    let data = serde_json::json!({
+        "shipment_id": shipment, "tenant_id": e.tenant, "hub_id": Uuid::new_v4(),
+        "destination_zone": "Z", "auto_fallback_window_mins": 30, "service_level": "standard",
+        "sla_hours": 24, "total_cost_cents": 0, "fallback_carrier_id": Uuid::new_v4(),
+        "requested_at": Utc::now().to_rfc3339(),
+    });
+    handle_hub_dispatch(envelope(e.tenant, data), &queue, &dispatch, &e.kafka).await.expect("hub dispatch");
+}
+
+async fn carrier_bookings(e: &Env, shipment: Uuid) -> i64 {
+    sqlx::query_scalar(
+        "SELECT COUNT(*) FROM dispatch.handled_hub_dispatches WHERE shipment_id = $1 AND answer = 'carrier'",
+    )
+    .bind(shipment)
+    .fetch_one(&e.pool)
+    .await
+    .expect("bookings")
+}
+
+#[tokio::test]
+async fn a_store_and_a_carrier_never_both_get_a_shipment() {
+    let Some(e) = Env::new(50).await else { return };
+
+    let booked = e.shipment(1).await;
+    hub_asks(&e, booked).await;
+    assert_eq!(carrier_bookings(&e, booked).await, 1);
+    assert_eq!(e.reserve(booked).await, Reserve::Refused(Refusal::ShipmentBusy));
+
+    let reserved = e.shipment(2).await;
+    e.job_of(reserved).await;
+    hub_asks(&e, reserved).await;
+    assert_eq!(carrier_bookings(&e, reserved).await, 0);
+
+    // At the same moment, several times over: exactly one of them.
+    for north in 3..9 {
+        let shipment = e.shipment(north).await;
+        let (out, ()) = tokio::join!(e.reserve(shipment), hub_asks(&e, shipment));
+        let store = i64::from(matches!(out, Reserve::Reserved { .. }));
+        assert_eq!(store + carrier_bookings(&e, shipment).await, 1, "{out:?}");
+    }
+    e.done().await;
+}
+
+#[tokio::test]
+async fn releasing_a_reservation_frees_the_shipment_as_it_was() {
+    let Some(e) = Env::new(1).await else { return };
+    let (app, tenant) = (e.internal_app(), e.tenant);
+    let release = |job: Uuid, tenant: Uuid, secret: &'static str| {
+        let req = Request::builder()
+            .method("POST")
+            .uri(format!("/v1/internal/partner-jobs/{job}/release"))
+            .header("x-internal-secret", secret)
+            .header("content-type", "application/json")
+            .body(Body::from(serde_json::json!({ "tenant_id": tenant }).to_string()))
+            .expect("request");
+        let app = app.clone();
+        async move { app.oneshot(req).await.expect("response").status().as_u16() }
+    };
+
+    let shipment = e.shipment(1).await;
+    let job = e.job_of(shipment).await;
+    assert_eq!(release(job, tenant, "wrong").await, 401);
+    assert_eq!(release(job, Uuid::new_v4(), "k").await, 404);
+    assert_eq!(release(job, tenant, "k").await, 200);
+    assert_eq!(release(job, tenant, "k").await, 200, "repeating is harmless");
+    assert_eq!(e.job(job).await.0, "cancelled");
+    assert_eq!(queue_state(&e.pool, shipment).await.0, "pending");
+    assert_eq!(e.announced(job).await.len(), 2);
+
+    // The slot and the shipment are free again, and a dispatched row stays so.
+    sqlx::query("UPDATE dispatch.dispatch_queue SET status = 'dispatched', dispatched_at = NOW() - INTERVAL '1 hour'
+                  WHERE shipment_id = $1")
+        .bind(shipment).execute(&e.pool).await.expect("dispatched");
+    task(&e.pool, tenant, Uuid::new_v4(), Uuid::new_v4(), shipment, "pickup", "completed").await;
+    let again = e.job_of(shipment).await;
+    assert_ne!(again, job);
+    assert_eq!(release(again, tenant, "k").await, 200);
+    assert_eq!(queue_state(&e.pool, shipment).await.0, "dispatched");
+
+    let (_, shelved) = e.shelved(2).await;
+    assert_eq!(release(shelved, tenant, "k").await, 409);
+    assert_eq!(e.job(shelved).await.0, "at_store");
     e.done().await;
 }
