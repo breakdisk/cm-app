@@ -89,10 +89,10 @@ Every scan carries `client_ref` and `device_timestamp`. A repeated `client_ref` 
 
 `payments.partner_ledger_entries` as in the spec. First release writes `delivery_fee`, `failed_attempt_fee`, `adjustment` and `payout`, `earnings` bucket only.
 
-- `delivery_fee` on job `delivered`, key `fee:{shipment}`. `failed_attempt_fee` only when the fee is above zero and `evidence_ok`, key `failfee:{shipment}:{attempt}`.
+- `delivery_fee` on job `delivered`, key `fee:{shipment}`. `failed_attempt_fee` only when the fee is above zero and `evidence_ok`, key `failfee:{job}:{attempt}`, since a returned shipment can go to another store as a new job. Dispatch sends `evidence_ok = false` on a `return_pending` that a cancel caused.
 - `payments.partner_settlements`: one per store, currency and week. `draft → approved → paid`. Approver and payer are recorded. Each entry belongs to at most one settlement. `paid` needs a bank reference and writes the `payout` entry.
 - Nothing pays out automatically. Nothing nets against the wallet, `vendor_ledger` or `DriverLedger`.
-- Store: `GET /v1/partner-ledger/me`, `GET /v1/partner-settlements/me`. Finance: `GET, POST /v1/partner-settlements`, `POST /v1/partner-settlements/:id/approve`, `POST /v1/partner-settlements/:id/pay`.
+- Store: `GET /v1/partner-ledger/me`, `GET /v1/partner-settlements/me`. Finance: `GET, POST /v1/partner-settlements`, `GET /v1/partner-settlements/:id` with its entries, `POST /v1/partner-settlements/:id/approve`, `POST /v1/partner-settlements/:id/pay`.
 
 ## First driver's hub drop (driver-ops)
 

@@ -10,3 +10,5 @@
 # so /v1/partner-memberships/me is documented as /partner-memberships/me.
 identity|/v1/partner-memberships
 identity|/v1/internal/partner-memberships
+payments|/v1/partner-ledger
+payments|/v1/partner-settlements
