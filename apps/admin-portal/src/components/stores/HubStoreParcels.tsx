@@ -39,6 +39,9 @@ export function HubStoreParcels({ hubId, canRead }: { hubId: string; canRead: bo
   const entries = useSyncExternalStore(session.subscribe, session.snapshot, session.snapshot);
   const done = entries.filter((e) => e.state === "done").length;
   const [refresh, setRefresh] = useState(0);
+  // Raised by a tap or a retry, which would otherwise leave focus off the field.
+  const [taps, setTaps] = useState(0);
+  const refocus = () => setTaps((n) => n + 1);
   // A return scan closes a case, so look again after each accepted scan.
   useEffect(() => setRefresh(done), [done]);
 
@@ -60,6 +63,8 @@ export function HubStoreParcels({ hubId, canRead }: { hubId: string; canRead: bo
               {ACTIONS.map((a) => (
                 <label
                   key={a}
+                  // Pointer only: arrow keys must be able to move between the choices.
+                  onPointerUp={() => setTimeout(refocus)}
                   className={cn(
                     "flex min-h-[44px] cursor-pointer items-center gap-2 rounded-lg border px-3 py-2 text-sm",
                     "focus-within:ring-2 focus-within:ring-cyan-neon",
@@ -75,6 +80,7 @@ export function HubStoreParcels({ hubId, canRead }: { hubId: string; canRead: bo
           {action === "assign" && <StorePicker label={t("storeToAssign")} status="active" value={store} onChange={setStore} />}
           <ScanField
             label={t("awb")}
+            focusKey={`${store?.carrier_id}:${taps}`}
             disabled={action === "assign" && !store}
             onScan={scan}
           />
@@ -83,7 +89,13 @@ export function HubStoreParcels({ hubId, canRead }: { hubId: string; canRead: bo
       </Panel>
 
       <Panel title={t("sessionTitle")}>
-        <ScanList entries={entries} onRetry={(id) => void session.retry(id)} />
+        <ScanList
+          entries={entries}
+          onRetry={(id) => {
+            void session.retry(id);
+            refocus();
+          }}
+        />
       </Panel>
 
       {canRead && <OpenCases hubId={hubId} refresh={refresh} />}

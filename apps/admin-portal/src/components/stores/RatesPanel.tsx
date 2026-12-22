@@ -80,7 +80,7 @@ export function RatesPanel({
         <form onSubmit={submit} className="mt-4 space-y-3 border-t border-glass-border pt-4" noValidate>
           <h3 className="text-sm font-semibold text-white">{t("addRate")}</h3>
           {!currency && <p role="alert" className="text-sm text-amber-signal">{t("noTenantCurrency")}</p>}
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-3">
             <Field label={t("deliveryFee", { currency: currency ?? "—" })}>
               <input className={inputCls} inputMode="decimal" dir="ltr" value={fee} onChange={(e) => setFee(e.target.value)} />
             </Field>

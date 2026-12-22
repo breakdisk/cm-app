@@ -12,7 +12,15 @@ interface Detector {
   detect(source: HTMLVideoElement): Promise<Array<{ rawValue: string }>>;
 }
 
-export function ScanField({ label, disabled, onScan }: { label: string; disabled?: boolean; onScan: (awb: string) => void }) {
+export function ScanField({
+  label, disabled, focusKey, onScan,
+}: {
+  label: string;
+  disabled?: boolean;
+  /** A change takes focus back, so a hand scanner keeps typing into the field. */
+  focusKey?: string;
+  onScan: (awb: string) => void;
+}) {
   const t = useTranslations("stores");
   const [value, setValue] = useState("");
   const [camera, setCamera] = useState(false);
@@ -22,7 +30,7 @@ export function ScanField({ label, disabled, onScan }: { label: string; disabled
   useEffect(() => setCanUseCamera("BarcodeDetector" in window), []);
   useEffect(() => {
     if (!disabled) input.current?.focus();
-  }, [disabled]);
+  }, [disabled, focusKey]);
 
   function take(code: string) {
     const awb = code.trim();
