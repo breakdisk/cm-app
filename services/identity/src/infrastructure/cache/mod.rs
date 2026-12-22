@@ -35,16 +35,18 @@ impl RedisCache {
         Ok(exists)
     }
 
-    /// Sliding-window login attempt counter per (tenant_slug, email).
-    /// Returns the current attempt count after incrementing.
+    /// Login attempts per (tenant_slug, email) in a fixed 15-minute window.
+    /// Returns the count after incrementing. Atomic, so a counter can never be
+    /// left without an expiry and lock the address for good.
     pub async fn increment_login_attempts(&self, tenant_slug: &str, email: &str) -> Result<u32> {
         let key = format!("identity:login_attempts:{tenant_slug}:{email}");
         let mut conn = self.conn().await?;
-        let count: u32 = conn.incr(&key, 1u32).await?;
-        // Set 15-minute window on first attempt
-        if count == 1 {
-            conn.expire::<_, ()>(&key, 900).await?;
-        }
+        let (count,): (u32,) = redis::pipe()
+            .atomic()
+            .cmd("SET").arg(&key).arg(0).arg("EX").arg(900).arg("NX").ignore()
+            .incr(&key, 1u32)
+            .query_async(&mut conn)
+            .await?;
         Ok(count)
     }
 
@@ -54,14 +56,6 @@ impl RedisCache {
         let mut conn = self.conn().await?;
         conn.del::<_, ()>(&key).await?;
         Ok(())
-    }
-
-    /// Business rule: lock account after 5 failed attempts within the 15-minute window.
-    pub async fn is_account_locked(&self, tenant_slug: &str, email: &str) -> Result<bool> {
-        let key = format!("identity:login_attempts:{tenant_slug}:{email}");
-        let mut conn = self.conn().await?;
-        let count: Option<u32> = conn.get(&key).await?;
-        Ok(count.unwrap_or(0) >= 5)
     }
 
     // ─── OTP storage ─────────────────────────────────────────────────────────
