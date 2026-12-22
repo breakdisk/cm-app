@@ -21,7 +21,7 @@ use logisticos_events::producer::KafkaProducer;
 use crate::{
     api::http::driver_scope,
     application::services::{
-        CreateHubCommand, HubRepository, HubService, InductParcelCommand,
+        CreateHubCommand, DispatchClaim, HubRepository, HubService, InductParcelCommand,
         InductionRepository, SortParcelCommand,
         ConsolidationService,
         consolidation_service::{
@@ -52,7 +52,7 @@ use crate::{
         },
     },
     config::Config,
-    store_parcels::{self, ReservationClient, StoreHold, StoreParcels},
+    store_parcels::{self, ReservationClient, StoreParcels},
 };
 
 // ---------------------------------------------------------------------------
@@ -166,6 +166,13 @@ impl HubRepository for PgHubRepository {
 
 #[async_trait::async_trait]
 impl InductionRepository for PgInductionRepository {
+    async fn claim_dispatch(
+        &self,
+        id: &crate::domain::entities::InductionId,
+        tenant_id: &logisticos_types::TenantId,
+    ) -> anyhow::Result<DispatchClaim> {
+        crate::infrastructure::db::claim_dispatch(&self.pool, id, tenant_id).await
+    }
     async fn find_by_id(
         &self,
         id: &crate::domain::entities::InductionId,
@@ -1000,7 +1007,6 @@ struct AppState {
     pod_url:           String,
     order_intake_url:  String,
     store_parcels:     Arc<StoreParcels>,
-    store_hold:        Arc<dyn StoreHold>,
     /// Raw pool kept for ad-hoc analytical queries (e.g. throughput buckets)
     /// that don't fit neatly behind a domain repository trait.
     pool:              sqlx::PgPool,
@@ -1452,8 +1458,9 @@ async fn sort(State(s): State<AppState>, claims: AuthClaims, Json(cmd): Json<Sor
 async fn dispatch(State(s): State<AppState>, claims: AuthClaims, Path(id): Path<Uuid>) -> impl IntoResponse {
     claims.require_permission(permissions::SHIPMENT_UPDATE)?;
     logisticos_auth::partner::require_unscoped(&claims, "hub operations")?;
+    let tenant_id = logisticos_types::TenantId::from_uuid(claims.tenant_id);
     // A parcel given to a store leaves on the store scan, not from here.
-    if s.store_hold.induction_is_held(claims.tenant_id, id).await.map_err(AppError::internal)? {
+    let Some(induction) = s.svc.dispatch_parcel(&tenant_id, id).await? else {
         return Ok((
             StatusCode::CONFLICT,
             Json(serde_json::json!({"error": {
@@ -1462,9 +1469,7 @@ async fn dispatch(State(s): State<AppState>, claims: AuthClaims, Path(id): Path<
             }})),
         )
             .into_response());
-    }
-    let tenant_id = logisticos_types::TenantId::from_uuid(claims.tenant_id);
-    let induction = s.svc.dispatch_parcel(&tenant_id, id).await?;
+    };
     Ok::<_, AppError>((StatusCode::OK, Json(induction)).into_response())
 }
 
@@ -2300,7 +2305,6 @@ pub async fn run() -> anyhow::Result<()> {
         hub_broadcaster,
         kafka,
         payments_url, pod_url, order_intake_url,
-        store_hold: store_parcels.clone(),
         store_parcels,
         pool: pool.clone(),
     };

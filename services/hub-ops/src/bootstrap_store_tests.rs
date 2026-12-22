@@ -101,6 +101,8 @@ async fn fake_dispatch(state: Arc<Dispatch>) -> String {
 #[derive(Default)]
 struct Broker {
     down: AtomicBool,
+    /// Keys the broker will never accept.
+    poison: Mutex<std::collections::HashSet<String>>,
     sent: Mutex<Vec<(String, Value)>>,
 }
 
@@ -108,6 +110,7 @@ struct Broker {
 impl ParcelEvents for Broker {
     async fn publish(&self, key: &str, body: &str) -> anyhow::Result<()> {
         anyhow::ensure!(!self.down.load(Ordering::SeqCst), "broker down");
+        anyhow::ensure!(!self.poison.lock().unwrap().contains(key), "refused");
         self.sent.lock().unwrap().push((key.to_owned(), serde_json::from_str(body)?));
         Ok(())
     }
@@ -173,7 +176,6 @@ async fn world_with(dispatch_url: Option<&str>) -> Option<World> {
         pod_url: String::new(),
         order_intake_url: String::new(),
         store_parcels: stores.clone(),
-        store_hold: stores.clone(),
         pool: pool.clone(),
     };
     let jwt = Arc::new(JwtService::new(SECRET, 3600, 86400));
@@ -272,8 +274,13 @@ impl World {
     }
 
     async fn job_event(&self, awb: &str, status: &str, version: i64, rider: Option<Uuid>) {
-        let event = PartnerJobChanged {
-            job_id: self.job_id(awb).await,
+        let event = self.job_changed(self.job_id(awb).await, awb, status, version, rider);
+        self.stores.apply_job_changed(&event).await.expect("job event");
+    }
+
+    fn job_changed(&self, job_id: Uuid, awb: &str, status: &str, version: i64, rider: Option<Uuid>) -> PartnerJobChanged {
+        PartnerJobChanged {
+            job_id,
             tenant_id: self.tenant,
             shipment_id: Uuid::new_v4(),
             awb: awb.into(),
@@ -289,8 +296,34 @@ impl World {
             reason: None,
             version,
             occurred_at: chrono::Utc::now(),
-        };
-        self.stores.apply_job_changed(&event).await.expect("job event");
+        }
+    }
+
+    async fn induction_of(&self, shipment: Uuid) -> Uuid {
+        sqlx::query_scalar("SELECT id FROM hub_ops.parcel_inductions WHERE shipment_id = $1")
+            .bind(shipment).fetch_one(&self.db.pool).await.expect("induction")
+    }
+
+    /// Hold the induction's row lock so requests queue up on it in a known order.
+    async fn lock_induction(&self, id: Uuid) -> sqlx::Transaction<'static, sqlx::Postgres> {
+        let mut tx = self.db.pool.begin().await.expect("tx");
+        sqlx::query("SELECT id FROM hub_ops.parcel_inductions WHERE id = $1 FOR UPDATE")
+            .bind(id).execute(&mut *tx).await.expect("lock");
+        tx
+    }
+
+    /// Wait until `n` backends of this database are waiting on a lock.
+    async fn blocked(&self, n: i64) {
+        for _ in 0..200 {
+            let waiting = self.count(
+                "SELECT count(*) FROM pg_stat_activity
+                  WHERE datname = current_database() AND wait_event_type = 'Lock'").await;
+            if waiting >= n {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        panic!("never saw {n} waiters");
     }
 
     /// Assigned, dispatched and received by the store.
@@ -671,7 +704,7 @@ async fn a_parcel_that_belongs_to_a_store_is_not_dispatched_from_the_hub_as_usua
     let (st, body) = w.post(Who::Hub, &format!("/v1/hubs/dispatch/{induction}"), json!({})).await;
     assert_eq!((st, code(&body)), (StatusCode::CONFLICT, "parcel_with_store"), "{body}");
 
-    let held = StoreHold::held_shipments(w.stores.as_ref(), w.tenant, &[shipment, Uuid::new_v4()]).await.expect("held");
+    let held = crate::store_parcels::StoreHold::held_shipments(w.stores.as_ref(), w.tenant, &[shipment, Uuid::new_v4()]).await.expect("held");
     assert_eq!(held.into_iter().collect::<Vec<_>>(), [shipment]);
 
     w.job_event("AWB1", "cancelled", 2, None).await;
@@ -702,5 +735,201 @@ async fn the_consumers_take_the_shared_envelope_and_are_safe_to_repeat() {
     }
     let err = consumers::job_changed(&w.stores, json!({})).await.expect_err("refused");
     assert!(Permanent::is(&err), "{err}");
+    w.db.drop_db().await;
+}
+
+// ── normal hub dispatch against a store assignment ───────────────────────────
+
+fn hub_dispatch(induction: Uuid) -> String {
+    format!("/v1/hubs/dispatch/{induction}")
+}
+
+#[tokio::test]
+async fn an_assignment_that_wins_the_race_stops_the_hub_dispatch() {
+    let Some(w) = world().await else { return };
+    let shipment = w.induct("AWB1").await;
+    let induction = w.induction_of(shipment).await;
+    let gate = w.lock_induction(induction).await;
+    let uri = hub_dispatch(induction);
+    let (assigned, dispatched, ()) = tokio::join!(
+        w.assign("AWB1", "a1"),
+        async {
+            w.blocked(1).await;
+            w.post(Who::Hub, &uri, json!({})).await
+        },
+        async {
+            w.blocked(2).await;
+            gate.commit().await.expect("release");
+        },
+    );
+    assert_eq!(assigned.0, StatusCode::CREATED, "{assigned:?}");
+    assert_eq!((dispatched.0, code(&dispatched.1)), (StatusCode::CONFLICT, "parcel_with_store"), "{dispatched:?}");
+    assert_eq!(w.count("SELECT count(*) FROM hub_ops.parcel_inductions WHERE status = 'inducted'").await, 1);
+    w.db.drop_db().await;
+}
+
+#[tokio::test]
+async fn a_hub_dispatch_that_wins_the_race_stops_the_assignment() {
+    let Some(w) = world().await else { return };
+    let shipment = w.induct("AWB1").await;
+    let induction = w.induction_of(shipment).await;
+    let gate = w.lock_induction(induction).await;
+    let uri = hub_dispatch(induction);
+    let (dispatched, assigned, ()) = tokio::join!(
+        w.post(Who::Hub, &uri, json!({})),
+        async {
+            w.blocked(1).await;
+            w.assign("AWB1", "a1").await
+        },
+        async {
+            w.blocked(2).await;
+            gate.commit().await.expect("release");
+        },
+    );
+    assert_eq!(dispatched.0, StatusCode::OK, "{dispatched:?}");
+    assert_eq!((assigned.0, code(&assigned.1)), (StatusCode::CONFLICT, "parcel_not_in_hub"), "{assigned:?}");
+    assert_eq!(w.count("SELECT count(*) FROM hub_ops.store_parcels").await, 0);
+    // Gone once is gone: it does not leave twice.
+    assert_eq!(w.post(Who::Hub, &uri, json!({})).await.0, StatusCode::CONFLICT);
+    w.db.drop_db().await;
+}
+
+// ── open cases ───────────────────────────────────────────────────────────────
+
+impl World {
+    async fn report(&self, awb: &str, kind: &str) {
+        let id: Uuid = sqlx::query_scalar("SELECT id FROM hub_ops.store_parcels WHERE awb = $1")
+            .bind(awb).fetch_one(&self.db.pool).await.expect("parcel");
+        let body = json!({"kind": kind, "client_ref": "case", "device_timestamp": "2026-12-22T01:02:03Z"});
+        let (st, b) = self.post(Who::Hub, &format!("/v1/store-parcels/{id}/report"), body).await;
+        assert_eq!(st, StatusCode::OK, "{b}");
+    }
+}
+
+#[tokio::test]
+async fn a_job_event_leaves_an_open_case_open_until_delivery() {
+    let Some(w) = world().await else { return };
+    for (awb, kind) in [("AWB1", "missing"), ("AWB2", "damaged")] {
+        w.received(awb).await;
+        w.report(awb, kind).await;
+        let rider = Uuid::new_v4();
+        w.job_event(awb, "assigned", 2, Some(rider)).await;
+        w.job_event(awb, "return_pending", 3, None).await;
+        w.job_event(awb, "cancelled", 4, None).await;
+        assert_eq!(w.status_of(awb).await, kind);
+    }
+    assert_eq!(w.count("SELECT count(*) FROM hub_ops.store_parcels WHERE job_status = 'cancelled' AND job_version = 4 AND rider_user_id IS NOT NULL").await, 2);
+    w.job_event("AWB1", "delivered", 5, None).await;
+    assert_eq!(w.status_of("AWB1").await, "delivered");
+    w.db.drop_db().await;
+}
+
+#[tokio::test]
+async fn the_hub_return_scan_closes_a_case_but_not_an_unreported_parcel_out_for_delivery() {
+    let Some(w) = world().await else { return };
+    for (awb, kind) in [("AWB1", "missing"), ("AWB2", "damaged")] {
+        w.received(awb).await;
+        let rider = Uuid::new_v4();
+        w.job_event(awb, "assigned", 2, Some(rider)).await;
+        w.release(awb, rider, "x").await;
+        w.job_event(awb, "out_for_delivery", 3, Some(rider)).await;
+        let (st, b) = w.scan(Who::Hub, "return", awb, "early").await;
+        assert_eq!((st, code(&b)), (StatusCode::CONFLICT, "parcel_with_rider"));
+        w.report(awb, kind).await;
+        let (st, b) = w.scan(Who::Hub, "return", awb, "back").await;
+        assert_eq!((st, b["status"].as_str()), (StatusCode::OK, Some("returned")), "{b}");
+    }
+    assert_eq!(w.count("SELECT count(*) FROM hub_ops.parcel_inductions WHERE status = 'inducted'").await, 2);
+    w.db.drop_db().await;
+}
+
+// ── a job event that beats the parcel ────────────────────────────────────────
+
+#[tokio::test]
+async fn a_cancel_that_arrives_before_the_parcel_is_written_refuses_the_assignment() {
+    let Some(w) = world().await else { return };
+    let shipment = w.induct("AWB1").await;
+    let job = Uuid::new_v4();
+    w.dispatch.jobs.lock().unwrap().insert(shipment.to_string(), job);
+    for (status, version) in [("cancelled", 2), ("reserved", 1)] {
+        let event = w.job_changed(job, "AWB1", status, version, None);
+        w.stores.apply_job_changed(&event).await.expect("kept");
+    }
+    let (st, b) = w.assign("AWB1", "a1").await;
+    assert_eq!((st, code(&b)), (StatusCode::CONFLICT, "job_cancelled"), "{b}");
+    assert_eq!(w.count("SELECT count(*) FROM hub_ops.store_parcels").await, 0);
+    // Dispatch gives the next attempt a new job.
+    w.dispatch.jobs.lock().unwrap().clear();
+    assert_eq!(w.assign("AWB1", "a2").await.0, StatusCode::CREATED);
+    w.db.drop_db().await;
+}
+
+#[tokio::test]
+async fn an_early_event_is_used_once_and_old_ones_are_purged() {
+    let Some(w) = world().await else { return };
+    let shipment = w.induct("AWB1").await;
+    let job = Uuid::new_v4();
+    w.dispatch.jobs.lock().unwrap().insert(shipment.to_string(), job);
+    let early = w.job_changed(job, "AWB1", "reserved", 1, None);
+    w.stores.apply_job_changed(&early).await.expect("kept");
+    assert_eq!(w.assign("AWB1", "a1").await.0, StatusCode::CREATED);
+    assert_eq!(w.count("SELECT job_version FROM hub_ops.store_parcels").await, 1);
+    assert_eq!(w.count("SELECT count(*) FROM hub_ops.store_job_inbox").await, 0);
+
+    for _ in 0..2 {
+        let orphan = w.job_changed(Uuid::new_v4(), "AWB9", "cancelled", 2, None);
+        w.stores.apply_job_changed(&orphan).await.expect("kept");
+    }
+    sqlx::query("UPDATE hub_ops.store_job_inbox SET updated_at = NOW() - INTERVAL '30 days'
+                  WHERE job_id = (SELECT job_id FROM hub_ops.store_job_inbox LIMIT 1)")
+        .execute(&w.db.pool).await.expect("age");
+    w.stores.purge_job_inbox().await.expect("purge");
+    assert_eq!(w.count("SELECT count(*) FROM hub_ops.store_job_inbox").await, 1);
+    w.db.drop_db().await;
+}
+
+#[tokio::test]
+async fn a_cancel_racing_the_insert_still_closes_the_parcel() {
+    let Some(w) = world().await else { return };
+    let shipment = w.induct("AWB1").await;
+    let induction = w.induction_of(shipment).await;
+    let job = Uuid::new_v4();
+    w.dispatch.jobs.lock().unwrap().insert(shipment.to_string(), job);
+    let gate = w.lock_induction(induction).await;
+    let event = w.job_changed(job, "AWB1", "cancelled", 2, None);
+    let (assigned, applied, ()) = tokio::join!(
+        w.assign("AWB1", "a1"),
+        async {
+            w.blocked(1).await;
+            w.stores.apply_job_changed(&event).await
+        },
+        async {
+            w.blocked(2).await;
+            gate.commit().await.expect("release");
+        },
+    );
+    assert_eq!(assigned.0, StatusCode::CREATED, "{assigned:?}");
+    applied.expect("applied");
+    assert_eq!(w.status_of("AWB1").await, "returned");
+    w.db.drop_db().await;
+}
+
+// ── the sweeper ──────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn one_unpublishable_parcel_does_not_block_the_others() {
+    let Some(w) = world().await else { return };
+    w.broker.down.store(true, Ordering::SeqCst);
+    let mut shipments = Vec::new();
+    for i in 0..4 {
+        let awb = format!("AWB{i}");
+        shipments.push(w.induct(&awb).await);
+        w.assign(&awb, "a").await;
+    }
+    w.broker.down.store(false, Ordering::SeqCst);
+    w.broker.poison.lock().unwrap().insert(shipments[0].to_string());
+    w.stores.publish_pending(std::time::Duration::ZERO).await.expect_err("the failure is reported");
+    assert_eq!(w.broker.sent.lock().unwrap().len(), 3);
+    assert_eq!(w.count("SELECT count(*) FROM hub_ops.store_parcel_outbox").await, 1);
     w.db.drop_db().await;
 }

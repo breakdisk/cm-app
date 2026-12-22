@@ -196,9 +196,8 @@ impl HubView {
     }
 }
 
-/// Which shipments the normal hub dispatch must leave alone.
+/// Which shipments last-mile routing must leave alone.
 #[async_trait::async_trait]
 pub trait StoreHold: Send + Sync {
     async fn held_shipments(&self, tenant_id: Uuid, shipment_ids: &[Uuid]) -> anyhow::Result<HashSet<Uuid>>;
-    async fn induction_is_held(&self, tenant_id: Uuid, induction_id: Uuid) -> anyhow::Result<bool>;
 }

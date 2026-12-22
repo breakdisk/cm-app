@@ -25,7 +25,7 @@ use logisticos_types::{
 
 use crate::{
     application::services::{
-        HubRepository, InductionRepository,
+        DispatchClaim, HubRepository, InductionRepository,
         pallet_service::{PalletRepository, ContainerRepository},
     },
     domain::entities::{
@@ -113,6 +113,52 @@ impl From<InductionRow> for ParcelInduction {
             dispatched_at:   r.dispatched_at,
         }
     }
+}
+
+/// Locks the induction, then looks for an open store parcel. Store assignment
+/// takes the same row lock before it writes, so whichever is second sees the
+/// first. The check must be its own statement, after the lock is held.
+pub async fn claim_dispatch(
+    pool: &PgPool,
+    id: &InductionId,
+    tenant_id: &TenantId,
+) -> anyhow::Result<DispatchClaim> {
+    let mut tx = pool.begin().await?;
+    let locked: Option<(Uuid, String)> = sqlx::query_as(
+        "SELECT shipment_id, status FROM hub_ops.parcel_inductions
+          WHERE id = $1 AND tenant_id = $2 FOR UPDATE",
+    )
+    .bind(id.inner())
+    .bind(tenant_id.inner())
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((shipment_id, status)) = locked else { return Ok(DispatchClaim::NotFound) };
+    let held: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM hub_ops.store_parcels
+          WHERE tenant_id = $1 AND shipment_id = $2 AND status NOT IN ('delivered','returned'))",
+    )
+    .bind(tenant_id.inner())
+    .bind(shipment_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if held {
+        return Ok(DispatchClaim::HeldByStore);
+    }
+    if !matches!(status.as_str(), "inducted" | "sorted") {
+        return Ok(DispatchClaim::NotWaiting);
+    }
+    let row: InductionRow = sqlx::query_as(
+        "UPDATE hub_ops.parcel_inductions SET status = 'dispatched', dispatched_at = NOW()
+          WHERE id = $1 AND tenant_id = $2 AND status IN ('inducted','sorted')
+          RETURNING id, hub_id, tenant_id, shipment_id, tracking_number, status, zone, bay,
+                    inducted_by, inducted_at, sorted_at, dispatched_at",
+    )
+    .bind(id.inner())
+    .bind(tenant_id.inner())
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(DispatchClaim::Dispatched(row.into()))
 }
 
 // ---------------------------------------------------------------------------
@@ -244,6 +290,10 @@ impl PgInductionRepository {
 
 #[async_trait]
 impl InductionRepository for PgInductionRepository {
+    async fn claim_dispatch(&self, id: &InductionId, tenant_id: &TenantId) -> anyhow::Result<DispatchClaim> {
+        claim_dispatch(&self.pool, id, tenant_id).await
+    }
+
     /// Look up a single parcel induction by primary key.
     async fn find_by_id(&self, id: &InductionId, tenant_id: &TenantId) -> anyhow::Result<Option<ParcelInduction>> {
         let row = sqlx::query_as::<_, InductionRow>(

@@ -10,6 +10,8 @@ use uuid::Uuid;
 
 /// Longest a request waits on the broker before leaving the rest to the sweeper.
 const INLINE_BUDGET: Duration = Duration::from_secs(2);
+/// Failures in a row that mean the broker, not one parcel's events.
+const GIVE_UP_AFTER: u32 = 3;
 
 #[async_trait::async_trait]
 pub trait ParcelEvents: Send + Sync {
@@ -100,9 +102,19 @@ pub(super) async fn sweep(pool: &PgPool, events: &dyn ParcelEvents, older_than: 
     .bind(older_than.as_secs_f64())
     .fetch_all(pool)
     .await?;
+    let (mut in_a_row, mut last_error) = (0, None);
     for (tenant, parcel) in waiting {
-        // The broker is the likely cause, so stop at the first failure.
-        flush(pool, events, tenant, parcel).await?;
+        match flush(pool, events, tenant, parcel).await {
+            Ok(()) => in_a_row = 0,
+            Err(e) => {
+                tracing::warn!(store_parcel_id = %parcel, error = %e, "store_parcel.changed not published");
+                last_error = Some(e);
+                in_a_row += 1;
+                if in_a_row >= GIVE_UP_AFTER {
+                    break;
+                }
+            }
+        }
     }
-    Ok(())
+    last_error.map_or(Ok(()), Err)
 }

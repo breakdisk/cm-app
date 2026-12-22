@@ -354,6 +354,8 @@ paths:
           $ref: "#/components/responses/Forbidden"
         "404":
           $ref: "#/components/responses/NotFound"
+        "409":
+          description: parcel_with_store, or the parcel has already left the hub
         "422":
           description: Parcel must be in sorted status before dispatch
           content:
@@ -424,7 +426,9 @@ paths:
           description: |
             `error.code` is one of dispatch's `store_not_active`, `store_at_capacity`, `no_rate`,
             `cod_not_supported`, `shipment_busy`, `shipment_not_eligible`; or `parcel_not_in_hub`,
-            `client_ref_reused`, or `parcel_<status>` when the shipment already has an open store parcel.
+            `client_ref_reused`, `job_cancelled` (the reserved job ended before the parcel was written),
+            or `parcel_<status>` when the shipment already has an open store parcel.
+            If the response is lost, repeat the same request with the same client_ref.
         "503":
           description: "`hold_parcel`: dispatch could not be reached. Nothing was written."
 
@@ -513,7 +517,7 @@ paths:
     post:
       operationId: returnStoreParcel
       tags: [Store Parcels]
-      summary: The hub takes a parcel back (return_pending to returned)
+      summary: The hub takes a parcel back (return_pending, missing or damaged, to returned)
       description: |
         Hub only (`shipments:update`).
       requestBody:

@@ -53,7 +53,8 @@ impl Scan {
             Self::Dispatch => matches!(from, Status::Assigned),
             Self::Receive => matches!(from, Status::InTransit | Status::Failed),
             Self::Release { .. } => matches!(from, Status::Received),
-            Self::Return => matches!(from, Status::ReturnPending),
+            // A reported case closes when the parcel is physically back.
+            Self::Return => matches!(from, Status::ReturnPending | Status::Missing | Status::Damaged),
         }
     }
 }
@@ -183,6 +184,22 @@ impl StoreParcels {
         }
 
         let mut tx = self.pool.begin().await?;
+        // Against a job event for this job arriving while we write the parcel.
+        lock_job(&mut tx, job.job_id).await?;
+        let early: Option<(String, i64, Option<Uuid>)> = sqlx::query_as(
+            "SELECT status, version, rider_user_id FROM hub_ops.store_job_inbox
+              WHERE tenant_id = $1 AND job_id = $2",
+        )
+        .bind(tenant)
+        .bind(job.job_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some((status, ..)) = &early {
+            if matches!(status.as_str(), "cancelled" | "return_pending" | "returned" | "delivered") {
+                return Err(StoreError::Refused("job_cancelled".to_owned()));
+            }
+        }
+        let (job_status, job_version, rider) = early.unwrap_or(("reserved".to_owned(), 0, None));
         // Holds off a normal hub dispatch of this induction until we commit.
         let still_waiting: Option<Uuid> = sqlx::query_scalar(
             "SELECT id FROM hub_ops.parcel_inductions
@@ -197,8 +214,9 @@ impl StoreParcels {
         }
         let inserted: Option<Parcel> = sqlx::query_as(concat!(
             "INSERT INTO hub_ops.store_parcels AS p
-                 (id, tenant_id, shipment_id, awb, hub_id, carrier_id, job_id, status)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, 'assigned')
+                 (id, tenant_id, shipment_id, awb, hub_id, carrier_id, job_id, status,
+                  job_status, job_version, rider_user_id)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, 'assigned', $8, $9, $10)
              ON CONFLICT DO NOTHING
              RETURNING ",
             parcel_columns!()
@@ -210,6 +228,9 @@ impl StoreParcels {
         .bind(req.hub_id)
         .bind(req.carrier_id)
         .bind(job.job_id)
+        .bind(job_status)
+        .bind(job_version)
+        .bind(rider)
         .fetch_optional(&mut *tx)
         .await?;
         let Some(parcel) = inserted else {
@@ -222,6 +243,11 @@ impl StoreParcels {
                 None => StoreError::Refused("shipment_busy".to_owned()),
             });
         };
+        sqlx::query("DELETE FROM hub_ops.store_job_inbox WHERE tenant_id = $1 AND job_id = $2")
+            .bind(tenant)
+            .bind(job.job_id)
+            .execute(&mut *tx)
+            .await?;
         record(&mut tx, tenant, &parcel, Change {
             action: "assign",
             from: None,
@@ -401,6 +427,7 @@ impl StoreParcels {
             return Ok(());
         }
         let mut tx = self.pool.begin().await?;
+        lock_job(&mut tx, job.job_id).await?;
         let found: Option<(Uuid, Status, i64)> = sqlx::query_as(
             "SELECT id, status, job_version FROM hub_ops.store_parcels
               WHERE tenant_id = $1 AND job_id = $2 FOR UPDATE",
@@ -409,7 +436,27 @@ impl StoreParcels {
         .bind(job.job_id)
         .fetch_optional(&mut *tx)
         .await?;
-        let Some((id, from, seen)) = found else { return Ok(()) };
+        let Some((id, from, seen)) = found else {
+            // Perhaps not written yet: keep the newest for the assignment.
+            sqlx::query(
+                "INSERT INTO hub_ops.store_job_inbox AS i
+                     (tenant_id, job_id, status, version, rider_user_id)
+                 VALUES ($1, $2, $3, $4, $5)
+                 ON CONFLICT (tenant_id, job_id) DO UPDATE
+                    SET status = EXCLUDED.status, version = EXCLUDED.version,
+                        rider_user_id = EXCLUDED.rider_user_id, updated_at = NOW()
+                  WHERE i.version < EXCLUDED.version",
+            )
+            .bind(tenant)
+            .bind(job.job_id)
+            .bind(status)
+            .bind(job.version)
+            .bind(job.rider_user_id)
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            return Ok(());
+        };
         if job.version <= seen {
             return Ok(());
         }
@@ -438,7 +485,12 @@ impl StoreParcels {
             "failed" if from == Status::WithRider => Some(Status::Failed),
             // Never left the hub, so there is nothing to bring back.
             "return_pending" | "cancelled" if from == Status::Assigned => Some(Status::Returned),
-            "return_pending" | "cancelled" if from != Status::ReturnPending => Some(Status::ReturnPending),
+            // An open case (missing, damaged) stays as it is.
+            "return_pending" | "cancelled"
+                if matches!(from, Status::InTransit | Status::Received | Status::WithRider | Status::Failed) =>
+            {
+                Some(Status::ReturnPending)
+            }
             _ => None,
         };
         if let Some(to) = to {
@@ -483,6 +535,19 @@ impl StoreParcels {
         .bind(&store.status)
         .bind(store.version)
         .bind(store.updated_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Drop early job events no assignment came for.
+    pub async fn purge_job_inbox(&self) -> anyhow::Result<()> {
+        sqlx::query(
+            "DELETE FROM hub_ops.store_job_inbox
+              WHERE (tenant_id, job_id) IN (
+                    SELECT tenant_id, job_id FROM hub_ops.store_job_inbox
+                     WHERE updated_at < NOW() - INTERVAL '7 days' LIMIT 1000)",
+        )
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -603,6 +668,15 @@ async fn recorded_on(
     .bind(client_ref)
     .fetch_optional(conn)
     .await?)
+}
+
+/// Serialises assignment and job events for one job, until commit.
+async fn lock_job(conn: &mut PgConnection, job_id: Uuid) -> Result<(), sqlx::Error> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))")
+        .bind(job_id)
+        .execute(conn)
+        .await?;
+    Ok(())
 }
 
 /// Conditional on the state the caller saw.
@@ -740,19 +814,5 @@ impl StoreHold for StoreParcels {
         .fetch_all(&self.pool)
         .await?;
         Ok(held.into_iter().collect())
-    }
-
-    async fn induction_is_held(&self, tenant_id: Uuid, induction_id: Uuid) -> anyhow::Result<bool> {
-        Ok(sqlx::query_scalar(
-            "SELECT EXISTS (
-                 SELECT 1 FROM hub_ops.parcel_inductions i
-                   JOIN hub_ops.store_parcels p
-                     ON p.tenant_id = i.tenant_id AND p.shipment_id = i.shipment_id
-                  WHERE i.tenant_id = $1 AND i.id = $2 AND p.status NOT IN ('delivered','returned'))",
-        )
-        .bind(tenant_id)
-        .bind(induction_id)
-        .fetch_one(&self.pool)
-        .await?)
     }
 }

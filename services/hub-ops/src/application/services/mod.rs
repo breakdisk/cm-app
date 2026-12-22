@@ -37,6 +37,18 @@ pub trait InductionRepository: Send + Sync {
     async fn find_by_shipment(&self, shipment_id: Uuid, tenant_id: &TenantId) -> anyhow::Result<Option<ParcelInduction>>;
     async fn list_active(&self, hub_id: &HubId, tenant_id: &TenantId) -> anyhow::Result<Vec<ParcelInduction>>;
     async fn save(&self, induction: &ParcelInduction) -> anyhow::Result<()>;
+    /// Move a waiting parcel out of the hub, unless a store holds its shipment,
+    /// as one atomic step.
+    async fn claim_dispatch(&self, id: &InductionId, tenant_id: &TenantId) -> anyhow::Result<DispatchClaim>;
+}
+
+#[derive(Debug)]
+pub enum DispatchClaim {
+    Dispatched(ParcelInduction),
+    HeldByStore,
+    /// Not `inducted` or `sorted` any more.
+    NotWaiting,
+    NotFound,
 }
 
 #[derive(Debug, Deserialize)]
@@ -193,13 +205,20 @@ impl HubService {
         Ok(induction)
     }
 
-    pub async fn dispatch_parcel(&self, tenant_id: &TenantId, induction_id: Uuid) -> AppResult<ParcelInduction> {
-        let mut induction = self.induction_repo
-            .find_by_id(&InductionId::from_uuid(induction_id), tenant_id)
+    /// `None` when a store holds the parcel: it leaves on the store scan instead.
+    pub async fn dispatch_parcel(
+        &self,
+        tenant_id: &TenantId,
+        induction_id: Uuid,
+    ) -> AppResult<Option<ParcelInduction>> {
+        let not_found = || AppError::NotFound { resource: "Induction", id: induction_id.to_string() };
+        let id = InductionId::from_uuid(induction_id);
+        let induction = self.induction_repo
+            .find_by_id(&id, tenant_id)
             .await
             .map_err(AppError::internal)?
             .filter(|i| i.tenant_id == *tenant_id)
-            .ok_or_else(|| AppError::NotFound { resource: "Induction", id: induction_id.to_string() })?;
+            .ok_or_else(not_found)?;
 
         let mut hub = self.hub_repo
             .find_by_id(&induction.hub_id, tenant_id)
@@ -208,13 +227,23 @@ impl HubService {
             .filter(|h| h.tenant_id == *tenant_id)
             .ok_or_else(|| AppError::NotFound { resource: "Hub", id: induction.hub_id.inner().to_string() })?;
 
-        induction.dispatch();
+        let induction = match self.induction_repo
+            .claim_dispatch(&id, tenant_id)
+            .await
+            .map_err(AppError::internal)?
+        {
+            DispatchClaim::Dispatched(i) => i,
+            DispatchClaim::HeldByStore => return Ok(None),
+            DispatchClaim::NotWaiting => {
+                return Err(AppError::Conflict("The parcel has already left the hub".to_owned()))
+            }
+            DispatchClaim::NotFound => return Err(not_found()),
+        };
         let previous_load = hub.current_load;
         hub.dispatch_parcel();
-        self.induction_repo.save(&induction).await.map_err(AppError::internal)?;
         self.hub_repo.save(&hub).await.map_err(AppError::internal)?;
         self.publish_load_changed(&hub, previous_load).await;
-        Ok(induction)
+        Ok(Some(induction))
     }
 
     pub async fn hub_manifest(
@@ -308,6 +337,12 @@ mod tenant_isolation_tests {
             *self.saves.lock().unwrap() += 1;
             self.items.lock().unwrap().push(i.clone());
             Ok(())
+        }
+        async fn claim_dispatch(&self, id: &InductionId, t: &TenantId) -> anyhow::Result<DispatchClaim> {
+            let Some(mut i) = self.find_by_id(id, t).await? else { return Ok(DispatchClaim::NotFound) };
+            i.dispatch();
+            self.save(&i).await?;
+            Ok(DispatchClaim::Dispatched(i))
         }
     }
 

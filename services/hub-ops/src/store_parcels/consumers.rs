@@ -69,6 +69,9 @@ pub fn spawn(brokers: &str, group_id: &str, stores: &Arc<StoreParcels>) -> anyho
             if let Err(e) = s.publish_pending(std::time::Duration::from_secs(5)).await {
                 tracing::warn!("unpublished store parcel events remain: {e:#}");
             }
+            if let Err(e) = s.purge_job_inbox().await {
+                tracing::warn!("store job inbox not purged: {e:#}");
+            }
         }
     });
     Ok(())

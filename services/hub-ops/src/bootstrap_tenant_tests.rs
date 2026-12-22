@@ -60,16 +60,10 @@ impl HubRepository for FakeHubs {
     async fn save(&self, _h: &Hub) -> anyhow::Result<()> { self.w.note("hub.save"); Ok(()) }
 }
 
-struct NoStores;
-#[async_trait::async_trait]
-impl StoreHold for NoStores {
-    async fn held_shipments(&self, _: Uuid, _: &[Uuid]) -> anyhow::Result<std::collections::HashSet<Uuid>> { Ok(Default::default()) }
-    async fn induction_is_held(&self, _: Uuid, _: Uuid) -> anyhow::Result<bool> { Ok(false) }
-}
-
 struct FakeInductions;
 #[async_trait::async_trait]
 impl InductionRepository for FakeInductions {
+    async fn claim_dispatch(&self, _: &crate::domain::entities::InductionId, _: &TenantId) -> anyhow::Result<DispatchClaim> { Ok(DispatchClaim::NotFound) }
     async fn find_by_id(&self, _: &crate::domain::entities::InductionId, _: &TenantId) -> anyhow::Result<Option<ParcelInduction>> { Ok(None) }
     async fn find_by_shipment(&self, _: Uuid, _: &TenantId) -> anyhow::Result<Option<ParcelInduction>> { Ok(None) }
     async fn list_active(&self, _: &crate::domain::entities::HubId, _: &TenantId) -> anyhow::Result<Vec<ParcelInduction>> { Ok(vec![]) }
@@ -282,7 +276,6 @@ fn world() -> World {
             crate::store_parcels::ReservationClient::new(String::new(), String::new()).expect("client"),
             Arc::new(KafkaProducer::new("127.0.0.1:1").expect("producer")),
         )),
-        store_hold: Arc::new(NoStores),
         pool: sqlx::postgres::PgPoolOptions::new()
             .connect_lazy("postgres://unused@127.0.0.1:1/unused")
             .expect("lazy pool"),
