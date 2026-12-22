@@ -1072,6 +1072,17 @@ impl Order {
         self
     }
 
+    /// Vendors the courier still has to collect from, once each.
+    pub fn outstanding_pickups(&self) -> Vec<Uuid> {
+        let mut vendors = Vec::new();
+        for leg in self.legs.iter().filter(|l| l.status.blocks_collection()) {
+            if !vendors.contains(&leg.vendor_id) {
+                vendors.push(leg.vendor_id);
+            }
+        }
+        vendors
+    }
+
     pub fn all_legs_collected(&mut self) -> Result<(), TransitionError> {
         // Was: a count of `Pending` legs. That was equivalent to "unresolved"
         // only while `Pending | PickedUp | Failed | Settled` were the only
@@ -1217,6 +1228,23 @@ mod tests {
 
     fn leg(subtotal: i64, bps: i32) -> VendorLeg {
         VendorLeg::settle(Uuid::new_v4(), Uuid::new_v4(), subtotal, bps)
+    }
+
+    #[test]
+    fn outstanding_pickups_are_the_vendors_still_owing_the_courier() {
+        use LegStatus::*;
+        let statuses = [Pending, Accepted, Preparing, Ready, PickedUp, Served, Rejected, Failed, Settled];
+        let mut legs: Vec<VendorLeg> = statuses.iter().map(|_| leg(1_000, 1_500)).collect();
+        for (l, s) in legs.iter_mut().zip(statuses) {
+            l.status = s;
+        }
+        // A second leg for a vendor already listed adds nothing.
+        let mut again = leg(1_000, 1_500);
+        again.vendor_id = legs[0].vendor_id;
+        legs.push(again);
+        let want: Vec<Uuid> = legs[..4].iter().map(|l| l.vendor_id).collect();
+
+        assert_eq!(order(legs, 4_900, 0, 4_000).outstanding_pickups(), want);
     }
 
     fn order(legs: Vec<VendorLeg>, fee: i64, tip: i64, trip: i64) -> Order {

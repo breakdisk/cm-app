@@ -96,6 +96,7 @@ impl FieldOpsDispatch {
         tip_cents: i64,
         cod_amount_cents: i64,
         offer_card: Option<serde_json::Value>,
+        pickup_refs: Vec<Uuid>,
     ) -> serde_json::Value {
         serde_json::json!({
             "product":      "omnideliv",
@@ -114,6 +115,8 @@ impl FieldOpsDispatch {
             // the courier without reading it; serialising `None` as JSON
             // null is what its `#[serde(default)]` expects.
             "offer_card":   offer_card,
+            // Vendor ids, opaque to field-ops.
+            "pickup_refs":  pickup_refs,
         })
     }
 
@@ -208,6 +211,7 @@ impl CourierDispatch for FieldOpsDispatch {
         tip_cents: i64,
         cod_amount_cents: i64,
         offer_card: Option<serde_json::Value>,
+        pickup_refs: Vec<Uuid>,
     ) -> anyhow::Result<Vec<Uuid>> {
         // Tenant is not sent in the body: field-ops reads it from the token, and
         // a caller-supplied tenant would let one tenant offer work to another's
@@ -222,6 +226,7 @@ impl CourierDispatch for FieldOpsDispatch {
             .bearer_auth(token)
             .json(&self.offer_body(
                 order_id, lat, lng, radius_km, trip_cents, tip_cents, cod_amount_cents, offer_card,
+                pickup_refs,
             ))
             .send()
             .await?;
@@ -337,7 +342,7 @@ mod tests {
     #[test]
     fn an_offer_carries_the_attempt_fee_computed_from_its_own_trip_pay() {
         let order = Uuid::new_v4();
-        let body = dispatch().offer_body(order, 14.5, 121.0, 5.0, 5_800, 1_000, 7_900, None);
+        let body = dispatch().offer_body(order, 14.5, 121.0, 5.0, 5_800, 1_000, 7_900, None, vec![]);
 
         assert_eq!(body["attempt_fee_cents"], 2_900);
         assert_eq!(body["trip_cents"], 5_800);
@@ -346,8 +351,17 @@ mod tests {
         assert!(body["offer_card"].is_null());
 
         let tight = dispatch().with_failed_attempt_fee_bps(2_500)
-            .offer_body(order, 14.5, 121.0, 5.0, 5_800, 0, 0, None);
+            .offer_body(order, 14.5, 121.0, 5.0, 5_800, 0, 0, None, vec![]);
         assert_eq!(tight["attempt_fee_cents"], 1_450);
+    }
+
+    #[test]
+    fn an_offer_names_the_pickups_still_to_collect() {
+        let refs = vec![Uuid::new_v4(), Uuid::new_v4()];
+        let body = dispatch().offer_body(
+            Uuid::new_v4(), 14.5, 121.0, 5.0, 5_800, 0, 0, None, refs.clone());
+
+        assert_eq!(body["pickup_refs"], serde_json::json!(refs));
     }
 
     /// The property that a static token cannot have: the tenant in the token

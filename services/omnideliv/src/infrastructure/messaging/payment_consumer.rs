@@ -217,7 +217,7 @@ async fn handle_authorized(
             .offer(
                 tenant_id, order.id, lat, lng, FIRST_OFFER_RADIUS_KM,
                 order.courier_trip_cents, order.tip_cents, order.cod_amount_cents(),
-                order.pending_offer_card.clone(),
+                order.pending_offer_card.clone(), order.outstanding_pickups(),
             )
             .await?;
 
@@ -484,6 +484,7 @@ mod tests {
     #[derive(Default)]
     struct Dispatch {
         calls: Mutex<Vec<i64>>, // cod_amount_cents per call
+        refs: Mutex<Vec<Vec<Uuid>>>,
         respond_empty: bool,
     }
     #[async_trait::async_trait]
@@ -491,8 +492,9 @@ mod tests {
         #[allow(clippy::too_many_arguments)]
         async fn offer(
             &self, _t: Uuid, _o: Uuid, _lat: f64, _lng: f64, _r: f64,
-            _trip: i64, _tip: i64, cod: i64, _card: Option<serde_json::Value>,
+            _trip: i64, _tip: i64, cod: i64, _card: Option<serde_json::Value>, refs: Vec<Uuid>
         ) -> anyhow::Result<Vec<Uuid>> {
+            self.refs.lock().unwrap().push(refs);
             self.calls.lock().unwrap().push(cod);
             if self.respond_empty { Ok(vec![]) } else { Ok(vec![Uuid::new_v4()]) }
         }
@@ -549,6 +551,7 @@ mod tests {
     async fn authorized_offers_the_courier_and_marks_the_order_awaiting_one() {
         let order = online_order();
         let order_id = order.id;
+        let vendor_id = order.legs[0].vendor_id;
         let orders: Arc<dyn OrderRepository> = Arc::new(Orders(Mutex::new(vec![order])));
         let telemetry: Arc<dyn TelemetryRepository> = Arc::new(Telemetry::default());
         let dispatch = Arc::new(Dispatch::default());
@@ -563,6 +566,7 @@ mod tests {
                &orders, &telemetry, &dispatch_trait, &vendor_events, &noop_events(), &no_payments()).await.unwrap();
 
         assert_eq!(dispatch.calls.lock().unwrap().len(), 1, "the courier must be offered exactly once");
+        assert_eq!(dispatch.refs.lock().unwrap().as_slice(), &[vec![vendor_id]]);
         let saved = orders.find_by_id(TENANT, order_id).await.unwrap().unwrap();
         assert_eq!(saved.payment_status, PaymentStatus::Authorized);
         assert_eq!(saved.payment_intent_id, Some(intent));

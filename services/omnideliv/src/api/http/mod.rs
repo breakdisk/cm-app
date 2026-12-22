@@ -3,6 +3,7 @@ pub mod baskets;
 pub mod catalog;
 pub mod courier_jobs;
 pub mod health;
+pub mod internal_orders;
 pub mod mesh;
 pub mod order_resolution;
 pub mod orders;
@@ -113,6 +114,7 @@ pub fn router(state: Arc<AppState>) -> Router {
                 .merge(venues::routes())
                 .merge(courier_jobs::routes())
                 .merge(admin_orders::routes())
+                .merge(internal_orders::routes())
                 .layer(auth_layer)
                 .with_state(state),
         )

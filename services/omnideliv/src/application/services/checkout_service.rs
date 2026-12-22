@@ -131,6 +131,9 @@ pub trait CourierDispatch: Send + Sync {
     /// it is disclosed to every courier in the fan-out -- so it must never carry
     /// the customer's identity or any street address. `None` is legal: the card
     /// is an affordance, not a precondition for dispatch.
+    ///
+    /// `pickup_refs` are the vendors still to be collected from. field-ops
+    /// stores them opaquely and compares them with what the courier reports.
     async fn offer(
         &self,
         tenant_id: Uuid,
@@ -142,6 +145,7 @@ pub trait CourierDispatch: Send + Sync {
         tip_cents: i64,
         cod_amount_cents: i64,
         offer_card: Option<serde_json::Value>,
+        pickup_refs: Vec<Uuid>,
     ) -> anyhow::Result<Vec<Uuid>>;
 
     /// Take back every still-open offer for this order: the job is gone (every
@@ -434,7 +438,7 @@ impl CheckoutService {
                     .offer(tenant_id, order.id, delivery_lat, delivery_lng, FIRST_OFFER_RADIUS_KM,
                            order.courier_trip_cents, order.tip_cents,
                            order.cod_amount_cents(),
-                           Some(card))
+                           Some(card), order.outstanding_pickups())
                     .await
                     .map_err(CheckoutError::Other)?;
 
@@ -721,6 +725,7 @@ mod place_tests {
     struct FakeDispatch {
         /// The `cod_amount_cents` passed on every `offer` call, in order.
         cod_offered: Mutex<Vec<i64>>,
+        refs_offered: Mutex<Vec<Vec<Uuid>>>,
         respond_empty: bool,
         /// The offer call errors — the ambiguous case: a timeout may follow a
         /// real task.
@@ -731,8 +736,9 @@ mod place_tests {
         #[allow(clippy::too_many_arguments)]
         async fn offer(
             &self, _t: Uuid, _o: Uuid, _lat: f64, _lng: f64, _r: f64,
-            _trip: i64, _tip: i64, cod_amount_cents: i64, _card: Option<serde_json::Value>,
+            _trip: i64, _tip: i64, cod_amount_cents: i64, _card: Option<serde_json::Value>, refs: Vec<Uuid>
         ) -> anyhow::Result<Vec<Uuid>> {
+            self.refs_offered.lock().unwrap().push(refs);
             self.cod_offered.lock().unwrap().push(cod_amount_cents);
             if self.fail {
                 anyhow::bail!("dispatch timed out");
@@ -811,6 +817,10 @@ mod place_tests {
         assert_eq!(
             dispatch.cod_offered.lock().unwrap().as_slice(), &[outcome.order.grand_total_cents],
             "the offer must declare the full grand total, unchanged",
+        );
+        assert_eq!(
+            dispatch.refs_offered.lock().unwrap().as_slice(), &[vec![outcome.order.legs[0].vendor_id]],
+            "the offer must name what is to be collected",
         );
         assert_eq!(
             outcome.order.status, OrderStatus::AwaitingCourier,
