@@ -6,7 +6,6 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::api::http::AppState;
-use crate::application::services::dispatch_service::RemitOutcome;
 use crate::domain::entities::{ExceptionReason, ExceptionResolution, ProductKey, ResolveOutcome};
 
 #[derive(Debug, Deserialize)]
@@ -205,7 +204,6 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/v1/field-ops/couriers/register", post(register))
         .route("/v1/field-ops/couriers/me/status", post(set_status))
         .route("/v1/field-ops/couriers/me/earnings", get(my_earnings))
-        .route("/v1/field-ops/couriers/me/remit", post(remit))
         .route("/v1/field-ops/admin/couriers", get(list_couriers))
         .route("/v1/field-ops/admin/couriers/:id/active", post(set_courier_active))
         .route("/v1/field-ops/admin/payouts/preview", get(preview_payout))
@@ -341,6 +339,7 @@ pub struct PayoutPreviewQuery {
 pub struct PayoutPreviewRow {
     pub courier_id:      Uuid,
     pub balance_cents:   i64,
+    /// Across every week, not only the one being paid.
     pub cash_held_cents: i64,
     /// `pay` | `holding_cash` | `nothing_owed` — computed by the same function
     /// the run uses, never re-derived in the client.
@@ -379,7 +378,7 @@ async fn preview_payout(
 
     let rows: Vec<PayoutPreviewRow> = previewed
         .into_iter()
-        .map(|(l, d)| {
+        .map(|(l, held, d)| {
             let (disposition, payable) = match d {
                 crate::application::services::PayoutDisposition::Pay(a) => ("pay", a),
                 crate::application::services::PayoutDisposition::HoldingCash(_) => ("holding_cash", 0),
@@ -388,7 +387,7 @@ async fn preview_payout(
             PayoutPreviewRow {
                 courier_id:      l.courier_id,
                 balance_cents:   l.balance_cents,
-                cash_held_cents: l.cash_held_cents(),
+                cash_held_cents: held,
                 disposition,
                 payable_cents:   payable,
             }
@@ -764,67 +763,6 @@ struct PayoutRunResponse {
     skipped_nothing_owed: usize,
     /// Ledger write failed. Unpaid, and the run must be repeated for them.
     failed_count: usize,
-}
-
-/// `POST /v1/field-ops/couriers/me/remit` — the courier hands cash back.
-///
-/// Closes the COD loop. Without it a courier's ledger only ever goes further
-/// into debt, and "what do we owe this courier" has no path back to a positive
-/// number. The courier is resolved from the token, so nobody can clear a debt
-/// that is not theirs.
-async fn remit(
-    State(st): State<Arc<AppState>>,
-    claims: AuthClaims,
-    Json(req): Json<RemitRequest>,
-) -> Result<Json<RemitResponse>, StatusCode> {
-    if req.amount_cents <= 0 {
-        return Err(StatusCode::BAD_REQUEST);
-    }
-
-    let outcome = st
-        .dispatch
-        .remit_cash(claims.tenant_id, claims.user_id, req.amount_cents, req.reference)
-        .await
-        .map_err(|e| {
-            tracing::error!(err = %e, "remittance failed");
-            StatusCode::INTERNAL_SERVER_ERROR
-        })?
-        .ok_or(StatusCode::NOT_FOUND)?;
-
-    match outcome {
-        RemitOutcome::Recorded { cash_still_held_cents } => {
-            Ok(Json(RemitResponse { cash_still_held_cents }))
-        }
-        // 409 rather than 400: the request is well-formed, it just disagrees
-        // with the ledger. Logged at warn because the honest cause is a double
-        // tap, and the dishonest one is someone trying to withdraw money that
-        // was never collected.
-        RemitOutcome::ExceedsCashHeld { cash_held_cents } => {
-            tracing::warn!(
-                courier_user = %claims.user_id,
-                attempted = req.amount_cents,
-                cash_held = cash_held_cents,
-                "remittance refused: more than the courier is holding",
-            );
-            Err(StatusCode::CONFLICT)
-        }
-    }
-}
-
-#[derive(Debug, Deserialize)]
-pub struct RemitRequest {
-    pub amount_cents: i64,
-    /// Deposit slip, reference number, or who took the cash. Free text on
-    /// purpose — the audit thread back to a physical handover.
-    #[serde(default)]
-    pub reference: Option<String>,
-}
-
-#[derive(Debug, Serialize)]
-struct RemitResponse {
-    /// Still outstanding after this handover, so a courier watches the debt go
-    /// down rather than having to ask again.
-    cash_still_held_cents: i64,
 }
 
 /// `GET /v1/field-ops/couriers/supply?lat=&lng=&radius_km=`
@@ -1320,6 +1258,8 @@ mod authorization_tests {
             if let Some(slot) = v.iter_mut().find(|x| x.id == l.id) { *slot = l.clone(); }
             Ok(())
         }
+        async fn cash_held_by_courier(&self, _: Uuid)
+            -> anyhow::Result<std::collections::HashMap<Uuid, i64>> { Ok(Default::default()) }
         async fn find_all_open(&self, tenant: Uuid, _: &str) -> anyhow::Result<Vec<CourierLedger>> {
             Ok(self.ledgers.lock().unwrap().iter().filter(|l| l.tenant_id == tenant).cloned().collect())
         }

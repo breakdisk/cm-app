@@ -197,20 +197,6 @@ impl PayBounds {
     }
 }
 
-/// What happened to a remittance.
-///
-/// A refusal is a normal outcome, not an error: a courier tapping "remit" twice
-/// on a flaky connection is the expected way to reach it. It is modelled
-/// explicitly so the caller cannot mistake a refusal for a recorded handover —
-/// the previous signature returned a bare `i64` and had no way to say "no".
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RemitOutcome {
-    /// Recorded. Carries the cash still outstanding afterwards.
-    Recorded { cash_still_held_cents: i64 },
-    /// Refused: more than this courier is holding. Carries what they do hold.
-    ExceedsCashHeld { cash_held_cents: i64 },
-}
-
 /// Who is asking where a courier is.
 ///
 /// A caller identity, not a permission check: the handler translates the JWT
@@ -398,8 +384,8 @@ impl DispatchService {
     /// 1. **Only a positive balance.** A negative one means the courier owes
     ///    us, and "paying" it would be a second transfer in the wrong
     ///    direction.
-    /// 2. **Never while cash is outstanding.** A courier can be in credit
-    ///    overall and still be holding our cash — earn 5000, collect 3000,
+    /// 2. **Never while cash is outstanding, from any week.** A courier can be
+    ///    in credit overall and still be holding our cash — earn 5000, collect 3000,
     ///    balance 2000. Paying that 2000 before the 3000 comes back means the
     ///    platform is down 3000 with nothing to reconcile against, and the
     ///    courier has been handed money they were already holding.
@@ -415,10 +401,14 @@ impl DispatchService {
     ) -> anyhow::Result<PayoutRun> {
         let mut run = PayoutRun { period: period.to_string(), batch: batch.to_string(), ..Default::default() };
 
-        for mut ledger in self.ledgers.find_all_open(tenant_id, period).await? {
+        let ledgers = self.ledgers.find_all_open(tenant_id, period).await?;
+        let held = self.ledgers.cash_held_by_courier(tenant_id).await?;
+
+        for mut ledger in ledgers {
             // The same call the ops preview makes. Two copies of this rule is
             // how a screen ends up promising a payout the run then refuses.
-            let amount = match payout_disposition(ledger.balance_cents, ledger.cash_held_cents()) {
+            let cash = held.get(&ledger.courier_id).copied().unwrap_or(0);
+            let amount = match payout_disposition(ledger.balance_cents, cash) {
                 PayoutDisposition::HoldingCash(held) => {
                     run.skipped_holding_cash.push((ledger.courier_id, held));
                     continue;
@@ -433,10 +423,17 @@ impl DispatchService {
 
             // A failed save must not be reported as paid. Continue rather than
             // abort so one bad row does not stop everyone else being paid.
-            if let Err(e) = self.ledgers.save(&ledger).await {
-                tracing::error!(err = %e, courier_id = %ledger.courier_id, "payout write failed");
-                run.failed.push(ledger.courier_id);
-                continue;
+            match self.ledgers.save_payout(&ledger).await {
+                Ok(None) => {}
+                Ok(Some(cash)) => {
+                    run.skipped_holding_cash.push((ledger.courier_id, cash));
+                    continue;
+                }
+                Err(e) => {
+                    tracing::error!(err = %e, courier_id = %ledger.courier_id, "payout write failed");
+                    run.failed.push(ledger.courier_id);
+                    continue;
+                }
             }
 
             run.paid_cents += amount;
@@ -444,57 +441,6 @@ impl DispatchService {
         }
 
         Ok(run)
-    }
-
-    /// Record a cash handover, returning what is still outstanding.
-    ///
-    /// `None` when the user is not a courier. Remitting more than is held is
-    /// allowed and lands the courier in credit — that is a real situation
-    /// (an over-payment, or cash handed over before a delivery settles), and
-    /// refusing it would leave the ledger unable to describe what happened.
-    /// Record a courier handing collected cash back to the platform.
-    ///
-    /// `Ok(None)` means the token does not belong to a courier. The outcome
-    /// distinguishes a recorded remittance from one refused for exceeding the
-    /// cash actually held — see [`RemitOutcome`].
-    pub async fn remit_cash(
-        &self,
-        tenant_id: Uuid,
-        user_id: Uuid,
-        amount_cents: i64,
-        reference: Option<String>,
-    ) -> anyhow::Result<Option<RemitOutcome>> {
-        let Some(courier) = self.couriers.find_by_user(tenant_id, user_id).await? else {
-            return Ok(None);
-        };
-        let period = current_period();
-        let mut ledger = match self.ledgers.find_open(tenant_id, courier.id, &period).await? {
-            Some(l) => l,
-            None => CourierLedger::open(tenant_id, courier.id, period),
-        };
-
-        // A courier can only hand back cash they are actually holding.
-        //
-        // Without this check the endpoint mints balance out of nothing:
-        // remitting money that was never collected credits the ledger, the
-        // balance goes positive, and the next payout run pays it out. It is a
-        // self-serve withdrawal, and the only thing standing between it and
-        // real money is that nobody had tried.
-        //
-        // Not hypothetical — found by probing the running service. A 100-cent
-        // remittance against a fully-settled ledger was accepted and credited,
-        // and a test script had already walked 38900 out of the dev tenant this
-        // way by remitting twice against a single collection.
-        let held = ledger.cash_held_cents();
-        if amount_cents > held {
-            return Ok(Some(RemitOutcome::ExceedsCashHeld { cash_held_cents: held }));
-        }
-
-        ledger.record_cod_remitted(amount_cents, reference);
-        self.ledgers.save(&ledger).await?;
-        Ok(Some(RemitOutcome::Recorded {
-            cash_still_held_cents: ledger.cash_held_cents(),
-        }))
     }
 
     /// This courier's ledger for the current period.
@@ -563,22 +509,22 @@ impl DispatchService {
 
     /// What a payout run *would* do, without doing it.
     ///
-    /// Same source and same rule as `run_payout` — `find_all_open` and
-    /// `payout_disposition` — so the preview cannot promise a payout the run
+    /// Same source and same rule as `run_payout` — `find_all_open`,
+    /// `cash_held_by_courier` and `payout_disposition` — so the preview cannot promise a payout the run
     /// then refuses. Ops was previously firing a money batch blind.
     pub async fn preview_payout(
         &self,
         tenant_id: Uuid,
         period: &str,
-    ) -> anyhow::Result<Vec<(CourierLedger, PayoutDisposition)>> {
-        Ok(self
-            .ledgers
-            .find_all_open(tenant_id, period)
-            .await?
+    ) -> anyhow::Result<Vec<(CourierLedger, i64, PayoutDisposition)>> {
+        let ledgers = self.ledgers.find_all_open(tenant_id, period).await?;
+        let held = self.ledgers.cash_held_by_courier(tenant_id).await?;
+        Ok(ledgers
             .into_iter()
             .map(|l| {
-                let d = payout_disposition(l.balance_cents, l.cash_held_cents());
-                (l, d)
+                let cash = held.get(&l.courier_id).copied().unwrap_or(0);
+                let d = payout_disposition(l.balance_cents, cash);
+                (l, cash, d)
             })
             .collect())
     }
@@ -1362,6 +1308,8 @@ mod claim_authorization {
         async fn find_open(&self, _: Uuid, _: Uuid, _: &str)
             -> anyhow::Result<Option<CourierLedger>> { Ok(None) }
         async fn save(&self, _: &CourierLedger) -> anyhow::Result<()> { Ok(()) }
+        async fn cash_held_by_courier(&self, _: Uuid)
+            -> anyhow::Result<std::collections::HashMap<Uuid, i64>> { Ok(Default::default()) }
         async fn find_all_open(&self, _: Uuid, _: &str) -> anyhow::Result<Vec<CourierLedger>> { Ok(vec![]) }
         async fn entry_exists_for_job(&self, _: Uuid, _: Uuid, _: Uuid) -> anyhow::Result<bool> { Ok(false) }
         async fn entry_exists_for_job_kind(&self, _: Uuid, _: Uuid, _: crate::domain::entities::CourierEntryKind, _: Uuid)
@@ -1502,8 +1450,19 @@ mod payout_rules {
             if let Some(slot) = v.iter_mut().find(|x| x.id == l.id) { *slot = l.clone(); }
             Ok(())
         }
-        async fn find_all_open(&self, tenant: Uuid, _: &str) -> anyhow::Result<Vec<CourierLedger>> {
-            Ok(self.0.lock().unwrap().iter().filter(|l| l.tenant_id == tenant).cloned().collect())
+        async fn cash_held_by_courier(&self, tenant: Uuid)
+            -> anyhow::Result<std::collections::HashMap<Uuid, i64>> {
+            let mut held = std::collections::HashMap::new();
+            for l in self.0.lock().unwrap().iter().filter(|l| l.tenant_id == tenant) {
+                if l.cash_held_cents() > 0 {
+                    *held.entry(l.courier_id).or_insert(0) += l.cash_held_cents();
+                }
+            }
+            Ok(held)
+        }
+        async fn find_all_open(&self, tenant: Uuid, period: &str) -> anyhow::Result<Vec<CourierLedger>> {
+            Ok(self.0.lock().unwrap().iter()
+                .filter(|l| l.tenant_id == tenant && l.period == period).cloned().collect())
         }
         async fn entry_exists_for_job(&self, _: Uuid, _: Uuid, _: Uuid) -> anyhow::Result<bool> { Ok(false) }
         async fn entry_exists_for_job_kind(&self, _: Uuid, _: Uuid, _: crate::domain::entities::CourierEntryKind, _: Uuid)
@@ -1606,6 +1565,30 @@ mod payout_rules {
         assert!(run.paid.is_empty(), "must not pay while our cash is out");
         assert_eq!(run.skipped_holding_cash, vec![(ledgers.0.lock().unwrap()[0].courier_id, 3_000)]);
         assert_eq!(ledgers.0.lock().unwrap()[0].balance_cents, 2_000, "untouched");
+    }
+
+    /// Ledgers are per week; cash held is not.
+    #[tokio::test]
+    async fn cash_held_from_an_earlier_week_holds_this_weeks_payout() {
+        let paying = ledger_owed(5_000);
+        let courier = paying.courier_id;
+        let mut earlier = CourierLedger::open(TENANT, courier, "2026-W01".into());
+        earlier.record_cod_collected(700, Uuid::new_v4());
+        let ledgers = Arc::new(Ledgers(Mutex::new(vec![earlier, paying])));
+        let s = svc(ledgers.clone());
+
+        let preview = s.preview_payout(TENANT, PERIOD).await.unwrap();
+        assert_eq!(preview.len(), 1);
+        assert_eq!(preview[0].2, PayoutDisposition::HoldingCash(700));
+        assert_eq!(preview[0].1, 700);
+
+        let run = s.run_payout(TENANT, PERIOD, "b1").await.unwrap();
+        assert!(run.paid.is_empty());
+        assert_eq!(run.skipped_holding_cash, vec![(courier, 700)]);
+
+        ledgers.0.lock().unwrap()[0].record_cod_remitted(700, None);
+        let after = s.run_payout(TENANT, PERIOD, "b2").await.unwrap();
+        assert_eq!(after.paid, vec![(courier, 5_000)], "only the chosen week's balance");
     }
 
     /// A negative balance means the courier owes us. "Paying" it would be a
@@ -1835,6 +1818,8 @@ mod position_lookup {
         async fn find_open(&self, _: Uuid, _: Uuid, _: &str)
             -> anyhow::Result<Option<CourierLedger>> { Ok(None) }
         async fn save(&self, _: &CourierLedger) -> anyhow::Result<()> { Ok(()) }
+        async fn cash_held_by_courier(&self, _: Uuid)
+            -> anyhow::Result<std::collections::HashMap<Uuid, i64>> { Ok(Default::default()) }
         async fn find_all_open(&self, _: Uuid, _: &str) -> anyhow::Result<Vec<CourierLedger>> { Ok(vec![]) }
         async fn entry_exists_for_job(&self, _: Uuid, _: Uuid, _: Uuid) -> anyhow::Result<bool> { Ok(false) }
         async fn entry_exists_for_job_kind(&self, _: Uuid, _: Uuid, _: crate::domain::entities::CourierEntryKind, _: Uuid)
@@ -2044,6 +2029,8 @@ mod milestone_authorization {
             self.saved.lock().unwrap().push(ledger.clone());
             Ok(())
         }
+        async fn cash_held_by_courier(&self, _: Uuid)
+            -> anyhow::Result<std::collections::HashMap<Uuid, i64>> { Ok(Default::default()) }
         async fn find_all_open(&self, _: Uuid, _: &str) -> anyhow::Result<Vec<CourierLedger>> { Ok(vec![]) }
         async fn entry_exists_for_job(&self, _: Uuid, _: Uuid, _: Uuid) -> anyhow::Result<bool> {
             Ok(false)
@@ -2744,6 +2731,8 @@ mod credit_idempotency {
             }
             Ok(())
         }
+        async fn cash_held_by_courier(&self, _: Uuid)
+            -> anyhow::Result<std::collections::HashMap<Uuid, i64>> { Ok(Default::default()) }
         async fn find_all_open(&self, _: Uuid, _: &str) -> anyhow::Result<Vec<CourierLedger>> { Ok(vec![]) }
         async fn entry_exists_for_job(&self, tenant_id: Uuid, courier_id: Uuid, external_ref: Uuid)
             -> anyhow::Result<bool> {
@@ -2928,6 +2917,8 @@ mod registration_compliance {
         async fn find_open(&self, _: Uuid, _: Uuid, _: &str)
             -> anyhow::Result<Option<CourierLedger>> { Ok(None) }
         async fn save(&self, _: &CourierLedger) -> anyhow::Result<()> { Ok(()) }
+        async fn cash_held_by_courier(&self, _: Uuid)
+            -> anyhow::Result<std::collections::HashMap<Uuid, i64>> { Ok(Default::default()) }
         async fn find_all_open(&self, _: Uuid, _: &str) -> anyhow::Result<Vec<CourierLedger>> { Ok(vec![]) }
         async fn entry_exists_for_job(&self, _: Uuid, _: Uuid, _: Uuid) -> anyhow::Result<bool> {
             Ok(false)
@@ -3146,6 +3137,8 @@ mod availability {
         async fn find_open(&self, _: Uuid, _: Uuid, _: &str)
             -> anyhow::Result<Option<CourierLedger>> { Ok(None) }
         async fn save(&self, _: &CourierLedger) -> anyhow::Result<()> { Ok(()) }
+        async fn cash_held_by_courier(&self, _: Uuid)
+            -> anyhow::Result<std::collections::HashMap<Uuid, i64>> { Ok(Default::default()) }
         async fn find_all_open(&self, _: Uuid, _: &str) -> anyhow::Result<Vec<CourierLedger>> { Ok(vec![]) }
         async fn entry_exists_for_job(&self, _: Uuid, _: Uuid, _: Uuid) -> anyhow::Result<bool> { Ok(false) }
         async fn entry_exists_for_job_kind(&self, _: Uuid, _: Uuid, _: crate::domain::entities::CourierEntryKind, _: Uuid)
@@ -3531,6 +3524,8 @@ mod losing_offers {
         async fn find_open(&self, _: Uuid, _: Uuid, _: &str)
             -> anyhow::Result<Option<CourierLedger>> { Ok(None) }
         async fn save(&self, _: &CourierLedger) -> anyhow::Result<()> { Ok(()) }
+        async fn cash_held_by_courier(&self, _: Uuid)
+            -> anyhow::Result<std::collections::HashMap<Uuid, i64>> { Ok(Default::default()) }
         async fn find_all_open(&self, _: Uuid, _: &str) -> anyhow::Result<Vec<CourierLedger>> { Ok(vec![]) }
         async fn entry_exists_for_job(&self, _: Uuid, _: Uuid, _: Uuid) -> anyhow::Result<bool> { Ok(false) }
         async fn entry_exists_for_job_kind(&self, _: Uuid, _: Uuid, _: crate::domain::entities::CourierEntryKind, _: Uuid)
@@ -3812,6 +3807,8 @@ mod courier_admin {
         async fn find_open(&self, _: Uuid, _: Uuid, _: &str)
             -> anyhow::Result<Option<CourierLedger>> { Ok(None) }
         async fn save(&self, _: &CourierLedger) -> anyhow::Result<()> { Ok(()) }
+        async fn cash_held_by_courier(&self, _: Uuid)
+            -> anyhow::Result<std::collections::HashMap<Uuid, i64>> { Ok(Default::default()) }
         async fn find_all_open(&self, _: Uuid, _: &str) -> anyhow::Result<Vec<CourierLedger>> { Ok(vec![]) }
         async fn entry_exists_for_job(&self, _: Uuid, _: Uuid, _: Uuid) -> anyhow::Result<bool> { Ok(false) }
         async fn entry_exists_for_job_kind(&self, _: Uuid, _: Uuid, _: crate::domain::entities::CourierEntryKind, _: Uuid)

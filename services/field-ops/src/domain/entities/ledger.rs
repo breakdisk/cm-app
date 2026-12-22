@@ -253,10 +253,10 @@ mod cod_accounting {
     /// *should* have been accepted — so nothing here stops a courier remitting
     /// cash they never collected and being paid the difference.
     ///
-    /// That policy lives one layer up, in `DispatchService::remit_cash`, which
-    /// refuses any self-serve remittance above `cash_held_cents`. It is not
-    /// enforced here on purpose: an ops correction still needs to be able to
-    /// write one.
+    /// That policy lives in `PgCashHandinRepository`: nothing a courier says
+    /// reaches the ledger until ops confirms it, and never above the cash held.
+    /// It is not enforced here on purpose: an ops correction still needs to be
+    /// able to write one.
     #[test]
     fn over_remitting_reports_no_cash_held_rather_than_a_negative() {
         let mut l = ledger();
