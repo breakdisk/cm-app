@@ -143,6 +143,27 @@ These left their own loops for the shared consumer, all with retries on. Group i
 
 `scripts/create-kafka-topics.sh` must be run again before these images (rollout step 1).
 
+### Dispatch (2026-12-22)
+
+All of dispatch's consumers now use the shared one, with retries on. Group ids and topics did not change. `scripts/create-kafka-topics.sh` must be run again before the image.
+
+| Consumer | What makes a repeat safe |
+|---|---|
+| `shipment.created` | The row and home requirement insert once. Only a row never offered, assigned, dropped, rescheduled or booked is broadcast or dispatched |
+| `hub.shipment.dispatch_requested` | An answered event is recorded (`dispatch.handled_hub_dispatches`), so it books one carrier. A shipment somebody holds is left alone. A half-made assignment is dead-lettered, not made again |
+| `shipment.cancelled` | Every statement is guarded by the state it changes |
+| `job.dropped` | Only a new drop row moves anything, and never a dispatch made after the drop |
+| task outcomes | One statement that closes only what is still open |
+| `driver.available` | Only reading the queue fails the event; only a pending row is dispatched |
+| `identity.user.created` | Insert that leaves an existing row alone |
+| `compliance` | Atomic write that refuses a verdict no newer than the last applied (remembered 30 days) |
+
+Limits:
+
+- A booked hub carrier request is recorded after it is published. If that write fails, only the log says so, and a replay would book again. carrier does not deduplicate these requests itself.
+- A hub request for a shipment already dispatched now books nothing. Before, Auto routing booked a carrier for it.
+- `driver.available` and `compliance` read from the latest offset before. A partition with no committed offset is now read from the earliest.
+
 ## Alternatives considered
 
 | Alternative | Why not |
@@ -158,6 +179,6 @@ These left their own loops for the shared consumer, all with retries on. Group i
 
 ## Not covered
 
-- **The ~25 other hand-written `StreamConsumer` loops** (analytics, cdp, engagement, dispatch, driver-ops, delivery-experience, carrier, compliance, field-ops, marketing, webhooks, ai-layer, business-logic, promotions, parts of payments and order-intake) log the error and commit anyway. They lose the event just as surely. `order-intake` `partner_link` and dispatch `task_outcome` and `job_dropped` retry in place. The ones that carry money were moved first (see above); dispatch's are next.
+- **The other hand-written `StreamConsumer` loops** (analytics, cdp, engagement, driver-ops, delivery-experience, carrier, compliance, field-ops, marketing, webhooks, ai-layer, business-logic, promotions, parts of payments and order-intake) log the error and commit anyway. They lose the event just as surely. `order-intake` `partner_link` retries in place. The ones that carry money were moved first, then dispatch's (see above).
 - **Panics.** A handler that panics still kills its consumer task until the process restarts.
 - **Replay tooling and a dead-letter metric**, as above.
