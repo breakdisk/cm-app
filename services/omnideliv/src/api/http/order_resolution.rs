@@ -8,7 +8,7 @@
 //! |-------------------------------|-----------------------------------------------|
 //! | `Pending` (nothing paid, COD) | cancelled                                      |
 //! | `Authorized` (hold only)      | hold voided, then cancelled                    |
-//! | `Captured`, courier-held       | `409`: resolve via field-ops (resolution=failed) |
+//! | `Captured`, courier-held       | `409`: report and resolve via field-ops        |
 //! | already `Cancelled`           | `200`, and a still-owed refund is re-requested |
 //! | `Delivered` or `Failed`       | `409`                                          |
 //!
@@ -106,7 +106,9 @@ impl Resolver<'_> {
         if matches!(order.status, OrderStatus::Collecting | OrderStatus::Delivering) {
             return Err(CancelError::Conflict(
                 "a courier holds this order; resolve it through \
-                 POST /v1/field-ops/admin/exceptions/:id/resolve with resolution=failed".into(),
+                 POST /v1/field-ops/admin/exceptions/:id/resolve with resolution=failed. \
+                 If the courier has not reported a problem, first raise one with \
+                 POST /v1/field-ops/admin/jobs/:external_ref/report".into(),
             ));
         }
 
@@ -422,7 +424,11 @@ mod tests {
 
             let err = rig.cancel(id).await.unwrap_err();
 
-            assert!(matches!(err, CancelError::Conflict(_)), "{status:?}");
+            // The portal matches on "courier holds"; ops needs both routes.
+            let CancelError::Conflict(m) = err else { panic!("{status:?}: {err:?}") };
+            assert!(m.contains("courier holds"), "{m}");
+            assert!(m.contains("/v1/field-ops/admin/jobs/:external_ref/report"), "{m}");
+            assert!(m.contains("resolution=failed"), "{m}");
             assert_eq!(rig.order(id).status, status);
             assert_eq!(rig.order(id).payment_status, PaymentStatus::Captured);
             assert_eq!(*rig.payments.refunds.lock().unwrap() + *rig.payments.voids.lock().unwrap(), 0);

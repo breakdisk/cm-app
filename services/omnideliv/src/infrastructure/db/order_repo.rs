@@ -487,6 +487,60 @@ impl OrderRepository for PgOrderRepository {
         }).collect())
     }
 
+    async fn list_held(&self, tenant_id: Uuid, min_minutes: i64)
+        -> anyhow::Result<Vec<crate::domain::repositories::HeldOrder>>
+    {
+        // The claim time is on the timeline, not the order. MIN, because a
+        // redelivered claim appends another row. Without one the age falls back
+        // to `placed_at`, so the order is still listed.
+        let rows = sqlx::query(
+            r#"
+            SELECT o.id AS id, o.placed_at AS placed_at, o.status AS status,
+                   o.payment_method AS payment_method, o.payment_status AS payment_status,
+                   o.grand_total_cents AS grand_total_cents,
+                   o.delivery_lat AS delivery_lat, o.delivery_lng AS delivery_lng,
+                   o.exception_open_at IS NOT NULL AS exception_open,
+                   claim.at AS claimed_at,
+                   COUNT(l.id) AS stops_total,
+                   COALESCE(STRING_AGG(DISTINCT v.name, ', '), '') AS vendor_names
+              FROM omnideliv.orders o
+              LEFT JOIN LATERAL (
+                   SELECT MIN(t.server_timestamp) AS at
+                     FROM omnideliv.order_telemetry_logs t
+                    WHERE t.order_id = o.id AND t.tenant_id = o.tenant_id
+                      AND t.event_type = 'courier.claimed'
+              ) claim ON TRUE
+              LEFT JOIN omnideliv.order_vendor_legs l ON l.order_id = o.id
+              LEFT JOIN omnideliv.vendors          v ON v.id       = l.vendor_id
+             WHERE o.tenant_id = $1
+               AND o.fulfilment = 'delivery'
+               AND o.status IN ('collecting', 'delivering')
+               AND COALESCE(claim.at, o.placed_at) <= NOW() - make_interval(mins => $2)
+             GROUP BY o.id, claim.at
+             ORDER BY COALESCE(claim.at, o.placed_at) ASC
+             LIMIT 200
+            "#,
+        )
+        .bind(tenant_id)
+        .bind(i32::try_from(min_minutes)?)
+        .fetch_all(&self.pool).await?;
+
+        Ok(rows.iter().map(|r| crate::domain::repositories::HeldOrder {
+            id:                r.get("id"),
+            placed_at:         r.get("placed_at"),
+            status:            r.get("status"),
+            payment_method:    r.get("payment_method"),
+            payment_status:    r.get("payment_status"),
+            grand_total_cents: r.get("grand_total_cents"),
+            delivery_lat:      r.get("delivery_lat"),
+            delivery_lng:      r.get("delivery_lng"),
+            stops_total:       r.get("stops_total"),
+            vendor_names:      r.get("vendor_names"),
+            exception_open:    r.get("exception_open"),
+            claimed_at:        r.get("claimed_at"),
+        }).collect())
+    }
+
     async fn find_by_id(&self, tenant_id: Uuid, id: Uuid) -> anyhow::Result<Option<Order>> {
         let Some(r) = sqlx::query("SELECT * FROM omnideliv.orders WHERE tenant_id = $1 AND id = $2")
             .bind(tenant_id).bind(id)
