@@ -183,10 +183,11 @@ impl CourierMilestoneHandler {
             tracing::warn!(%order_id, "courier exception for an unknown order");
             return Ok(());
         };
-        if order.exception_open_at.is_some() || order.is_closed() {
+        let replay = order.exception_open_at.is_some() && order.exception_open_id == Some(exception_id);
+        if replay || order.is_closed() {
             return Ok(());
         }
-        order.exception_raised();
+        order.exception_raised(exception_id);
         self.orders.save(&order).await?;
         self.append(tenant_id, order_id, event_type::EXCEPTION_RAISED, device_timestamp, Some(courier_id),
                     serde_json::json!({ "exception_id": exception_id, "reason": reason })).await;
@@ -216,10 +217,9 @@ impl CourierMilestoneHandler {
         match resolution {
             // The courier keeps the job. Money untouched.
             "retry" => {
-                if order.exception_open_at.is_none() {
+                if !order.exception_retry(exception_id) {
                     return Ok(());
                 }
-                order.exception_retry();
                 self.orders.save(&order).await?;
                 self.append(tenant_id, order_id, event_type::EXCEPTION_RETRY, None, Some(courier_id),
                             serde_json::json!({ "exception_id": exception_id })).await;
@@ -1315,6 +1315,62 @@ mod capture_on_acceptance {
         // A replay finds nothing to clear.
         rig.handler.handle(rig.resolved("retry")).await.unwrap();
         assert_eq!(rig.timeline.count("exception.retry"), 1);
+    }
+
+    fn with_exception(mut event: CourierEvent, id: u128) -> CourierEvent {
+        match &mut event {
+            CourierEvent::ExceptionRaised { exception_id, .. }
+            | CourierEvent::ExceptionResolved { exception_id, .. } => {
+                *exception_id = Uuid::from_u128(id);
+            }
+            other => panic!("not an exception event: {other:?}"),
+        }
+        event
+    }
+
+    /// Resolutions are re-sent by a sweep, so an old one can land after a
+    /// newer report.
+    #[tokio::test]
+    async fn a_late_retry_leaves_a_newer_exception_open() {
+        let rig = Rig::new(captured_order());
+        rig.handler.handle(rig.raised()).await.unwrap();
+        rig.handler.handle(rig.resolved("retry")).await.unwrap();
+        rig.handler.handle(with_exception(rig.raised(), 6)).await.unwrap();
+
+        rig.handler.handle(rig.resolved("retry")).await.unwrap();
+
+        assert!(rig.order().exception_open_at.is_some(), "the newer report is still open");
+        assert_eq!(rig.timeline.count("exception.retry"), 1);
+
+        rig.handler.handle(with_exception(rig.resolved("retry"), 6)).await.unwrap();
+        assert!(rig.order().exception_open_at.is_none());
+    }
+
+    /// The newer report can also arrive before the older resolution does.
+    #[tokio::test]
+    async fn a_report_raised_while_flagged_takes_over_the_flag() {
+        let rig = Rig::new(captured_order());
+        rig.handler.handle(rig.raised()).await.unwrap();
+        let first = rig.order().exception_open_at;
+
+        rig.handler.handle(with_exception(rig.raised(), 6)).await.unwrap();
+        rig.handler.handle(rig.resolved("retry")).await.unwrap();
+
+        assert_eq!(rig.order().exception_open_at, first, "waiting since the first report");
+        assert_eq!(rig.timeline.count("exception.raised"), 2);
+        assert_eq!(rig.timeline.count("exception.retry"), 0);
+    }
+
+    /// Flags raised before the id was kept still clear on any resolution.
+    #[tokio::test]
+    async fn a_flag_with_no_recorded_exception_id_still_clears_on_retry() {
+        let mut order = captured_order();
+        order.exception_open_at = Some(chrono::Utc::now());
+        let rig = Rig::new(order);
+
+        rig.handler.handle(rig.resolved("retry")).await.unwrap();
+
+        assert!(rig.order().exception_open_at.is_none());
     }
 
     /// The whole point: a failed delivery on a captured order asks payments for

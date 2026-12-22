@@ -2,7 +2,8 @@ use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
 use crate::domain::entities::{
-    AssignmentException, ExceptionReason, ExceptionResolution, ResolveOutcome, ResolvedException,
+    AssignmentException, ExceptionReason, ExceptionResolution, OpenException, ResolveOutcome,
+    ResolvedException,
 };
 
 #[async_trait::async_trait]
@@ -16,7 +17,7 @@ pub trait ExceptionRepository: Send + Sync {
         &self,
         tenant_id: Uuid,
         limit: i64,
-    ) -> anyhow::Result<Vec<AssignmentException>>;
+    ) -> anyhow::Result<Vec<OpenException>>;
 
     /// Rule on an exception: stamp the resolution and, for `Failed`, move the
     /// assignment to `failed`, **in one transaction**.
@@ -95,15 +96,21 @@ impl ExceptionRepository for PgExceptionRepository {
         &self,
         tenant_id: Uuid,
         limit: i64,
-    ) -> anyhow::Result<Vec<AssignmentException>> {
+    ) -> anyhow::Result<Vec<OpenException>> {
         let rows = sqlx::query(
-            "SELECT id, tenant_id, assignment_id, courier_id, reason, note,
-                    goods_disposition, capture_lat, capture_lng, client_ref,
-                    device_timestamp, server_timestamp,
-                    resolved_at, resolved_by, resolution
-               FROM field_ops.assignment_exceptions
-              WHERE tenant_id = $1 AND resolved_at IS NULL
-              ORDER BY server_timestamp ASC
+            "SELECT e.id, e.tenant_id, e.assignment_id, e.courier_id, e.reason, e.note,
+                    e.goods_disposition, e.capture_lat, e.capture_lng, e.client_ref,
+                    e.device_timestamp, e.server_timestamp,
+                    e.resolved_at, e.resolved_by, e.resolution,
+                    a.external_ref, a.product,
+                    TRIM(c.first_name || ' ' || c.last_name) AS courier_name
+               FROM field_ops.assignment_exceptions e
+               JOIN field_ops.courier_assignments a
+                 ON a.id = e.assignment_id AND a.tenant_id = e.tenant_id
+               JOIN field_ops.couriers c
+                 ON c.id = e.courier_id AND c.tenant_id = e.tenant_id
+              WHERE e.tenant_id = $1 AND e.resolved_at IS NULL
+              ORDER BY e.server_timestamp ASC
               LIMIT $2",
         )
         .bind(tenant_id)
@@ -114,7 +121,7 @@ impl ExceptionRepository for PgExceptionRepository {
         rows.into_iter()
             .map(|r| {
                 let reason: String = r.try_get("reason")?;
-                Ok(AssignmentException {
+                let exception = AssignmentException {
                     id: r.try_get("id")?,
                     tenant_id: r.try_get("tenant_id")?,
                     assignment_id: r.try_get("assignment_id")?,
@@ -136,6 +143,12 @@ impl ExceptionRepository for PgExceptionRepository {
                     resolved_at: r.try_get("resolved_at")?,
                     resolved_by: r.try_get("resolved_by")?,
                     resolution: r.try_get("resolution")?,
+                };
+                Ok(OpenException {
+                    exception,
+                    external_ref: r.try_get("external_ref")?,
+                    product: r.try_get("product")?,
+                    courier_name: r.try_get("courier_name")?,
                 })
             })
             .collect::<Result<Vec<_>, sqlx::Error>>()

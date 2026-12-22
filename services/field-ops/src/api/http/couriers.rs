@@ -6,7 +6,9 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::api::http::AppState;
-use crate::domain::entities::{ExceptionReason, ExceptionResolution, ProductKey, ResolveOutcome};
+use crate::domain::entities::{
+    ExceptionReason, ExceptionResolution, OpenException, ProductKey, ResolveOutcome,
+};
 
 #[derive(Debug, Deserialize)]
 pub struct OfferRequest {
@@ -156,6 +158,10 @@ pub struct OpenExceptionRow {
     pub id: Uuid,
     pub assignment_id: Uuid,
     pub courier_id: Uuid,
+    pub courier_name: String,
+    /// The offering product's job id (for OmniDeliv, the order id).
+    pub external_ref: Uuid,
+    pub product: String,
     pub reason: String,
     pub note: Option<String>,
     pub goods_disposition: Option<String>,
@@ -1048,7 +1054,10 @@ async fn list_open_exceptions(
 
     Ok(Json(
         rows.into_iter()
-            .map(|e| OpenExceptionRow {
+            .map(|OpenException { exception: e, external_ref, product, courier_name }| OpenExceptionRow {
+                external_ref,
+                product,
+                courier_name,
                 id: e.id,
                 assignment_id: e.assignment_id,
                 courier_id: e.courier_id,
@@ -1273,7 +1282,7 @@ mod authorization_tests {
     #[async_trait::async_trait]
     impl ExceptionRepository for Store {
         async fn record(&self, _: &AssignmentException) -> anyhow::Result<bool> { Ok(true) }
-        async fn list_open(&self, _: Uuid, _: i64) -> anyhow::Result<Vec<AssignmentException>> {
+        async fn list_open(&self, _: Uuid, _: i64) -> anyhow::Result<Vec<OpenException>> {
             Ok(vec![])
         }
         async fn resolve(&self, _: Uuid, _: Uuid, _: ExceptionResolution, _: Option<&str>, _: Uuid)

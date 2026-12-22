@@ -647,7 +647,8 @@ pub trait VendorLegRepository: Send + Sync {
         rejected_reason:  Option<&str>,
     ) -> anyhow::Result<LegTransition>;
 
-    /// This vendor's live legs, oldest first. The queue.
+    /// This vendor's live legs on orders that have not been cancelled or failed,
+    /// oldest first. The queue.
     async fn list_open(&self, tenant_id: Uuid, vendor_id: Uuid)
         -> anyhow::Result<Vec<VendorLegRow>>;
 

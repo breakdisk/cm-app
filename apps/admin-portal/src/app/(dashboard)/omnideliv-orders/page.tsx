@@ -36,6 +36,9 @@ const TONE: Record<Outcome["tone"], string> = {
 };
 
 const shortId = (id: string) => id.slice(0, 8);
+
+const reportRef = (r: CourierReport) =>
+  r.external_ref ? `Order ${shortId(r.external_ref)}` : `Job ${shortId(r.assignment_id)}`;
 const when = (iso: string) => new Date(iso).toLocaleString();
 
 export default function DeliveryOrdersPage() {
@@ -154,13 +157,13 @@ export default function DeliveryOrdersPage() {
                 </>
               )}
             </p>
-            <p className="font-mono text-[11px] text-white/40">Courier {shortId(r.courier_id)} · Job {shortId(r.assignment_id)}</p>
+            <p className="font-mono text-[11px] text-white/40">{reportRef(r)} · Courier {r.courier_name || shortId(r.courier_id)}</p>
             <div className="flex flex-wrap gap-2 sm:justify-end">
               <button type="button" onClick={() => setPending({ kind: "resolve", report: r, resolution: "retry" })} className={primaryClass}>
-                Try delivery again<span className="sr-only">, job {shortId(r.assignment_id)}</span>
+                Try delivery again<span className="sr-only">, {reportRef(r)}</span>
               </button>
               <button type="button" onClick={() => setPending({ kind: "resolve", report: r, resolution: "failed" })} className={dangerClass}>
-                Mark as failed<span className="sr-only">, job {shortId(r.assignment_id)}</span>
+                Mark as failed<span className="sr-only">, {reportRef(r)}</span>
               </button>
             </div>
           </li>
@@ -224,7 +227,7 @@ function ConfirmDialog({ pending, onClose, onDone }: {
   const lines = pending.kind === "cancel" ? [cancelMoneyText(pending.order)] : resolveMoneyText(pending.resolution);
   const subject = pending.kind === "cancel"
     ? `Order ${shortId(pending.order.id)} · ${money(pending.order.grand_total_cents)} · ${paymentText(pending.order)}`
-    : `${reasonText(pending.report.reason)} · Job ${shortId(pending.report.assignment_id)}`;
+    : `${reasonText(pending.report.reason)} · ${reportRef(pending.report)}`;
 
   async function submit(e: React.FormEvent) {
     e.preventDefault();

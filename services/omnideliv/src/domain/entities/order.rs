@@ -523,6 +523,9 @@ pub struct Order {
     /// decided. A flag only (D2): nothing else about the order or its money
     /// changes while it is set. Cleared when ops resolves it either way.
     pub exception_open_at:     Option<DateTime<Utc>>,
+    /// The newest report behind `exception_open_at`. `None` when nothing is
+    /// open, and for orders flagged before the id was kept.
+    pub exception_open_id:     Option<Uuid>,
     /// What was actually refunded, once payments confirms it. `None` until then.
     pub refunded_cents:        Option<i64>,
     /// Why the order failed — the courier's exception reason wire string.
@@ -773,6 +776,7 @@ impl Order {
             payment_checkout_url: None,
             escalated_at: None,
             exception_open_at: None,
+            exception_open_id: None,
             refunded_cents: None,
             failure_reason: None,
         }
@@ -945,16 +949,32 @@ impl Order {
     /// the order's status and money stay exactly as they were until ops decides.
     /// Keeps the first timestamp on a replay, and ignores an order that has
     /// already finished one way or another.
-    pub fn exception_raised(&mut self) {
-        if self.exception_open_at.is_none() && !self.is_closed() {
-            self.exception_open_at = Some(Utc::now());
+    pub fn exception_raised(&mut self, exception_id: Uuid) {
+        if !self.is_closed() {
+            // The wait is measured from the first report; the id follows the newest.
+            self.exception_open_at.get_or_insert_with(Utc::now);
+            self.exception_open_id = Some(exception_id);
         }
     }
 
     /// Ops chose to let the courier try again: the flag clears and nothing else
     /// moves.
-    pub fn exception_retry(&mut self) {
+    ///
+    /// `false` when there was nothing to clear: no open flag, or a newer report
+    /// than the one resolved. Resolutions can be delivered again, late.
+    pub fn exception_retry(&mut self, exception_id: Uuid) -> bool {
+        if self.exception_open_at.is_none()
+            || self.exception_open_id.is_some_and(|open| open != exception_id)
+        {
+            return false;
+        }
+        self.clear_exception();
+        true
+    }
+
+    fn clear_exception(&mut self) {
         self.exception_open_at = None;
+        self.exception_open_id = None;
     }
 
     /// Ops closed the exception as a failed delivery. Terminal.
@@ -977,7 +997,7 @@ impl Order {
             ],
         )?;
         self.failure_reason = Some(reason.to_string());
-        self.exception_open_at = None;
+        self.clear_exception();
         Ok(())
     }
 
@@ -1093,7 +1113,7 @@ impl Order {
             });
         }
         self.status = OrderStatus::Cancelled;
-        self.exception_open_at = None;
+        self.clear_exception();
         Ok(())
     }
 
@@ -1867,15 +1887,15 @@ mod failure_and_refund {
         let mut o = captured_online_order();
         let (status, pay) = (o.status, o.payment_status);
 
-        o.exception_raised();
+        o.exception_raised(Uuid::from_u128(5));
         let first = o.exception_open_at;
         assert!(first.is_some());
-        o.exception_raised();
+        o.exception_raised(Uuid::from_u128(5));
         assert_eq!(o.exception_open_at, first, "a replay keeps the original timestamp");
 
         assert_eq!((o.status, o.payment_status), (status, pay), "no money or status moves");
 
-        o.exception_retry();
+        o.exception_retry(Uuid::from_u128(5));
         assert!(o.exception_open_at.is_none());
     }
 
@@ -1883,14 +1903,14 @@ mod failure_and_refund {
     fn a_finished_order_is_not_flagged() {
         let mut o = captured_online_order();
         o.status = OrderStatus::Delivered;
-        o.exception_raised();
+        o.exception_raised(Uuid::from_u128(5));
         assert!(o.exception_open_at.is_none());
     }
 
     #[test]
     fn failing_clears_the_open_exception() {
         let mut o = captured_online_order();
-        o.exception_raised();
+        o.exception_raised(Uuid::from_u128(5));
         o.fail("x").unwrap();
         assert!(o.exception_open_at.is_none());
     }

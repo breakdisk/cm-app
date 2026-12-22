@@ -269,3 +269,29 @@ async fn the_cap_counts_a_window_and_clear_table_ends_live_sessions() {
     assert_eq!(f.venues.end_live_sessions(f.tenant, f.table.id, Utc::now()).await.expect("end"), 0,
                "clearing twice is a no-op");
 }
+
+#[tokio::test]
+async fn an_ended_order_leaves_the_queue() {
+    let Some(url) = database_url() else { return };
+    let f = Fixture::new(&url).await;
+    let s = f.session(1).await;
+    let dine = f.order(Some(&s)).await;
+    let open = f.order(None).await;
+    let cancelled = f.order(None).await;
+    let cancelled_table = f.order(Some(&s)).await;
+    let failed = f.order(None).await;
+
+    // Only the order ends; its leg is still `ready`.
+    for (id, status) in [(cancelled.id, "cancelled"), (cancelled_table.id, "cancelled"), (failed.id, "failed")] {
+        sqlx::query("UPDATE omnideliv.orders SET status = $2 WHERE id = $1")
+            .bind(id).bind(status)
+            .execute(&f.pool).await.expect("end order");
+    }
+
+    let rows = f.legs.list_open(f.tenant, f.vendor).await.expect("list_open");
+    let mut listed: Vec<Uuid> = rows.iter().map(|r| r.order_id).collect();
+    listed.sort();
+    let mut expected = vec![dine.id, open.id];
+    expected.sort();
+    assert_eq!(listed, expected, "open table and delivery orders only");
+}

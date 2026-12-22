@@ -74,9 +74,9 @@ impl OrderRepository for PgOrderRepository {
                 delivery_note, payment_method, payment_status, payment_intent_id,
                 prepaid_amount_cents, payment_authorized_at, pending_offer_card,
                 payment_checkout_url, fulfilment,
-                exception_open_at, refunded_cents, failure_reason
+                exception_open_at, refunded_cents, failure_reason, exception_open_id
             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,
-                      $21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31)
+                      $21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32)
             ON CONFLICT (id) DO UPDATE SET
                 -- An ended order stays ended: a writer that read it earlier must
                 -- not reopen it. The payment columns below still move, so money
@@ -115,6 +115,7 @@ impl OrderRepository for PgOrderRepository {
                 -- exception); the other two only ever gain a value, so a stale
                 -- load that predates them must not erase what a later save wrote.
                 exception_open_at = EXCLUDED.exception_open_at,
+                exception_open_id = EXCLUDED.exception_open_id,
                 refunded_cents    = COALESCE(EXCLUDED.refunded_cents, omnideliv.orders.refunded_cents),
                 failure_reason    = COALESCE(EXCLUDED.failure_reason, omnideliv.orders.failure_reason)
             "#,
@@ -133,6 +134,7 @@ impl OrderRepository for PgOrderRepository {
         .bind(&o.payment_checkout_url)
         .bind(o.fulfilment.as_str())
         .bind(o.exception_open_at).bind(o.refunded_cents).bind(&o.failure_reason)
+        .bind(o.exception_open_id)
         .execute(&mut *tx).await?;
 
         for l in &o.legs {
@@ -563,6 +565,7 @@ fn order_from_row(r: &sqlx::postgres::PgRow, legs: Vec<VendorLeg>) -> anyhow::Re
         pending_offer_card:    r.get("pending_offer_card"),
         payment_checkout_url:  r.get("payment_checkout_url"),
         exception_open_at:     r.get("exception_open_at"),
+        exception_open_id:     r.get("exception_open_id"),
         refunded_cents:        r.get("refunded_cents"),
         failure_reason:        r.get("failure_reason"),
         escalated_at:          r.get("escalated_at"),

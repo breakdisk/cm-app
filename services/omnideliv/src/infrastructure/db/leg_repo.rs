@@ -166,6 +166,8 @@ impl VendorLegRepository for PgVendorLegRepository {
              WHERE l.tenant_id = $1
                AND l.vendor_id = $2
                AND l.status    = ANY($3)
+               -- Ending an order leaves its legs where they were.
+               AND o.status NOT IN ('cancelled', 'failed')
              ORDER BY l.created_at ASC
             "#,
         )
