@@ -31,6 +31,8 @@ import { cn } from "@/lib/design-system/cn";
 import { DriverRosterProvider } from "@/context/driver-roster-context";
 import { usePermissions, clearPermissionsCache } from "@/hooks/usePermissions";
 import { authFetch } from "@/lib/auth/auth-fetch";
+import { useTranslations } from "next-intl";
+import { STORES_PERMISSION, filterNav } from "@/lib/stores/access";
 
 const API_BASE = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
 
@@ -65,6 +67,8 @@ const NAV_ITEMS: NavItem[] = [
   { label: "Hub Transfer",     href: "/hub-transfer",icon: Container,  requiredPermission: "dispatch:view"      },
   { label: "Carriers",         href: "/carriers",    icon: Boxes,      requiredPermission: "carriers:read"      },
   { label: "Marketplace",      href: "/marketplace", icon: Store                                                },
+  // Neighborhood stores; the label is translated in the layout.
+  { label: "Stores",           href: "/stores",     icon: Store,      requiredPermission: STORES_PERMISSION },
   { label: "OmniDeliv Vendors",href: "/vendors",     icon: Store,      requiredPermission: "vendors:manage"     },
   { label: "Delivery orders",  href: "/omnideliv-orders", icon: Store, requiredPermission: "vendors:manage" },
   // Table QR ordering. Operator-owned on purpose: a foodcourt venue spans
@@ -223,8 +227,10 @@ export default function DashboardLayout({ children }: DashboardLayoutProps) {
   const [alertCount, setAlertCount] = useState(0);
   const [systemOk, setSystemOk]     = useState(true);
   const pathname = usePathname();
-  const pageTitle = getPageTitle(pathname);
+  const routeTitle = getPageTitle(pathname);
   const { hasPermission, displayName, displayRole, loading: identityLoading } = usePermissions();
+  const tTitle = useTranslations("stores");
+  const pageTitle = /^\/stores(\/|$)/.test(pathname) ? tTitle("nav") : routeTitle;
 
   // Poll live alert count from AI-escalation + compliance queues (30s cadence).
   const checkAlerts = useCallback(async () => {
@@ -267,8 +273,8 @@ export default function DashboardLayout({ children }: DashboardLayoutProps) {
 
   const visibleNavItems = identityLoading
     ? []
-    : NAV_ITEMS.filter((item) =>
-        !item.requiredPermission || hasPermission(item.requiredPermission),
+    : filterNav(NAV_ITEMS, hasPermission).map((item) =>
+        item.href === "/stores" ? { ...item, label: tTitle("nav") } : item,
       );
 
   const initials = displayName
