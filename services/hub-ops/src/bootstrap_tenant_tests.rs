@@ -389,6 +389,22 @@ async fn a_driver_login_is_refused_tenant_wide_hub_reads() {
     assert_eq!(ws.expect_err("ws").status(), StatusCode::FORBIDDEN);
 }
 
+#[tokio::test]
+async fn customer_and_merchant_logins_are_refused_every_hub_read() {
+    let w = world();
+    for roles in [&["customer"][..], &["merchant"], &["customer", "driver"]] {
+        for uri in office_reads(&w) {
+            assert_eq!(get_as(&w, roles, &uri).await, StatusCode::FORBIDDEN, "{roles:?} {uri}");
+        }
+        let ws = authorize_hub_ws(&w.state, &w.jwt, w.hub, &role_token(&w, roles)).await;
+        assert_eq!(ws.expect_err("ws").status(), StatusCode::FORBIDDEN, "{roles:?}");
+    }
+    let awb = "/v1/hub-transfer/shipment-by-awb?awb=X1";
+    for roles in [&["customer"][..], &["merchant"]] {
+        assert_eq!(get_as(&w, roles, awb).await, StatusCode::FORBIDDEN, "{roles:?}");
+    }
+}
+
 /// The driver app's hub mode resolves a scanned AWB.
 #[tokio::test]
 async fn a_driver_login_can_still_resolve_an_awb() {
