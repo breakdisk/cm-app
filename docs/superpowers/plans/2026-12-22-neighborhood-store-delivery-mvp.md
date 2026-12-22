@@ -103,6 +103,7 @@ A normal booking gives one driver the pickup and the delivery. Bringing the parc
 - The hub's inbound scan of a parcel whose pickup is done closes the open delivery task as `handed_to_hub`: not completed, not failed. It emits no delivery event and takes no POD or COD. The driver's assignment closes as for any finished work.
 - The event is `HUB_PIECE_SCANNED_INBOUND`. In a tenant with an active store, `POST /v1/hubs/induct` publishes it too, since that scan creates the induction a store assignment needs.
 - Dispatch does not count a `handed_to_hub` leg as open work: the shipment can be reserved at once, and the driver's assignment closes whether or not they ever tapped accept.
+- A scan ends only a leg whose tasks were created before that scan happened, by the scan's own time. A later leg out of the same hub is ordinary work.
 - The driver earns the pickup fee once per shipment, from `driver_ops.hub_drop_fees` (append-only: tenant, amount, currency, effective from), copied onto the task. No row means no fee, and a log line.
 
 ## Shipment status (order-intake)
@@ -116,6 +117,8 @@ For a shipment with an open store parcel, status comes from these events and not
 | job `return_pending` after a last attempt | `failed` |
 | parcel `returned` | `returned`, also from `failed` |
 | delivered | as today, from the delivery event |
+
+`POST /v1/internal/partner-jobs/:job_id/release` (internal secret) `{ tenant_id }`: hub-ops calls it when it reserved a job but could not write the parcel. A job still `reserved` becomes `cancelled` and the shipment is free again; repeating is harmless; any later state is 409. Dispatch refuses a reservation for a shipment it has already sent to a carrier (`shipment_busy`).
 
 `reason` on a `return_pending` job is exactly `shipment_cancelled`, `missing` or `damaged` when it is not a last failed attempt. order-intake depends on these strings.
 
