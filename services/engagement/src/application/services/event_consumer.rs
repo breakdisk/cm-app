@@ -339,34 +339,7 @@ fn marketplace_vars(event_type: &str, data: &serde_json::Value) -> Option<serde_
         }
         _ => {}
     }
-    // The email body is sent as HTML and the renderer does a plain, multi-pass
-    // string replace, so every value is escaped here — including `{`/`}` so a
-    // value can never form a `{{placeholder}}`.
-    if let Some(obj) = vars.as_object_mut() {
-        for v in obj.values_mut() {
-            if let Some(t) = v.as_str() {
-                *v = serde_json::Value::from(escape_for_email(t));
-            }
-        }
-    }
     Some(vars)
-}
-
-fn escape_for_email(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#39;"),
-            '{' => out.push_str("&#123;"),
-            '}' => out.push_str("&#125;"),
-            c => out.push(c),
-        }
-    }
-    out
 }
 
 /// Fan-out handler for container milestone events. A container covers many
@@ -862,7 +835,7 @@ pub async fn notify_for_event(
                  Open your store console to accept it.".to_owned(),
             ),
             "tier_upgraded" => (
-                Some(format!("You're now {}", vars["tier_name"].as_str().unwrap_or("a member"))),
+                Some("You're now {{tier_name}}".to_owned()),
                 "You've reached {{tier_name}}: {{perk}}. It comes off your moves by itself — no code needed.".to_owned(),
             ),
             "home_waitlist_offered" => (
@@ -881,7 +854,7 @@ pub async fn notify_for_event(
                  — CargoMarket Support".to_owned(),
             ),
             "merchant_welcome" => (
-                Some(format!("Welcome to CargoMarket, {}!", vars["business_name"].as_str().unwrap_or("Merchant"))),
+                Some("Welcome to CargoMarket, {{business_name}}!".to_owned()),
                 "Hi there,\n\n\
                  Your merchant account for {{business_name}} is now active on CargoMarket.\n\n\
                  You can start booking shipments, managing customers, and running campaigns from the \
@@ -891,7 +864,7 @@ pub async fn notify_for_event(
                  — The CargoMarket Team".to_owned(),
             ),
             "shipment_confirmation" => (
-                Some(format!("Shipment Confirmed — {}", vars["tracking_number"].as_str().unwrap_or(""))),
+                Some("Shipment Confirmed — {{tracking_number}}".to_owned()),
                 "Hi {{customer_name}},\n\n\
                  Your shipment has been confirmed and is being processed.\n\n\
                  Tracking Number: {{tracking_number}}\n\
@@ -920,7 +893,7 @@ pub async fn notify_for_event(
                  — CargoMarket".to_owned(),
             ),
             "delivery_confirmed" => (
-                Some(format!("Delivery Confirmed — {}", vars["tracking_number"].as_str().unwrap_or(""))),
+                Some("Delivery Confirmed — {{tracking_number}}".to_owned()),
                 "Hi {{customer_name}},\n\n\
                  Your shipment {{tracking_number}} has been delivered!\n\n\
                  Delivered at: {{completed_at}}\n\n\
@@ -944,7 +917,7 @@ pub async fn notify_for_event(
                  — CargoMarket".to_owned(),
             ),
             "payment_receipt" => (
-                Some(format!("Payment Receipt {} — CargoMarket", vars["invoice_number"].as_str().unwrap_or(""))),
+                Some("Payment Receipt {{invoice_number}} — CargoMarket".to_owned()),
                 "Dear {{customer_name}},\n\n\
                  Your payment has been received and a receipt has been issued.\n\n\
                  Receipt Number: {{invoice_number}}\n\
@@ -956,7 +929,7 @@ pub async fn notify_for_event(
                  — CargoMarket".to_owned(),
             ),
             "invoice_issued" => (
-                Some(format!("Invoice {} — CargoMarket", vars["invoice_number"].as_str().unwrap_or(""))),
+                Some("Invoice {{invoice_number}} — CargoMarket".to_owned()),
                 "Dear {{merchant_name}},\n\n\
                  Your invoice {{invoice_number}} has been issued.\n\n\
                  Amount Due: {{currency}} {{total_amount}}\n\
@@ -965,7 +938,7 @@ pub async fn notify_for_event(
                  — CargoMarket Billing".to_owned(),
             ),
             "cod_remitted" => (
-                Some(format!("COD Remittance — PHP {} credited to your wallet", vars["net_credit"].as_str().unwrap_or(""))),
+                Some("COD Remittance — PHP {{net_credit}} credited to your wallet".to_owned()),
                 "Dear Merchant,\n\n\
                  Your Cash-on-Delivery remittance has been processed and your wallet has been credited.\n\n\
                  Batch Reference: {{batch_id}}\n\
@@ -979,7 +952,7 @@ pub async fn notify_for_event(
                  — CargoMarket Billing".to_owned(),
             ),
             "withdrawal_disbursed" => (
-                Some(format!("Withdrawal of PHP {} Disbursed", vars["amount"].as_str().unwrap_or(""))),
+                Some("Withdrawal of PHP {{amount}} Disbursed".to_owned()),
                 "Your withdrawal request has been approved and the funds have been transferred.\n\n\
                  Amount:    {{currency}} {{amount}}\n\
                  Reference: {{withdrawal_id}}\n\n\
@@ -999,7 +972,7 @@ pub async fn notify_for_event(
             ),
             // Truck-marketplace bookings.
             "marketplace_booking_requested" => (
-                Some(format!("New truck booking {} needs your answer", vars["awb"].as_str().unwrap_or(""))),
+                Some("New truck booking {{awb}} needs your answer".to_owned()),
                 "A merchant has requested your truck.\n\n\
                  Booking: {{awb}}\n\
                  Pickup:  {{pickup_label}}\n\
@@ -1009,7 +982,7 @@ pub async fn notify_for_event(
                  — CargoMarket".to_owned(),
             ),
             "marketplace_booking_accepted" => (
-                Some(format!("Your truck booking {} was accepted", vars["awb"].as_str().unwrap_or(""))),
+                Some("Your truck booking {{awb}} was accepted".to_owned()),
                 "Good news — the carrier accepted your truck booking.\n\n\
                  Booking: {{awb}}\n\
                  Pickup:  {{pickup_label}}\n\
@@ -1018,7 +991,7 @@ pub async fn notify_for_event(
                  — CargoMarket".to_owned(),
             ),
             "marketplace_booking_rejected" => (
-                Some(format!("Your truck booking {} was declined", vars["awb"].as_str().unwrap_or(""))),
+                Some("Your truck booking {{awb}} was declined".to_owned()),
                 "The carrier declined your truck booking.\n\n\
                  Booking: {{awb}}\n\
                  Pickup:  {{pickup_label}}\n\
@@ -1028,7 +1001,7 @@ pub async fn notify_for_event(
                  — CargoMarket".to_owned(),
             ),
             "marketplace_pickup_recorded" => (
-                Some(format!("Cargo for {} has been collected", vars["awb"].as_str().unwrap_or(""))),
+                Some("Cargo for {{awb}} has been collected".to_owned()),
                 "Your cargo has been collected and is on its way.\n\n\
                  Booking: {{awb}}\n\
                  Pickup:  {{pickup_label}}\n\
@@ -1036,7 +1009,7 @@ pub async fn notify_for_event(
                  — CargoMarket".to_owned(),
             ),
             "marketplace_booking_delivered" => (
-                Some(format!("Truck booking {} delivered", vars["awb"].as_str().unwrap_or(""))),
+                Some("Truck booking {{awb}} delivered".to_owned()),
                 "Your truck booking has been delivered.\n\n\
                  Booking: {{awb}}\n\
                  Pickup:  {{pickup_label}}\n\
@@ -1046,7 +1019,7 @@ pub async fn notify_for_event(
                  — CargoMarket".to_owned(),
             ),
             "marketplace_booking_cancelled" => (
-                Some(format!("Truck booking {} was cancelled", vars["awb"].as_str().unwrap_or(""))),
+                Some("Truck booking {{awb}} was cancelled".to_owned()),
                 "Your truck booking was cancelled because {{reason_text}}.\n\n\
                  Booking: {{awb}}\n\
                  Pickup:  {{pickup_label}}\n\
@@ -1054,7 +1027,7 @@ pub async fn notify_for_event(
                  — CargoMarket".to_owned(),
             ),
             "marketplace_booking_disputed" => (
-                Some(format!("Dispute raised on truck booking {}", vars["awb"].as_str().unwrap_or(""))),
+                Some("Dispute raised on truck booking {{awb}}".to_owned()),
                 "The merchant has disputed this delivery.\n\n\
                  Booking: {{awb}}\n\
                  Pickup:  {{pickup_label}}\n\
@@ -1064,7 +1037,7 @@ pub async fn notify_for_event(
                  — CargoMarket".to_owned(),
             ),
             "marketplace_dispute_resolved" => (
-                Some(format!("Dispute on truck booking {} resolved", vars["awb"].as_str().unwrap_or(""))),
+                Some("Dispute on truck booking {{awb}} resolved".to_owned()),
                 "The dispute on this truck booking has been resolved.\n\n\
                  Booking: {{awb}}\n\
                  Pickup:  {{pickup_label}}\n\
@@ -1784,40 +1757,33 @@ mod marketplace_tests {
         assert!(marketplace_vars(topics::MARKETPLACE_BOOKING_CANCELLED, &d).is_none());
     }
 
+    /// User text reaches the email as text: escaped once, by the renderer, and
+    /// never read as another placeholder.
     #[test]
-    fn marketplace_vars_escape_user_text() {
-        let evil = r#"<a href="x">click</a> & {{awb}}"#;
+    fn user_text_in_a_marketplace_email_is_escaped_exactly_once() {
+        use crate::domain::entities::template::{NotificationChannel, NotificationTemplate};
+        let evil = r#"<a href="x">click</a> & {{booking_id}}"#;
+        let once = "&lt;a href=&quot;x&quot;&gt;click&lt;/a&gt; &amp; {{booking_id}}";
         let mut d = base();
-        d["reason"] = json!(evil);
-        d["resolution_notes"] = json!(evil);
-        d["pickup_label"] = json!(evil);
-        d["dropoff_label"] = json!(evil);
-        d["awb"] = json!(evil);
-        for topic in [topics::MARKETPLACE_BOOKING_DISPUTED, topics::MARKETPLACE_BOOKING_DISPUTE_RESOLVED] {
+        for key in ["reason", "resolution_notes", "pickup_label", "dropoff_label", "awb"] {
+            d[key] = json!(evil);
+        }
+        for (topic, keys) in [
+            (topics::MARKETPLACE_BOOKING_DISPUTED, ["awb", "pickup_label", "dropoff_label", "reason"]),
+            (topics::MARKETPLACE_BOOKING_DISPUTE_RESOLVED, ["awb", "pickup_label", "dropoff_label", "resolution_notes"]),
+        ] {
             let vars = marketplace_vars(topic, &d).unwrap();
-            for (k, v) in vars.as_object().unwrap() {
-                let v = v.as_str().unwrap();
-                assert!(!v.contains('<') && !v.contains('>') && !v.contains('"')
-                        && !v.contains('{') && !v.contains('}'), "{topic} {k}: {v}");
+            for key in keys {
+                let t = NotificationTemplate {
+                    id: uuid::Uuid::new_v4(), tenant_id: None, template_id: "t".into(),
+                    channel: NotificationChannel::Email, language: "en".into(),
+                    subject: Some(format!("Re {{{{{key}}}}}")),
+                    body: format!("Value: {{{{{key}}}}}"),
+                    variables: vars.as_object().unwrap().keys().cloned().collect(), is_active: true,
+                };
+                assert_eq!(t.render(&vars).unwrap(), format!("Value: {once}"), "{topic} {key}");
+                assert_eq!(t.render_subject(&vars).unwrap(), format!("Re {evil}"), "{topic} {key}");
             }
         }
-        let vars = marketplace_vars(topics::MARKETPLACE_BOOKING_DISPUTED, &d).unwrap();
-        assert!(vars["reason"].as_str().unwrap().contains("&amp;"));
-    }
-
-    #[test]
-    fn a_rendered_disputed_body_has_no_raw_markup() {
-        use crate::domain::entities::template::{NotificationChannel, NotificationTemplate};
-        let mut d = base();
-        d["reason"] = json!(r#"<a href="http://evil">click</a> {{awb}}"#);
-        let vars = marketplace_vars(topics::MARKETPLACE_BOOKING_DISPUTED, &d).unwrap();
-        let t = NotificationTemplate {
-            id: uuid::Uuid::new_v4(), tenant_id: None, template_id: "t".into(),
-            channel: NotificationChannel::Email, language: "en".into(), subject: None,
-            body: "Booking {{awb}}\nReason given: {{reason}}".into(),
-            variables: vars.as_object().unwrap().keys().cloned().collect(), is_active: true,
-        };
-        let out = t.render(&vars).unwrap();
-        assert!(!out.contains("<a") && !out.contains("{{"), "{out}");
     }
 }
