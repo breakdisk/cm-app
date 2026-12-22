@@ -341,6 +341,75 @@ async fn owner_reads_still_work() {
     }
 }
 
+// ── driver logins ────────────────────────────────────────────────────────────
+
+fn role_token(w: &World, roles: &[&str]) -> String {
+    let claims = Claims::new(
+        Uuid::new_v4(), w.owner, "t".into(), "enterprise".into(), "u@test.local".into(),
+        roles.iter().map(|r| r.to_string()).collect(),
+        vec!["shipments:read".into()],
+        3600,
+    );
+    w.jwt.issue_access_token(claims).expect("token")
+}
+
+async fn get_as(w: &World, roles: &[&str], uri: &str) -> StatusCode {
+    let req = Request::builder()
+        .uri(uri)
+        .header(header::AUTHORIZATION, format!("Bearer {}", role_token(w, roles)))
+        .body(Body::empty())
+        .expect("request");
+    w.router.clone().oneshot(req).await.expect("response").status()
+}
+
+fn office_reads(w: &World) -> Vec<String> {
+    let id = Uuid::new_v4();
+    vec![
+        format!("/v1/hubs/{}/manifest", w.hub),
+        format!("/v1/pallets/{}", w.pallet),
+        format!("/v1/consolidation/plans/{id}"),
+        format!("/v1/hubs/{}/consolidation/plans", w.hub),
+        format!("/v1/hub-transfer/scans/{id}"),
+        format!("/v1/containers/{}/manifest", w.container),
+        format!("/v1/hubs/{}/customs-queue", w.hub),
+        format!("/v1/hub-transfer/locations?hub_id={}", w.hub),
+        format!("/v1/hub-transfer/inventory?location_id={}", w.location),
+        "/v1/containers".to_owned(),
+        format!("/v1/hub-transfer/routing-config?hub_id={}", w.hub),
+    ]
+}
+
+#[tokio::test]
+async fn a_driver_login_is_refused_tenant_wide_hub_reads() {
+    let w = world();
+    for uri in office_reads(&w) {
+        assert_eq!(get_as(&w, &["driver"], &uri).await, StatusCode::FORBIDDEN, "{uri}");
+    }
+    let ws = authorize_hub_ws(&w.state, &w.jwt, w.hub, &role_token(&w, &["driver"])).await;
+    assert_eq!(ws.expect_err("ws").status(), StatusCode::FORBIDDEN);
+}
+
+/// The driver app's hub mode resolves a scanned AWB.
+#[tokio::test]
+async fn a_driver_login_can_still_resolve_an_awb() {
+    let w = world();
+    let uri = "/v1/hub-transfer/shipment-by-awb?awb=X1";
+    assert_ne!(get_as(&w, &["driver"], uri).await, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn hub_staff_and_readonly_logins_are_not_refused() {
+    let w = world();
+    for roles in [&["driver", "hub_scanner"][..], &["driver", "readonly"], &["hub_scanner"]] {
+        // The container list reads the pool, which these tests do not have.
+        for uri in office_reads(&w).into_iter().filter(|u| u != "/v1/containers") {
+            assert_ne!(get_as(&w, roles, &uri).await, StatusCode::FORBIDDEN, "{roles:?} {uri}");
+        }
+        let ws = authorize_hub_ws(&w.state, &w.jwt, w.hub, &role_token(&w, roles)).await;
+        assert!(ws.is_ok(), "{roles:?}");
+    }
+}
+
 // ── cross-tenant writes: 404 and nothing written ─────────────────────────────
 
 /// Every mutating hub-ops route with a body that deserialises, so the request
