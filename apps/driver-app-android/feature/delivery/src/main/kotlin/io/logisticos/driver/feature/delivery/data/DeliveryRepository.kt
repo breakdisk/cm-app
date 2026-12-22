@@ -32,6 +32,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import io.logisticos.driver.feature.delivery.domain.TaskStateMachine
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.Flow
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -40,6 +41,7 @@ import java.time.Instant
 import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
 import kotlin.coroutines.cancellation.CancellationException
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import javax.inject.Inject
 import javax.inject.Named
@@ -321,8 +323,15 @@ class DeliveryRepository @Inject constructor(
 
     /**
      * Fail a delivery task — calls backend directly then enqueues for retry.
+     *
+     * Runs to the end once confirmed: leaving the screen during the wait for a
+     * fix must not lose the report.
      */
-    suspend fun failTask(taskId: String, reason: String) {
+    suspend fun failTask(taskId: String, reason: String) = withContext(NonCancellable) {
+        reportFailure(taskId, reason)
+    }
+
+    private suspend fun reportFailure(taskId: String, reason: String) {
         // Both are read as the driver confirms, and a queued retry re-sends them.
         val deviceTimestamp = DateTimeFormatter.ISO_OFFSET_DATE_TIME.format(
             Instant.ofEpochMilli(System.currentTimeMillis()).atOffset(ZoneOffset.UTC)

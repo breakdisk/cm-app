@@ -20,6 +20,9 @@ import io.mockk.runs
 import io.mockk.slot
 import io.mockk.unmockkAll
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
@@ -124,5 +127,17 @@ class DeliveryRepositoryFailTaskTest {
             assertTrue("deviceTimestamp" in stored)
             assertNull(sent().lat)
         }
+    }
+
+    @Test
+    fun `leaving the screen while waiting for a position still sends the report`() = runTest {
+        coEvery { location.getFixNow() } coAnswers { awaitCancellation() }
+
+        val screen = launch { repo.failTask("t1", "REFUSED") }
+        runCurrent()
+        screen.cancelAndJoin()
+
+        assertNull(sent().lat)
+        coVerify(exactly = 1) { taskDao.updateStatus("t1", TaskStatus.FAILED) }
     }
 }
