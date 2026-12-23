@@ -10,15 +10,8 @@ jest.mock('expo-secure-store', () => {
   };
 });
 
-// Native modules the push-token removal imports but does not use.
-jest.mock('expo-notifications', () => ({ setNotificationHandler: jest.fn() }));
-jest.mock('expo-device', () => ({}));
-jest.mock('expo-constants', () => ({ __esModule: true, default: {}, ExecutionEnvironment: {} }));
-
 import * as SecureStore from 'expo-secure-store';
 import { logout } from '../auth';
-import { getIdentityClient } from '../client';
-import { unregisterPushToken } from '../../notifications';
 
 const fetchMock = jest.fn();
 
@@ -82,19 +75,25 @@ describe('logout', () => {
     await expectSignedOut();
   });
 
-  it('leaves the push token removal the access token it needs', async () => {
+  it('sends the push token in the same request and forgets it', async () => {
     await SecureStore.setItemAsync('push_token', 'push-1');
-    const client = getIdentityClient();
 
-    // As ProfileScreen runs them: not awaited, then sign-out.
-    const unregistered = unregisterPushToken();
     await logout();
-    await unregistered;
 
-    expect(client.delete).toHaveBeenCalledWith('/v1/push-tokens', {
-      data: { token: 'push-1' },
-      headers: { Authorization: 'Bearer access-1' },
-    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body))
+      .toEqual({ refresh_token: 'refresh-1', push_token: 'push-1' });
+    await expect(SecureStore.getItemAsync('push_token')).resolves.toBeNull();
+  });
+
+  it('forgets the push token without waiting for the server', async () => {
+    jest.useFakeTimers();
+    fetchMock.mockReturnValue(new Promise(() => {}));
+    await SecureStore.setItemAsync('push_token', 'push-1');
+
+    await logout();
+
+    await expect(SecureStore.getItemAsync('push_token')).resolves.toBeNull();
   });
 
   it('calls nothing when there is no refresh token', async () => {

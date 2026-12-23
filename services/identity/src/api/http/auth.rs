@@ -3,7 +3,7 @@ use std::sync::Arc;
 use crate::{
     api::http::AppState,
     application::commands::{
-        LoginCommand, RefreshTokenCommand, ForgotPasswordCommand, ResetPasswordCommand,
+        LoginCommand, LogoutCommand, RefreshTokenCommand, ForgotPasswordCommand, ResetPasswordCommand,
         RegisterCommand, SendVerificationEmailCommand, VerifyEmailCommand,
         OtpSendCommand, OtpVerifyCommand, ExchangeFirebaseCommand,
     },
@@ -26,13 +26,14 @@ pub async fn refresh(
     Ok(Json(serde_json::json!({ "data": result })))
 }
 
-/// Public: whoever holds the refresh token may end its sign-in. Access tokens
-/// already issued stay valid until they expire (1 hour).
+/// Public: whoever holds the refresh token may end its sign-in, and remove its
+/// user's push token. Access tokens already issued stay valid until they expire
+/// (1 hour).
 pub async fn logout(
     State(state): State<Arc<AppState>>,
-    Json(cmd): Json<RefreshTokenCommand>,
+    Json(cmd): Json<LogoutCommand>,
 ) -> Result<StatusCode, AppError> {
-    state.auth_service.logout(cmd).await?;
+    state.auth_service.logout(cmd, &state.push_token_repo).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

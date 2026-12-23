@@ -54,7 +54,7 @@ pub async fn delete_push_token(
     Json(req): Json<DeletePushTokenRequest>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     state.push_token_repo
-        .delete(claims.tenant_id, req.token.trim())
+        .delete(claims.tenant_id, claims.user_id, req.token.trim())
         .await
         .map_err(AppError::Internal)?;
     Ok(Json(serde_json::json!({ "data": { "deleted": true } })))

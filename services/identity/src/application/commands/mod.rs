@@ -73,6 +73,15 @@ pub struct RefreshTokenCommand {
     pub refresh_token: String,
 }
 
+/// No `Debug`: neither token belongs in a log.
+#[derive(Deserialize)]
+pub struct LogoutCommand {
+    pub refresh_token: String,
+    /// The signing-out phone's push token, to stop notifying it.
+    #[serde(default)]
+    pub push_token: Option<String>,
+}
+
 #[derive(Debug, Deserialize, Validate)]
 pub struct CreateApiKeyCommand {
     #[validate(length(min = 1, max = 100))]
