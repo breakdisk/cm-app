@@ -95,28 +95,8 @@ impl CodRemittanceService {
             fee_cents,
         );
 
-        // Persist batch first so the FK target exists when we flip cod rows.
-        self.batch_repo.save(&batch).await.map_err(AppError::Internal)?;
-
         let cod_ids: Vec<_> = rows.iter().map(|r| r.id).collect();
-        let updated = self.cod_repo
-            .assign_to_batch(&tenant_id, &cod_ids, batch.id)
-            .await
-            .map_err(AppError::Internal)?;
-
-        if updated as usize != rows.len() {
-            // Another concurrent batch picked some of these up between our
-            // SELECT and UPDATE — surface this so ops can investigate.
-            tracing::warn!(
-                batch_id = %batch.id,
-                expected = rows.len(),
-                updated  = updated,
-                "Concurrent COD batching detected — some rows not assigned",
-            );
-            return Err(AppError::Conflict(
-                "Concurrent batch update — retry".into(),
-            ));
-        }
+        self.batch_repo.create(&batch, &cod_ids).await?;
 
         tracing::info!(
             batch_id     = %batch.id,

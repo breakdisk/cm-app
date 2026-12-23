@@ -138,6 +138,7 @@ services/pod/src/api/http/pod.rs::may_view_evidence: scoped  # the read check it
 
 # ── payments: the tenant's own money ─────────────────────────────────────────
 services/payments/src/api/http/invoices.rs::list_invoices: denied  # the tenant's invoices
+services/payments/src/api/http/wallet.rs::reconcile_cod: denied  # debits a driver
 services/payments/src/api/http/wallet.rs::get_cod_balance: denied  # tenant COD balance
 services/payments/src/api/http/wallet.rs::get_wallet: denied  # the tenant's wallet
 services/payments/src/api/http/wallet.rs::list_transactions: denied  # the tenant's wallet transactions

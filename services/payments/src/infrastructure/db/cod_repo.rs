@@ -164,30 +164,6 @@ impl CodRepository for PgCodRepository {
         Ok(rows.into_iter().map(CodCollection::from).collect())
     }
 
-    async fn assign_to_batch(
-        &self,
-        tenant_id: &TenantId,
-        cod_ids:   &[Uuid],
-        batch_id:  Uuid,
-    ) -> anyhow::Result<u64> {
-        if cod_ids.is_empty() {
-            return Ok(0);
-        }
-        let res = sqlx::query(
-            r#"UPDATE payments.cod_collections
-                  SET status = 'in_batch', batch_id = $1
-                WHERE tenant_id = $2
-                  AND id = ANY($3)
-                  AND status = 'collected'
-                  AND batch_id IS NULL"#
-        )
-        .bind(batch_id)
-        .bind(tenant_id.inner())
-        .bind(cod_ids)
-        .execute(&self.pool).await?;
-        Ok(res.rows_affected())
-    }
-
     async fn list_for_driver_on_day(
         &self,
         tenant_id: &TenantId,

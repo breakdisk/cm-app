@@ -253,6 +253,93 @@ async fn a_repeated_delivery_event_makes_one_cod_row_one_debit_and_one_receipt()
     assert_eq!(receipts, 1);
 }
 
+#[tokio::test]
+async fn a_batch_that_does_not_match_its_rows_pays_nothing() {
+    let Some(db) = pool().await else { return };
+    let app = app(db);
+    for spoil in [
+        "UPDATE payments.cod_collections SET amount_cents = amount_cents + 1 WHERE shipment_id = $1",
+        "UPDATE payments.cod_collections SET status = 'disputed' WHERE shipment_id = $1",
+    ] {
+        let (tenant, driver) = (Uuid::new_v4(), Uuid::new_v4());
+        let finance = app.token(tenant, "finance", None);
+        let shipment = app.deliver(tenant, driver, 4_000).await;
+        app.deliver(tenant, driver, 6_000).await;
+        app.hand_in(&finance, driver, 10_000, "all").await;
+        let batch = app.batch(tenant).await.expect("batch");
+        sqlx::query(spoil).bind(shipment).execute(&app.pool).await.expect("spoil");
+
+        let uri = format!("/v1/cod/batches/{}/confirm", batch.id);
+        let (status, body) = app.call("POST", &uri, &finance, json!({})).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert!(body.to_string().contains("audit"), "{body}");
+        assert_eq!(app.wallet(tenant).await, (0, 0));
+        let left: (String, i64) = sqlx::query_as(
+            "SELECT b.status, (SELECT COUNT(*) FROM payments.cod_collections c
+                                WHERE c.batch_id = b.id AND c.status = 'remitted')
+               FROM payments.cod_remittance_batches b WHERE b.id = $1",
+        )
+        .bind(batch.id)
+        .fetch_one(&app.pool).await.expect("batch row");
+        assert_eq!(left, ("created".to_owned(), 0));
+    }
+}
+
+/// The rows are taken by someone else between the read and the assignment; a
+/// trigger that drops the update stands in for that.
+#[tokio::test]
+async fn a_batch_whose_rows_cannot_be_taken_is_not_left_behind() {
+    let Some(db) = pool().await else { return };
+    let app = app(db);
+    let (tenant, driver) = (Uuid::new_v4(), Uuid::new_v4());
+    let finance = app.token(tenant, "finance", None);
+    app.deliver(tenant, driver, 1_000).await;
+    app.hand_in(&finance, driver, 1_000, "all").await;
+
+    let name = format!("lost_{}", tenant.simple());
+    sqlx::raw_sql(&format!(
+        "CREATE OR REPLACE FUNCTION payments.skip_row() RETURNS TRIGGER LANGUAGE plpgsql
+             AS 'BEGIN RETURN NULL; END';
+         CREATE TRIGGER {name} BEFORE UPDATE ON payments.cod_collections FOR EACH ROW
+             WHEN (NEW.batch_id IS NOT NULL AND OLD.tenant_id = '{tenant}')
+             EXECUTE FUNCTION payments.skip_row();"
+    ))
+    .execute(&app.pool).await.expect("trigger");
+    let result = app.batch(tenant).await;
+    sqlx::raw_sql(&format!("DROP TRIGGER {name} ON payments.cod_collections"))
+        .execute(&app.pool).await.expect("drop trigger");
+
+    assert!(matches!(result, Err(logisticos_errors::AppError::Conflict(_))));
+    let batches: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM payments.cod_remittance_batches WHERE tenant_id = $1")
+            .bind(tenant)
+            .fetch_one(&app.pool).await.expect("count");
+    assert_eq!(batches, 0);
+}
+
+/// Recording a collection by hand debits a driver.
+#[tokio::test]
+async fn a_partner_token_or_a_bad_amount_cannot_record_a_collection() {
+    let Some(db) = pool().await else { return };
+    let app = app(db);
+    let (tenant, driver) = (Uuid::new_v4(), Uuid::new_v4());
+    let body = |cents: i64| {
+        json!({ "shipment_id": Uuid::new_v4(), "pod_id": Uuid::new_v4(), "driver_id": driver, "amount_cents": cents })
+    };
+    let bound = app.token(tenant, "finance", Some(Uuid::new_v4()));
+    let (status, _) = app.call("POST", "/v1/cod/reconcile", &bound, body(100)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let finance = app.token(tenant, "finance", None);
+    for cents in [0, -1] {
+        let (status, _) = app.call("POST", "/v1/cod/reconcile", &finance, body(cents)).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{cents}");
+    }
+    assert_eq!(app.entries(tenant, "cod_debit").await, 0);
+    let (status, _) = app.call("POST", "/v1/cod/reconcile", &finance, body(100)).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(app.entries(tenant, "cod_debit").await, 1);
+}
+
 fn pod_event(tenant: Uuid, driver: Uuid, cents: i64) -> Value {
     json!({
         "tenant_id": tenant,

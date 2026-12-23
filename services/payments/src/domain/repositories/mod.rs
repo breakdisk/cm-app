@@ -101,15 +101,6 @@ pub trait CodRepository: Send + Sync {
         cutoff: chrono::DateTime<chrono::Utc>,
     ) -> anyhow::Result<Vec<(uuid::Uuid, uuid::Uuid)>>;
 
-    /// Bulk-assign rows to a batch and flip `collected` → `in_batch`.
-    /// Only affects rows currently `collected` with NULL batch_id.
-    /// Returns the number of rows actually updated.
-    async fn assign_to_batch(
-        &self,
-        tenant_id: &TenantId,
-        cod_ids:   &[Uuid],
-        batch_id:  Uuid,
-    ) -> anyhow::Result<u64>;
 
     /// Bulk-transition all rows in a batch to `remitted`.
     /// Only affects rows currently `in_batch`.
@@ -157,7 +148,9 @@ pub trait CodRemittanceBatchRepository: Send + Sync {
         actor:     Option<Uuid>,
     ) -> logisticos_errors::AppResult<(CodRemittanceBatch, bool)>;
     async fn find_by_id(&self, id: Uuid) -> anyhow::Result<Option<CodRemittanceBatch>>;
-    async fn save(&self, batch: &CodRemittanceBatch) -> anyhow::Result<()>;
+    /// The batch and the assignment of its collections, together. `Conflict`,
+    /// and nothing written, when any of them can no longer be taken.
+    async fn create(&self, batch: &CodRemittanceBatch, cod_ids: &[Uuid]) -> logisticos_errors::AppResult<()>;
     async fn list_by_merchant(
         &self,
         tenant_id:   &TenantId,
