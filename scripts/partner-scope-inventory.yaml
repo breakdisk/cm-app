@@ -138,13 +138,13 @@ services/pod/src/api/http/pod.rs::may_view_evidence: scoped  # the read check it
 
 # ── payments: the tenant's own money ─────────────────────────────────────────
 services/payments/src/api/http/invoices.rs::list_invoices: denied  # the tenant's invoices
+services/payments/src/api/http/cod_batches.rs::confirm_own_batch: denied  # moves the tenant's money
+services/payments/src/api/http/cod_batches.rs::list_batches: denied  # every merchant's payouts
+services/payments/src/api/http/driver_cash.rs::list_balances: denied  # cash every driver holds
+services/payments/src/api/http/driver_cash.rs::record_hand_in: denied  # writes off a driver's cash
 services/payments/src/api/http/wallet.rs::reconcile_cod: denied  # debits a driver
 services/payments/src/api/http/wallet.rs::get_cod_balance: denied  # tenant COD balance
 services/payments/src/api/http/wallet.rs::get_wallet: denied  # the tenant's wallet
 services/payments/src/api/http/wallet.rs::list_transactions: denied  # the tenant's wallet transactions
 services/payments/src/api/http/wallet.rs::list_withdrawal_requests: denied  # the tenant's withdrawal requests
 services/payments/src/api/http/wallet.rs::request_withdrawal: denied  # moves the tenant's money
-services/payments/src/api/http/cod_batches.rs::confirm_own_batch: denied  # moves the tenant's money
-services/payments/src/api/http/cod_batches.rs::list_batches: denied  # every merchant's payouts
-services/payments/src/api/http/driver_cash.rs::list_balances: denied  # cash every driver holds
-services/payments/src/api/http/driver_cash.rs::record_hand_in: denied  # writes off a driver's cash
