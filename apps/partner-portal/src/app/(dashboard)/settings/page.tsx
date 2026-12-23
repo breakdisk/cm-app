@@ -352,8 +352,8 @@ export default function PartnerSettingsPage() {
       const updated = await carriersApi.update(carrierIdOf(carrier), {
         name:          form.name,
         contact_email: form.contact_email,
-        contact_phone: form.contact_phone || undefined,
-        // Sent even when empty: that is how the stored address is cleared.
+        // Both sent even when empty: that is how a stored value is cleared.
+        contact_phone: form.contact_phone.trim(),
         api_endpoint:  form.api_endpoint.trim(),
         sla: {
           on_time_target_pct: form.on_time_target_pct,
