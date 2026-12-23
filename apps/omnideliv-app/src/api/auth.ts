@@ -169,10 +169,54 @@ export async function currentToken(): Promise<string | null> {
   return cachedToken;
 }
 
-export async function signOut(): Promise<void> {
+/**
+ * Counts sign-outs. A refresh that started before one must neither store what it
+ * gets back nor clear whatever session came after.
+ */
+let signOutCount = 0;
+
+/** Forget the session on this phone. */
+async function clearSession(): Promise<void> {
   cachedToken = null;
   await SecureStore.deleteItemAsync(TOKEN_KEY);
   await SecureStore.deleteItemAsync(REFRESH_KEY);
+}
+
+const SIGN_OUT_TIMEOUT_MS = 5000;
+
+/**
+ * Tell the server to end this sign-in. Best effort and never awaited, and not
+ * through `apiFetch`, which answers a 401 by refreshing.
+ */
+function endServerSession(refreshToken: string): void {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), SIGN_OUT_TIMEOUT_MS);
+  void (async () => {
+    try {
+      await fetch(`${AUTH_BASE}/v1/auth/logout`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ refresh_token: refreshToken }),
+        signal: controller.signal,
+      });
+    } catch {
+      // Offline or timed out. Nothing to tell the customer.
+    } finally {
+      clearTimeout(timer);
+    }
+  })();
+}
+
+/**
+ * The customer asked to sign out. Always succeeds on the phone, online or not.
+ */
+export async function signOut(): Promise<void> {
+  signOutCount += 1;
+  cachedToken = null;
+  // Read before the store is cleared.
+  const refresh = await SecureStore.getItemAsync(REFRESH_KEY).catch(() => null);
+  if (refresh) endServerSession(refresh);
+  await clearSession();
 }
 
 /**
@@ -186,6 +230,7 @@ export async function signOut(): Promise<void> {
  * keeping the old one would make the *next* refresh fail.
  */
 export async function refreshSession(): Promise<string | null> {
+  const signOutsAtStart = signOutCount;
   const refresh = await SecureStore.getItemAsync(REFRESH_KEY);
   if (!refresh) return null;
 
@@ -196,26 +241,34 @@ export async function refreshSession(): Promise<string | null> {
     // Offline. Not a dead session — leave the tokens alone so it can retry.
     return null;
   }
+  if (signOutCount !== signOutsAtStart) return null;
   if (!res.ok) {
-    await signOut();
+    await clearSession();
     return null;
   }
 
   const body = (await res.json().catch(() => ({}))) as {
     data?: { access_token?: string; refresh_token?: string };
   };
+  // Signed out while we waited. Checked again here, with no await between this
+  // and the first write below.
+  if (signOutCount !== signOutsAtStart) return null;
   const token = body.data?.access_token;
   if (!token) {
-    await signOut();
+    await clearSession();
     return null;
   }
 
   cachedToken = token;
-  await SecureStore.setItemAsync(TOKEN_KEY, token);
-  if (body.data?.refresh_token) {
-    await SecureStore.setItemAsync(REFRESH_KEY, body.data.refresh_token);
-  }
-  return token;
+  // Both writes are queued before anything else can run, so a sign-out that
+  // starts now deletes after them.
+  await Promise.all([
+    SecureStore.setItemAsync(TOKEN_KEY, token),
+    body.data?.refresh_token
+      ? SecureStore.setItemAsync(REFRESH_KEY, body.data.refresh_token)
+      : Promise.resolve(),
+  ]);
+  return signOutCount === signOutsAtStart ? token : null;
 }
 
 /**
