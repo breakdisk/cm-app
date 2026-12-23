@@ -3,6 +3,7 @@ package io.logisticos.driver.feature.profile.presentation
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import dagger.hilt.android.lifecycle.HiltViewModel
+import io.logisticos.driver.core.network.auth.ServerSignOut
 import io.logisticos.driver.core.network.auth.SessionManager
 import io.logisticos.driver.core.network.service.DailyEarningItem
 import io.logisticos.driver.core.network.service.DriverOpsApiService
@@ -53,6 +54,7 @@ class ProfileViewModel @Inject constructor(
     private val paymentsApi: PaymentsApiService,
     private val okHttpClient: OkHttpClient,
     private val homeMoveApi: HomeMoveApiService,
+    private val serverSignOut: ServerSignOut,
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(
@@ -147,9 +149,13 @@ class ProfileViewModel @Inject constructor(
      * Order matters: cancelAll() unblocks any TokenAuthenticator.runBlocking
      * threads that occupy dispatcher slots waiting for a token refresh — without
      * this, sendOtp on the login screen queues forever behind them.
+     *
+     * The server is told last and not waited for, so this works offline.
      */
     fun logout() {
         okHttpClient.dispatcher.cancelAll()
+        val refreshToken = sessionManager.getRefreshToken()
         sessionManager.clearSession()
+        serverSignOut.send(refreshToken)
     }
 }

@@ -1058,3 +1058,5 @@ pub struct ReceiptTransition {
 pub mod job_chat;
 /// The customer's campaign inbox, read from `campaign_sends`.
 pub mod inbox;
+/// Event ids already acted on, so a repeat is ignored.
+pub mod processed_events;

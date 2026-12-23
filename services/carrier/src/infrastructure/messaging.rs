@@ -5,7 +5,7 @@ use logisticos_events::{
     envelope::Event,
     payloads::{
         CarrierAllocated, CarrierOnboarded, CarrierStatusChanged,
-        CarrierTrackingEvent, DeliveryCompleted, DeliveryFailed,
+        CarrierTrackingEvent,
     },
     producer::KafkaProducer,
     topics::{
@@ -18,12 +18,13 @@ use rdkafka::{
     consumer::{CommitMode, Consumer, StreamConsumer},
     message::Message,
 };
+use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 use uuid::Uuid;
 
 use crate::{
     domain::{
-        entities::CarrierId,
+        entities::{CarrierId, SlaStatus},
         repositories::{CarrierRepository, SlaRecordRepository},
     },
     infrastructure::{
@@ -89,11 +90,28 @@ impl CarrierPublisher {
 
 // ── Delivery outcome consumer ─────────────────────────────────────────────────
 
+/// Only what this service reads from driver-ops' `TaskCompleted`.
+#[derive(Debug, Serialize, Deserialize)]
+struct DeliveryCompleted {
+    shipment_id:  Uuid,
+    #[serde(alias = "completed_at")]
+    delivered_at: String,
+}
+
+/// Only what this service reads from driver-ops' `TaskFailed`.
+#[derive(Debug, Serialize, Deserialize)]
+struct DeliveryFailed {
+    shipment_id: Uuid,
+    #[serde(default)]
+    reason:      String,
+}
+
 /// Subscribes to `delivery.completed` and `delivery.failed` driver events.
 /// On each message:
-///   1. Looks up the SLA record by shipment_id to resolve the carrier.
+///   1. Looks up the event tenant's SLA record for the shipment to resolve the carrier.
 ///   2. Updates the SLA record (mark_delivered / mark_failed + save_outcome).
-///   3. Calls carrier.record_delivery(on_time) and saves the updated carrier.
+///   3. Calls carrier.record_delivery(on_time) and saves the updated carrier,
+///      only for the record's first outcome.
 pub async fn start_delivery_consumer(
     brokers: &str,
     group_id: &str,
@@ -166,12 +184,20 @@ async fn handle_delivery_completed(
         .map(|dt| dt.with_timezone(&chrono::Utc))
         .unwrap_or_else(|_| chrono::Utc::now());
 
-    let Some(mut sla) = sla_repo.find_by_shipment(payload.shipment_id).await? else {
+    let Some(mut sla) = sla_repo.find_for_tenant(event.tenant_id, payload.shipment_id).await? else {
         tracing::warn!(shipment_id = %payload.shipment_id, "No SLA record for delivered shipment — skipping");
         return Ok(());
     };
+    if sla.status == SlaStatus::Delivered {
+        return Ok(());
+    }
+    // A failed attempt has already counted this record against the carrier.
+    let first_outcome = sla.status == SlaStatus::InTransit;
     sla.mark_delivered(delivered_at);
     sla_repo.save_outcome(&sla).await?;
+    if !first_outcome {
+        return Ok(());
+    }
 
     let on_time = sla.on_time.unwrap_or(false);
     update_carrier_metrics(carrier_repo, sla.carrier_id, on_time).await
@@ -185,16 +211,15 @@ async fn handle_delivery_failed(
     let event: Event<DeliveryFailed> = serde_json::from_str(raw)?;
     let payload = &event.data;
 
-    // Only count as a final failure on the last attempt or explicit failure (no next attempt).
-    if payload.next_attempt_scheduled.is_some() {
-        tracing::debug!(shipment_id = %payload.shipment_id, "Delivery failed but has next attempt — deferring SLA verdict");
-        return Ok(());
-    }
-
-    let Some(mut sla) = sla_repo.find_by_shipment(payload.shipment_id).await? else {
+    let Some(mut sla) = sla_repo.find_for_tenant(event.tenant_id, payload.shipment_id).await? else {
         tracing::warn!(shipment_id = %payload.shipment_id, "No SLA record for failed shipment — skipping");
         return Ok(());
     };
+    // Repeat attempts and redeliveries must not count twice, and a late
+    // failure never undoes a delivery.
+    if sla.status != SlaStatus::InTransit {
+        return Ok(());
+    }
     sla.mark_failed(&payload.reason);
     sla_repo.save_outcome(&sla).await?;
 
@@ -427,4 +452,144 @@ fn build_booking_request(
         currency:             shipment["currency"].as_str().unwrap_or("PHP").into(),
         reference:            shipment["tracking_number"].as_str().map(String::from),
     })
+}
+
+#[cfg(test)]
+mod delivery_tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    use async_trait::async_trait;
+    use chrono::{Duration, Utc};
+    use logisticos_types::TenantId;
+
+    use crate::domain::{
+        entities::{Carrier, SlaCommitment, SlaRecord, SlaStatus, ZoneSlaRow},
+        repositories::BreachReasonRow,
+    };
+
+    const COMPLETED: &str = include_str!("../../../../libs/events/fixtures/delivery.completed.json");
+    const FAILED: &str = include_str!("../../../../libs/events/fixtures/delivery.failed.json");
+
+    struct OneCarrier(Mutex<Carrier>);
+
+    #[async_trait]
+    impl CarrierRepository for OneCarrier {
+        async fn find_by_id(&self, _: &CarrierId) -> anyhow::Result<Option<Carrier>> {
+            Ok(Some(self.0.lock().unwrap().clone()))
+        }
+        async fn find_by_code(&self, _: &TenantId, _: &str) -> anyhow::Result<Option<Carrier>> { Ok(None) }
+        async fn contact_email_in_use(&self, _: &TenantId, _: &str, _: Option<&CarrierId>) -> anyhow::Result<bool> { Ok(false) }
+        async fn list(&self, _: &TenantId, _: i64, _: i64) -> anyhow::Result<Vec<Carrier>> { Ok(vec![]) }
+        async fn list_active(&self, _: &TenantId) -> anyhow::Result<Vec<Carrier>> { Ok(vec![]) }
+        async fn save(&self, c: &Carrier) -> anyhow::Result<()> {
+            *self.0.lock().unwrap() = c.clone();
+            Ok(())
+        }
+    }
+
+    struct OneSla(Mutex<SlaRecord>);
+
+    #[async_trait]
+    impl SlaRecordRepository for OneSla {
+        async fn create(&self, _: &SlaRecord) -> anyhow::Result<()> { Ok(()) }
+        async fn find_for_tenant(&self, tenant: Uuid, id: Uuid) -> anyhow::Result<Option<SlaRecord>> {
+            let r = self.0.lock().unwrap().clone();
+            Ok((r.tenant_id == tenant && r.shipment_id == id).then_some(r))
+        }
+        async fn find_by_shipment(&self, _: Uuid) -> anyhow::Result<Option<SlaRecord>> {
+            panic!("events must be looked up within their tenant")
+        }
+        async fn save_outcome(&self, r: &SlaRecord) -> anyhow::Result<()> {
+            *self.0.lock().unwrap() = r.clone();
+            Ok(())
+        }
+        async fn list_by_carrier(&self, _: Uuid, _: i64, _: i64) -> anyhow::Result<Vec<SlaRecord>> { Ok(vec![]) }
+        async fn zone_summary(&self, _: Uuid, _: chrono::DateTime<Utc>, _: chrono::DateTime<Utc>) -> anyhow::Result<Vec<ZoneSlaRow>> { Ok(vec![]) }
+        async fn breach_reasons(&self, _: Uuid, _: chrono::DateTime<Utc>, _: chrono::DateTime<Utc>) -> anyhow::Result<Vec<BreachReasonRow>> { Ok(vec![]) }
+    }
+
+    fn setup() -> (OneCarrier, OneSla) {
+        let event: serde_json::Value = serde_json::from_str(COMPLETED).unwrap();
+        let carrier = Carrier::new(
+            TenantId::from_uuid(event["tenant_id"].as_str().unwrap().parse().unwrap()),
+            "Sample Carrier".into(),
+            "SMP".into(),
+            "ops@example.com".into(),
+            SlaCommitment { on_time_target_pct: 95.0, max_delivery_days: 3, penalty_per_breach: 0 },
+        );
+        let shipment_id = event["data"]["shipment_id"].as_str().unwrap().parse().unwrap();
+        let sla = SlaRecord::new(
+            carrier.tenant_id.inner(),
+            carrier.id.inner(),
+            shipment_id,
+            "zone".into(),
+            "standard".into(),
+            // Far enough past the fixture's completion time to count as on time.
+            "2026-01-16T00:00:00Z".parse::<chrono::DateTime<Utc>>().unwrap() + Duration::days(1),
+        );
+        (OneCarrier(Mutex::new(carrier)), OneSla(Mutex::new(sla)))
+    }
+
+    fn counts(c: &OneCarrier) -> (i64, i64, i64) {
+        let c = c.0.lock().unwrap();
+        (c.total_shipments, c.on_time_count, c.failed_count)
+    }
+
+    #[tokio::test]
+    async fn completed_is_recorded_once_however_often_it_arrives() {
+        let (carrier, sla) = setup();
+        for _ in 0..2 {
+            handle_delivery_completed(COMPLETED, &carrier, &sla).await.unwrap();
+        }
+        let r = sla.0.lock().unwrap().clone();
+        assert_eq!(r.status, SlaStatus::Delivered);
+        assert_eq!(r.delivered_at, Some("2026-01-15T08:30:00Z".parse().unwrap()));
+        assert_eq!(counts(&carrier), (1, 1, 0));
+    }
+
+    #[tokio::test]
+    async fn failed_is_recorded_once_however_often_it_arrives() {
+        let (carrier, sla) = setup();
+        for _ in 0..2 {
+            handle_delivery_failed(FAILED, &carrier, &sla).await.unwrap();
+        }
+        let r = sla.0.lock().unwrap().clone();
+        assert_eq!(r.status, SlaStatus::Failed);
+        assert_eq!(r.failure_reason.as_deref(), Some("Recipient not at address"));
+        assert_eq!(counts(&carrier), (1, 0, 1));
+    }
+
+    #[tokio::test]
+    async fn delivery_after_a_failed_attempt_updates_the_record_but_not_the_carrier() {
+        let (carrier, sla) = setup();
+        handle_delivery_failed(FAILED, &carrier, &sla).await.unwrap();
+        handle_delivery_completed(COMPLETED, &carrier, &sla).await.unwrap();
+        let r = sla.0.lock().unwrap().clone();
+        assert_eq!(r.status, SlaStatus::Delivered);
+        assert_eq!(r.on_time, Some(true));
+        assert_eq!(r.failure_reason, None);
+        assert_eq!(counts(&carrier), (1, 0, 1));
+    }
+
+    #[tokio::test]
+    async fn another_tenants_record_for_the_same_shipment_is_not_touched() {
+        let (carrier, sla) = setup();
+        sla.0.lock().unwrap().tenant_id = Uuid::new_v4();
+        handle_delivery_failed(FAILED, &carrier, &sla).await.unwrap();
+        handle_delivery_completed(COMPLETED, &carrier, &sla).await.unwrap();
+        assert_eq!(sla.0.lock().unwrap().status, SlaStatus::InTransit);
+        assert_eq!(counts(&carrier), (0, 0, 0));
+    }
+
+    #[tokio::test]
+    async fn a_failure_after_delivery_is_ignored() {
+        let (carrier, sla) = setup();
+        handle_delivery_completed(COMPLETED, &carrier, &sla).await.unwrap();
+        handle_delivery_failed(FAILED, &carrier, &sla).await.unwrap();
+        let r = sla.0.lock().unwrap().clone();
+        assert_eq!(r.status, SlaStatus::Delivered);
+        assert_eq!(r.failure_reason, None);
+        assert_eq!(counts(&carrier), (1, 1, 0));
+    }
 }

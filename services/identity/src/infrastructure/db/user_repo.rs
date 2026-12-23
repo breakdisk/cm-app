@@ -114,7 +114,6 @@ impl UserRepository for PgUserRepository {
                VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
                ON CONFLICT (id) DO UPDATE SET
                    email          = EXCLUDED.email,
-                   password_hash  = EXCLUDED.password_hash,
                    first_name     = EXCLUDED.first_name,
                    last_name      = EXCLUDED.last_name,
                    roles          = EXCLUDED.roles,
@@ -153,6 +152,59 @@ impl UserRepository for PgUserRepository {
         .fetch_all(&self.pool)
         .await?;
         Ok(rows.into_iter().map(User::from).collect())
+    }
+
+    async fn set_password(&self, id: &UserId, password_hash: &str) -> anyhow::Result<()> {
+        let mut tx = self.pool.begin().await?;
+        let locked = sqlx::query("SELECT 1 FROM identity.users WHERE id = $1 FOR UPDATE")
+            .bind(id.inner())
+            .fetch_optional(&mut *tx)
+            .await?;
+        anyhow::ensure!(locked.is_some(), "no user {id} to set a password for");
+        // Taken only now that the row is held: see `sessions_valid_from`.
+        let now = chrono::Utc::now();
+        sqlx::query(
+            r#"UPDATE identity.users
+               SET password_hash = $2, updated_at = $3, sessions_valid_from = $3
+               WHERE id = $1"#
+        )
+        .bind(id.inner())
+        .bind(password_hash)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn record_login(
+        &self,
+        id: &UserId,
+        verified_hash: &str,
+        at: chrono::DateTime<chrono::Utc>,
+    ) -> anyhow::Result<bool> {
+        let done = sqlx::query(
+            r#"UPDATE identity.users
+               SET last_login_at = $3, updated_at = $3
+               WHERE id = $1 AND password_hash = $2 AND is_active"#
+        )
+        .bind(id.inner())
+        .bind(verified_hash)
+        .bind(at)
+        .execute(&self.pool)
+        .await?;
+        Ok(done.rows_affected() == 1)
+    }
+
+    async fn sessions_valid_from(&self, id: &UserId) -> anyhow::Result<Option<chrono::DateTime<chrono::Utc>>> {
+        let value = sqlx::query_scalar::<_, Option<chrono::DateTime<chrono::Utc>>>(
+            // FOR SHARE waits for a password change that is being committed.
+            "SELECT sessions_valid_from FROM identity.users WHERE id = $1 FOR SHARE"
+        )
+        .bind(id.inner())
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(value.flatten())
     }
 }
 

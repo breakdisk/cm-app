@@ -8,7 +8,7 @@
  * managing that tenant sees the customer's bookings in their portal.
  */
 import * as SecureStore from 'expo-secure-store';
-import { getIdentityClient } from './client';
+import { getIdentityClient, noteSignOut } from './client';
 import { clearCachedTenant } from './tenant';
 
 const PROVIDER_SLUG_KEY = 'provider_slug';
@@ -107,18 +107,46 @@ export async function getStoredProviderSlug(): Promise<string> {
   return DEFAULT_PROVIDER_SLUG;
 }
 
+const SIGN_OUT_TIMEOUT_MS = 5000;
+
+/**
+ * Tell the server to end this sign-in. Best effort and never awaited: the phone
+ * signs out whether or not the server hears of it.
+ *
+ * Plain `fetch`, not the identity client, whose interceptors retry and answer a
+ * 401 by refreshing.
+ */
+function endServerSession(refreshToken: string): void {
+  const base = process.env.EXPO_PUBLIC_IDENTITY_URL || process.env.EXPO_PUBLIC_API_URL || 'http://localhost:8001';
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), SIGN_OUT_TIMEOUT_MS);
+  void (async () => {
+    try {
+      await fetch(`${base}/v1/auth/logout`, {
+        method:  'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body:    JSON.stringify({ refresh_token: refreshToken }),
+        signal:  controller.signal,
+      });
+    } catch {
+      // Offline or timed out. Nothing to tell the customer.
+    } finally {
+      clearTimeout(timer);
+    }
+  })();
+}
+
 export async function logout(): Promise<void> {
-  try {
-    const client = getIdentityClient();
-    await client.post('/v1/auth/logout').catch(() => {/* best-effort */});
-  } finally {
-    await SecureStore.deleteItemAsync('auth_token');
-    await SecureStore.deleteItemAsync('refresh_token');
-    await SecureStore.deleteItemAsync('customer_id');
-    await SecureStore.deleteItemAsync('customer_phone');
-    await SecureStore.deleteItemAsync(PROVIDER_SLUG_KEY);
-    clearCachedTenant();
-  }
+  noteSignOut();
+  // Read before the store is cleared.
+  const refreshToken = await SecureStore.getItemAsync('refresh_token').catch(() => null);
+  if (refreshToken) endServerSession(refreshToken);
+  await SecureStore.deleteItemAsync('auth_token');
+  await SecureStore.deleteItemAsync('refresh_token');
+  await SecureStore.deleteItemAsync('customer_id');
+  await SecureStore.deleteItemAsync('customer_phone');
+  await SecureStore.deleteItemAsync(PROVIDER_SLUG_KEY);
+  clearCachedTenant();
 }
 
 export async function getStoredToken(): Promise<string | null> {

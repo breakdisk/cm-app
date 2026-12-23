@@ -4,6 +4,7 @@ use uuid::Uuid;
 use validator::Validate;
 
 use logisticos_errors::{AppError, AppResult};
+use logisticos_outbound::check_url;
 
 use crate::domain::{
     entities::{Webhook, WebhookStatus},
@@ -132,10 +133,7 @@ pub struct CreateWebhookResult {
 }
 
 fn validate_url(url: &str) -> AppResult<()> {
-    let lower = url.to_ascii_lowercase();
-    if !lower.starts_with("http://") && !lower.starts_with("https://") {
-        return Err(AppError::Validation("URL must be http:// or https://".into()));
-    }
+    check_url(url).map_err(|e| AppError::Validation(e.to_string()))?;
     Ok(())
 }
 

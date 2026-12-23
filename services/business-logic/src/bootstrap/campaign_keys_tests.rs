@@ -4,11 +4,12 @@
 use std::sync::{Arc, Mutex};
 
 use axum::{routing::post, Json, Router};
+use logisticos_outbound::OutboundClient;
 use rdkafka::{producer::FutureProducer, ClientConfig};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use super::{inactive_context, record_occurrence, HttpActionExecutor};
+use super::{inactive_context, record_occurrence, HttpActionExecutor, WEBHOOK_TIMEOUT};
 use crate::application::services::{build_context, ActionExecutor};
 use crate::domain::entities::rule::RuleContext;
 
@@ -33,6 +34,7 @@ async fn marketing() -> (HttpActionExecutor, Arc<Mutex<Vec<Value>>>) {
         .expect("producer");
     let executor = HttpActionExecutor {
         http:           reqwest::Client::new(),
+        outbound:       OutboundClient::new(WEBHOOK_TIMEOUT).expect("outbound client"),
         engagement_url: String::new(),
         order_url:      String::new(),
         dispatch_url:   String::new(),

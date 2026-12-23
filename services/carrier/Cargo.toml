@@ -45,6 +45,7 @@ sha2.workspace        = true
 hmac.workspace        = true
 base64.workspace      = true
 reqwest.workspace     = true
+logisticos-outbound.workspace = true
 aws-sdk-s3.workspace  = true
 aws-config.workspace  = true
 
@@ -58,6 +59,7 @@ rdkafka.workspace = true
 tokio   = { workspace = true, features = ["macros", "rt-multi-thread"] }
 # `ServiceExt::oneshot` for driving the real router in tests/integration.
 tower   = { workspace = true, features = ["util"] }
+logisticos-outbound = { workspace = true, features = ["test-util"] }
 
 [build-dependencies]
 tonic-build.workspace       = true

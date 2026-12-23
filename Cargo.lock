@@ -2953,6 +2953,7 @@ dependencies = [
  "logisticos-common",
  "logisticos-errors",
  "logisticos-events",
+ "logisticos-outbound",
  "logisticos-tracing",
  "logisticos-types",
  "prost",
@@ -2965,6 +2966,7 @@ dependencies = [
  "thiserror 1.0.69",
  "tokio",
  "tonic",
+ "tower 0.4.13",
  "tower-http 0.5.2",
  "tracing",
  "uuid",
@@ -2989,6 +2991,7 @@ dependencies = [
  "logisticos-common",
  "logisticos-errors",
  "logisticos-events",
+ "logisticos-outbound",
  "logisticos-tracing",
  "logisticos-types",
  "prost",
@@ -3121,6 +3124,7 @@ dependencies = [
  "logisticos-auth",
  "logisticos-common",
  "logisticos-errors",
+ "logisticos-outbound",
  "logisticos-tracing",
  "logisticos-types",
  "reqwest",
@@ -3131,6 +3135,7 @@ dependencies = [
  "subtle",
  "thiserror 1.0.69",
  "tokio",
+ "tower 0.4.13",
  "tower-http 0.5.2",
  "tracing",
  "uuid",
@@ -3563,6 +3568,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "logisticos-outbound"
+version = "0.1.0"
+dependencies = [
+ "axum 0.7.9",
+ "reqwest",
+ "thiserror 1.0.69",
+ "tokio",
+]
+
+[[package]]
 name = "logisticos-payments"
 version = "0.1.0"
 dependencies = [
@@ -3706,12 +3721,14 @@ dependencies = [
  "chrono",
  "config",
  "dotenvy",
+ "futures",
  "hex",
  "hmac 0.12.1",
  "logisticos-auth",
  "logisticos-common",
  "logisticos-errors",
  "logisticos-events",
+ "logisticos-outbound",
  "logisticos-tracing",
  "logisticos-types",
  "rand 0.8.7",

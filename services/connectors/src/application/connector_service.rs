@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use axum::body::Bytes;
 use logisticos_errors::{AppError, AppResult};
+use logisticos_outbound::{check_url, OutboundClient};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -40,10 +41,29 @@ pub struct CredentialsSummary {
     pub created_at:      chrono::DateTime<chrono::Utc>,
 }
 
+/// Refuses a shop address we would later refuse to call. `shop_domain` is put
+/// into a URL, so it has to be a host name and nothing else.
+pub fn check_shop_addresses(config: &serde_json::Value) -> AppResult<()> {
+    let text = |key: &str| config.get(key).and_then(serde_json::Value::as_str);
+    let invalid = |key: &str, why: String| AppError::Validation(format!("config.{key}: {why}"));
+    if let Some(url) = text("store_url") {
+        check_url(url).map_err(|e| invalid("store_url", e.to_string()))?;
+    }
+    if let Some(domain) = text("shop_domain") {
+        if !domain.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-') {
+            return Err(invalid("shop_domain", "must be a host name only".into()));
+        }
+        check_url(&format!("https://{domain}"))
+            .map_err(|e| invalid("shop_domain", e.to_string()))?;
+    }
+    Ok(())
+}
+
 pub struct ConnectorService {
     pub creds_repo:   Arc<dyn CredentialsRepository>,
     pub order_intake: Arc<OrderIntakeClient>,
-    pub http:         reqwest::Client,
+    /// Only for the merchant's own shop.
+    pub http:         OutboundClient,
 }
 
 impl ConnectorService {
@@ -51,9 +71,7 @@ impl ConnectorService {
         creds_repo:   Arc<dyn CredentialsRepository>,
         order_intake: Arc<OrderIntakeClient>,
     ) -> Self {
-        let http = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(10))
-            .build()
+        let http = OutboundClient::new(std::time::Duration::from_secs(10))
             .expect("failed to build outbound HTTP client");
         Self { creds_repo, order_intake, http }
     }

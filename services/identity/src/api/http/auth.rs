@@ -1,4 +1,4 @@
-use axum::{extract::State, Json};
+use axum::{extract::State, http::StatusCode, Json};
 use std::sync::Arc;
 use crate::{
     api::http::AppState,
@@ -24,6 +24,16 @@ pub async fn refresh(
 ) -> Result<Json<serde_json::Value>, AppError> {
     let result = state.auth_service.refresh(cmd).await?;
     Ok(Json(serde_json::json!({ "data": result })))
+}
+
+/// Public: whoever holds the refresh token may end its sign-in. Access tokens
+/// already issued stay valid until they expire (1 hour).
+pub async fn logout(
+    State(state): State<Arc<AppState>>,
+    Json(cmd): Json<RefreshTokenCommand>,
+) -> Result<StatusCode, AppError> {
+    state.auth_service.logout(cmd).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 pub async fn forgot_password(

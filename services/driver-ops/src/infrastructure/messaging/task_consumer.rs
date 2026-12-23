@@ -2,7 +2,8 @@
 //!
 //! A failed event is retried, then dead-lettered (ADR-0020). Retrying is safe:
 //! both inserts skip existing rows, so a repeat never resets a task's state,
-//! and the push goes out only for the run that created the task.
+//! and the push goes out only for the run that created the task. No task is
+//! created for an assignment dispatch has since released.
 
 use std::sync::Arc;
 use logisticos_events::{
@@ -12,7 +13,7 @@ use logisticos_events::{
     retry::{Permanent, RetryPolicy},
     topics,
 };
-use sqlx::PgPool;
+use sqlx::{Acquire, PgPool};
 use tokio::sync::watch;
 use crate::infrastructure::external::FcmClient;
 
@@ -106,6 +107,14 @@ async fn handle_task_assigned(
     .fetch_one(pool)
     .await?;
 
+    // One transaction with the insert, so a release and this task are ordered
+    // whichever comes first.
+    let mut tx = pool.begin().await?;
+    if assignment_released(&mut tx, t.assignment_id).await? {
+        tracing::info!(task_id = %t.task_id, assignment_id = %t.assignment_id, "task consumer: assignment already released — no task");
+        return Ok(());
+    }
+
     let inserted = sqlx::query(
         r#"
         INSERT INTO driver_ops.tasks (
@@ -176,8 +185,9 @@ async fn handle_task_assigned(
     .bind(t.delivery_lat)
     .bind(t.delivery_lng)
     .bind(t.payout_cents)   // contractual snapshot from dispatch; NULL = full-time
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
 
     if inserted.rows_affected() == 0 {
         tracing::debug!(task_id = %t.task_id, "task consumer: task already exists");
@@ -226,6 +236,38 @@ async fn handle_task_assigned(
     }
 
     Ok(())
+}
+
+/// Whether dispatch took the job back after publishing it. The share lock holds
+/// off a release until the task is in, where the release then cancels it.
+///
+/// A task is never lost to this check: if dispatch's table cannot be read, the
+/// answer is no.
+async fn assignment_released(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    assignment_id: uuid::Uuid,
+) -> anyhow::Result<bool> {
+    // A savepoint, so a failed read leaves the transaction usable.
+    let mut read = tx.begin().await?;
+    let row = sqlx::query_as::<_, (String, Option<String>)>(
+        "SELECT status, rejection_reason FROM dispatch.driver_assignments WHERE id = $1 FOR SHARE",
+    )
+    .bind(assignment_id)
+    .fetch_optional(&mut *read)
+    .await;
+    match row {
+        Ok(row) => {
+            read.commit().await?;
+            Ok(row.is_some_and(|(status, reason)| {
+                status == "cancelled" && reason.is_some_and(|r| r.ends_with(": released"))
+            }))
+        }
+        Err(e) => {
+            read.rollback().await?;
+            tracing::warn!(%assignment_id, err = %e, "task consumer: assignment not readable — creating the task");
+            Ok(false)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -321,6 +363,119 @@ mod tests {
         let Some(pool) = pool().await else { return };
         let err = handle_task_assigned(br#"{"data":{}}"#, &pool, None, &NOOP).await.expect_err("no fields");
         assert!(logisticos_events::retry::Permanent::is(&err), "{err:#}");
+    }
+
+    /// A database of its own, since dispatch's table may or may not be there.
+    struct Scratch {
+        admin: PgPool,
+        name: String,
+        pool: PgPool,
+    }
+
+    impl Scratch {
+        async fn create() -> Option<Self> {
+            let admin = pool().await?;
+            let name = format!("tasks_{}", Uuid::new_v4().simple());
+            sqlx::query(&format!(r#"CREATE DATABASE "{name}""#)).execute(&admin).await.expect("database");
+            let pool = sqlx::postgres::PgPoolOptions::new()
+                .max_connections(4)
+                .connect_with(admin.connect_options().as_ref().clone().database(&name))
+                .await
+                .expect("connect scratch");
+            for sql in [r#"CREATE EXTENSION IF NOT EXISTS "uuid-ossp""#, "CREATE EXTENSION IF NOT EXISTS postgis"] {
+                sqlx::query(sql).execute(&pool).await.expect("extension");
+            }
+            logisticos_common::migrations::run(&pool, "driver_ops", &sqlx::migrate!("./migrations"))
+                .await
+                .expect("migrate");
+            Some(Self { admin, name, pool })
+        }
+
+        /// The columns of dispatch's table that the consumer reads.
+        async fn assignment(&self, status: &str, reason: Option<&str>) -> Uuid {
+            for sql in [
+                "CREATE SCHEMA IF NOT EXISTS dispatch",
+                "CREATE TABLE IF NOT EXISTS dispatch.driver_assignments
+                    (id UUID PRIMARY KEY, status TEXT NOT NULL, rejection_reason TEXT)",
+            ] {
+                sqlx::query(sql).execute(&self.pool).await.expect("fixture");
+            }
+            let id = Uuid::new_v4();
+            sqlx::query("INSERT INTO dispatch.driver_assignments VALUES ($1, $2, $3)")
+                .bind(id).bind(status).bind(reason)
+                .execute(&self.pool).await.expect("assignment");
+            id
+        }
+
+        /// Delivers a task for `assignment_id` and says how many tasks it made.
+        async fn deliver(&self, assignment_id: Uuid) -> i64 {
+            let task_id = Uuid::new_v4();
+            let mut event: serde_json::Value = serde_json::from_slice(&assignment(task_id)).expect("payload");
+            event["data"]["assignment_id"] = serde_json::json!(assignment_id);
+            let payload = serde_json::to_vec(&event).expect("payload");
+            handle_task_assigned(&payload, &self.pool, None, &NOOP).await.expect("handled");
+            tasks(&self.pool, task_id).await
+        }
+
+        async fn drop_db(self) {
+            self.pool.close().await;
+            let _ = sqlx::query(&format!(r#"DROP DATABASE IF EXISTS "{}" WITH (FORCE)"#, self.name))
+                .execute(&self.admin)
+                .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_task_arriving_after_its_assignment_was_released_is_not_created() {
+        let Some(s) = Scratch::create().await else { return };
+        for reason in ["ops: released", "dispatch failed: released", "orphaned: released"] {
+            let released = s.assignment("cancelled", Some(reason)).await;
+            assert_eq!(s.deliver(released).await, 0, "{reason}");
+        }
+        s.drop_db().await;
+    }
+
+    #[tokio::test]
+    async fn any_other_assignment_gets_its_task() {
+        let Some(s) = Scratch::create().await else { return };
+        for (status, reason) in [
+            ("pending", None),
+            // Freed for new work; the job stayed with the driver.
+            ("cancelled", Some("orphaned: pending > stale threshold")),
+            ("cancelled", None),
+        ] {
+            let assignment = s.assignment(status, reason).await;
+            assert_eq!(s.deliver(assignment).await, 1, "{status} {reason:?}");
+        }
+        assert_eq!(s.deliver(Uuid::new_v4()).await, 1, "no such assignment");
+        s.drop_db().await;
+    }
+
+    #[tokio::test]
+    async fn a_release_in_progress_is_waited_for() {
+        let Some(s) = Scratch::create().await else { return };
+        let id = s.assignment("accepted", None).await;
+        let mut release = s.pool.begin().await.expect("tx");
+        sqlx::query("UPDATE dispatch.driver_assignments SET status = 'cancelled', rejection_reason = 'ops: released' WHERE id = $1")
+            .bind(id).execute(&mut *release).await.expect("release");
+
+        let (_, made) = tokio::join!(
+            async {
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                release.commit().await.expect("commit");
+            },
+            s.deliver(id),
+        );
+
+        assert_eq!(made, 0);
+        s.drop_db().await;
+    }
+
+    #[tokio::test]
+    async fn a_task_is_not_lost_when_dispatchs_schema_cannot_be_read() {
+        let Some(s) = Scratch::create().await else { return };
+        assert_eq!(s.deliver(Uuid::new_v4()).await, 1);
+        s.drop_db().await;
     }
 
     /// The database refuses the first insert. The consumer must run the event

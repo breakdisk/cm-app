@@ -10,7 +10,6 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 use rdkafka::{
     consumer::{CommitMode, Consumer, StreamConsumer},
-    message::{BorrowedMessage, Headers},
     Message,
 };
 use serde::Deserialize;
@@ -21,29 +20,40 @@ use logisticos_events::topics;
 use crate::domain::entities::ShipmentEvent;
 use crate::infrastructure::db::AnalyticsDb;
 
+/// The shared event envelope. A missing tenant reads as nil so it is skipped
+/// the same way as an explicit nil one.
+#[derive(Debug, Deserialize)]
+struct Envelope {
+    id:        Uuid,
+    time:      DateTime<Utc>,
+    #[serde(default)]
+    tenant_id: Uuid,
+    data:      serde_json::Value,
+}
+
 #[derive(Debug, Deserialize)]
 struct ShipmentCreated {
     shipment_id:  Uuid,
-    // Part of the wire/row contract; declared so the shape is documented, not consumed here.
-    #[allow(dead_code)]
-    merchant_id:  Uuid,
     service_type: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 struct DeliveryCompleted {
-    shipment_id:         Uuid,
-    driver_id:           Uuid,
-    delivered_at:        String,
+    shipment_id:    Uuid,
+    driver_id:      Option<Uuid>,
+    #[serde(alias = "completed_at")]
+    delivered_at:   Option<DateTime<Utc>>,
     /// Present if ETA was set and delivery was on time.
-    on_time:             Option<bool>,
-    delivery_hours:      Option<f64>,
+    on_time:        Option<bool>,
+    delivery_hours: Option<f64>,
 }
 
 #[derive(Debug, Deserialize)]
 struct DeliveryFailed {
-    shipment_id: Uuid,
-    driver_id:   Uuid,
+    shipment_id:  Uuid,
+    driver_id:    Option<Uuid>,
+    #[serde(alias = "failed_at")]
+    attempted_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -71,7 +81,7 @@ pub async fn run_consumer(consumer: Arc<StreamConsumer>, db: Arc<AnalyticsDb>) {
     loop {
         match consumer.recv().await {
             Ok(msg) => {
-                if let Err(e) = handle_message(&msg, &db).await {
+                if let Err(e) = handle(&db, msg.topic(), msg.payload().unwrap_or_default()).await {
                     tracing::warn!(
                         topic = msg.topic(),
                         offset = msg.offset(),
@@ -89,100 +99,67 @@ pub async fn run_consumer(consumer: Arc<StreamConsumer>, db: Arc<AnalyticsDb>) {
     }
 }
 
-async fn handle_message(msg: &BorrowedMessage<'_>, db: &Arc<AnalyticsDb>) -> anyhow::Result<()> {
-    let payload = match msg.payload() { Some(p) => p, None => return Ok(()) };
-
-    let tenant_id = extract_tenant_id(msg)?;
-
-    match msg.topic() {
-        topics::SHIPMENT_CREATED => {
-            let data: ShipmentCreated = serde_json::from_slice(payload)?;
-            db.insert_event(&ShipmentEvent {
-                id:               Uuid::new_v4(),
-                tenant_id,
-                shipment_id:      data.shipment_id,
-                event_type:       "created".into(),
-                driver_id:        None,
-                service_type:     data.service_type,
-                cod_amount_cents: None,
-                on_time:          None,
-                delivery_hours:   None,
-                occurred_at:      Utc::now(),
-            })
-            .await?;
-        }
-        topics::DELIVERY_COMPLETED => {
-            let data: DeliveryCompleted = serde_json::from_slice(payload)?;
-            let occurred_at = data.delivered_at.parse::<DateTime<Utc>>().unwrap_or_else(|_| Utc::now());
-            db.insert_event(&ShipmentEvent {
-                id:               Uuid::new_v4(),
-                tenant_id,
-                shipment_id:      data.shipment_id,
-                event_type:       "delivered".into(),
-                driver_id:        Some(data.driver_id),
-                service_type:     None,
-                cod_amount_cents: None,
-                on_time:          data.on_time,
-                delivery_hours:   data.delivery_hours,
-                occurred_at,
-            })
-            .await?;
-        }
-        topics::DELIVERY_FAILED => {
-            let data: DeliveryFailed = serde_json::from_slice(payload)?;
-            db.insert_event(&ShipmentEvent {
-                id:               Uuid::new_v4(),
-                tenant_id,
-                shipment_id:      data.shipment_id,
-                event_type:       "failed".into(),
-                driver_id:        Some(data.driver_id),
-                service_type:     None,
-                cod_amount_cents: None,
-                on_time:          Some(false),
-                delivery_hours:   None,
-                occurred_at:      Utc::now(),
-            })
-            .await?;
-        }
-        topics::SHIPMENT_CANCELLED => {
-            let data: ShipmentCancelled = serde_json::from_slice(payload)?;
-            db.insert_event(&ShipmentEvent {
-                id:               Uuid::new_v4(),
-                tenant_id,
-                shipment_id:      data.shipment_id,
-                event_type:       "cancelled".into(),
-                driver_id:        None,
-                service_type:     None,
-                cod_amount_cents: None,
-                on_time:          None,
-                delivery_hours:   None,
-                occurred_at:      Utc::now(),
-            })
-            .await?;
-        }
-        topics::COD_COLLECTED => {
-            let data: CodCollected = serde_json::from_slice(payload)?;
-            // Update the COD amount on the most recent delivered event for this shipment.
-            db.update_cod_amount(data.shipment_id, data.amount_cents).await?;
-        }
-        _ => {}
+/// Records one message. Separate from the Kafka loop so it can be tested.
+pub async fn handle(db: &AnalyticsDb, topic: &str, payload: &[u8]) -> anyhow::Result<()> {
+    if payload.is_empty() {
+        return Ok(()); // tombstone
+    }
+    let envelope: Envelope = serde_json::from_slice(payload)?;
+    if envelope.tenant_id.is_nil() {
+        tracing::warn!(topic, event_id = %envelope.id, "Event has no tenant; not recorded");
+        return Ok(());
     }
 
-    Ok(())
-}
+    // The row takes the event's id, so a redelivery is not counted twice.
+    let row = |shipment_id: Uuid, event_type: &str| ShipmentEvent {
+        id:               envelope.id,
+        tenant_id:        envelope.tenant_id,
+        shipment_id,
+        event_type:       event_type.into(),
+        driver_id:        None,
+        service_type:     None,
+        cod_amount_cents: None,
+        on_time:          None,
+        delivery_hours:   None,
+        occurred_at:      envelope.time,
+    };
+    let data = envelope.data.clone();
 
-fn extract_tenant_id(msg: &BorrowedMessage<'_>) -> anyhow::Result<Uuid> {
-    msg.headers()
-        .and_then(|h| {
-            h.iter().find_map(|header| {
-                if header.key == "tenant_id" {
-                    header.value
-                        .and_then(|v| std::str::from_utf8(v).ok())
-                        .and_then(|s: &str| s.parse::<Uuid>().ok())
-                } else {
-                    None
-                }
-            })
-        })
-        .ok_or_else(|| anyhow::anyhow!("Missing tenant_id header on topic {}", msg.topic()))
+    let event = match topic {
+        topics::SHIPMENT_CREATED => {
+            let d: ShipmentCreated = serde_json::from_value(data)?;
+            ShipmentEvent { service_type: d.service_type, ..row(d.shipment_id, "created") }
+        }
+        topics::DELIVERY_COMPLETED => {
+            let d: DeliveryCompleted = serde_json::from_value(data)?;
+            ShipmentEvent {
+                driver_id:      d.driver_id,
+                on_time:        d.on_time,
+                delivery_hours: d.delivery_hours,
+                occurred_at:    d.delivered_at.unwrap_or(envelope.time),
+                ..row(d.shipment_id, "delivered")
+            }
+        }
+        topics::DELIVERY_FAILED => {
+            let d: DeliveryFailed = serde_json::from_value(data)?;
+            ShipmentEvent {
+                driver_id:   d.driver_id,
+                on_time:     Some(false),
+                occurred_at: d.attempted_at.unwrap_or(envelope.time),
+                ..row(d.shipment_id, "failed")
+            }
+        }
+        topics::SHIPMENT_CANCELLED => {
+            let d: ShipmentCancelled = serde_json::from_value(data)?;
+            row(d.shipment_id, "cancelled")
+        }
+        topics::COD_COLLECTED => {
+            let d: CodCollected = serde_json::from_value(data)?;
+            // Update the COD amount on the delivered event for this shipment.
+            return db.update_cod_amount(envelope.tenant_id, d.shipment_id, d.amount_cents).await;
+        }
+        _ => return Ok(()),
+    };
+
+    db.insert_event(&event).await
 }

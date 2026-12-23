@@ -13,6 +13,7 @@ members = [
     "libs/geo",
     "libs/ai-client",
     "libs/agent-runtime",
+    "libs/outbound",
 
     # Microservices
     "services/identity",
@@ -163,6 +164,7 @@ logisticos-events  = { path = "libs/events" }
 logisticos-geo     = { path = "libs/geo" }
 logisticos-ai      = { path = "libs/ai-client" }
 logisticos-agent-runtime = { path = "libs/agent-runtime" }
+logisticos-outbound = { path = "libs/outbound" }
 omnideliv-mesh   = { path = "services/omnideliv/crates/mesh" }
 
 [profile.release]

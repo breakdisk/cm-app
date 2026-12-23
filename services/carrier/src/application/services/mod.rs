@@ -12,6 +12,7 @@ use sha2::{Sha256, Digest};
 use uuid::Uuid;
 
 use logisticos_errors::{AppError, AppResult};
+use logisticos_outbound::check_url;
 use logisticos_types::TenantId;
 
 use crate::{
@@ -157,7 +158,16 @@ impl CarrierService {
             carrier.contact_email = v;
         }
         if let Some(v) = cmd.contact_phone  { carrier.contact_phone = Some(v); }
-        if let Some(v) = cmd.api_endpoint   { carrier.api_endpoint = Some(v); }
+        // Only a new value is checked, so one stored earlier does not block
+        // other changes. Empty clears it.
+        if let Some(v) = cmd.api_endpoint {
+            if v.is_empty() {
+                carrier.api_endpoint = None;
+            } else if carrier.api_endpoint.as_ref() != Some(&v) {
+                check_url(&v).map_err(|e| AppError::Validation(format!("api_endpoint: {e}")))?;
+                carrier.api_endpoint = Some(v);
+            }
+        }
         if let Some(v) = cmd.sla {
             // Clamp + sanity so a slip in the UI can't post 110% targets.
             carrier.sla = SlaCommitment {
@@ -414,6 +424,8 @@ impl CarrierService {
 mod sla_record_tests {
     use super::*;
     use std::sync::Mutex;
+    use std::net::SocketAddr;
+    use logisticos_outbound::OutboundClient;
     use chrono::{DateTime, Utc};
     use logisticos_events::{producer::KafkaProducer, topics};
     use rdkafka::{
@@ -455,6 +467,7 @@ mod sla_record_tests {
             self.created.lock().unwrap().push(r.clone());
             Ok(())
         }
+        async fn find_for_tenant(&self, _: Uuid, _: Uuid) -> anyhow::Result<Option<SlaRecord>> { Ok(None) }
         async fn find_by_shipment(&self, _: Uuid) -> anyhow::Result<Option<SlaRecord>> { Ok(None) }
         async fn save_outcome(&self, _: &SlaRecord) -> anyhow::Result<()> { Ok(()) }
         async fn list_by_carrier(&self, _: Uuid, _: i64, _: i64) -> anyhow::Result<Vec<SlaRecord>> { Ok(vec![]) }
@@ -471,7 +484,14 @@ mod sla_record_tests {
 
     /// An in-process broker (the publisher holds a concrete `KafkaProducer`),
     /// whose address lets a test read the allocation topic back.
-    fn harness(repo: FakeCarriers) -> Harness {
+    /// `local` is the one local webhook listener the client may reach.
+    fn harness(repo: FakeCarriers, local: Option<SocketAddr>) -> Harness {
+        let timeout = Duration::from_secs(5);
+        let http = match local {
+            Some(addr) => OutboundClient::allowing(timeout, addr),
+            None => OutboundClient::new(timeout),
+        }
+        .expect("client");
         let cluster = rdkafka::mocking::MockCluster::new(1).expect("mock kafka cluster");
         let brokers = cluster.bootstrap_servers();
         let producer = Arc::new(KafkaProducer::new(&brokers).expect("producer"));
@@ -480,7 +500,7 @@ mod sla_record_tests {
             Arc::new(repo),
             sla.clone(),
             Arc::new(CarrierPublisher::new(producer)),
-            Arc::new(crate::infrastructure::external::ExternalCarrierClient::new(None)),
+            Arc::new(crate::infrastructure::external::ExternalCarrierClient::with_client(http, None)),
         );
         Harness { svc, sla, brokers, _cluster: cluster }
     }
@@ -535,10 +555,11 @@ mod sla_record_tests {
     async fn sla_record_for_own_carrier_is_created() {
         let tenant = Uuid::new_v4();
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-        let endpoint = format!("http://{}/hook", listener.local_addr().expect("addr"));
+        let addr = listener.local_addr().expect("addr");
+        let endpoint = format!("http://{addr}/hook");
         let own = carrier(tenant, Some(endpoint));
         let rec = record(tenant, own.id.inner());
-        let h = harness(FakeCarriers { carriers: Mutex::new(vec![own]), fail: false });
+        let h = harness(FakeCarriers { carriers: Mutex::new(vec![own]), fail: false }, Some(addr));
         let server = tokio::spawn(serve_one(listener));
 
         let saved = h.svc.create_sla_record(rec.clone(), 1_500, "hub_auto".into()).await
@@ -555,10 +576,12 @@ mod sla_record_tests {
     async fn sla_record_for_another_tenants_carrier_is_refused_and_writes_nothing() {
         let (tenant_a, tenant_b) = (Uuid::new_v4(), Uuid::new_v4());
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-        let endpoint = format!("http://{}/hook", listener.local_addr().expect("addr"));
+        // Reachable, so that only the tenant rule keeps it from being called.
+        let addr = listener.local_addr().expect("addr");
+        let endpoint = format!("http://{addr}/hook");
         let foreign = carrier(tenant_b, Some(endpoint));
         let rec = record(tenant_a, foreign.id.inner());
-        let h = harness(FakeCarriers { carriers: Mutex::new(vec![foreign]), fail: false });
+        let h = harness(FakeCarriers { carriers: Mutex::new(vec![foreign]), fail: false }, Some(addr));
 
         let err = h.svc.create_sla_record(rec, 1_500, "hub_auto".into()).await
             .expect_err("another tenant's carrier is refused");
@@ -575,7 +598,7 @@ mod sla_record_tests {
     #[tokio::test]
     async fn sla_record_for_unknown_carrier_is_refused() {
         let tenant = Uuid::new_v4();
-        let h = harness(FakeCarriers::default());
+        let h = harness(FakeCarriers::default(), None);
 
         let err = h.svc.create_sla_record(record(tenant, Uuid::new_v4()), 0, "hub_auto".into()).await
             .expect_err("unknown carrier is refused");
@@ -590,7 +613,7 @@ mod sla_record_tests {
         let tenant = Uuid::new_v4();
         let own = carrier(tenant, None);
         let rec = record(tenant, own.id.inner());
-        let h = harness(FakeCarriers { carriers: Mutex::new(vec![own]), fail: true });
+        let h = harness(FakeCarriers { carriers: Mutex::new(vec![own]), fail: true }, None);
 
         let err = h.svc.create_sla_record(rec, 0, "hub_auto".into()).await
             .expect_err("a lookup failure never falls through to the insert");

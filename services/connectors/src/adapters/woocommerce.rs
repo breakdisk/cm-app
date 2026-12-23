@@ -2,8 +2,11 @@
 
 use base64::Engine as _;
 use logisticos_errors::{AppError, AppResult};
+use logisticos_outbound::{read_capped, OutboundClient};
+use reqwest::Method;
 use serde::Deserialize;
 
+use crate::adapters::ERROR_BODY_BYTES;
 use crate::{
     domain::entities::ConnectorCredentials,
     infrastructure::order_intake_client::{AddressPayload, InternalCreateShipmentRequest},
@@ -158,7 +161,7 @@ pub fn map_to_command(
 /// Push AWB and tracking URL back to WooCommerce via order meta_data.
 /// Uses HTTP Basic Auth (consumer_key:consumer_secret).
 pub async fn push_tracking_back(
-    client: &reqwest::Client,
+    client: &OutboundClient,
     creds: &ConnectorCredentials,
     order_id: u64,
     awb: &str,
@@ -204,7 +207,11 @@ pub async fn push_tracking_back(
         .encode(format!("{consumer_key}:{consumer_secret}"));
 
     let resp = client
-        .put(&url)
+        .request(Method::PUT, &url)
+        .map_err(|e| AppError::ExternalService {
+            service: "woocommerce".into(),
+            message: e.to_string(),
+        })?
         .header("Authorization", format!("Basic {credentials}"))
         .header("Content-Type", "application/json")
         .json(&body)
@@ -217,7 +224,7 @@ pub async fn push_tracking_back(
 
     if !resp.status().is_success() {
         let status = resp.status();
-        let text   = resp.text().await.unwrap_or_default();
+        let text   = read_capped(resp, ERROR_BODY_BYTES).await;
         return Err(AppError::ExternalService {
             service: "woocommerce".into(),
             message: format!("tracking push-back failed: HTTP {status} — {text}"),

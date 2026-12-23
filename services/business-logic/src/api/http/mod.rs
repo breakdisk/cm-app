@@ -19,11 +19,13 @@ use uuid::Uuid;
 
 use logisticos_auth::middleware::AuthClaims;
 use logisticos_errors::AppError;
+use logisticos_outbound::check_url;
 
 use crate::{
     application::services::RuleRepository,
     domain::entities::rule::{
         AutomationRule, RuleAction, RuleCondition, RuleTrigger, SHIPMENT_DELAYED_MAX_MINUTES,
+        WEBHOOK_METHODS,
     },
     infrastructure::db::PgRuleRepository,
 };
@@ -137,6 +139,23 @@ pub fn ensure_trigger_available(trigger: &RuleTrigger) -> Result<(), AppError> {
     }
 }
 
+/// Refuse a `WebhookCall` that could not be sent: the URL must be on the public
+/// internet. Rules already stored still load, and fail when run.
+fn ensure_actions_allowed(actions: &[RuleAction]) -> Result<(), AppError> {
+    for action in actions {
+        if let RuleAction::WebhookCall { url, method } = action {
+            check_url(url).map_err(|e| AppError::Validation(format!("WebhookCall.url: {e}")))?;
+            if !WEBHOOK_METHODS.contains(&method.to_uppercase().as_str()) {
+                return Err(AppError::Validation(format!(
+                    "WebhookCall.method must be one of {}",
+                    WEBHOOK_METHODS.join(", ")
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn create_rule(
     State(state): State<AppState>,
     claims: AuthClaims,
@@ -145,6 +164,7 @@ async fn create_rule(
     if body.actions.is_empty() {
         return Err(AppError::Validation("rules must have at least one action".into()));
     }
+    ensure_actions_allowed(&body.actions)?;
     ensure_trigger_available(&body.trigger)?;
 
     let rule = AutomationRule {
@@ -206,6 +226,8 @@ async fn update_rule(
     Path(id): Path<Uuid>,
     Json(body): Json<UpdateRuleBody>,
 ) -> impl IntoResponse {
+    ensure_actions_allowed(&body.actions)?;
+
     let mut rule = state.pg_repo
         .find_by_id(id)
         .await
@@ -476,6 +498,7 @@ async fn mcp_handler(
                         if actions.is_empty() {
                             return Err("actions must not be empty".to_owned());
                         }
+                        ensure_actions_allowed(&actions).map_err(|e| e.to_string())?;
                         ensure_trigger_available(&trigger).map_err(|e| e.to_string())?;
                         let conditions: Vec<RuleCondition> = args["conditions"]
                             .as_array()
