@@ -53,3 +53,26 @@ it('does not restore the session when sign-out lands during a refresh', async ()
   await expect(SecureStore.getItemAsync('auth_token')).resolves.toBeNull();
   expect(mockInstance).not.toHaveBeenCalled();
 });
+
+it('keeps the refresh token after a failed refresh, so signing out still reaches the server', async () => {
+  const fetchMock = jest.fn(async () => ({ ok: true, status: 204 }));
+  global.fetch = fetchMock as unknown as typeof fetch;
+  await SecureStore.setItemAsync('auth_token', 'expired');
+  await SecureStore.setItemAsync('refresh_token', 'refresh-1');
+  await SecureStore.setItemAsync('push_token', 'push-1');
+
+  mockInstance.interceptors.response.use.mockClear();
+  createApiClient('http://api.test');
+  const onError = mockInstance.interceptors.response.use.mock.calls[0][1];
+  mockInstance.post.mockRejectedValue(new Error('refused'));
+
+  await expect(onError({ config: { headers: {} }, response: { status: 401 }, message: 'expired' }))
+    .rejects.toMatchObject({ status: 401 });
+  // Screens go by this one: the session counts as expired.
+  await expect(SecureStore.getItemAsync('auth_token')).resolves.toBeNull();
+
+  await logout();
+  const [, init] = fetchMock.mock.calls[0] as unknown as [string, { body: string }];
+  expect(JSON.parse(init.body)).toEqual({ refresh_token: 'refresh-1', push_token: 'push-1' });
+  await expect(SecureStore.getItemAsync('refresh_token')).resolves.toBeNull();
+});

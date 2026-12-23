@@ -95,8 +95,9 @@ export function createApiClient(baseURL: string): AxiosInstance {
           console.error('Token refresh failed:', refreshError);
           // After a sign-out the store belongs to whoever signs in next.
           if (signOutCount === signOutsAtStart) {
+            // The refresh token stays: signing out needs it to end the sign-in and
+            // to stop this phone's notifications, and a lost connection can recover.
             await SecureStore.deleteItemAsync('auth_token');
-            await SecureStore.deleteItemAsync('refresh_token');
           }
         }
       }
