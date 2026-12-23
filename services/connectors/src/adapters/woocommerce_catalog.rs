@@ -18,8 +18,11 @@
 //! 3. **Tags arrive as objects, not a comma-separated string.**
 
 use logisticos_errors::{AppError, AppResult};
+use logisticos_outbound::{read_capped, OutboundClient};
+use reqwest::Method;
 use serde::Deserialize;
 
+use crate::adapters::ERROR_BODY_BYTES;
 use crate::adapters::shopify_catalog::IngestItem;
 use crate::domain::entities::ConnectorCredentials;
 
@@ -225,7 +228,7 @@ fn basic_auth(creds: &ConnectorCredentials) -> AppResult<String> {
 
 /// Read a merchant's whole product catalog, variations included.
 pub async fn fetch_products(
-    client: &reqwest::Client,
+    client: &OutboundClient,
     creds: &ConnectorCredentials,
 ) -> AppResult<Mapped> {
     let store_url = creds.woo_store_url().ok_or_else(|| AppError::ExternalService {
@@ -303,9 +306,13 @@ pub async fn fetch_products(
     Ok(mapped)
 }
 
-async fn get(client: &reqwest::Client, url: &str, auth: &str) -> AppResult<reqwest::Response> {
+async fn get(client: &OutboundClient, url: &str, auth: &str) -> AppResult<reqwest::Response> {
     let resp = client
-        .get(url)
+        .request(Method::GET, url)
+        .map_err(|e| AppError::ExternalService {
+            service: "woocommerce".into(),
+            message: e.to_string(),
+        })?
         .header(reqwest::header::AUTHORIZATION, format!("Basic {auth}"))
         .send()
         .await
@@ -316,7 +323,7 @@ async fn get(client: &reqwest::Client, url: &str, auth: &str) -> AppResult<reqwe
 
     if !resp.status().is_success() {
         let status = resp.status();
-        let text   = resp.text().await.unwrap_or_default();
+        let text   = read_capped(resp, ERROR_BODY_BYTES).await;
         return Err(AppError::ExternalService {
             service: "woocommerce".into(),
             message: format!("product fetch failed: HTTP {status} — {text}"),

@@ -666,10 +666,10 @@ components:
         url:
           type: string
           format: uri
-          description: "[WebhookCall] Webhook endpoint URL"
+          description: "[WebhookCall] Webhook endpoint URL. http or https, on the public internet, with no user name or password"
         method:
           type: string
-          enum: [GET, POST, PUT, PATCH]
+          enum: [GET, POST, PUT, PATCH, DELETE]
           description: "[WebhookCall] HTTP method"
         # LogAuditEvent
         event_type:

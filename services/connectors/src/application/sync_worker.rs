@@ -22,6 +22,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use logisticos_outbound::OutboundClient;
 use uuid::Uuid;
 
 use crate::domain::entities::ConnectorCredentials;
@@ -36,7 +37,7 @@ const BATCH: i64 = 10;
 pub struct SyncWorker {
     creds:     Arc<dyn CredentialsRepository>,
     omnideliv: Arc<OmniDelivClient>,
-    http:      reqwest::Client,
+    http:      OutboundClient,
     tick:      Duration,
 }
 
@@ -44,7 +45,7 @@ impl SyncWorker {
     pub fn new(
         creds: Arc<dyn CredentialsRepository>,
         omnideliv: Arc<OmniDelivClient>,
-        http: reqwest::Client,
+        http: OutboundClient,
         tick_secs: u64,
     ) -> Self {
         Self { creds, omnideliv, http, tick: Duration::from_secs(tick_secs) }

@@ -13,11 +13,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use hmac::{Hmac, Mac};
+use logisticos_outbound::{read_capped, refusal, OutboundClient};
 use rdkafka::{
     consumer::{CommitMode, Consumer, StreamConsumer},
     config::ClientConfig,
     Message,
 };
+use reqwest::Method;
 use sha2::Sha256;
 use tokio::sync::watch;
 use uuid::Uuid;
@@ -49,6 +51,7 @@ const SUBSCRIBED_TOPICS: &[&str] = &[
 
 const MAX_RETRY_ATTEMPTS: u32 = 3;
 const REQUEST_TIMEOUT_SECS: u64 = 10;
+const MAX_RESPONSE_BYTES: usize = 4096;
 
 /// Wire-shape of every Kafka message the platform produces. Mirrors
 /// `logisticos_events::envelope::Event<T>` minus the typed payload — the
@@ -83,9 +86,7 @@ pub async fn start(
     consumer.subscribe(SUBSCRIBED_TOPICS)?;
     tracing::info!(topics = ?SUBSCRIBED_TOPICS, "webhook dispatcher subscribed");
 
-    let http = reqwest::Client::builder()
-        .timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS))
-        .build()?;
+    let http = OutboundClient::new(Duration::from_secs(REQUEST_TIMEOUT_SECS))?;
 
     loop {
         tokio::select! {
@@ -121,13 +122,18 @@ pub async fn start(
     Ok(())
 }
 
-async fn handle(
+pub async fn handle(
     payload: &[u8],
     webhook_repo:  &dyn WebhookRepository,
     delivery_repo: &dyn DeliveryRepository,
-    http: &reqwest::Client,
+    http: &OutboundClient,
 ) -> anyhow::Result<()> {
-    let envelope: EventEnvelope = serde_json::from_slice(payload)?;
+    let mut envelope: EventEnvelope = serde_json::from_slice(payload)?;
+    // Where a driver is standing is not for third parties.
+    if let Some(data) = envelope.data.as_object_mut() {
+        data.remove("gps_lat");
+        data.remove("gps_lng");
+    }
     let subscribers = webhook_repo
         .find_subscribers(envelope.tenant_id, &envelope.event_type)
         .await?;
@@ -136,8 +142,8 @@ async fn handle(
         return Ok(());
     }
 
-    // Re-serialize the full envelope (we strip nothing — receivers may
-    // care about source/time/id for idempotency).
+    // Re-serialize the envelope; receivers may care about source/time/id
+    // for idempotency.
     let body = serde_json::to_vec(&serde_json::json!({
         "id":         envelope.id,
         "source":     envelope.source,
@@ -155,7 +161,7 @@ async fn handle(
 
 #[allow(clippy::too_many_arguments)]
 async fn deliver_with_retry(
-    http: &reqwest::Client,
+    http: &OutboundClient,
     webhook_repo:  &dyn WebhookRepository,
     delivery_repo: &dyn DeliveryRepository,
     url: &str,
@@ -170,27 +176,33 @@ async fn deliver_with_retry(
 
     for attempt in 0..MAX_RETRY_ATTEMPTS {
         let started = std::time::Instant::now();
-        let req = http
-            .post(url)
-            .header("content-type", "application/json")
-            .header("x-logisticos-event", event_type)
-            .header("x-logisticos-signature", format!("sha256={signature}"))
-            .header("x-logisticos-delivery", Uuid::new_v4().to_string())
-            .header("x-logisticos-attempt",  attempt.to_string())
-            .body(body.to_vec())
-            .send()
-            .await;
-        let elapsed_ms = started.elapsed().as_millis() as i32;
-
-        let (status_code, body_str) = match req {
-            Ok(resp) => {
-                let code = resp.status().as_u16() as i32;
-                // Cap response body so a chatty receiver can't blow up our DB.
-                let text = resp.text().await.unwrap_or_default();
-                (code, Some(if text.len() > 4096 { text[..4096].to_string() } else { text }))
+        // `refused` marks an address we will not send to, however often we try.
+        let (status_code, body_str, refused) = match http.request(Method::POST, url) {
+            Ok(request) => {
+                let sent = request
+                    .header("content-type", "application/json")
+                    .header("x-logisticos-event", event_type)
+                    .header("x-logisticos-signature", format!("sha256={signature}"))
+                    .header("x-logisticos-delivery", Uuid::new_v4().to_string())
+                    .header("x-logisticos-attempt",  attempt.to_string())
+                    .body(body.to_vec())
+                    .send()
+                    .await;
+                match sent {
+                    Ok(resp) => {
+                        let code = resp.status().as_u16() as i32;
+                        // Cap response body so a chatty receiver can't blow up our DB.
+                        (code, read_capped(resp, MAX_RESPONSE_BYTES).await, false)
+                    }
+                    Err(e) => match refusal(&e) {
+                        Some(why) => (0, why, true),
+                        None => (0, format!("transport error: {e}"), false),
+                    },
+                }
             }
-            Err(e) => (0_i32, Some(format!("transport error: {e}"))),
+            Err(e) => (0, e.to_string(), true),
         };
+        let elapsed_ms = started.elapsed().as_millis() as i32;
 
         let success = (200..300).contains(&status_code);
 
@@ -203,7 +215,7 @@ async fn deliver_with_retry(
             payload:       payload_data.clone(),
             attempt:       attempt as i32,
             status_code,
-            response_body: body_str,
+            response_body: Some(body_str),
             duration_ms:   elapsed_ms,
             delivered_at:  chrono::Utc::now(),
         };
@@ -213,6 +225,10 @@ async fn deliver_with_retry(
         let _ = webhook_repo.record_attempt(*webhook_id, success, status_code).await;
 
         if success {
+            return;
+        }
+        if refused {
+            tracing::warn!(webhook_id = %webhook_id, "webhook address refused, not retrying");
             return;
         }
 

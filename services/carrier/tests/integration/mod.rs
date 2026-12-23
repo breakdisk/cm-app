@@ -98,7 +98,7 @@ fn make_app(repo: InMemoryCarrierRepo) -> Router {
         Arc::new(repo),
         Arc::new(PgSlaRecordRepository::new(pool.clone())) as Arc<dyn SlaRecordRepository>,
         Arc::new(CarrierPublisher::new(Arc::clone(&kafka))),
-        Arc::new(ExternalCarrierClient::new(None)),
+        Arc::new(ExternalCarrierClient::new(None).expect("client")),
     ));
     let marketplace_svc = Arc::new(MarketplaceService::new(
         Arc::new(PgMarketplaceRepository::new(pool)) as Arc<dyn MarketplaceRepository>,

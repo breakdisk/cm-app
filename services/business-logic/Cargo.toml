@@ -41,6 +41,7 @@ rdkafka.workspace    = true
 tracing.workspace    = true
 async-trait.workspace = true
 reqwest.workspace    = true
+logisticos-outbound.workspace = true
 evalexpr             = "11"
 
 # Cargo discovers tests/*.rs and tests/<dir>/main.rs — but NOT tests/<dir>/mod.rs.
@@ -53,3 +54,7 @@ path = "tests/integration/mod.rs"
 [[test]]
 name = "unit"
 path = "tests/unit/mod.rs"
+
+[dev-dependencies]
+logisticos-outbound = { workspace = true, features = ["test-util"] }
+tower = { workspace = true, features = ["util"] }

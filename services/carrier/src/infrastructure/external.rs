@@ -1,6 +1,17 @@
-use reqwest::Client;
+use logisticos_outbound::{read_capped, refusal, OutboundClient, OutboundError};
+use reqwest::{header::USER_AGENT, Method};
 use serde::Serialize;
 use std::time::Duration;
+
+const TIMEOUT: Duration = Duration::from_secs(10);
+const AGENT: &str = "LogisticOS-CarrierWebhook/1.0";
+const ERROR_BODY_BYTES: usize = 500;
+
+/// Whether the address itself was refused, so trying again cannot help.
+fn is_refused(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<OutboundError>().is_some()
+        || e.downcast_ref::<reqwest::Error>().is_some_and(|e| refusal(e).is_some())
+}
 
 // ── Outbound webhook payloads ─────────────────────────────────────────────────
 
@@ -38,19 +49,18 @@ pub struct CarrierCancellationNotification {
 /// a failed push is logged and retried once; persistent failures do not block
 /// the platform.
 pub struct ExternalCarrierClient {
-    http:           Client,
+    http:           OutboundClient,
     /// If present, added as `X-LogisticOS-Secret` header on every request
     /// so carriers can verify the call originated from LogisticOS.
     outbound_secret: Option<String>,
 }
 
 impl ExternalCarrierClient {
-    pub fn new(outbound_secret: Option<String>) -> Self {
-        let http = Client::builder()
-            .timeout(Duration::from_secs(10))
-            .user_agent("LogisticOS-CarrierWebhook/1.0")
-            .build()
-            .expect("Failed to build external carrier HTTP client");
+    pub fn new(outbound_secret: Option<String>) -> Result<Self, OutboundError> {
+        Ok(Self::with_client(OutboundClient::new(TIMEOUT)?, outbound_secret))
+    }
+
+    pub fn with_client(http: OutboundClient, outbound_secret: Option<String>) -> Self {
         Self { http, outbound_secret }
     }
 
@@ -62,7 +72,11 @@ impl ExternalCarrierClient {
         endpoint: &str,
         payload: &T,
     ) -> anyhow::Result<()> {
-        let mut builder = self.http.post(endpoint).json(payload);
+        let mut builder = self
+            .http
+            .request(Method::POST, endpoint)?
+            .header(USER_AGENT, AGENT)
+            .json(payload);
         if let Some(ref secret) = self.outbound_secret {
             builder = builder.header("X-LogisticOS-Secret", secret.as_str());
         }
@@ -70,10 +84,11 @@ impl ExternalCarrierClient {
         if resp.status().is_success() {
             Ok(())
         } else {
+            let status = resp.status();
             anyhow::bail!(
                 "Carrier webhook returned non-2xx: {} {}",
-                resp.status(),
-                resp.text().await.unwrap_or_default()
+                status,
+                read_capped(resp, ERROR_BODY_BYTES).await
             )
         }
     }
@@ -85,6 +100,10 @@ impl ExternalCarrierClient {
         notif: &CarrierShipmentNotification,
     ) {
         if let Err(e) = self.post_event(endpoint, notif).await {
+            if is_refused(&e) {
+                tracing::warn!(endpoint, error = %format_args!("{e:#}"), shipment_id = notif.shipment_id, "Carrier endpoint refused; allocation not sent");
+                return;
+            }
             tracing::warn!(endpoint, error = %e, "First attempt to notify carrier of allocation failed — retrying");
             if let Err(e2) = self.post_event(endpoint, notif).await {
                 tracing::error!(endpoint, error = %e2, shipment_id = notif.shipment_id, "Carrier allocation webhook failed after retry");
@@ -99,6 +118,10 @@ impl ExternalCarrierClient {
         notif: &CarrierCancellationNotification,
     ) {
         if let Err(e) = self.post_event(endpoint, notif).await {
+            if is_refused(&e) {
+                tracing::warn!(endpoint, error = %format_args!("{e:#}"), shipment_id = notif.shipment_id, "Carrier endpoint refused; cancellation not sent");
+                return;
+            }
             tracing::warn!(endpoint, error = %e, "First attempt to notify carrier of cancellation failed — retrying");
             if let Err(e2) = self.post_event(endpoint, notif).await {
                 tracing::error!(endpoint, error = %e2, shipment_id = notif.shipment_id, "Carrier cancellation webhook failed after retry");
