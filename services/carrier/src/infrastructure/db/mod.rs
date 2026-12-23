@@ -234,6 +234,16 @@ impl SlaRecordRepository for PgSlaRecordRepository {
         Ok(())
     }
 
+    async fn find_for_tenant(&self, tenant_id: Uuid, shipment_id: Uuid) -> anyhow::Result<Option<SlaRecord>> {
+        let row = sqlx::query_as::<_, SlaRecordRow>(
+            "SELECT id, tenant_id, carrier_id, shipment_id, zone, service_level, \
+             promised_by, delivered_at, status, on_time, failure_reason, created_at \
+             FROM carrier.sla_records WHERE tenant_id = $1 AND shipment_id = $2 \
+             ORDER BY created_at DESC, id LIMIT 1"
+        ).bind(tenant_id).bind(shipment_id).fetch_optional(&self.pool).await?;
+        Ok(row.map(SlaRecord::from))
+    }
+
     async fn find_by_shipment(&self, shipment_id: Uuid) -> anyhow::Result<Option<SlaRecord>> {
         let row = sqlx::query_as::<_, SlaRecordRow>(
             "SELECT id, tenant_id, carrier_id, shipment_id, zone, service_level, \

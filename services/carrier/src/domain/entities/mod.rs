@@ -278,6 +278,8 @@ impl SlaRecord {
         self.delivered_at = Some(delivered_at);
         self.on_time = Some(delivered_at <= self.promised_by);
         self.status = SlaStatus::Delivered;
+        // An earlier failed attempt's reason would otherwise show as a breach reason.
+        self.failure_reason = None;
     }
 
     /// Mark this record as failed (undeliverable).

@@ -22,7 +22,11 @@ pub trait SlaRecordRepository: Send + Sync {
     /// Persist a new SLA record (status = in_transit).
     async fn create(&self, record: &SlaRecord) -> anyhow::Result<()>;
 
-    /// Look up SLA record by shipment_id to find the carrier_id on delivery events.
+    /// The tenant's latest SLA record for the shipment. Another tenant can hold
+    /// a record against the same shipment id, so events are looked up with this.
+    async fn find_for_tenant(&self, tenant_id: Uuid, shipment_id: Uuid) -> anyhow::Result<Option<SlaRecord>>;
+
+    /// Look up by shipment_id alone, for the gRPC call that carries no tenant.
     async fn find_by_shipment(&self, shipment_id: Uuid) -> anyhow::Result<Option<SlaRecord>>;
 
     /// Persist updated outcome fields (delivered_at, on_time, status, failure_reason).

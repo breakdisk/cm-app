@@ -467,6 +467,7 @@ mod sla_record_tests {
             self.created.lock().unwrap().push(r.clone());
             Ok(())
         }
+        async fn find_for_tenant(&self, _: Uuid, _: Uuid) -> anyhow::Result<Option<SlaRecord>> { Ok(None) }
         async fn find_by_shipment(&self, _: Uuid) -> anyhow::Result<Option<SlaRecord>> { Ok(None) }
         async fn save_outcome(&self, _: &SlaRecord) -> anyhow::Result<()> { Ok(()) }
         async fn list_by_carrier(&self, _: Uuid, _: i64, _: i64) -> anyhow::Result<Vec<SlaRecord>> { Ok(vec![]) }

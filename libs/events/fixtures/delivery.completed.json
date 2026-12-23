@@ -1,0 +1,22 @@
+{
+  "id": "0b6f3a52-0d8c-4a57-9c3e-2f1a7d9e4b10",
+  "source": "driver-ops",
+  "event_type": "delivery.completed",
+  "time": "2026-01-15T08:30:05Z",
+  "tenant_id": "11111111-1111-4111-8111-111111111111",
+  "data": {
+    "task_id": "22222222-2222-4222-8222-222222222222",
+    "driver_id": "33333333-3333-4333-8333-333333333333",
+    "shipment_id": "44444444-4444-4444-8444-444444444444",
+    "tenant_id": "11111111-1111-4111-8111-111111111111",
+    "pod_id": "55555555-5555-4555-8555-555555555555",
+    "pop_id": null,
+    "completed_at": "2026-01-15T08:30:00Z",
+    "customer_name": "Sample Recipient",
+    "customer_phone": "+630000000000",
+    "customer_email": "recipient@example.com",
+    "tracking_number": "CM-PH1-S0000001X",
+    "cod_amount_cents": 125000,
+    "customer_id": "66666666-6666-4666-8666-666666666666"
+  }
+}
