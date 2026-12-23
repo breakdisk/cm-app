@@ -203,7 +203,7 @@ impl AuthService {
             return Err(AppError::BusinessRule("Tenant account is suspended".into()));
         }
 
-        let mut user = self.user_repo
+        let user = self.user_repo
             .find_by_email(&tenant.id, &cmd.email).await
             .map_err(AppError::Internal)?
             .ok_or(AppError::Unauthorized("Invalid credentials".into()))?;
@@ -243,8 +243,15 @@ impl AuthService {
         let access_token  = self.jwt.issue_access_token(claims).map_err(|e| AppError::Internal(anyhow::anyhow!(e.to_string())))?;
         let refresh_token = self.jwt.issue_refresh_token(refresh_claims).map_err(|e| AppError::Internal(anyhow::anyhow!(e.to_string())))?;
 
-        user.record_login();
-        self.user_repo.save(&user).await.map_err(AppError::Internal)?;
+        // Fails if the password was changed since it was checked. Stays after the
+        // claims: a change this does not see is then later than their `iat`.
+        let recorded = self.user_repo
+            .record_login(&user.id, &user.password_hash, chrono::Utc::now())
+            .await
+            .map_err(AppError::Internal)?;
+        if !recorded {
+            return Err(AppError::Unauthorized("Invalid credentials".into()));
+        }
         if let Err(e) = self.redis_cache.reset_login_attempts(&cmd.tenant_slug, &attempt_id).await {
             tracing::warn!(err = %e, "could not clear the sign-in attempt count");
         }
@@ -309,8 +316,10 @@ impl AuthService {
         // Asked again so a sign-out that landed while we worked wins.
         self.refuse_ended_session(data.claims.session_id()).await?;
 
-        // Read after the new token's `iat` is fixed: a reset landing later than
-        // this read is later than that `iat`, so the next refresh refuses it.
+        // Read after the new token's `iat` is fixed. A reset takes its time only
+        // once it holds the user's row, and this read waits for it: either the
+        // reset is seen here, or it is later than that `iat` and the next refresh
+        // refuses the new token.
         let valid_from = self.user_repo.sessions_valid_from(&user.id).await.map_err(AppError::Internal)?;
         if valid_from.is_some_and(|from| chrono::DateTime::from_timestamp(data.claims.iat, 0) < Some(from)) {
             return Err(AppError::Unauthorized("Session ended".into()));
@@ -411,7 +420,7 @@ impl AuthService {
         let new_hash = logisticos_auth::password::hash_password(&cmd.new_password)
             .map_err(|e| AppError::Internal(anyhow::anyhow!(e.to_string())))?;
         // Also ends every earlier sign-in: whoever had one must use the new password.
-        self.user_repo.set_password(&user_id_typed, &new_hash, chrono::Utc::now())
+        self.user_repo.set_password(&user_id_typed, &new_hash)
             .await
             .map_err(AppError::Internal)?;
 

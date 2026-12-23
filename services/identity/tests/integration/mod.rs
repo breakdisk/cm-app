@@ -234,6 +234,13 @@ impl InMemoryUserRepository {
     pub fn with(users: Vec<User>) -> Self {
         Self { users: Mutex::new(users), sessions_valid_from: Mutex::default() }
     }
+
+    /// A password reset as of `at`, without the password.
+    pub fn end_sessions_before(&self, id: &UserId, at: chrono::DateTime<chrono::Utc>) {
+        let mut moments = self.sessions_valid_from.lock().unwrap();
+        moments.retain(|(user_id, _)| user_id != id);
+        moments.push((id.clone(), at));
+    }
 }
 
 #[async_trait]
@@ -274,8 +281,12 @@ impl UserRepository for InMemoryUserRepository {
 
     async fn save(&self, user: &User) -> anyhow::Result<()> {
         let mut store = self.users.lock().unwrap();
+        let mut user = user.clone();
+        if let Some(existing) = store.iter().find(|u| u.id == user.id) {
+            user.password_hash = existing.password_hash.clone();
+        }
         store.retain(|u| u.id != user.id);
-        store.push(user.clone());
+        store.push(user);
         Ok(())
     }
 
@@ -284,23 +295,37 @@ impl UserRepository for InMemoryUserRepository {
         Ok(store.iter().filter(|u| &u.tenant_id == tenant_id).cloned().collect())
     }
 
-    async fn set_password(
+    async fn set_password(&self, id: &UserId, password_hash: &str) -> anyhow::Result<()> {
+        let now = chrono::Utc::now();
+        {
+            let mut store = self.users.lock().unwrap();
+            let user = store
+                .iter_mut()
+                .find(|u| &u.id == id)
+                .ok_or_else(|| anyhow::anyhow!("no user {id} to set a password for"))?;
+            user.password_hash = password_hash.to_owned();
+            user.updated_at = now;
+        }
+        self.end_sessions_before(id, now);
+        Ok(())
+    }
+
+    async fn record_login(
         &self,
         id: &UserId,
-        password_hash: &str,
+        verified_hash: &str,
         at: chrono::DateTime<chrono::Utc>,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<bool> {
         let mut store = self.users.lock().unwrap();
-        let user = store
+        let Some(user) = store
             .iter_mut()
-            .find(|u| &u.id == id)
-            .ok_or_else(|| anyhow::anyhow!("no user {id} to set a password for"))?;
-        user.password_hash = password_hash.to_owned();
+            .find(|u| &u.id == id && u.password_hash == verified_hash && u.is_active)
+        else {
+            return Ok(false);
+        };
+        user.last_login_at = Some(at);
         user.updated_at = at;
-        let mut moments = self.sessions_valid_from.lock().unwrap();
-        moments.retain(|(user_id, _)| user_id != id);
-        moments.push((id.clone(), at));
-        Ok(())
+        Ok(true)
     }
 
     async fn sessions_valid_from(
@@ -1763,9 +1788,7 @@ mod sign_out {
 
         // Stands in for `reset_password`, which needs a database for its token.
         // Dated back so the sign-in below is clearly after it.
-        let reset_at = chrono::Utc::now() - chrono::Duration::seconds(10);
-        let hash = hash_password(PASSWORD).expect("hash");
-        w.users.set_password(&user.id, &hash, reset_at).await.expect("set");
+        w.users.end_sessions_before(&user.id, chrono::Utc::now() - chrono::Duration::seconds(10));
 
         for (device, token) in [("phone", &phone), ("laptop", &laptop)] {
             assert_eq!(w.refresh(token).await.status_code(), 401, "{device}");
