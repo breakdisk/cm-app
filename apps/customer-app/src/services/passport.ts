@@ -7,6 +7,7 @@
  */
 import { Directory, File, Paths } from 'expo-file-system';
 import * as SecureStore from 'expo-secure-store';
+import { Platform } from 'react-native';
 import { complianceApi } from './api/compliance';
 import { processKycImage, type KycContentType } from '../utils/imageProcessing';
 
@@ -70,7 +71,11 @@ export async function uploadPassport(uri: string, number: string): Promise<void>
   discardPhoto(uri);
 }
 
-const folder = () => new Directory(Paths.document, 'passports');
+// Neither goes into a backup. Android's is off for the whole app (app.json); on
+// iOS only the cache is left out, and a photo the system clears from it reads
+// as gone. The number stays readable for the background sync.
+const folder = () => new Directory(Platform.OS === 'ios' ? Paths.cache : Paths.document, 'passports');
+const THIS_PHONE_ONLY = { keychainAccessible: SecureStore.AFTER_FIRST_UNLOCK_THIS_DEVICE_ONLY };
 const numberKey = (bookingId: string) => `passport_no_${bookingId}`;
 
 /** Into the app's private storage, to go with a queued booking. */
@@ -79,17 +84,27 @@ export async function keepPassport(bookingId: string, uri: string, number: strin
   folder().create({ intermediates: true, idempotent: true });
   const file = new File(folder(), bookingId);
   file.write(image.base64, { encoding: 'base64' });
-  await SecureStore.setItemAsync(numberKey(bookingId), number);
+  await SecureStore.setItemAsync(numberKey(bookingId), number, THIS_PHONE_ONLY);
   discardPhoto(uri);
   return { uri: file.uri, contentType: image.contentType };
 }
 
-/** False when the copy is gone; throws when the upload fails, keeping it. */
-export async function uploadKeptPassport(bookingId: string, kept: KeptPassport): Promise<boolean> {
+/**
+ * False when the copy is gone; throws when the upload fails, keeping it.
+ * The photo was only asked for because the app was offline and could not see
+ * one on file: when there is, it stays, and is not sent back to review.
+ * `checkSession` throws once the customer who queued it has signed out.
+ */
+export async function uploadKeptPassport(
+  bookingId: string, kept: KeptPassport, checkSession: () => void,
+): Promise<boolean> {
+  if (isHeld(await passportOnFile())) return true;
   const file = new File(kept.uri);
   const number = await SecureStore.getItemAsync(numberKey(bookingId));
   if (!number || !file.exists) return false;
-  await send(number, await file.base64(), kept.contentType);
+  const base64 = await file.base64();
+  checkSession();
+  await send(number, base64, kept.contentType);
   return true;
 }
 

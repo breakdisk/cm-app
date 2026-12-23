@@ -35,13 +35,14 @@ jest.mock('../../utils/imageProcessing', () => ({
 }));
 jest.mock('../api/compliance', () => ({ complianceApi: { uploadDocument: jest.fn(), getProfile: jest.fn() } }));
 
+const stillIn = () => {};
 const upload = complianceApi.uploadDocument as jest.Mock;
 const profile = (...documents: object[]) =>
   (complianceApi.getProfile as jest.Mock).mockResolvedValue({ profile: {}, documents });
 const doc = (status: string, submitted_at: string, code = 'passport') =>
   ({ status, submitted_at, document_type_code: code, rejection_reason: status === 'rejected' ? 'Blurred' : null });
 
-beforeEach(() => { jest.clearAllMocks(); mockFiles.clear(); });
+beforeEach(() => { jest.clearAllMocks(); mockFiles.clear(); profile(); });
 
 test.each([
   ['p1234567a', 'P1234567A'],
@@ -74,18 +75,18 @@ test('a superseded passport, or a server that names no types, is nothing on file
 test('a kept copy holds no number outside the secure store, and uploads later', async () => {
   const copy = await keepPassport('pending-1', 'cache/ImagePicker/p.jpg', 'P1234567A');
   expect(JSON.stringify(copy)).not.toContain('P1234567A');
-  expect(SecureStore.setItemAsync).toHaveBeenCalledWith('passport_no_pending-1', 'P1234567A');
+  expect(SecureStore.setItemAsync).toHaveBeenCalledWith('passport_no_pending-1', 'P1234567A', expect.anything());
   expect([...mockFiles.keys()]).toEqual([copy.uri]);
 
   (SecureStore.getItemAsync as jest.Mock).mockResolvedValueOnce('P1234567A');
   upload.mockResolvedValue({});
-  expect(await uploadKeptPassport('pending-1', copy)).toBe(true);
+  expect(await uploadKeptPassport('pending-1', copy, stillIn)).toBe(true);
   expect(upload.mock.calls[0][0]).toMatchObject({ document_number: 'P1234567A', file_base64: 'SMALL' });
 });
 
 test('a copy that is gone is reported, not uploaded', async () => {
   (SecureStore.getItemAsync as jest.Mock).mockResolvedValueOnce('P1234567A');
-  expect(await uploadKeptPassport('pending-1', { uri: 'doc/passports/x', contentType: 'image/webp' })).toBe(false);
+  expect(await uploadKeptPassport('pending-1', { uri: 'doc/passports/x', contentType: 'image/webp' }, stillIn)).toBe(false);
   expect(upload).not.toHaveBeenCalled();
 });
 
@@ -95,4 +96,34 @@ test('clearing removes kept copies, numbers and the picker caches', async () => 
   await deleteAllPassportCopies(['pending-1']);
   expect(mockFiles.size).toBe(0);
   expect(SecureStore.deleteItemAsync).toHaveBeenCalledWith('passport_no_pending-1');
+});
+
+test('a queued photo does not replace a passport already on file', async () => {
+  profile(doc('approved', '2026-01-01'));
+  expect(await uploadKeptPassport('pending-1', { uri: 'doc/passports/x', contentType: 'image/webp' }, stillIn)).toBe(true);
+  expect(upload).not.toHaveBeenCalled();
+});
+
+test('a queued photo is sent when the one on file was rejected', async () => {
+  profile(doc('rejected', '2026-01-01'));
+  const copy = await keepPassport('pending-1', 'cache/ImagePicker/p.jpg', 'P1234567A');
+  (SecureStore.getItemAsync as jest.Mock).mockResolvedValueOnce('P1234567A');
+  upload.mockResolvedValue({});
+  expect(await uploadKeptPassport('pending-1', copy, stillIn)).toBe(true);
+  expect(upload).toHaveBeenCalledTimes(1);
+});
+
+test('when the server cannot say what is on file, nothing is sent and the copy stays', async () => {
+  (complianceApi.getProfile as jest.Mock).mockRejectedValue(new Error('Network Error'));
+  const copy = await keepPassport('pending-1', 'cache/ImagePicker/p.jpg', 'P1234567A');
+  await expect(uploadKeptPassport('pending-1', copy, stillIn)).rejects.toThrow('Network Error');
+  expect([...mockFiles.keys()]).toEqual([copy.uri]);
+});
+
+test('after a sign-out the photo is not sent', async () => {
+  const copy = await keepPassport('pending-1', 'cache/ImagePicker/p.jpg', 'P1234567A');
+  (SecureStore.getItemAsync as jest.Mock).mockResolvedValueOnce('P1234567A');
+  const signedOut = () => { throw new Error('Signed out during sync'); };
+  await expect(uploadKeptPassport('pending-1', copy, signedOut)).rejects.toThrow('Signed out');
+  expect(upload).not.toHaveBeenCalled();
 });

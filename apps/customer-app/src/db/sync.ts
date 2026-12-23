@@ -4,6 +4,7 @@ import {
   keepPassport, uploadKeptPassport, deletePassportCopy, deleteAllPassportCopies,
 } from '../services/passport';
 import { getStoredCustomerId, getStoredToken } from '../services/api/auth';
+import { signOutsSoFar } from '../services/api/client';
 
 /**
  * Sync pending shipments with the server
@@ -20,6 +21,13 @@ export function syncShipments(): Promise<void> {
 let running: Promise<void> | null = null;
 
 async function runSync(): Promise<void> {
+  // Everything below is one customer's. After a sign-out the stored token may
+  // already be somebody else's.
+  const signOuts = signOutsSoFar();
+  const checkSession = () => {
+    if (signOutsSoFar() !== signOuts) throw new Error('Signed out during sync');
+  };
+
   const customerId = await getStoredCustomerId();
   const token = await getStoredToken();
 
@@ -40,11 +48,12 @@ async function runSync(): Promise<void> {
       // Saved by an older app version, which kept only a summary. A request
       // rebuilt from it would be a different shipment: see getShipmentsToRebook.
       if (!shipment.requestJson) continue;
+      checkSession();
       try {
         // The passport goes first: a box is not booked without it.
         if (shipment.passportJson) {
           const kept = JSON.parse(shipment.passportJson);
-          if (!(await uploadKeptPassport(shipment.id, kept))) {
+          if (!(await uploadKeptPassport(shipment.id, kept, checkSession))) {
             await db.runAsync(
               `UPDATE shipments SET requestJson = NULL, passportJson = NULL WHERE id = ?`,
               [shipment.id]
@@ -56,6 +65,7 @@ async function runSync(): Promise<void> {
           await deletePassportCopy(shipment.id, kept);
         }
 
+        checkSession();
         // Unchanged, idempotency key included, so a replay whose answer was
         // lost returns the first booking instead of making a second.
         const result = await shipmentsService.createShipment(JSON.parse(shipment.requestJson));
@@ -74,7 +84,9 @@ async function runSync(): Promise<void> {
     }
 
     // 2. Download latest shipments from API
+    checkSession();
     const response = await shipmentsService.listShipments({ limit: 100 });
+    checkSession();
 
     // Clear synced shipments and re-populate (keep pending ones)
     await db.runAsync(

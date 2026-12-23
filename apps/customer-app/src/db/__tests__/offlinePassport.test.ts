@@ -1,6 +1,7 @@
 /** An offline box: the passport goes first, then the booking; sign-out drops both. */
 import { savePendingShipment, syncShipments, discardQueuedPassports } from '../sync';
 import { createShipment } from '../../services/api/shipments';
+import { noteSignOut } from '../../services/api/client';
 import * as passport from '../../services/passport';
 
 const mockOrder: string[] = [];
@@ -111,4 +112,13 @@ test('sign-out deletes the copies and leaves those bookings to be made again', a
   await discardQueuedPassports();
   expect(passport.deleteAllPassportCopies).toHaveBeenCalledWith([id]);
   expect(mockRows[0]).toMatchObject({ requestJson: null, passportJson: null });
+});
+
+test('a sign-out during the upload stops the sync before the booking', async () => {
+  await queue();
+  await queue();
+  upload.mockImplementation(async () => { noteSignOut(); return true; });
+  await syncShipments().catch(() => {});
+  expect(upload).toHaveBeenCalledTimes(1);
+  expect(createShipment).not.toHaveBeenCalled();
 });
