@@ -3,7 +3,7 @@
 
 -- What the points rule needs to know about a shipment. NULL: not known, so it
 -- earns nothing until an event or the history import says.
-ALTER TABLE promotions.moves ADD COLUMN IF NOT EXISTS service_type       TEXT;
+ALTER TABLE promotions.moves ADD COLUMN IF NOT EXISTS booking_kind       TEXT; -- parcel | box | move
 ALTER TABLE promotions.moves ADD COLUMN IF NOT EXISTS cod                BOOLEAN;
 ALTER TABLE promotions.moves ADD COLUMN IF NOT EXISTS booked_by_customer BOOLEAN;
 ALTER TABLE promotions.moves ADD COLUMN IF NOT EXISTS cancelled_at       TIMESTAMPTZ;

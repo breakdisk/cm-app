@@ -148,10 +148,10 @@ impl Svc {
         handle(&self.promotions, &self.points, topic, envelope.to_string().as_bytes()).await.expect("handled");
     }
 
-    async fn created(&self, account: Uuid, shipment: Uuid, service: &str, cod: Option<i64>, customer: bool) {
+    async fn created(&self, account: Uuid, shipment: Uuid, kind: &str, cod: Option<i64>, customer: bool) {
         self.event(
             topics::SHIPMENT_CREATED,
-            json!({ "shipment_id": shipment, "merchant_id": account, "service_type": service,
+            json!({ "shipment_id": shipment, "merchant_id": account, "booking_kind": kind,
                     "cod_amount_cents": cod, "booked_by_customer": customer }),
         )
         .await;
@@ -161,9 +161,9 @@ impl Svc {
         self.event(topics::DELIVERY_COMPLETED, json!({ "shipment_id": shipment, "completed_at": Utc::now() })).await;
     }
 
-    async fn delivery(&self, account: Uuid, service: &str, cod: Option<i64>) -> Uuid {
+    async fn delivery(&self, account: Uuid, kind: &str, cod: Option<i64>) -> Uuid {
         let s = Uuid::new_v4();
-        self.created(account, s, service, cod, true).await;
+        self.created(account, s, kind, cod, true).await;
         self.delivered(s).await;
         s
     }
@@ -178,8 +178,8 @@ impl Svc {
         self.internal("points/spend", body).await
     }
 
-    fn record(&self, account: Uuid, shipment: Uuid, service: &str, day: Option<u32>, cancelled: bool) -> Value {
-        json!({ "shipment_id": shipment, "tenant_id": self.tenant, "account_id": account, "service_type": service,
+    fn record(&self, account: Uuid, shipment: Uuid, kind: &str, day: Option<u32>, cancelled: bool) -> Value {
+        json!({ "shipment_id": shipment, "tenant_id": self.tenant, "account_id": account, "booking_kind": kind,
                 "cod": false, "booked_at": "2026-01-01T00:00:00Z",
                 "completed_at": day.map(|d| format!("2026-02-{d:02}T00:00:00+00:00")), "cancelled": cancelled })
     }
@@ -200,27 +200,36 @@ async fn a_customer_earns_on_delivery_once() {
     let Some(s) = svc().await else { return };
     let account = Uuid::new_v4();
     let parcel = Uuid::new_v4();
-    s.created(account, parcel, "standard", Some(5_000), true).await;
+    s.created(account, parcel, "parcel", Some(5_000), true).await;
     assert_eq!(s.balance(account).await, 0, "nothing at booking");
     s.delivered(parcel).await;
     s.delivered(parcel).await;
-    s.created(account, parcel, "standard", Some(5_000), true).await;
+    s.created(account, parcel, "parcel", Some(5_000), true).await;
     assert_eq!(s.balance(account).await, 170, "50 + COD 20 + first 100, once");
-    s.delivery(account, "international", None).await;
+    s.delivery(account, "box", None).await;
     assert_eq!(s.balance(account).await, 320);
     // Silver now.
-    s.delivery(account, "express", None).await;
+    s.delivery(account, "parcel", None).await;
     assert_eq!(s.balance(account).await, 380);
 
-    s.delivery(account, "home_move", None).await;
+    s.delivery(account, "move", None).await;
+    s.delivery(account, "crate", None).await;
+    // Order-intake not yet sending the kind: the service type says nothing.
+    let unsaid = Uuid::new_v4();
+    s.event(
+        topics::SHIPMENT_CREATED,
+        json!({ "shipment_id": unsaid, "merchant_id": account, "service_type": "standard", "booked_by_customer": true }),
+    )
+    .await;
+    s.delivered(unsaid).await;
     let merchant = Uuid::new_v4();
-    s.created(account, merchant, "standard", None, false).await;
+    s.created(account, merchant, "parcel", None, false).await;
     s.delivered(merchant).await;
     let old = Uuid::new_v4();
     s.event(topics::SHIPMENT_CREATED, json!({ "shipment_id": old, "merchant_id": account })).await;
     s.delivered(old).await;
     let cancelled = Uuid::new_v4();
-    s.created(account, cancelled, "standard", None, true).await;
+    s.created(account, cancelled, "parcel", None, true).await;
     s.event(topics::SHIPMENT_CANCELLED, json!({ "shipment_id": cancelled })).await;
     s.delivered(cancelled).await;
     assert_eq!(s.balance(account).await, 380);
@@ -234,8 +243,8 @@ async fn spending_takes_points_once_and_release_gives_them_back_once() {
     let none = Uuid::new_v4();
     let (_, empty) = s.spend(account, none, 100_000, "PHP").await;
     assert_eq!(empty["data"]["points_spent"], 0);
-    s.delivery(account, "standard", None).await; // 150
-    s.delivery(account, "balikbayan", None).await; // 300, Silver
+    s.delivery(account, "parcel", None).await; // 150
+    s.delivery(account, "box", None).await; // 300, Silver
     let (_, same) = s.spend(account, none, 100_000, "PHP").await;
     assert_eq!(same, empty, "a spend that took nothing answers the same later");
 
@@ -279,8 +288,8 @@ async fn spending_takes_points_once_and_release_gives_them_back_once() {
 async fn concurrent_spends_never_go_below_zero() {
     let Some(s) = svc().await else { return };
     let account = Uuid::new_v4();
-    s.delivery(account, "standard", None).await;
-    s.delivery(account, "balikbayan", None).await; // 300
+    s.delivery(account, "parcel", None).await;
+    s.delivery(account, "box", None).await; // 300
     let spends = |_| s.spend(account, Uuid::new_v4(), 100_000, "PHP");
     let [a, b, c, d] = [0, 1, 2, 3].map(spends);
     let (a, b, c, d) = tokio::join!(a, b, c, d);
@@ -294,7 +303,7 @@ async fn concurrent_spends_never_go_below_zero() {
 async fn another_tenant_or_account_sees_and_takes_nothing() {
     let Some(s) = svc().await else { return };
     let account = Uuid::new_v4();
-    s.delivery(account, "balikbayan", None).await; // 250
+    s.delivery(account, "box", None).await; // 250
     assert_eq!(s.me(Uuid::new_v4(), account).await["balance"], 0);
     assert_eq!(s.me(s.tenant, Uuid::new_v4()).await["balance"], 0);
     let mut other = s.price_body(account, 100_000, "PHP", true);
@@ -311,7 +320,7 @@ async fn another_tenant_or_account_sees_and_takes_nothing() {
 async fn the_switch_turns_points_off() {
     let Some(s) = svc().await else { return };
     let account = Uuid::new_v4();
-    s.delivery(account, "balikbayan", None).await; // 250
+    s.delivery(account, "box", None).await; // 250
     let path = "/v1/promotions/admin/points-program";
     let off = Some(json!({ "enabled": false }));
     let customer = s.token(s.tenant, account, &[]);
@@ -321,7 +330,7 @@ async fn the_switch_turns_points_off() {
 
     let (_, q) = s.spend(account, Uuid::new_v4(), 10_000, "PHP").await;
     assert_eq!((q["data"]["tier_off_cents"].as_i64(), q["data"]["points_spent"].as_i64()), (Some(0), Some(0)));
-    s.delivery(account, "standard", None).await;
+    s.delivery(account, "parcel", None).await;
     let me = s.me(s.tenant, account).await;
     assert_eq!((me["enabled"].as_bool(), me["balance"].as_i64(), me["percent"].as_i64()), (Some(false), Some(250), Some(0)));
     s.drop_db().await;
@@ -331,13 +340,13 @@ async fn the_switch_turns_points_off() {
 async fn nothing_that_moves_points_answers_without_the_secret() {
     let Some(s) = svc().await else { return };
     let account = Uuid::new_v4();
-    s.delivery(account, "balikbayan", None).await;
+    s.delivery(account, "box", None).await;
     let shipment = Uuid::new_v4();
     s.spend(account, shipment, 100_000, "PHP").await;
     let mut body = s.price_body(account, 100_000, "PHP", true);
     body["shipment_id"] = json!(Uuid::new_v4());
     body["dry_run"] = json!(false);
-    body["records"] = json!([s.record(account, Uuid::new_v4(), "standard", Some(1), false)]);
+    body["records"] = json!([s.record(account, Uuid::new_v4(), "parcel", Some(1), false)]);
     for path in ["release", "points/price", "points/spend", "points/import"] {
         let path = format!("/v1/internal/promotions/{path}");
         let body = if path.ends_with("release") { json!({ "shipment_id": shipment }) } else { body.clone() };
@@ -356,19 +365,20 @@ async fn history_is_earned_in_delivery_order_and_a_dry_run_writes_nothing() {
     let ship = |n: u128| Uuid::from_u128(n);
     // Sent out of order; day says when each was delivered.
     let records = vec![
-        s.record(account, ship(5), "standard", Some(5), false),
-        s.record(account, ship(1), "balikbayan", Some(1), false),
-        s.record(account, ship(3), "standard", Some(3), false),
-        s.record(account, ship(2), "balikbayan", Some(2), false),
-        s.record(account, ship(4), "standard", Some(4), false),
-        s.record(account, ship(6), "standard", None, true),
-        s.record(account, ship(7), "standard", None, false),
-        s.record(account, ship(8), "home_move", Some(6), false),
+        s.record(account, ship(5), "parcel", Some(5), false),
+        s.record(account, ship(1), "box", Some(1), false),
+        s.record(account, ship(3), "parcel", Some(3), false),
+        s.record(account, ship(2), "box", Some(2), false),
+        s.record(account, ship(4), "parcel", Some(4), false),
+        s.record(account, ship(6), "parcel", None, true),
+        s.record(account, ship(7), "parcel", None, false),
+        s.record(account, ship(8), "move", Some(6), false),
     ];
     // 250, +150 = 400, +60 = 460, +60 = 520, +75 = 595
     let dry = s.import(true, &records).await;
     assert_eq!(dry["accounts"][0]["points_added"], 595);
     assert_eq!((dry["accounts"][0]["tier"].as_str(), dry["skipped"].as_i64()), (Some("Gold"), Some(1)));
+    assert_eq!(dry["kinds"], json!({ "box": 2, "move": 1, "parcel": 5 }));
     assert_eq!((s.count("moves").await, s.count("point_entries").await), (0, 0));
 
     let applied = s.import(false, &records).await;
@@ -396,15 +406,15 @@ async fn the_import_fills_in_a_move_of_unknown_kind() {
     }
     s.delivered(done).await;
     assert_eq!(s.balance(account).await, 0);
-    let records = [s.record(account, done, "standard", Some(1), false), s.record(account, open, "standard", None, false)];
+    let records = [s.record(account, done, "parcel", Some(1), false), s.record(account, open, "parcel", None, false)];
     s.import(false, &records).await;
     assert_eq!(s.balance(account).await, 150);
     s.delivered(open).await;
     assert_eq!(s.balance(account).await, 200);
     // Event first, with its kind, then the import.
-    let live = s.delivery(account, "standard", None).await;
+    let live = s.delivery(account, "parcel", None).await;
     assert_eq!(s.balance(account).await, 260);
-    s.import(false, &[s.record(account, live, "standard", Some(2), false)]).await;
+    s.import(false, &[s.record(account, live, "parcel", Some(2), false)]).await;
     assert_eq!(s.balance(account).await, 260);
     s.drop_db().await;
 }

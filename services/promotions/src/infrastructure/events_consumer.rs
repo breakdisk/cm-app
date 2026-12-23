@@ -58,7 +58,7 @@ pub async fn handle(promotions: &Promotions, points: &PgPoints, topic: &str, pay
                     tenant_id: tenant,
                     account_id: account,
                     shipment_id: shipment,
-                    service_type: data.get("service_type").and_then(Value::as_str).map(str::to_owned),
+                    booking_kind: data.get("booking_kind").and_then(Value::as_str).map(str::to_owned),
                     cod: data.get("cod_amount_cents").and_then(Value::as_i64).is_some_and(|c| c > 0),
                     booked_by_customer: data.get("booked_by_customer").and_then(Value::as_bool),
                     booked_at: at,

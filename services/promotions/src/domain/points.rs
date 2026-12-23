@@ -20,7 +20,7 @@ pub const TIERS: [PointTier; 4] = [
     PointTier { name: "Platinum", min_points: 1000, percent: 15, parcel_points: 100 },
 ];
 
-const INTERNATIONAL_POINTS: i64 = 150;
+const BOX_POINTS: i64 = 150;
 const COD_BONUS: i64 = 20;
 const FIRST_BONUS: i64 = 100;
 const MIN_BALANCE_TO_REDEEM: i64 = 100;
@@ -34,12 +34,13 @@ pub fn next_tier_of(earned_total: i64) -> Option<&'static PointTier> {
     TIERS.iter().find(|t| t.min_points > earned_total)
 }
 
-/// What one delivery earns. `None`: this kind of shipment earns no points
-/// (a home move, or a kind we do not know).
-pub fn earned_for(service_type: &str, cod: bool, earned_before: i64, first: bool) -> Option<i64> {
-    let base = match service_type {
-        "standard" | "express" | "same_day" => tier_of(earned_before).parcel_points,
-        "balikbayan" | "international" => INTERNATIONAL_POINTS,
+/// What one delivery earns. `None`: this kind of booking earns no points
+/// (a move, or a kind we do not know). The service type does not say which it
+/// is: an air box travels as `express`, a vehicle move as `standard`.
+pub fn earned_for(booking_kind: &str, cod: bool, earned_before: i64, first: bool) -> Option<i64> {
+    let base = match booking_kind {
+        "parcel" => tier_of(earned_before).parcel_points,
+        "box" => BOX_POINTS,
         _ => return None,
     };
     Some(base + if cod { COD_BONUS } else { 0 } + if first { FIRST_BONUS } else { 0 })
@@ -96,13 +97,14 @@ mod tests {
     #[test]
     fn each_earning_rule() {
         for (earned, parcel) in [(199, 50), (200, 60), (499, 60), (500, 75), (999, 75), (1000, 100)] {
-            assert_eq!(earned_for("standard", false, earned, false), Some(parcel), "{earned}");
+            assert_eq!(earned_for("parcel", false, earned, false), Some(parcel), "{earned}");
         }
-        assert_eq!(earned_for("express", true, 0, false), Some(70));
-        assert_eq!(earned_for("same_day", false, 0, true), Some(150));
-        assert_eq!(earned_for("balikbayan", false, 1000, false), Some(150));
-        assert_eq!(earned_for("international", true, 0, true), Some(270));
-        assert_eq!(earned_for("home_move", false, 0, true), None);
+        assert_eq!(earned_for("parcel", true, 0, false), Some(70));
+        assert_eq!(earned_for("parcel", false, 0, true), Some(150));
+        assert_eq!(earned_for("box", false, 1000, false), Some(150));
+        assert_eq!(earned_for("box", true, 0, true), Some(270));
+        assert_eq!(earned_for("move", false, 0, true), None);
+        assert_eq!(earned_for("standard", false, 0, true), None, "a service type is not a kind");
     }
 
     #[test]

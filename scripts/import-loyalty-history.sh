@@ -34,7 +34,16 @@ SECRET="$(docker exec "$PROMOTIONS_CONTAINER" printenv LOGISTICOS_INTERNAL_SECRE
 batches() {
   docker exec -i "$PG_CONTAINER" psql -U "$PG_USER" -d svc_order_intake -X -q -At -v ON_ERROR_STOP=1 <<SQL
 WITH bookings AS (
-    SELECT s.id AS shipment_id, s.tenant_id, s.merchant_id AS account_id, s.service_type,
+    SELECT s.id AS shipment_id, s.tenant_id, s.merchant_id AS account_id,
+           -- Read through jsonb so this runs before the column exists too.
+           COALESCE(to_jsonb(s)->>'booking_kind', CASE
+               WHEN s.service_type = 'home_move'
+                 OR EXISTS (SELECT 1 FROM order_intake.home_moves h WHERE h.shipment_id = s.id)
+                 OR EXISTS (SELECT 1 FROM order_intake.shipment_intake i WHERE i.shipment_id = s.id) THEN 'move'
+               WHEN s.service_type IN ('balikbayan', 'international') THEN 'box'
+               WHEN s.service_type = 'express'
+                AND EXISTS (SELECT 1 FROM order_intake.shipment_pieces p WHERE p.shipment_id = s.id) THEN 'box'
+               ELSE 'parcel' END) AS booking_kind,
            COALESCE(s.cod_amount_cents, 0) > 0 AS cod,
            s.created_at AS booked_at,
            CASE WHEN s.status = 'delivered' THEN COALESCE(
@@ -45,7 +54,6 @@ WITH bookings AS (
            s.status = 'cancelled' AS cancelled
       FROM order_intake.shipments s
      WHERE s.booked_by_customer
-       AND s.service_type IN ('standard', 'express', 'same_day', 'balikbayan', 'international')
 ), accounts AS (
     SELECT tenant_id, account_id, COUNT(*) AS n, MIN(completed_at) AS first_done
       FROM bookings GROUP BY tenant_id, account_id
@@ -76,6 +84,7 @@ batches | send | python3 -I -c '
 import json, sys
 t = dict(records=0, skipped=0, accounts=0, entries_added=0, points_added=0)
 tiers = {}
+kinds = {}
 dry = None
 for line in sys.stdin:
     if not line.strip():
@@ -84,6 +93,8 @@ for line in sys.stdin:
     dry = d["dry_run"]
     t["records"] += d["records"]
     t["skipped"] += d["skipped"]
+    for k, n in d["kinds"].items():
+        kinds[k] = kinds.get(k, 0) + n
     for a in d["accounts"]:
         t["accounts"] += 1
         t["entries_added"] += a["entries_added"]
@@ -94,6 +105,8 @@ if dry is None:
     sys.exit()
 print("DRY RUN, nothing written" if dry else "APPLIED")
 print("bookings sent      :", t["records"])
+for k in ["parcel", "box", "move"] + sorted(set(kinds) - {"parcel", "box", "move"}):
+    print("  of kind %-9s:" % k, kinds.get(k, 0))
 print("bookings skipped   :", t["skipped"])
 print("accounts           :", t["accounts"])
 print("deliveries earning :", t["entries_added"])

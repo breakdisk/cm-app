@@ -38,7 +38,8 @@ pub struct HistoryRecord {
     pub shipment_id: Uuid,
     pub tenant_id: Uuid,
     pub account_id: Uuid,
-    pub service_type: String,
+    /// `parcel`, `box` or `move`.
+    pub booking_kind: String,
     pub cod: bool,
     pub booked_at: DateTime<Utc>,
     /// When it was delivered; `None` while it is still open.
@@ -73,6 +74,8 @@ pub struct AccountTotals {
 pub struct ImportReport {
     pub dry_run: bool,
     pub records: usize,
+    /// How many records of each booking kind were sent.
+    pub kinds: BTreeMap<String, usize>,
     /// Not imported: not a parcel or box, or the shipment is held for another account.
     pub skipped: usize,
     pub accounts: Vec<AccountTotals>,
@@ -111,7 +114,7 @@ pub struct Booking {
     pub tenant_id: Uuid,
     pub account_id: Uuid,
     pub shipment_id: Uuid,
-    pub service_type: Option<String>,
+    pub booking_kind: Option<String>,
     pub cod: bool,
     pub booked_by_customer: Option<bool>,
     pub booked_at: DateTime<Utc>,
@@ -160,20 +163,20 @@ async fn totals(c: &mut PgConnection, tenant: Uuid, account: Uuid) -> Result<(i6
 /// holds the account's lock. Returns the points added now, if any.
 async fn earn(c: &mut PgConnection, shipment: Uuid) -> Result<Option<i64>, sqlx::Error> {
     let row: Option<(Uuid, Uuid, String, bool)> = sqlx::query_as(
-        "SELECT tenant_id, account_id, service_type, COALESCE(cod, FALSE) FROM promotions.moves
-         WHERE shipment_id = $1 AND booked_by_customer AND service_type IS NOT NULL
+        "SELECT tenant_id, account_id, booking_kind, COALESCE(cod, FALSE) FROM promotions.moves
+         WHERE shipment_id = $1 AND booked_by_customer AND booking_kind IS NOT NULL
            AND delivered_at IS NOT NULL AND cancelled_at IS NULL
            AND NOT EXISTS (SELECT 1 FROM promotions.point_entries e WHERE e.shipment_id = $1 AND e.kind = 'earned')",
     )
     .bind(shipment)
     .fetch_optional(&mut *c)
     .await?;
-    let Some((tenant, account, service_type, cod)) = row else { return Ok(None) };
+    let Some((tenant, account, booking_kind, cod)) = row else { return Ok(None) };
     if !enabled(&mut *c, tenant).await? {
         return Ok(None);
     }
     let (_, earned_before, deliveries) = totals(&mut *c, tenant, account).await?;
-    let Some(points) = earned_for(&service_type, cod, earned_before, deliveries == 0) else { return Ok(None) };
+    let Some(points) = earned_for(&booking_kind, cod, earned_before, deliveries == 0) else { return Ok(None) };
     let added = sqlx::query(
         "INSERT INTO promotions.point_entries (tenant_id, account_id, points, kind, shipment_id)
          VALUES ($1, $2, $3, 'earned', $4) ON CONFLICT (shipment_id, kind) DO NOTHING",
@@ -211,10 +214,10 @@ impl PgPoints {
         lock(&mut tx, b.tenant_id, b.account_id).await.map_err(db)?;
         sqlx::query(
             "INSERT INTO promotions.moves AS m
-                 (shipment_id, tenant_id, account_id, booked_at, service_type, cod, booked_by_customer)
+                 (shipment_id, tenant_id, account_id, booked_at, booking_kind, cod, booked_by_customer)
              VALUES ($1, $2, $3, $4, $5, $6, $7)
              ON CONFLICT (shipment_id) DO UPDATE SET
-                 service_type = COALESCE(m.service_type, EXCLUDED.service_type),
+                 booking_kind = COALESCE(m.booking_kind, EXCLUDED.booking_kind),
                  cod = COALESCE(m.cod, EXCLUDED.cod),
                  booked_by_customer = COALESCE(m.booked_by_customer, EXCLUDED.booked_by_customer)
              WHERE m.tenant_id = EXCLUDED.tenant_id AND m.account_id = EXCLUDED.account_id",
@@ -223,7 +226,7 @@ impl PgPoints {
         .bind(b.tenant_id)
         .bind(b.account_id)
         .bind(b.booked_at)
-        .bind(&b.service_type)
+        .bind(&b.booking_kind)
         .bind(b.cod)
         .bind(b.booked_by_customer)
         .execute(&mut *tx)
@@ -236,7 +239,7 @@ impl PgPoints {
     pub async fn delivered(&self, shipment: Uuid, at: DateTime<Utc>) -> AppResult<()> {
         let mut tx = self.pool.begin().await.map_err(db)?;
         let row: Option<(Uuid, Uuid, bool)> = sqlx::query_as(
-            "SELECT tenant_id, account_id, service_type IS NOT NULL AND booked_by_customer IS NOT NULL
+            "SELECT tenant_id, account_id, booking_kind IS NOT NULL AND booked_by_customer IS NOT NULL
              FROM promotions.moves WHERE shipment_id = $1",
         )
         .bind(shipment)
@@ -436,10 +439,15 @@ impl PgPoints {
         let mut records: Vec<&HistoryRecord> = req
             .records
             .iter()
-            .filter(|r| earned_for(&r.service_type, false, 0, false).is_some())
+            .filter(|r| earned_for(&r.booking_kind, false, 0, false).is_some())
             .collect();
         let mut skipped = req.records.len() - records.len();
         records.sort_by_key(|r| (r.completed_at.is_none(), r.completed_at, r.booked_at, r.shipment_id));
+
+        let mut kinds: BTreeMap<String, usize> = BTreeMap::new();
+        for r in &req.records {
+            *kinds.entry(r.booking_kind.clone()).or_default() += 1;
+        }
 
         let mut tx = self.pool.begin().await.map_err(db)?;
         let accounts: BTreeSet<(Uuid, Uuid)> = records.iter().map(|r| (r.tenant_id, r.account_id)).collect();
@@ -452,11 +460,11 @@ impl PgPoints {
         for r in records {
             let kept = sqlx::query(
                 "INSERT INTO promotions.moves AS m
-                     (shipment_id, tenant_id, account_id, booked_at, service_type, cod, booked_by_customer,
+                     (shipment_id, tenant_id, account_id, booked_at, booking_kind, cod, booked_by_customer,
                       delivered_at, cancelled_at)
                  VALUES ($1, $2, $3, $4, $5, $6, TRUE, $7, $8)
                  ON CONFLICT (shipment_id) DO UPDATE SET
-                     service_type = COALESCE(m.service_type, EXCLUDED.service_type),
+                     booking_kind = COALESCE(m.booking_kind, EXCLUDED.booking_kind),
                      cod = COALESCE(m.cod, EXCLUDED.cod),
                      booked_by_customer = COALESCE(m.booked_by_customer, TRUE),
                      delivered_at = COALESCE(m.delivered_at, EXCLUDED.delivered_at, m.completed_at),
@@ -467,7 +475,7 @@ impl PgPoints {
             .bind(r.tenant_id)
             .bind(r.account_id)
             .bind(r.booked_at)
-            .bind(&r.service_type)
+            .bind(&r.booking_kind)
             .bind(r.cod)
             .bind(r.completed_at)
             .bind(r.cancelled.then_some(r.booked_at))
@@ -504,6 +512,6 @@ impl PgPoints {
         } else {
             tx.commit().await.map_err(db)?;
         }
-        Ok(ImportReport { dry_run: req.dry_run, records: req.records.len(), skipped, accounts: report })
+        Ok(ImportReport { dry_run: req.dry_run, records: req.records.len(), kinds, skipped, accounts: report })
     }
 }
