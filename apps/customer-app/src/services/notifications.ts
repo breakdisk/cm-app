@@ -6,6 +6,7 @@
  * Call `unregisterPushToken()` on logout.
  */
 import * as Notifications from 'expo-notifications';
+import * as SecureStore from 'expo-secure-store';
 import * as Device from 'expo-device';
 import Constants, { ExecutionEnvironment } from 'expo-constants';
 import { Platform } from 'react-native';
@@ -162,12 +163,19 @@ export async function registerForPushNotifications(): Promise<string | null> {
  */
 export async function unregisterPushToken(): Promise<void> {
   try {
-    const SecureStore = await import('expo-secure-store');
-    const token = await SecureStore.getItemAsync(STORED_PUSH_TOKEN_KEY);
+    // Both read at once: sign-out runs alongside this and clears the session,
+    // without waiting on the network, so the access token has to be taken now.
+    const [token, accessToken] = await Promise.all([
+      SecureStore.getItemAsync(STORED_PUSH_TOKEN_KEY),
+      SecureStore.getItemAsync('auth_token'),
+    ]);
     if (!token) return;
 
     const client = getIdentityClient();
-    await client.delete('/v1/push-tokens', { data: { token } });
+    await client.delete('/v1/push-tokens', {
+      data: { token },
+      headers: accessToken ? { Authorization: `Bearer ${accessToken}` } : undefined,
+    });
     await SecureStore.deleteItemAsync(STORED_PUSH_TOKEN_KEY);
     console.log('Push token deleted from backend');
   } catch (err) {

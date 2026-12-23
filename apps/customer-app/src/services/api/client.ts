@@ -14,6 +14,16 @@ export class ApiError extends Error {
   }
 }
 
+/**
+ * Counts sign-outs. A refresh that started before one must not store the token
+ * it gets back, or it would sign the customer in again.
+ */
+let signOutCount = 0;
+
+export function noteSignOut(): void {
+  signOutCount += 1;
+}
+
 export function createApiClient(baseURL: string): AxiosInstance {
   const client = axios.create({
     baseURL,
@@ -62,6 +72,7 @@ export function createApiClient(baseURL: string): AxiosInstance {
       // _retry guards against re-entering on the refresh call itself.
       if (error.response?.status === 401 && !config._retry) {
         config._retry = true;
+        const signOutsAtStart = signOutCount;
         try {
           const refreshToken = await SecureStore.getItemAsync('refresh_token');
           if (refreshToken) {
@@ -75,14 +86,18 @@ export function createApiClient(baseURL: string): AxiosInstance {
             );
             const token = response.data?.data?.access_token ?? response.data?.access_token;
             if (!token) throw new Error('No access token in refresh response');
+            if (signOutCount !== signOutsAtStart) throw new Error('Signed out during refresh');
             await SecureStore.setItemAsync('auth_token', token);
             config.headers.Authorization = `Bearer ${token}`;
             return client(config);
           }
         } catch (refreshError) {
           console.error('Token refresh failed:', refreshError);
-          await SecureStore.deleteItemAsync('auth_token');
-          await SecureStore.deleteItemAsync('refresh_token');
+          // After a sign-out the store belongs to whoever signs in next.
+          if (signOutCount === signOutsAtStart) {
+            await SecureStore.deleteItemAsync('auth_token');
+            await SecureStore.deleteItemAsync('refresh_token');
+          }
         }
       }
 
