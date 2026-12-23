@@ -45,7 +45,7 @@ export async function registerForPush(): Promise<boolean> {
     const jwt = await currentToken();
     if (!jwt) return false;
 
-    const res = await fetch(`${AUTH_BASE}/push-tokens`, {
+    const res = await fetch(`${AUTH_BASE}/v1/push-tokens`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
