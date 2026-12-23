@@ -1566,6 +1566,39 @@ mod bulk_create_shipments {
     }
 }
 
+mod booking_path {
+    use super::*;
+
+    /// The body does not choose who is billed: only a customer's token makes a
+    /// customer booking.
+    #[tokio::test]
+    async fn a_merchant_sending_booked_by_customer_is_still_a_merchant_booking() {
+        let repo = Arc::new(InMemoryShipmentRepository::new());
+        let (server, jwt) = build_test_server(Arc::clone(&repo));
+        let token = mint_merchant_token(&jwt, uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        let mut body = valid_shipment_body();
+        body["booked_by_customer"] = json!(true);
+        body["redeem_points"] = json!(true);
+        for (uri, payload, expected) in [
+            ("/v1/shipments", body.clone(), 201),
+            ("/v1/shipments/bulk", json!({ "rows": [body] }), 207),
+        ] {
+            let resp = server
+                .post(uri)
+                .add_header(
+                    axum::http::header::AUTHORIZATION,
+                    format!("Bearer {token}").parse::<axum::http::HeaderValue>().unwrap(),
+                )
+                .json(&payload)
+                .await;
+            assert_eq!(resp.status_code().as_u16(), expected, "{uri}");
+        }
+        let store = repo.shipments.lock().unwrap();
+        assert_eq!(store.len(), 2);
+        assert!(store.iter().all(|s| !s.booked_by_customer), "billed by invoice, not receipt");
+    }
+}
+
 mod tracking_number_format {
     use super::*;
 
