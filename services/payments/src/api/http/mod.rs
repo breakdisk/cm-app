@@ -1,6 +1,8 @@
 pub mod invoices;
 pub mod invoice_pdf;
 pub mod driver_cash;
+#[cfg(test)]
+mod driver_cash_tests;
 pub mod driver_ledger;
 pub mod wallet;
 pub mod billing;
@@ -13,8 +15,6 @@ pub mod withdrawal_requests;
 pub mod payment_intents;
 pub mod payment_webhooks;
 pub mod subscriptions;
-#[cfg(test)]
-mod driver_cash_tests;
 
 use axum::{Router, routing::{get, post}};
 use std::sync::Arc;
