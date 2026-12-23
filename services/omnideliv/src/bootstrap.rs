@@ -178,6 +178,9 @@ pub async fn run() -> anyhow::Result<()> {
     // And again for the unanswered-leg sweep, which re-alerts by republishing
     // the same event checkout published.
     let vendor_events_for_recovery = vendor_events.clone();
+    // And for the stuck-order sweep, which tells stores of a paid order the
+    // payment consumer did not finish.
+    let vendor_events_for_orders = vendor_events.clone();
 
     // Bounds the unauthenticated scan endpoint. Per-process, so N replicas
     // allow N times the rate — see the module docs for why that trade was made
@@ -318,8 +321,8 @@ pub async fn run() -> anyhow::Result<()> {
     // offered, and a declined/expired payment never cancels the order. See
     // `infrastructure::messaging::payment_consumer`'s module doc comment.
     //
-    // Not retried (ADR-0020): `handle_authorized` offers the job before it saves
-    // the order, so a retry after a failed save offers the job a second time.
+    // Not retried (ADR-0020): `handle_authorized` saves the order first and the
+    // recovery sweep finishes a failed offer.
     match logisticos_events::consumer::KafkaConsumer::new(
         &cfg.kafka.brokers,
         "omnideliv-payment-intents",
@@ -381,6 +384,7 @@ pub async fn run() -> anyhow::Result<()> {
         cfg.online_no_courier_timeout_mins,
     )
     .with_events(order_events.clone())
+    .with_vendor_events(vendor_events_for_orders)
     .with_refund_policy(refund_policy));
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));

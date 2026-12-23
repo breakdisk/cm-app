@@ -385,6 +385,38 @@ pub trait OrderRepository: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// Records that a landed hold still owes the stores their notice and
+    /// couriers their offer (`authorization_followup`).
+    async fn set_authorization_owed(&self, _tenant_id: Uuid, _order_id: Uuid) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    /// Takes the store notice: `true` to the one caller that must send it.
+    async fn claim_store_notice(&self, _tenant_id: Uuid, _order_id: Uuid) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+
+    async fn offer_owed(&self, _tenant_id: Uuid, _order_id: Uuid) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+
+    /// The offer was made. Writes only what the offer changes, and only on an
+    /// order still `placed`. `true` if the order has ended meanwhile.
+    async fn record_offer(
+        &self,
+        _tenant_id: Uuid,
+        _order_id:  Uuid,
+        _task_id:   Option<Uuid>,
+    ) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+
+    /// `(tenant_id, order_id)` of every placed, authorized order still owing
+    /// either, oldest first.
+    async fn find_authorization_owed(&self) -> anyhow::Result<Vec<(Uuid, Uuid)>> {
+        Ok(Vec::new())
+    }
+
     /// Flags an ended order whose courier offers still need withdrawing.
     async fn set_offer_withdrawal_pending(
         &self,

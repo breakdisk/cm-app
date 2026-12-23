@@ -209,6 +209,78 @@ impl OrderRepository for PgOrderRepository {
         Ok(out)
     }
 
+    async fn set_authorization_owed(&self, tenant_id: Uuid, order_id: Uuid) -> anyhow::Result<()> {
+        sqlx::query(
+            "UPDATE omnideliv.orders SET stores_untold = TRUE, offer_owed = TRUE
+              WHERE tenant_id = $1 AND id = $2",
+        )
+        .bind(tenant_id)
+        .bind(order_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn claim_store_notice(&self, tenant_id: Uuid, order_id: Uuid) -> anyhow::Result<bool> {
+        let claimed = sqlx::query(
+            "UPDATE omnideliv.orders SET stores_untold = FALSE
+              WHERE tenant_id = $1 AND id = $2 AND stores_untold",
+        )
+        .bind(tenant_id)
+        .bind(order_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(claimed.rows_affected() == 1)
+    }
+
+    async fn offer_owed(&self, tenant_id: Uuid, order_id: Uuid) -> anyhow::Result<bool> {
+        let owed: Option<bool> = sqlx::query_scalar(
+            "SELECT offer_owed FROM omnideliv.orders WHERE tenant_id = $1 AND id = $2",
+        )
+        .bind(tenant_id)
+        .bind(order_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(owed.unwrap_or(false))
+    }
+
+    async fn record_offer(
+        &self,
+        tenant_id: Uuid,
+        order_id:  Uuid,
+        task_id:   Option<Uuid>,
+    ) -> anyhow::Result<bool> {
+        let status: Option<String> = sqlx::query_scalar(
+            "UPDATE omnideliv.orders
+                SET offer_owed      = FALSE,
+                    courier_task_id = CASE WHEN status = 'placed' THEN $3 ELSE courier_task_id END,
+                    status          = CASE WHEN status = 'placed' AND $3::uuid IS NOT NULL
+                                           THEN 'awaiting_courier' ELSE status END
+              WHERE tenant_id = $1 AND id = $2
+          RETURNING status",
+        )
+        .bind(tenant_id)
+        .bind(order_id)
+        .bind(task_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(matches!(status.as_deref(), Some("cancelled" | "failed")))
+    }
+
+    async fn find_authorization_owed(&self) -> anyhow::Result<Vec<(Uuid, Uuid)>> {
+        let rows = sqlx::query_as(
+            "SELECT tenant_id, id FROM omnideliv.orders
+              WHERE (stores_untold OR offer_owed)
+                AND status = 'placed'
+                AND payment_status = 'authorized'
+              ORDER BY placed_at ASC
+              LIMIT 200",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
     async fn set_offer_withdrawal_pending(
         &self,
         tenant_id: Uuid,
