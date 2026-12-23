@@ -161,6 +161,32 @@ fn disclosable_position(
     fix.filter(crate::domain::entities::eta::is_fresh)
 }
 
+/// The payload keys a customer may see, per event. An allow-list, because
+/// payloads are written for ops: free text, ids and the attempt fee. A new
+/// event or key stays private until it is added here.
+fn customer_keys(event_type: &str) -> &'static [&'static str] {
+    use crate::domain::entities::telemetry::event_type as t;
+    match event_type {
+        t::LEG_PICKED_UP | t::LEG_SETTLED | t::LEG_FAILED | t::VENDOR_LEG_UNANSWERED => &["vendor_id"],
+        t::COURIER_ARRIVED => &["stop_ref"],
+        t::PAYMENT_REFUNDED => &["refunded_cents"],
+        _ => &[],
+    }
+}
+
+fn timeline_entry(e: crate::domain::entities::telemetry::TelemetryEvent) -> TimelineEntry {
+    let at = e.sla_timestamp();
+    let payload: serde_json::Map<String, serde_json::Value> = customer_keys(&e.event_type)
+        .iter()
+        .filter_map(|k| Some((k.to_string(), e.payload.get(k)?.clone())))
+        .collect();
+    TimelineEntry {
+        at,
+        event_type: e.event_type,
+        payload: payload.into(),
+    }
+}
+
 pub fn routes() -> Router<Arc<AppState>> {
     Router::new()
         .route("/v1/omnideliv/orders", get(my_orders))
@@ -313,14 +339,7 @@ async fn track(
         stops_total:       order.legs.len(),
         stops_collected,
         delivered_at:      order.delivered_at,
-        timeline: timeline
-            .into_iter()
-            .map(|e| TimelineEntry {
-                at:         e.sla_timestamp(),
-                event_type: e.event_type,
-                payload:    e.payload,
-            })
-            .collect(),
+        timeline: timeline.into_iter().map(timeline_entry).collect(),
         courier,
         eta,
         destination,
@@ -457,6 +476,47 @@ mod tests {
             "ready_at", "ready_in_minutes", "status", "vendor_name",
         ]);
         assert!(keys.iter().all(|k| !k.contains("reason")));
+    }
+
+    fn payload_shown(kind: &str, payload: serde_json::Value) -> serde_json::Value {
+        timeline_entry(crate::domain::entities::telemetry::TelemetryEvent::new(
+            Uuid::nil(), Uuid::nil(), kind, None, None, payload,
+        ))
+        .payload
+    }
+
+    /// The timeline is the customer's: ops free text, the courier's exception
+    /// text and what the courier is paid for a failed attempt stay inside.
+    #[test]
+    fn the_timeline_never_carries_internal_fields() {
+        use crate::domain::entities::telemetry::event_type as t;
+        use serde_json::json;
+        let internal = json!({
+            "reason": "told ops: customer was rude", "by": "ops", "attempt_fee_cents": 2900,
+            "exception_id": Uuid::nil(), "intent_id": Uuid::nil(), "assignment_id": Uuid::nil(),
+        });
+        for kind in [
+            t::ORDER_PLACED, t::LEG_PICKED_UP, t::LEG_FAILED, t::LEG_SETTLED,
+            t::VENDOR_LEG_UNANSWERED, t::COURIER_CLAIMED, t::COURIER_ARRIVED, t::ORDER_DELIVERED,
+            t::ORDER_CANCELLED, t::COURIER_REOFFERED, t::ORDER_ESCALATED, t::PAYMENT_AUTHORIZED,
+            t::PAYMENT_CAPTURED, t::PAYMENT_VOIDED, t::EXCEPTION_RAISED, t::EXCEPTION_RETRY,
+            t::ORDER_FAILED, t::REFUND_REQUESTED, t::PAYMENT_REFUNDED, "something.new",
+        ] {
+            assert_eq!(payload_shown(kind, internal.clone()), json!({}), "{kind}");
+        }
+    }
+
+    #[test]
+    fn the_timeline_keeps_the_fields_listed_for_each_event() {
+        use crate::domain::entities::telemetry::event_type as t;
+        use serde_json::json;
+        let all = json!({
+            "vendor_id": "v", "stop_ref": "s", "refunded_cents": 100, "reason": "free text",
+        });
+        assert_eq!(payload_shown(t::LEG_PICKED_UP, all.clone()), json!({ "vendor_id": "v" }));
+        assert_eq!(payload_shown(t::COURIER_ARRIVED, all.clone()), json!({ "stop_ref": "s" }));
+        assert_eq!(payload_shown(t::PAYMENT_REFUNDED, all.clone()), json!({ "refunded_cents": 100 }));
+        assert_eq!(payload_shown("something.new", all), json!({}));
     }
 
     #[test]
