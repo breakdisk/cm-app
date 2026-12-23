@@ -6,7 +6,7 @@ use logisticos_auth::middleware::AuthClaims;
 use logisticos_auth::require_permission;
 use logisticos_errors::AppError;
 use logisticos_types::{Coordinates, DriverId, TenantId};
-use crate::{api::http::AppState, application::commands::QuickDispatchCommand};
+use crate::{api::http::AppState, application::commands::QuickDispatchCommand, infrastructure::db::CancelOutcome};
 
 pub async fn quick_dispatch(
     AuthClaims(claims): AuthClaims,
@@ -218,9 +218,9 @@ pub async fn internal_available_drivers(
 
 /// Admin: POST /v1/queue/:shipment_id/cancel-dispatch
 ///
-/// Cancels a previously dispatched shipment — resets the queue row back to
-/// `pending` so the dispatcher can reassign. Scoped to the caller's tenant.
-/// Call this when a driver's assignment needs to be undone from the dispatch console.
+/// Takes a dispatched shipment off its driver (assignment and tasks) and returns
+/// it to `pending` so the dispatcher can reassign. Scoped to the caller's
+/// tenant. Refused once the driver has the parcel.
 pub async fn cancel_queue_dispatch(
     AuthClaims(claims): AuthClaims,
     Path(shipment_id): Path<Uuid>,
@@ -229,41 +229,46 @@ pub async fn cancel_queue_dispatch(
     use axum::response::IntoResponse;
     require_permission!(claims, logisticos_auth::rbac::permissions::DISPATCH_ASSIGN);
 
-    let cancelled = state.queue_repo
-        .cancel_dispatch(shipment_id, claims.tenant_id)
-        .await
-        .map_err(AppError::Internal)?;
+    let outcome = state.dispatch_service
+        .cancel_dispatch(&TenantId::from_uuid(claims.tenant_id), shipment_id)
+        .await?;
 
-    if !cancelled {
-        let row = state.queue_repo.find_by_shipment(shipment_id).await.map_err(AppError::Internal)?;
-        if row.is_some_and(|r| r.tenant_id == claims.tenant_id && r.marketplace_booking_id.is_some()) {
-            return Ok((
-                StatusCode::CONFLICT,
-                Json(serde_json::json!({ "error": {
-                    "code": "MARKETPLACE_BOOKING",
-                    "message": "This shipment is managed by a truck booking and cannot be returned to the dispatch queue here",
-                } })),
-            ).into_response());
+    let (code, message) = match outcome {
+        CancelOutcome::Released(_) => {
+            tracing::info!(
+                shipment_id = %shipment_id,
+                tenant_id   = %claims.tenant_id,
+                "Dispatch cancelled by ops — shipment returned to pending queue"
+            );
+            return Ok(Json(serde_json::json!({
+                "data": {
+                    "shipment_id": shipment_id,
+                    "status":      "pending",
+                    "message":     "Dispatch cancelled — shipment returned to queue"
+                }
+            })).into_response());
         }
-        return Err(AppError::NotFound {
+        CancelOutcome::NotDispatched => return Err(AppError::NotFound {
             resource: "Dispatched shipment",
             id: shipment_id.to_string(),
-        });
-    }
-
-    tracing::info!(
-        shipment_id = %shipment_id,
-        tenant_id   = %claims.tenant_id,
-        "Dispatch cancelled by ops — shipment returned to pending queue"
-    );
-
-    Ok(Json(serde_json::json!({
-        "data": {
-            "shipment_id": shipment_id,
-            "status":      "pending",
-            "message":     "Dispatch cancelled — shipment returned to queue"
-        }
-    })).into_response())
+        }),
+        CancelOutcome::MarketplaceBooking => (
+            "MARKETPLACE_BOOKING",
+            "This shipment is managed by a truck booking and cannot be returned to the dispatch queue here",
+        ),
+        CancelOutcome::AlreadyDelivered => (
+            "ALREADY_DELIVERED",
+            "This shipment has been delivered — there is no dispatch to cancel",
+        ),
+        CancelOutcome::ParcelWithDriver => (
+            "PARCEL_WITH_DRIVER",
+            "The driver has the parcel — the dispatch cannot be cancelled",
+        ),
+    };
+    Ok((
+        StatusCode::CONFLICT,
+        Json(serde_json::json!({ "error": { "code": code, "message": message } })),
+    ).into_response())
 }
 
 /// Admin: POST /v1/drivers/:id/cancel-assignment
