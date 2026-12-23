@@ -435,7 +435,7 @@ async fn text_no_app_would_send_is_refused_before_anything_is_saved() {
     let tenant = Uuid::new_v4();
     let long = "x".repeat(2_000);
 
-    for field in ["customer_email", "customer_phone", "tenant_code"] {
+    for field in ["customer_email", "customer_phone"] {
         let pod = saved_pod(&pool, tenant, Uuid::new_v4()).await;
         let mut body = serde_json::json!({ "pod_id": pod.id });
         body[field] = long.clone().into();
@@ -467,6 +467,17 @@ async fn text_no_app_would_send_is_refused_before_anything_is_saved() {
         assert!(matches!(outcome, Err(AppError::Validation(_))), "{field}: {outcome:?}");
         assert_eq!(status_of(&pool, &pop).await, PopStatus::Draft);
     }
+
+    // A photo of another pickup, or of another tenant.
+    let pop = saved_pickup(&pool, tenant, Uuid::new_v4()).await;
+    let cmd: SubmitPickupCommand = serde_json::from_value(serde_json::json!({
+        "pop_id": pop.id, "scanned_barcode": "CM-1",
+        "photo_s3_key": format!("pop/{}/{}/{}/a.jpg", Uuid::new_v4(), pop.shipment_id, pop.id),
+    })).expect("command");
+    let outcome = service(&pool)
+        .submit_pickup(&DriverId::from_uuid(pop.driver_id), &TenantId::from_uuid(tenant), cmd, "PH1".into())
+        .await;
+    assert!(matches!(outcome, Err(AppError::Validation(_))), "{outcome:?}");
 
     assert_eq!(queued(&pool, tenant).await, 0);
 }

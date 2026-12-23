@@ -11,7 +11,7 @@ use logisticos_pod::{
     api::http::{router, AppState},
     application::services::PodService,
     domain::{
-        entities::{OtpCode, PodStatus, PopStatus, ProofOfDelivery, ProofOfPickup},
+        entities::{OtpCode, PodPhoto, PodStatus, PopStatus, ProofOfDelivery, ProofOfPickup},
         repositories::{
             OtpRepository, PickupRepository, PodRepository, ShipmentBillingContext,
             ShipmentBillingContextSource, TelemetryEntry, TelemetryRepository,
@@ -473,7 +473,7 @@ async fn attach_photo_to_pod() {
 
     let payload = serde_json::json!({
         "pod_id": pod_id,
-        "s3_key": "pod/test/photo.jpg",
+        "s3_key": format!("{}a.jpg", pod.upload_key_prefix()),
         "content_type": "image/jpeg",
         "size_bytes": 204800
     });
@@ -773,6 +773,46 @@ async fn another_driver_cannot_add_evidence_to_a_proof() {
 
     let stored = h.pod_repo.find_by_id(h.tenant_id, pod.id).await.unwrap().unwrap();
     assert!(stored.signature_data.is_none() && stored.photos.is_empty());
+}
+
+#[tokio::test]
+async fn a_photo_key_from_elsewhere_is_never_recorded_or_shown() {
+    let h = TestHarness::new();
+    let mut pod = ProofOfDelivery::new(
+        h.tenant_id, Uuid::new_v4(), Uuid::new_v4(), h.driver_id,
+        "Test".into(), 14.5995, 120.9842, true, false, None, true, true,
+    );
+    h.pod_repo.save(&pod).await.unwrap();
+    let other = format!("pod/{}/{}/{}/a.jpg", Uuid::new_v4(), pod.shipment_id, pod.id);
+    let climbing = format!("{}../a.jpg", pod.upload_key_prefix());
+
+    for key in [&other, &climbing] {
+        let req = Request::builder().method(Method::POST)
+            .uri(format!("/v1/pods/{}/photos", pod.id))
+            .header(header::AUTHORIZATION, h.bearer())
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(TestHarness::jbody(&serde_json::json!({
+                "s3_key": key, "content_type": "image/jpeg", "size_bytes": 1,
+            }))).unwrap();
+        assert_eq!(h.call(req).await.0, StatusCode::UNPROCESSABLE_ENTITY, "{key}");
+    }
+    let stored = h.pod_repo.find_by_id(h.tenant_id, pod.id).await.unwrap().unwrap();
+    assert!(stored.photos.is_empty());
+
+    // One recorded before keys were checked gets no link either.
+    pod.attach_photo(PodPhoto {
+        id: Uuid::new_v4(), s3_key: other, content_type: "image/jpeg".into(), size_bytes: 1,
+        uploaded_at: chrono::Utc::now(),
+    });
+    h.pod_repo.save(&pod).await.unwrap();
+    let req = Request::builder().method(Method::GET)
+        .uri(format!("/v1/pods/{}", pod.id))
+        .header(header::AUTHORIZATION, h.bearer())
+        .body(axum::body::Body::empty()).unwrap();
+    let (status, body) = h.call(req).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.to_string().contains(&pod.id.to_string()), "{body}");
+    assert!(!body.to_string().contains("/a.jpg"), "{body}");
 }
 
 #[tokio::test]

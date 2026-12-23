@@ -248,6 +248,11 @@ impl PodService {
             return Err(AppError::Validation("Invalid photo content type".into()));
         }
 
+        // The view signs a link to whatever key is stored here.
+        if !pod.owns_photo_key(&cmd.s3_key) {
+            return Err(AppError::Validation("s3_key is not an upload of this POD".into()));
+        }
+
         pod.attach_photo(PodPhoto {
             id: Uuid::new_v4(),
             s3_key: cmd.s3_key,
@@ -271,7 +276,6 @@ impl PodService {
         check_text("recipient_name", &pod.recipient_name, MAX_NAME_CHARS)?;
         check_text("customer_email", cmd.customer_email.as_deref().unwrap_or(""), MAX_EMAIL_CHARS)?;
         check_text("customer_phone", &cmd.customer_phone, MAX_PHONE_CHARS)?;
-        check_text("tenant_code", &cmd.tenant_code, MAX_TENANT_CODE_CHARS)?;
 
         // Delivery PIN. Required unless DELIVERY_PIN__REQUIRED=false, and a PIN
         // that is supplied is always checked. Every POD is a delivery, so there
@@ -613,7 +617,9 @@ impl PodService {
             check_cash_collected(&pop.service_code, cents)?;
         }
         check_text("scanned_barcode", &cmd.scanned_barcode, MAX_REFERENCE_CHARS)?;
-        check_text("photo_s3_key", cmd.photo_s3_key.as_deref().unwrap_or(""), MAX_REFERENCE_CHARS)?;
+        if cmd.photo_s3_key.as_deref().is_some_and(|key| !pop.owns_photo_key(key)) {
+            return Err(AppError::Validation("photo_s3_key is not an upload of this POP".into()));
+        }
         pop.cash_collected_cents = cmd.cash_collected_cents;
 
         pop.record_scan(cmd.scanned_barcode.clone());
@@ -754,10 +760,8 @@ impl PodService {
             else { "jpg" };
 
         let s3_key = format!(
-            "pop/{}/{}/{}/{}.{}",
-            tenant_id.inner(),
-            pop.shipment_id,
-            pop_id,
+            "{}{}.{}",
+            pop.upload_key_prefix(),
             Uuid::new_v4(),
             ext,
         );
@@ -901,7 +905,7 @@ impl PodService {
     /// URL), so without this check the admin portal would render a presigned
     /// URL that returns 404 to the browser.
     pub async fn pop_to_view(&self, pop: &ProofOfPickup) -> serde_json::Value {
-        let photo_url: Option<String> = if let Some(ref key) = pop.photo_s3_key {
+        let photo_url: Option<String> = if let Some(key) = pop.photo_s3_key.as_ref().filter(|k| pop.owns_photo_key(k)) {
             let storage: &dyn StorageAdapter = match self.pop_storage.object_exists(key).await {
                 Ok(true)  => self.pop_storage.as_ref(),
                 Ok(false) => {
@@ -966,7 +970,7 @@ impl PodService {
     /// delivery-experience service can embed full photo evidence in tracking responses.
     pub async fn pod_evidence_to_view(&self, pod: &ProofOfDelivery) -> serde_json::Value {
         let mut photo_urls: Vec<String> = Vec::new();
-        for photo in &pod.photos {
+        for photo in pod.photos.iter().filter(|p| pod.owns_photo_key(&p.s3_key)) {
             match self.pod_storage.presign_download(&photo.s3_key, 3600).await {
                 Ok(url) => photo_urls.push(url),
                 Err(e)  => tracing::warn!(
@@ -994,7 +998,7 @@ impl PodService {
     /// Generates a presigned download URL for the first photo (1-hour TTL)
     /// and converts signature base64 to a data URI the browser can render.
     pub async fn pod_to_view(&self, pod: &ProofOfDelivery) -> serde_json::Value {
-        let photo_url: Option<String> = if let Some(photo) = pod.photos.first() {
+        let photo_url: Option<String> = if let Some(photo) = pod.photos.iter().find(|p| pod.owns_photo_key(&p.s3_key)) {
             self.pod_storage.presign_download(&photo.s3_key, 3600).await
                 .map_err(|e| tracing::warn!(error = %e, s3_key = %photo.s3_key, "Failed to presign POD photo"))
                 .ok()
@@ -1152,7 +1156,6 @@ pub fn is_survey_key(key: &str) -> bool {
 const MAX_NAME_CHARS: usize = 200;
 const MAX_EMAIL_CHARS: usize = 320;
 const MAX_PHONE_CHARS: usize = 64;
-const MAX_TENANT_CODE_CHARS: usize = 16;
 const MAX_REFERENCE_CHARS: usize = 512;
 
 fn check_text(field: &str, value: &str, max: usize) -> AppResult<()> {

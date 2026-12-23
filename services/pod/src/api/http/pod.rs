@@ -178,7 +178,8 @@ pub async fn submit(
 ) -> Result<Json<serde_json::Value>, AppError> {
     let driver_id = DriverId::from_uuid(claims.user_id);
     let tenant_id = TenantId::from_uuid(claims.tenant_id);
-    // Derive the invoice tenant code from the JWT when the client omits it.
+    // Derive the invoice tenant code from the JWT, whatever the client sends:
+    // another tenant's code would number this receipt in their sequence.
     //
     // The driver app cannot supply this: it holds a tenant UUID and slug, never
     // the 3-char code. It therefore always arrived empty, and payments'
@@ -188,13 +189,9 @@ pub async fn submit(
     // and its invoice numbers on the same code.
     let cmd = SubmitPodCommand {
         pod_id,
-        tenant_code: if cmd.tenant_code.is_empty() {
-            TenantCode::from_slug(&claims.tenant_slug)
-                .map(|c| c.to_string())
-                .unwrap_or_default()
-        } else {
-            cmd.tenant_code
-        },
+        tenant_code: TenantCode::from_slug(&claims.tenant_slug)
+            .map(|c| c.to_string())
+            .unwrap_or_default(),
         ..cmd
     };
     let pod_id = state.pod_service.submit(&driver_id, &tenant_id, cmd).await?;
@@ -382,13 +379,9 @@ pub async fn submit_pickup(
     // Same derivation as `submit` — the driver app has no 3-char code to send, so
     // without this the Track A/B invoice raised from PickupCaptured is numbered
     // under whatever fallback the payments consumer applies.
-    let tenant_code = if cmd.tenant_code.is_empty() {
-        TenantCode::from_slug(&claims.tenant_slug)
-            .map(|c| c.to_string())
-            .unwrap_or_default()
-    } else {
-        cmd.tenant_code.clone()
-    };
+    let tenant_code = TenantCode::from_slug(&claims.tenant_slug)
+        .map(|c| c.to_string())
+        .unwrap_or_default();
     let cmd = SubmitPickupCommand { pop_id, tenant_code: tenant_code.clone(), ..cmd };
 
     let pop_id = state.pod_service
