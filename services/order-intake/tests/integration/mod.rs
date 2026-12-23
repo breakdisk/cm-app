@@ -2724,6 +2724,30 @@ mod payment_aware_create {
     }
 
     #[tokio::test]
+    async fn a_move_quote_cannot_book_listed_boxes() {
+        let repo = Arc::new(InMemoryShipmentRepository::new());
+        let (status, body) = book_with(
+            &repo,
+            |t, b| {
+                let signed = route_bound_token(t, b, quote_token::TOKEN_VERSION);
+                let secret = TEST_QUOTE_TOKEN_SECRET.as_bytes();
+                let mut quote = quote_token::verify(secret, &signed).expect("fresh token");
+                quote.service_type = "balikbayan".into();
+                quote_token::sign(secret, &quote)
+            },
+            |b| {
+                b["service_type"] = json!("balikbayan");
+                b["weight_grams"] = json!(1_500);
+                b["pieces"] = json!([{ "weight_grams": 40_000 }]);
+            },
+        )
+        .await;
+        assert_eq!(status, 422, "{body}");
+        assert!(body["error"]["message"].as_str().is_some_and(|m| m.contains("listed pieces")), "{body}");
+        assert_eq!(repo.shipments.lock().unwrap().len(), 0, "nothing may be stored");
+    }
+
+    #[tokio::test]
     async fn a_quote_for_one_destination_cannot_book_another() {
         let repo = Arc::new(InMemoryShipmentRepository::new());
         let (status, body) = book_with(

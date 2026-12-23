@@ -812,6 +812,11 @@ impl ShipmentService {
                         "Quote token does not match this booking's service type or weight".into(),
                     ));
                 }
+                // A move is priced on its total weight; listed pieces replace it.
+                let is_move = matches!(payload.pricing_mode.as_deref(), Some("rate_card" | "home_move"));
+                if is_move && has_pieces {
+                    return Err(AppError::Validation("A move's quote cannot book listed pieces".into()));
+                }
                 if let Some(quoted) = &payload.piece_weights {
                     let booked = crate::domain::value_objects::quote_token::declared_pieces(
                         cmd.pieces.iter().flatten().map(|p| p.weight_grams),
@@ -832,7 +837,7 @@ impl ShipmentService {
                 // tier has no line to spend: the account on the token says it.
                 if (!lines.is_empty() || payload.account_id.is_some()) && payload.account_id != Some(cmd.merchant_id) {
                     return Err(AppError::Validation(
-                        "This quote's discount was priced for a different account — get a new quote".into(),
+                        "This quote was priced for a different account — get a new quote".into(),
                     ));
                 }
                 if !lines.is_empty() {

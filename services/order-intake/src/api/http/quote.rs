@@ -465,7 +465,8 @@ pub async fn get_quote(
         accessorial_paid_cents: Some(accessorial_paid_cents),
         discount_cents: (discount_cents > 0).then_some(discount_cents),
         promo_code: promo_code.clone(),
-        account_id: (discount_cents > 0).then_some(claims.user_id),
+        // Merchants and customers are priced differently: only who asked may book.
+        account_id: Some(claims.user_id),
         discounts: (discount_cents > 0).then(|| {
             discounts
                 .iter()

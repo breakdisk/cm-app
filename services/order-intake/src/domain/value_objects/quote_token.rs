@@ -85,7 +85,7 @@ pub struct QuoteTokenPayload {
     /// `declared_pieces` of a parcel tariff quote: the booking must be for
     /// these pieces. `None` on moves and on tokens signed before this field.
     #[serde(default)]
-    pub piece_weights: Option<Vec<u32>>,
+    pub piece_weights: Option<DeclaredPieces>,
 }
 
 impl QuoteTokenPayload {
@@ -116,17 +116,24 @@ impl QuoteTokenPayload {
     }
 }
 
-/// The weight of every piece a request declares, sorted, so quote and booking
-/// compare however each says it: listed pieces, or a count (default 1) sharing
-/// the total.
-pub fn declared_pieces(listed: impl Iterator<Item = u32>, count: Option<u16>, weight_grams: u32) -> Vec<u32> {
-    let mut weights: Vec<u32> = listed.collect();
-    if weights.is_empty() {
+/// The pieces a request declares, for comparing a booking with its quote.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeclaredPieces {
+    /// Listed one by one. Listed pieces can be priced as boxes, a count never is.
+    pub listed: bool,
+    /// Sorted. A count (default 1) shares the total weight equally.
+    pub weights: Vec<u32>,
+}
+
+pub fn declared_pieces(pieces: impl Iterator<Item = u32>, count: Option<u16>, weight_grams: u32) -> DeclaredPieces {
+    let mut weights: Vec<u32> = pieces.collect();
+    let listed = !weights.is_empty();
+    if !listed {
         let n = count.unwrap_or(1).clamp(1, 999);
         weights = vec![weight_grams / u32::from(n); usize::from(n)];
     }
     weights.sort_unstable();
-    weights
+    DeclaredPieces { listed, weights }
 }
 
 #[derive(Debug, thiserror::Error)]

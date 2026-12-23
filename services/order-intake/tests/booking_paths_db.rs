@@ -416,7 +416,13 @@ async fn a_parcel_quote_books_only_the_pieces_it_priced() {
     let one_parcel = json!({ "service_type": "standard", "weight_grams": 1_500 });
     let mut ten = parcel(1_500);
     ten["piece_count"] = json!(10);
+    // A count alone is quoted as a parcel, so within 70 kg and not for boxes.
+    let by_count = json!({ "service_type": "express", "weight_grams": 60_000, "piece_count": 2 });
+    let mut lighter = air_box("AE", "PH");
+    lighter["weight_grams"] = json!(60_000);
+    lighter["pieces"] = json!([{ "weight_grams": 30_000 }, { "weight_grams": 30_000 }]);
     for (quote, booking) in [
+        (&by_count, lighter),
         // Another number of boxes, and other boxes of the same total.
         (&one_box, air_box("AE", "PH")),
         (&two(10_000, 70_000), air_box("AE", "PH")),
@@ -433,15 +439,9 @@ async fn a_parcel_quote_books_only_the_pieces_it_priced() {
     uneven["pieces"] = json!([{ "weight_grams": 70_000 }, { "weight_grams": 10_000 }]);
     let mut counted = parcel(1_500);
     counted["piece_count"] = json!(1);
-    // A count alone is quoted as a parcel, so within 70 kg.
-    let by_count = json!({ "service_type": "express", "weight_grams": 60_000, "piece_count": 2 });
-    let mut lighter = air_box("AE", "PH");
-    lighter["weight_grams"] = json!(60_000);
-    lighter["pieces"] = json!([{ "weight_grams": 30_000 }, { "weight_grams": 30_000 }]);
     for (quote, booking) in [
         (&two(40_000, 40_000), air_box("AE", "PH")),
         (&two(10_000, 70_000), uneven),
-        (&by_count, lighter),
         (&one_parcel, parcel(1_500)),
         (&one_parcel, counted),
     ] {
