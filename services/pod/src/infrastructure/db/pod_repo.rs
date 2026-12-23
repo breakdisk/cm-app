@@ -133,13 +133,17 @@ impl PodRepository for PgPodRepository {
     }
 
     async fn save(&self, pod: &ProofOfDelivery) -> anyhow::Result<()> {
-        upsert(&self.pool, pod, "").await?;
+        anyhow::ensure!(
+            upsert(&self.pool, pod).await? == 1,
+            "proof {} is no longer a draft",
+            pod.id
+        );
         Ok(())
     }
 
     async fn save_submitted(&self, pod: &ProofOfDelivery, event: &OutboxEvent) -> anyhow::Result<bool> {
         let mut tx = self.pool.begin().await?;
-        if upsert(&mut *tx, pod, " WHERE p.status = 'draft'").await? == 0 {
+        if upsert(&mut *tx, pod).await? == 0 {
             return Ok(false);
         }
         outbox::insert(&mut tx, event).await?;
@@ -151,7 +155,6 @@ impl PodRepository for PgPodRepository {
 async fn upsert<'e>(
     executor: impl PgExecutor<'e>,
     pod: &ProofOfDelivery,
-    only_if: &str,
 ) -> anyhow::Result<u64> {
     let status = status_str(pod.status);
     let photos = serde_json::to_value(&pod.photos)?;

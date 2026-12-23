@@ -739,3 +739,37 @@ async fn submit_pod_accepts_the_pin_issued_for_the_shipment() {
     let saved = h.pod_repo.find_by_id(h.tenant_id, pod_id).await.unwrap().unwrap();
     assert!(saved.otp_verified);
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Evidence may be added only by the proof's own driver
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn another_driver_cannot_add_evidence_to_a_proof() {
+    let h = TestHarness::new();
+    let pod = ProofOfDelivery::new(
+        h.tenant_id, Uuid::new_v4(), Uuid::new_v4(), h.driver_id,
+        "Test".into(), 14.5995, 120.9842, true, false, None, true, true,
+    );
+    h.pod_repo.save(&pod).await.unwrap();
+    let intruder = format!("Bearer {}", h.make_jwt_as(Uuid::new_v4(), &["driver"]));
+
+    for (method, path, body) in [
+        (Method::PUT, "signature", serde_json::json!({ "signature_data": "data:," })),
+        (Method::POST, "upload-url", serde_json::json!({ "content_type": "image/jpeg" })),
+        (Method::POST, "photos", serde_json::json!({
+            "s3_key": "k", "content_type": "image/jpeg", "size_bytes": 1,
+        })),
+    ] {
+        let req = Request::builder().method(method)
+            .uri(format!("/v1/pods/{}/{path}", pod.id))
+            .header(header::AUTHORIZATION, intruder.clone())
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(TestHarness::jbody(&body)).unwrap();
+        let (status, _) = h.call(req).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{path}");
+    }
+
+    let stored = h.pod_repo.find_by_id(h.tenant_id, pod.id).await.unwrap().unwrap();
+    assert!(stored.signature_data.is_none() && stored.photos.is_empty());
+}

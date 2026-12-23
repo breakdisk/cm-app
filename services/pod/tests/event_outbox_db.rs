@@ -5,12 +5,13 @@
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+use rdkafka::{error::KafkaError, types::RDKafkaErrorCode};
 use sqlx::{postgres::PgPoolOptions, PgPool};
 use uuid::Uuid;
 
 use logisticos_pod::application::commands::{SubmitPickupCommand, SubmitPodCommand};
 use logisticos_pod::application::services::PodService;
-use logisticos_pod::domain::entities::{PopStatus, ProofOfDelivery, ProofOfPickup};
+use logisticos_pod::domain::entities::{PodStatus, PopStatus, ProofOfDelivery, ProofOfPickup};
 use logisticos_pod::domain::events::OutboxEvent;
 use logisticos_pod::domain::repositories::{PickupRepository, PodRepository};
 use logisticos_pod::domain::value_objects::delivery_pin::DeliveryPinPolicy;
@@ -21,6 +22,7 @@ use logisticos_pod::infrastructure::db::{
 use logisticos_pod::infrastructure::external::sms::NoOpSmsAdapter;
 use logisticos_pod::infrastructure::external::storage::{PresignedUpload, StorageAdapter};
 use logisticos_pod::infrastructure::messaging::EventSink;
+use logisticos_errors::AppError;
 use logisticos_types::{DriverId, TenantId};
 
 struct NoStorage;
@@ -40,11 +42,20 @@ impl StorageAdapter for NoStorage {
 /// The relay drains the whole table, so these tests take turns.
 static TABLE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// Stands in for Kafka: records what it accepts, refuses all while `down`.
+/// Stands in for Kafka: records what it accepts. While `down` everything times
+/// out, as does anything keyed to a `stuck` tenant; a payload containing
+/// `too-big` is rejected for good.
 #[derive(Default)]
 struct Broker {
-    down: Mutex<bool>,
-    got:  Mutex<Vec<(String, String, String)>>,
+    down:  Mutex<bool>,
+    stuck: Mutex<Option<Uuid>>,
+    tries: Mutex<usize>,
+    got:   Mutex<Vec<(String, String, String)>>,
+}
+
+/// An error as `KafkaProducer` reports it.
+fn kafka(code: RDKafkaErrorCode) -> anyhow::Error {
+    anyhow::Error::new(KafkaError::MessageProduction(code)).context("Kafka publish failed")
 }
 
 impl Broker {
@@ -66,7 +77,14 @@ impl EventSink for Broker {
     async fn publish(&self, topic: &str, key: &str, payload: &str) -> anyhow::Result<()> {
         // Long enough for a second relay to start while this one is sending.
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        anyhow::ensure!(!*self.down.lock().expect("lock"), "broker down");
+        *self.tries.lock().expect("lock") += 1;
+        let stuck = self.stuck.lock().expect("lock").is_some_and(|t| key == t.to_string());
+        if *self.down.lock().expect("lock") || stuck {
+            return Err(kafka(RDKafkaErrorCode::MessageTimedOut));
+        }
+        if payload.contains("too-big") {
+            return Err(kafka(RDKafkaErrorCode::MessageSizeTooLarge));
+        }
         self.got.lock().expect("lock").push((topic.into(), key.into(), payload.into()));
         Ok(())
     }
@@ -149,6 +167,15 @@ async fn saved_pickup(pool: &PgPool, tenant: Uuid, shipment: Uuid) -> ProofOfPic
     pop
 }
 
+async fn saved_pod(pool: &PgPool, tenant: Uuid, shipment: Uuid) -> ProofOfDelivery {
+    let pod = ProofOfDelivery::new(
+        tenant, shipment, Uuid::new_v4(), Uuid::new_v4(), "R".into(),
+        14.5995, 120.9842, true, false, None, false, false,
+    );
+    PgPodRepository::new(pool.clone()).save(&pod).await.expect("seed");
+    pod
+}
+
 /// How many events a tenant has queued, sent or not.
 async fn queued(pool: &PgPool, tenant: Uuid) -> i64 {
     sqlx::query_scalar("SELECT COUNT(*) FROM pod.event_outbox WHERE tenant_id = $1")
@@ -182,7 +209,7 @@ async fn a_failed_publish_is_sent_later_exactly_once_and_in_order() {
     submit_pod(&pool, &pod).await.expect("delivery");
 
     broker.set_down(true);
-    relay_once(&pool, &broker).await.expect_err("broker down");
+    assert_eq!(relay_once(&pool, &broker).await.expect("pass"), 0);
     assert!(broker.received(tenant).is_empty());
     let attempts: Vec<i32> = sqlx::query_scalar(
         "SELECT attempts FROM pod.event_outbox WHERE tenant_id = $1 ORDER BY seq",
@@ -271,4 +298,202 @@ async fn a_submit_that_arrives_twice_at_once_queues_one_event() {
 
     assert_eq!([a.is_ok(), b.is_ok()].iter().filter(|ok| **ok).count(), 1, "{a:?} {b:?}");
     assert_eq!(queued(&pool, pop.tenant_id).await, 1);
+}
+
+/// Puts a row in the outbox as a submit would.
+async fn queue(pool: &PgPool, tenant: Uuid, body: &str) {
+    sqlx::query(
+        "INSERT INTO pod.event_outbox (event_id, tenant_id, topic, payload) VALUES ($1, $2, 't', $3)",
+    )
+    .bind(Uuid::new_v4())
+    .bind(tenant)
+    .bind(serde_json::json!({ "body": body }).to_string())
+    .execute(pool)
+    .await
+    .expect("queue");
+}
+
+fn bodies(broker: &Broker, tenant: Uuid) -> Vec<String> {
+    broker.received(tenant).iter().map(|(_, e)| e["body"].as_str().expect("body").to_owned()).collect()
+}
+
+async fn drain(pool: &PgPool) {
+    let healthy = Broker::default();
+    while relay_once(pool, &healthy).await.expect("drain") > 0 {}
+}
+
+async fn count(pool: &PgPool, tenant: Uuid, condition: &str) -> i64 {
+    sqlx::query_scalar(&format!(
+        "SELECT COUNT(*) FROM pod.event_outbox WHERE tenant_id = $1 AND {condition}"
+    ))
+    .bind(tenant)
+    .fetch_one(pool)
+    .await
+    .expect("count")
+}
+
+#[tokio::test]
+async fn a_message_the_broker_will_never_take_is_parked_and_holds_nobody_up() {
+    let Some(pool) = pool().await else { return };
+    let _turn = TABLE.lock().await;
+    drain(&pool).await;
+    let broker = Broker::default();
+    let (tenant, other) = (Uuid::new_v4(), Uuid::new_v4());
+    queue(&pool, tenant, "too-big").await;
+    queue(&pool, tenant, "next").await;
+    queue(&pool, other, "theirs").await;
+
+    assert_eq!(relay_once(&pool, &broker).await.expect("pass"), 2);
+
+    assert_eq!(bodies(&broker, tenant), ["next"]);
+    assert_eq!(bodies(&broker, other), ["theirs"]);
+    assert_eq!(count(&pool, tenant, "parked_at IS NOT NULL AND last_error IS NOT NULL").await, 1);
+
+    // The documented way to send it again.
+    sqlx::query("UPDATE pod.event_outbox SET parked_at = NULL, payload = '{\"body\":\"fixed\"}' \
+                  WHERE tenant_id = $1 AND parked_at IS NOT NULL")
+        .bind(tenant).execute(&pool).await.expect("unpark");
+    assert_eq!(relay_once(&pool, &broker).await.expect("pass"), 1);
+    assert_eq!(bodies(&broker, tenant), ["next", "fixed"]);
+}
+
+#[tokio::test]
+async fn one_tenants_passing_failure_does_not_hold_up_another() {
+    let Some(pool) = pool().await else { return };
+    let _turn = TABLE.lock().await;
+    drain(&pool).await;
+    let broker = Broker::default();
+    let (stuck, other) = (Uuid::new_v4(), Uuid::new_v4());
+    *broker.stuck.lock().expect("lock") = Some(stuck);
+    queue(&pool, stuck, "a").await;
+    queue(&pool, stuck, "b").await;
+    queue(&pool, other, "theirs").await;
+
+    assert_eq!(relay_once(&pool, &broker).await.expect("pass"), 1);
+    assert_eq!(bodies(&broker, other), ["theirs"]);
+    assert_eq!(*broker.tries.lock().expect("lock"), 2, "b must not be tried behind a");
+
+    *broker.stuck.lock().expect("lock") = None;
+    assert_eq!(relay_once(&pool, &broker).await.expect("pass"), 2);
+    assert_eq!(bodies(&broker, stuck), ["a", "b"]);
+}
+
+/// More stuck rows than one pass reads must not hide everybody else's.
+#[tokio::test]
+async fn a_long_stuck_queue_does_not_starve_another_tenant() {
+    let Some(pool) = pool().await else { return };
+    let _turn = TABLE.lock().await;
+    drain(&pool).await;
+    let broker = Broker::default();
+    let (stuck, other) = (Uuid::new_v4(), Uuid::new_v4());
+    *broker.stuck.lock().expect("lock") = Some(stuck);
+    for _ in 0..120 {
+        queue(&pool, stuck, "a").await;
+    }
+    queue(&pool, other, "theirs").await;
+
+    relay_once(&pool, &broker).await.expect("first pass");
+    relay_once(&pool, &broker).await.expect("second pass");
+
+    assert_eq!(bodies(&broker, other), ["theirs"]);
+    drain(&pool).await;
+}
+
+#[tokio::test]
+async fn an_outage_parks_nothing_and_everything_goes_out_later_in_order() {
+    let Some(pool) = pool().await else { return };
+    let _turn = TABLE.lock().await;
+    drain(&pool).await;
+    let broker = Broker::default();
+    let tenants: Vec<Uuid> = (0..10).map(|_| Uuid::new_v4()).collect();
+    for t in &tenants {
+        queue(&pool, *t, "1").await;
+        queue(&pool, *t, "2").await;
+    }
+
+    broker.set_down(true);
+    for _ in 0..20 {
+        assert_eq!(relay_once(&pool, &broker).await.expect("pass"), 0);
+    }
+    let tries = *broker.tries.lock().expect("lock");
+    assert!(tries <= 60, "a pass must give up early, tried {tries}");
+    for t in &tenants {
+        assert_eq!(count(&pool, *t, "parked_at IS NULL AND published_at IS NULL").await, 2);
+    }
+
+    broker.set_down(false);
+    while relay_once(&pool, &broker).await.expect("pass") > 0 {}
+    for t in &tenants {
+        assert_eq!(bodies(&broker, *t), ["1", "2"]);
+    }
+}
+
+#[tokio::test]
+async fn text_no_app_would_send_is_refused_before_anything_is_saved() {
+    let Some(pool) = pool().await else { return };
+    let _turn = TABLE.lock().await;
+    let tenant = Uuid::new_v4();
+    let long = "x".repeat(2_000);
+
+    for field in ["customer_email", "customer_phone", "tenant_code"] {
+        let pod = saved_pod(&pool, tenant, Uuid::new_v4()).await;
+        let mut body = serde_json::json!({ "pod_id": pod.id });
+        body[field] = long.clone().into();
+        let cmd: SubmitPodCommand = serde_json::from_value(body).expect("command");
+        let outcome = service(&pool)
+            .submit(&DriverId::from_uuid(pod.driver_id), &TenantId::from_uuid(tenant), cmd)
+            .await;
+        assert!(matches!(outcome, Err(AppError::Validation(_))), "{field}: {outcome:?}");
+    }
+
+    let mut pod = ProofOfDelivery::new(
+        tenant, Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4(), long.clone(),
+        14.5995, 120.9842, true, false, None, false, false,
+    );
+    PgPodRepository::new(pool.clone()).save(&pod).await.expect("seed");
+    let outcome = submit_pod(&pool, &pod).await;
+    assert!(matches!(outcome, Err(AppError::Validation(_))), "recipient_name: {outcome:?}");
+    pod = PgPodRepository::new(pool.clone()).find_by_id(tenant, pod.id).await.expect("read").expect("pod");
+    assert_eq!(pod.status, PodStatus::Draft);
+
+    for field in ["photo_s3_key", "scanned_barcode"] {
+        let pop = saved_pickup(&pool, tenant, Uuid::new_v4()).await;
+        let mut body = serde_json::json!({ "pop_id": pop.id, "scanned_barcode": "CM-1" });
+        body[field] = long.clone().into();
+        let cmd: SubmitPickupCommand = serde_json::from_value(body).expect("command");
+        let outcome = service(&pool)
+            .submit_pickup(&DriverId::from_uuid(pop.driver_id), &TenantId::from_uuid(tenant), cmd, "PH1".into())
+            .await;
+        assert!(matches!(outcome, Err(AppError::Validation(_))), "{field}: {outcome:?}");
+        assert_eq!(status_of(&pool, &pop).await, PopStatus::Draft);
+    }
+
+    assert_eq!(queued(&pool, tenant).await, 0);
+}
+
+#[test]
+fn an_oversized_event_is_never_built() {
+    let id = Uuid::new_v4();
+    let data = serde_json::json!({ "note": "x".repeat(100_000) });
+    assert!(OutboxEvent::new(id, "t", "e", id, data).is_err());
+    assert!(OutboxEvent::new(id, "t", "e", id, serde_json::json!({})).is_ok());
+}
+
+#[tokio::test]
+async fn a_draft_saved_late_cannot_change_a_submitted_proof() {
+    let Some(pool) = pool().await else { return };
+    let _turn = TABLE.lock().await;
+    let tenant = Uuid::new_v4();
+
+    let pod = saved_pod(&pool, tenant, Uuid::new_v4()).await;
+    submit_pod(&pool, &pod).await.expect("submitted");
+    let pods = PgPodRepository::new(pool.clone());
+    pods.save(&pod).await.expect_err("a stale draft");
+    let stored = pods.find_by_id(tenant, pod.id).await.expect("read").expect("pod");
+    assert_eq!((stored.status, stored.cod_collected_cents), (PodStatus::Submitted, Some(5_000)));
+
+    let pop = saved_pickup(&pool, tenant, Uuid::new_v4()).await;
+    submit_pickup(&pool, &pop).await.expect("submitted");
+    PgPickupRepository::new(pool.clone()).save(&pop).await.expect_err("a stale draft");
+    assert_eq!(status_of(&pool, &pop).await, PopStatus::Submitted);
 }
