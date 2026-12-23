@@ -105,12 +105,14 @@ impl CampaignRepository for MockCampaignRepo {
 #[derive(Default)]
 struct MockPublisher {
     published: Mutex<Vec<(String, String)>>, // (topic, key)
+    payloads:  Mutex<Vec<Value>>,
 }
 
 #[async_trait]
 impl EventPublisher for MockPublisher {
-    async fn publish(&self, topic: &str, key: &str, _payload: &[u8]) -> anyhow::Result<()> {
+    async fn publish(&self, topic: &str, key: &str, payload: &[u8]) -> anyhow::Result<()> {
         self.published.lock().await.push((topic.to_string(), key.to_string()));
+        self.payloads.lock().await.push(serde_json::from_slice(payload)?);
         Ok(())
     }
 }
@@ -137,6 +139,8 @@ impl AbTestLookup for MockAbLookup {
 // ---------------------------------------------------------------------------
 // Test app factory
 // ---------------------------------------------------------------------------
+
+const INTERNAL_SECRET: &str = "test-internal-secret";
 
 struct TestApp {
     router:     axum::Router,
@@ -203,11 +207,15 @@ impl TestApp {
 
         // Wire the same auth middleware the production bootstrap applies so
         // `AuthClaims` extractor finds validated `Claims` in request extensions.
+        // As bootstrap wires it: the internal routes take the shared secret,
+        // not a user token.
+        std::env::set_var(logisticos_auth::internal::SECRET_ENV, INTERNAL_SECRET);
         let router = http::router()
             .layer(axum::middleware::from_fn_with_state(
                 Arc::clone(&jwt),
                 logisticos_auth::middleware::require_auth,
             ))
+            .merge(http::internal_router())
             .with_state(state);
 
         Self { router, test_token, publisher }
@@ -589,5 +597,118 @@ mod activate_ab_lookup_failure {
             app.publisher.published.lock().await.is_empty(),
             "nothing may be published when the A/B lookup failed"
         );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The envelope id engagement ignores repeats by
+// ---------------------------------------------------------------------------
+
+mod campaign_events_carry_an_id {
+    use super::*;
+    use logisticos_marketing::application::services::CreateCampaignCommand;
+
+    fn id_of(event: &Value) -> Uuid {
+        let id: Uuid = event["id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("event carries no id: {event}"))
+            .parse()
+            .expect("id is a uuid");
+        assert!(!id.is_nil());
+        id
+    }
+
+    fn keys(event: &Value) -> Vec<&str> {
+        let mut keys: Vec<&str> = event.as_object().expect("object").keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        keys
+    }
+
+    const ACTIVATION_KEYS: [&str; 10] = [
+        "campaign_id", "channel", "created_by", "id", "name",
+        "recipients", "subject", "template_id", "tenant_id", "variables",
+    ];
+
+    async fn create(app: &TestApp, name: &str) -> Value {
+        body_json(app.request(app.post_json("/v1/campaigns", activatable_payload(name))).await).await
+    }
+
+    #[tokio::test]
+    async fn each_activated_campaign_publishes_its_own_id() {
+        let app = TestApp::new();
+        for name in ["One", "Two"] {
+            let id = create(&app, name).await["id"].as_str().unwrap().to_string();
+            let resp = app.request(app.post_json(&format!("/v1/campaigns/{id}/activate"), json!({}))).await;
+            assert_eq!(resp.status(), StatusCode::OK);
+        }
+
+        let events = app.publisher.payloads.lock().await;
+        assert_eq!(events.len(), 2);
+        assert_ne!(id_of(&events[0]), id_of(&events[1]));
+        assert_eq!(keys(&events[0]), ACTIVATION_KEYS, "only the id is added");
+    }
+
+    /// An A/B activation is one event per variant, each to different people.
+    /// One shared id would deliver the first slice and drop the rest, also
+    /// when two variants happen to use the same template.
+    #[tokio::test]
+    async fn each_variant_slice_gets_its_own_id() {
+        let publisher = Arc::new(MockPublisher::default());
+        let svc = CampaignService::new(Arc::new(MockCampaignRepo::default()), publisher.clone());
+        let cmd: CreateCampaignCommand =
+            serde_json::from_value(activatable_payload("Variants")).expect("command");
+        let campaign = svc.create(&TenantId::new(), Uuid::new_v4(), cmd).await.expect("create");
+        let recipient = || vec![CampaignRecipient {
+            customer_id: Some(Uuid::new_v4()),
+            name: None,
+            email: None,
+            phone: None,
+            platform_id: None,
+        }];
+
+        svc.activate(
+            campaign.id.inner(),
+            Some(vec![("same".into(), recipient()), ("same".into(), recipient())]),
+        )
+        .await
+        .expect("activate");
+
+        let events = publisher.payloads.lock().await;
+        assert_eq!(events.len(), 2);
+        assert_ne!(id_of(&events[0]), id_of(&events[1]));
+    }
+
+    /// A rule firing again sends the campaign again, on purpose.
+    #[tokio::test]
+    async fn triggering_a_campaign_again_publishes_a_new_id() {
+        let app = TestApp::new();
+        let campaign = create(&app, "Rule").await;
+        let id = campaign["id"].as_str().unwrap();
+        let body = json!({
+            "customer_id": Uuid::new_v4(),
+            "tenant_id":   campaign["tenant_id"],
+            "rule_id":     Uuid::new_v4(),
+            "rule_name":   "thank you",
+            "shipment_id": null,
+        });
+
+        for _ in 0..2 {
+            let req = Request::builder()
+                .method("POST")
+                .uri(format!("/v1/internal/campaigns/{id}/trigger-for-recipient"))
+                .header("Content-Type", "application/json")
+                .header(logisticos_auth::internal::HEADER, INTERNAL_SECRET)
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            assert_eq!(app.request(req).await.status(), StatusCode::ACCEPTED);
+        }
+
+        let events = app.publisher.payloads.lock().await;
+        assert_eq!(events.len(), 2);
+        assert_ne!(id_of(&events[0]), id_of(&events[1]));
+        let mut expected = ACTIVATION_KEYS.to_vec();
+        expected.extend(["triggered_by_rule_id", "triggered_by_rule_name"]);
+        expected.sort_unstable();
+        assert_eq!(keys(&events[0]), expected, "only the id is added");
     }
 }

@@ -54,7 +54,10 @@ impl LegRef {
 
 #[async_trait]
 pub trait VendorLegEvents: Send + Sync {
+    /// The first notice of a new leg.
     async fn leg_received(&self, leg: &LegRef) -> anyhow::Result<()>;
+    /// `leg.received` again, on purpose, for a leg nobody has answered.
+    async fn leg_realerted(&self, leg: &LegRef) -> anyhow::Result<()>;
     async fn leg_accepted(&self, leg: &LegRef, ready_in_minutes: i32) -> anyhow::Result<()>;
     async fn leg_rejected(&self, leg: &LegRef, reason: &str) -> anyhow::Result<()>;
 }
@@ -132,6 +135,14 @@ impl KafkaVendorLegEvents {
         base
     }
 
+    /// `event_id` is what engagement recognises a repeat by.
+    async fn publish_received(&self, leg: &LegRef, event_id: Uuid) -> anyhow::Result<()> {
+        let vendor = self.vendor_of(leg).await;
+        let mut payload = Self::payload(leg, received_extra(vendor.as_ref()));
+        payload["id"] = serde_json::json!(event_id);
+        self.emit(topics::OMNIDELIV_VENDOR_LEG_RECEIVED, leg.vendor_id, payload).await
+    }
+
     async fn emit(&self, topic: &str, key: Uuid, payload: serde_json::Value) -> anyhow::Result<()> {
         self.producer
             .publish_raw(topic, &key.to_string(), &serde_json::to_string(&payload)?)
@@ -142,13 +153,17 @@ impl KafkaVendorLegEvents {
 #[async_trait]
 impl VendorLegEvents for KafkaVendorLegEvents {
     async fn leg_received(&self, leg: &LegRef) -> anyhow::Result<()> {
-        let vendor = self.vendor_of(leg).await;
-        self.emit(
-            topics::OMNIDELIV_VENDOR_LEG_RECEIVED,
-            leg.vendor_id,
-            Self::payload(leg, received_extra(vendor.as_ref())),
-        )
-        .await
+        // Named by the leg: a redelivered payment event announces the same leg
+        // again, and that must be recognisable.
+        let id = Uuid::new_v5(&leg.leg_id, topics::OMNIDELIV_VENDOR_LEG_RECEIVED.as_bytes());
+        self.publish_received(leg, id).await
+    }
+
+    async fn leg_realerted(&self, leg: &LegRef) -> anyhow::Result<()> {
+        // A new id each time. A reused one would be ignored as a repeat, and
+        // with it the retry of a text that never went out. Engagement already
+        // texts a leg only once per channel.
+        self.publish_received(leg, Uuid::new_v4()).await
     }
 
     async fn leg_accepted(&self, leg: &LegRef, ready_in_minutes: i32) -> anyhow::Result<()> {
@@ -179,6 +194,9 @@ pub struct NoopVendorLegEvents;
 #[async_trait]
 impl VendorLegEvents for NoopVendorLegEvents {
     async fn leg_received(&self, _leg: &LegRef) -> anyhow::Result<()> {
+        Ok(())
+    }
+    async fn leg_realerted(&self, _leg: &LegRef) -> anyhow::Result<()> {
         Ok(())
     }
     async fn leg_accepted(&self, _leg: &LegRef, _ready_in_minutes: i32) -> anyhow::Result<()> {
@@ -236,6 +254,64 @@ mod tests {
         ] {
             assert!(p.get(leaked).is_none(), "payload leaked {leaked}");
         }
+    }
+
+    use super::super::test_broker::{id_of, without_id, Broker};
+
+    /// A publisher whose vendor lookup fails, which must not cost the event.
+    fn publisher(broker: &Broker) -> KafkaVendorLegEvents {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_millis(100))
+            .connect_lazy("postgres://nobody:nobody@127.0.0.1:1/none")
+            .expect("lazy pool");
+        KafkaVendorLegEvents::new(
+            broker.producer(),
+            Arc::new(crate::infrastructure::db::PgVendorRepository::new(pool)),
+        )
+    }
+
+    fn sent(broker: &Broker, leg: &LegRef) -> Vec<serde_json::Value> {
+        broker.read(topics::OMNIDELIV_VENDOR_LEG_RECEIVED).into_iter()
+            .filter(|e| e["leg_id"] == serde_json::json!(leg.leg_id))
+            .collect()
+    }
+
+    /// Checkout and a redelivered payment event both announce a new leg.
+    #[tokio::test]
+    async fn a_resent_leg_keeps_its_id_and_another_leg_gets_another() {
+        let broker = Broker::new();
+        let events = publisher(&broker);
+        let (l, other) = (leg_ref(), leg_ref());
+
+        events.leg_received(&l).await.unwrap();
+        events.leg_received(&l).await.unwrap();
+        events.leg_received(&other).await.unwrap();
+
+        let first = sent(&broker, &l);
+        assert_eq!(first.len(), 2);
+        assert_eq!(id_of(&first[0]), id_of(&first[1]));
+        assert_ne!(id_of(&first[0]), id_of(&sent(&broker, &other)[0]));
+        assert_eq!(
+            without_id(first[0].clone()),
+            KafkaVendorLegEvents::payload(&l, serde_json::json!({})),
+            "only the id is added",
+        );
+    }
+
+    /// The sweep reminds on purpose. Engagement would drop a reminder that
+    /// reused an id, and with it the retry of a text that never went out.
+    #[tokio::test]
+    async fn every_realert_is_an_event_of_its_own() {
+        let broker = Broker::new();
+        let events = publisher(&broker);
+        let l = leg_ref();
+
+        events.leg_received(&l).await.unwrap();
+        events.leg_realerted(&l).await.unwrap();
+        events.leg_realerted(&l).await.unwrap();
+
+        let ids: std::collections::HashSet<Uuid> = sent(&broker, &l).iter().map(id_of).collect();
+        assert_eq!(ids.len(), 3);
     }
 
     fn vendor(phone: Option<&str>, verified: bool) -> Vendor {
