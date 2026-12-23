@@ -278,7 +278,7 @@ pub async fn handle(pool: &PgPool, topic: &str, payload: &[u8]) -> anyhow::Resul
             }
             let n = apply_transition(
                 &mut *tx, &stamp, evt.shipment_id, tenant, "failed",
-                &[], &["delivered", "cancelled"],
+                &[], &["delivered", "cancelled", "returned"],
                 "status_changed", "driver", serde_json::json!({}),
             ).await?;
             tx.commit().await?;
