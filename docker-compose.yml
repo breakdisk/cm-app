@@ -310,6 +310,8 @@ services:
     ports:
       - 127.0.0.1:8002:8002
     environment:
+      # Guards /v1/internal, which is always enforced here (no report mode).
+      LOGISTICOS_INTERNAL_SECRET: ${INTERNAL_SECRET:-dev-internal-secret-CHANGE-IN-PRODUCTION}
       APP__HOST: "0.0.0.0"
       APP__PORT: "8002"
       APP__ENV: development

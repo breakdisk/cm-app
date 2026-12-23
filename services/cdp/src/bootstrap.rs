@@ -5,6 +5,7 @@ use rdkafka::ClientConfig;
 use sqlx::postgres::PgPoolOptions;
 
 use anyhow::Context;
+use logisticos_auth::internal::{self, InternalGuard};
 use logisticos_auth::jwt::JwtService;
 use logisticos_events::producer::KafkaProducer;
 use crate::{
@@ -84,11 +85,17 @@ pub async fn run() -> anyhow::Result<()> {
         }))
         .route("/metrics", axum::routing::get(|| async { "" }));
 
-    let app = http::router()
-        .layer(axum::middleware::from_fn_with_state(jwt, logisticos_auth::middleware::require_auth))
+    // The internal routes hand out contact details and have no older caller to
+    // accommodate, so they are refused without the secret whatever
+    // INTERNAL_AUTH_MODE says.
+    let internal_secret = internal::secret();
+    if internal_secret.is_empty() {
+        tracing::warn!("{} is not set: /v1/internal will refuse every call", internal::SECRET_ENV);
+    }
+
+    let app = http::app(state, InternalGuard::new(internal_secret, false))
         .merge(observability)
-        .layer(tower_http::trace::TraceLayer::new_for_http())
-        .with_state(state);
+        .layer(tower_http::trace::TraceLayer::new_for_http());
 
     let addr: SocketAddr = format!("{}:{}", cfg.app.host, cfg.app.port).parse()?;
     tracing::info!(addr = %addr, "cdp service listening");
