@@ -162,7 +162,8 @@ async fn schedule_campaign(
     Json(cmd): Json<ScheduleCampaignCommand>,
 ) -> impl IntoResponse {
     claims.require_permission(permissions::CAMPAIGNS_SEND)?;
-    let campaign = state.campaign_svc.schedule(id, cmd).await?;
+    let tenant_id = logisticos_types::TenantId::from_uuid(claims.tenant_id);
+    let campaign = state.campaign_svc.schedule(&tenant_id, id, cmd).await?;
     Ok::<_, AppError>((StatusCode::OK, Json(campaign)))
 }
 
@@ -172,11 +173,14 @@ async fn activate_campaign(
     Path(id): Path<Uuid>,
 ) -> impl IntoResponse {
     claims.require_permission(permissions::CAMPAIGNS_SEND)?;
+    // Every read below goes through `get_owned`: nothing may be resolved or
+    // written for another tenant's campaign.
+    let tenant_id = logisticos_types::TenantId::from_uuid(claims.tenant_id);
 
     // CDP audience resolution — runs before activation so the fan-out Kafka
     // event always carries a fully-resolved recipient list.
     if let Some(ref cdp) = state.cdp_client {
-        let campaign = state.campaign_svc.get(id).await?;
+        let campaign = state.campaign_svc.get_owned(&tenant_id, id).await?;
 
         if campaign.targeting.recipients.is_empty() {
             // 1. Resolve CLV-filter or explicit customer_ids audience.
@@ -214,7 +218,7 @@ async fn activate_campaign(
 
     // Reject activation if the campaign has no recipients and no targeting rule
     // that would produce recipients at send time.
-    let pre_activate = state.campaign_svc.get(id).await?;
+    let pre_activate = state.campaign_svc.get_owned(&tenant_id, id).await?;
     if pre_activate.targeting.recipients.is_empty()
         && pre_activate.targeting.customer_ids.is_empty()
         && pre_activate.targeting.min_clv_score.is_none()
@@ -252,7 +256,7 @@ async fn activate_campaign(
         Some(plan)
     });
 
-    let campaign = state.campaign_svc.activate(id, variant_plan.clone()).await?;
+    let campaign = state.campaign_svc.activate(&tenant_id, id, variant_plan.clone()).await?;
 
     // Record each recipient's variant assignment in send_log — populates the
     // stats queried by GET /v1/campaigns/:id/ab-test.
@@ -289,7 +293,8 @@ async fn cancel_campaign(
     Path(id): Path<Uuid>,
 ) -> impl IntoResponse {
     claims.require_permission(permissions::CAMPAIGNS_SEND)?;
-    let campaign = state.campaign_svc.cancel(id).await?;
+    let tenant_id = logisticos_types::TenantId::from_uuid(claims.tenant_id);
+    let campaign = state.campaign_svc.cancel(&tenant_id, id).await?;
     Ok::<_, AppError>((StatusCode::OK, Json(campaign)))
 }
 

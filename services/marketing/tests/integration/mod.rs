@@ -184,6 +184,7 @@ struct TestApp {
     test_token: String,
     /// Shared publisher so individual tests can inspect published events.
     publisher:  Arc<MockPublisher>,
+    jwt:        Arc<JwtService>,
 }
 
 impl TestApp {
@@ -254,7 +255,25 @@ impl TestApp {
             .merge(http::internal_router())
             .with_state(state);
 
-        Self { router, test_token, publisher }
+        Self { router, test_token, publisher, jwt }
+    }
+
+    /// A token with the same campaign permissions, in a tenant of its own.
+    fn another_tenants_token(&self) -> String {
+        let claims = Claims::new(
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            "other-tenant".to_string(),
+            "business".to_string(),
+            "other@example.com".to_string(),
+            vec!["tenant_admin".to_string()],
+            vec![
+                permissions::CAMPAIGNS_CREATE.to_string(),
+                permissions::CAMPAIGNS_SEND.to_string(),
+            ],
+            3600,
+        );
+        self.jwt.issue_access_token(claims).expect("mint token")
     }
 
     /// Issue a one-shot HTTP request to the in-process router.
@@ -703,6 +722,7 @@ mod campaign_events_carry_an_id {
         }];
 
         svc.activate(
+            &campaign.tenant_id,
             campaign.id.inner(),
             Some(vec![("same".into(), recipient()), ("same".into(), recipient())]),
         )
@@ -757,21 +777,21 @@ mod a_campaign_is_sent_once {
     use super::*;
     use logisticos_marketing::application::services::{CreateCampaignCommand, ScheduleCampaignCommand};
 
-    async fn draft() -> (CampaignService, Arc<MockPublisher>, Uuid) {
+    async fn draft() -> (CampaignService, Arc<MockPublisher>, TenantId, Uuid) {
         let publisher = Arc::new(MockPublisher::default());
         let svc = CampaignService::new(Arc::new(MockCampaignRepo::default()), publisher.clone());
         let cmd: CreateCampaignCommand =
             serde_json::from_value(activatable_payload("Once")).expect("command");
         let campaign = svc.create(&TenantId::new(), Uuid::new_v4(), cmd).await.expect("create");
-        (svc, publisher, campaign.id.inner())
+        (svc, publisher, campaign.tenant_id, campaign.id.inner())
     }
 
     /// A double click, or the scheduled poller meeting a manual activation.
     #[tokio::test]
     async fn two_activations_at_once_send_it_once() {
-        let (svc, publisher, id) = draft().await;
+        let (svc, publisher, tenant, id) = draft().await;
 
-        let (a, b) = tokio::join!(svc.activate(id, None), svc.activate(id, None));
+        let (a, b) = tokio::join!(svc.activate(&tenant, id, None), svc.activate(&tenant, id, None));
 
         assert_eq!(a.is_ok() as u8 + b.is_ok() as u8, 1, "exactly one activation wins");
         assert_eq!(publisher.payloads.lock().await.len(), 1);
@@ -785,12 +805,12 @@ mod a_campaign_is_sent_once {
         let cmd: CreateCampaignCommand =
             serde_json::from_value(activatable_payload("Once")).expect("command");
         let draft = svc.create(&TenantId::new(), Uuid::new_v4(), cmd).await.expect("create");
-        let id = draft.id.inner();
-        svc.activate(id, None).await.expect("activate");
+        let (tenant, id) = (draft.tenant_id.clone(), draft.id.inner());
+        svc.activate(&tenant, id, None).await.expect("activate");
 
         *repo.stale_read.lock().await = Some(draft);
         let later = ScheduleCampaignCommand { scheduled_at: Utc::now() + Duration::hours(1) };
-        let scheduled = svc.schedule(id, later).await;
+        let scheduled = svc.schedule(&tenant, id, later).await;
 
         assert!(scheduled.is_err());
         assert_eq!(svc.get(id).await.expect("get").status, CampaignStatus::Sending);
@@ -880,5 +900,63 @@ mod a_campaign_is_sent_once {
         let events = automation.app.publisher.payloads.lock().await;
         assert_eq!(events.len(), 2);
         assert_eq!(events[0]["id"], events[1]["id"]);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Another tenant cannot touch a campaign, even knowing its id
+// ---------------------------------------------------------------------------
+
+mod another_tenants_campaign {
+    use super::*;
+
+    async fn created(app: &TestApp) -> String {
+        let req = app.post_json("/v1/campaigns", activatable_payload("Theirs"));
+        body_json(app.request(req).await).await["id"].as_str().unwrap().to_string()
+    }
+
+    fn as_other(app: &TestApp, uri: &str, body: Value) -> Request<Body> {
+        Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header("Content-Type", "application/json")
+            .header("Authorization", format!("Bearer {}", app.another_tenants_token()))
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    }
+
+    async fn untouched(app: &TestApp, id: &str) {
+        assert!(app.publisher.published.lock().await.is_empty(), "nothing may be sent");
+        let campaign = body_json(app.request(app.get(&format!("/v1/campaigns/{id}"))).await).await;
+        assert_eq!(campaign["status"], "draft");
+    }
+
+    #[tokio::test]
+    async fn cannot_be_activated_scheduled_or_cancelled() {
+        let later = json!({ "scheduled_at": Utc::now() + Duration::hours(1) });
+        for (action, body) in [("activate", json!({})), ("schedule", later), ("cancel", json!({}))] {
+            let app = TestApp::new();
+            let id = created(&app).await;
+
+            let resp = app.request(as_other(&app, &format!("/v1/campaigns/{id}/{action}"), body)).await;
+
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{action}");
+            untouched(&app, &id).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn cannot_be_activated_over_mcp() {
+        let app = TestApp::new();
+        let id = created(&app).await;
+        let call = json!({
+            "method": "tools/call",
+            "params": { "name": "activate_campaign", "arguments": { "campaign_id": id } }
+        });
+
+        let resp = app.request(as_other(&app, "/mcp", call)).await;
+
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        untouched(&app, &id).await;
     }
 }

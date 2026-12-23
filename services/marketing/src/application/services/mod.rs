@@ -78,6 +78,15 @@ impl CampaignService {
             .ok_or_else(|| AppError::NotFound { resource: "Campaign", id: id.to_string() })
     }
 
+    /// The campaign, refused if it belongs to another tenant.
+    pub async fn get_owned(&self, tenant_id: &TenantId, id: Uuid) -> AppResult<Campaign> {
+        let campaign = self.get(id).await?;
+        if &campaign.tenant_id != tenant_id {
+            return Err(AppError::Forbidden { resource: "campaign".to_owned() });
+        }
+        Ok(campaign)
+    }
+
     pub async fn list(&self, tenant_id: &TenantId, limit: i64, offset: i64) -> AppResult<Vec<Campaign>> {
         self.repo
             .list(tenant_id, limit.clamp(1, 100), offset.max(0))
@@ -96,19 +105,25 @@ impl CampaignService {
             .map_err(AppError::internal)
     }
 
-    pub async fn schedule(&self, id: Uuid, cmd: ScheduleCampaignCommand) -> AppResult<Campaign> {
-        self.transition(id, |c| c.schedule(cmd.scheduled_at)).await
+    pub async fn schedule(
+        &self,
+        tenant_id: &TenantId,
+        id:        Uuid,
+        cmd:       ScheduleCampaignCommand,
+    ) -> AppResult<Campaign> {
+        self.transition(tenant_id, id, |c| c.schedule(cmd.scheduled_at)).await
     }
 
-    /// Change a campaign's status, refusing if another request changed it since
-    /// it was read. A plain save would let two activations both send, or let a
+    /// Change the status of the tenant's own campaign, refusing if another
+    /// request changed it since it was read. A plain save would let two activations both send, or let a
     /// late schedule put a sent campaign back in the poller's queue.
     async fn transition(
         &self,
-        id:     Uuid,
-        change: impl FnOnce(&mut Campaign) -> anyhow::Result<()> + Send,
+        tenant_id: &TenantId,
+        id:        Uuid,
+        change:    impl FnOnce(&mut Campaign) -> anyhow::Result<()> + Send,
     ) -> AppResult<Campaign> {
-        let mut campaign = self.get(id).await?;
+        let mut campaign = self.get_owned(tenant_id, id).await?;
         let before = campaign.status.clone();
         change(&mut campaign).map_err(|e| AppError::BusinessRule(e.to_string()))?;
         let saved = self.repo
@@ -163,11 +178,12 @@ impl CampaignService {
     /// content per variant rather than just recording variant assignment for stats.
     pub async fn activate(
         &self,
+        tenant_id: &TenantId,
         id: Uuid,
         variant_plan: Option<Vec<(String, Vec<CampaignRecipient>)>>,
     ) -> AppResult<Campaign> {
         // Claims the send: of two concurrent activations only one gets past here.
-        let campaign = self.transition(id, Campaign::activate).await?;
+        let campaign = self.transition(tenant_id, id, Campaign::activate).await?;
 
         // Publish CAMPAIGN_TRIGGERED event(s) so the engagement service starts sending.
         // Embed recipients with full contact details so the engagement consumer can
@@ -241,8 +257,8 @@ impl CampaignService {
         Ok(campaign)
     }
 
-    pub async fn cancel(&self, id: Uuid) -> AppResult<Campaign> {
-        self.transition(id, Campaign::cancel).await
+    pub async fn cancel(&self, tenant_id: &TenantId, id: Uuid) -> AppResult<Campaign> {
+        self.transition(tenant_id, id, Campaign::cancel).await
     }
 
     /// Mark a campaign as completed after the engagement service finishes fan-out.
@@ -318,7 +334,7 @@ impl CampaignService {
         let count = due.len();
         for campaign in due {
             let id = campaign.id.inner();
-            if let Err(e) = self.activate(id, None).await {
+            if let Err(e) = self.activate(&campaign.tenant_id, id, None).await {
                 tracing::warn!(campaign_id = %id, err = %e, "Failed to auto-activate due campaign");
             } else {
                 tracing::info!(campaign_id = %id, "Scheduled campaign auto-activated");
