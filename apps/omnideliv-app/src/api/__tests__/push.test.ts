@@ -10,7 +10,12 @@ jest.mock("expo-notifications", () => ({
   requestPermissionsAsync: jest.fn(async () => ({ status: "granted" })),
   getExpoPushTokenAsync: jest.fn(async () => ({ data: "ExponentPushToken[abc]" })),
 }));
-jest.mock("@/api/auth", () => ({ currentToken: jest.fn(async () => "jwt-1") }));
+jest.mock("expo-secure-store", () => ({ setItemAsync: jest.fn(async () => {}) }));
+jest.mock("@/api/auth", () => ({
+  PUSH_TOKEN_KEY: "push_token",
+  currentToken: jest.fn(async () => "jwt-1"),
+  signOuts: () => 0,
+}));
 
 const fetchMock = jest.fn();
 
