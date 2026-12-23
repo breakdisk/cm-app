@@ -164,6 +164,15 @@ impl BasketLine {
         self.unit_price_cents * self.qty as i64
     }
 
+    /// Are the same options chosen on both lines? The order they were picked in
+    /// does not matter; `resolve_modifiers` already refuses duplicates.
+    fn has_same_choices(&self, other: &Self) -> bool {
+        self.modifiers.len() == other.modifiers.len()
+            && self.modifiers.iter().all(|m| {
+                other.modifiers.iter().any(|o| o.option_id == m.option_id)
+            })
+    }
+
     /// Does this line contribute to what the customer pays?
     pub fn is_chargeable(&self) -> bool {
         self.state != LineState::Rejected
@@ -280,14 +289,17 @@ impl Basket {
     /// needs the opposite. Two operations, two methods — collapsing them would
     /// mean either losing manual adds or letting a retry duplicate a proposal.
     ///
-    /// The same item at the same vendor merges into one line with a bumped
-    /// quantity. Different vendors stay separate: the customer chose each, and
-    /// merging would silently move part of an order to another vendor.
+    /// The same item, with the same choices, at the same vendor merges into one
+    /// line with a bumped quantity. A Large and a Small are two lines: they cost
+    /// different amounts and the kitchen makes different things. Different vendors
+    /// stay separate: the customer chose each, and merging would silently move
+    /// part of an order to another vendor.
     pub fn add_line(&mut self, line: BasketLine) {
         if let Some(existing) = self.lines.iter_mut().find(|l| {
             l.sub_intent_id == line.sub_intent_id
                 && l.item_id == line.item_id
                 && l.vendor_id == line.vendor_id
+                && l.has_same_choices(&line)
                 && l.state != LineState::Rejected
         }) {
             existing.qty += line.qty;
@@ -536,6 +548,52 @@ mod tests {
         assert_eq!(b.lines.len(), 1, "same item merges");
         assert_eq!(b.lines[0].qty, 2);
         assert_eq!(b.goods_total_cents(), 24_000);
+    }
+
+    fn choice(option_id: Uuid) -> SelectedModifier {
+        SelectedModifier {
+            group_id: Uuid::nil(),
+            group_name: "Options".into(),
+            option_id,
+            option_name: "Option".into(),
+            price_delta_cents: 0,
+        }
+    }
+
+    /// A Large then a Small must not become two Large at the Large price.
+    #[test]
+    fn different_choices_of_one_item_stay_separate() {
+        let mut b = basket();
+        let si = b.browse_sub_intent(Vertical::Grocery);
+        let (bid, tid, vendor, item) = (b.id, b.tenant_id, Uuid::new_v4(), Uuid::new_v4());
+        let (large, small) = (Uuid::new_v4(), Uuid::new_v4());
+        let mk = |price, option| {
+            BasketLine::propose(bid, si, tid, vendor, item, 1, price, "browse")
+                .with_modifiers(vec![choice(option)])
+        };
+        b.add_line(mk(15_000, large));
+        b.add_line(mk(12_000, small));
+        b.add_line(BasketLine::propose(bid, si, tid, vendor, item, 1, 10_000, "browse"));
+
+        assert_eq!(b.lines.len(), 3, "each choice, and none, is its own line");
+        assert_eq!(b.goods_total_cents(), 37_000);
+    }
+
+    #[test]
+    fn the_same_choices_merge_whatever_order_they_were_picked_in() {
+        let mut b = basket();
+        let si = b.browse_sub_intent(Vertical::Grocery);
+        let (bid, tid, vendor, item) = (b.id, b.tenant_id, Uuid::new_v4(), Uuid::new_v4());
+        let (egg, rice) = (Uuid::new_v4(), Uuid::new_v4());
+        let mk = |options: [Uuid; 2]| {
+            BasketLine::propose(bid, si, tid, vendor, item, 1, 12_000, "browse")
+                .with_modifiers(options.map(choice).to_vec())
+        };
+        b.add_line(mk([egg, rice]));
+        b.add_line(mk([rice, egg]));
+
+        assert_eq!(b.lines.len(), 1);
+        assert_eq!(b.lines[0].qty, 2);
     }
 
     /// The same item at two different vendors is two lines — the customer chose
