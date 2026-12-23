@@ -353,7 +353,8 @@ export default function PartnerSettingsPage() {
         name:          form.name,
         contact_email: form.contact_email,
         contact_phone: form.contact_phone || undefined,
-        api_endpoint:  form.api_endpoint  || undefined,
+        // Sent even when empty: that is how the stored address is cleared.
+        api_endpoint:  form.api_endpoint.trim(),
         sla: {
           on_time_target_pct: form.on_time_target_pct,
           max_delivery_days:  form.max_delivery_days,
