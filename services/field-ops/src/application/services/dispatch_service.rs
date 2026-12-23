@@ -3164,6 +3164,7 @@ mod milestone_authorization {
         let (f, product) = two_pickups();
         *product.expects.lock().unwrap() = vec![PICKUP_B];
         assert!(collect(&f, PICKUP_A).await.unwrap());
+        product.asked.lock().unwrap().clear();
 
         assert_eq!(deliver(&f).await, DeliveryOutcome::PickupsOutstanding(vec![PICKUP_B]));
         assert_nothing_written_by_delivery(&f);
