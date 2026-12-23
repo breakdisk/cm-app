@@ -2,6 +2,7 @@
 
 import { useState, useEffect, useCallback, type ReactNode } from "react";
 import { usePathname } from "next/navigation";
+import { CASH_PATH, useCashNavLabel } from "@/components/finance/cash-nav-label";
 import Link from "next/link";
 import { motion, AnimatePresence } from "framer-motion";
 import {
@@ -19,6 +20,7 @@ import {
   ShieldCheck,
   Store,
   Receipt,
+  Banknote,
   Workflow,
   ChevronLeft,
   ChevronRight,
@@ -75,6 +77,7 @@ const NAV_ITEMS: NavItem[] = [
   // Move app promotions: codes, the loyalty ladder, company rates, credit.
   { label: "Promotions",       href: "/promotions",  icon: BadgePercent, requiredPermission: "campaigns:create" },
   { label: "Finance",          href: "/finance",     icon: Receipt,    requiredPermission: "payments:read"      },
+  { label: "Driver cash",      href: CASH_PATH,    icon: Banknote,   requiredPermission: "payments:reconcile" },
   { label: "Analytics",        href: "/analytics",   icon: BarChart3,  requiredPermission: "analytics:view"     },
   { label: "AI Agents",        href: "/ai-agents",   icon: Bot,        requiredPermission: "users:manage"       },
   { label: "Automation",       href: "/automation",  icon: Workflow,   requiredPermission: "users:manage"       },
@@ -133,6 +136,8 @@ function NavLink({
   collapsed: boolean;
 }) {
   const Icon = item.icon;
+  const cashLabel = useCashNavLabel();
+  const label = item.href === CASH_PATH ? cashLabel : item.label;
 
   return (
     <Link
@@ -171,7 +176,7 @@ function NavLink({
             transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
             className="flex flex-1 items-center justify-between overflow-hidden whitespace-nowrap"
           >
-            <span>{item.label}</span>
+            <span>{label}</span>
             {item.badge !== undefined && (
               <span
                 className="ml-auto flex h-4 min-w-4 items-center justify-center rounded-full px-1 text-2xs font-bold text-white"
@@ -208,7 +213,7 @@ function NavLink({
             "shadow-glass"
           )}
         >
-          {item.label}
+          {label}
         </div>
       )}
     </Link>
@@ -218,6 +223,7 @@ function NavLink({
 // ─── Layout ───────────────────────────────────────────────────────────────────
 
 export default function DashboardLayout({ children }: DashboardLayoutProps) {
+  const cashTitle = useCashNavLabel();
   const [collapsed, setCollapsed] = useState(false);
   const [mobileOpen, setMobileOpen] = useState(false);
   const [signingOut, setSigningOut] = useState(false);
@@ -525,7 +531,7 @@ export default function DashboardLayout({ children }: DashboardLayoutProps) {
               transition={{ duration: 0.25, ease: [0.16, 1, 0.3, 1] }}
               className="font-heading text-lg font-semibold text-white"
             >
-              {pageTitle}
+              {pathname === CASH_PATH ? cashTitle : pageTitle}
             </motion.h1>
           </div>
 
