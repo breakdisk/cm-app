@@ -1,23 +1,38 @@
-import { clearAuthCache } from "@/lib/auth/auth-fetch";
+import { allowRefreshes, clearAuthCache, stopRefreshes } from "@/lib/auth/auth-fetch";
 
 /**
  * Ends the session. The sign-in cookies are httpOnly, so only the server can
- * clear them; going to the login page alone leaves the next person signed in.
+ * clear them. Returns false, without leaving, when it could not: the person is
+ * still signed in and must be told.
  */
-export async function signOut(): Promise<void> {
+export async function signOut(): Promise<boolean> {
+  await stopRefreshes();
+
   // Base-path aware: this portal is served under `/partner` in prod.
   const match = window.location.pathname.match(/^\/(merchant|admin|customer|partner)(?=\/|$)/);
   const url = `${match ? match[0] : ""}/api/auth/signout`;
-  const clearCookies = () =>
-    fetch(url, { method: "POST", credentials: "same-origin", cache: "no-store" });
 
-  try {
-    if (!(await clearCookies()).ok) await clearCookies();
-  } catch {
-    // Still leave: staying on the dashboard helps nobody.
+  if (!(await clearCookies(url)) && !(await clearCookies(url))) {
+    allowRefreshes();
+    return false;
   }
 
   clearAuthCache();
   // Full navigation to the landing login, so no client state survives.
   window.location.href = "/login?role=partner";
+  return true;
+}
+
+async function clearCookies(url: string): Promise<boolean> {
+  try {
+    const res = await fetch(url, {
+      method:      "POST",
+      credentials: "same-origin",
+      cache:       "no-store",
+      signal:      AbortSignal.timeout(10_000),
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
 }

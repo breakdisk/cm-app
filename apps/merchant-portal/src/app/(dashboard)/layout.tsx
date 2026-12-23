@@ -2,7 +2,7 @@
 
 import { useState, useEffect, useRef, type ReactNode } from "react";
 import { usePathname, useRouter } from "next/navigation";
-import { clearAuthCache } from "@/lib/auth/auth-fetch";
+import { signOut } from "@/lib/auth/sign-out";
 import Link from "next/link";
 import { motion, AnimatePresence } from "framer-motion";
 import {
@@ -199,6 +199,7 @@ export default function DashboardLayout({ children }: DashboardLayoutProps) {
   const [collapsed, setCollapsed] = useState(false);
   const [mobileOpen, setMobileOpen] = useState(false);
   const [signingOut, setSigningOut] = useState(false);
+  const [signOutFailed, setSignOutFailed] = useState(false);
   const [showNotifications, setShowNotifications] = useState(false);
   const [readIds, setReadIds] = useState<Set<string>>(new Set());
   const [me, setMe] = useState<Me | null>(null);
@@ -259,21 +260,10 @@ export default function DashboardLayout({ children }: DashboardLayoutProps) {
 
   async function handleSignOut() {
     setSigningOut(true);
-    try {
-      // Basepath-aware — merchant portal lives under `/merchant` in prod.
-      const match = window.location.pathname.match(/^\/(merchant|admin|customer|partner)(?=\/|$)/);
-      const prefix = match ? match[0] : "";
-      await fetch(`${prefix}/api/auth/signout`, {
-        method:      "POST",
-        credentials: "same-origin",
-        cache:       "no-store",
-      }).catch(() => { /* still clear client state even if the server call fails */ });
-    } finally {
-      clearAuthCache();
-      // Redirect to the landing login. Full nav so the root app remounts
-      // without any residual client state.
-      window.location.href = "/login";
-    }
+    setSignOutFailed(false);
+    if (await signOut()) return;
+    setSigningOut(false);
+    setSignOutFailed(true);
   }
 
   return (
@@ -293,6 +283,15 @@ export default function DashboardLayout({ children }: DashboardLayoutProps) {
           />
         )}
       </AnimatePresence>
+
+      {signOutFailed && (
+        <p
+          role="alert"
+          className="fixed bottom-32 left-3 z-[60] w-max max-w-[min(18rem,calc(100vw-1.5rem))] rounded-lg border border-red-signal/40 bg-canvas-100 px-3 py-2 text-xs text-red-signal shadow-glass"
+        >
+          Sign-out failed. You are still signed in. Try again.
+        </p>
+      )}
 
       {/* ── Sidebar ─────────────────────────────────────────────────────── */}
       {/* Pure CSS aside — avoids Framer Motion inline-style transform conflict */}

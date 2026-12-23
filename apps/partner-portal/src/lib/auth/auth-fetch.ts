@@ -20,6 +20,8 @@ const CLIENT_HEADER_VALUE = "web";
 
 let cachedTokenPromise: Promise<string | null> | null = null;
 let refreshInFlight: Promise<string | null> | null = null;
+let refreshAbort: AbortController | null = null;
+let refreshStopped = false;
 
 function basePathPrefix(): string {
   // basePath is set in next.config — prefer the runtime-exposed value so
@@ -45,11 +47,14 @@ async function fetchTokenFromCookie(): Promise<string | null> {
 }
 
 async function runRefresh(): Promise<string | null> {
+  if (refreshStopped) return null;
   if (!refreshInFlight) {
+    refreshAbort = new AbortController();
     refreshInFlight = fetch(`${basePathPrefix()}/api/auth/refresh`, {
       method:      "POST",
       credentials: "same-origin",
       cache:       "no-store",
+      signal:      refreshAbort.signal,
     })
       .then(async (res) => {
         if (!res.ok) return null;
@@ -71,6 +76,7 @@ async function runRefresh(): Promise<string | null> {
  * an `Authorization` header themselves.
  */
 export async function getAccessToken(forceRefresh = false): Promise<string | null> {
+  if (refreshStopped) return null;
   if (!forceRefresh && cachedTokenPromise) {
     const t = await cachedTokenPromise;
     if (t) return t;
@@ -116,7 +122,8 @@ export async function authFetch(input: RequestInfo | URL, init: AuthFetchOptions
   // Token expired mid-flight — refresh once and retry.
   const refreshed = await getAccessToken(true);
   if (!refreshed) {
-    redirectToLogin();
+    // While signing out there is no token on purpose: the session has not expired.
+    if (!refreshStopped) redirectToLogin();
     return res;
   }
 
@@ -127,6 +134,23 @@ export async function authFetch(input: RequestInfo | URL, init: AuthFetchOptions
     retryHeaders.set("Content-Type", "application/json");
   }
   return fetch(input, { ...init, headers: retryHeaders, credentials: "same-origin", _noRetry: true } as AuthFetchOptions);
+}
+
+/**
+ * Call before sign-out. A refresh answered after the cookies are cleared would
+ * set them again, so none may start from here on, and one already under way is
+ * waited for (and aborted after 10 s, so it cannot hold sign-out up).
+ */
+export async function stopRefreshes(): Promise<void> {
+  refreshStopped = true;
+  const giveUp = setTimeout(() => refreshAbort?.abort(), 10_000);
+  await refreshInFlight;
+  clearTimeout(giveUp);
+}
+
+/** Call when sign-out failed: the session is still live. */
+export function allowRefreshes(): void {
+  refreshStopped = false;
 }
 
 /** Clear the in-memory token cache. Call after signout. */

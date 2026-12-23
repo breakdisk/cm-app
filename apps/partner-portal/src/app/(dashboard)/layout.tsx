@@ -227,6 +227,7 @@ function DashboardLayoutInner({ children }: DashboardLayoutProps) {
   const [collapsed,   setCollapsed]   = useState(false);
   const [mobileOpen,  setMobileOpen]  = useState(false);
   const [signingOut,  setSigningOut]  = useState(false);
+  const [signOutFailed, setSignOutFailed] = useState(false);
   const pathname  = usePathname();
   const pageTitle = getPageTitle(pathname);
 
@@ -251,6 +252,14 @@ function DashboardLayoutInner({ children }: DashboardLayoutProps) {
     (carrier.status === "pending_verification" || carrier.status === "suspended") &&
     !isSettingsRoute;
 
+  async function handleSignOut() {
+    setSigningOut(true);
+    setSignOutFailed(false);
+    if (await signOut()) return;
+    setSigningOut(false);
+    setSignOutFailed(true);
+  }
+
   return (
     <div className="flex min-h-screen bg-canvas font-sans antialiased">
       {/* ── Mobile backdrop ──────────────────────────────────────────────── */}
@@ -267,6 +276,15 @@ function DashboardLayoutInner({ children }: DashboardLayoutProps) {
           />
         )}
       </AnimatePresence>
+
+      {signOutFailed && (
+        <p
+          role="alert"
+          className="fixed bottom-32 left-3 z-[60] w-max max-w-[min(18rem,calc(100vw-1.5rem))] rounded-lg border border-red-signal/40 bg-canvas-100 px-3 py-2 text-xs text-red-signal shadow-glass"
+        >
+          Sign-out failed. You are still signed in. Try again.
+        </p>
+      )}
 
       {/* ── Sidebar ─────────────────────────────────────────────────────── */}
       <aside
@@ -395,7 +413,7 @@ function DashboardLayoutInner({ children }: DashboardLayoutProps) {
           </div>
 
           <button
-            onClick={() => { setSigningOut(true); void signOut(); }}
+            onClick={handleSignOut}
             disabled={signingOut}
             className={cn(
               "group flex w-full items-center gap-3 rounded-lg px-3 py-2",
