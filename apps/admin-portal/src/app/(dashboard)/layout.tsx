@@ -29,7 +29,8 @@ import {
   Container, Bike, QrCode, BadgePercent } from "lucide-react";
 import { cn } from "@/lib/design-system/cn";
 import { DriverRosterProvider } from "@/context/driver-roster-context";
-import { usePermissions, clearPermissionsCache } from "@/hooks/usePermissions";
+import { usePermissions } from "@/hooks/usePermissions";
+import { signOut } from "@/lib/auth/sign-out";
 import { authFetch } from "@/lib/auth/auth-fetch";
 
 const API_BASE = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
@@ -219,6 +220,7 @@ function NavLink({
 export default function DashboardLayout({ children }: DashboardLayoutProps) {
   const [collapsed, setCollapsed] = useState(false);
   const [mobileOpen, setMobileOpen] = useState(false);
+  const [signingOut, setSigningOut] = useState(false);
   const [utcTime, setUtcTime] = useState(() => formatUtcTime(new Date()));
   const [alertCount, setAlertCount] = useState(0);
   const [systemOk, setSystemOk]     = useState(true);
@@ -432,10 +434,12 @@ export default function DashboardLayout({ children }: DashboardLayoutProps) {
           </div>
 
           <button
-            onClick={() => { clearPermissionsCache(); window.location.href = "/login"; }}
+            onClick={() => { setSigningOut(true); void signOut(); }}
+            disabled={signingOut}
             className={cn(
               "group flex w-full items-center gap-3 rounded-lg px-3 py-2",
               "text-xs text-white/40 transition-all hover:bg-red-surface hover:text-red-signal",
+              "disabled:opacity-50",
               collapsed && "justify-center"
             )}
           >

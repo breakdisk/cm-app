@@ -1,9 +1,9 @@
 "use client";
 
 import { useState, type ReactNode } from "react";
-import { usePathname, useRouter } from "next/navigation";
+import { usePathname } from "next/navigation";
 import Link from "next/link";
-import { clearAuthCache } from "@/lib/auth/auth-fetch";
+import { signOut } from "@/lib/auth/sign-out";
 import { motion, AnimatePresence } from "framer-motion";
 import {
   LayoutDashboard,
@@ -226,8 +226,8 @@ function SuspendedScreen() {
 function DashboardLayoutInner({ children }: DashboardLayoutProps) {
   const [collapsed,   setCollapsed]   = useState(false);
   const [mobileOpen,  setMobileOpen]  = useState(false);
+  const [signingOut,  setSigningOut]  = useState(false);
   const pathname  = usePathname();
-  const router    = useRouter();
   const pageTitle = getPageTitle(pathname);
 
   const { carrier, loading: carrierLoading } = useCarrier();
@@ -395,10 +395,12 @@ function DashboardLayoutInner({ children }: DashboardLayoutProps) {
           </div>
 
           <button
-            onClick={() => { clearAuthCache(); router.push("/auth/login"); }}
+            onClick={() => { setSigningOut(true); void signOut(); }}
+            disabled={signingOut}
             className={cn(
               "group flex w-full items-center gap-3 rounded-lg px-3 py-2",
               "text-xs text-white/40 transition-all hover:bg-red-surface hover:text-red-signal",
+              "disabled:opacity-50",
               collapsed && "justify-center"
             )}
           >

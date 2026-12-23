@@ -191,11 +191,15 @@ function SetupPageInner() {
 
           <p className="mt-4 text-center text-xs text-white/30">
             Need to sign out?{" "}
-            <a href="/api/auth/signout" className="text-white/60 hover:text-white">
+            {/* Belongs to the sign-out form below: forms cannot nest. */}
+            <button type="submit" form="signout-form" className="text-white/60 hover:text-white">
               Start over
-            </a>
+            </button>
           </p>
         </form>
+
+        {/* The route clears httpOnly cookies, so it only accepts POST. */}
+        <form id="signout-form" method="post" action="/api/auth/signout" />
       </motion.div>
     </div>
   );
