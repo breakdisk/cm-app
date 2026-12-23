@@ -578,6 +578,11 @@ pub async fn book(
         }),
         intake: req.intake,
         idempotency_key: req.idempotency_key,
+        freight_mode: None,
+        fragile: false,
+        redeem_points: false,
+        expected_fee_cents: None,
+        tenant_currency: None,
     };
     let result = s.svc.create(cmd).await?;
 
