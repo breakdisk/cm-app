@@ -40,8 +40,10 @@ async function open(): Promise<DatabaseType> {
 /** CREATE TABLE IF NOT EXISTS leaves an older install's table as it was. */
 async function upgrade(handle: DatabaseType): Promise<void> {
   const columns = await handle.getAllAsync<{ name: string }>('PRAGMA table_info(shipments)');
-  if (!columns.some(c => c.name === 'requestJson')) {
-    await handle.execAsync('ALTER TABLE shipments ADD COLUMN requestJson TEXT');
+  for (const column of ['requestJson', 'passportJson']) {
+    if (!columns.some(c => c.name === column)) {
+      await handle.execAsync(`ALTER TABLE shipments ADD COLUMN ${column} TEXT`);
+    }
   }
 }
 

@@ -1,9 +1,10 @@
-/** A store made by an older app version gains the request column, once. */
+/** A store made by an older app version gains the new columns, once. */
 const mockColumns: string[] = [];
 const mockExec = jest.fn(async (sql: string) => {
   if (sql.startsWith('ALTER TABLE')) {
-    if (mockColumns.includes('requestJson')) throw new Error('duplicate column name: requestJson');
-    mockColumns.push('requestJson');
+    const column = sql.split('ADD COLUMN ')[1].split(' ')[0];
+    if (mockColumns.includes(column)) throw new Error(`duplicate column name: ${column}`);
+    mockColumns.push(column);
   }
 });
 jest.mock('expo-sqlite', () => ({
@@ -21,14 +22,14 @@ beforeEach(() => {
   mockColumns.splice(0, mockColumns.length, 'id', 'awb', 'isPending');
 });
 
-test('adds the column once, however many callers open the store together', async () => {
+test('adds each column once, however many callers open the store together', async () => {
   const { getDatabase, initializeDatabase } = require('../sqlite');
   await Promise.all([initializeDatabase(), getDatabase(), getDatabase()]);
-  expect(altered()).toBe(1);
+  expect(altered()).toBe(2);
 });
 
-test('leaves a store that already has it alone', async () => {
-  mockColumns.push('requestJson');
+test('leaves a store that already has them alone', async () => {
+  mockColumns.push('requestJson', 'passportJson');
   await require('../sqlite').initializeDatabase();
   expect(altered()).toBe(0);
 });

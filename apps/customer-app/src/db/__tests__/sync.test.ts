@@ -12,6 +12,7 @@ jest.mock('../../services/api/shipments', () => ({
   cancelShipment: jest.fn(),
   parseAddress:   jest.fn(),
 }));
+jest.mock('../../services/passport', () => ({}));
 jest.mock('../../services/api/auth', () => ({
   DEFAULT_PROVIDER_SLUG:  '',
   verifyPhone:            jest.fn(),

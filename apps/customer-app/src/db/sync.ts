@@ -1,5 +1,8 @@
 import { getDatabase } from './sqlite';
 import * as shipmentsService from '../services/api/shipments';
+import {
+  keepPassport, uploadKeptPassport, deletePassportCopy, deleteAllPassportCopies,
+} from '../services/passport';
 import { getStoredCustomerId, getStoredToken } from '../services/api/auth';
 
 /**
@@ -8,7 +11,15 @@ import { getStoredCustomerId, getStoredToken } from '../services/api/auth';
  * - Download latest shipments from API
  * - Update sync metadata
  */
-export async function syncShipments(): Promise<void> {
+export function syncShipments(): Promise<void> {
+  // Reconnect and the background task can both ask: one run sends each booking.
+  running ??= runSync().finally(() => { running = null; });
+  return running;
+}
+
+let running: Promise<void> | null = null;
+
+async function runSync(): Promise<void> {
   const customerId = await getStoredCustomerId();
   const token = await getStoredToken();
 
@@ -30,6 +41,21 @@ export async function syncShipments(): Promise<void> {
       // rebuilt from it would be a different shipment: see getShipmentsToRebook.
       if (!shipment.requestJson) continue;
       try {
+        // The passport goes first: a box is not booked without it.
+        if (shipment.passportJson) {
+          const kept = JSON.parse(shipment.passportJson);
+          if (!(await uploadKeptPassport(shipment.id, kept))) {
+            await db.runAsync(
+              `UPDATE shipments SET requestJson = NULL, passportJson = NULL WHERE id = ?`,
+              [shipment.id]
+            );
+            continue;
+          }
+          // Forget the copy before deleting it, so a crash cannot strand the row.
+          await db.runAsync(`UPDATE shipments SET passportJson = NULL WHERE id = ?`, [shipment.id]);
+          await deletePassportCopy(shipment.id, kept);
+        }
+
         // Unchanged, idempotency key included, so a replay whose answer was
         // lost returns the first booking instead of making a second.
         const result = await shipmentsService.createShipment(JSON.parse(shipment.requestJson));
@@ -121,16 +147,19 @@ export async function savePendingShipment(
   customerId: string,
   shipmentData: any,
   request: shipmentsService.CreateShipmentRequest,
+  passport?: { uri: string; number: string },
 ): Promise<string> {
   const db = await getDatabase();
 
   const shipmentId = `pending-${Date.now()}-${Math.random().toString(36).substring(2, 9)}`;
   const temporaryAwb = `PENDING-${Math.random().toString(36).substring(2, 8).toUpperCase()}`;
 
+  const kept = passport && await keepPassport(shipmentId, passport.uri, passport.number);
+
   await db.runAsync(
     `INSERT INTO shipments
-     (id, awb, customerId, origin, destination, status, fee, currency, type, recipientName, recipientPhone, createdAt, requestJson, isPending)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
+     (id, awb, customerId, origin, destination, status, fee, currency, type, recipientName, recipientPhone, createdAt, requestJson, passportJson, isPending)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
     [
       shipmentId,
       temporaryAwb,
@@ -145,10 +174,34 @@ export async function savePendingShipment(
       shipmentData.recipientPhone,
       new Date().toISOString(),
       JSON.stringify(request),
+      kept ? JSON.stringify(kept) : null,
     ]
-  );
+  ).catch(async (error) => {
+    if (kept) await deletePassportCopy(shipmentId, kept);
+    throw error;
+  });
 
   return shipmentId;
+}
+
+/**
+ * Sign-out: delete the passport copies on this phone. A booking still waiting
+ * for one cannot be sent without it, so it is left to be booked again.
+ */
+export async function discardQueuedPassports(): Promise<void> {
+  let ids: string[] = [];
+  try {
+    const db = await getDatabase();
+    const rows = await db.getAllAsync<{ id: string }>(
+      `SELECT id FROM shipments WHERE passportJson IS NOT NULL`
+    );
+    ids = rows.map(r => r.id);
+    await db.runAsync(
+      `UPDATE shipments SET requestJson = NULL, passportJson = NULL WHERE passportJson IS NOT NULL`
+    );
+  } finally {
+    await deleteAllPassportCopies(ids);
+  }
 }
 
 /** Offline bookings that can no longer be sent: the customer has to book again. */

@@ -10,6 +10,7 @@ jest.mock('../../services/api/shipments', () => ({
   listShipments: jest.fn(async () => ({ shipments: [], total: 0 })),
   parseAddress: jest.fn((flat: string) => ({ line1: flat, country_code: 'PH' })),
 }));
+jest.mock('../../services/passport', () => ({}));
 jest.mock('../../services/api/auth', () => ({
   getStoredToken: jest.fn(async () => 'jwt'),
   getStoredCustomerId: jest.fn(async () => 'c1'),
