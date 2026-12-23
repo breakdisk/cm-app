@@ -31,6 +31,7 @@ import {
   getTier, calcEarnedPoints, maxRedemptionValue,
   ptsForDiscount, applyTierDiscount, ptsToPhp, REDEMPTION_MIN,
 } from "../../utils/loyalty";
+import { declaredValueCents } from "../../utils/validation";
 import { useDispatch, useSelector } from "react-redux";
 import { useNetInfo } from "@react-native-community/netinfo";
 import { shipmentsActions, authActions } from "../../store";
@@ -670,7 +671,9 @@ export function BookingScreen({ route }: { route?: any }) {
         })) : undefined,
         description:   isIntl ? intlDesc : (description || 'Parcel'),
         cod_amount_cents:     isCOD && !isIntl ? Math.round(parseInt(codAmount || '0') * 100) : undefined,
-        declared_value_cents: Math.round(calcTotal() * 100),
+        // Only a box declares one, and it is the sender's figure, never the fee:
+        // the server insures it and caps cash on delivery with it.
+        declared_value_cents: isIntl ? declaredValueCents(declaredValue) ?? undefined : undefined,
         quote_token: payOnline && onlineQuote ? onlineQuote.token : undefined,
         idempotency_key: bookingIdempotencyKey.current,
       });
@@ -758,7 +761,7 @@ export function BookingScreen({ route }: { route?: any }) {
   const canStep1 = senderName.trim().length >= 1 && senderPhone.trim().length >= 7 && senderAddress.trim().length >= 5 && senderCity.trim().length >= 2 && (senderZip.trim().length >= 1 || !hasPostalCodes(senderCountry));
   const canStep2 = receiverName.trim().length >= 1 && receiverPhone.trim().length >= 7 && receiverAddress.trim().length >= 5 && receiverCity.trim().length >= 2 && (receiverZip.trim().length >= 1 || !hasPostalCodes(receiverCountry));
   const canStep3 = isIntl
-    ? pieces.length > 0 && pieces.every(p => p.weight.trim() !== '') && declaredValue.trim() !== ''
+    ? pieces.length > 0 && pieces.every(p => p.weight.trim() !== '') && declaredValueCents(declaredValue) !== null
     : weight.trim() !== '';
   const canStep4 = !!passportUri; // international passport step
 
@@ -1199,7 +1202,11 @@ export function BookingScreen({ route }: { route?: any }) {
               <TextInput value={declaredValue} onChangeText={setDeclaredValue} placeholder="e.g. 15000"
                 placeholderTextColor="rgba(255,171,0,0.3)" style={[s.input, { color: AMBER }]} keyboardType="decimal-pad" />
             </View>
-            <Text style={s.fieldNote}>Must reflect actual contents value for customs clearance.</Text>
+            <Text style={s.fieldNote}>
+              {declaredValue.trim() && declaredValueCents(declaredValue) === null
+                ? "Enter the value in pesos, for example 15000."
+                : "Must reflect actual contents value for customs clearance."}
+            </Text>
 
             <Text style={s.label}>Freight Mode</Text>
             <View style={{ flexDirection: "row", gap: 10 }}>
