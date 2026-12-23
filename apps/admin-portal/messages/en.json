@@ -132,7 +132,8 @@
       "unauthorized": "Your session ended. Sign in again.",
       "unavailable": "A service is not available. Try again in a moment.",
       "noAnswer": "No answer from the server. Refresh to see whether it was saved before sending it again.",
-      "unknown": "The request failed. Refresh and check before trying again."
+      "unknown": "The request failed. Refresh and check before trying again.",
+      "secondPerson": "You drafted this settlement or entered an adjustment in it. Ask someone else to approve it."
     },
     "hubTab": "Store parcels",
     "hubTitle": "Scan store parcels",
@@ -252,6 +253,47 @@
     "amount": "Amount",
     "amountHint": "Start with a minus to deduct.",
     "currency": "Currency",
-    "adjustmentInvalid": "Choose a store and enter a non-zero amount, a three-letter currency and a reason."
+    "adjustmentInvalid": "Choose a store and enter a non-zero amount, a three-letter currency and a reason.",
+    "secondApprover": "You drafted this settlement, so someone else must approve it."
+  },
+  "shipments": {
+    "stop": {
+      "button": "Stop and return",
+      "title": "Stop and return",
+      "tracking": "Tracking number",
+      "reason": "Reason",
+      "choose": "Choose a reason",
+      "reasons": {
+        "customer_request": "Customer asked",
+        "merchant_request": "Merchant asked",
+        "wrong_address": "Wrong address",
+        "unreachable": "Recipient unreachable",
+        "damaged": "Damaged",
+        "other": "Other"
+      },
+      "note": "Note (seen by staff only)",
+      "noteLimit": "Up to {max, plural, one {# character} other {# characters}}.",
+      "noteRequired": "A note is required when the reason is Other.",
+      "noRefund": "The shipping fee is not refunded.",
+      "irreversible": "This cannot be undone.",
+      "confirm": "Stop this parcel",
+      "done": {
+        "hub": "Stopped. The parcel is at the hub, ready to return to the sender.",
+        "store": "Stopped. The store must send it back; scan it in at the hub when it arrives."
+      },
+      "refusal": {
+        "not_at_hub": "This parcel has not reached a hub. Cancel the shipment instead.",
+        "with_driver": "A driver has this parcel. Wait until it is back at the hub, then try again.",
+        "with_rider": "A rider has this parcel. Wait until it is delivered or scanned back, then try again.",
+        "with_carrier": "A carrier has this parcel. Ask the carrier to return it.",
+        "already_returning": "This parcel is already on its way back. Scan it in at the hub when it arrives.",
+        "not_eligible": "This kind of shipment cannot be stopped here. Handle it through its booking.",
+        "shipment_finished": "This shipment is already finished. Refresh to see where it ended.",
+        "forbidden": "You do not have permission to stop parcels. Ask an administrator.",
+        "not_found": "This shipment was not found. Refresh the list.",
+        "unconfirmed": "The stop is not confirmed. Try again; repeating it is safe.",
+        "unknown": "The stop did not go through. Refresh, check the shipment, then try again."
+      }
+    }
   }
 }

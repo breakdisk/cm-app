@@ -1,5 +1,5 @@
 "use client";
-import { useState } from "react";
+import { useId, useState } from "react";
 import { useTranslations } from "next-intl";
 import { createStoresApi, type Settlement } from "@/lib/api/stores";
 import { formatMoney } from "@/lib/stores/money";
@@ -24,6 +24,8 @@ export function SettlementItem({
   // Always the settlement's own total: a draft can hold less than is unsettled.
   const amount = formatMoney(s.total_cents, s.currency);
   const named = { store: storeName, amount };
+  const secondApproverId = useId();
+  const needsOther = draftedByMe && s.status === "draft";
 
   // A refusal can mean someone else moved it, so look again either way.
   async function act(request: Promise<unknown>) {
@@ -55,13 +57,21 @@ export function SettlementItem({
       </p>
       {s.status === "draft" && s.total_cents <= 0 && <p className="text-xs text-amber-signal">{t("cannotApproveZero")}</p>}
 
+      {needsOther && <p id={secondApproverId} className="text-xs text-amber-signal">{t("secondApprover")}</p>}
+
       <div className="flex flex-wrap gap-2">
         <button type="button" className={btn.secondary} aria-expanded={open} onClick={() => setOpen((o) => !o)}>
           {open ? t("hideEntries") : t("showEntries")}
         </button>
         {s.status === "draft" && (
           <>
-            <button type="button" className={btn.primary} disabled={s.total_cents <= 0} onClick={() => setAsking("approve")}>
+            <button
+              type="button"
+              className={btn.primary}
+              disabled={needsOther || s.total_cents <= 0}
+              aria-describedby={needsOther ? secondApproverId : undefined}
+              onClick={() => setAsking("approve")}
+            >
               {t("approve")}
             </button>
             <button type="button" className={btn.danger} onClick={() => setAsking("cancel")}>{t("cancelDraft")}</button>

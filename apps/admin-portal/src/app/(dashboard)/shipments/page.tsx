@@ -123,6 +123,8 @@ function ShipmentsPageInner() {
       const json = await res.json();
       const list: ApiShipment[] = json.shipments ?? [];
       setShipments(list);
+      // An open panel follows the reloaded row.
+      setSelectedShipment((cur) => cur && (list.find((s) => s.id === cur.id) ?? cur));
       // Batch-check POP completion for every loaded shipment after the list lands.
       // Fire-and-forget — POP column fills in asynchronously without blocking the table.
       fetchPopStatuses(list.map((s) => s.id));
@@ -381,6 +383,7 @@ function ShipmentsPageInner() {
       shipment={selectedShipment}
       onClose={() => setSelectedShipment(null)}
       onActionComplete={() => { fetchShipments(); setSelectedShipment(null); }}
+      onShipmentChanged={fetchShipments}
     />
     </>
   );

@@ -50,6 +50,7 @@ const REQUEST_CODES: Record<string, string> = {
   UNAUTHORIZED: "unauthorized",
   SERVICE_UNAVAILABLE: "unavailable",
   EXTERNAL_SERVICE_ERROR: "unavailable",
+  second_person_required: "secondPerson",
 };
 
 const MEMBER_KEYS = ["other_partner", "driver_busy", "no_driver", "no_user"];
