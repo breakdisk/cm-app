@@ -6,7 +6,7 @@ import React from 'react';
 import { fireEvent, render, waitFor } from '@testing-library/react-native';
 import { BookingScreen } from '../BookingScreen';
 import { createShipment } from '../../../services/api/shipments';
-import { BOX_PREFILL, PARCEL_PREFILL, next, typeDeclaredValue } from './flow';
+import { BOX_PREFILL, PARCEL_PREFILL, next, typeDeclaredValue, pressBook } from './flow';
 
 jest.mock('@react-navigation/native', () => ({ useNavigation: () => ({ navigate: jest.fn(), goBack: jest.fn() }) }));
 jest.mock('@react-native-community/netinfo', () => ({ useNetInfo: () => ({ isConnected: true }) }));
@@ -24,6 +24,7 @@ jest.mock('../../../services/api/shipments', () => ({
   createShipment: jest.fn(async () => ({ id: 's1', awb: 'LS-1' })),
   getShipmentQuote: jest.fn(),
 }));
+jest.mock('../../../services/api/price', () => require('./flow').mockPriceApi());
 jest.mock('../../../services/api/addresses', () => ({ lookupByCity: jest.fn(), lookupByPostalCode: jest.fn() }));
 jest.mock('../../../services/api/tenant', () => ({ getMyTenant: jest.fn(async () => ({ currency: null })) }));
 jest.mock('../../../services/api/auth', () => ({
@@ -62,7 +63,7 @@ async function bookBox(value: string, freight?: string) {
   next(ui);
   await ui.findByText('Passport on file · approved');
   fireEvent.press(ui.getByText('Review →'));
-  fireEvent.press(ui.getByText('Book Balikbayan Box'));
+  await pressBook(ui, 'Book Balikbayan Box');
   await waitFor(() => expect(createShipment).toHaveBeenCalled());
 }
 
@@ -79,7 +80,7 @@ describe('declared value', () => {
   test('a local parcel is not asked for one, so none is sent', async () => {
     const ui = toPackageStep(PARCEL_PREFILL);
     fireEvent.press(ui.getByText('Review →'));
-    fireEvent.press(ui.getByText('Confirm Booking'));
+    await pressBook(ui, 'Confirm Booking');
     await waitFor(() => expect(createShipment).toHaveBeenCalled());
     expect(sent().declared_value_cents).toBeUndefined();
   });
