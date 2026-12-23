@@ -219,6 +219,7 @@ impl TenantRepository for InMemoryTenantRepository {
 
 pub struct InMemoryUserRepository {
     users: Mutex<Vec<User>>,
+    sessions_valid_from: Mutex<Vec<(UserId, chrono::DateTime<chrono::Utc>)>>,
 }
 
 impl Default for InMemoryUserRepository {
@@ -227,11 +228,18 @@ impl Default for InMemoryUserRepository {
 
 impl InMemoryUserRepository {
     pub fn new() -> Self {
-        Self { users: Mutex::new(Vec::new()) }
+        Self::with(Vec::new())
     }
 
     pub fn with(users: Vec<User>) -> Self {
-        Self { users: Mutex::new(users) }
+        Self { users: Mutex::new(users), sessions_valid_from: Mutex::default() }
+    }
+
+    /// A password reset as of `at`, without the password.
+    pub fn end_sessions_before(&self, id: &UserId, at: chrono::DateTime<chrono::Utc>) {
+        let mut moments = self.sessions_valid_from.lock().unwrap();
+        moments.retain(|(user_id, _)| user_id != id);
+        moments.push((id.clone(), at));
     }
 }
 
@@ -273,14 +281,59 @@ impl UserRepository for InMemoryUserRepository {
 
     async fn save(&self, user: &User) -> anyhow::Result<()> {
         let mut store = self.users.lock().unwrap();
+        let mut user = user.clone();
+        if let Some(existing) = store.iter().find(|u| u.id == user.id) {
+            user.password_hash = existing.password_hash.clone();
+        }
         store.retain(|u| u.id != user.id);
-        store.push(user.clone());
+        store.push(user);
         Ok(())
     }
 
     async fn list_by_tenant(&self, tenant_id: &TenantId) -> anyhow::Result<Vec<User>> {
         let store = self.users.lock().unwrap();
         Ok(store.iter().filter(|u| &u.tenant_id == tenant_id).cloned().collect())
+    }
+
+    async fn set_password(&self, id: &UserId, password_hash: &str) -> anyhow::Result<()> {
+        let now = chrono::Utc::now();
+        {
+            let mut store = self.users.lock().unwrap();
+            let user = store
+                .iter_mut()
+                .find(|u| &u.id == id)
+                .ok_or_else(|| anyhow::anyhow!("no user {id} to set a password for"))?;
+            user.password_hash = password_hash.to_owned();
+            user.updated_at = now;
+        }
+        self.end_sessions_before(id, now);
+        Ok(())
+    }
+
+    async fn record_login(
+        &self,
+        id: &UserId,
+        verified_hash: &str,
+        at: chrono::DateTime<chrono::Utc>,
+    ) -> anyhow::Result<bool> {
+        let mut store = self.users.lock().unwrap();
+        let Some(user) = store
+            .iter_mut()
+            .find(|u| &u.id == id && u.password_hash == verified_hash && u.is_active)
+        else {
+            return Ok(false);
+        };
+        user.last_login_at = Some(at);
+        user.updated_at = at;
+        Ok(true)
+    }
+
+    async fn sessions_valid_from(
+        &self,
+        id: &UserId,
+    ) -> anyhow::Result<Option<chrono::DateTime<chrono::Utc>>> {
+        let moments = self.sessions_valid_from.lock().unwrap();
+        Ok(moments.iter().find(|(user_id, _)| user_id == id).map(|(_, at)| *at))
     }
 }
 
@@ -1715,6 +1768,34 @@ mod sign_out {
 
         assert_eq!(w.refresh(&token).await.status_code(), 401);
         assert!(members.0.lock().unwrap().is_none(), "the logout ran");
+    }
+
+    #[tokio::test]
+    async fn a_password_reset_ends_earlier_sign_ins_and_no_others() {
+        // None of this needs Redis, so it runs everywhere.
+        let w = world("redis://127.0.0.1:9999");
+        let (slug, user) = w.owner();
+        let (_, someone_else) = w.owner();
+        // Issued a minute ago: `iat` has whole seconds.
+        let token_of = |user: &User| {
+            let mut claims = RefreshClaims::new(user.id.inner(), user.tenant_id.inner(), 3600);
+            claims.iat -= 60;
+            w.jwt.issue_refresh_token(claims).expect("token")
+        };
+        let (phone, laptop) = (token_of(&user), token_of(&user));
+        let theirs = token_of(&someone_else);
+        w.renew(&phone).await;
+
+        // Stands in for `reset_password`, which needs a database for its token.
+        // Dated back so the sign-in below is clearly after it.
+        w.users.end_sessions_before(&user.id, chrono::Utc::now() - chrono::Duration::seconds(10));
+
+        for (device, token) in [("phone", &phone), ("laptop", &laptop)] {
+            assert_eq!(w.refresh(token).await.status_code(), 401, "{device}");
+        }
+        w.renew(&theirs).await;
+        let again = w.sign_in(&slug).await;
+        w.renew(&again).await;
     }
 
     #[tokio::test]
