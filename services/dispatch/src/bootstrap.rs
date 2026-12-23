@@ -3,7 +3,7 @@ use sqlx::postgres::PgPoolOptions;
 use anyhow::Context;
 use tokio::sync::{watch, Mutex};
 use crate::config::Config;
-use crate::application::services::DriverAssignmentService;
+use crate::application::services::{assignment_events::announce_job_dropped, DriverAssignmentService};
 use crate::infrastructure::db::{
     PgRouteRepository, PgDriverAssignmentRepository, PgDriverAvailabilityRepository,
     ComplianceCache, DispatchQueueRepository, DriverProfilesRepository,
@@ -15,7 +15,7 @@ use crate::application::commands::QuickDispatchCommand;
 use crate::api::http::{router, AppState};
 use logisticos_types::TenantId;
 use logisticos_auth::jwt::JwtService;
-use logisticos_events::{envelope::Event, payloads::JobDropped, producer::KafkaProducer, topics};
+use logisticos_events::producer::KafkaProducer;
 use crate::infrastructure::db::{clean_up_unanswered, ReleasedAssignment};
 
 pub async fn run() -> anyhow::Result<()> {
@@ -430,7 +430,7 @@ pub async fn run() -> anyhow::Result<()> {
     // outcomes, and the relay for the events those changes record.
     let partner = Arc::new(crate::application::services::PartnerDelivery::new(pool.clone(), Arc::clone(&kafka)));
     {
-        use topics::{DELIVERY_ATTEMPTED, DELIVERY_COMPLETED, DELIVERY_FAILED};
+        use logisticos_events::topics::{self, DELIVERY_ATTEMPTED, DELIVERY_COMPLETED, DELIVERY_FAILED};
         let consumers: [(&str, Vec<&'static str>); 3] = [
             ("partner-store", vec![topics::PARTNER_STORE_UPDATED]),
             ("partner-parcel", vec![topics::STORE_PARCEL_CHANGED]),
@@ -501,25 +501,12 @@ pub async fn run() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Tells delivery-experience to take the driver off the tracking page, with the
-/// event a dropped job already uses. Dispatch's own consumer of it finds the
-/// drop recorded and does nothing more.
+/// Announces the shipments the orphan cleanup took back.
 async fn announce_release(kafka: &KafkaProducer, r: &ReleasedAssignment) {
     if r.requeued.is_empty() {
         return;
     }
-    let event = Event::new("dispatch", "job.dropped", r.tenant_id, JobDropped {
-        tenant_id:    r.tenant_id,
-        driver_id:    r.driver_id,
-        route_id:     r.route_id,
-        shipment_ids: r.requeued.clone(),
-        reason_code:  "no_response".into(),
-        fee_cents:    0,
-        dropped_at:   chrono::Utc::now(),
-    });
-    if let Err(e) = kafka.publish_event(topics::JOB_DROPPED, &event).await {
-        tracing::warn!(assignment_id = %r.assignment_id, err = %e, "orphan-cleanup: job.dropped publish failed");
-    }
+    announce_job_dropped(kafka, r.tenant_id, r.driver_id, r.route_id, r.requeued.clone(), "no_response").await;
 }
 
 async fn shutdown_signal() {

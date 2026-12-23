@@ -243,7 +243,7 @@ impl World {
             Arc::new(PgCarrierRepository::new(self.pool.clone())),
             Arc::new(PgSlaRecordRepository::new(self.pool.clone())),
             Arc::new(CarrierPublisher::new(noop_kafka())),
-            Arc::new(ExternalCarrierClient::new(None)),
+            Arc::new(ExternalCarrierClient::new(None).expect("client")),
         ))
     }
 

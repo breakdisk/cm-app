@@ -111,6 +111,38 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
 
+  /auth/logout:
+    post:
+      operationId: logout
+      tags: [Auth]
+      summary: End the sign-in a refresh token belongs to
+      description: |
+        No refresh token of that sign-in works afterwards. Other sign-ins of the
+        same user are not affected. Access tokens already issued stay valid
+        until they expire (1 hour).
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                refresh_token:
+                  type: string
+              required: [refresh_token]
+      responses:
+        "204":
+          description: >
+            Signed out. Also returned for a token that is invalid, expired or
+            already signed out.
+        "503":
+          description: The sign-out could not be recorded; try again
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
   /tenants:
     post:
       operationId: createTenant

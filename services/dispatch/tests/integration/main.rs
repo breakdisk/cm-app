@@ -27,6 +27,7 @@ use logisticos_types::{Coordinates, DriverId, RouteId, TenantId, VehicleId};
 
 use logisticos_dispatch::{
     api::http::{router, AppState},
+    infrastructure::db::{CancelOutcome, ReleaseCause},
     application::services::{DriverAssignmentService, OfferService},
     domain::{
         entities::{
@@ -356,16 +357,16 @@ impl DispatchQueueRepository for MockDispatchQueueRepo {
         }
     }
 
-    async fn cancel_dispatch(&self, shipment_id: Uuid, tenant_id: Uuid) -> anyhow::Result<bool> {
+    async fn cancel_dispatch(&self, shipment_id: Uuid, tenant_id: Uuid, _cause: ReleaseCause) -> anyhow::Result<CancelOutcome> {
         let mut guard = self.store.lock().unwrap();
         if let Some(row) = guard.get_mut(&shipment_id) {
             if row.tenant_id == tenant_id && row.status == "dispatched" {
                 row.status = "pending".to_string();
                 row.dispatched_at = None;
-                return Ok(true);
+                return Ok(CancelOutcome::Released(Vec::new()));
             }
         }
-        Ok(false)
+        Ok(CancelOutcome::NotDispatched)
     }
 
     async fn list_all_pending(&self) -> anyhow::Result<Vec<DispatchQueueRow>> {

@@ -1,6 +1,7 @@
 use std::sync::Arc;
 use std::net::SocketAddr;
 
+use logisticos_outbound::{read_capped, OutboundClient};
 use rdkafka::{
     consumer::{CommitMode, Consumer, StreamConsumer},
     producer::FutureProducer,
@@ -17,16 +18,22 @@ use crate::{
         process_event,ActionExecutor, RuleRepository, SegmentChecker,
     },
     config::Config,
-    domain::entities::rule::failed_delivery_rule,
+    domain::entities::rule::{failed_delivery_rule, WEBHOOK_METHODS},
     infrastructure::db::{PgAttemptStore, PgRuleRepository},
 };
+
+const WEBHOOK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+const WEBHOOK_ERROR_BODY_BYTES: usize = 500;
 
 // ---------------------------------------------------------------------------
 // HTTP client-backed ActionExecutor
 // ---------------------------------------------------------------------------
 
 struct HttpActionExecutor {
+    /// For our own services.
     http:           reqwest::Client,
+    /// For the URL a tenant puts on a `WebhookCall` action.
+    outbound:       OutboundClient,
     engagement_url: String,
     order_url:      String,
     dispatch_url:   String,
@@ -192,10 +199,13 @@ impl ActionExecutor for HttpActionExecutor {
     }
 
     async fn webhook_call(&self, url: &str, method: &str, ctx: &crate::domain::entities::rule::RuleContext) -> anyhow::Result<()> {
-        let http_method = reqwest::Method::from_bytes(method.to_uppercase().as_bytes())
-            .map_err(|_| anyhow::anyhow!("WebhookCall: invalid HTTP method '{}'", method))?;
-        let res = self.http
-            .request(http_method, url)
+        let upper = method.to_uppercase();
+        let http_method = reqwest::Method::from_bytes(upper.as_bytes())
+            .ok()
+            .filter(|_| WEBHOOK_METHODS.contains(&upper.as_str()))
+            .ok_or_else(|| anyhow::anyhow!("WebhookCall: invalid HTTP method '{}'", method))?;
+        let res = self.outbound
+            .request(http_method, url)?
             .json(&serde_json::json!({
                 "tenant_id":    ctx.tenant_id,
                 "event_type":   ctx.event_type,
@@ -207,7 +217,7 @@ impl ActionExecutor for HttpActionExecutor {
             .await?;
         if !res.status().is_success() {
             let status = res.status();
-            let body   = res.text().await.unwrap_or_default();
+            let body   = read_capped(res, WEBHOOK_ERROR_BODY_BYTES).await;
             anyhow::bail!("WebhookCall to {} returned {status}: {body}", url);
         }
         Ok(())
@@ -299,6 +309,7 @@ pub async fn run() -> anyhow::Result<()> {
     let idle_poll_secs = parse_idle_poll_secs(std::env::var("BUSINESS_LOGIC__IDLE_POLL_SECS").ok().as_deref());
     let executor = Arc::new(HttpActionExecutor {
         http:           reqwest::Client::new(),
+        outbound:       OutboundClient::new(WEBHOOK_TIMEOUT)?,
         engagement_url: std::env::var("ENGAGEMENT_URL").unwrap_or_else(|_| "http://engagement:8010".into()),
         order_url:      std::env::var("ORDER_INTAKE_URL").unwrap_or_else(|_| "http://order-intake:8003".into()),
         dispatch_url:   std::env::var("DISPATCH_URL").unwrap_or_else(|_| "http://dispatch:8004".into()),
@@ -969,5 +980,86 @@ mod tests {
         advance_watermark(&mut wm, (a, 45), t);
         prune_watermarks(&mut wm, &groups);
         assert_eq!(wm.keys().copied().collect::<Vec<_>>(), vec![(a, 30)]);
+    }
+}
+
+#[cfg(test)]
+mod webhook_call_tests {
+    use super::*;
+    use axum::{http::StatusCode, routing::any, Router};
+    use crate::domain::entities::rule::RuleContext;
+
+    /// A local server that answers 500 with `body`.
+    async fn failing_server(body: String) -> SocketAddr {
+        let app = Router::new().fallback(any(move || {
+            let body = body.clone();
+            async move { (StatusCode::INTERNAL_SERVER_ERROR, body) }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        addr
+    }
+
+    fn executor(outbound: OutboundClient) -> HttpActionExecutor {
+        HttpActionExecutor {
+            http:           reqwest::Client::new(),
+            outbound,
+            engagement_url: String::new(),
+            order_url:      String::new(),
+            dispatch_url:   String::new(),
+            marketing_url:  String::new(),
+            cdp_url:        String::new(),
+            producer:       ClientConfig::new().create().unwrap(),
+        }
+    }
+
+    fn ctx() -> RuleContext {
+        RuleContext {
+            tenant_id: Uuid::new_v4(),
+            event_type: "delivery.failed".into(),
+            shipment_id: None,
+            customer_id: None,
+            merchant_id: None,
+            driver_id: None,
+            service_type: None,
+            zone: None,
+            attempt_count: None,
+            shipment_value_cents: None,
+            current_hour: 0,
+            current_day: "Monday".into(),
+            metadata: serde_json::json!({}),
+            customer_segment_ids: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_local_address_is_not_called() {
+        let addr = failing_server("reached".into()).await;
+        let exec = executor(OutboundClient::new(WEBHOOK_TIMEOUT).unwrap());
+
+        let err = exec.webhook_call(&format!("http://{addr}/"), "POST", &ctx()).await.unwrap_err();
+
+        assert!(err.to_string().contains("not a public address"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn the_remote_body_in_the_error_is_capped() {
+        let addr = failing_server("x".repeat(10_000)).await;
+        let exec = executor(OutboundClient::allowing(WEBHOOK_TIMEOUT, addr).unwrap());
+
+        let err = exec.webhook_call(&format!("http://{addr}/"), "post", &ctx()).await.unwrap_err();
+
+        assert_eq!(err.to_string().matches('x').count(), 500, "{err}");
+    }
+
+    #[tokio::test]
+    async fn only_the_usual_methods_are_sent() {
+        let addr = failing_server(String::new()).await;
+        let exec = executor(OutboundClient::allowing(WEBHOOK_TIMEOUT, addr).unwrap());
+
+        let err = exec.webhook_call(&format!("http://{addr}/"), "TRACE", &ctx()).await.unwrap_err();
+
+        assert!(err.to_string().contains("invalid HTTP method"), "{err}");
     }
 }

@@ -48,16 +48,22 @@ impl AnalyticsDb {
         Ok(())
     }
 
-    pub async fn update_cod_amount(&self, shipment_id: Uuid, amount_cents: i64) -> anyhow::Result<()> {
+    pub async fn update_cod_amount(
+        &self,
+        tenant_id: Uuid,
+        shipment_id: Uuid,
+        amount_cents: i64,
+    ) -> anyhow::Result<()> {
         sqlx::query(
             r#"
             UPDATE analytics.shipment_events
             SET cod_amount_cents = $1
-            WHERE shipment_id = $2 AND event_type = 'delivered'
+            WHERE shipment_id = $2 AND tenant_id = $3 AND event_type = 'delivered'
             "#,
         )
         .bind(amount_cents)
         .bind(shipment_id)
+        .bind(tenant_id)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -96,7 +102,7 @@ impl AnalyticsDb {
                 COUNT(*) FILTER (WHERE event_type = 'delivered' AND on_time IS NOT NULL) AS with_eta_count,
                 AVG(delivery_hours) FILTER (WHERE event_type = 'delivered') AS avg_hours,
                 COUNT(*) FILTER (WHERE event_type = 'delivered' AND cod_amount_cents > 0) AS cod_shipments,
-                SUM(cod_amount_cents) FILTER (WHERE event_type = 'delivered') AS cod_collected
+                SUM(cod_amount_cents) FILTER (WHERE event_type = 'delivered')::bigint AS cod_collected
             FROM analytics.shipment_events
             WHERE tenant_id = $1
               AND occurred_at >= $2::date::timestamptz
@@ -217,7 +223,7 @@ impl AnalyticsDb {
                 COUNT(*) FILTER (WHERE event_type = 'created')   AS shipments,
                 COUNT(*) FILTER (WHERE event_type = 'delivered') AS delivered,
                 COUNT(*) FILTER (WHERE event_type = 'failed')    AS failed,
-                COALESCE(SUM(cod_amount_cents) FILTER (WHERE event_type = 'delivered'), 0) AS cod_collected
+                COALESCE(SUM(cod_amount_cents) FILTER (WHERE event_type = 'delivered'), 0)::bigint AS cod_collected
             FROM analytics.shipment_events
             WHERE tenant_id = $1
               AND occurred_at >= $2::date::timestamptz
@@ -275,7 +281,7 @@ impl AnalyticsDb {
                 COUNT(*) FILTER (WHERE event_type = 'delivered') AS successful,
                 COUNT(*) FILTER (WHERE event_type = 'failed')    AS failed,
                 AVG(delivery_hours) FILTER (WHERE event_type = 'delivered') AS avg_hours,
-                COALESCE(SUM(cod_amount_cents) FILTER (WHERE event_type = 'delivered'), 0) AS cod_collected
+                COALESCE(SUM(cod_amount_cents) FILTER (WHERE event_type = 'delivered'), 0)::bigint AS cod_collected
             FROM analytics.shipment_events
             WHERE tenant_id = $1
               AND driver_id IS NOT NULL

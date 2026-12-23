@@ -271,9 +271,15 @@ pub struct RefreshClaims {
     pub tenant_id: Uuid,
     pub iat: i64,
     pub exp: i64,
+    /// One id for the whole sign-in, kept across refreshes, so signing out ends
+    /// every token of it and not only the latest. `None` on tokens issued before
+    /// it existed: read it through [`Self::session_id`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sid: Option<String>,
 }
 
 impl RefreshClaims {
+    /// A new sign-in.
     pub fn new(user_id: Uuid, tenant_id: Uuid, expiry_seconds: i64) -> Self {
         let now = Utc::now();
         Self {
@@ -282,7 +288,28 @@ impl RefreshClaims {
             tenant_id,
             iat: now.timestamp(),
             exp: (now + Duration::seconds(expiry_seconds)).timestamp(),
+            sid: Some(Uuid::new_v4().to_string()),
         }
+    }
+
+    /// The next token of the sign-in `previous` belongs to.
+    #[must_use]
+    pub fn continuing(previous: &Self, expiry_seconds: i64) -> Self {
+        let now = Utc::now();
+        Self {
+            sub: previous.sub.clone(),
+            jti: Uuid::new_v4().to_string(),
+            tenant_id: previous.tenant_id,
+            iat: now.timestamp(),
+            exp: (now + Duration::seconds(expiry_seconds)).timestamp(),
+            sid: Some(previous.session_id().to_owned()),
+        }
+    }
+
+    /// The sign-in this token belongs to. A token without `sid` starts one
+    /// under its own `jti`.
+    pub fn session_id(&self) -> &str {
+        self.sid.as_deref().unwrap_or(&self.jti)
     }
 }
 
@@ -378,5 +405,55 @@ mod claims_currency_tests {
             "a@b.com".into(), vec![], vec![], 3600,
         ).with_currency(Some("AED".into()));
         assert_eq!(claims.currency.as_deref(), Some("AED"));
+    }
+}
+
+#[cfg(test)]
+mod refresh_session_tests {
+    use super::*;
+
+    const BEFORE_SID: &str = r#"{
+        "sub": "11111111-1111-1111-1111-111111111111",
+        "jti": "first-token",
+        "tenant_id": "11111111-1111-1111-1111-111111111111",
+        "iat": 0, "exp": 0
+    }"#;
+
+    #[test]
+    fn a_token_minted_before_sid_is_identified_by_its_jti() {
+        let c: RefreshClaims = serde_json::from_str(BEFORE_SID).expect("an old token must still decode");
+        assert_eq!(c.sid, None);
+        assert_eq!(c.session_id(), "first-token");
+
+        let next = RefreshClaims::continuing(&c, 600);
+        assert_eq!(next.session_id(), "first-token");
+        assert_ne!(next.jti, c.jti);
+        assert_eq!((&next.sub, next.tenant_id), (&c.sub, c.tenant_id));
+    }
+
+    #[test]
+    fn only_a_refresh_token_is_taken_for_one() {
+        let jwt = crate::jwt::JwtService::new("test-secret", 600, 600);
+        let (user, tenant) = (Uuid::new_v4(), Uuid::new_v4());
+
+        let refresh = jwt.issue_refresh_token(RefreshClaims::new(user, tenant, 600)).unwrap();
+        assert!(jwt.validate_refresh_token(&refresh).is_ok());
+        let old = RefreshClaims { sid: None, ..RefreshClaims::new(user, tenant, 600) };
+        assert!(jwt.validate_refresh_token(&jwt.issue_refresh_token(old).unwrap()).is_ok());
+
+        let access = Claims::new(user, tenant, "demo".into(), "growth".into(), "a@b.test".into(), vec![], vec![], 600);
+        let access = jwt.issue_access_token(access).unwrap();
+        assert!(jwt.validate_refresh_token(&access).is_err());
+    }
+
+    #[test]
+    fn the_sid_survives_a_refresh_and_is_new_for_each_sign_in() {
+        let (user, tenant) = (Uuid::new_v4(), Uuid::new_v4());
+        let first = RefreshClaims::new(user, tenant, 600);
+        let other = RefreshClaims::new(user, tenant, 600);
+        assert_ne!(first.session_id(), other.session_id());
+
+        let third = RefreshClaims::continuing(&RefreshClaims::continuing(&first, 600), 600);
+        assert_eq!(third.session_id(), first.session_id());
     }
 }

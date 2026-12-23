@@ -95,8 +95,12 @@ impl KafkaOrderEvents {
         &self,
         topic: &str,
         order: &Order,
-        payload: serde_json::Value,
+        mut payload: serde_json::Value,
     ) -> anyhow::Result<()> {
+        // Engagement ignores an event it has already handled, by this id. Each
+        // of these happens to an order once, so order and topic name the event:
+        // publishing it again (a redelivery, two writers racing) repeats the id.
+        payload["id"] = serde_json::json!(Uuid::new_v5(&order.id, topic.as_bytes()));
         // Keyed on the order, not the tenant: every event about one order lands
         // on one partition and therefore in order, which is what stops a
         // "delivered" push arriving before its "placed".
@@ -260,6 +264,75 @@ mod tests {
         let p = KafkaOrderEvents::vendor_payout_accrued_payload(t, b, "2026-W48", 31_000);
         assert_eq!((p["period"].clone(), p["amount_cents"].clone()),
                    (serde_json::json!("2026-W48"), serde_json::json!(31_000)));
+    }
+
+    use super::super::test_broker::{id_of, without_id, Broker};
+
+    /// The one event about `order` on `topic`.
+    fn sent(broker: &Broker, topic: &str, order: &Order) -> Vec<serde_json::Value> {
+        broker.read(topic).into_iter()
+            .filter(|e| e["order_id"] == serde_json::json!(order.id))
+            .collect()
+    }
+
+    /// Engagement ignores an event it has already handled, by its envelope id.
+    #[tokio::test]
+    async fn every_order_event_carries_an_id_of_its_own() {
+        let broker = Broker::new();
+        let events = KafkaOrderEvents::new(broker.producer());
+        let o = order();
+
+        events.order_placed(&o).await.unwrap();
+        events.order_delivered(&o).await.unwrap();
+        events.order_cancelled(&o, "ops").await.unwrap();
+        events.order_failed(&o).await.unwrap();
+        events.order_refunded(&o).await.unwrap();
+
+        let ids: std::collections::HashSet<Uuid> = [
+            topics::OMNIDELIV_ORDER_PLACED,
+            topics::OMNIDELIV_ORDER_DELIVERED,
+            topics::OMNIDELIV_ORDER_CANCELLED,
+            topics::OMNIDELIV_ORDER_FAILED,
+            topics::OMNIDELIV_ORDER_REFUNDED,
+        ]
+        .iter()
+        .map(|t| id_of(&sent(&broker, t, &o)[0]))
+        .collect();
+        assert_eq!(ids.len(), 5, "five different events, five ids");
+    }
+
+    /// A consumer redelivery publishes the same event again, from a reloaded
+    /// order. It must be recognisable as the same one.
+    #[tokio::test]
+    async fn a_resend_keeps_its_id_and_another_order_gets_another() {
+        let broker = Broker::new();
+        let events = KafkaOrderEvents::new(broker.producer());
+        let (o, other) = (order(), order());
+
+        events.order_delivered(&o).await.unwrap();
+        events.order_delivered(&o.clone()).await.unwrap();
+        events.order_delivered(&other).await.unwrap();
+
+        let first = sent(&broker, topics::OMNIDELIV_ORDER_DELIVERED, &o);
+        assert_eq!(first.len(), 2);
+        assert_eq!(id_of(&first[0]), id_of(&first[1]));
+        let second = sent(&broker, topics::OMNIDELIV_ORDER_DELIVERED, &other);
+        assert_ne!(id_of(&first[0]), id_of(&second[0]));
+    }
+
+    #[tokio::test]
+    async fn the_id_is_the_only_thing_added_to_an_event() {
+        let broker = Broker::new();
+        let events = KafkaOrderEvents::new(broker.producer());
+        let o = order();
+
+        events.order_placed(&o).await.unwrap();
+        events.order_cancelled(&o, "ops").await.unwrap();
+
+        let placed = sent(&broker, topics::OMNIDELIV_ORDER_PLACED, &o).remove(0);
+        assert_eq!(without_id(placed), KafkaOrderEvents::payload(&o));
+        let cancelled = sent(&broker, topics::OMNIDELIV_ORDER_CANCELLED, &o).remove(0);
+        assert_eq!(without_id(cancelled), KafkaOrderEvents::ending_payload(&o, Some("ops")));
     }
 
     #[test]

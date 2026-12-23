@@ -79,3 +79,32 @@ pub struct DriverStatusChanged {
     pub old_status: String,
     pub new_status: String,
 }
+
+#[cfg(test)]
+mod contract_tests {
+    use super::*;
+    use logisticos_events::Event;
+    use serde::de::DeserializeOwned;
+
+    /// The fixtures are what every reader of these two events is tested
+    /// against, so they must be exactly what these structs put on the wire.
+    fn assert_wire_shape<T: Serialize + DeserializeOwned>(fixture: &str) {
+        let expected: serde_json::Value = serde_json::from_str(fixture).expect("fixture is JSON");
+        let event: Event<T> = serde_json::from_str(fixture).expect("fixture decodes");
+        assert_eq!(serde_json::to_value(&event).expect("serialises"), expected);
+    }
+
+    #[test]
+    fn delivery_completed_matches_the_fixture() {
+        assert_wire_shape::<TaskCompleted>(include_str!(
+            "../../../../../libs/events/fixtures/delivery.completed.json"
+        ));
+    }
+
+    #[test]
+    fn delivery_failed_matches_the_fixture() {
+        assert_wire_shape::<TaskFailed>(include_str!(
+            "../../../../../libs/events/fixtures/delivery.failed.json"
+        ));
+    }
+}

@@ -167,6 +167,9 @@ impl CampaignService {
                         continue;
                     }
                     let mut payload = base_payload.clone();
+                    // Engagement ignores a repeated `id`. Each slice goes to
+                    // different people, so each is an event of its own.
+                    payload["id"] = serde_json::json!(Uuid::new_v4());
                     payload["template_id"] = serde_json::Value::String(template_id);
                     payload["recipients"]  = serde_json::to_value(&recipients)
                         .map_err(|e| AppError::internal(anyhow::anyhow!("Failed to serialize recipients: {}", e)))?;
@@ -184,6 +187,7 @@ impl CampaignService {
             }
             None => {
                 let mut payload = base_payload;
+                payload["id"] = serde_json::json!(Uuid::new_v4());
                 payload["template_id"] = serde_json::Value::String(campaign.template.template_id.clone());
                 payload["recipients"]  = serde_json::to_value(&campaign.targeting.recipients)
                     .map_err(|e| AppError::internal(anyhow::anyhow!("Failed to serialize recipients: {}", e)))?;

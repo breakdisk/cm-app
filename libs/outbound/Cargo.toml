@@ -1,0 +1,23 @@
+[package]
+# Never published. Also what lets cargo-deny treat this as private and skip
+# the licence check — these crates carry no SPDX expression because they are
+# proprietary, not because anyone forgot.
+publish = false
+name        = "logisticos-outbound"
+description = "HTTP client for addresses a tenant typed in: public internet only"
+version.workspace      = true
+edition.workspace      = true
+authors.workspace      = true
+rust-version.workspace = true
+
+[features]
+# Lets a test reach one local server. Enabled from dev-dependencies only.
+test-util = []
+
+[dependencies]
+reqwest.workspace   = true
+tokio.workspace     = true
+thiserror.workspace = true
+
+[dev-dependencies]
+axum.workspace = true

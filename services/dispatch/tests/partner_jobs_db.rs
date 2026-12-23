@@ -18,6 +18,7 @@ use logisticos_dispatch::application::services::{DriverAssignmentService, OfferS
 use logisticos_dispatch::application::services::NearestNeighbour;
 use logisticos_dispatch::domain::entities::partner_job::JobStatus;
 use logisticos_dispatch::domain::repositories::DriverAssignmentRepository;
+use logisticos_dispatch::infrastructure::db::cancel_repo::{CancelOutcome, ReleaseCause};
 use logisticos_dispatch::infrastructure::db::{
     BatchOutcome, BatchRefusal, ClaimOutcome, DispatchQueueRepository, PgDispatchQueueRepository,
     PgDriverAssignmentRepository, PgDriverAvailabilityRepository, PgDriverProfilesRepository,
@@ -512,6 +513,14 @@ async fn delivery_failed_twice_goes_back_to_the_hub_and_is_not_redispatched() {
     e.scan(job, shipment, "returned", None, 6).await;
     assert_eq!(e.job(job).await.0, "returned");
     assert_eq!(queue_state(&e.pool, shipment).await.0, "dispatched", "held for ops");
+    // Ops put it back in the queue by hand. The store's rider is long off it.
+    let out = PgDispatchQueueRepository::new(e.pool.clone())
+        .cancel_dispatch(shipment, e.tenant, ReleaseCause::Ops)
+        .await
+        .expect("cancel dispatch");
+    assert_eq!(out, CancelOutcome::Released(vec![]));
+    assert_eq!(queue_state(&e.pool, shipment).await.0, "pending");
+    assert_eq!(e.job(job).await.0, "returned");
     e.done().await;
 }
 

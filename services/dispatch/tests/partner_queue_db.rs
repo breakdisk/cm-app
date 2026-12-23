@@ -12,6 +12,7 @@ use uuid::Uuid;
 use logisticos_dispatch::application::commands::QuickDispatchCommand;
 use logisticos_dispatch::application::services::DriverAssignmentService;
 use logisticos_dispatch::domain::repositories::DriverAvailabilityRepository;
+use logisticos_dispatch::infrastructure::db::cancel_repo::{CancelOutcome, ReleaseCause};
 use logisticos_dispatch::infrastructure::db::{
     DispatchQueueRepository, HoldOutcome, PgDispatchQueueRepository, PgDriverAssignmentRepository,
     PgDriverAvailabilityRepository, PgRouteRepository, RescheduleOutcome,
@@ -79,7 +80,10 @@ async fn no_automatic_path_takes_a_store_owned_row() {
     assert!(repo.list_pending(tenant).await.expect("available").is_empty());
     assert!(!repo.claim_for_dispatch(shipment).await.expect("claim"));
     repo.reset_to_pending(shipment).await.expect("requeue");
-    assert!(!repo.cancel_dispatch(shipment, tenant).await.expect("cancel dispatch"));
+    assert_eq!(
+        repo.cancel_dispatch(shipment, tenant, ReleaseCause::Ops).await.expect("cancel dispatch"),
+        CancelOutcome::NotDispatched
+    );
     assert!(repo.mark_dispatched(shipment).await.is_err());
     assert_eq!(
         repo.place_marketplace_hold(tenant, shipment, Uuid::new_v4()).await.expect("hold"),

@@ -104,6 +104,10 @@ pub enum RuleCondition {
 }
 
 // ── Actions ──────────────────────────────────────────────────
+
+/// Methods a `WebhookCall` may use, in any letter case.
+pub const WEBHOOK_METHODS: [&str; 5] = ["GET", "POST", "PUT", "PATCH", "DELETE"];
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum RuleAction {
     RescheduleDelivery { delay_hours: u32 },

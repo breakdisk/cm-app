@@ -192,6 +192,7 @@ pub struct NoSla;
 #[async_trait]
 impl SlaRecordRepository for NoSla {
     async fn create(&self, _r: &SlaRecord) -> anyhow::Result<()> { Ok(()) }
+    async fn find_for_tenant(&self, _t: Uuid, _s: Uuid) -> anyhow::Result<Option<SlaRecord>> { Ok(None) }
     async fn find_by_shipment(&self, _s: Uuid) -> anyhow::Result<Option<SlaRecord>> { Ok(None) }
     async fn save_outcome(&self, _r: &SlaRecord) -> anyhow::Result<()> { Ok(()) }
     async fn list_by_carrier(&self, _c: Uuid, _l: i64, _o: i64) -> anyhow::Result<Vec<SlaRecord>> { Ok(vec![]) }
@@ -477,7 +478,7 @@ pub fn app_state(
             carriers,
             Arc::new(NoSla),
             Arc::new(CarrierPublisher::new(kafka.clone())),
-            Arc::new(ExternalCarrierClient::new(None)),
+            Arc::new(ExternalCarrierClient::new(None).expect("client")),
         )),
         marketplace_svc:  Arc::new(
             MarketplaceService::new(market, kafka)

@@ -880,10 +880,7 @@ def at_risk(s):
         r = http("dispatch", "POST", f"/v1/queue/{control['id']}/cancel-dispatch", {"reason": "e2e"}, admin)
         s.check("control assignment cancelled", r.status < 300, r)
         s.check("store's parcel still not given to him", held["id"] not in mine(), mine())
-        # Known gap, older than store delivery: cancel-dispatch requeues the parcel and
-        # leaves the driver's assignment open, so he stays busy. Closed by hand here.
-        psql("e2e_driver_ops", "UPDATE dispatch.driver_assignments SET status = 'cancelled' "
-                               f"WHERE shipment_id = '{control['id']}' AND status IN ('pending', 'accepted')")
+        s.check("cancelling took the job off him", control["id"] not in mine(), mine())
         r = http("dispatch", "POST", f"/v1/queue/{auto['id']}/dispatch", {"preferred_driver_id": platform["id"]}, admin)
         s.check("a dispatcher choosing a driver by hand still works", r.status < 300, r)
     r = http("dispatch", "POST", f"/v1/queue/{held['id']}/dispatch", {"preferred_driver_id": platform["id"]}, admin)

@@ -284,6 +284,8 @@ mod tests {
             ("/v1/auth/otp/send", PublicClass::OtpSend, 10, Some(100)),
             ("/v1/auth/otp/verify", PublicClass::OtpVerify, 10, Some(100)),
             ("/v1/auth/login", PublicClass::Auth, 60, None),
+            ("/v1/auth/refresh", PublicClass::Auth, 60, None),
+            ("/v1/auth/logout", PublicClass::Auth, 60, None),
             ("/v1/payments/webhooks/ni", PublicClass::Webhook, 1000, None),
             ("/v1/connectors/shopify/orders", PublicClass::Webhook, 1000, None),
             ("/v1/connectors/woocommerce/orders", PublicClass::Webhook, 1000, None),

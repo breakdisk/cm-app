@@ -1081,3 +1081,190 @@ mod resolve_escalation_endpoint {
         assert_eq!(status, StatusCode::UNAUTHORIZED);
     }
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// AGENT_ESCALATION_RESOLVED, as published
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Drives the real resolve route against an in-process broker: engagement
+/// ignores an event it has already handled, by the id in its envelope.
+mod escalation_resolved_event {
+    use super::*;
+
+    use std::time::{Duration, Instant};
+
+    use logisticos_agent_runtime::testing::{InMemoryStore, StubClaude, StubToolBox};
+    use logisticos_ai_layer::{
+        api::http,
+        application::agent::AgentRunner,
+        infrastructure::tools::{ServiceUrls, ToolRegistry},
+        AppState,
+    };
+    use logisticos_auth::middleware::require_auth;
+    use logisticos_events::{producer::KafkaProducer, topics};
+    use rdkafka::{
+        consumer::{BaseConsumer, Consumer},
+        mocking::MockCluster,
+        ClientConfig, Message, Offset, TopicPartitionList,
+    };
+
+    const WAIT: Duration = Duration::from_secs(10);
+
+    /// Everything on the topic. A publish is acknowledged before the request
+    /// that made it returns, so the watermarks are the exact count.
+    fn published(brokers: &str) -> Vec<Value> {
+        let topic = topics::AGENT_ESCALATION_RESOLVED;
+        let consumer: BaseConsumer = ClientConfig::new()
+            .set("bootstrap.servers", brokers)
+            .set("group.id", "test-reader")
+            .set("enable.auto.commit", "false")
+            .create()
+            .expect("consumer");
+        let metadata = consumer.fetch_metadata(Some(topic), WAIT).expect("metadata");
+        let mut partitions = TopicPartitionList::new();
+        let mut total = 0;
+        for p in metadata.topics()[0].partitions() {
+            let (low, high) = consumer.fetch_watermarks(topic, p.id(), WAIT).expect("watermarks");
+            total += usize::try_from(high - low).expect("message count");
+            partitions.add_partition_offset(topic, p.id(), Offset::Beginning).expect("partition");
+        }
+        consumer.assign(&partitions).expect("assign");
+
+        let mut read = Vec::with_capacity(total);
+        let deadline = Instant::now() + WAIT;
+        while read.len() < total {
+            assert!(Instant::now() < deadline, "read {} of {total}", read.len());
+            if let Some(message) = consumer.poll(Duration::from_millis(100)) {
+                let message = message.expect("message");
+                read.push(serde_json::from_slice(message.payload().expect("payload")).expect("json"));
+            }
+        }
+        read
+    }
+
+    fn id_of(event: &Value) -> Uuid {
+        let id: Uuid = event["id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("event carries no id: {event}"))
+            .parse()
+            .expect("id is a uuid");
+        assert!(!id.is_nil());
+        id
+    }
+
+    struct App {
+        router:  Router,
+        repo:    Arc<MockSessionRepository>,
+        tenant:  Uuid,
+        brokers: String,
+        _cluster: MockCluster<'static, rdkafka::producer::DefaultProducerContext>,
+    }
+
+    fn app() -> App {
+        let cluster = MockCluster::new(1).expect("mock kafka cluster");
+        let brokers = cluster.bootstrap_servers();
+        let repo = MockSessionRepository::new();
+        let jwt = Arc::new(JwtService::new(TEST_JWT_SECRET, 3600, 86400));
+        let claude = Arc::new(StubClaude::new(vec![]));
+        let state = AppState {
+            runner: Arc::new(AgentRunner::new(
+                claude.clone(),
+                Arc::new(StubToolBox::with_tools(&[])),
+                Arc::new(InMemoryStore::default()),
+            )),
+            classifier: claude,
+            session_repo: repo.clone(),
+            tools: Arc::new(ToolRegistry::new(ServiceUrls {
+                dispatch: String::new(),
+                order_intake: String::new(),
+                driver_ops: String::new(),
+                payments: String::new(),
+                engagement: String::new(),
+                analytics: String::new(),
+                cdp: String::new(),
+                hub_ops: String::new(),
+                fleet: String::new(),
+            })),
+            jwt: Arc::clone(&jwt),
+            kafka: Some(Arc::new(KafkaProducer::new(&brokers).expect("producer"))),
+        };
+        let router = http::router()
+            .layer(axum::middleware::from_fn_with_state(jwt, require_auth))
+            .with_state(state);
+        App { router, repo, tenant: Uuid::new_v4(), brokers, _cluster: cluster }
+    }
+
+    impl App {
+        /// A customer chat waiting for an operator.
+        async fn escalated_chat(&self) -> AgentSession {
+            let mut session = AgentSession::new(
+                TenantId::from_uuid(self.tenant),
+                AgentType::CustomerSupport.into(),
+                json!({ "user_id": Uuid::new_v4().to_string(), "email": "c@example.com" }),
+                "claude-test",
+            );
+            session.escalate("needs a person".into());
+            self.repo.save(&session).await.expect("save");
+            session
+        }
+
+        async fn resolve(&self, session: Uuid) -> StatusCode {
+            let request = Request::builder()
+                .method(Method::POST)
+                .uri(format!("/v1/agents/sessions/{session}/resolve"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, format!("Bearer {}", mint_jwt(self.tenant, vec![])))
+                .body(Body::from(json!({ "resolution_notes": "Sorted." }).to_string()))
+                .expect("request");
+            self.router.clone().oneshot(request).await.expect("response").status()
+        }
+    }
+
+    #[tokio::test]
+    async fn each_resolution_carries_an_id_of_its_own() {
+        let app = app();
+        let first = app.escalated_chat().await;
+        let second = app.escalated_chat().await;
+
+        assert_eq!(app.resolve(first.id).await, StatusCode::OK);
+        assert_eq!(app.resolve(second.id).await, StatusCode::OK);
+
+        let events = published(&app.brokers);
+        assert_eq!(events.len(), 2);
+        assert_ne!(id_of(&events[0]), id_of(&events[1]));
+
+        let mut keys: Vec<&str> = events[0].as_object().expect("object").keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["data", "event_type", "id", "tenant_id"], "only the id is added");
+    }
+
+    /// One chat can be escalated and answered again, so the id cannot be the
+    /// session's: the second answer would be dropped as a repeat.
+    #[tokio::test]
+    async fn a_second_resolution_of_one_chat_is_a_new_event() {
+        let app = app();
+        let session = app.escalated_chat().await;
+        assert_eq!(app.resolve(session.id).await, StatusCode::OK);
+
+        let mut again = app.repo.find_by_id(session.id).await.expect("find").expect("session");
+        again.reopen();
+        again.escalate("still not right".into());
+        app.repo.save(&again).await.expect("save");
+        assert_eq!(app.resolve(session.id).await, StatusCode::OK);
+
+        let events = published(&app.brokers);
+        assert_eq!(events.len(), 2);
+        assert_ne!(id_of(&events[0]), id_of(&events[1]));
+    }
+
+    #[tokio::test]
+    async fn resolving_an_answered_chat_again_publishes_nothing_more() {
+        let app = app();
+        let session = app.escalated_chat().await;
+
+        assert_eq!(app.resolve(session.id).await, StatusCode::OK);
+        assert_eq!(app.resolve(session.id).await, StatusCode::UNPROCESSABLE_ENTITY);
+
+        assert_eq!(published(&app.brokers).len(), 1);
+    }
+}

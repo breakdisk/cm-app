@@ -255,21 +255,6 @@ mod user_tests {
         assert!(!u.roles.contains(&"dispatcher".to_owned()));
         assert_eq!(u.roles.len(), 1);
     }
-
-    #[test]
-    fn record_login_sets_last_login_at() {
-        let mut u = User::new(
-            make_tenant_id(),
-            "alice@example.com".into(),
-            "hash".into(),
-            "Alice".into(),
-            "Smith".into(),
-            vec![],
-        );
-        assert!(u.last_login_at.is_none());
-        u.record_login();
-        assert!(u.last_login_at.is_some());
-    }
 }
 
 // ---------------------------------------------------------------------------

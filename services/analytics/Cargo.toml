@@ -53,3 +53,8 @@ path = "tests/integration/mod.rs"
 [[test]]
 name = "unit"
 path = "tests/unit/mod.rs"
+
+# Needs DATABASE_URL (ci-rust.yml sets it); fatal when CI is set and it is missing.
+[[test]]
+name = "consumer_db"
+path = "tests/consumer_db.rs"

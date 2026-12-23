@@ -1,5 +1,5 @@
 //! Redis-backed cache for the identity service.
-//! Tracks revoked refresh tokens, login attempts and one-time codes.
+//! Tracks ended sign-ins, login attempts and one-time codes.
 
 use redis::AsyncCommands;
 use anyhow::Result;
@@ -18,21 +18,18 @@ impl RedisCache {
         Ok(self.client.get_multiplexed_async_connection().await?)
     }
 
-    /// Mark a refresh token JTI as revoked. TTL matches token expiry so the
-    /// blocklist self-prunes without a background job.
-    pub async fn revoke_refresh_token(&self, jti: &str, ttl_seconds: u64) -> Result<()> {
-        let key = format!("identity:revoked_jti:{jti}");
+    /// End one sign-in: none of its refresh tokens work from now on. The TTL
+    /// outlives them all, so the list prunes itself.
+    pub async fn revoke_session(&self, sid: &str, ttl_seconds: u64) -> Result<()> {
         let mut conn = self.conn().await?;
-        conn.set_ex::<_, _, ()>(&key, 1u8, ttl_seconds).await?;
+        conn.set_ex::<_, _, ()>(&session_key(sid), 1u8, ttl_seconds).await?;
         Ok(())
     }
 
-    /// Returns true if this JTI has been explicitly revoked (logout or rotation).
-    pub async fn is_refresh_token_revoked(&self, jti: &str) -> Result<bool> {
-        let key = format!("identity:revoked_jti:{jti}");
+    /// Has this sign-in been ended?
+    pub async fn is_session_revoked(&self, sid: &str) -> Result<bool> {
         let mut conn = self.conn().await?;
-        let exists: bool = conn.exists(&key).await?;
-        Ok(exists)
+        Ok(conn.exists(session_key(sid)).await?)
     }
 
     /// Login attempts per (tenant_slug, email) in a fixed 15-minute window.
@@ -94,6 +91,10 @@ impl RedisCache {
             .await?;
         Ok(ok)
     }
+}
+
+fn session_key(sid: &str) -> String {
+    format!("identity:revoked_session:{sid}")
 }
 
 const OTP_TTL_SECONDS: u32 = 300;

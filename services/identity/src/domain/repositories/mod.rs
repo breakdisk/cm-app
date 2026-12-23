@@ -1,4 +1,5 @@
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use logisticos_types::{TenantId, UserId};
 use crate::domain::entities::{is_store_user, mixes_store_and_other_roles, Tenant, User, ApiKey, AuthIdentity, AuthProvider, PickupAddress, Branding, PricingFeature, PartnerMembership, NewPartnerMembership};
 
@@ -132,6 +133,7 @@ pub trait UserRepository: Send + Sync {
     /// Used by `otp_verify` to resolve a pre-registered driver without relying
     /// on the synthetic-email fallback.
     async fn find_by_phone(&self, tenant_id: &TenantId, phone: &str) -> anyhow::Result<Option<User>>;
+    /// The password hash is written for a new user only: see `set_password`.
     async fn save(&self, user: &User) -> anyhow::Result<()>;
 
     // The three below have plain defaults; the database versions are atomic and
@@ -172,6 +174,14 @@ pub trait UserRepository: Send + Sync {
     }
 
     async fn list_by_tenant(&self, tenant_id: &TenantId) -> anyhow::Result<Vec<User>>;
+    /// The only way to change an existing password. Also ends every sign-in
+    /// made before it. `save` touches neither, so a stale copy cannot undo it.
+    async fn set_password(&self, id: &UserId, password_hash: &str) -> anyhow::Result<()>;
+    /// Note a password sign-in. `false`, with nothing written, if the account
+    /// is deactivated or its password is no longer the one that was checked.
+    async fn record_login(&self, id: &UserId, verified_hash: &str, at: DateTime<Utc>) -> anyhow::Result<bool>;
+    /// Refresh tokens issued before this are refused. `None`: nothing was ended.
+    async fn sessions_valid_from(&self, id: &UserId) -> anyhow::Result<Option<DateTime<Utc>>>;
 }
 
 #[async_trait]

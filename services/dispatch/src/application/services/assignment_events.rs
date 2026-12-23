@@ -6,7 +6,12 @@
 //! Always called AFTER the assignment transaction commits — Kafka latency
 //! must never sit inside a claim's row-lock window.
 
-use logisticos_events::{envelope::Event, payloads::TaskAssigned, producer::KafkaProducer, topics};
+use logisticos_events::{
+    envelope::Event,
+    payloads::{JobDropped, TaskAssigned},
+    producer::KafkaProducer,
+    topics,
+};
 use uuid::Uuid;
 
 use crate::domain::events::DriverAssigned;
@@ -23,6 +28,32 @@ fn has_pickup_leg(queue_item: &DispatchQueueRow) -> bool {
 /// claim transaction), never as a separate step after it.
 pub(crate) fn expected_leg_count(queue_item: &DispatchQueueRow) -> i32 {
     if has_pickup_leg(queue_item) { 2 } else { 1 }
+}
+
+/// Tells delivery-experience to take the driver off the tracking page, with the
+/// event a dropped job already uses, at no fee. Dispatch's own consumer of it
+/// finds the drop recorded and does nothing more. Best-effort: the release has
+/// committed.
+pub(crate) async fn announce_job_dropped(
+    kafka: &KafkaProducer,
+    tenant_id: Uuid,
+    driver_id: Uuid,
+    route_id: Uuid,
+    shipment_ids: Vec<Uuid>,
+    reason_code: &str,
+) {
+    let event = Event::new("dispatch", "job.dropped", tenant_id, JobDropped {
+        tenant_id,
+        driver_id,
+        route_id,
+        shipment_ids,
+        reason_code: reason_code.into(),
+        fee_cents:   0,
+        dropped_at:  chrono::Utc::now(),
+    });
+    if let Err(e) = kafka.publish_event(topics::JOB_DROPPED, &event).await {
+        tracing::warn!(%driver_id, %route_id, err = %e, "job.dropped publish failed");
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
