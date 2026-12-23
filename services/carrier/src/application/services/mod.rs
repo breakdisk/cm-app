@@ -157,7 +157,8 @@ impl CarrierService {
             }
             carrier.contact_email = v;
         }
-        if let Some(v) = cmd.contact_phone  { carrier.contact_phone = Some(v); }
+        // Empty clears it.
+        if let Some(v) = cmd.contact_phone  { carrier.contact_phone = Some(v.trim().to_owned()).filter(|v| !v.is_empty()); }
         // Only a new value is checked, so one stored earlier does not block
         // other changes. Empty clears it.
         if let Some(v) = cmd.api_endpoint {
