@@ -19,6 +19,7 @@ import { useShipments } from "../../hooks/useShipments";
 import { cancelShipment, getCancellationPreview, type CancellationPreview } from "../../services/api/shipments";
 import { describeCancellation } from "../../utils/cancellation";
 import { DeliveryPinCard } from "../../components/DeliveryPinCard";
+import { RebookNotice } from "../../components/RebookNotice";
 
 const CANVAS = "#050810";
 const CYAN   = "#00E5FF";
@@ -332,6 +333,8 @@ export function HistoryScreen({ navigation }: { navigation: any }) {
           </Pressable>
         ))}
       </FadeInView>
+
+      <RebookNotice />
 
       {/* List */}
       {filtered.length === 0 ? (

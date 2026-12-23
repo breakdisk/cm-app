@@ -26,20 +26,18 @@ export async function syncShipments(): Promise<void> {
     );
 
     for (const shipment of pending) {
+      // Saved by an older app version, which kept only a summary. A request
+      // rebuilt from it would be a different shipment: see getShipmentsToRebook.
+      if (!shipment.requestJson) continue;
       try {
-        const result = await shipmentsService.createShipment({
-          customer_name:  shipment.recipientName ?? 'Customer',
-          customer_phone: shipment.recipientPhone ?? customerId,
-          origin:         shipmentsService.parseAddress(shipment.origin),
-          destination:    shipmentsService.parseAddress(shipment.destination),
-          service_type:   'standard',
-          weight_grams:   500,
-          cod_amount_cents: shipment.codAmount ? Math.round(shipment.codAmount * 100) : undefined,
-        });
+        // Unchanged, idempotency key included, so a replay whose answer was
+        // lost returns the first booking instead of making a second.
+        const result = await shipmentsService.createShipment(JSON.parse(shipment.requestJson));
 
-        // Mark as synced with server-generated AWB
+        // Mark as synced with server-generated AWB. OR REPLACE: after a lost
+        // answer the download below may already hold a row with this AWB.
         await db.runAsync(
-          `UPDATE shipments SET isPending = 0, syncedAt = ?, awb = ? WHERE id = ?`,
+          `UPDATE OR REPLACE shipments SET isPending = 0, syncedAt = ?, awb = ? WHERE id = ?`,
           [new Date().toISOString(), result.awb ?? result.tracking_number, shipment.id]
         );
 
@@ -119,7 +117,11 @@ export async function syncShipments(): Promise<void> {
 /**
  * Save a shipment that was created while offline
  */
-export async function savePendingShipment(customerId: string, shipmentData: any): Promise<string> {
+export async function savePendingShipment(
+  customerId: string,
+  shipmentData: any,
+  request: shipmentsService.CreateShipmentRequest,
+): Promise<string> {
   const db = await getDatabase();
 
   const shipmentId = `pending-${Date.now()}-${Math.random().toString(36).substring(2, 9)}`;
@@ -127,8 +129,8 @@ export async function savePendingShipment(customerId: string, shipmentData: any)
 
   await db.runAsync(
     `INSERT INTO shipments
-     (id, awb, customerId, origin, destination, status, fee, currency, type, recipientName, recipientPhone, createdAt, isPending)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
+     (id, awb, customerId, origin, destination, status, fee, currency, type, recipientName, recipientPhone, createdAt, requestJson, isPending)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
     [
       shipmentId,
       temporaryAwb,
@@ -142,10 +144,28 @@ export async function savePendingShipment(customerId: string, shipmentData: any)
       shipmentData.recipientName,
       shipmentData.recipientPhone,
       new Date().toISOString(),
+      JSON.stringify(request),
     ]
   );
 
   return shipmentId;
+}
+
+/** Offline bookings that can no longer be sent: the customer has to book again. */
+export async function getShipmentsToRebook(customerId: string): Promise<any[]> {
+  const db = await getDatabase();
+  return db.getAllAsync(
+    `SELECT * FROM shipments WHERE customerId = ? AND isPending = 1 AND requestJson IS NULL`,
+    [customerId]
+  );
+}
+
+export async function removeShipmentToRebook(id: string, customerId: string): Promise<void> {
+  const db = await getDatabase();
+  await db.runAsync(
+    `DELETE FROM shipments WHERE id = ? AND customerId = ? AND requestJson IS NULL`,
+    [id, customerId]
+  );
 }
 
 /**
