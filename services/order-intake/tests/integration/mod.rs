@@ -226,6 +226,7 @@ impl ShipmentRepository for InMemoryShipmentRepository {
         &'a self,
         shipment: &'a Shipment,
         extras: &'a BookingExtras,
+        _pieces: &'a [Piece],
     ) -> Pin<Box<dyn std::future::Future<Output = anyhow::Result<()>> + Send + 'a>> {
         Box::pin(async move {
             self.save(shipment).await?;
@@ -276,13 +277,6 @@ impl ShipmentRepository for InMemoryShipmentRepository {
             store.push(shipment.clone());
             Ok(())
         })
-    }
-
-    fn save_pieces<'a>(
-        &'a self,
-        _pieces: &'a [Piece],
-    ) -> Pin<Box<dyn std::future::Future<Output = anyhow::Result<()>> + Send + 'a>> {
-        Box::pin(async { Ok(()) })
     }
 
     fn find_by_idempotency_key<'a>(

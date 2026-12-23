@@ -113,11 +113,13 @@ pub struct BookingExtras {
 }
 
 pub trait ShipmentRepository: Send + Sync {
-    /// `save` of a new booking together with its extras, atomically.
+    /// `save` of a new booking together with its extras and pieces: all of it
+    /// is stored, or nothing.
     fn save_booking<'a>(
         &'a self,
         shipment: &'a Shipment,
         _extras: &'a BookingExtras,
+        _pieces: &'a [Piece],
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<()>> + Send + 'a>> {
         self.save(shipment)
     }
@@ -197,11 +199,6 @@ pub trait ShipmentRepository: Send + Sync {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<bool>> + Send + 'a>> {
         Box::pin(async { Ok(false) })
     }
-
-    fn save_pieces<'a>(
-        &'a self,
-        pieces: &'a [Piece],
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<()>> + Send + 'a>>;
 
     // Hand-written boxed future for an object-safe async trait method — the
     // shape is the point; a type alias would only hide it.
@@ -625,6 +622,14 @@ impl ShipmentService {
         // catalogue's sum, signed into its quote.
         if !is_per_piece && service_type != ServiceType::HomeMove {
             weight.validate().map_err(|e| AppError::Validation(e.to_string()))?;
+        }
+
+        // A piece weighs something. Refused here, before anything is spent.
+        if cmd.pieces.iter().flatten().any(|p| p.weight_grams == 0) {
+            return Err(AppError::Validation("Every piece needs a weight above zero".into()));
+        }
+        if !has_pieces && cmd.piece_count.is_some_and(|n| u32::from(n) > cmd.weight_grams) {
+            return Err(AppError::Validation("There are more pieces than grams of weight".into()));
         }
 
         // ── Resolve delivery category (icon + vehicle matching downstream) ───
@@ -1117,16 +1122,11 @@ impl ShipmentService {
         // have succeeded, so nothing is ever saved half-built (e.g.
         // AwaitingPayment without a payment_intent_id). Still before the
         // publishes below, so a published event always implies a stored row.
-        self.repo.save_booking(&shipment, &extras).await.map_err(|e| {
-            tracing::error!(error = ?e, "shipment_repo.save failed");
+        self.repo.save_booking(&shipment, &extras, &pieces).await.map_err(|e| {
+            tracing::error!(error = ?e, "shipment_repo.save_booking failed");
             AppError::Internal(e)
         })?;
         tracing::info!(step = "shipment_saved", "create");
-        self.repo.save_pieces(&pieces).await.map_err(|e| {
-            tracing::error!(error = ?e, "shipment_repo.save_pieces failed");
-            AppError::Internal(e)
-        })?;
-        tracing::info!(step = "pieces_saved", "create");
         Ok(())
         }
         .await;

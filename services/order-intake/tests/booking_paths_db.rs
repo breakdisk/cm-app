@@ -3,7 +3,10 @@
 //!
 //! Skipped locally when DATABASE_URL is unset; fatal in CI.
 
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc,
+};
 
 use axum::{body::Body, http::Request, Router};
 use http_body_util::BodyExt as _;
@@ -22,7 +25,11 @@ use logisticos_order_intake::{
             AddressNormalizer, EventPublisher, PaymentCapability, ShipmentRepository, ShipmentService,
         },
     },
-    domain::value_objects::{home_move::HomeRates, AwbGenerator, AwbGeneratorError, ServiceType},
+    domain::value_objects::{
+        customer_price::{DiscountRequest, Discounter, Discounts},
+        home_move::HomeRates,
+        AwbGenerator, AwbGeneratorError, ServiceType,
+    },
     infrastructure::{db::PgShipmentRepository, http::PaymentsClient},
 };
 use logisticos_types::{
@@ -88,6 +95,10 @@ async fn pool() -> Option<PgPool> {
 }
 
 async fn app(pool: &PgPool) -> (Router, JwtService) {
+    app_with(pool, None).await
+}
+
+async fn app_with(pool: &PgPool, discounter: Option<Arc<dyn Discounter>>) -> (Router, JwtService) {
     let payments = Router::new().route(
         "/v1/internal/payments/intents",
         axum::routing::post(|| async {
@@ -99,7 +110,7 @@ async fn app(pool: &PgPool) -> (Router, JwtService) {
     tokio::spawn(async move { let _ = axum::serve(listener, payments).await; });
 
     let repo: Arc<dyn ShipmentRepository> = Arc::new(PgShipmentRepository { pool: pool.clone() });
-    let svc = ShipmentService::new(
+    let mut svc = ShipmentService::new(
         Arc::clone(&repo),
         Arc::new(Silent),
         Arc::new(Located),
@@ -114,6 +125,9 @@ async fn app(pool: &PgPool) -> (Router, JwtService) {
         Default::default(),
     )
     .with_home_rates(HomeRates { trip_cents: 22_000, ..HomeRates::default() });
+    if let Some(discounter) = discounter {
+        svc.discounter = discounter;
+    }
     let state = AppState {
         svc: Arc::new(svc),
         query: Arc::new(ShipmentQueryService::new(repo)),
@@ -285,4 +299,77 @@ async fn a_home_move_can_be_booked_and_read_again() {
     assert_eq!(row.get::<String, _>("booking_kind"), "move");
     assert_eq!(row.get::<Option<i64>, _>("fee_cents"), None);
     assert!(row.get::<bool, _>("held"));
+}
+
+/// Takes points on every spend, and counts.
+#[derive(Default)]
+struct Points {
+    spends: AtomicUsize,
+    releases: AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl Discounter for Points {
+    async fn price(&self, _: DiscountRequest<'_>) -> Option<Discounts> {
+        Some(Discounts { tier_off_cents: 0, points_off_cents: 1_000, points_spent: 100 })
+    }
+    async fn spend(&self, req: DiscountRequest<'_>, _: Uuid) -> Option<Discounts> {
+        self.spends.fetch_add(1, Ordering::SeqCst);
+        self.price(req).await
+    }
+    async fn release(&self, _: Uuid) {
+        self.releases.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+fn tenant_of(jwt: &JwtService, token: &str) -> Uuid {
+    jwt.validate_access_token(token).expect("claims").claims.tenant_id
+}
+
+async fn stored(pool: &PgPool, tenant: Uuid) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM order_intake.shipments WHERE tenant_id = $1")
+        .bind(tenant)
+        .fetch_one(pool)
+        .await
+        .expect("count")
+}
+
+#[tokio::test]
+async fn a_failed_piece_insert_stores_nothing_and_gives_the_points_back_once() {
+    let Some(pool) = pool().await else { return };
+    let points = Arc::new(Points::default());
+    let (app, jwt) = app_with(&pool, Some(points.clone())).await;
+    let t = token(&jwt, "customer");
+    let mut body = air_box("PH", "AE");
+    body["redeem_points"] = json!(true);
+    // Postgres refuses a NUL in text, so the second piece cannot be inserted.
+    body["pieces"][1]["description"] = json!("a\u{0}b");
+    let (status, out) = call(&app, &t, "POST", "/v1/shipments", Some(&body)).await;
+    assert_eq!(status, 500, "{out}");
+    assert_eq!(stored(&pool, tenant_of(&jwt, &t)).await, 0);
+    assert_eq!(points.spends.load(Ordering::SeqCst), 1);
+    assert_eq!(points.releases.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn pieces_that_would_weigh_nothing_are_refused_before_anything_is_spent() {
+    let Some(pool) = pool().await else { return };
+    let points = Arc::new(Points::default());
+    let (app, jwt) = app_with(&pool, Some(points.clone())).await;
+    let t = token(&jwt, "customer");
+
+    let mut zero = air_box("PH", "AE");
+    zero["pieces"] = json!([{ "weight_grams": 80_000 }, { "weight_grams": 0 }]);
+    let mut crumbs = air_box("PH", "PH");
+    crumbs["service_type"] = json!("standard");
+    crumbs["weight_grams"] = json!(5);
+    crumbs["piece_count"] = json!(6);
+    crumbs.as_object_mut().expect("object").remove("pieces");
+    for mut body in [zero, crumbs] {
+        body["redeem_points"] = json!(true);
+        let (status, out) = call(&app, &t, "POST", "/v1/shipments", Some(&body)).await;
+        assert_eq!(status, 422, "{out}");
+    }
+    assert_eq!(stored(&pool, tenant_of(&jwt, &t)).await, 0);
+    assert_eq!(points.spends.load(Ordering::SeqCst), 0);
 }
