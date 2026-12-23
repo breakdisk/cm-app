@@ -419,6 +419,7 @@ pub fn admit(
     // shared create path verifies it exactly as it verifies any quote, so
     // payment, idempotency and the AWB work the one way they always do.
     Ok(QuoteTokenPayload {
+        piece_weights: None,
         v: quote_token::TOKEN_VERSION,
         route: Some(quote_token::route_fingerprint(&payload.origin, &payload.destination)),
         tenant_id,

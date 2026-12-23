@@ -82,6 +82,10 @@ pub struct QuoteTokenPayload {
     /// code only, and `discount_lines()` reads them as one code line.
     #[serde(default)]
     pub discounts: Option<Vec<TokenDiscount>>,
+    /// `declared_pieces` of a parcel tariff quote: the booking must be for
+    /// these pieces. `None` on moves and on tokens signed before this field.
+    #[serde(default)]
+    pub piece_weights: Option<Vec<u32>>,
 }
 
 impl QuoteTokenPayload {
@@ -110,6 +114,19 @@ impl QuoteTokenPayload {
             _ => Vec::new(),
         }
     }
+}
+
+/// The weight of every piece a request declares, sorted, so quote and booking
+/// compare however each says it: listed pieces, or a count (default 1) sharing
+/// the total.
+pub fn declared_pieces(listed: impl Iterator<Item = u32>, count: Option<u16>, weight_grams: u32) -> Vec<u32> {
+    let mut weights: Vec<u32> = listed.collect();
+    if weights.is_empty() {
+        let n = count.unwrap_or(1).clamp(1, 999);
+        weights = vec![weight_grams / u32::from(n); usize::from(n)];
+    }
+    weights.sort_unstable();
+    weights
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -256,6 +273,7 @@ mod tests {
             promo_code: None,
             account_id: None,
             discounts: None,
+            piece_weights: None,
         }
     }
 

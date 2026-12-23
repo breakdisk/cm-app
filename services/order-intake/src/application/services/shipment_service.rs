@@ -812,6 +812,18 @@ impl ShipmentService {
                         "Quote token does not match this booking's service type or weight".into(),
                     ));
                 }
+                if let Some(quoted) = &payload.piece_weights {
+                    let booked = crate::domain::value_objects::quote_token::declared_pieces(
+                        cmd.pieces.iter().flatten().map(|p| p.weight_grams),
+                        cmd.piece_count,
+                        cmd.weight_grams,
+                    );
+                    if *quoted != booked {
+                        return Err(AppError::Validation(
+                            "This quote was priced for different pieces — get a new quote".into(),
+                        ));
+                    }
+                }
                 payload.check_route(&cmd.origin, &cmd.destination)
                     .map_err(|e| AppError::Validation(e.to_string()))?;
                 let lines = payload.discount_lines();

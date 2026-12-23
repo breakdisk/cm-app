@@ -2311,6 +2311,7 @@ mod payment_aware_create {
     /// cross-checks against the booking request.
     fn sign_quote_token(tenant_id: uuid::Uuid, service_type: &str, weight_grams: u32, amount_cents: i64) -> String {
         let payload = QuoteTokenPayload {
+            piece_weights: None,
             v: quote_token::TOKEN_VERSION,
             route: None,
             tenant_id,
@@ -2678,6 +2679,7 @@ mod payment_aware_create {
         let origin: AddressInput = serde_json::from_value(body["origin"].clone()).expect("origin");
         let dest: AddressInput = serde_json::from_value(body["destination"].clone()).expect("destination");
         let payload = QuoteTokenPayload {
+            piece_weights: None,
             v: version,
             route: Some(quote_token::route_fingerprint(&origin, &dest)),
             pricing_mode: Some("rate_card".to_string()),
@@ -2767,6 +2769,7 @@ mod payment_aware_create {
             &repo,
             |t, _| {
                 let payload = QuoteTokenPayload {
+                    piece_weights: None,
                     route: None,
                     pricing_mode: Some("rate_card".to_string()),
                     ..serde_json::from_str::<QuoteTokenPayload>(&sign_then_open(t)).expect("base")
@@ -3675,6 +3678,7 @@ mod promo_booking {
     /// A quote discounted by MOVE20, priced for `account`.
     fn promo_token(tenant_id: uuid::Uuid, account: uuid::Uuid) -> String {
         let payload = QuoteTokenPayload {
+            piece_weights: None,
             v: quote_token::TOKEN_VERSION,
             route: None,
             tenant_id,
@@ -3697,6 +3701,7 @@ mod promo_booking {
     /// A quote discounted by the Gold tier and 300 of account credit — no code.
     fn stacked_token(tenant_id: uuid::Uuid, account: uuid::Uuid) -> String {
         let payload = QuoteTokenPayload {
+            piece_weights: None,
             v: quote_token::TOKEN_VERSION,
             route: None,
             tenant_id,
@@ -4744,6 +4749,7 @@ mod box_price {
         let origin = serde_json::from_value(body["origin"].clone()).expect("origin");
         let dest = serde_json::from_value(body["destination"].clone()).expect("destination");
         body["quote_token"] = json!(quote_token::sign(TEST_QUOTE_TOKEN_SECRET.as_bytes(), &QuoteTokenPayload {
+            piece_weights: None,
             v: quote_token::TOKEN_VERSION,
             route: Some(quote_token::route_fingerprint(&origin, &dest)),
             tenant_id: tenant, service_type: "standard".into(), weight_grams: 1_500, amount_cents: 99_000,
@@ -4786,6 +4792,7 @@ mod box_price {
 
     fn quote(tenant: uuid::Uuid, service: &str, grams: u32, cents: i64, currency: &str) -> String {
         quote_token::sign(TEST_QUOTE_TOKEN_SECRET.as_bytes(), &QuoteTokenPayload {
+            piece_weights: None,
             v: quote_token::TOKEN_VERSION, route: None, tenant_id: tenant,
             service_type: service.into(), weight_grams: grams, amount_cents: cents,
             currency: currency.into(), expires_at: chrono::Utc::now() + chrono::Duration::minutes(15),

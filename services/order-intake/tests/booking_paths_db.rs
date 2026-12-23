@@ -373,3 +373,79 @@ async fn pieces_that_would_weigh_nothing_are_refused_before_anything_is_spent() 
     assert_eq!(stored(&pool, tenant_of(&jwt, &t)).await, 0);
     assert_eq!(points.spends.load(Ordering::SeqCst), 0);
 }
+
+/// A customer of an AED tenant, who can ask for a parcel quote.
+fn aed_token(jwt: &JwtService) -> String {
+    let permissions = default_permissions_for_role("customer").iter().map(|p| p.to_string()).collect();
+    let claims = Claims::new(
+        Uuid::new_v4(), Uuid::new_v4(), "test-tenant".into(), "starter".into(),
+        "aed@test.local".into(), vec!["customer".into()], permissions, 3600,
+    )
+    .with_currency(Some("AED".into()));
+    jwt.issue_access_token(claims).expect("token")
+}
+
+fn parcel(weight_grams: u32) -> Value {
+    json!({
+        "customer_name": "Juan", "customer_phone": "+639171234567",
+        "origin": address("AE"), "destination": address("AE"),
+        "service_type": "standard", "weight_grams": weight_grams,
+        "declared_value_cents": 240_000,
+    })
+}
+
+/// Quote, then book `booking` with that quote.
+async fn quoted(app: &Router, t: &str, quote: &Value, booking: &Value) -> (u16, Value) {
+    let (status, q) = call(app, t, "POST", "/v1/shipments/quote", Some(quote)).await;
+    assert_eq!(status, 200, "{q}");
+    let mut booking = booking.clone();
+    booking["quote_token"] = q["quote_token"].clone();
+    call(app, t, "POST", "/v1/shipments", Some(&booking)).await
+}
+
+#[tokio::test]
+async fn a_parcel_quote_books_only_the_pieces_it_priced() {
+    let Some(pool) = pool().await else { return };
+    let (app, jwt) = app(&pool).await;
+    let t = aed_token(&jwt);
+    let one_box = json!({ "service_type": "express", "weight_grams": 80_000, "pieces": [{ "weight_grams": 80_000 }] });
+    let two = |a: u32, b: u32| {
+        json!({ "service_type": "express", "weight_grams": 80_000,
+                "pieces": [{ "weight_grams": a }, { "weight_grams": b }] })
+    };
+    let one_parcel = json!({ "service_type": "standard", "weight_grams": 1_500 });
+    let mut ten = parcel(1_500);
+    ten["piece_count"] = json!(10);
+    for (quote, booking) in [
+        // Another number of boxes, and other boxes of the same total.
+        (&one_box, air_box("AE", "PH")),
+        (&two(10_000, 70_000), air_box("AE", "PH")),
+        (&one_parcel, ten),
+    ] {
+        let (status, out) = quoted(&app, &t, quote, &booking).await;
+        assert_eq!(status, 422, "{out}");
+        assert!(out["error"]["message"].as_str().is_some_and(|m| m.contains("get a new quote")), "{out}");
+    }
+    assert_eq!(stored(&pool, tenant_of(&jwt, &t)).await, 0);
+
+    // Honest bookings, however each side says it.
+    let mut uneven = air_box("AE", "PH");
+    uneven["pieces"] = json!([{ "weight_grams": 70_000 }, { "weight_grams": 10_000 }]);
+    let mut counted = parcel(1_500);
+    counted["piece_count"] = json!(1);
+    // A count alone is quoted as a parcel, so within 70 kg.
+    let by_count = json!({ "service_type": "express", "weight_grams": 60_000, "piece_count": 2 });
+    let mut lighter = air_box("AE", "PH");
+    lighter["weight_grams"] = json!(60_000);
+    lighter["pieces"] = json!([{ "weight_grams": 30_000 }, { "weight_grams": 30_000 }]);
+    for (quote, booking) in [
+        (&two(40_000, 40_000), air_box("AE", "PH")),
+        (&two(10_000, 70_000), uneven),
+        (&by_count, lighter),
+        (&one_parcel, parcel(1_500)),
+        (&one_parcel, counted),
+    ] {
+        let (status, out) = quoted(&app, &t, quote, &booking).await;
+        assert_eq!(status, 201, "{quote}: {out}");
+    }
+}

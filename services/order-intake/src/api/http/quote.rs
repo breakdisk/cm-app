@@ -444,7 +444,12 @@ pub async fn get_quote(
         (Some(o), Some(d)) if is_move => Some(quote_token::route_fingerprint(o, d)),
         _ => None,
     };
+    let piece_weights = (mode == "parcel_tariff").then(|| {
+        let listed = req.pieces.iter().flatten().map(|p| p.weight_grams);
+        quote_token::declared_pieces(listed, req.piece_count, req.weight_grams)
+    });
     let payload = QuoteTokenPayload {
+        piece_weights,
         v: quote_token::TOKEN_VERSION,
         route,
         tenant_id: claims.tenant_id,
