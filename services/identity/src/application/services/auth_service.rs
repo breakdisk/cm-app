@@ -1,5 +1,6 @@
 use std::sync::Arc;
 use std::fmt::Write;
+use std::time::Duration;
 use logisticos_auth::{jwt::JwtService, password::verify_password, claims::Claims, rbac::default_permissions_for_role};
 use logisticos_errors::{AppError, AppResult};
 use logisticos_events::{envelope::Event, topics, producer::KafkaProducer, payloads::OtpRequested};
@@ -31,6 +32,9 @@ const SYNTHESIZED_EMAIL_DOMAINS: &[&str] =
 fn is_synthesized_login_email(email: &str) -> bool {
     SYNTHESIZED_EMAIL_DOMAINS.iter().any(|d| email.ends_with(d))
 }
+
+/// How long refresh and logout wait for Redis. A refresh asks twice.
+const SESSION_STORE_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Password attempts per address before it must wait out the window.
 const MAX_LOGIN_ATTEMPTS: u32 = 5;
@@ -253,6 +257,8 @@ impl AuthService {
         let data = self.jwt.validate_refresh_token(&cmd.refresh_token)
             .map_err(|e| AppError::Unauthorized(e.to_string()))?;
 
+        self.refuse_ended_session(data.claims.session_id()).await?;
+
         let tenant_id = logisticos_types::TenantId::from_uuid(data.claims.tenant_id);
         let user_id   = logisticos_types::UserId::from_uuid(
             data.claims.sub.parse().map_err(|_| AppError::Unauthorized("Malformed token".into()))?
@@ -298,7 +304,12 @@ impl AuthService {
             .with_phone(user.phone_number.clone())
             .with_currency(tenant.currency.clone())
         .with_partner(pid);
-        let refresh_claims = logisticos_auth::claims::RefreshClaims::new(user.id.inner(), tenant.id.inner(), self.jwt.refresh_expiry_seconds());
+        let mut refresh_claims = logisticos_auth::claims::RefreshClaims::continuing(&data.claims, self.jwt.refresh_expiry_seconds());
+
+        // Asked again so a sign-out that landed while we worked wins.
+        if !self.refuse_ended_session(data.claims.session_id()).await? {
+            refresh_claims.exp = data.claims.exp;
+        }
 
         Ok(LoginResult {
             access_token:  self.jwt.issue_access_token(claims).map_err(|e| AppError::Internal(anyhow::anyhow!(e.to_string())))?,
@@ -306,6 +317,41 @@ impl AuthService {
             expires_in: self.jwt.access_expiry_seconds(),
             token_type: "Bearer".into(),
         })
+    }
+
+    /// Refuse a refresh whose sign-in was ended. If Redis cannot answer, the
+    /// refresh goes ahead: an outage must not sign out drivers in the field.
+    /// `false` means nothing was checked; the caller then keeps the old expiry,
+    /// so an ended sign-in cannot outlive the record that it ended.
+    async fn refuse_ended_session(&self, sid: &str) -> AppResult<bool> {
+        match tokio::time::timeout(SESSION_STORE_TIMEOUT, self.redis_cache.is_session_revoked(sid)).await {
+            Ok(Ok(true)) => return Err(AppError::Unauthorized("Session ended".into())),
+            Ok(Ok(false)) => return Ok(true),
+            Ok(Err(e)) => tracing::warn!(err = %e, "could not check for a sign-out; allowing the refresh"),
+            Err(_) => tracing::warn!("timed out checking for a sign-out; allowing the refresh"),
+        }
+        Ok(false)
+    }
+
+    /// End the sign-in a refresh token belongs to; other sign-ins of the user
+    /// carry on. A token that is no good has nothing to end and is not an
+    /// error. Failing to record it is, so the caller knows it did not happen.
+    pub async fn logout(&self, cmd: RefreshTokenCommand) -> AppResult<()> {
+        let Ok(data) = self.jwt.validate_refresh_token(&cmd.refresh_token) else {
+            return Ok(());
+        };
+        // Not this token's remaining life: a later one of the sign-in lives longer.
+        let ttl = self.jwt.refresh_expiry_seconds().unsigned_abs() + JwtService::CLOCK_SKEW_LEEWAY_SECS;
+        let unrecorded = || AppError::ServiceUnavailable("Sign-out was not recorded; try again".into());
+        tokio::time::timeout(SESSION_STORE_TIMEOUT, self.redis_cache.revoke_session(data.claims.session_id(), ttl))
+            .await
+            .map_err(|_| unrecorded())?
+            .map_err(|e| {
+                tracing::warn!(err = %e, "could not record a sign-out");
+                unrecorded()
+            })?;
+        tracing::info!(user_id = %data.claims.sub, tenant_id = %data.claims.tenant_id, "User signed out");
+        Ok(())
     }
 
     pub async fn forgot_password(&self, cmd: crate::application::commands::ForgotPasswordCommand) -> AppResult<()> {

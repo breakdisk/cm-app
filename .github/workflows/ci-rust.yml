@@ -396,6 +396,9 @@ jobs:
       # The test matrix is services only, so nothing under libs/ is tested by it.
       # This crate decides whether a failed event is lost. Its broker is
       # in-process (rdkafka's MockCluster), so no service container is needed.
+      - name: Test the shared sign-in tokens
+        run: cargo test --package logisticos-auth
+
       - name: Test the shared Kafka consumer
         run: cargo test --package logisticos-events
 

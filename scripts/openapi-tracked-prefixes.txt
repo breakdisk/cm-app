@@ -11,3 +11,4 @@
 identity|/v1/partner-memberships
 identity|/v1/internal/partner-memberships
 carrier|/v1/carriers/:id/members
+identity|/v1/auth/logout
