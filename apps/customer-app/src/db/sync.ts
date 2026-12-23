@@ -1,5 +1,7 @@
 import { getDatabase } from './sqlite';
 import * as shipmentsService from '../services/api/shipments';
+import { changedPrice } from '../services/api/price';
+import { makeIdempotencyKey } from '../utils/idempotency';
 import {
   keepPassport, uploadKeptPassport, deletePassportCopy, deleteAllPassportCopies,
 } from '../services/passport';
@@ -19,6 +21,14 @@ export function syncShipments(): Promise<void> {
 }
 
 let running: Promise<void> | null = null;
+
+const listeners = new Set<() => void>();
+
+/** Told when a queued booking starts waiting for the customer. */
+export function onQueueChanged(listener: () => void): () => void {
+  listeners.add(listener);
+  return () => { listeners.delete(listener); };
+}
 
 async function runSync(): Promise<void> {
   // Everything below is one customer's. After a sign-out the stored token may
@@ -48,6 +58,8 @@ async function runSync(): Promise<void> {
       // Saved by an older app version, which kept only a summary. A request
       // rebuilt from it would be a different shipment: see getShipmentsToRebook.
       if (!shipment.requestJson) continue;
+      // Refused for its price: not sent again until the customer confirms.
+      if (shipment.status === 'price_changed') continue;
       checkSession();
       try {
         // The passport goes first: a box is not booked without it.
@@ -68,7 +80,12 @@ async function runSync(): Promise<void> {
         checkSession();
         // Unchanged, idempotency key included, so a replay whose answer was
         // lost returns the first booking instead of making a second.
-        const result = await shipmentsService.createShipment(JSON.parse(shipment.requestJson));
+        const request = JSON.parse(shipment.requestJson);
+        // Queued by the previous version: `fee` is what the customer was shown.
+        if (request.expected_fee_cents === undefined && !request.quote_token && shipment.fee > 0) {
+          request.expected_fee_cents = Math.round(shipment.fee * 100);
+        }
+        const result = await shipmentsService.createShipment(request);
 
         // Mark as synced with server-generated AWB. OR REPLACE: after a lost
         // answer the download below may already hold a row with this AWB.
@@ -79,6 +96,15 @@ async function runSync(): Promise<void> {
 
         console.log(`Synced pending shipment: ${shipment.id}`);
       } catch (error) {
+        const price = changedPrice(error);
+        if (price) {
+          await db.runAsync(
+            `UPDATE shipments SET status = 'price_changed', fee = ?, currency = ? WHERE id = ?`,
+            [price.amount_cents / 100, price.currency, shipment.id]
+          );
+          listeners.forEach(listener => listener());
+          continue;
+        }
         console.error(`Failed to sync pending shipment ${shipment.awb}:`, error);
       }
     }
@@ -229,6 +255,44 @@ export async function removeShipmentToRebook(id: string, customerId: string): Pr
   const db = await getDatabase();
   await db.runAsync(
     `DELETE FROM shipments WHERE id = ? AND customerId = ? AND requestJson IS NULL`,
+    [id, customerId]
+  );
+}
+
+/** Queued bookings the server refused because the price is now higher. */
+export async function getShipmentsAwaitingPrice(customerId: string): Promise<any[]> {
+  const db = await getDatabase();
+  return db.getAllAsync(
+    `SELECT * FROM shipments WHERE customerId = ? AND isPending = 1 AND status = 'price_changed'`,
+    [customerId]
+  );
+}
+
+/** The customer accepts the new price: send it, as a new attempt. */
+export async function confirmQueuedPrice(id: string, customerId: string): Promise<void> {
+  // A run already going has read the row as still refused.
+  await running?.catch(() => {});
+  const db = await getDatabase();
+  const row = await db.getFirstAsync<any>(
+    `SELECT * FROM shipments WHERE id = ? AND customerId = ?`, [id, customerId]
+  );
+  if (row?.status !== 'price_changed') return;
+  const request = {
+    ...JSON.parse(row.requestJson),
+    expected_fee_cents: Math.round(row.fee * 100),
+    idempotency_key: makeIdempotencyKey(),
+  };
+  await db.runAsync(
+    `UPDATE shipments SET requestJson = ?, status = 'pending' WHERE id = ?`,
+    [JSON.stringify(request), id]
+  );
+  await syncShipments();
+}
+
+export async function removeQueuedPrice(id: string, customerId: string): Promise<void> {
+  const db = await getDatabase();
+  await db.runAsync(
+    `DELETE FROM shipments WHERE id = ? AND customerId = ? AND status = 'price_changed'`,
     [id, customerId]
   );
 }
