@@ -16,19 +16,17 @@ pub async fn handle(args: &Value, ctx: &McpContext, state: &Arc<AppState>) -> Re
         .parse()
         .map_err(|_| "campaign_id must be a valid UUID".to_string())?;
 
+    let tenant_id = logisticos_types::TenantId::from_uuid(ctx.tenant_id);
+
     // CDP resolution for MCP path: if campaign has CDP criteria and no recipients,
     // resolve via the CDP client before activating (mirrors the HTTP handler flow).
     if let Some(ref cdp) = state.cdp_client {
+        // Checked here too: resolving would write this tenant's customers
+        // into another tenant's campaign.
         let campaign = state.campaign_svc
-            .get(id)
+            .get_owned(&tenant_id, id)
             .await
             .map_err(|e| format!("Failed to fetch campaign: {e}"))?;
-
-        // Enforce tenant isolation: a token from tenant A must not trigger CDP
-        // resolution on tenant B's campaign even if it knows the UUID.
-        if campaign.tenant_id != logisticos_types::TenantId::from_uuid(ctx.tenant_id) {
-            return Err("Campaign not found".to_string());
-        }
 
         if campaign.targeting.recipients.is_empty()
             && (campaign.targeting.min_clv_score.is_some()
@@ -47,7 +45,7 @@ pub async fn handle(args: &Value, ctx: &McpContext, state: &Arc<AppState>) -> Re
     }
 
     let campaign = state.campaign_svc
-        .activate(id, None)
+        .activate(&tenant_id, id, None)
         .await
         .map_err(|e| format!("Failed to activate campaign: {e}"))?;
 

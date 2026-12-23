@@ -209,6 +209,7 @@ pub fn build_context(tenant_id: Uuid, topic: &str, payload: &Value) -> RuleConte
         current_day: chrono::Local::now().format("%A").to_string(),
         metadata: payload.clone(),
         customer_segment_ids: Vec::new(),
+        occurrence: None,
     }
 }
 
@@ -407,7 +408,8 @@ pub struct FiredRule {
 /// facts, match rules for the tenant, check conditions, execute actions.
 ///
 /// `data` is the envelope's `data`; `event_id` is the envelope's `id` (needed to
-/// make attempt counting idempotent under redelivery).
+/// make attempt counting idempotent under redelivery). `occurrence` identifies
+/// this event to the actions, and is the same when it is delivered again.
 #[allow(clippy::too_many_arguments)]
 pub async fn process_event(
     rules: &RuleRepository,
@@ -417,6 +419,7 @@ pub async fn process_event(
     tenant_id: Uuid,
     topic: &str,
     event_id: Option<Uuid>,
+    occurrence: Uuid,
     data: Value,
 ) -> Vec<FiredRule> {
     let mut data = data;
@@ -447,6 +450,7 @@ pub async fn process_event(
 
     let matching = rules.rules_for_topic(tenant_id, topic, &data).await;
     let mut ctx = build_context(tenant_id, topic, &data);
+    ctx.occurrence = Some(occurrence);
     enrich_segments(&mut ctx, &matching, seg_checker).await;
 
     let mut fired = Vec::new();
