@@ -30,6 +30,9 @@ pub trait PickupCheck: Send + Sync {
 #[derive(Debug, Default, Clone, PartialEq, Deserialize)]
 pub struct Outstanding {
     pub pickup_refs: Vec<Uuid>,
+    /// Pickups that will not be supplied. Empty from a product that does not say.
+    #[serde(default)]
+    pub refused_refs: Vec<Uuid>,
     /// Cash still due at the door. `None` from a product that does not say.
     #[serde(default)]
     pub cash_due_cents: Option<i64>,
@@ -171,6 +174,7 @@ mod tests {
         assert_eq!(answer.pickup_refs, vec![pickup]);
         // An older product sends no cash figure.
         assert_eq!(answer.cash_due_cents, None);
+        assert!(answer.refused_refs.is_empty());
         // A refusal is an error, never "nothing outstanding".
         assert!(check.outstanding(Uuid::new_v4(), OMNIDELIV, job).await.is_err());
     }

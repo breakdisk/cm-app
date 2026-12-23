@@ -677,11 +677,14 @@ mod sweep_tests {
     const TEST_TIMEOUT_MINS: i64 = 30;
 
     #[derive(Default)]
-    struct Orders(Mutex<Vec<Order>>, bool, Mutex<Vec<(Uuid, Uuid)>>);
+    struct Orders(Mutex<Vec<Order>>, bool, Mutex<Vec<(Uuid, Uuid)>>, Mutex<Option<OrderStatus>>);
     impl Orders {
-        fn seeded(orders: Vec<Order>) -> Self { Self(Mutex::new(orders), false, Mutex::default()) }
+        fn seeded(orders: Vec<Order>) -> Self { Self(Mutex::new(orders), false, Mutex::default(), Mutex::default()) }
         /// A double whose `mark_escalated` always errors.
-        fn with_failing_stamp(orders: Vec<Order>) -> Self { Self(Mutex::new(orders), true, Mutex::default()) }
+        fn with_failing_stamp(orders: Vec<Order>) -> Self { Self(Mutex::new(orders), true, Mutex::default(), Mutex::default()) }
+        fn set_status(&self, id: Uuid, status: OrderStatus) {
+            self.0.lock().unwrap().iter_mut().filter(|o| o.id == id).for_each(|o| o.status = status);
+        }
         fn get(&self, id: Uuid) -> Order {
             self.0.lock().unwrap().iter().find(|o| o.id == id).cloned().unwrap()
         }
@@ -698,7 +701,12 @@ mod sweep_tests {
             Ok(())
         }
         async fn find_by_id(&self, tenant: Uuid, id: Uuid) -> anyhow::Result<Option<Order>> {
-            Ok(self.0.lock().unwrap().iter().find(|o| o.id == id && o.tenant_id == tenant).cloned())
+            let mut found = self.0.lock().unwrap().iter().find(|o| o.id == id && o.tenant_id == tenant).cloned();
+            // A status that moved after the sweep's list was read.
+            if let (Some(o), Some(moved)) = (found.as_mut(), *self.3.lock().unwrap()) {
+                o.status = moved;
+            }
+            Ok(found)
         }
         async fn find_awaiting_courier(&self) -> anyhow::Result<Vec<Order>> {
             // Like the real query: no legs.
@@ -751,6 +759,8 @@ mod sweep_tests {
         calls: Mutex<Vec<(Uuid, f64, f64, f64)>>,
         cod:   Mutex<Vec<i64>>,
         fail:  bool,
+        /// The order moves to this while the offer is being made.
+        during_offer: Mutex<Option<(Arc<Orders>, OrderStatus)>>,
         withdrawn: Mutex<Vec<Uuid>>,
         withdraw_fails: std::sync::atomic::AtomicBool,
         /// The pickups each re-offer named.
@@ -768,6 +778,9 @@ mod sweep_tests {
             self.calls.lock().unwrap().push((order_id, lat, lng, radius_km));
             self.cod.lock().unwrap().push(cod);
             self.cards.lock().unwrap().push(card);
+            if let Some((orders, status)) = self.during_offer.lock().unwrap().as_ref() {
+                orders.set_status(order_id, *status);
+            }
             if self.fail { anyhow::bail!("field-ops unreachable") }
             Ok(vec![Uuid::new_v4()])
         }
@@ -826,6 +839,10 @@ mod sweep_tests {
         async fn vendor_payout_accrued(&self, _: Uuid, _: Uuid, _: &str, _: i64) -> anyhow::Result<()> { Ok(()) }
     }
 
+    fn a_leg(tenant: Uuid) -> crate::domain::entities::VendorLeg {
+        crate::domain::entities::VendorLeg::settle(tenant, Uuid::new_v4(), 1_000, 1_500)
+    }
+
     /// Old enough to be retried, not old enough to escalate.
     fn stuck_order(with_point: bool) -> Order {
         let mut o = Order::place(
@@ -833,6 +850,7 @@ mod sweep_tests {
             vec![], 4_900, 0, 3_500, 14.5995, 120.9842,
         );
         o.status = OrderStatus::AwaitingCourier;
+        o.legs = vec![a_leg(o.tenant_id)];
         o.placed_at = Utc::now() - Duration::minutes(GRACE_MINUTES + 1);
         if !with_point {
             o.delivery_lat = None;
@@ -852,6 +870,7 @@ mod sweep_tests {
         o = o.with_payment(PaymentMethod::Online, prepaid);
         let intent_id = Uuid::new_v4();
         o.payment_authorized(intent_id).unwrap();
+        o.legs = vec![a_leg(o.tenant_id)];
         o.payment_authorized_at = Some(Utc::now() - Duration::minutes(mins_since_authorized));
         o.status = OrderStatus::AwaitingCourier;
         (o, intent_id)
@@ -910,6 +929,58 @@ mod sweep_tests {
         let (dispatch, _, _) = sweep_with(o, false).await;
 
         assert_eq!(*dispatch.cod.lock().unwrap(), vec![5_900]);
+    }
+
+    #[tokio::test]
+    async fn an_order_that_moved_after_the_list_was_read_is_not_re_offered() {
+        for moved in [OrderStatus::Cancelled, OrderStatus::Collecting] {
+            let orders = Arc::new(Orders::seeded(vec![stuck_order(true)]));
+            *orders.3.lock().unwrap() = Some(moved);
+            let dispatch = Arc::new(Dispatch::default());
+            let svc = RecoveryService::new(
+                orders, Arc::new(Telemetry::default()), dispatch.clone(),
+                Arc::new(Payments::default()), TEST_TIMEOUT_MINS,
+            );
+            svc.sweep().await.unwrap();
+            assert!(dispatch.calls.lock().unwrap().is_empty(), "{moved:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn nothing_left_to_collect_is_never_offered_by_anyone() {
+        use crate::domain::entities::LegStatus;
+        for status in [LegStatus::Rejected, LegStatus::PickedUp] {
+            let mut o = stuck_order(true);
+            o.legs[0].status = status;
+            let dispatch = Dispatch::default();
+            let ids = offer_to_couriers(&dispatch, &o, 14.6, 121.0, 12.0).await.unwrap();
+            assert!(ids.is_empty() && dispatch.calls.lock().unwrap().is_empty(), "{status:?}");
+
+            let (id, tenant) = (o.id, o.tenant_id);
+            let out = reoffer(&Orders::seeded(vec![o]), &Telemetry::default(), &dispatch, tenant, id, None).await;
+            assert!(matches!(out, Err(ReofferError::NotAwaitingCourier)), "{status:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn offers_made_for_an_order_that_ended_meanwhile_are_withdrawn() {
+        for (status, withdrawn) in [(OrderStatus::Cancelled, 1), (OrderStatus::Collecting, 0)] {
+            let o = stuck_order(true);
+            let (id, tenant) = (o.id, o.tenant_id);
+            let orders = Arc::new(Orders::seeded(vec![o]));
+            let dispatch = Arc::new(Dispatch::default());
+            *dispatch.during_offer.lock().unwrap() = Some((orders.clone(), status));
+            let svc = RecoveryService::new(
+                orders.clone(), Arc::new(Telemetry::default()), dispatch.clone(),
+                Arc::new(Payments::default()), TEST_TIMEOUT_MINS,
+            );
+            svc.sweep().await.unwrap();
+            assert_eq!(dispatch.withdrawn.lock().unwrap().len(), withdrawn, "sweep, {status:?}");
+
+            orders.set_status(id, OrderStatus::AwaitingCourier);
+            reoffer(&orders, &Telemetry::default(), &dispatch, tenant, id, None).await.unwrap();
+            assert_eq!(dispatch.withdrawn.lock().unwrap().len(), withdrawn * 2, "ops, {status:?}");
+        }
     }
 
     /// Online orders leave the sweep before its Retry arm, so the prepaid

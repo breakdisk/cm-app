@@ -10,13 +10,24 @@
 //! Requires a running Postgres: skipped locally when DATABASE_URL is unset,
 //! fatal in CI where a missing database means the harness broke.
 
+use std::sync::Arc;
+
 use uuid::Uuid;
 
+use logisticos_omnideliv::application::services::{AuthorizedIntent, OrderPayments};
 use logisticos_omnideliv::domain::entities::{
     Basket, LegStatus, Order, OrderStatus, PaymentMethod, PaymentStatus, Vendor, VendorLeg,
     Vertical,
 };
-use logisticos_omnideliv::domain::repositories::{BasketRepository, OrderRepository, VendorRepository};
+use logisticos_omnideliv::domain::repositories::{
+    BasketRepository, LegTransition, OrderRepository, VendorLegRepository, VendorRepository,
+};
+use logisticos_omnideliv::infrastructure::db::{
+    PgTelemetryRepository, PgVendorLedgerRepository, PgVendorLegRepository,
+};
+use logisticos_omnideliv::infrastructure::messaging::{
+    CourierEvent, CourierMilestoneHandler, NoopOrderEvents,
+};
 use logisticos_omnideliv::infrastructure::db::{PgBasketRepository, PgOrderRepository, PgVendorRepository};
 
 /// Large enough that rows other tests leave behind cannot push ours out.
@@ -336,4 +347,141 @@ async fn a_claimed_cash_order_cancels_and_drops_its_open_report() {
     let loaded = f.load(o.id).await;
     assert_eq!(loaded.status, OrderStatus::Cancelled);
     assert!(loaded.exception_open_at.is_none());
+}
+
+// ── Collected against refused, on two connections ───────────────────────────
+
+struct NoPayments;
+#[async_trait::async_trait]
+impl OrderPayments for NoPayments {
+    async fn authorize(&self, _: Uuid, _: Uuid, _: i64, _: &str, _: &str)
+        -> anyhow::Result<AuthorizedIntent> { unreachable!("cash order") }
+    async fn capture(&self, _: Uuid, _: Option<i64>) -> anyhow::Result<()> { unreachable!("cash order") }
+    async fn void(&self, _: Uuid) -> anyhow::Result<()> { unreachable!("cash order") }
+    async fn refund(&self, _: Uuid, _: Option<i64>, _: &str) -> anyhow::Result<()> {
+        unreachable!("cash order")
+    }
+}
+
+impl Fixture {
+    /// A claimed cash order with two stores yet to answer.
+    async fn claimed(&self) -> Order {
+        let mut o = self.order(&[Pending, Pending], PaymentMethod::Cod, false).await;
+        o.status = OrderStatus::Collecting;
+        self.repo.save(&o).await.expect("claim");
+        o
+    }
+
+    async fn collect(&self, o: &Order) -> anyhow::Result<()> {
+        CourierMilestoneHandler::new(
+            Arc::new(PgOrderRepository::new(self.pool.clone())),
+            Arc::new(PgVendorLedgerRepository::new(self.pool.clone())),
+            Arc::new(PgTelemetryRepository::new(self.pool.clone())),
+            Arc::new(NoopOrderEvents),
+            Arc::new(NoPayments),
+        )
+        .handle(CourierEvent::Collected {
+            tenant_id: self.tenant, product: "omnideliv".into(), external_ref: o.id,
+            courier_id: Uuid::new_v4(), vendor_id: o.legs[0].vendor_id, device_timestamp: None,
+        })
+        .await
+    }
+
+    async fn credits(&self, leg_id: Uuid) -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM omnideliv.vendor_ledger_entries WHERE leg_id = $1")
+            .bind(leg_id).fetch_one(&self.pool).await.expect("count")
+    }
+
+    async fn refuse(&self, o: &Order) -> LegTransition {
+        PgVendorLegRepository::new(self.pool.clone())
+            .transition(self.tenant, self.vendor, o.legs[0].id, Rejected, None, Some("sold out"))
+            .await
+            .expect("transition")
+    }
+
+    /// Writes a leg status on another connection and leaves it uncommitted.
+    async fn holding(&self, leg_id: Uuid, status: &str) -> sqlx::Transaction<'static, sqlx::Postgres> {
+        let mut tx = self.pool.begin().await.expect("begin");
+        sqlx::query("UPDATE omnideliv.order_vendor_legs SET status = $2 WHERE id = $1")
+            .bind(leg_id).bind(status).execute(&mut *tx).await.expect("update");
+        tx
+    }
+
+    async fn leg_status(&self, o: &Order) -> LegStatus {
+        self.load(o.id).await.legs.iter().find(|l| l.id == o.legs[0].id).expect("leg").status
+    }
+}
+
+fn pause() -> tokio::time::Sleep {
+    tokio::time::sleep(std::time::Duration::from_millis(500))
+}
+
+#[tokio::test]
+async fn a_refusal_in_flight_when_the_collection_lands_is_never_credited() {
+    let Some(url) = database_url() else { return };
+    let f = Arc::new(Fixture::new(&url).await);
+    let o = f.claimed().await;
+
+    let tx = f.holding(o.legs[0].id, "rejected").await;
+    let (g, order) = (f.clone(), o.clone());
+    let collection = tokio::spawn(async move { g.collect(&order).await });
+    pause().await;
+    tx.commit().await.expect("commit");
+    collection.await.expect("join").expect("handled");
+
+    assert_eq!(f.leg_status(&o).await, Rejected);
+    assert_eq!(f.credits(o.legs[0].id).await, 0, "a refused store is owed nothing");
+}
+
+#[tokio::test]
+async fn a_refusal_in_flight_behind_a_collection_is_refused() {
+    let Some(url) = database_url() else { return };
+    let f = Arc::new(Fixture::new(&url).await);
+    let o = f.claimed().await;
+
+    let tx = f.holding(o.legs[0].id, "picked_up").await;
+    let (g, order) = (f.clone(), o.clone());
+    let refusal = tokio::spawn(async move { g.refuse(&order).await });
+    pause().await;
+    tx.commit().await.expect("commit");
+
+    assert!(!matches!(refusal.await.expect("join"), LegTransition::Applied { .. }));
+    assert_eq!(f.leg_status(&o).await, LegStatus::PickedUp);
+}
+
+#[tokio::test]
+async fn a_collected_leg_stays_collected_and_is_credited_once() {
+    let Some(url) = database_url() else { return };
+    let f = Fixture::new(&url).await;
+    let o = f.claimed().await;
+    let stale = f.load(o.id).await;
+
+    let (a, b) = tokio::join!(f.collect(&o), f.collect(&o));
+    a.expect("first");
+    b.expect("second");
+    let credited = f.credits(o.legs[0].id).await;
+    assert!(credited > 0);
+    f.collect(&o).await.expect("redelivery");
+    assert_eq!(f.credits(o.legs[0].id).await, credited);
+
+    // A writer that read the order before the collection.
+    f.repo.save(&stale).await.expect("stale save");
+    assert_eq!(f.leg_status(&o).await, LegStatus::PickedUp);
+    assert!(!matches!(f.refuse(&o).await, LegTransition::Applied { .. }));
+}
+
+/// The leg and its credit commit together, so a retry after a failed order save
+/// finds the leg collected and still has to move the order on.
+#[tokio::test]
+async fn a_redelivery_moves_on_an_order_left_behind_its_legs() {
+    let Some(url) = database_url() else { return };
+    let f = Fixture::new(&url).await;
+    let mut o = f.order(&[Pending], PaymentMethod::Cod, false).await;
+    o.status = OrderStatus::Collecting;
+    f.repo.save(&o).await.expect("claim");
+    f.holding(o.legs[0].id, "picked_up").await.commit().await.expect("commit");
+
+    f.collect(&o).await.expect("handled");
+
+    assert_eq!(f.load(o.id).await.status, OrderStatus::Delivering);
 }

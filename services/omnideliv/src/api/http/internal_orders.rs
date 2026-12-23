@@ -133,10 +133,13 @@ mod tests {
         orders.0.legs.push(VendorLeg::settle(TENANT, Uuid::new_v4(), 5_000, 1_500));
         orders.0.grand_total_cents += 5_000;
         orders.0.legs[1].status = crate::domain::entities::LegStatus::Rejected;
+        let refused = orders.0.legs[1].vendor_id;
         let claims = caller(TENANT, &[READ_PICKUPS]);
 
         let answer = outstanding_for(&orders, &claims, id).await.unwrap();
 
-        assert_eq!(serde_json::to_value(answer).unwrap()["cash_due_cents"], 14_900);
+        let answer = serde_json::to_value(answer).unwrap();
+        assert_eq!(answer["cash_due_cents"], 14_900);
+        assert_eq!(answer["refused_refs"], serde_json::json!([refused]));
     }
 }
