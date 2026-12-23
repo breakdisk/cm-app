@@ -311,10 +311,12 @@ impl AuthService {
             .with_phone(user.phone_number.clone())
             .with_currency(tenant.currency.clone())
         .with_partner(pid);
-        let refresh_claims = logisticos_auth::claims::RefreshClaims::continuing(&data.claims, self.jwt.refresh_expiry_seconds());
+        let mut refresh_claims = logisticos_auth::claims::RefreshClaims::continuing(&data.claims, self.jwt.refresh_expiry_seconds());
 
         // Asked again so a sign-out that landed while we worked wins.
-        self.refuse_ended_session(data.claims.session_id()).await?;
+        if !self.refuse_ended_session(data.claims.session_id()).await? {
+            refresh_claims.exp = data.claims.exp;
+        }
 
         // Read after the new token's `iat` is fixed. A reset takes its time only
         // once it holds the user's row, and this read waits for it: either the
@@ -335,14 +337,16 @@ impl AuthService {
 
     /// Refuse a refresh whose sign-in was ended. If Redis cannot answer, the
     /// refresh goes ahead: an outage must not sign out drivers in the field.
-    async fn refuse_ended_session(&self, sid: &str) -> AppResult<()> {
+    /// `false` means nothing was checked; the caller then keeps the old expiry,
+    /// so an ended sign-in cannot outlive the record that it ended.
+    async fn refuse_ended_session(&self, sid: &str) -> AppResult<bool> {
         match tokio::time::timeout(SESSION_STORE_TIMEOUT, self.redis_cache.is_session_revoked(sid)).await {
             Ok(Ok(true)) => return Err(AppError::Unauthorized("Session ended".into())),
-            Ok(Ok(false)) => {}
+            Ok(Ok(false)) => return Ok(true),
             Ok(Err(e)) => tracing::warn!(err = %e, "could not check for a sign-out; allowing the refresh"),
             Err(_) => tracing::warn!("timed out checking for a sign-out; allowing the refresh"),
         }
-        Ok(())
+        Ok(false)
     }
 
     /// End the sign-in a refresh token belongs to; other sign-ins of the user

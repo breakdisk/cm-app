@@ -1824,8 +1824,10 @@ mod sign_out {
             let token = w.old_token(&user);
 
             let started = Instant::now();
-            w.renew(&token).await;
+            let next = w.renew(&token).await;
             assert!(started.elapsed() < Duration::from_secs(5), "refresh hung on {redis}");
+            let exp = |t: &str| w.jwt.validate_refresh_token(t).expect("refresh token").claims.exp;
+            assert_eq!(exp(&next), exp(&token), "an unchecked refresh must not extend the sign-in");
 
             let started = Instant::now();
             assert_eq!(w.logout(&token).await, StatusCode::SERVICE_UNAVAILABLE, "{redis}");
