@@ -6,6 +6,9 @@
 //!   invitee's first one pays their referrer.
 //! - `shipment.cancelled`: the booking's code and credit go back.
 //!
+//! Loyalty points follow the same three: what was booked, its delivery, and a
+//! cancellation.
+//!
 //! All three are idempotent, so a redelivery changes nothing. A failed handler
 //! is retried in place with backoff, then logged and skipped.
 
@@ -24,6 +27,7 @@ use uuid::Uuid;
 use logisticos_events::topics;
 
 use crate::application::Promotions;
+use crate::infrastructure::points_db::{Booking, PgPoints};
 
 const MAX_ATTEMPTS: u32 = 6;
 
@@ -35,7 +39,7 @@ fn time_at(v: &Value, key: &str) -> Option<DateTime<Utc>> {
     v.get(key)?.as_str()?.parse().ok()
 }
 
-async fn handle(promotions: &Promotions, topic: &str, payload: &[u8]) -> anyhow::Result<()> {
+pub async fn handle(promotions: &Promotions, points: &PgPoints, topic: &str, payload: &[u8]) -> anyhow::Result<()> {
     let envelope: Value = serde_json::from_slice(payload)?;
     let data = envelope.get("data").unwrap_or(&envelope);
     let at = time_at(&envelope, "time").unwrap_or_else(Utc::now);
@@ -49,6 +53,17 @@ async fn handle(promotions: &Promotions, topic: &str, payload: &[u8]) -> anyhow:
                 return Ok(());
             };
             promotions.record_booked(tenant, account, shipment, at).await?;
+            points
+                .booked(&Booking {
+                    tenant_id: tenant,
+                    account_id: account,
+                    shipment_id: shipment,
+                    service_type: data.get("service_type").and_then(Value::as_str).map(str::to_owned),
+                    cod: data.get("cod_amount_cents").and_then(Value::as_i64).is_some_and(|c| c > 0),
+                    booked_by_customer: data.get("booked_by_customer").and_then(Value::as_bool),
+                    booked_at: at,
+                })
+                .await?;
         }
         topics::DELIVERY_COMPLETED => {
             let Some(shipment) = uuid_at(data, "shipment_id") else {
@@ -56,11 +71,13 @@ async fn handle(promotions: &Promotions, topic: &str, payload: &[u8]) -> anyhow:
             };
             let done_at = time_at(data, "completed_at").unwrap_or(at);
             promotions.record_completed(shipment, done_at, Utc::now()).await?;
+            points.delivered(shipment, done_at).await?;
         }
         topics::SHIPMENT_CANCELLED => {
             let Some(shipment) = uuid_at(data, "shipment_id") else {
                 return Ok(());
             };
+            points.cancelled(shipment, at).await?;
             promotions.release(shipment, Utc::now()).await?;
         }
         _ => {}
@@ -71,6 +88,7 @@ async fn handle(promotions: &Promotions, topic: &str, payload: &[u8]) -> anyhow:
 pub async fn start(
     brokers: &str,
     promotions: Arc<Promotions>,
+    points: Arc<PgPoints>,
     mut shutdown: watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
     let consumer: StreamConsumer = ClientConfig::new()
@@ -98,7 +116,7 @@ pub async fn start(
                         // does not bring it back until the next restart — the
                         // consumer's position has already moved past it.
                         let mut attempt = 0u32;
-                        while let Err(e) = handle(&promotions, msg.topic(), payload).await {
+                        while let Err(e) = handle(&promotions, &points, msg.topic(), payload).await {
                             attempt += 1;
                             if attempt >= MAX_ATTEMPTS {
                                 tracing::error!(topic = msg.topic(), offset = msg.offset(), err = %e,

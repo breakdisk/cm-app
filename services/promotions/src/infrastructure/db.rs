@@ -293,8 +293,20 @@ impl PromotionsStore for PgPromotionsStore {
         .execute(&mut *tx)
         .await?
         .rows_affected();
+        // Spent loyalty points go back with the rest, once.
+        let points = sqlx::query(
+            "INSERT INTO promotions.point_entries (tenant_id, account_id, points, kind, shipment_id)
+             SELECT tenant_id, account_id, -points, 'returned', shipment_id
+             FROM promotions.point_entries
+             WHERE shipment_id = $1 AND kind = 'spent'
+             ON CONFLICT (shipment_id, kind) DO NOTHING",
+        )
+        .bind(shipment_id)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
         tx.commit().await?;
-        Ok(code + credit > 0)
+        Ok(code + credit + points > 0)
     }
 
     async fn list_offers(&self, tenant_id: Uuid) -> anyhow::Result<Vec<Offer>> {

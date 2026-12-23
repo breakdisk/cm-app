@@ -8,7 +8,7 @@ use crate::api::http::{router, AppState};
 use crate::application::{Promotions, Rules};
 use crate::config::Config;
 use crate::domain::window::WindowRule;
-use crate::infrastructure::{db::PgPromotionsStore, events_consumer, tier_events::KafkaTierEvents};
+use crate::infrastructure::{db::PgPromotionsStore, points_db::PgPoints, events_consumer, tier_events::KafkaTierEvents};
 
 pub async fn run() -> anyhow::Result<()> {
     let cfg = Config::load().context("Failed to load promotions config")?;
@@ -81,18 +81,20 @@ pub async fn run() -> anyhow::Result<()> {
     // Bookings, completions and cancellations: the loyalty count, referral
     // rewards, and codes and credit given back. Spawned, never awaited into
     // startup: a broker that will not connect must not stop quotes being priced.
+    let points = Arc::new(PgPoints::new(pool));
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     {
         let brokers = cfg.kafka.brokers.clone();
         let promotions = Arc::clone(&promotions);
+        let points = Arc::clone(&points);
         tokio::spawn(async move {
-            if let Err(e) = events_consumer::start(&brokers, promotions, shutdown_rx).await {
+            if let Err(e) = events_consumer::start(&brokers, promotions, points, shutdown_rx).await {
                 tracing::error!(err = %e, "promotions events consumer stopped — loyalty and referrals stall, cancellations keep their codes");
             }
         });
     }
 
-    let state = Arc::new(AppState { promotions, jwt });
+    let state = Arc::new(AppState { promotions, points, jwt });
 
     let addr = format!("0.0.0.0:{}", cfg.app.port);
     let listener = tokio::net::TcpListener::bind(&addr).await?;
