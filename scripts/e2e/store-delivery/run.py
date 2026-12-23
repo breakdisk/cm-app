@@ -661,6 +661,9 @@ def money(s):
     r = http("payments", "POST", "/v1/partner-settlements", period, t["admin"])
     s.need("finance drafts a settlement", r.status == 201, r)
     sid = r.data["id"]
+    r = http("payments", "POST", f"/v1/partner-settlements/{sid}/approve", token=t["admin"])
+    s.check("the person who drafted it cannot approve it",
+            r.status == 409 and r.code == "second_person_required", r)
     r = http("payments", "POST", f"/v1/partner-settlements/{sid}/approve", token=approver)
     s.need("another person approves", r.status < 300, r)
     r = http("payments", "POST", f"/v1/partner-settlements/{sid}/pay", {"bank_reference": "E2E-BANK-0001"}, approver)
@@ -732,6 +735,72 @@ def refusals(s):
     # The cancelled job itself is covered by dispatch's own tests: no route cancels it here.
     s.check("a shipment past the hub cannot be cancelled", r.status == 422 and r.code == "BUSINESS_RULE_VIOLATION", r)
     job_is(s, a, p, "at_store")
+
+
+def stop_and_return(p, token, reason="customer_request", **extra):
+    return http("order_intake", "POST", f"/v1/shipments/{p['id']}/stop-and-return",
+                {"reason_code": reason, **extra}, token)
+
+
+def cancellations():
+    """Messages ever written to shipment.cancelled: payments refunds on each one."""
+    out = sh("docker", "exec", KAFKA, "kafka-run-class", "kafka.tools.GetOffsetShell",
+             "--broker-list", "localhost:29092", "--topic", "logisticos.order.shipment.cancelled")
+    return sum(int(line.rsplit(":", 1)[1]) for line in out.split())
+
+
+def stopped(s):
+    t, store = world["t"], world["c"]
+    admin, hub, rider = t["admin"], world["hub"], store["riders"][0]
+    before = cancellations()
+
+    p = book(t, "Not Yet There")
+    r = stop_and_return(p, admin)
+    s.check("a parcel that never reached a hub is not stopped", r.status == 409 and r.code == "not_at_hub", r)
+
+    p = book(t, "Stopped At Hub")
+    induct(t, hub, p)
+    status_is(s, p, "at_hub")
+    r = assign(store, hub, p)
+    s.need("hub assigns the parcel to the store", r.status == 201, r)
+    r = stop_and_return(p, store["manager"])
+    s.check("a store cannot stop a parcel", r.status == 403, r)
+    r = stop_and_return(p, world["other"]["admin"])
+    s.check("another tenant cannot stop it", r.status == 404, r)
+    r = stop_and_return(p, admin, "other")
+    s.check("reason 'other' needs a note", r.status == 422, r)
+    r = stop_and_return(p, admin, "other", note="private words")
+    s.need("staff stop it at the hub", r.status == 200 and r.data["held_by"] == "hub", r)
+    status_is(s, p, "returned")
+    job_is(s, store, p, "cancelled")
+    s.wait("the hub cannot scan it out any more", lambda: scan("dispatch", p, admin).status == 409)
+    s.check("nor give it to a store again", assign(store, hub, p).status == 409)
+    events = ok("order_intake", "GET", f"/v1/shipments/{p['id']}/events", token=admin)
+    s.check("the note is not on the timeline", "private words" not in json.dumps(events), events)
+
+    p = book(t, "Stopped At Store")
+    to_store(s, store, hub, p)
+    job = job_is(s, store, p, "at_store")
+    r = stop_and_return(p, admin, "wrong_address")
+    s.need("staff stop it at the store", r.status == 200 and r.data["held_by"] == "store", r)
+    again = stop_and_return(p, admin, "wrong_address")
+    s.check("asking again gives the same answer", again.status == 200 and again.data["held_by"] == "store", again)
+    job_is(s, store, p, "return_pending")
+    s.check("no rider can be given it", batch(store, rider, [job["job_id"]]).status == 409)
+    s.wait("hub scans it back in", lambda: scan("return", p, admin).status < 300)
+    job_is(s, store, p, "returned")
+    status_is(s, p, "returned")
+    fees_are(s, store, p, [])
+
+    p = book(t, "Already Out")
+    to_store(s, store, hub, p)
+    tid = send_out(s, store, rider, p)
+    r = stop_and_return(p, admin)
+    s.check("a parcel with a rider is not stopped", r.status == 409 and r.code == "with_rider", r)
+    deliver(s, rider, tid)
+    status_is(s, p, "delivered")
+    fees_are(s, store, p, [("delivery_fee", 1500)])
+    s.check("no stop was published as a cancellation", cancellations() == before, before)
 
 
 def route_at_hub(s, p, zone):
@@ -844,6 +913,7 @@ def main():
                 ("4 returned", ["dispatch", "hub_ops", "payments", "order_intake"], returned)]))
         run("5 money", ["payments"], money)
         run("6 refusals", ["dispatch", "hub_ops", "order_intake", "carrier"], refusals)
+        run("6b stop and return", ["dispatch", "hub_ops", "order_intake"], stopped)
         # Puts a platform driver online, so it runs last.
         run("7 sweep and carrier", ["dispatch", "hub_ops", "driver_ops"], at_risk)
     except Exception as e:
