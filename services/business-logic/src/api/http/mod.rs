@@ -69,7 +69,8 @@ pub fn router() -> Router<AppState> {
 /// A rule reads customers and acts on shipments for the whole tenant, so
 /// changing one is for the tenant's administrators.
 fn ensure_may_change_rules(claims: &Claims) -> Result<(), AppError> {
-    if claims.has_permission(permissions::TENANT_UPDATE_SELF) {
+    // An account still signing up holds the permission for its profile only.
+    if !claims.onboarding && claims.has_permission(permissions::TENANT_UPDATE_SELF) {
         Ok(())
     } else {
         Err(AppError::Forbidden { resource: "automation rule".to_owned() })

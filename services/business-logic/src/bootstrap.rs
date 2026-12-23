@@ -604,6 +604,10 @@ async fn check_inactive_customers(
         let mut failures_left = CUSTOMERS_PER_CYCLE;
         let mut offset = sweep.resume.remove(&key).unwrap_or(0);
         'pages: loop {
+            if std::time::Instant::now() >= deadline {
+                sweep.resume.insert(key, offset);
+                break;
+            }
             let customers = match inactive_page(http, cdp_url, *tenant_id, *days, offset).await {
                 Ok(customers) => customers,
                 Err(e) => {

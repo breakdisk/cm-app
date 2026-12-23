@@ -37,6 +37,10 @@ fn app() -> Router {
 }
 
 fn token(role: &str) -> String {
+    issue(role, false)
+}
+
+fn issue(role: &str, onboarding: bool) -> String {
     let permissions = default_permissions_for_role(role).into_iter().map(str::to_owned).collect();
     let claims = Claims::new(
         Uuid::new_v4(),
@@ -47,7 +51,8 @@ fn token(role: &str) -> String {
         vec![role.into()],
         permissions,
         3600,
-    );
+    )
+    .with_onboarding(onboarding);
     JwtService::new(SECRET, 3600, 86400).issue_access_token(claims).expect("token")
 }
 
@@ -74,10 +79,14 @@ fn changes() -> Vec<(&'static str, String, Value)> {
 }
 
 async fn status(role: &str, method: &str, uri: &str, body: &Value) -> StatusCode {
+    status_with(&token(role), method, uri, body).await
+}
+
+async fn status_with(token: &str, method: &str, uri: &str, body: &Value) -> StatusCode {
     let request = Request::builder()
         .method(method)
         .uri(uri)
-        .header(header::AUTHORIZATION, format!("Bearer {}", token(role)))
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(body.to_string()))
         .expect("request");
@@ -99,5 +108,15 @@ async fn tenant_administrators_still_can() {
         for (method, uri, body) in changes() {
             assert_ne!(status(role, method, &uri, &body).await, StatusCode::FORBIDDEN, "{role} {method} {uri}");
         }
+    }
+}
+
+/// Someone still signing up holds the permission for their draft tenant's own
+/// profile, and nothing more.
+#[tokio::test]
+async fn an_account_still_signing_up_cannot_change_rules() {
+    let token = issue("tenant_admin", true);
+    for (method, uri, body) in changes() {
+        assert_eq!(status_with(&token, method, &uri, &body).await, StatusCode::FORBIDDEN, "{method} {uri}");
     }
 }

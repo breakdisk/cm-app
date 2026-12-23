@@ -93,12 +93,16 @@ struct Harness {
     /// What the checker carries from one cycle to the next.
     resume:    Mutex<HashMap<(Uuid, u32), usize>>,
     time_per_tenant: Duration,
+    /// Pages CDP was asked for, and how long it takes over each.
+    listings:  Arc<Mutex<(usize, Duration)>>,
 }
 
 impl Harness {
     async fn new() -> Self {
         let customers = Arc::new(Mutex::new(Vec::new()));
         let listed = Arc::clone(&customers);
+        let listings = Arc::new(Mutex::new((0, Duration::ZERO)));
+        let asked = Arc::clone(&listings);
         // Pages as CDP does: 50 unless asked, never more than 200.
         let app = Router::new().route(
             "/v1/internal/customers",
@@ -112,7 +116,15 @@ impl Harness {
                     .take(number("limit").unwrap_or(50).min(200))
                     .cloned()
                     .collect();
-                async move { Json(json!({ "profiles": page })) }
+                let delay = {
+                    let mut asked = asked.lock().expect("lock");
+                    asked.0 += 1;
+                    asked.1
+                };
+                async move {
+                    tokio::time::sleep(delay).await;
+                    Json(json!({ "profiles": page }))
+                }
             }),
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
@@ -125,6 +137,7 @@ impl Harness {
             cdp_url,
             resume: Mutex::default(),
             time_per_tenant: Duration::from_secs(60),
+            listings,
         }
     }
 
@@ -333,4 +346,24 @@ async fn a_tenant_has_only_so_much_of_a_cycle() {
     }
     assert_eq!(h.executor.count("slow"), 24);
     assert_eq!(h.executor.count("other"), 12);
+}
+
+#[tokio::test]
+async fn a_tenant_out_of_time_is_not_looked_up_again() {
+    let mut h = Harness::new().await;
+    h.listings.lock().expect("lock").1 = Duration::from_millis(60);
+    h.time_per_tenant = Duration::from_millis(100);
+    let tenant = Uuid::new_v4();
+    let rules: Vec<_> = (1..=10)
+        .map(|days| AutomationRule {
+            trigger: RuleTrigger::CustomerInactive { days },
+            ..rule(tenant, vec![webhook("hook")])
+        })
+        .collect();
+
+    h.check(&rules).await;
+
+    // Two answers use up 100 ms; the other thresholds wait for a later cycle.
+    let asked = h.listings.lock().expect("lock").0;
+    assert!((1..=2).contains(&asked), "{asked}");
 }
