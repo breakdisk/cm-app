@@ -39,6 +39,12 @@ impl ChannelAdapter for Outbox {
 
 /// The base URL of the internal routes, served on a free port.
 async fn app() -> Option<(String, Arc<Outbox>, sqlx::PgPool)> {
+    app_with(SECRET).await
+}
+
+/// The same, with the server's secret set to `secret` ("" for none). The
+/// service is in report mode throughout, as it is deployed.
+async fn app_with(secret: &str) -> Option<(String, Arc<Outbox>, sqlx::PgPool)> {
     let Ok(url) = std::env::var("DATABASE_URL") else {
         assert!(std::env::var("CI").is_err(), "DATABASE_URL is unset while CI is set");
         eprintln!("skipping: DATABASE_URL not set (this is fatal when CI is set)");
@@ -65,7 +71,11 @@ async fn app() -> Option<(String, Arc<Outbox>, sqlx::PgPool)> {
         }
     }
 
-    std::env::set_var(logisticos_auth::internal::SECRET_ENV, SECRET);
+    // The router reads both as it is built, so build one at a time.
+    static ENV: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _env = ENV.lock().await;
+    std::env::set_var(logisticos_auth::internal::MODE_ENV, "report");
+    std::env::set_var(logisticos_auth::internal::SECRET_ENV, secret);
     let outbox = Arc::new(Outbox::default());
     let adapter: Arc<dyn ChannelAdapter> = outbox.clone();
     let svc = Arc::new(NotificationService::new(
@@ -130,11 +140,21 @@ async fn the_rules_template_is_rendered_and_sent_and_recorded_for_its_tenant() {
 }
 
 #[tokio::test]
-async fn without_the_secret_nothing_is_sent() {
+async fn without_the_right_secret_nothing_is_sent_even_in_report_mode() {
     let Some((app, outbox, _)) = app().await else { return };
-    for secret in [None, Some("wrong")] {
+    for secret in [None, Some(""), Some("wrong")] {
         let (status, _) = post(&app, secret, &request(Uuid::new_v4(), Uuid::new_v4())).await;
-        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{secret:?}");
+    }
+    assert!(sent(&outbox).is_empty());
+}
+
+#[tokio::test]
+async fn a_server_with_no_secret_configured_sends_nothing() {
+    let Some((app, outbox, _)) = app_with("").await else { return };
+    for secret in [None, Some(""), Some(SECRET)] {
+        let (status, _) = post(&app, secret, &request(Uuid::new_v4(), Uuid::new_v4())).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{secret:?}");
     }
     assert!(sent(&outbox).is_empty());
 }

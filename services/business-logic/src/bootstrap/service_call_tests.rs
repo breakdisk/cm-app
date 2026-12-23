@@ -70,6 +70,7 @@ async fn stack(engagement_status: StatusCode) -> (HttpActionExecutor, Arc<Mutex<
         http:           reqwest::Client::new(),
         outbound:       OutboundClient::new(std::time::Duration::from_secs(1)).expect("client"),
         engagement_url: url.clone(),
+        internal_secret: "s3cret".into(),
         order_url:      String::new(),
         dispatch_url:   String::new(),
         marketing_url:  String::new(),
@@ -161,6 +162,21 @@ async fn a_notification_engagement_refuses_is_not_reported_as_sent() {
 
     let err = result.expect_err("refused");
     assert!(err.to_string().contains("405"), "{err}");
+}
+
+#[tokio::test]
+async fn with_no_secret_configured_nobody_is_called() {
+    let (mut executor, seen) = stack(StatusCode::ACCEPTED).await;
+    executor.internal_secret.clear();
+    let ctx = build_context(Uuid::new_v4(), "logisticos.driver.delivery.failed", &json!({}));
+
+    let result = executor
+        .notify_customer(Uuid::new_v4(), ctx.tenant_id, Uuid::new_v4(), "sms", "template", &ctx)
+        .await;
+
+    let err = result.expect_err("no secret");
+    assert!(err.to_string().contains("secret"), "{err}");
+    assert!(seen.lock().expect("lock").is_empty());
 }
 
 #[tokio::test]

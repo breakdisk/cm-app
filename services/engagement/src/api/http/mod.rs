@@ -731,12 +731,20 @@ pub fn router(state: AppState) -> Router {
 
 /// Service-to-service routes: no JWT, the shared internal secret instead.
 pub fn internal_router(state: AppState) -> Router {
+    use logisticos_auth::internal::{protect_with, secret, InternalGuard};
+
+    // It messages customers, so it is refused from the start: report mode does
+    // not apply, and with no secret configured nobody gets through.
+    let send = protect_with(
+        Router::new().route("/v1/internal/notifications/send", post(internal_send::send)),
+        InternalGuard::new(secret(), false),
+    );
     logisticos_auth::internal::protect(Router::new()
         .route(
             "/v1/internal/campaign-sends/:campaign_id/:customer_id",
             get(internal_campaign_engagement),
-        )
-        .route("/v1/internal/notifications/send", post(internal_send::send)))
+        ))
+        .merge(send)
         .with_state(state)
 }
 
