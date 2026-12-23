@@ -3,19 +3,18 @@
  * and register it with the identity service.
  *
  * Call `registerForPushNotifications()` after successful login.
- * Call `unregisterPushToken()` on logout.
+ * Signing out removes the token: `logout()` in `api/auth` names it to the server.
  */
 import * as Notifications from 'expo-notifications';
-import * as SecureStore from 'expo-secure-store';
 import * as Device from 'expo-device';
 import Constants, { ExecutionEnvironment } from 'expo-constants';
 import { Platform } from 'react-native';
+import { PUSH_TOKEN_KEY } from './api/auth';
 import { getIdentityClient } from './api/client';
 import { navigationRef } from '../navigation/navigationRef';
 import { IS_MOVE_APP } from '../config/variant';
 import { homeLink, linkTarget } from './api/inbox';
 
-const STORED_PUSH_TOKEN_KEY = 'push_token';
 const isExpoGo = Constants.executionEnvironment === ExecutionEnvironment.StoreClient;
 
 if (!isExpoGo) {
@@ -148,37 +147,12 @@ export async function registerForPushNotifications(): Promise<string | null> {
 
     try {
       const SecureStore = await import('expo-secure-store');
-      await SecureStore.setItemAsync(STORED_PUSH_TOKEN_KEY, token);
+      await SecureStore.setItemAsync(PUSH_TOKEN_KEY, token);
     } catch {}
 
     return token;
   } catch (err) {
     console.error('Failed to register push token with backend:', err);
     return null;
-  }
-}
-
-/**
- * Delete the push token from the backend. Call on logout.
- */
-export async function unregisterPushToken(): Promise<void> {
-  try {
-    // Both read at once: sign-out runs alongside this and clears the session,
-    // without waiting on the network, so the access token has to be taken now.
-    const [token, accessToken] = await Promise.all([
-      SecureStore.getItemAsync(STORED_PUSH_TOKEN_KEY),
-      SecureStore.getItemAsync('auth_token'),
-    ]);
-    if (!token) return;
-
-    const client = getIdentityClient();
-    await client.delete('/v1/push-tokens', {
-      data: { token },
-      headers: accessToken ? { Authorization: `Bearer ${accessToken}` } : undefined,
-    });
-    await SecureStore.deleteItemAsync(STORED_PUSH_TOKEN_KEY);
-    console.log('Push token deleted from backend');
-  } catch (err) {
-    console.error('Failed to unregister push token:', err);
   }
 }

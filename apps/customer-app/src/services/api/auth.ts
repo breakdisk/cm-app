@@ -12,6 +12,8 @@ import { getIdentityClient, noteSignOut } from './client';
 import { clearCachedTenant } from './tenant';
 
 const PROVIDER_SLUG_KEY = 'provider_slug';
+/** The phone's push token, kept so that signing out can name it. */
+export const PUSH_TOKEN_KEY = 'push_token';
 // Strip any 'draft-' slug baked in at build time — those are EAS/build-system
 // artefacts and must never be treated as a real tenant slug.
 const _rawSlug = process.env.EXPO_PUBLIC_TENANT_SLUG ?? '';
@@ -110,13 +112,15 @@ export async function getStoredProviderSlug(): Promise<string> {
 const SIGN_OUT_TIMEOUT_MS = 5000;
 
 /**
- * Tell the server to end this sign-in. Best effort and never awaited: the phone
- * signs out whether or not the server hears of it.
+ * Tell the server to end this sign-in and to stop notifying this phone. Best
+ * effort and never awaited: the phone signs out whether or not the server hears
+ * of it. The refresh token is what authorises both, so an expired access token
+ * does not matter.
  *
  * Plain `fetch`, not the identity client, whose interceptors retry and answer a
  * 401 by refreshing.
  */
-function endServerSession(refreshToken: string): void {
+function endServerSession(refreshToken: string, pushToken: string | null): void {
   const base = process.env.EXPO_PUBLIC_IDENTITY_URL || process.env.EXPO_PUBLIC_API_URL || 'http://localhost:8001';
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), SIGN_OUT_TIMEOUT_MS);
@@ -125,7 +129,7 @@ function endServerSession(refreshToken: string): void {
       await fetch(`${base}/v1/auth/logout`, {
         method:  'POST',
         headers: { 'Content-Type': 'application/json' },
-        body:    JSON.stringify({ refresh_token: refreshToken }),
+        body:    JSON.stringify({ refresh_token: refreshToken, push_token: pushToken ?? undefined }),
         signal:  controller.signal,
       });
     } catch {
@@ -139,10 +143,14 @@ function endServerSession(refreshToken: string): void {
 export async function logout(): Promise<void> {
   noteSignOut();
   // Read before the store is cleared.
-  const refreshToken = await SecureStore.getItemAsync('refresh_token').catch(() => null);
-  if (refreshToken) endServerSession(refreshToken);
+  const [refreshToken, pushToken] = await Promise.all([
+    SecureStore.getItemAsync('refresh_token').catch(() => null),
+    SecureStore.getItemAsync(PUSH_TOKEN_KEY).catch(() => null),
+  ]);
+  if (refreshToken) endServerSession(refreshToken, pushToken);
   await SecureStore.deleteItemAsync('auth_token');
   await SecureStore.deleteItemAsync('refresh_token');
+  await SecureStore.deleteItemAsync(PUSH_TOKEN_KEY);
   await SecureStore.deleteItemAsync('customer_id');
   await SecureStore.deleteItemAsync('customer_phone');
   await SecureStore.deleteItemAsync(PROVIDER_SLUG_KEY);
