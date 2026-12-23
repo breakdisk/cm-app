@@ -6,7 +6,8 @@
     "dev": "next dev -p 3004",
     "build": "next build",
     "start": "next start -p 3004",
-    "lint": "next lint"
+    "lint": "next lint",
+    "test": "node -r ./test/register.js --test test/choices.test.ts"
   },
   "dependencies": {
     "clsx": "^2.1.0",

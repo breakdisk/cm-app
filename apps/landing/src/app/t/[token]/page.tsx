@@ -36,6 +36,7 @@ import {
 } from "lucide-react";
 
 import { API_BASE } from "@/lib/api-base";
+import { ChoiceSheet } from "@/components/choice-sheet";
 import { MenuList, money, type MenuItem } from "@/components/menu-list";
 import {
   SESSION_ENDED_COPY,
@@ -46,6 +47,13 @@ import {
   type OrderListItem,
   type TableTrack,
 } from "@/lib/table-tracking";
+import {
+  addErrorText,
+  addLineBody,
+  clashingLine,
+  needsChoices,
+  type SelectedModifier,
+} from "@/lib/modifiers";
 
 /** Thrown by `call()` on a session-ended 401; the tracking loop keys off it. */
 const SESSION_ENDED_ERROR = "This table session has ended. Scan the code again.";
@@ -116,9 +124,11 @@ function photoUrl(hit: SearchHit): string | null {
 interface BasketLine {
   id: string;
   item_id: string;
+  vendor_id: string;
   name: string;
   qty: number;
   subtotal_cents: number;
+  modifiers: SelectedModifier[];
 }
 
 interface Basket {
@@ -154,6 +164,8 @@ export default function TableOrderPage() {
   const basketRef = useRef<Basket | null>(null);
   basketRef.current = basket;
   const [busyItem, setBusyItem] = useState<string | null>(null);
+  /** The dish whose choice sheet is open. */
+  const [choosing, setChoosing] = useState<MenuItem | null>(null);
   const [placing, setPlacing] = useState(false);
   const [payHow, setPayHow] = useState<PayHow>("cod");
   const [error, setError] = useState<string | null>(null);
@@ -397,8 +409,8 @@ export default function TableOrderPage() {
   }, [session, vendorId, call]);
 
   // --- 3. Basket ----------------------------------------------------------
-  // Takes the shared shape, not this page's: adding a line needs only the id.
-  const addItem = async (item: MenuItem) => {
+  // Takes the shared shape, not this page's: that is what `MenuList` hands back.
+  const addItem = async (item: MenuItem, qty = 1, modifiers: string[] = []) => {
     if (!vendorId) return;
     setBusyItem(item.item_id);
     setError(null);
@@ -410,7 +422,7 @@ export default function TableOrderPage() {
       const add = (id: string) =>
         call<Basket>(`/v1/omnideliv/baskets/${id}/lines`, {
           method: "POST",
-          body: JSON.stringify({ vendor_id: vendorId, item_id: item.item_id, qty: 1 }),
+          body: JSON.stringify(addLineBody(vendorId, item.item_id, qty, modifiers)),
         });
       const held = basket?.id;
       let updated: Basket;
@@ -424,10 +436,29 @@ export default function TableOrderPage() {
         updated = await add(await open());
       }
       setBasket(updated);
+      setChoosing(null);
     } catch (e) {
-      setError(e instanceof Error ? e.message : "Could not add that");
+      setError(
+        e instanceof HttpError
+          ? addErrorText(e.status, e.message)
+          : e instanceof Error && e.message === SESSION_ENDED_ERROR
+            ? e.message
+            : "Could not reach the restaurant. Check your signal.",
+      );
     } finally {
       setBusyItem(null);
+    }
+  };
+
+  const tapAdd = (item: MenuItem) => {
+    setError(null);
+    if (needsChoices(item)) {
+      setChoosing(item);
+    } else if (vendorId && clashingLine(basket?.lines ?? [], vendorId, item.item_id, [])) {
+      // Only reachable if the dish lost its choices after it was added.
+      setError(`${item.name} is already in your basket with choices. Remove it first.`);
+    } else {
+      void addItem(item);
     }
   };
 
@@ -683,7 +714,9 @@ export default function TableOrderPage() {
             // somebody forwarded. `pb-40` clears the fixed basket bar, which
             // only exists on this page.
             <div className="pb-40">
-              <MenuList items={items} onAdd={addItem} busyItemId={busyItem} />
+              {/* The sheet covers the menu, and a disabled opener could not
+                  take focus back when the sheet closes. */}
+              <MenuList items={items} onAdd={tapAdd} busyItemId={choosing ? null : busyItem} />
             </div>
           )}
         </>
@@ -701,13 +734,20 @@ export default function TableOrderPage() {
                   className="flex items-center gap-2 text-sm text-white/70"
                 >
                   <span className="text-white/40">{l.qty}×</span>
-                  <span className="min-w-0 flex-1 truncate">{l.name}</span>
+                  <span className="min-w-0 flex-1">
+                    <span className="block truncate">{l.name}</span>
+                    {l.modifiers.length > 0 && (
+                      <span className="block break-words text-xs text-white/50">
+                        {l.modifiers.map((m) => m.option_name).join(", ")}
+                      </span>
+                    )}
+                  </span>
                   <span>{money(l.subtotal_cents)}</span>
                   <button
                     onClick={() => removeLine(l)}
                     disabled={busyItem === l.item_id}
                     aria-label={`Remove ${l.name}`}
-                    className="rounded p-1 text-white/30 transition hover:text-red-400 disabled:opacity-40"
+                    className="flex h-11 w-11 shrink-0 items-center justify-center rounded text-white/60 transition hover:text-red-400 disabled:opacity-40"
                   >
                     <Minus className="h-3.5 w-3.5" />
                   </button>
@@ -761,6 +801,22 @@ export default function TableOrderPage() {
             </p>
           </div>
         </div>
+      )}
+
+      {choosing && vendorId && (
+        <ChoiceSheet
+          key={choosing.item_id}
+          item={choosing}
+          vendorId={vendorId}
+          lines={basket?.lines ?? []}
+          busy={busyItem === choosing.item_id}
+          error={error}
+          onAdd={(qty, ids) => void addItem(choosing, qty, ids)}
+          onClose={() => {
+            setError(null);
+            setChoosing(null);
+          }}
+        />
       )}
     </Shell>
   );
