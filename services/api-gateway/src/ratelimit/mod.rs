@@ -9,6 +9,9 @@
 //!
 //! Public (unauthenticated) requests have no tenant; they are counted per
 //! caller address and route class instead -- see [`PublicClass`].
+//!
+//! Table diners carry a tenant id but are not counted against it -- see
+//! [`diner_bucket`].
 
 use std::{
     future::Future,
@@ -22,6 +25,7 @@ use axum::{
     response::Response,
 };
 use redis::AsyncCommands;
+use uuid::Uuid;
 
 const WINDOW_SECONDS: u64 = 60;
 
@@ -90,6 +94,14 @@ pub async fn rate_limit_middleware(
 // ---------------------------------------------------------------------------
 // Public traffic
 // ---------------------------------------------------------------------------
+
+// A table page makes two calls on load (orders, menu), one per stall tab, one
+// per basket change and checkout, then polls each unfinished order every 10 s
+// (6 a minute). 60 leaves one phone room for several open orders while ordering.
+const DINER_SESSION_LIMIT: u64 = 60;
+// One token does not name its venue, so this is all of a tenant's diners. 200
+// active diners at about 15 calls a minute is 3000; twice that for a rush.
+const DINER_TENANT_LIMIT: u64 = 6_000;
 
 /// Server-side callers put many users behind one address.
 const SERVER_CALLER_FACTOR: u64 = 10;
@@ -227,6 +239,21 @@ pub fn public_bucket(path: &str, client: IpAddr, trusted: &[IpAddr]) -> PublicBu
         platform: class
             .platform_limit()
             .map(|limit| (format!("ratelimit:public:{name}:platform:{window}"), limit)),
+    }
+}
+
+/// The counters for a table-session principal: its own session, then all of the
+/// tenant's diners, so that opening more sessions does not buy more capacity.
+/// Both arguments must come from a verified token.
+pub fn diner_bucket(tenant_id: &str, session_id: Uuid) -> PublicBucket {
+    let window = current_window();
+    PublicBucket {
+        key: format!("ratelimit:diner:session:{tenant_id}:{session_id}:{window}"),
+        limit: DINER_SESSION_LIMIT,
+        platform: Some((
+            format!("ratelimit:diner:tenant:{tenant_id}:{window}"),
+            DINER_TENANT_LIMIT,
+        )),
     }
 }
 

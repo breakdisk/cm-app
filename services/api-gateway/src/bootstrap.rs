@@ -26,8 +26,8 @@ use crate::{
         ProxyClient,
     },
     ratelimit::{
-        check_public_rate_limit, check_rate_limit, client_ip, limit_for_tier, parse_trusted_ips,
-        public_bucket,
+        check_public_rate_limit, check_rate_limit, client_ip, diner_bucket, limit_for_tier,
+        parse_trusted_ips, public_bucket,
     },
     registry::{McpRegistry, seed_platform_servers},
 };
@@ -188,8 +188,8 @@ async fn proxy_handler(
         // verified inside the payments service handler.
         || path.starts_with("/v1/payments/webhooks/");
 
-    let (tenant_id, subscription_tier) = if is_public {
-        (String::from("public"), String::from("starter"))
+    let (tenant_id, subscription_tier, diner_session) = if is_public {
+        (String::from("public"), String::from("starter"), None)
     } else {
         let token = match auth_header {
             Some(t) => t,
@@ -230,7 +230,9 @@ async fn proxy_handler(
                         .into_response();
                 }
 
-                (claims.tenant_id.to_string(), claims.subscription_tier.clone())
+                // A diner's `user_id` is its table session.
+                let diner_session = claims.table_session.then_some(claims.user_id);
+                (claims.tenant_id.to_string(), claims.subscription_tier.clone(), diner_session)
             },
             Err(_) => {
                 return (
@@ -242,11 +244,13 @@ async fn proxy_handler(
         }
     };
 
-    // 2. Rate limiting via Redis. Public requests share no tenant counter.
-    let bucket = is_public.then(|| {
+    // 2. Rate limiting via Redis. Public and diner requests share no tenant counter.
+    let bucket = if is_public {
         let client = client_ip(peer_addr.ip(), req.headers());
-        public_bucket(path, client, &state.trusted_server_ips)
-    });
+        Some(public_bucket(path, client, &state.trusted_server_ips))
+    } else {
+        diner_session.map(|session| diner_bucket(&tenant_id, session))
+    };
     let limit = bucket
         .as_ref()
         .map_or_else(|| limit_for_tier(&subscription_tier), |b| b.limit);
