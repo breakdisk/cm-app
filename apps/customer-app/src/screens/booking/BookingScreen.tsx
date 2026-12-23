@@ -41,7 +41,8 @@ import Toast from "../../components/Toast";
 import { keyboardOpen, useKeyboardHeight } from "../../hooks/useKeyboardHeight";
 import * as shipmentsService from "../../services/api/shipments";
 import { lookupByPostalCode, lookupByCity, type AddressCode } from "../../services/api/addresses";
-import { getStoredCustomerId, getStoredToken, logout } from "../../services/api/auth";
+import { getStoredCustomerId, getStoredToken } from "../../services/api/auth";
+import { signOut } from "../../services/signOut";
 import { getMyTenant } from "../../services/api/tenant";
 import { savePendingShipment } from "../../db/sync";
 import { COUNTRY_FOR_CURRENCY } from "../../services/api/move";
@@ -602,7 +603,7 @@ export function BookingScreen({ route }: { route?: any }) {
           "Session expired",
           "You're in demo mode. Log out and sign in with your phone number to book shipments.",
           [
-            { text: "Log out", style: "destructive", onPress: async () => { await logout(); dispatch(authActions.logout()); } },
+            { text: "Log out", style: "destructive", onPress: () => signOut(dispatch) },
             { text: "Cancel", style: "cancel" },
           ]
         );
@@ -859,7 +860,7 @@ export function BookingScreen({ route }: { route?: any }) {
               </Text>
             </View>
             <Pressable
-              onPress={async () => { await logout(); dispatch(authActions.logout()); }}
+              onPress={() => signOut(dispatch)}
               style={s.demoBannerBtn}
             >
               <Text style={s.demoBannerBtnText}>Log out</Text>

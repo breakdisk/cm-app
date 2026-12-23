@@ -32,7 +32,8 @@ import type { RootState, AppDispatch, IdType } from "../../store";
 import { A } from "./authTheme";
 import { keyboardOpen, useKeyboardHeight } from "../../hooks/useKeyboardHeight";
 import { complianceApi } from "../../services/api/compliance";
-import { getStoredToken, logout } from "../../services/api/auth";
+import { getStoredToken } from "../../services/api/auth";
+import { signOut } from "../../services/signOut";
 import DocumentScanner from "react-native-document-scanner-plugin";
 
 const RED    = A.danger;
@@ -238,7 +239,7 @@ export function KYCScreen() {
           "Session expired",
           "Your session has expired. Please log out and sign in again.",
           [
-            { text: "Log out", style: "destructive", onPress: async () => { await logout(); dispatch(authActions.logout()); } },
+            { text: "Log out", style: "destructive", onPress: () => signOut(dispatch) },
             { text: "Cancel", style: "cancel" },
           ],
         );
@@ -266,7 +267,7 @@ export function KYCScreen() {
           "Session expired",
           "Your session has expired. Please log out and sign in again.",
           [
-            { text: "Log out", style: "destructive", onPress: async () => { await logout(); dispatch(authActions.logout()); } },
+            { text: "Log out", style: "destructive", onPress: () => signOut(dispatch) },
             { text: "Cancel", style: "cancel" },
           ],
         );
@@ -319,7 +320,7 @@ export function KYCScreen() {
               </Text>
             </View>
             <Pressable
-              onPress={async () => { await logout(); dispatch(authActions.logout()); }}
+              onPress={() => signOut(dispatch)}
               style={s.demoBannerBtn}
             >
               <Text style={s.demoBannerBtnText}>Log out</Text>

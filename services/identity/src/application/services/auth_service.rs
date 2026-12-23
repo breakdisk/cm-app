@@ -6,7 +6,7 @@ use logisticos_errors::{AppError, AppResult};
 use logisticos_events::{envelope::Event, topics, producer::KafkaProducer, payloads::OtpRequested};
 use crate::{
     application::commands::{
-        LoginCommand, LoginResult, RefreshTokenCommand, OtpSendCommand, OtpVerifyCommand, OtpVerifyResult,
+        LoginCommand, LoginResult, LogoutCommand, RefreshTokenCommand, OtpSendCommand, OtpVerifyCommand, OtpVerifyResult,
         ExchangeFirebaseCommand, ExchangeFirebaseResult, ExchangedUser,
     },
     domain::{
@@ -14,6 +14,7 @@ use crate::{
         repositories::{TenantRepository, UserRepository, AuthIdentityRepository, PricingFeatureRepository, PartnerMembershipRepository},
     },
     infrastructure::db::user_repo::{PgPasswordResetTokenRepository, PgEmailVerificationTokenRepository},
+    infrastructure::db::push_token_repo::PgPushTokenRepository,
     infrastructure::cache::RedisCache,
     infrastructure::external::EmailAdapter,
 };
@@ -35,6 +36,10 @@ fn is_synthesized_login_email(email: &str) -> bool {
 
 /// How long refresh and logout wait for Redis. A refresh asks twice.
 const SESSION_STORE_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// The longest push token the table can hold: its unique index refuses entries
+/// much past this, so a longer one was never registered.
+const MAX_PUSH_TOKEN_BYTES: usize = 2704;
 
 /// Password attempts per address before it must wait out the window.
 const MAX_LOGIN_ATTEMPTS: u32 = 5;
@@ -350,22 +355,49 @@ impl AuthService {
     }
 
     /// End the sign-in a refresh token belongs to; other sign-ins of the user
-    /// carry on. A token that is no good has nothing to end and is not an
-    /// error. Failing to record it is, so the caller knows it did not happen.
-    pub async fn logout(&self, cmd: RefreshTokenCommand) -> AppResult<()> {
+    /// carry on. A push token sent with it is removed, if it is still this
+    /// user's. A refresh token that is no good has nothing to end and is not an
+    /// error. Failing to do either is, so the caller knows to try again.
+    pub async fn logout(&self, cmd: LogoutCommand, push_tokens: &PgPushTokenRepository) -> AppResult<()> {
         let Ok(data) = self.jwt.validate_refresh_token(&cmd.refresh_token) else {
             return Ok(());
         };
         // Not this token's remaining life: a later one of the sign-in lives longer.
         let ttl = self.jwt.refresh_expiry_seconds().unsigned_abs() + JwtService::CLOCK_SKEW_LEEWAY_SECS;
-        let unrecorded = || AppError::ServiceUnavailable("Sign-out was not recorded; try again".into());
-        tokio::time::timeout(SESSION_STORE_TIMEOUT, self.redis_cache.revoke_session(data.claims.session_id(), ttl))
-            .await
-            .map_err(|_| unrecorded())?
-            .map_err(|e| {
+        let revoke = tokio::time::timeout(
+            SESSION_STORE_TIMEOUT,
+            self.redis_cache.revoke_session(data.claims.session_id(), ttl),
+        );
+        let push_token = cmd.push_token.as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty() && t.len() <= MAX_PUSH_TOKEN_BYTES);
+        let unregister = async {
+            // Tenant and user come from the signed claims, never from the request.
+            match (push_token, data.claims.sub.parse::<uuid::Uuid>()) {
+                (Some(token), Ok(user_id)) => push_tokens.delete(data.claims.tenant_id, user_id, token).await,
+                _ => Ok(()),
+            }
+        };
+        // Both are attempted: one store being down must not spare the other.
+        let (revoked, unregistered) = tokio::join!(revoke, unregister);
+
+        let revoked = match revoked {
+            Ok(Ok(())) => true,
+            Ok(Err(e)) => {
                 tracing::warn!(err = %e, "could not record a sign-out");
-                unrecorded()
-            })?;
+                false
+            }
+            Err(_) => {
+                tracing::warn!("timed out recording a sign-out");
+                false
+            }
+        };
+        if let Err(e) = &unregistered {
+            tracing::warn!(err = %e, user_id = %data.claims.sub, "could not remove a push token at sign-out");
+        }
+        if !revoked || unregistered.is_err() {
+            return Err(AppError::ServiceUnavailable("Sign-out was not recorded; try again".into()));
+        }
         tracing::info!(user_id = %data.claims.sub, tenant_id = %data.claims.tenant_id, "User signed out");
         Ok(())
     }
