@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use logisticos_errors::{AppError, AppResult};
 use logisticos_types::{Coordinates, DriverId, TenantId};
-use logisticos_events::{producer::KafkaProducer, topics, envelope::Event};
+use logisticos_events::topics;
 use uuid::Uuid;
 
 use crate::{
@@ -12,7 +12,7 @@ use crate::{
     },
     domain::{
         entities::{ProofOfDelivery, PodPhoto, OtpCode, ProofOfPickup},
-        events::{PodCaptured, PickupCaptured},
+        events::{OutboxEvent, PodCaptured, PickupCaptured},
         repositories::{
             PodRepository, OtpRepository, PickupRepository, TelemetryRepository, TelemetryEntry,
             ShipmentBillingContext, ShipmentBillingContextSource,
@@ -42,7 +42,6 @@ pub struct PodService {
     /// Keeps pickup evidence partitioned from delivery evidence in R2.
     pop_storage:  Arc<dyn StorageAdapter>,
     sms:          Arc<dyn SmsAdapter>,
-    kafka:        Arc<KafkaProducer>,
     /// Resolves the shipment's billing track + declared value from order-intake
     /// at POP initiation. `None` when `ORDER_INTAKE_URL` is unset, in which case
     /// POP falls back to the client-supplied classification.
@@ -61,11 +60,10 @@ impl PodService {
         pod_storage: Arc<dyn StorageAdapter>,
         pop_storage: Arc<dyn StorageAdapter>,
         sms:         Arc<dyn SmsAdapter>,
-        kafka:       Arc<KafkaProducer>,
         shipment_ctx: Option<Arc<dyn ShipmentBillingContextSource>>,
         pin_policy:  DeliveryPinPolicy,
     ) -> Self {
-        Self { pod_repo, otp_repo, pickup_repo, telemetry, pod_storage, pop_storage, sms, kafka, shipment_ctx, pin_policy }
+        Self { pod_repo, otp_repo, pickup_repo, telemetry, pod_storage, pop_storage, sms, shipment_ctx, pin_policy }
     }
 
     /// Step 1: Driver initiates POD capture at delivery location.
@@ -347,7 +345,38 @@ impl PodService {
         // Finalize — validates evidence completeness
         pod.submit().map_err(|e| AppError::BusinessRule(e.to_string()))?;
         let pod_id = pod.id;
-        self.pod_repo.save(&pod).await.map_err(AppError::Internal)?;
+
+        // POD captured: payments reconciles COD and issues a payment receipt for
+        // customer-booked shipments. Stored with the POD; the relay sends it, so
+        // a Kafka outage neither fails the driver's submit nor loses the event.
+        let event = OutboxEvent::new(pod.id, topics::POD_CAPTURED, "pod.captured", tenant_id.inner(), PodCaptured {
+            pod_id:                 pod.id,
+            shipment_id:            pod.shipment_id,
+            task_id:                pod.task_id,
+            tenant_id:              tenant_id.inner(),
+            driver_id:              driver_id.inner(),
+            recipient_name:         pod.recipient_name.clone(),
+            has_signature:          pod.signature_data.is_some(),
+            photo_count:            pod.photos.len(),
+            otp_verified:           pod.otp_verified,
+            cod_amount_cents:       pod.cod_collected_cents.unwrap_or(0),
+            captured_at:            pod.captured_at.to_rfc3339(),
+            // device_timestamp forwarded for chain-of-custody audit; absent on older clients.
+            device_timestamp:       pod.device_timestamp.map(|t| t.to_rfc3339()),
+            // Soft audit flag written to billing workflow_metadata by payments consumer.
+            out_of_bounds_handover: pod.out_of_bounds_handover,
+            tenant_code:            cmd.tenant_code.clone(),
+            booked_by_customer:     cmd.booked_by_customer,
+            customer_id:            cmd.customer_id,
+            customer_email:         cmd.customer_email.clone(),
+            // customer_phone from driver app task screen — enables payments/engagement
+            // to send WhatsApp receipts without a cross-service customer lookup.
+            customer_phone:         cmd.customer_phone.clone(),
+        })
+        .map_err(|e| AppError::Internal(e.into()))?;
+        if !self.pod_repo.save_submitted(&pod, &event).await.map_err(AppError::Internal)? {
+            return Err(AppError::BusinessRule("POD has already been submitted".into()));
+        }
 
         if pin_waived {
             if let Err(e) = self.telemetry.append(TelemetryEntry {
@@ -376,43 +405,6 @@ impl PodService {
             if let Err(e) = self.otp_repo.save(&otp).await {
                 tracing::error!(error = %e, otp_id = %otp.id, "POD submitted but its delivery PIN was not marked used");
             }
-        }
-
-        // Publish POD captured event — payments service reconciles COD and
-        // issues a payment receipt for customer-booked shipments.
-        // Fire-and-forget: POD is already persisted; a Kafka outage must not
-        // fail the driver's submit. Missed events are recovered by reconciliation.
-        let event = Event::new("pod", "pod.captured", tenant_id.inner(), PodCaptured {
-            pod_id:                 pod.id,
-            shipment_id:            pod.shipment_id,
-            task_id:                pod.task_id,
-            tenant_id:              tenant_id.inner(),
-            driver_id:              driver_id.inner(),
-            recipient_name:         pod.recipient_name.clone(),
-            has_signature:          pod.signature_data.is_some(),
-            photo_count:            pod.photos.len(),
-            otp_verified:           pod.otp_verified,
-            cod_amount_cents:       pod.cod_collected_cents.unwrap_or(0),
-            captured_at:            pod.captured_at.to_rfc3339(),
-            // device_timestamp forwarded for chain-of-custody audit; absent on older clients.
-            device_timestamp:       pod.device_timestamp.map(|t| t.to_rfc3339()),
-            // Soft audit flag written to billing workflow_metadata by payments consumer.
-            out_of_bounds_handover: pod.out_of_bounds_handover,
-            tenant_code:            cmd.tenant_code.clone(),
-            booked_by_customer:     cmd.booked_by_customer,
-            customer_id:            cmd.customer_id,
-            customer_email:         cmd.customer_email.clone(),
-            // customer_phone from driver app task screen — enables payments/engagement
-            // to send WhatsApp receipts without a cross-service customer lookup.
-            customer_phone:         cmd.customer_phone.clone(),
-        });
-        if let Err(e) = self.kafka.publish_event(topics::POD_CAPTURED, &event).await {
-            tracing::error!(
-                error = %e,
-                pod_id = %pod_id,
-                shipment_id = %pod.shipment_id,
-                "POD_CAPTURED event publish failed — POD saved, event will be reconciled"
-            );
         }
 
         // Append telemetry log entry (fire-and-forget — never block the POD submit).
@@ -656,7 +648,34 @@ impl PodService {
 
         pop.submit();
         let pop_id = pop.id;
-        self.pickup_repo.save(&pop).await.map_err(AppError::Internal)?;
+
+        // PickupCaptured: driver-ops marks the task IN_PROGRESS; payments opens
+        // the billing chain of custody for Track A/B invoicing.
+        let event = OutboxEvent::new(pop.id, topics::PICKUP_CAPTURED, "pickup.captured", tenant_id.inner(), PickupCaptured {
+            pop_id:               pop.id,
+            shipment_id:          pop.shipment_id,
+            task_id:              pop.task_id,
+            tenant_id:            tenant_id.inner(),
+            driver_id:            driver_id.inner(),
+            geofence_verified:    pop.geofence_verified,
+            out_of_bounds_handover: pop.out_of_bounds_handover,
+            barcode_scanned:      pop.barcode_scanned,
+            // Billing routing — "balikbayan" triggers Track A driver ledger debit.
+            service_code:         pop.service_code.clone(),
+            declared_value_cents: pop.declared_value_cents,
+            cash_collected_cents: pop.cash_collected_cents,
+            actual_weight_g:      pop.actual_weight_g,
+            declared_weight_g:    pop.declared_weight_g,
+            weight_overage_ratio: pop.weight_overage_ratio(),
+            photo_s3_key:         pop.photo_s3_key.clone(),
+            captured_at:          pop.captured_at.to_rfc3339(),
+            device_timestamp:     pop.device_timestamp.map(|t| t.to_rfc3339()),
+            tenant_code,
+        })
+        .map_err(|e| AppError::Internal(e.into()))?;
+        if !self.pickup_repo.save_submitted(&pop, &event).await.map_err(AppError::Internal)? {
+            return Err(AppError::BusinessRule("POP has already been submitted".into()));
+        }
 
         // Append telemetry log (fire-and-forget).
         let device_ts = pop.device_timestamp.unwrap_or(pop.captured_at);
@@ -695,37 +714,6 @@ impl PodService {
             metadata:         tele_meta,
         }).await {
             tracing::warn!(error = %e, pop_id = %pop_id, "Failed to append pop_submitted telemetry — non-fatal");
-        }
-
-        // Publish PickupCaptured — driver-ops marks task IN_PROGRESS; payments opens
-        // the billing chain of custody for Track A/B invoicing.
-        let event = Event::new("pod", "pickup.captured", tenant_id.inner(), PickupCaptured {
-            pop_id:               pop.id,
-            shipment_id:          pop.shipment_id,
-            task_id:              pop.task_id,
-            tenant_id:            tenant_id.inner(),
-            driver_id:            driver_id.inner(),
-            geofence_verified:    pop.geofence_verified,
-            out_of_bounds_handover: pop.out_of_bounds_handover,
-            barcode_scanned:      pop.barcode_scanned,
-            // Billing routing — "balikbayan" triggers Track A driver ledger debit.
-            service_code:         pop.service_code.clone(),
-            declared_value_cents: pop.declared_value_cents,
-            cash_collected_cents: pop.cash_collected_cents,
-            actual_weight_g:      pop.actual_weight_g,
-            declared_weight_g:    pop.declared_weight_g,
-            weight_overage_ratio: pop.weight_overage_ratio(),
-            photo_s3_key:         pop.photo_s3_key.clone(),
-            captured_at:          pop.captured_at.to_rfc3339(),
-            device_timestamp:     pop.device_timestamp.map(|t| t.to_rfc3339()),
-            tenant_code,
-        });
-        if let Err(e) = self.kafka.publish_event(topics::PICKUP_CAPTURED, &event).await {
-            tracing::error!(
-                error = %e,
-                pop_id = %pop_id,
-                "PICKUP_CAPTURED event publish failed — POP saved, event will be reconciled"
-            );
         }
 
         tracing::info!(pop_id = %pop_id, shipment_id = %pop.shipment_id, driver_id = %driver_id, "POP submitted");

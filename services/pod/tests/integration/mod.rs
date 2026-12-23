@@ -23,7 +23,7 @@ use logisticos_pod::{
         storage::{PresignedUpload, StorageAdapter},
     },
 };
-use logisticos_events::producer::KafkaProducer;
+use logisticos_pod::domain::events::OutboxEvent;
 
 const JWT_SECRET: &str = "test-secret-key-for-logisticos-testing";
 /// The recipient phone order-intake holds on every booking in this suite.
@@ -46,6 +46,10 @@ impl PodRepository for InMemoryPodRepo {
     async fn find_by_shipment(&self, tenant_id: Uuid, sid: Uuid) -> anyhow::Result<Option<ProofOfDelivery>> {
         Ok(self.store.lock().unwrap().values()
             .find(|p| p.tenant_id == tenant_id && p.shipment_id == sid).cloned())
+    }
+    async fn save_submitted(&self, pod: &ProofOfDelivery, _event: &OutboxEvent) -> anyhow::Result<bool> {
+        self.save(pod).await?;
+        Ok(true)
     }
     async fn save(&self, pod: &ProofOfDelivery) -> anyhow::Result<()> {
         self.store.lock().unwrap().insert(pod.id, pod.clone());
@@ -107,6 +111,10 @@ impl PickupRepository for InMemoryPickupRepo {
         Ok(self.store.lock().unwrap().values()
             .find(|p| p.tenant_id == tenant_id && p.shipment_id == sid && p.status == PopStatus::Submitted)
             .cloned())
+    }
+    async fn save_submitted(&self, pop: &ProofOfPickup, _event: &OutboxEvent) -> anyhow::Result<bool> {
+        self.save(pop).await?;
+        Ok(true)
     }
     async fn save(&self, pop: &ProofOfPickup) -> anyhow::Result<()> {
         self.store.lock().unwrap().insert(pop.id, pop.clone());
@@ -183,15 +191,6 @@ impl SmsAdapter for MockSms {
     }
 }
 
-/// rdkafka's in-process mock broker. Leaked so it outlives every router built from it.
-fn mock_brokers() -> String {
-    let cluster = rdkafka::mocking::MockCluster::new(1).expect("mock kafka cluster");
-    let brokers = cluster.bootstrap_servers();
-    assert!(!brokers.is_empty());
-    Box::leak(Box::new(cluster));
-    brokers
-}
-
 // ─────────────────────────────────────────────────────────────────────────────
 // App builder
 // ─────────────────────────────────────────────────────────────────────────────
@@ -227,7 +226,6 @@ impl TestHarness {
     }
 
     fn build_app(&self) -> Router {
-        let kafka = Arc::new(KafkaProducer::new(&mock_brokers()).expect("kafka producer"));
         let svc = Arc::new(PodService::new(
             Arc::new(self.pod_repo.clone()),
             Arc::new(self.otp_repo.clone()),
@@ -236,7 +234,6 @@ impl TestHarness {
             Arc::new(self.storage.clone()),
             Arc::new(self.storage.clone()),
             Arc::new(self.sms.clone()),
-            kafka,
             Some(Arc::new(BookingSource)),
             self.pin_policy.clone(),
         ));

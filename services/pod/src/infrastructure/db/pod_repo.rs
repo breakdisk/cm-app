@@ -1,11 +1,13 @@
 use async_trait::async_trait;
-use sqlx::PgPool;
+use sqlx::{PgExecutor, PgPool};
 use uuid::Uuid;
 use serde_json;
 use crate::domain::{
     entities::{ProofOfDelivery, PodStatus, PodPhoto},
+    events::OutboxEvent,
     repositories::PodRepository,
 };
+use super::outbox;
 
 pub struct PgPodRepository {
     pool: PgPool,
@@ -131,53 +133,73 @@ impl PodRepository for PgPodRepository {
     }
 
     async fn save(&self, pod: &ProofOfDelivery) -> anyhow::Result<()> {
-        let status = status_str(pod.status);
-        let photos = serde_json::to_value(&pod.photos)?;
-        sqlx::query(
-            r#"INSERT INTO pod.proofs
-                   (id, tenant_id, shipment_id, task_id, driver_id, status,
-                    signature_data, recipient_name, photos,
-                    capture_lat, capture_lng, geofence_verified,
-                    out_of_bounds_handover, device_timestamp,
-                    otp_verified, otp_id, cod_collected_cents,
-                    requires_photo, requires_signature,
-                    captured_at, created_at, pin_exception)
-               VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22)
-               ON CONFLICT (id) DO UPDATE SET
-                   status                 = EXCLUDED.status,
-                   signature_data         = EXCLUDED.signature_data,
-                   photos                 = EXCLUDED.photos,
-                   out_of_bounds_handover = EXCLUDED.out_of_bounds_handover,
-                   device_timestamp       = EXCLUDED.device_timestamp,
-                   otp_verified           = EXCLUDED.otp_verified,
-                   otp_id                 = EXCLUDED.otp_id,
-                   cod_collected_cents    = EXCLUDED.cod_collected_cents,
-                   pin_exception          = EXCLUDED.pin_exception"#
-        )
-        .bind(pod.id)
-        .bind(pod.tenant_id)
-        .bind(pod.shipment_id)
-        .bind(pod.task_id)
-        .bind(pod.driver_id)
-        .bind(status)
-        .bind(&pod.signature_data)
-        .bind(&pod.recipient_name)
-        .bind(photos)
-        .bind(pod.capture_lat)
-        .bind(pod.capture_lng)
-        .bind(pod.geofence_verified)
-        .bind(pod.out_of_bounds_handover)
-        .bind(pod.device_timestamp)
-        .bind(pod.otp_verified)
-        .bind(pod.otp_id)
-        .bind(pod.cod_collected_cents)
-        .bind(pod.requires_photo)
-        .bind(pod.requires_signature)
-        .bind(pod.captured_at)
-        .bind(pod.created_at)
-        .bind(&pod.pin_exception)
-        .execute(&self.pool)
-        .await?;
+        upsert(&self.pool, pod, "").await?;
         Ok(())
     }
+
+    async fn save_submitted(&self, pod: &ProofOfDelivery, event: &OutboxEvent) -> anyhow::Result<bool> {
+        let mut tx = self.pool.begin().await?;
+        if upsert(&mut *tx, pod, " WHERE p.status = 'draft'").await? == 0 {
+            return Ok(false);
+        }
+        outbox::insert(&mut tx, event).await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+}
+
+async fn upsert<'e>(
+    executor: impl PgExecutor<'e>,
+    pod: &ProofOfDelivery,
+    only_if: &str,
+) -> anyhow::Result<u64> {
+    let status = status_str(pod.status);
+    let photos = serde_json::to_value(&pod.photos)?;
+    let sql = format!(
+        r#"INSERT INTO pod.proofs AS p
+               (id, tenant_id, shipment_id, task_id, driver_id, status,
+                signature_data, recipient_name, photos,
+                capture_lat, capture_lng, geofence_verified,
+                out_of_bounds_handover, device_timestamp,
+                otp_verified, otp_id, cod_collected_cents,
+                requires_photo, requires_signature,
+                captured_at, created_at, pin_exception)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22)
+           ON CONFLICT (id) DO UPDATE SET
+               status                 = EXCLUDED.status,
+               signature_data         = EXCLUDED.signature_data,
+               photos                 = EXCLUDED.photos,
+               out_of_bounds_handover = EXCLUDED.out_of_bounds_handover,
+               device_timestamp       = EXCLUDED.device_timestamp,
+               otp_verified           = EXCLUDED.otp_verified,
+               otp_id                 = EXCLUDED.otp_id,
+               cod_collected_cents    = EXCLUDED.cod_collected_cents,
+               pin_exception          = EXCLUDED.pin_exception{only_if}"#
+    );
+    let done = sqlx::query(&sql)
+    .bind(pod.id)
+    .bind(pod.tenant_id)
+    .bind(pod.shipment_id)
+    .bind(pod.task_id)
+    .bind(pod.driver_id)
+    .bind(status)
+    .bind(&pod.signature_data)
+    .bind(&pod.recipient_name)
+    .bind(photos)
+    .bind(pod.capture_lat)
+    .bind(pod.capture_lng)
+    .bind(pod.geofence_verified)
+    .bind(pod.out_of_bounds_handover)
+    .bind(pod.device_timestamp)
+    .bind(pod.otp_verified)
+    .bind(pod.otp_id)
+    .bind(pod.cod_collected_cents)
+    .bind(pod.requires_photo)
+    .bind(pod.requires_signature)
+    .bind(pod.captured_at)
+    .bind(pod.created_at)
+    .bind(&pod.pin_exception)
+    .execute(executor)
+    .await?;
+    Ok(done.rows_affected())
 }

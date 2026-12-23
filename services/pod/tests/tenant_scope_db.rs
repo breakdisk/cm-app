@@ -14,7 +14,6 @@ use sqlx::{postgres::PgPoolOptions, PgPool};
 use uuid::Uuid;
 
 use logisticos_errors::AppError;
-use logisticos_events::producer::KafkaProducer;
 use logisticos_pod::application::services::PodService;
 use logisticos_pod::domain::entities::{ProofOfDelivery, ProofOfPickup};
 use logisticos_pod::domain::repositories::{PickupRepository, PodRepository};
@@ -71,7 +70,6 @@ fn service_with(
         Arc::new(NoStorage),
         Arc::new(NoStorage),
         Arc::new(NoOpSmsAdapter),
-        Arc::new(KafkaProducer::new("localhost:9092").expect("producer")),
         ctx,
         DeliveryPinPolicy::default(),
     )
