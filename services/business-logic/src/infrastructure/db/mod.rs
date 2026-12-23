@@ -8,6 +8,7 @@ use chrono::{DateTime, Utc};
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use crate::application::inactivity::SpellProgress;
 use crate::domain::entities::rule::{
     AutomationRule, RuleAction, RuleCondition, RuleTrigger,
 };
@@ -353,5 +354,56 @@ impl crate::application::attempts::AttemptStore for PgAttemptStore {
         .await?;
         tx.commit().await?;
         Ok(Some(u32::try_from(count).unwrap_or(u32::MAX)))
+    }
+}
+
+/// Postgres-backed `SpellStore`: `business_logic.inactivity_runs`, so a restart
+/// does not run a rule again.
+pub struct PgSpellStore {
+    pool: PgPool,
+}
+
+impl PgSpellStore {
+    pub fn new(pool: PgPool) -> Self {
+        Self { pool }
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::application::inactivity::SpellStore for PgSpellStore {
+    async fn progress(&self, tenant_id: Uuid, rule_id: Uuid, spell: Uuid) -> anyhow::Result<SpellProgress> {
+        let row: Option<(i32, bool)> = sqlx::query_as(
+            "SELECT actions_done, completed FROM business_logic.inactivity_runs \
+             WHERE tenant_id = $1 AND rule_id = $2 AND spell_id = $3",
+        )
+        .bind(tenant_id)
+        .bind(rule_id)
+        .bind(spell)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map_or_else(SpellProgress::default, |(actions_done, completed)| SpellProgress {
+            actions_done: usize::try_from(actions_done).unwrap_or(0),
+            completed,
+        }))
+    }
+
+    async fn save(&self, tenant_id: Uuid, rule_id: Uuid, spell: Uuid, progress: SpellProgress) -> anyhow::Result<()> {
+        sqlx::query(
+            "INSERT INTO business_logic.inactivity_runs \
+                 (tenant_id, rule_id, spell_id, actions_done, completed) \
+             VALUES ($1, $2, $3, $4, $5) \
+             ON CONFLICT (tenant_id, rule_id, spell_id) DO UPDATE \
+             SET actions_done = EXCLUDED.actions_done, \
+                 completed = EXCLUDED.completed, \
+                 updated_at = now()",
+        )
+        .bind(tenant_id)
+        .bind(rule_id)
+        .bind(spell)
+        .bind(i32::try_from(progress.actions_done)?)
+        .bind(progress.completed)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
     }
 }
