@@ -596,6 +596,8 @@ impl ShipmentService {
         let takes_pieces = express_box
             || matches!(service_type, ServiceType::Balikbayan | ServiceType::International);
         let is_per_piece = takes_pieces && has_pieces;
+        // It is freight all the same: not an express parcel due tomorrow.
+        let promised = if express_box { "international" } else { service_type.as_str() };
         let weight = ShipmentWeight::from_grams(cmd.weight_grams);
         // A household is tonnes, not a 70 kg parcel; its weight is the
         // catalogue's sum, signed into its quote.
@@ -891,7 +893,7 @@ impl ShipmentService {
             // Only a whole-home move books a slot, and only its own path sets it.
             scheduled_pickup_at: cmd.home_booking.as_ref().map(|h| h.move_at),
             sla_due_at: crate::domain::value_objects::service_promise::sla_due_at(
-                service_type.as_str(),
+                promised,
                 now,
                 cmd.home_booking.as_ref().map(|h| h.move_at),
                 self.sla_offset,
@@ -958,7 +960,7 @@ impl ShipmentService {
                 total_fee_cents,
                 currency:             fee_currency,
                 weight_grams:         billable_grams,
-                estimated_delivery:   sla_label(service_type.as_str()).to_string(),
+                estimated_delivery:   sla_label(promised).to_string(),
                 booked_by_customer:   shipment.booked_by_customer,
                 auto_dispatch:        shipment.auto_dispatch,
                 special_instructions: shipment.special_instructions.clone(),
