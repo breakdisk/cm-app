@@ -177,25 +177,6 @@ pub struct DriverAssigned {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DeliveryCompleted {
-    pub shipment_id: Uuid,
-    pub driver_id: Uuid,
-    pub pod_id: Uuid,
-    pub delivered_at: String,
-    pub recipient_name: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DeliveryFailed {
-    pub shipment_id: Uuid,
-    pub driver_id: Uuid,
-    pub reason: String,
-    pub attempted_at: String,
-    pub attempt_number: u32,
-    pub next_attempt_scheduled: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LocationUpdated {
     pub driver_id: Uuid,
     pub lat: f64,
