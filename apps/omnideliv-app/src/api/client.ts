@@ -34,7 +34,7 @@ export async function authHeaders(): Promise<Record<string, string>> {
  */
 let inFlightRefresh: Promise<string | null> | null = null;
 
-function refreshOnce(): Promise<string | null> {
+export function refreshOnce(): Promise<string | null> {
   if (!inFlightRefresh) {
     inFlightRefresh = refreshSession().finally(() => {
       inFlightRefresh = null;

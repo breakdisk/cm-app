@@ -253,10 +253,13 @@ export async function refreshSession(): Promise<string | null> {
     return null;
   }
   if (signOutCount !== signOutsAtStart) return null;
-  if (!res.ok) {
+  // Only a refusal ends the session. A broken server or a full rate limit is
+  // like being offline: keep the tokens and let a later request try again.
+  if (res.status === 401 || res.status === 403) {
     await clearSession();
     return null;
   }
+  if (!res.ok) return null;
 
   const body = (await res.json().catch(() => ({}))) as {
     data?: { access_token?: string; refresh_token?: string };
@@ -265,10 +268,8 @@ export async function refreshSession(): Promise<string | null> {
   // and the first write below.
   if (signOutCount !== signOutsAtStart) return null;
   const token = body.data?.access_token;
-  if (!token) {
-    await clearSession();
-    return null;
-  }
+  // Not our server's answer: a hotel or cafe Wi-Fi page also says 200.
+  if (!token) return null;
 
   cachedToken = token;
   // Both writes are queued before anything else can run, so a sign-out that

@@ -10,8 +10,7 @@
 import { useCallback, useRef, useState } from "react";
 import { fetch as expoFetch } from "expo/fetch";
 
-import { API_BASE, authHeaders } from "../api/client";
-import { refreshSession } from "@/api/auth";
+import { API_BASE, authHeaders, refreshOnce } from "../api/client";
 import type { MeshEvent } from "../api/mesh";
 import { parseSseChunk } from "../api/sse";
 
@@ -60,7 +59,7 @@ export function useMeshRun() {
       // before a single frame arrives. That surfaced as "Lost the connection",
       // which reads like a network problem and is not one.
       if (res.status === 401) {
-        const token = await refreshSession();
+        const token = await refreshOnce();
         if (token) {
           res = await expoFetch(`${API_BASE}/v1/omnideliv/mesh/run`, {
             method: "POST",

@@ -131,6 +131,25 @@ describe("a refresh and a sign-out that overlap", () => {
     await expect(SecureStore.getItemAsync("refresh_token")).resolves.toBe("next-session");
   });
 
+  it.each([
+    ["the server is broken", { ok: false, status: 503 }],
+    ["too many requests were made", { ok: false, status: 429 }],
+    ["a Wi-Fi sign-in page answers", { ok: true, status: 200, json: async () => { throw new Error("html"); } }],
+  ])("keeps the session when %s", async (_why, answer) => {
+    fetchMock.mockResolvedValueOnce(answer);
+
+    await expect(refreshSession()).resolves.toBeNull();
+    const kept = await SecureStore.getItemAsync("refresh_token");
+    expect(kept).toBeTruthy();
+
+    fetchMock.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: async () => ({ data: { access_token: "fresh", refresh_token: "refresh-2" } }),
+    });
+    await expect(refreshSession()).resolves.toBe("fresh");
+  });
+
   it("an automatic sign-out after a refused refresh tells the server nothing", async () => {
     fetchMock.mockResolvedValue({ ok: false, status: 401 });
 
