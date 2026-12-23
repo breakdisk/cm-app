@@ -486,6 +486,63 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/CodedError" }
 
+  /internal/shipments/{shipment_id}/stop:
+    post:
+      operationId: stopShipment
+      tags: [Neighborhood Stores]
+      summary: Stop a parcel at a hub or a store (service to service)
+      description: |
+        Called by order-intake. Behind the internal secret, always enforced. The
+        cancellation's own changes without a cancellation event. Asking again
+        returns the first answer.
+      security:
+        - internalSecret: []
+      parameters:
+        - { name: shipment_id, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [tenant_id, actor_id, reason_code, at_hub]
+              properties:
+                tenant_id: { type: string, format: uuid }
+                actor_id: { type: string, format: uuid }
+                reason_code:
+                  type: string
+                  enum: [customer_request, merchant_request, wrong_address, unreachable, damaged, other]
+                note: { type: string, maxLength: 500 }
+                at_hub:
+                  type: boolean
+                  description: order-intake has the shipment as at_hub
+      responses:
+        "200":
+          description: Stopped
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  held_by: { type: string, enum: [hub, store] }
+        "401":
+          description: Missing or wrong internal secret
+        "404":
+          description: not_found
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CodedError" }
+        "409":
+          description: |
+            Refused: not_at_hub, with_driver, with_carrier, with_rider,
+            already_returning, not_eligible or shipment_finished.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CodedError" }
+        "422":
+          description: Unknown reason_code, or a missing or too long note
+
+
 components:
   securitySchemes:
     internalSecret:

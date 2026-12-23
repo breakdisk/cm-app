@@ -204,3 +204,48 @@ One custody topic instead of the spec's four keeps each parcel's scans in order.
 5. Store screens and admin screens.
 
 Everything sits behind a store being `active`, so nothing changes for a tenant with no stores.
+
+## Added 2026-12-23: second approver, and stop and return
+
+### Second approver
+
+A settlement is approved by someone other than the person who drafted it, and other than anyone who entered an adjustment it contains. The payer may be any of them.
+
+- `POST /v1/partner-settlements/:id/approve` on a draft answers 409 `second_person_required` for those people. The zero-total refusal and "approving an approved settlement returns it" stay as they are.
+- The database refuses it too: the settlement guard trigger raises on `draft -> approved` when `approved_by` drafted it or is the `actor_id` of one of its `adjustment` entries.
+- There is no exception by amount or by role.
+
+### Stop and return
+
+Staff stop a parcel that is at a hub or a store. It is not a cancellation: `shipment.cancelled` is never published, so nothing is refunded and no other service reacts. The store earns no delivery fee.
+
+`POST /v1/shipments/:id/stop-and-return` (order-intake), permission `dispatch:reroute`, never a partner-bound token.
+
+    { reason_code, note? }
+    200 { data: { held_by: "hub" | "store", status } }
+
+- `reason_code`: `customer_request`, `merchant_request`, `wrong_address`, `unreachable`, `damaged`, `other`. `note` is at most 500 characters and required for `other`.
+- The timeline is readable by customers and merchants, so it gets the reason code and never the note.
+- order-intake refuses a shipment that has not reached a hub (`not_at_hub`: cancel it instead) or is finished (`shipment_finished`). Then it asks dispatch, which decides.
+
+`POST /v1/internal/shipments/:shipment_id/stop` (dispatch, internal secret always enforced)
+
+    { tenant_id, actor_id, reason_code, note?, at_hub }
+    200 { held_by }     409 { error: { code, message } }
+
+`at_hub` says that order-intake has the shipment as `at_hub`. In one transaction, under the queue row's lock:
+
+| Open store job | Answer |
+|---|---|
+| none, `at_hub`, no driver, no carrier | `held_by: hub` |
+| none, otherwise | 409 `not_at_hub`, `with_driver` or `with_carrier` |
+| `reserved`, still at the hub | job `cancelled`, `held_by: hub` |
+| `reserved` on the way, `at_store`, `assigned`, `failed` | job `return_pending`, `held_by: store` |
+| `out_for_delivery`, or scanned out to a rider | 409 `with_rider` |
+| `return_pending` | 409 `already_returning` |
+
+Whole-home moves and marketplace bookings are `not_eligible`. A shipment cancelled the ordinary way is `shipment_finished`.
+
+The stop reuses the cancellation's own transaction body: the queue row is `cancelled`, open offers close, a rider who has not scanned the parcel out loses the task, and `dispatch.shipment_cancellations` keeps every later path from dispatching it. The job's reason stays `shipment_cancelled`, which hub-ops and order-intake already read. `dispatch.shipment_stops` (append-only: shipment, tenant, actor, reason code, note, held by, time) is the audit record. Asking again returns the first answer.
+
+Then order-intake writes the timeline with the actor and reason code: `held_by: hub` sets the shipment to `returned`; `held_by: store` leaves the status, and the hub's return scan sets `returned` as it does today. If order-intake fails after dispatch has answered, asking again finishes it.

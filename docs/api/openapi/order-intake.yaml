@@ -355,6 +355,62 @@ paths:
                     items:
                       type: string
 
+  /shipments/{id}/stop-and-return:
+    post:
+      operationId: stopAndReturnShipment
+      tags: [Shipments]
+      summary: Stop a parcel that is at a hub or a store
+      description: |
+        Tenant staff with dispatch:reroute; a partner-bound token is refused. Not
+        a cancellation: nothing is refunded and no cancellation is published.
+        held_by hub sets the shipment to returned. held_by store leaves the
+        status until the hub scans the parcel back. The timeline gets the reason
+        code, never the note. Asking again returns the first answer.
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [reason_code]
+              properties:
+                reason_code:
+                  type: string
+                  enum: [customer_request, merchant_request, wrong_address, unreachable, damaged, other]
+                note:
+                  type: string
+                  maxLength: 500
+                  description: Required for other
+      responses:
+        "200":
+          description: Stopped
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      held_by: { type: string, enum: [hub, store] }
+                      status: { type: string }
+        "403":
+          description: Not permitted
+        "404":
+          description: not_found
+        "409":
+          description: |
+            Refused: not_at_hub, shipment_finished, with_driver, with_carrier,
+            with_rider, already_returning or not_eligible, as
+            {"error":{"code","message"}}.
+        "422":
+          description: Unknown reason_code, or a missing or too long note
+        "503":
+          description: Dispatch could not be asked; nothing was written
+
+
 components:
   securitySchemes:
     bearerAuth:

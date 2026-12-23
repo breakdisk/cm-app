@@ -406,6 +406,8 @@ pub struct ShipmentService {
     pub home_rates: crate::domain::value_objects::home_move::HomeRates,
     /// The teams each date has, and a move's reserved lead.
     pub home_teams: Arc<crate::infrastructure::http::home_capacity_client::HomeTeamsClient>,
+    /// Mesh-internal dispatch, for stop and return. Unconfigured, it answers 503.
+    pub stop_dispatch: Arc<crate::infrastructure::http::dispatch_stop_client::DispatchStopClient>,
     /// Driving distance for a quote. The straight line until one is set.
     pub router: Arc<dyn crate::infrastructure::external::RoadRouter>,
     /// Offset for the SLA day boundary (`SLA__UTC_OFFSET_HOURS`, default +08:00).
@@ -446,6 +448,7 @@ impl ShipmentService {
             promotions: None,
             home_rates: Default::default(),
             home_teams: Arc::new(crate::infrastructure::http::home_capacity_client::HomeTeamsClient::new(None, None)),
+            stop_dispatch: Arc::new(crate::infrastructure::http::dispatch_stop_client::DispatchStopClient::new(None)),
             router: Arc::new(crate::infrastructure::external::DirectRouter),
             sla_offset: crate::config::SlaConfig::default().offset(),
         }
@@ -466,6 +469,13 @@ impl ShipmentService {
     #[must_use]
     pub fn with_home_teams(mut self, client: crate::infrastructure::http::home_capacity_client::HomeTeamsClient) -> Self {
         self.home_teams = Arc::new(client);
+        self
+    }
+
+    #[must_use]
+    pub fn with_dispatch_stop(mut self, dispatch_url: Option<String>) -> Self {
+        self.stop_dispatch =
+            Arc::new(crate::infrastructure::http::dispatch_stop_client::DispatchStopClient::new(dispatch_url));
         self
     }
 

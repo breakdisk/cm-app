@@ -13,6 +13,7 @@ use uuid::Uuid;
 
 use logisticos_auth::{claims::Claims, internal::InternalGuard, jwt::JwtService, rbac::permissions};
 use logisticos_dispatch::api::http::{partner_internal_router, router, AppState};
+use logisticos_dispatch::application::commands::QuickDispatchCommand;
 use logisticos_dispatch::application::services::{DriverAssignmentService, OfferService, PartnerDelivery};
 use logisticos_dispatch::application::services::NearestNeighbour;
 use logisticos_dispatch::domain::entities::partner_job::JobStatus;
@@ -21,7 +22,7 @@ use logisticos_dispatch::infrastructure::db::{
     BatchOutcome, BatchRefusal, ClaimOutcome, DispatchQueueRepository, PgDispatchQueueRepository,
     PgDriverAssignmentRepository, PgDriverAvailabilityRepository, PgDriverProfilesRepository,
     PgRouteRepository, PgTaskOfferRepository, StoreReserveOutcome as Reserve,
-    StoreReserveRefusal as Refusal, StoreReserveRequest, UnassignOutcome,
+    StoreReserveRefusal as Refusal, StoreReserveRequest, UnassignOutcome, RescheduleOutcome,
 };
 use logisticos_dispatch::infrastructure::messaging::hub_dispatch_consumer::{handle_carrier_asked, handle_hub_dispatch};
 use logisticos_dispatch::infrastructure::messaging::partner_consumers::{
@@ -29,6 +30,7 @@ use logisticos_dispatch::infrastructure::messaging::partner_consumers::{
 };
 use logisticos_events::producer::KafkaProducer;
 use logisticos_events::topics::{DELIVERY_COMPLETED, DELIVERY_FAILED};
+use logisticos_types::TenantId;
 use support::*;
 
 const SECRET: &str = "test-secret-test-secret-test-secret";
@@ -1213,6 +1215,400 @@ async fn a_failed_attempt_is_dated_by_the_server_never_by_the_phone() {
             Some(t) => assert_eq!(at, t.parse::<chrono::DateTime<Utc>>().expect("time")),
             // The envelope time, set as the event is built.
             None => assert!(at >= before - chrono::Duration::seconds(1) && at <= Utc::now(), "{at}"),
+        }
+    }
+    e.done().await;
+}
+
+// ── Stop and return ──────────────────────────────────────────────────────────
+
+async fn stop_call(app: Router, shipment: Uuid, secret: &str, body: serde_json::Value) -> (u16, serde_json::Value) {
+    let req = Request::builder()
+        .method("POST")
+        .uri(format!("/v1/internal/shipments/{shipment}/stop"))
+        .header("x-internal-secret", secret)
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .expect("request");
+    let res = app.oneshot(req).await.expect("response");
+    let status = res.status().as_u16();
+    let bytes = axum::body::to_bytes(res.into_body(), 1 << 20).await.expect("body");
+    (status, serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null))
+}
+
+fn stop_body(tenant: Uuid, at_hub: bool) -> serde_json::Value {
+    serde_json::json!({
+        "tenant_id": tenant, "actor_id": Uuid::new_v4(),
+        "reason_code": "damaged", "note": "torn box", "at_hub": at_hub,
+    })
+}
+
+async fn stop(e: &Env, shipment: Uuid, at_hub: bool) -> (u16, String) {
+    let (status, body) = stop_call(e.internal_app(), shipment, "k", stop_body(e.tenant, at_hub)).await;
+    let what = body["held_by"].as_str().or_else(|| body["error"]["code"].as_str()).unwrap_or("");
+    (status, what.to_string())
+}
+
+fn held(by: &str) -> (u16, String) {
+    (200, by.to_string())
+}
+
+fn refused(code: &str) -> (u16, String) {
+    (409, code.to_string())
+}
+
+async fn stops_of(e: &Env, shipment: Uuid) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM dispatch.shipment_stops WHERE shipment_id = $1")
+        .bind(shipment)
+        .fetch_one(&e.pool)
+        .await
+        .expect("stops")
+}
+
+async fn run(e: &Env, sql: &str, id: Uuid) {
+    sqlx::query(sql).bind(id).execute(&e.pool).await.expect("sql");
+}
+
+/// A refusal writes nothing at all.
+async fn assert_untouched(e: &Env, shipment: Uuid, queue: &str) {
+    assert_eq!(stops_of(e, shipment).await, 0);
+    assert_eq!(queue_state(&e.pool, shipment).await.0, queue);
+    let cancelled: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM dispatch.shipment_cancellations WHERE shipment_id = $1")
+        .bind(shipment)
+        .fetch_one(&e.pool)
+        .await
+        .expect("cancellations");
+    assert_eq!(cancelled, 0);
+}
+
+/// A 1:1 assignment whose task driver-ops has not written yet.
+async fn assignment_in_flight(e: &Env, shipment: Uuid) {
+    let (route, driver) = (Uuid::new_v4(), e.rider(e.store).await);
+    sqlx::query(
+        "INSERT INTO dispatch.routes
+            (id, tenant_id, driver_id, vehicle_id, status, total_distance_km, estimated_duration_minutes, created_at)
+         VALUES ($1, $2, $3, $1, 'planned', 0, 0, NOW())",
+    )
+    .bind(route)
+    .bind(e.tenant)
+    .bind(driver)
+    .execute(&e.pool)
+    .await
+    .expect("route");
+    sqlx::query(
+        "INSERT INTO dispatch.driver_assignments (id, tenant_id, driver_id, route_id, status, assigned_at, shipment_id)
+         VALUES (gen_random_uuid(), $1, $2, $3, 'pending', NOW(), $4)",
+    )
+    .bind(e.tenant)
+    .bind(driver)
+    .bind(route)
+    .bind(shipment)
+    .execute(&e.pool)
+    .await
+    .expect("assignment");
+}
+
+#[tokio::test]
+async fn a_parcel_nobody_holds_is_stopped_at_the_hub_and_audited() {
+    let Some(e) = Env::new(10).await else { return };
+    let shipment = e.shipment(1).await;
+    let actor = Uuid::new_v4();
+    let mut body = stop_body(e.tenant, true);
+    body["actor_id"] = serde_json::json!(actor);
+
+    assert_eq!(stop_call(e.internal_app(), shipment, "wrong", body.clone()).await.0, 401);
+    assert_untouched(&e, shipment, "pending").await;
+
+    let first = stop_call(e.internal_app(), shipment, "k", body).await;
+    assert_eq!(first, (200, serde_json::json!({ "held_by": "hub" })));
+    assert_eq!(queue_state(&e.pool, shipment).await.0, "cancelled");
+    let row: (Uuid, Uuid, String, Option<String>, String) = sqlx::query_as(
+        "SELECT tenant_id, actor_id, reason_code, note, held_by FROM dispatch.shipment_stops WHERE shipment_id = $1",
+    )
+    .bind(shipment)
+    .fetch_one(&e.pool)
+    .await
+    .expect("audit");
+    assert_eq!(row, (e.tenant, actor, "damaged".into(), Some("torn box".into()), "hub".into()));
+
+    // Asking again, even as if it had moved on, gives the first answer.
+    assert_eq!(stop(&e, shipment, false).await, held("hub"));
+    assert_eq!(stops_of(&e, shipment).await, 1);
+
+    for sql in [
+        "UPDATE dispatch.shipment_stops SET note = 'x'",
+        "DELETE FROM dispatch.shipment_stops",
+        "TRUNCATE dispatch.shipment_stops",
+    ] {
+        assert!(sqlx::query(sql).execute(&e.pool).await.is_err(), "{sql}");
+    }
+    e.done().await;
+}
+
+#[tokio::test]
+async fn a_bad_reason_or_note_is_not_accepted() {
+    let Some(e) = Env::new(10).await else { return };
+    let shipment = e.shipment(1).await;
+    let long = "x".repeat(501);
+    for (reason, note) in [("lost", Some("n")), ("other", None), ("other", Some("  ")), ("damaged", Some(long.as_str()))] {
+        let mut body = stop_body(e.tenant, true);
+        body["reason_code"] = serde_json::json!(reason);
+        body["note"] = serde_json::json!(note);
+        assert_eq!(stop_call(e.internal_app(), shipment, "k", body).await.0, 422, "{reason} {note:?}");
+    }
+    assert_untouched(&e, shipment, "pending").await;
+    e.done().await;
+}
+
+#[tokio::test]
+async fn without_a_store_job_a_stop_needs_the_hub_and_nobody_else_on_it() {
+    let Some(e) = Env::new(20).await else { return };
+
+    let elsewhere = e.shipment(1).await;
+    assert_eq!(stop(&e, elsewhere, false).await, refused("not_at_hub"));
+    assert_untouched(&e, elsewhere, "pending").await;
+
+    let tasked = e.shipment(2).await;
+    task(&e.pool, e.tenant, Uuid::new_v4(), Uuid::new_v4(), tasked, "delivery", "pending").await;
+    assert_eq!(stop(&e, tasked, true).await, refused("with_driver"));
+    assert_eq!(stop(&e, tasked, false).await, refused("with_driver"));
+    assert_untouched(&e, tasked, "pending").await;
+
+    let in_flight = e.shipment(3).await;
+    assignment_in_flight(&e, in_flight).await;
+    assert_eq!(stop(&e, in_flight, true).await, refused("with_driver"));
+    assert_untouched(&e, in_flight, "pending").await;
+
+    // Claimed for a dispatch that has nothing to show yet.
+    let claimed = e.shipment(4).await;
+    run(&e, "UPDATE dispatch.dispatch_queue SET status = 'dispatched', dispatched_at = NOW() WHERE shipment_id = $1", claimed).await;
+    assert_eq!(stop(&e, claimed, true).await, refused("with_driver"));
+    assert_untouched(&e, claimed, "dispatched").await;
+
+    let booked = e.shipment(5).await;
+    hub_asks(&e, booked).await;
+    assert_eq!(stop(&e, booked, true).await, refused("with_carrier"));
+    assert_eq!(stops_of(&e, booked).await, 0);
+
+    // The hub asked a carrier itself: only the queue row says so.
+    let asked = e.shipment(6).await;
+    run(&e, "UPDATE dispatch.dispatch_queue SET carrier_asked_at = NOW() WHERE shipment_id = $1", asked).await;
+    assert_eq!(stop(&e, asked, true).await, refused("with_carrier"));
+    assert_untouched(&e, asked, "pending").await;
+
+    // The first driver handed it to the hub: nobody has it now.
+    let handed = e.shipment(7).await;
+    run(&e, "UPDATE dispatch.dispatch_queue SET status = 'dispatched', dispatched_at = NOW() - INTERVAL '1 hour' WHERE shipment_id = $1", handed).await;
+    task(&e.pool, e.tenant, Uuid::new_v4(), Uuid::new_v4(), handed, "delivery", "handed_to_hub").await;
+    run(&e, "UPDATE driver_ops.tasks SET completed_at = NOW() WHERE shipment_id = $1", handed).await;
+    assert_eq!(stop(&e, handed, true).await, held("hub"));
+
+    // An open gig offer does not block: the stop closes it.
+    let offered = e.shipment(8).await;
+    let (offer, driver) = gig_offer(&e, offered).await;
+    assert_eq!(stop(&e, offered, true).await, held("hub"));
+    let status: String = sqlx::query_scalar("SELECT status FROM dispatch.task_offers WHERE id = $1")
+        .bind(offer)
+        .fetch_one(&e.pool)
+        .await
+        .expect("offer");
+    assert_eq!(status, "cancelled");
+    let late = PgTaskOfferRepository::new(e.pool.clone()).claim(offer, driver).await.expect("claim");
+    assert!(!matches!(late, ClaimOutcome::Won { .. }), "{late:?}");
+    e.done().await;
+}
+
+#[tokio::test]
+async fn whole_home_marketplace_cancelled_and_delivered_shipments_are_not_stopped() {
+    let Some(e) = Env::new(10).await else { return };
+
+    let home = e.shipment(1).await;
+    run(&e, "UPDATE dispatch.dispatch_queue SET service_type = 'home_move' WHERE shipment_id = $1", home).await;
+    assert_eq!(stop(&e, home, true).await, refused("not_eligible"));
+    assert_untouched(&e, home, "pending").await;
+
+    let truck = e.shipment(2).await;
+    run(&e, "UPDATE dispatch.dispatch_queue SET status = 'held', marketplace_booking_id = gen_random_uuid() WHERE shipment_id = $1", truck).await;
+    assert_eq!(stop(&e, truck, true).await, refused("not_eligible"));
+    assert_untouched(&e, truck, "held").await;
+
+    let cancelled = e.shipment(3).await;
+    PgDispatchQueueRepository::new(e.pool.clone())
+        .cancel_for_shipment(e.tenant, cancelled)
+        .await
+        .expect("cancel");
+    assert_eq!(stop(&e, cancelled, true).await, refused("shipment_finished"));
+    assert_eq!(stops_of(&e, cancelled).await, 0);
+
+    let delivered = e.shipment(4).await;
+    task(&e.pool, e.tenant, Uuid::new_v4(), Uuid::new_v4(), delivered, "delivery", "completed").await;
+    assert_eq!(stop(&e, delivered, true).await, refused("shipment_finished"));
+    assert_untouched(&e, delivered, "pending").await;
+    e.done().await;
+}
+
+#[tokio::test]
+async fn a_store_job_is_stopped_according_to_where_the_parcel_is() {
+    let Some(e) = Env::new(20).await else { return };
+
+    let reserved = e.shipment(1).await;
+    let job = e.job_of(reserved).await;
+    assert_eq!(stop(&e, reserved, true).await, held("hub"));
+    assert_eq!(e.job(job).await.0, "cancelled");
+    assert_eq!(e.last_reason(job).await.as_deref(), Some("shipment_cancelled"));
+    assert_eq!(queue_state(&e.pool, reserved).await.0, "cancelled");
+    // Scanned out to the store after all: it has to come back.
+    e.scan(job, reserved, "in_transit", None, 1).await;
+    assert_eq!(e.job(job).await.0, "return_pending");
+    assert_eq!(stop(&e, reserved, true).await, held("hub"), "the first answer stands");
+
+    let moving = e.shipment(2).await;
+    let job = e.job_of(moving).await;
+    e.scan(job, moving, "in_transit", None, 1).await;
+    assert_eq!(stop(&e, moving, false).await, held("store"));
+    assert_eq!(e.job(job).await.0, "return_pending");
+
+    let (shelf, on_shelf) = e.shelved(3).await;
+    assert_eq!(stop(&e, shelf, true).await, held("store"));
+    assert_eq!(e.job(on_shelf).await.0, "return_pending");
+
+    let (held_back, assigned) = e.shelved(4).await;
+    let rider = e.rider(e.store).await;
+    e.batch(rider, &[assigned]).await;
+    let task_id = e.task_of(assigned).await;
+    assert_eq!(stop(&e, held_back, false).await, held("store"));
+    assert_eq!(e.job(assigned).await.0, "return_pending");
+    assert_eq!(e.task_row(task_id).await.0, "cancelled", "the rider loses the task");
+    assert_eq!(e.count("SELECT COUNT(*) FROM dispatch.driver_assignments WHERE status = 'accepted'").await, 0);
+
+    let (tried, failed) = e.shelved(5).await;
+    e.batch(rider, &[failed]).await;
+    let task_id = e.task_of(failed).await;
+    e.scan(failed, tried, "with_rider", Some(rider), 2).await;
+    e.outcome(DELIVERY_FAILED, task_id, rider, serde_json::json!({ "reason": "nobody home" })).await;
+    assert_eq!(e.job(failed).await.0, "failed");
+    assert_eq!(stop(&e, tried, false).await, held("store"));
+    assert_eq!(e.job(failed).await.0, "return_pending");
+    assert_eq!(stop(&e, tried, false).await, held("store"), "replay");
+    assert_eq!(stops_of(&e, tried).await, 1);
+    e.done().await;
+}
+
+#[tokio::test]
+async fn a_parcel_with_a_rider_or_already_returning_is_refused() {
+    let Some(e) = Env::new(20).await else { return };
+    let rider = e.rider(e.store).await;
+
+    let (out, going) = e.shelved(1).await;
+    e.batch(rider, &[going]).await;
+    e.scan(going, out, "with_rider", Some(rider), 2).await;
+    assert_eq!(stop(&e, out, false).await, refused("with_rider"));
+    assert_eq!(e.job(going).await.0, "out_for_delivery");
+    assert_untouched(&e, out, "partner_fulfilment").await;
+
+    // Scanned out to someone the job was not assigned to.
+    let (odd, job) = e.shelved(2).await;
+    e.scan(job, odd, "with_rider", Some(Uuid::new_v4()), 2).await;
+    assert_eq!(e.job(job).await.0, "at_store");
+    assert_eq!(stop(&e, odd, true).await, refused("with_rider"));
+    assert_untouched(&e, odd, "partner_fulfilment").await;
+
+    let returning = e.shipment(3).await;
+    let job = e.job_of(returning).await;
+    e.scan(job, returning, "in_transit", None, 1).await;
+    PgDispatchQueueRepository::new(e.pool.clone())
+        .cancel_for_shipment(e.tenant, returning)
+        .await
+        .expect("cancel");
+    // Cancelled the ordinary way says so first.
+    assert_eq!(stop(&e, returning, false).await, refused("shipment_finished"));
+
+    let (spent, job) = e.shelved(4).await;
+    run(&e, "UPDATE dispatch.partner_delivery_jobs SET status = 'return_pending' WHERE shipment_id = $1", spent).await;
+    assert_eq!(stop(&e, spent, false).await, refused("already_returning"));
+    assert_eq!(e.job(job).await.0, "return_pending");
+    assert_untouched(&e, spent, "partner_fulfilment").await;
+    e.done().await;
+}
+
+#[tokio::test]
+async fn another_tenant_stops_nothing() {
+    let Some(e) = Env::new(10).await else { return };
+    let waiting = e.shipment(1).await;
+    let (shelf, job) = e.shelved(2).await;
+    for shipment in [waiting, shelf] {
+        let (status, body) =
+            stop_call(e.internal_app(), shipment, "k", stop_body(Uuid::new_v4(), true)).await;
+        assert_eq!((status, body["error"]["code"].as_str()), (404, Some("not_found")));
+    }
+    assert_untouched(&e, waiting, "pending").await;
+    assert_eq!(e.job(job).await.0, "at_store");
+    // Nor does it read another tenant's stored answer.
+    assert_eq!(stop(&e, shelf, true).await, held("store"));
+    let (status, _) = stop_call(e.internal_app(), shelf, "k", stop_body(Uuid::new_v4(), true)).await;
+    assert_eq!(status, 404);
+    e.done().await;
+}
+
+#[tokio::test]
+async fn nothing_dispatches_a_parcel_stopped_at_the_hub() {
+    let Some(e) = Env::new(10).await else { return };
+    let shipment = e.shipment(1).await;
+    assert_eq!(stop(&e, shipment, true).await, held("hub"));
+    let queue = PgDispatchQueueRepository::new(e.pool.clone());
+    let state = e.state();
+    let tenant = TenantId::from_uuid(e.tenant);
+
+    assert!(matches!(e.reserve(shipment).await, Reserve::Refused(Refusal::ShipmentNotEligible(_))));
+    hub_asks(&e, shipment).await;
+    assert_eq!(carrier_bookings(&e, shipment).await, 0);
+    assert!(state.offer_service.broadcast(tenant.clone(), shipment).await.is_err());
+    let rider = e.rider(e.store).await;
+    let cmd = QuickDispatchCommand { shipment_id: shipment, preferred_driver_id: Some(rider) };
+    assert!(state.dispatch_service.quick_dispatch(tenant, cmd).await.is_err());
+    assert!(!queue.claim_for_dispatch(shipment).await.expect("claim"));
+    let outcome = queue
+        .requeue_rescheduled(e.tenant, Uuid::new_v4(), Utc::now(), shipment, Utc::now() + chrono::Duration::days(1))
+        .await
+        .expect("reschedule");
+    assert_eq!(outcome, RescheduleOutcome::Cancelled);
+    assert_eq!(queue_state(&e.pool, shipment).await.0, "cancelled");
+    assert_eq!(e.count("SELECT COUNT(*) FROM dispatch.driver_assignments").await, 0);
+    e.done().await;
+}
+
+#[tokio::test]
+async fn simultaneous_stops_record_one() {
+    let Some(e) = Env::new(20).await else { return };
+    for north in 1..5 {
+        let shipment = e.shipment(north).await;
+        if north % 2 == 0 {
+            e.job_of(shipment).await;
+        }
+        let (a, b) = tokio::join!(stop(&e, shipment, true), stop(&e, shipment, true));
+        assert_eq!((a, b), (held("hub"), held("hub")));
+        assert_eq!(stops_of(&e, shipment).await, 1);
+    }
+    e.done().await;
+}
+
+#[tokio::test]
+async fn a_stop_and_a_scan_out_to_a_rider_never_both_win() {
+    let Some(e) = Env::new(20).await else { return };
+    for north in 1..9 {
+        let (shipment, job) = e.shelved(north).await;
+        let rider = e.rider(e.store).await;
+        e.batch(rider, &[job]).await;
+        let (stopped, ()) = tokio::join!(
+            stop(&e, shipment, false),
+            e.scan(job, shipment, "with_rider", Some(rider), 2),
+        );
+        let status = e.job(job).await.0;
+        if stopped == held("store") {
+            assert_eq!(status, "return_pending");
+        } else {
+            assert_eq!(stopped, refused("with_rider"));
+            assert_eq!(status, "out_for_delivery");
         }
     }
     e.done().await;

@@ -49,6 +49,7 @@ pub mod home_move;
 pub mod home_waitlist;
 pub mod home_photos;
 pub mod quote;
+pub mod stop_and_return;
 
 // ---------------------------------------------------------------------------
 // AppState
@@ -445,9 +446,10 @@ fn event_row_to_json(r: &sqlx::postgres::PgRow) -> serde_json::Value {
         "status":      to_status,
         "from_status": from_status,
         "to_status":   to_status,
-        "event_type":  event_type,
+        "event_type":  &event_type,
         "actor_type":  actor_type,
-        "description": status_description(&to_status),
+        // A request noted on the timeline moves no status, so it names itself.
+        "description": if event_type == "return_requested" { "Return requested" } else { status_description(&to_status) },
         "location":    location,
         "occurred_at": occurred_at,
         "metadata":    metadata,
@@ -518,6 +520,7 @@ pub fn router(state: AppState) -> Router {
         .route("/shipments/:id/home/addendum/:addendum_id/approve-on-site", post(home_move::approve_on_site))
         .route("/shipments/:id/home/photos",   post(home_photos::add).get(home_photos::list))
         .route("/shipments/:id/cancel",     post(cancel_shipment))
+        .route("/shipments/:id/stop-and-return", post(stop_and_return::handler))
         .route("/shipments/:id/cancellation-preview", get(cancellation_preview))
         .route("/shipments/:id/reschedule", post(reschedule_shipment))
         .route("/shipments/:id/status",     put(admin_override_status))

@@ -6,10 +6,12 @@ use logisticos_events::producer::KafkaProducer;
 use sqlx::PgPool;
 
 use super::stop_sequencer::{NearestNeighbour, StopSequencer};
-use crate::infrastructure::db::{outbox, PgPartnerJobRepository};
+use crate::infrastructure::db::{outbox, PgDispatchQueueRepository, PgPartnerJobRepository};
 
 pub struct PartnerDelivery {
     pub jobs: PgPartnerJobRepository,
+    /// For stop and return, which writes to the same outbox.
+    pub queue: PgDispatchQueueRepository,
     pub sequencer: Arc<dyn StopSequencer>,
     pool: PgPool,
     kafka: Arc<KafkaProducer>,
@@ -19,6 +21,7 @@ impl PartnerDelivery {
     pub fn new(pool: PgPool, kafka: Arc<KafkaProducer>) -> Self {
         Self {
             jobs: PgPartnerJobRepository::new(pool.clone()),
+            queue: PgDispatchQueueRepository::new(pool.clone()),
             sequencer: Arc::new(NearestNeighbour),
             pool,
             kafka,

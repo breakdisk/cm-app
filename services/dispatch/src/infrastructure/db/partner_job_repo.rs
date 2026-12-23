@@ -379,12 +379,16 @@ pub(crate) async fn lock_shipments(
 
 /// The shipment was cancelled. A parcel the hub still holds ends here; one that
 /// has left must come back first. Called inside the cancellation's transaction.
-pub(crate) async fn cancel_in_tx(conn: &mut PgConnection, tenant_id: Uuid, shipment_id: Uuid) -> anyhow::Result<()> {
-    let filter = format!("shipment_id = $2 AND {OPEN}");
-    let Some(mut job) = lock_job(conn, tenant_id, &filter, shipment_id).await? else { return Ok(()) };
+/// Returns what the open job became, if there was one.
+pub(crate) async fn cancel_in_tx(
+    conn: &mut PgConnection,
+    tenant_id: Uuid,
+    shipment_id: Uuid,
+) -> anyhow::Result<Option<JobStatus>> {
+    let Some(mut job) = open_job(conn, tenant_id, shipment_id).await? else { return Ok(None) };
     let from = job.status;
     if from == JobStatus::ReturnPending {
-        return Ok(());
+        return Ok(Some(from));
     }
     let at_hub = from == JobStatus::Reserved
         && !job.parcel_reported()
@@ -397,7 +401,72 @@ pub(crate) async fn cancel_in_tx(conn: &mut PgConnection, tenant_id: Uuid, shipm
     if let Some(route) = route {
         close_if_idle(conn, tenant_id, route).await?;
     }
-    Ok(())
+    Ok(Some(job.status))
+}
+
+/// The shipment's open job, locked.
+pub(crate) async fn open_job(
+    conn: &mut PgConnection,
+    tenant_id: Uuid,
+    shipment_id: Uuid,
+) -> anyhow::Result<Option<PartnerJob>> {
+    lock_job(conn, tenant_id, &format!("shipment_id = $2 AND {OPEN}"), shipment_id).await
+}
+
+/// Who or what else is on a shipment, for a caller holding its queue row's lock.
+#[derive(Debug, sqlx::FromRow)]
+pub(crate) struct Holders {
+    pub delivered: bool,
+    pub open_task: bool,
+    had_task: bool,
+    handed_over: bool,
+    pub open_offer: bool,
+    pub in_flight: bool,
+    was_returned: bool,
+    pub with_carrier: bool,
+}
+
+pub(crate) async fn holders_under_lock(
+    conn: &mut PgConnection,
+    tenant_id: Uuid,
+    shipment_id: Uuid,
+) -> anyhow::Result<Holders> {
+    Ok(sqlx::query_as(
+        "SELECT
+            EXISTS (SELECT 1 FROM driver_ops.tasks t WHERE t.shipment_id = $1
+                      AND t.task_type = 'delivery' AND t.status = 'completed') AS delivered,
+            EXISTS (SELECT 1 FROM driver_ops.tasks t WHERE t.shipment_id = $1
+                      AND t.status IN ('pending', 'in_progress')) AS open_task,
+            EXISTS (SELECT 1 FROM driver_ops.tasks t WHERE t.shipment_id = $1) AS had_task,
+            -- The hub scan ended the first driver's leg after the last dispatch.
+            EXISTS (SELECT 1 FROM driver_ops.tasks t JOIN dispatch.dispatch_queue q
+                      ON q.shipment_id = t.shipment_id AND q.tenant_id = $2
+                     WHERE t.shipment_id = $1 AND t.status = 'handed_to_hub'
+                       AND (q.dispatched_at IS NULL OR t.completed_at >= q.dispatched_at)) AS handed_over,
+            EXISTS (SELECT 1 FROM dispatch.task_offers o WHERE o.shipment_id = $1
+                      AND o.tenant_id = $2 AND o.status = 'open') AS open_offer,
+            -- Assigned, but driver-ops has not written the task yet.
+            EXISTS (SELECT 1 FROM dispatch.driver_assignments a
+                     WHERE a.tenant_id = $2 AND a.status IN ('pending', 'accepted')
+                       AND (a.shipment_id = $1 OR EXISTS (SELECT 1 FROM dispatch.route_stops s
+                             WHERE s.route_id = a.route_id AND s.shipment_id = $1))
+                       AND NOT EXISTS (SELECT 1 FROM driver_ops.tasks t
+                                        WHERE t.route_id = a.route_id AND t.shipment_id = $1)) AS in_flight,
+            EXISTS (SELECT 1 FROM dispatch.partner_delivery_jobs j WHERE j.shipment_id = $1
+                      AND j.tenant_id = $2 AND j.status = 'returned') AS was_returned,
+            EXISTS (SELECT 1 FROM dispatch.handled_hub_dispatches h WHERE h.shipment_id = $1
+                      AND h.tenant_id = $2 AND h.answer = 'carrier') AS with_carrier",
+    )
+    .bind(shipment_id)
+    .bind(tenant_id)
+    .fetch_one(conn)
+    .await?)
+}
+
+/// A `dispatched` row with nothing to show may be a dispatch in progress.
+/// `settled`: it was dispatched more than a moment ago.
+pub(crate) fn claimed_only(queue_status: &str, settled: bool, h: &Holders) -> bool {
+    queue_status == "dispatched" && !h.was_returned && !h.handed_over && !(settled && h.had_task)
 }
 
 /// A store rider dropped their route: what they had not scanned out goes back
@@ -566,58 +635,17 @@ impl PgPartnerJobRepository {
         }
 
         // Under the queue row's lock, which the carrier fallback also takes.
-        let with_carrier: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM dispatch.handled_hub_dispatches
-                             WHERE shipment_id = $1 AND tenant_id = $2 AND answer = 'carrier')",
-        )
-        .bind(req.shipment_id)
-        .bind(req.tenant_id)
-        .fetch_one(&mut *tx)
-        .await?;
-        if with_carrier {
+        let holders = holders_under_lock(&mut tx, req.tenant_id, req.shipment_id).await?;
+        if holders.with_carrier {
             return Ok(Refused(R::ShipmentBusy));
         }
-
-        let busy = sqlx::query(
-            "SELECT
-                EXISTS (SELECT 1 FROM driver_ops.tasks t WHERE t.shipment_id = $1
-                          AND t.task_type = 'delivery' AND t.status = 'completed') AS delivered,
-                EXISTS (SELECT 1 FROM driver_ops.tasks t WHERE t.shipment_id = $1
-                          AND t.status IN ('pending', 'in_progress')) AS open_task,
-                EXISTS (SELECT 1 FROM driver_ops.tasks t WHERE t.shipment_id = $1) AS had_task,
-                -- The hub scan ended the first driver's leg after the last dispatch.
-                EXISTS (SELECT 1 FROM driver_ops.tasks t JOIN dispatch.dispatch_queue q
-                          ON q.shipment_id = t.shipment_id AND q.tenant_id = $2
-                         WHERE t.shipment_id = $1 AND t.status = 'handed_to_hub'
-                           AND (q.dispatched_at IS NULL OR t.completed_at >= q.dispatched_at)) AS handed_over,
-                EXISTS (SELECT 1 FROM dispatch.task_offers o WHERE o.shipment_id = $1
-                          AND o.tenant_id = $2 AND o.status = 'open') AS open_offer,
-                -- Assigned, but driver-ops has not written the task yet.
-                EXISTS (SELECT 1 FROM dispatch.driver_assignments a
-                         WHERE a.tenant_id = $2 AND a.status IN ('pending', 'accepted')
-                           AND (a.shipment_id = $1 OR EXISTS (SELECT 1 FROM dispatch.route_stops s
-                                 WHERE s.route_id = a.route_id AND s.shipment_id = $1))
-                           AND NOT EXISTS (SELECT 1 FROM driver_ops.tasks t
-                                            WHERE t.route_id = a.route_id AND t.shipment_id = $1)) AS in_flight,
-                EXISTS (SELECT 1 FROM dispatch.partner_delivery_jobs j WHERE j.shipment_id = $1
-                          AND j.tenant_id = $2 AND j.status = 'returned') AS was_returned",
-        )
-        .bind(req.shipment_id)
-        .bind(req.tenant_id)
-        .fetch_one(&mut *tx)
-        .await?;
-        if busy.try_get::<bool, _>("delivered")? {
+        if holders.delivered {
             return Ok(Refused(R::ShipmentNotEligible("The shipment is already delivered")));
         }
-        // A `dispatched` row with nothing to show may be a dispatch in progress.
-        let claimed_only = status == "dispatched"
-            && !busy.try_get::<bool, _>("was_returned")?
-            && !busy.try_get::<bool, _>("handed_over")?
-            && !(q.try_get::<bool, _>("settled")? && busy.try_get::<bool, _>("had_task")?);
-        if claimed_only
-            || busy.try_get::<bool, _>("open_task")?
-            || busy.try_get::<bool, _>("open_offer")?
-            || busy.try_get::<bool, _>("in_flight")?
+        if claimed_only(&status, q.try_get("settled")?, &holders)
+            || holders.open_task
+            || holders.open_offer
+            || holders.in_flight
         {
             return Ok(Refused(R::ShipmentBusy));
         }

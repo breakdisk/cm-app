@@ -1,6 +1,8 @@
 use async_trait::async_trait;
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
+
+use crate::domain::entities::partner_job::JobStatus;
 
 #[derive(Debug, Clone, sqlx::FromRow, serde::Serialize)]
 pub struct DispatchQueueRow {
@@ -571,118 +573,139 @@ impl PgDispatchQueueRepository {
     /// Replay-safe: every statement is guarded by the state it changes.
     pub async fn cancel_for_shipment(&self, tenant_id: Uuid, shipment_id: Uuid) -> anyhow::Result<ShipmentCancellation> {
         let mut tx = self.pool.begin().await?;
+        lock_dispatch_change(&mut tx, shipment_id).await?;
+        let (done, _) = cancel_in_tx(&mut tx, tenant_id, shipment_id).await?;
+        tx.commit().await?;
+        Ok(done)
+    }
+}
 
-        sqlx::query(
-            "INSERT INTO dispatch.shipment_cancellations (shipment_id, tenant_id) VALUES ($1, $2)
-             ON CONFLICT (shipment_id) DO NOTHING",
-        )
+/// A cancellation and a stop of one shipment take turns: a stop holds the
+/// queue row before it writes the tombstone a cancellation writes first.
+pub(super) async fn lock_dispatch_change(conn: &mut PgConnection, shipment_id: Uuid) -> anyhow::Result<()> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))")
         .bind(shipment_id)
-        .bind(tenant_id)
-        .execute(&mut *tx)
+        .execute(conn)
         .await?;
+    Ok(())
+}
 
-        sqlx::query(
-            "UPDATE dispatch.dispatch_queue
-                SET status = 'cancelled', last_dispatch_error = 'cancelled upstream', last_attempt_at = NOW()
-              WHERE shipment_id = $1 AND tenant_id = $2 AND status <> 'cancelled'",
-        )
-        .bind(shipment_id)
-        .bind(tenant_id)
-        .execute(&mut *tx)
-        .await?;
+/// The body of a cancellation, in the caller's transaction. Also returns what
+/// a store's open job became.
+pub(super) async fn cancel_in_tx(
+    tx: &mut PgConnection,
+    tenant_id: Uuid,
+    shipment_id: Uuid,
+) -> anyhow::Result<(ShipmentCancellation, Option<JobStatus>)> {
+    sqlx::query(
+        "INSERT INTO dispatch.shipment_cancellations (shipment_id, tenant_id) VALUES ($1, $2)
+         ON CONFLICT (shipment_id) DO NOTHING",
+    )
+    .bind(shipment_id)
+    .bind(tenant_id)
+    .execute(&mut *tx)
+    .await?;
 
-        super::partner_job_repo::lock_shipments(&mut tx, tenant_id, &[shipment_id]).await?;
+    sqlx::query(
+        "UPDATE dispatch.dispatch_queue
+            SET status = 'cancelled', last_dispatch_error = 'cancelled upstream', last_attempt_at = NOW()
+          WHERE shipment_id = $1 AND tenant_id = $2 AND status <> 'cancelled'",
+    )
+    .bind(shipment_id)
+    .bind(tenant_id)
+    .execute(&mut *tx)
+    .await?;
 
-        let offer_ids: Vec<Uuid> = sqlx::query_scalar(
-            "UPDATE dispatch.task_offers SET status = 'cancelled'
-              WHERE shipment_id = $1 AND tenant_id = $2 AND status = 'open'
-              RETURNING id",
-        )
-        .bind(shipment_id)
-        .bind(tenant_id)
-        .fetch_all(&mut *tx)
-        .await?;
-        let mut offers = Vec::with_capacity(offer_ids.len());
-        for offer_id in offer_ids {
-            let candidates: Vec<Uuid> =
-                sqlx::query_scalar("SELECT driver_id FROM dispatch.task_offer_candidates WHERE offer_id = $1")
-                    .bind(offer_id)
-                    .fetch_all(&mut *tx)
-                    .await?;
-            offers.push((offer_id, candidates));
-        }
+    super::partner_job_repo::lock_shipments(&mut *tx, tenant_id, &[shipment_id]).await?;
 
-        let reservation_released = sqlx::query(
-            "UPDATE dispatch.home_reservations SET released_at = NOW()
-              WHERE shipment_id = $1 AND tenant_id = $2 AND released_at IS NULL",
-        )
-        .bind(shipment_id)
-        .bind(tenant_id)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected()
-            > 0;
-
-        let routes: Vec<Uuid> = sqlx::query_scalar(
-            r#"SELECT r.id FROM dispatch.routes r
-                WHERE r.tenant_id = $2 AND r.status IN ('planned', 'in_progress')
-                  AND (EXISTS (SELECT 1 FROM dispatch.route_stops s
-                                WHERE s.route_id = r.id AND s.shipment_id = $1)
-                       OR EXISTS (SELECT 1 FROM driver_ops.tasks t
-                                   WHERE t.route_id = r.id AND t.shipment_id = $1)
-                       OR EXISTS (SELECT 1 FROM dispatch.task_offers o
-                                   WHERE o.shipment_id = $1 AND o.status = 'claimed'
-                                     AND o.claimed_by = r.driver_id AND o.claimed_at = r.created_at))"#,
-        )
-        .bind(shipment_id)
-        .bind(tenant_id)
-        .fetch_all(&mut *tx)
-        .await?;
-
-        let mut released_drivers = Vec::new();
-        if !routes.is_empty() {
-            sqlx::query("DELETE FROM dispatch.route_stops WHERE shipment_id = $1 AND route_id = ANY($2)")
-                .bind(shipment_id)
-                .bind(&routes)
-                .execute(&mut *tx)
+    let offer_ids: Vec<Uuid> = sqlx::query_scalar(
+        "UPDATE dispatch.task_offers SET status = 'cancelled'
+          WHERE shipment_id = $1 AND tenant_id = $2 AND status = 'open'
+          RETURNING id",
+    )
+    .bind(shipment_id)
+    .bind(tenant_id)
+    .fetch_all(&mut *tx)
+    .await?;
+    let mut offers = Vec::with_capacity(offer_ids.len());
+    for offer_id in offer_ids {
+        let candidates: Vec<Uuid> =
+            sqlx::query_scalar("SELECT driver_id FROM dispatch.task_offer_candidates WHERE offer_id = $1")
+                .bind(offer_id)
+                .fetch_all(&mut *tx)
                 .await?;
-            released_drivers = sqlx::query_scalar(
-                r#"UPDATE dispatch.driver_assignments a
-                      SET status = 'cancelled'
-                    WHERE a.route_id = ANY($1)
-                      AND a.status IN ('pending', 'accepted')
-                      AND NOT EXISTS (SELECT 1 FROM dispatch.route_stops s WHERE s.route_id = a.route_id)
-                      AND NOT EXISTS (SELECT 1 FROM driver_ops.tasks t
-                                       WHERE t.route_id = a.route_id AND t.shipment_id <> $2
-                                         AND t.status IN ('pending', 'in_progress'))
-                    RETURNING a.driver_id"#,
-            )
-            .bind(&routes)
+        offers.push((offer_id, candidates));
+    }
+
+    let reservation_released = sqlx::query(
+        "UPDATE dispatch.home_reservations SET released_at = NOW()
+          WHERE shipment_id = $1 AND tenant_id = $2 AND released_at IS NULL",
+    )
+    .bind(shipment_id)
+    .bind(tenant_id)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected()
+        > 0;
+
+    let routes: Vec<Uuid> = sqlx::query_scalar(
+        r#"SELECT r.id FROM dispatch.routes r
+            WHERE r.tenant_id = $2 AND r.status IN ('planned', 'in_progress')
+              AND (EXISTS (SELECT 1 FROM dispatch.route_stops s
+                            WHERE s.route_id = r.id AND s.shipment_id = $1)
+                   OR EXISTS (SELECT 1 FROM driver_ops.tasks t
+                               WHERE t.route_id = r.id AND t.shipment_id = $1)
+                   OR EXISTS (SELECT 1 FROM dispatch.task_offers o
+                               WHERE o.shipment_id = $1 AND o.status = 'claimed'
+                                 AND o.claimed_by = r.driver_id AND o.claimed_at = r.created_at))"#,
+    )
+    .bind(shipment_id)
+    .bind(tenant_id)
+    .fetch_all(&mut *tx)
+    .await?;
+
+    let mut released_drivers = Vec::new();
+    if !routes.is_empty() {
+        sqlx::query("DELETE FROM dispatch.route_stops WHERE shipment_id = $1 AND route_id = ANY($2)")
             .bind(shipment_id)
-            .fetch_all(&mut *tx)
-            .await?;
-            sqlx::query(
-                r#"UPDATE dispatch.routes r
-                      SET status = 'cancelled'
-                    WHERE r.id = ANY($1)
-                      AND r.status IN ('planned', 'in_progress')
-                      AND NOT EXISTS (SELECT 1 FROM dispatch.route_stops s WHERE s.route_id = r.id)
-                      AND NOT EXISTS (SELECT 1 FROM driver_ops.tasks t
-                                       WHERE t.route_id = r.id AND t.shipment_id <> $2
-                                         AND t.status IN ('pending', 'in_progress'))"#,
-            )
             .bind(&routes)
-            .bind(shipment_id)
             .execute(&mut *tx)
             .await?;
-        }
-
-        // Last, so the route statements above still find a store route open.
-        super::partner_job_repo::cancel_in_tx(&mut tx, tenant_id, shipment_id).await?;
-
-        tx.commit().await?;
-        Ok(ShipmentCancellation { offers, released_drivers, reservation_released })
+        released_drivers = sqlx::query_scalar(
+            r#"UPDATE dispatch.driver_assignments a
+                  SET status = 'cancelled'
+                WHERE a.route_id = ANY($1)
+                  AND a.status IN ('pending', 'accepted')
+                  AND NOT EXISTS (SELECT 1 FROM dispatch.route_stops s WHERE s.route_id = a.route_id)
+                  AND NOT EXISTS (SELECT 1 FROM driver_ops.tasks t
+                                   WHERE t.route_id = a.route_id AND t.shipment_id <> $2
+                                     AND t.status IN ('pending', 'in_progress'))
+                RETURNING a.driver_id"#,
+        )
+        .bind(&routes)
+        .bind(shipment_id)
+        .fetch_all(&mut *tx)
+        .await?;
+        sqlx::query(
+            r#"UPDATE dispatch.routes r
+                  SET status = 'cancelled'
+                WHERE r.id = ANY($1)
+                  AND r.status IN ('planned', 'in_progress')
+                  AND NOT EXISTS (SELECT 1 FROM dispatch.route_stops s WHERE s.route_id = r.id)
+                  AND NOT EXISTS (SELECT 1 FROM driver_ops.tasks t
+                                   WHERE t.route_id = r.id AND t.shipment_id <> $2
+                                     AND t.status IN ('pending', 'in_progress'))"#,
+        )
+        .bind(&routes)
+        .bind(shipment_id)
+        .execute(&mut *tx)
+        .await?;
     }
+
+    // Last, so the route statements above still find a store route open.
+    let job = super::partner_job_repo::cancel_in_tx(&mut *tx, tenant_id, shipment_id).await?;
+
+    Ok((ShipmentCancellation { offers, released_drivers, reservation_released }, job))
 }
 
 impl PgDispatchQueueRepository {

@@ -29,11 +29,11 @@ use crate::{
     infrastructure::db::{BatchOutcome, BatchRefusal, StoreReserveOutcome, StoreReserveRequest, ReleaseOutcome, UnassignOutcome},
 };
 
-fn coded(status: StatusCode, code: &str, message: &str) -> Response {
+pub(super) fn coded(status: StatusCode, code: &str, message: &str) -> Response {
     (status, Json(json!({ "error": { "code": code, "message": message } }))).into_response()
 }
 
-fn delivery(state: &AppState) -> Result<&PartnerDelivery, AppError> {
+pub(super) fn delivery(state: &AppState) -> Result<&PartnerDelivery, AppError> {
     state
         .partner
         .as_deref()
