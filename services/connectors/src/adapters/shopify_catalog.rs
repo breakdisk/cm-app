@@ -23,8 +23,11 @@
 //! Shopify store.
 
 use logisticos_errors::{AppError, AppResult};
+use logisticos_outbound::{read_capped, OutboundClient};
+use reqwest::Method;
 use serde::{Deserialize, Serialize};
 
+use crate::adapters::ERROR_BODY_BYTES;
 use crate::domain::entities::ConnectorCredentials;
 
 /// One sellable thing, in the shape omnideliv's ingest port accepts.
@@ -176,7 +179,7 @@ const MAX_PAGES: usize = 100;
 /// naive implementation would sync the first 250 products over and over and
 /// look like it worked.
 pub async fn fetch_products(
-    client: &reqwest::Client,
+    client: &OutboundClient,
     creds: &ConnectorCredentials,
 ) -> AppResult<Vec<IngestItem>> {
     let shop_domain = creds.shopify_shop_domain().ok_or_else(|| AppError::ExternalService {
@@ -202,7 +205,11 @@ pub async fn fetch_products(
         }
 
         let resp = client
-            .get(&next)
+            .request(Method::GET, &next)
+            .map_err(|e| AppError::ExternalService {
+                service: "shopify".into(),
+                message: e.to_string(),
+            })?
             .header("X-Shopify-Access-Token", admin_token)
             .send()
             .await
@@ -213,7 +220,7 @@ pub async fn fetch_products(
 
         if !resp.status().is_success() {
             let status = resp.status();
-            let text   = resp.text().await.unwrap_or_default();
+            let text   = read_capped(resp, ERROR_BODY_BYTES).await;
             return Err(AppError::ExternalService {
                 service: "shopify".into(),
                 message: format!("product fetch failed: HTTP {status} — {text}"),

@@ -61,11 +61,6 @@ impl User {
         self.is_active && self.email_verified
     }
 
-    pub fn record_login(&mut self) {
-        self.last_login_at = Some(Utc::now());
-        self.updated_at = Utc::now();
-    }
-
     pub fn assign_role(&mut self, role: &str) {
         if !self.roles.contains(&role.to_owned()) {
             self.roles.push(role.to_owned());

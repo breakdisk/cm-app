@@ -10,8 +10,8 @@
 //! released in one transaction per assignment, the same way a dropped job is
 //! (`requeue_after_drop`): back to `pending`, and not handed straight back.
 //!
-//! A released assignment is marked [`RELEASED_REASON`], so a task that arrives
-//! late can be told apart. driver-ops does not check it yet.
+//! A released assignment is marked [`RELEASED_REASON`], so driver-ops can
+//! refuse a task that arrives late.
 
 use sqlx::PgPool;
 use uuid::Uuid;

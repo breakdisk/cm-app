@@ -75,7 +75,7 @@ pub async fn run() -> anyhow::Result<()> {
     // Outbound webhook client (notifies 3PL carriers of allocations)
     let outbound_secret = std::env::var("CARRIER_WEBHOOK_SECRET").ok();
     let external_client = Arc::new(
-        crate::infrastructure::external::ExternalCarrierClient::new(outbound_secret),
+        crate::infrastructure::external::ExternalCarrierClient::new(outbound_secret)?,
     );
 
     // Application services

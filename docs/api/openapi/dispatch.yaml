@@ -123,6 +123,39 @@ paths:
                     items:
                       $ref: "#/components/schemas/QueueEntry"
 
+  /queue/{shipment_id}/cancel-dispatch:
+    post:
+      operationId: cancelDispatch
+      tags: [Dispatch]
+      summary: Take a dispatched shipment off its driver and requeue it
+      description: |
+        Cancels the driver's open tasks for the shipment, ends their assignment
+        when nothing else is on it, and returns the shipment to `pending`. The
+        driver is not picked for it again automatically; a dispatcher can still
+        name them. Requires the dispatch assign permission.
+      parameters:
+        - name: shipment_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: Shipment returned to the queue
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: |
+            Nothing was changed. `error.code` is one of
+            `MARKETPLACE_BOOKING` (a truck booking owns the shipment),
+            `PARCEL_WITH_DRIVER` (the driver has the parcel) or
+            `ALREADY_DELIVERED`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
   /dispatch/drivers/available:
     get:
       operationId: getAvailableDrivers

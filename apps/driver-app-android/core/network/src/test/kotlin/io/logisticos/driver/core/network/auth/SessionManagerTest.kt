@@ -78,6 +78,31 @@ class SessionManagerTest {
     }
 
     @Test
+    fun `saveRefreshedTokens stores the pair while the spent token is still held`() {
+        every { tokenStorage.getRefreshToken() } returns "spent"
+        val sm = sessionManager()
+
+        assertTrue(sm.saveRefreshedTokens(spent = "spent", jwt = "jwt2", refreshToken = "refresh2"))
+
+        verify { tokenStorage.saveJwt("jwt2") }
+        verify { tokenStorage.saveRefreshToken("refresh2") }
+        assertTrue(sm.isLoggedIn())
+    }
+
+    @Test
+    fun `saveRefreshedTokens does not restore a session signed out in the meantime`() {
+        every { tokenStorage.getJwt() } returns null
+        every { tokenStorage.getRefreshToken() } returns null
+        val sm = sessionManager()
+
+        assertFalse(sm.saveRefreshedTokens(spent = "spent", jwt = "jwt2", refreshToken = "refresh2"))
+
+        verify(exactly = 0) { tokenStorage.saveJwt(any()) }
+        verify(exactly = 0) { tokenStorage.saveRefreshToken(any()) }
+        assertFalse(sm.isLoggedIn())
+    }
+
+    @Test
     fun `isOfflineModeActive returns true when jwt null but refresh token exists`() {
         every { tokenStorage.getJwt() } returns null
         every { tokenStorage.getRefreshToken() } returns "refresh456"

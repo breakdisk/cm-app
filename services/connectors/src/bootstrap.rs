@@ -4,6 +4,7 @@ use anyhow::Context;
 use sqlx::postgres::PgPoolOptions;
 
 use logisticos_auth::jwt::JwtService;
+use logisticos_outbound::OutboundClient;
 
 use crate::{
     api::http::{AppState, router},
@@ -16,6 +17,9 @@ use crate::{
         order_intake_client::OrderIntakeClient,
     },
 };
+
+/// A full catalog page from a slow shop takes a while.
+const SHOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 pub async fn run() -> anyhow::Result<()> {
     let cfg = Config::load().context("Failed to load connectors config")?;
@@ -87,6 +91,10 @@ pub async fn run() -> anyhow::Result<()> {
         tracing::info!("catalog sync disabled — OMNIDELIV__INTERNAL_URL is not set");
     }
 
+    // One pool for both halves of the catalog sync. Merchant shops only: the
+    // calls to our own services have their own clients.
+    let shops = OutboundClient::new(SHOP_TIMEOUT)?;
+
     // The scheduled half of the ingest port. Only runs where an OmniDeliv tier
     // is configured, and only touches connectors that opted in by setting
     // `sync_interval_mins` — a vendor who never asked for it is never swept,
@@ -96,7 +104,7 @@ pub async fn run() -> anyhow::Result<()> {
         let worker = crate::application::sync_worker::SyncWorker::new(
             Arc::clone(&creds_repo_for_worker),
             client,
-            reqwest::Client::new(),
+            shops.clone(),
             cfg.omnideliv.as_ref().map_or(60, |c| c.sync_tick_secs),
         );
         tokio::spawn(worker.run());
@@ -107,7 +115,7 @@ pub async fn run() -> anyhow::Result<()> {
         jwt:        Arc::clone(&jwt),
         public_url,
         omnideliv,
-        http:       reqwest::Client::new(),
+        http:       shops,
     };
 
     let app = router(state)

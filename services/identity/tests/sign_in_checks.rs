@@ -1,21 +1,28 @@
-//! Password sign-in limits and deactivated accounts, against a real database
-//! and Redis. Skipped locally when either URL is unset; fatal in CI.
+//! Password sign-in limits, deactivated accounts and password resets, against a
+//! real database and Redis. Skipped locally when either URL is unset; fatal in CI.
 
 use std::sync::Arc;
+use std::time::Duration;
 
-use logisticos_auth::{jwt::JwtService, password::hash_password};
+use logisticos_auth::{claims::RefreshClaims, jwt::JwtService, password::hash_password};
 use logisticos_errors::AppError;
 use logisticos_events::producer::KafkaProducer;
-use logisticos_identity::application::commands::{LoginCommand, OtpVerifyCommand};
+use logisticos_identity::application::commands::{
+    LoginCommand, OtpVerifyCommand, RefreshTokenCommand, ResetPasswordCommand,
+};
 use logisticos_identity::application::services::auth_service::AuthService;
+use logisticos_identity::domain::{entities::User, repositories::UserRepository};
 use logisticos_identity::infrastructure::{cache::RedisCache, db::*, external::email::LogEmailAdapter};
-use sqlx::PgPool;
+use logisticos_types::TenantId;
+use sha2::{Digest, Sha256};
+use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 const PASSWORD: &str = "Correct-Horse-9!";
+const SIGNING_KEY: &str = "test-only-signing-key-0123456789abcdef";
 
 struct World {
-    svc:    AuthService,
+    svc:    Arc<AuthService>,
     cache:  Arc<RedisCache>,
     pool:   PgPool,
     tenant: Uuid,
@@ -44,7 +51,7 @@ async fn world() -> Option<World> {
         Arc::new(PgAuthIdentityRepository::new(pool.clone())),
         Arc::new(PgPricingFeatureRepository::new(pool.clone())),
         Arc::new(PgPartnerMembershipRepository::new(pool.clone())),
-        Arc::new(JwtService::new("test-only-signing-key-0123456789abcdef", 3600, 86_400)),
+        Arc::new(JwtService::new(SIGNING_KEY, 3600, 86_400)),
         Arc::new(PgPasswordResetTokenRepository::new(pool.clone())),
         Arc::new(PgEmailVerificationTokenRepository::new(pool.clone())),
         cache.clone(),
@@ -56,10 +63,14 @@ async fn world() -> Option<World> {
     let slug = format!("t-{}", tenant.simple());
     sqlx::query("INSERT INTO identity.tenants (id, name, slug, owner_email) VALUES ($1, 'T', $2, 'o@test.invalid')")
         .bind(tenant).bind(&slug).execute(&pool).await.expect("tenant");
-    Some(World { svc, cache, pool, tenant, slug })
+    Some(World { svc: Arc::new(svc), cache, pool, tenant, slug })
 }
 
 impl World {
+    async fn refresh(&self, token: &str) -> Result<(), AppError> {
+        self.svc.refresh(RefreshTokenCommand { refresh_token: token.into() }).await.map(|_| ())
+    }
+
     async fn user(&self, email: &str, phone: Option<&str>, active: bool) {
         sqlx::query(
             "INSERT INTO identity.users
@@ -191,4 +202,139 @@ async fn an_old_phone_derived_password_is_refused_under_any_address() {
         let r = w.login("a@test.invalid", old).await;
         assert!(matches!(r, Err(AppError::Unauthorized(_))), "{r:?}");
     }
+}
+
+/// The reset itself, and that the general save cannot take it back.
+#[tokio::test]
+async fn a_password_reset_ends_earlier_sign_ins() {
+    let Some(w) = world().await else { return };
+    w.user("a@test.invalid", None, true).await;
+    let users = PgUserRepository::new(w.pool.clone());
+    let before = users
+        .find_by_email(&TenantId::from_uuid(w.tenant), "a@test.invalid")
+        .await.expect("query").expect("user");
+
+    // Issued a minute ago: `iat` has whole seconds.
+    let mut claims = RefreshClaims::new(before.id.inner(), w.tenant, 3600);
+    claims.iat -= 60;
+    let old = JwtService::new(SIGNING_KEY, 3600, 86_400)
+        .issue_refresh_token(claims).expect("token");
+    w.refresh(&old).await.expect("nothing is set yet");
+
+    let raw = Uuid::new_v4().to_string();
+    PgPasswordResetTokenRepository::new(w.pool.clone())
+        .create_reset_token(before.id.inner(), w.tenant, &format!("{:x}", Sha256::digest(raw.as_bytes())))
+        .await.expect("reset token");
+    let new_password = "Another-Horse-10!";
+    w.svc.reset_password(ResetPasswordCommand { token: raw, new_password: new_password.into() })
+        .await.expect("reset");
+
+    let r = w.refresh(&old).await;
+    assert!(matches!(r, Err(AppError::Unauthorized(_))), "{r:?}");
+
+    // A sign-in in the same second as the reset would be refused, so date the
+    // reset back rather than wait.
+    sqlx::query(
+        "UPDATE identity.users SET sessions_valid_from = sessions_valid_from - INTERVAL '5 seconds'
+         WHERE id = $1",
+    )
+    .bind(before.id.inner()).execute(&w.pool).await.expect("date back");
+    let signed_in = w.svc.login(LoginCommand {
+        tenant_slug: w.slug.clone(),
+        email:       "a@test.invalid".into(),
+        password:    new_password.into(),
+    }).await.expect("the new password");
+    w.refresh(&signed_in.refresh_token).await.expect("a sign-in after the reset");
+
+    users.save(&before).await.expect("save a copy read before the reset");
+    let r = w.refresh(&old).await;
+    assert!(matches!(r, Err(AppError::Unauthorized(_))), "{r:?}");
+    let r = w.login("a@test.invalid", PASSWORD).await;
+    assert!(matches!(r, Err(AppError::Unauthorized(_))), "the old password is back: {r:?}");
+    w.login("a@test.invalid", new_password).await.expect("the new password still works");
+}
+
+/// Returns once another connection is waiting for a lock that `holder` has.
+async fn wait_until_blocked_by(pool: &PgPool, holder: i32) {
+    let blocked = async {
+        loop {
+            let waiting: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))",
+            )
+            .bind(holder).fetch_one(pool).await.expect("activity");
+            if waiting > 0 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), blocked).await.expect("nothing waited for the lock");
+}
+
+/// A transaction that has changed the user's row and not yet committed, with
+/// the id of its connection.
+async fn uncommitted_change<'a>(w: &'a World, sql: &str, user: &User) -> (Transaction<'a, Postgres>, i32) {
+    let mut tx = w.pool.begin().await.expect("begin");
+    let pid = sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&mut *tx).await.expect("pid");
+    sqlx::query(sql).bind(user.id.inner()).execute(&mut *tx).await.expect("change");
+    (tx, pid)
+}
+
+#[tokio::test]
+async fn a_refresh_during_a_reset_waits_for_it() {
+    let Some(w) = world().await else { return };
+    w.user("a@test.invalid", None, true).await;
+    let user = PgUserRepository::new(w.pool.clone())
+        .find_by_email(&TenantId::from_uuid(w.tenant), "a@test.invalid")
+        .await.expect("query").expect("user");
+    let mut claims = RefreshClaims::new(user.id.inner(), w.tenant, 3600);
+    claims.iat -= 60;
+    let old = JwtService::new(SIGNING_KEY, 3600, 86_400)
+        .issue_refresh_token(claims).expect("token");
+
+    let (reset, pid) = uncommitted_change(
+        &w, "UPDATE identity.users SET sessions_valid_from = NOW() WHERE id = $1", &user,
+    ).await;
+    let svc = w.svc.clone();
+    let refresh = tokio::spawn(async move {
+        svc.refresh(RefreshTokenCommand { refresh_token: old }).await.map(|_| ())
+    });
+
+    wait_until_blocked_by(&w.pool, pid).await;
+    assert!(!refresh.is_finished(), "the refresh did not wait");
+    reset.commit().await.expect("commit");
+
+    let r = tokio::time::timeout(Duration::from_secs(30), refresh).await.expect("hung").expect("task");
+    assert!(matches!(r, Err(AppError::Unauthorized(_))), "{r:?}");
+}
+
+#[tokio::test]
+async fn a_sign_in_overtaken_by_a_password_change_gets_no_tokens() {
+    let Some(w) = world().await else { return };
+    w.user("a@test.invalid", None, true).await;
+    let users = PgUserRepository::new(w.pool.clone());
+    let user = users
+        .find_by_email(&TenantId::from_uuid(w.tenant), "a@test.invalid")
+        .await.expect("query").expect("user");
+    let now = chrono::Utc::now();
+    assert!(!users.record_login(&user.id, "an outdated hash", now).await.expect("record"));
+    assert!(users.record_login(&user.id, &user.password_hash, now).await.expect("record"));
+
+    // The sign-in still reads and checks the old password, then has to wait.
+    let (change, pid) = uncommitted_change(
+        &w, "UPDATE identity.users SET password_hash = 'changed' WHERE id = $1", &user,
+    ).await;
+    let svc = w.svc.clone();
+    let tenant_slug = w.slug.clone();
+    let sign_in = tokio::spawn(async move {
+        let cmd = LoginCommand { tenant_slug, email: "a@test.invalid".into(), password: PASSWORD.into() };
+        svc.login(cmd).await.map(|_| ())
+    });
+
+    wait_until_blocked_by(&w.pool, pid).await;
+    assert!(!sign_in.is_finished(), "the sign-in did not wait");
+    change.commit().await.expect("commit");
+
+    let r = tokio::time::timeout(Duration::from_secs(30), sign_in).await.expect("hung").expect("task");
+    assert!(matches!(r, Err(AppError::Unauthorized(_))), "{r:?}");
 }

@@ -53,6 +53,11 @@ impl JwtService {
         let mut validation = Validation::new(Algorithm::HS256);
         validation.validate_exp = true;
         validation.leeway = Self::CLOCK_SKEW_LEEWAY_SECS;
+        // An access token has every field a refresh token has, so it decodes as
+        // one. It must not renew a sign-in: it would outlive its sign-out.
+        if decode::<Claims>(token, &self.decoding_key, &validation).is_ok() {
+            return Err(AuthError::TokenInvalid("not a refresh token".into()));
+        }
         decode::<RefreshClaims>(token, &self.decoding_key, &validation)
             .map_err(|e| match e.kind() {
                 jsonwebtoken::errors::ErrorKind::ExpiredSignature => AuthError::TokenExpired,

@@ -241,6 +241,7 @@ async fn a_refresh_token_is_not_an_access_token() {
 async fn public_paths_skip_auth_and_are_forwarded_as_tenant_public() {
     for (path, upstream) in [
         ("/v1/auth/login", "identity"),
+        ("/v1/auth/logout", "identity"),
         ("/v1/auth/otp/verify", "identity"),
         ("/v1/public/branding", "identity"),
         ("/v1/tracking/public/CM-1", "delivery_experience"),
@@ -259,6 +260,9 @@ async fn the_public_allowlist_is_exact_not_a_prefix() {
         "/v1/auth/login/extra",
         "/v1/auth/me",
         "/v1/auth/loginx",
+        "/v1/auth/logoutx",
+        "/v1/auth/logout/all",
+        "/v1/auth/x",
         "/v1/tracking/publicx/CM-1",
         "/v1/tracking/CM-1",
         "/v1/omnideliv/tables/tok123/orders",
