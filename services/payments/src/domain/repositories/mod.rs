@@ -69,6 +69,9 @@ pub trait CodRepository: Send + Sync {
     /// A new collection and the driver's debit for it, together. `false` when
     /// the shipment already has a collection, and nothing is written.
     async fn record_collected(&self, cod: &CodCollection) -> anyhow::Result<bool>;
+    /// Whether `cod.collected` has been published for the collection.
+    async fn is_announced(&self, id: Uuid) -> anyhow::Result<bool>;
+    async fn mark_announced(&self, id: Uuid) -> anyhow::Result<()>;
     async fn find_by_id(&self, id: Uuid) -> anyhow::Result<Option<CodCollection>>;
     async fn find_by_shipment(&self, shipment_id: Uuid) -> anyhow::Result<Option<CodCollection>>;
     async fn list_pending_by_tenant(&self, tenant_id: &TenantId) -> anyhow::Result<Vec<CodCollection>>;

@@ -2,10 +2,13 @@
 //! Skipped locally when DATABASE_URL is unset; fatal in CI.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use chrono::NaiveDate;
+use rdkafka::consumer::{BaseConsumer, Consumer};
+use rdkafka::{ClientConfig, Message, Offset, TopicPartitionList};
 use logisticos_auth::claims::Claims;
 use logisticos_auth::jwt::JwtService;
 use logisticos_auth::rbac::default_permissions_for_role;
@@ -62,7 +65,7 @@ struct App {
     batches:  Arc<CodRemittanceService>,
     invoices: Arc<InvoiceService>,
     merchant: Uuid,
-    _broker:  Broker,
+    broker:   Broker,
 }
 
 fn app(pool: PgPool) -> App {
@@ -123,7 +126,7 @@ fn app(pool: PgPool) -> App {
         batches: cod_remittance_service,
         invoices: invoice_service,
         merchant,
-        _broker: broker,
+        broker,
     }
 }
 
@@ -150,6 +153,33 @@ impl App {
         let status = response.status();
         let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.expect("body");
         (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    }
+
+    /// Every `cod.collected` of this tenant that reached the broker.
+    fn published(&self, tenant: Uuid) -> Vec<Value> {
+        let consumer: BaseConsumer = ClientConfig::new()
+            .set("bootstrap.servers", &self.broker.addr)
+            .set("group.id", Uuid::new_v4().to_string())
+            .create()
+            .expect("consumer");
+        let mut at = TopicPartitionList::new();
+        at.add_partition_offset(topics::COD_COLLECTED, 0, Offset::Beginning).expect("offset");
+        consumer.assign(&at).expect("assign");
+        let mut events = Vec::new();
+        while let Some(message) = consumer.poll(Duration::from_secs(2)) {
+            let payload = message.expect("message").payload().expect("payload").to_vec();
+            let event: Value = serde_json::from_slice(&payload).expect("json");
+            if event["tenant_id"] == json!(tenant) {
+                events.push(event);
+            }
+        }
+        events
+    }
+
+    async fn announced(&self, shipment: Uuid) -> (Uuid, bool) {
+        sqlx::query_as("SELECT id, announced FROM payments.cod_collections WHERE shipment_id = $1")
+            .bind(shipment)
+            .fetch_one(&self.pool).await.expect("cod row")
     }
 
     async fn pod(&self, event: &Value) {
@@ -340,6 +370,78 @@ async fn a_partner_token_or_a_bad_amount_cannot_record_a_collection() {
     assert_eq!(app.entries(tenant, "cod_debit").await, 1);
 }
 
+/// The row is saved before `cod.collected` is published, so a repeat of the
+/// event has to finish a publish that failed.
+#[tokio::test]
+async fn a_failed_publish_is_made_once_by_the_next_delivery_of_the_event() {
+    let Some(db) = pool().await else { return };
+    let app = app(db);
+    let (tenant, driver) = (Uuid::new_v4(), Uuid::new_v4());
+    let mut event = pod_event(tenant, driver, 5_000);
+    let unreachable = Arc::new(CodService::new(
+        Arc::new(PgCodRepository::new(app.pool.clone())),
+        Arc::new(Intake(app.merchant)),
+        Arc::new(KafkaProducer::new("127.0.0.1:1").expect("producer")),
+    ));
+    handle_pod_captured(unreachable, app.invoices.clone(), event.clone())
+        .await
+        .expect_err("publish fails");
+    assert!(app.published(tenant).is_empty());
+
+    // What is published is the saved row, whatever the repeat says.
+    event["data"]["cod_amount_cents"] = json!(9_999);
+    app.pod(&event).await;
+    let sent = app.published(tenant);
+    assert_eq!(sent.len(), 1);
+    let (id, announced) = app.announced(shipment_of(&event)).await;
+    assert!(announced);
+    assert_eq!(sent[0]["id"], json!(id));
+    assert_eq!(sent[0]["data"]["cod_id"], json!(id));
+    assert_eq!(sent[0]["data"]["amount_cents"], 5_000);
+    assert_eq!(
+        sent[0]["data"]["merchant_credit_cents"].as_i64().unwrap_or(0)
+            + sent[0]["data"]["platform_fee_cents"].as_i64().unwrap_or(0),
+        5_000
+    );
+    assert!(sent[0]["data"]["tracking_number"].as_str().is_some_and(|awb| !awb.is_empty()));
+    assert_eq!(app.balance(tenant, driver).await, 5_000);
+    assert_eq!(app.entries(tenant, "cod_debit").await, 1);
+
+    app.pod(&event).await;
+    assert_eq!(app.published(tenant).len(), 1);
+
+    // Published, but the process died before marking it: the same event id again.
+    sqlx::query("UPDATE payments.cod_collections SET announced = FALSE WHERE id = $1")
+        .bind(id)
+        .execute(&app.pool).await.expect("unmark");
+    app.pod(&event).await;
+    let sent = app.published(tenant);
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[1]["id"], json!(id));
+}
+
+#[tokio::test]
+async fn another_tenant_cannot_announce_or_change_a_collection() {
+    let Some(db) = pool().await else { return };
+    let app = app(db);
+    let (tenant, other, driver) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+    let mut event = pod_event(tenant, driver, 800);
+    let shipment = shipment_of(&event);
+    app.pod(&event).await;
+    sqlx::query("UPDATE payments.cod_collections SET announced = FALSE WHERE shipment_id = $1")
+        .bind(shipment)
+        .execute(&app.pool).await.expect("unmark");
+
+    event["tenant_id"] = json!(other);
+    handle_pod_captured(app.cod.clone(), app.invoices.clone(), event)
+        .await
+        .expect_err("not their shipment");
+    assert!(app.published(other).is_empty());
+    assert_eq!(app.published(tenant).len(), 1);
+    assert!(!app.announced(shipment).await.1);
+    assert_eq!(app.entries(other, "cod_debit").await, 0);
+}
+
 fn pod_event(tenant: Uuid, driver: Uuid, cents: i64) -> Value {
     json!({
         "tenant_id": tenant,
@@ -391,6 +493,7 @@ async fn a_row_from_the_old_flow_is_not_debited_and_is_still_batched() {
     .execute(&app.pool).await.expect("old row");
 
     app.pod(&event).await;
+    assert!(app.published(tenant).is_empty(), "it was announced by the old flow");
     assert_eq!(app.balance(tenant, driver).await, 0);
     assert_eq!(app.batch(tenant).await.expect("batch").gross_cents, 900);
 }

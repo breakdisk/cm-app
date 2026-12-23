@@ -121,8 +121,8 @@ impl CodRepository for PgCodRepository {
         let inserted = sqlx::query(
             "INSERT INTO payments.cod_collections
                  (id, tenant_id, merchant_id, shipment_id, driver_id, pod_id, amount_cents,
-                  currency, status, collected_at, needs_handin)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,TRUE)
+                  currency, status, collected_at, needs_handin, announced)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,TRUE,FALSE)
              ON CONFLICT (shipment_id) DO NOTHING",
         )
         .bind(c.id).bind(c.tenant_id.inner()).bind(c.merchant_id.inner())
@@ -137,6 +137,21 @@ impl CodRepository for PgCodRepository {
             tx.commit().await?;
         }
         Ok(inserted)
+    }
+
+    async fn is_announced(&self, id: Uuid) -> anyhow::Result<bool> {
+        Ok(sqlx::query_scalar("SELECT announced FROM payments.cod_collections WHERE id = $1")
+            .bind(id)
+            .fetch_one(&self.pool)
+            .await?)
+    }
+
+    async fn mark_announced(&self, id: Uuid) -> anyhow::Result<()> {
+        sqlx::query("UPDATE payments.cod_collections SET announced = TRUE WHERE id = $1")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
     }
 
     async fn list_unbatched_for_merchant(

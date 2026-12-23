@@ -18,6 +18,11 @@ ALTER TABLE payments.cod_collections
     ADD COLUMN IF NOT EXISTS needs_handin BOOLEAN NOT NULL DEFAULT FALSE,
     ADD COLUMN IF NOT EXISTS handed_in_at TIMESTAMPTZ;
 
+-- TRUE once `cod.collected` is on the broker. The rows already here count as
+-- announced; new rows are inserted FALSE.
+ALTER TABLE payments.cod_collections
+    ADD COLUMN IF NOT EXISTS announced BOOLEAN NOT NULL DEFAULT TRUE;
+
 ALTER TABLE payments.cod_remittance_batches
     ADD COLUMN IF NOT EXISTS confirmed_by UUID;
 

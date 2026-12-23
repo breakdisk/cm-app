@@ -11,6 +11,7 @@ use anyhow::Context;
 use logisticos_events::{
     consumer::KafkaConsumer,
     payloads::PodCaptured,
+    retry::RetryPolicy,
     topics::POD_CAPTURED,
 };
 use logisticos_types::TenantId;
@@ -33,10 +34,12 @@ impl PodConsumer {
         cod_service:     Arc<CodService>,
         invoice_service: Arc<InvoiceService>,
     ) -> anyhow::Result<Self> {
-        // Not retried (ADR-0020): `cod.collected` is published after the row is
-        // saved, and a retry finds the row and does not publish it.
+        // Safe to retry (ADR-0020): the COD row and its debit are written once,
+        // the receipt id is derived, and both events are republished until
+        // marked announced.
         let inner = KafkaConsumer::new(brokers, group_id, &[POD_CAPTURED])
-            .context("Failed to create PodConsumer Kafka client")?;
+            .context("Failed to create PodConsumer Kafka client")?
+            .with_retry(RetryPolicy::idempotent());
         Ok(Self { inner, cod_service, invoice_service })
     }
 
