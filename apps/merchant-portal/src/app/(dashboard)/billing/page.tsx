@@ -19,6 +19,8 @@ import {
   type CodRemittance,
   type InvoiceLineItem,
 } from "@/lib/api/billing";
+import { canUseInvoiceActions, loadBilling, tokenClaims } from "@/lib/api/billing-view";
+import { getAccessToken } from "@/lib/auth/auth-fetch";
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 
@@ -100,17 +102,19 @@ function BankTransferModal({ outstanding, onClose }: { outstanding: number; onCl
 
 // ── Invoice detail modal ──────────────────────────────────────────────────────
 
-function InvoiceDetailModal({ invoice, onClose }: { invoice: Invoice; onClose: () => void }) {
-  const [detail,      setDetail]      = useState<Invoice | null>(null);
+function InvoiceDetailModal({ invoice, canAct, onClose }: {
+  invoice: Invoice; canAct: boolean; onClose: () => void;
+}) {
+  const [lines,       setLines]       = useState<InvoiceLineItem[]>([]);
   const [loading,     setLoading]     = useState(true);
   const [downloading, setDownloading] = useState(false);
   const [resending,   setResending]   = useState(false);
   const [resendDone,  setResendDone]  = useState(false);
 
   useEffect(() => {
-    billingApi.getInvoice(invoice.id, "")
-      .then(setDetail)
-      .catch(() => setDetail(invoice))  // fallback to summary
+    billingApi.getInvoiceLines(invoice.id, "")
+      .then(setLines)
+      .catch(() => setLines([]))  // the totals still come from the summary
       .finally(() => setLoading(false));
   }, [invoice]);
 
@@ -145,7 +149,7 @@ function InvoiceDetailModal({ invoice, onClose }: { invoice: Invoice; onClose: (
     }
   };
 
-  const inv = detail ?? invoice;
+  const inv = invoice;
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4">
@@ -170,7 +174,7 @@ function InvoiceDetailModal({ invoice, onClose }: { invoice: Invoice; onClose: (
         <div className="overflow-y-auto flex-1 px-5 py-4 space-y-4">
           {loading ? (
             <p className="text-xs text-white/30 font-mono text-center py-6">Loading line items…</p>
-          ) : (inv.line_items ?? []).length === 0 ? (
+          ) : lines.length === 0 ? (
             <p className="text-xs text-white/30 font-mono text-center py-6">No line items available.</p>
           ) : (
             <div className="space-y-1">
@@ -179,7 +183,7 @@ function InvoiceDetailModal({ invoice, onClose }: { invoice: Invoice; onClose: (
                   <span key={h} className="text-2xs font-mono text-white/30 uppercase tracking-wider">{h}</span>
                 ))}
               </div>
-              {(inv.line_items ?? []).map((li: InvoiceLineItem, i: number) => (
+              {lines.map((li, i) => (
                 <div key={i} className="grid grid-cols-[1fr_60px_80px] gap-2 items-center py-1.5">
                   <span className="text-xs font-mono text-white/70">{li.description}</span>
                   <span className="text-xs font-mono text-white/40 text-right">{li.quantity}</span>
@@ -219,7 +223,7 @@ function InvoiceDetailModal({ invoice, onClose }: { invoice: Invoice; onClose: (
               Due {new Date(inv.due_date).toLocaleDateString()}
             </p>
           )}
-          <div className="flex gap-2 pt-2">
+          {canAct && <div className="flex gap-2 pt-2">
             <button
               onClick={handleDownload}
               disabled={downloading}
@@ -236,7 +240,7 @@ function InvoiceDetailModal({ invoice, onClose }: { invoice: Invoice; onClose: (
               <Send size={11} />
               {resendDone ? "Sent!" : resending ? "Sending…" : "Resend"}
             </button>
-          </div>
+          </div>}
         </div>
       </div>
     </div>
@@ -255,36 +259,20 @@ export default function BillingPage() {
   const [tab,          setTab]          = useState<FilterTab>("all");
   const [selectedInv,  setSelectedInv]  = useState<Invoice | null>(null);
   const [showPayNow,   setShowPayNow]   = useState(false);
+  const [canAct,       setCanAct]       = useState(false);
 
   const load = useCallback(async () => {
     setLoading(true);
     setError(null);
-    try {
-      const [invRes, walletData] = await Promise.all([
-        billingApi.listInvoices({}, ""),
-        billingApi.getWallet(""),
-      ]);
-      const invList = invRes.data ?? [];
-      setInvoices(invList);
-      setWallet(walletData);
-
-      // Derive merchant_id from wallet tenant (1:1 for merchant portal).
-      const merchantId = walletData?.tenant_id;
-      if (merchantId) {
-        // Fetch COD balance + remittance history in parallel; failures are non-fatal.
-        const [codBal, codRem] = await Promise.allSettled([
-          billingApi.getCodBalance(merchantId, ""),
-          billingApi.listCodRemittances({ merchant_id: merchantId, limit: 10 }, ""),
-        ]);
-        if (codBal.status === "fulfilled") setCodBalance(codBal.value);
-        if (codRem.status === "fulfilled") setRemittances(codRem.value.data ?? []);
-      }
-    } catch (e) {
-      const err = e as { message?: string };
-      setError(err?.message ?? "Failed to load billing data");
-    } finally {
-      setLoading(false);
-    }
+    const claims = tokenClaims(await getAccessToken().catch(() => null));
+    setCanAct(canUseInvoiceActions(claims.permissions));
+    const out = await loadBilling(billingApi, claims.tenantId);
+    setInvoices(out.invoices);
+    setWallet(out.wallet);
+    setCodBalance(out.codBalance);
+    setRemittances(out.remittances);
+    setError(out.error);
+    setLoading(false);
   }, []);
 
   useEffect(() => { load(); }, [load]);
@@ -309,7 +297,7 @@ export default function BillingPage() {
   return (
     <>
       {selectedInv && (
-        <InvoiceDetailModal invoice={selectedInv} onClose={() => setSelectedInv(null)} />
+        <InvoiceDetailModal invoice={selectedInv} canAct={canAct} onClose={() => setSelectedInv(null)} />
       )}
       {showPayNow && (
         <BankTransferModal outstanding={outstanding} onClose={() => setShowPayNow(false)} />

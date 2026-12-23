@@ -70,6 +70,23 @@ export interface WalletTransaction {
   created_at: string;
 }
 
+interface StoredLineItem {
+  description: string;
+  quantity: number;
+  unit_price: { amount: number };
+  discount?: { amount: number } | null;
+}
+
+interface StoredRemittanceBatch {
+  id: string;
+  merchant_id: string;
+  cod_count: number;
+  net_cents: number;
+  status: "created" | "paid" | "failed";
+  created_at: string;
+  paid_at?: string | null;
+}
+
 export const billingApi = {
   // ── Invoices ──────────────────────────────────────────────────
 
@@ -87,11 +104,18 @@ export const billingApi = {
       .get<PaginatedApiResponse<Invoice>>("/v1/invoices", { params })
       .then((r) => r.data),
 
-  /** Get a single invoice */
-  getInvoice: (invoiceId: string, token: string) =>
+  /** Line items of one invoice. The by-id route returns the stored shape. */
+  getInvoiceLines: (invoiceId: string, token: string) =>
     createApiClient(token)
-      .get<ApiResponse<Invoice>>(`/v1/invoices/${invoiceId}`)
-      .then((r) => r.data.data),
+      .get<ApiResponse<{ line_items: StoredLineItem[] }>>(`/v1/invoices/${invoiceId}`)
+      .then((r): InvoiceLineItem[] =>
+        (r.data.data.line_items ?? []).map((li) => ({
+          description:    li.description,
+          quantity:       li.quantity,
+          unit_price_php: li.unit_price.amount / 100,
+          total_php:
+            Math.max(li.unit_price.amount * li.quantity - (li.discount?.amount ?? 0), 0) / 100,
+        }))),
 
   /** Generate invoice for a billing period */
   generateInvoice: (
@@ -150,10 +174,21 @@ export const billingApi = {
     token: string
   ) =>
     createApiClient(token)
-      .get<{ data: CodRemittance[]; total: number }>("/v1/cod/remittances", {
+      .get<{ data: StoredRemittanceBatch[]; total: number }>("/v1/cod/remittances", {
         params,
       })
-      .then((r) => r.data),
+      .then((r) => ({
+        total: r.data.total,
+        data: r.data.data.map((b): CodRemittance => ({
+          id:             b.id,
+          merchant_id:    b.merchant_id,
+          amount_php:     b.net_cents / 100,
+          shipment_count: b.cod_count,
+          status:         b.status === "paid" ? "completed" : b.status === "failed" ? "failed" : "pending",
+          created_at:     b.created_at,
+          completed_at:   b.paid_at ?? undefined,
+        })),
+      })),
 
   /** Trigger COD reconciliation (internal/ops use only — normally called by pod service) */
   reconcileCod: (

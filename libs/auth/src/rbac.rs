@@ -101,6 +101,10 @@ pub mod permissions {
     /// TENANT_MANAGE stays ungranted -- see `no_role_may_hold_tenant_manage`.
     pub const BILLING_SUBSCRIBE:  &str = "billing:subscribe";
 
+    /// The tenant's own invoices, wallet and COD remittances, read only. Held by
+    /// `merchant_owner` alone: an invited `merchant` shares its tenant.
+    pub const BILLING_VIEW_OWN:   &str = "billing:view_own";
+
     // ── OmniDeliv vendors ────────────────────────────────────
     // Approving a store is the review that stands between "anyone with a
     // login" and "food listed to customers", so it is an operator action.
@@ -207,6 +211,9 @@ pub fn default_permissions_for_role(role: &str) -> Vec<&'static str> {
             permissions::SEGMENTS_VIEW,
             permissions::ENGAGEMENT_READ,
         ],
+        // Added beside `merchant` for the one user of a self-signed-up tenant.
+        // Never invitable.
+        "merchant_owner" => vec![permissions::BILLING_VIEW_OWN],
         "driver" => vec![
             permissions::SHIPMENT_READ,
             permissions::DISPATCH_VIEW,
@@ -357,6 +364,30 @@ mod store_role_tests {
             ] {
                 assert!(!p.contains(&banned), "{role} must not hold {banned}");
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod merchant_owner_tests {
+    use super::*;
+
+    /// A self-signed-up merchant reads its own tenant's billing and no more.
+    #[test]
+    fn merchant_owner_reads_billing_and_nothing_else() {
+        assert_eq!(default_permissions_for_role("merchant_owner"), vec!["billing:view_own"]);
+    }
+
+    /// An invited merchant shares its tenant with others, and wallet and
+    /// invoice list are per tenant.
+    #[test]
+    fn no_other_role_holds_it_and_merchant_reads_no_billing() {
+        for role in ["admin", "tenant_admin", "merchant", "dispatcher", "driver", "finance",
+                     "readonly", "customer", "partner", "hub_scanner", "store_manager", "store_clerk"] {
+            assert!(!default_permissions_for_role(role).contains(&"billing:view_own"), "{role}");
+        }
+        for p in default_permissions_for_role("merchant") {
+            assert!(!p.starts_with("payments:") && !p.starts_with("billing:"), "{p}");
         }
     }
 }

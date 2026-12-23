@@ -1006,7 +1006,8 @@ impl AuthService {
             String::new(), // no password — Firebase is the sole credential
             first_name,
             last_name,
-            vec!["merchant".to_owned()],
+            // Alone in a tenant of their own, so its billing is theirs to read.
+            vec!["merchant".to_owned(), "merchant_owner".to_owned()],
         );
         user.email_verified = true; // Firebase already verified the email
         self.user_repo.save(&user).await.map_err(AppError::Internal)?;
