@@ -21,6 +21,8 @@ const READ_PICKUPS: &str = "omnideliv:read-pickups";
 #[derive(Debug, Serialize)]
 struct OutstandingPickups {
     pickup_refs: Vec<Uuid>,
+    /// Pickups that will not be supplied.
+    refused_refs: Vec<Uuid>,
     /// What the courier still collects, after any refusal.
     cash_due_cents: i64,
 }
@@ -59,6 +61,10 @@ async fn outstanding_for(
         .ok_or(StatusCode::NOT_FOUND)?;
     Ok(OutstandingPickups {
         pickup_refs: order.outstanding_pickups(),
+        refused_refs: order.legs.iter()
+            .filter(|l| l.status.declined())
+            .map(|l| l.vendor_id)
+            .collect(),
         cash_due_cents: order.cod_amount_cents(),
     })
 }

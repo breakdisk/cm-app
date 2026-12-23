@@ -146,11 +146,17 @@ impl OrderRepository for PgOrderRepository {
                     picked_up_at, created_at
                 ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
                 ON CONFLICT (id) DO UPDATE SET
-                    -- A refusal is final: a writer that read the leg before it
-                    -- must not put it, and the cash for it, back.
-                    status       = CASE WHEN omnideliv.order_vendor_legs.status = 'rejected'
-                                        THEN 'rejected' ELSE EXCLUDED.status END,
-                    picked_up_at = EXCLUDED.picked_up_at
+                    -- A refusal is final, and a collected leg does not go back
+                    -- to waiting: a writer that read the leg before either must
+                    -- not undo it.
+                    status       = CASE
+                        WHEN omnideliv.order_vendor_legs.status = 'rejected'
+                          OR (omnideliv.order_vendor_legs.status = 'picked_up'
+                              AND EXCLUDED.status IN ('pending', 'accepted', 'preparing', 'ready'))
+                        THEN omnideliv.order_vendor_legs.status
+                        ELSE EXCLUDED.status END,
+                    picked_up_at = COALESCE(EXCLUDED.picked_up_at,
+                                            omnideliv.order_vendor_legs.picked_up_at)
                 "#,
             )
             .bind(l.id).bind(l.order_id).bind(l.tenant_id).bind(l.vendor_id)
@@ -282,6 +288,34 @@ impl OrderRepository for PgOrderRepository {
         .fetch_all(&self.pool)
         .await?;
         Ok(rows)
+    }
+
+    async fn claim_reoffer(
+        &self,
+        tenant_id:   Uuid,
+        order_id:    Uuid,
+        grace_mins:  i64,
+        window_mins: i64,
+    ) -> anyhow::Result<bool> {
+        // A concurrent caller waits on the row, then fails the lease condition.
+        // The lease is shorter than the sweep's minute and longer than an offer.
+        let taken = sqlx::query(
+            "UPDATE omnideliv.orders SET reoffer_claimed_at = NOW()
+              WHERE tenant_id = $1 AND id = $2
+                AND fulfilment = 'delivery' AND status = 'placed' AND courier_task_id IS NULL
+                AND payment_method = 'online' AND payment_status = 'authorized'
+                AND NOT offer_owed
+                AND COALESCE(payment_authorized_at, placed_at) <= NOW() - make_interval(mins => $3::int)
+                AND COALESCE(payment_authorized_at, placed_at) >  NOW() - make_interval(mins => $4::int)
+                AND (reoffer_claimed_at IS NULL OR reoffer_claimed_at < NOW() - INTERVAL '50 seconds')",
+        )
+        .bind(tenant_id)
+        .bind(order_id)
+        .bind(grace_mins)
+        .bind(window_mins)
+        .execute(&self.pool)
+        .await?;
+        Ok(taken.rows_affected() == 1)
     }
 
     async fn set_offer_withdrawal_pending(

@@ -16,6 +16,7 @@ use crate::domain::entities::order::TransitionError;
 use crate::domain::entities::telemetry::event_type;
 use crate::domain::entities::{
     LegStatus, Order, OrderStatus, PaymentMethod, PaymentStatus, TelemetryEvent, VendorLedger,
+    VendorLeg,
 };
 use crate::domain::repositories::{OrderRepository, TelemetryRepository, VendorLedgerRepository};
 
@@ -434,21 +435,20 @@ impl CourierMilestoneHandler {
             }
 
             CourierEvent::Collected { vendor_id, courier_id, device_timestamp, .. } => {
-                let Some(leg) = order.legs.iter_mut().find(|l| l.vendor_id == vendor_id) else {
+                let Some(leg) = order.legs.iter().find(|l| l.vendor_id == vendor_id).cloned() else {
                     tracing::warn!(%order_id, %vendor_id, "collection for a vendor not on this order");
                     return Ok(());
                 };
 
-                // Routine: a redelivered event must not credit the vendor twice.
-                if leg.status == LegStatus::PickedUp {
-                    return Ok(());
-                }
+                // A redelivery must not credit the vendor twice. It may still
+                // owe the order its move: see below.
+                let redelivery = leg.status == LegStatus::PickedUp;
 
                 // Anything that is not still awaiting the courier has no
                 // collection to record: it was refused, it broke, it was
                 // served at a table, or it is already settled. Crediting any
                 // of those pays for goods that never passed to a courier.
-                if !leg.status.blocks_collection() {
+                if !redelivery && !leg.status.blocks_collection() {
                     tracing::warn!(
                         %order_id, %vendor_id, status = leg.status.as_str(),
                         "collection event for a leg not awaiting collection — not crediting",
@@ -456,27 +456,42 @@ impl CourierMilestoneHandler {
                     return Ok(());
                 }
 
-                leg.mark_picked_up();
-                let (goods, commission, leg_id) =
-                    (leg.goods_subtotal_cents, leg.commission_cents, leg.id);
+                let (vendor_payout, leg_id) =
+                    (leg.goods_subtotal_cents - leg.commission_cents, leg.id);
 
-                // Credit before advancing the order: if the ledger write fails,
-                // the order stays in Collecting and the event is retried. If the
-                // save below fails instead, the retry credits again and the
-                // ledger refuses it: one credit per leg. Advancing first would leave a delivered order whose vendor was
-                // never paid, which no later replay would fix.
-                let (period, payout_cents) =
-                    self.credit_vendor(tenant_id, vendor_id, goods, commission, order_id, leg_id).await?;
+                // The leg and its credit commit together, and only while the leg
+                // still awaits the courier: a store refusing at the same moment
+                // wins or loses as a whole.
+                if !redelivery && !self.collect_leg(tenant_id, order_id, &leg).await? {
+                    tracing::warn!(%order_id, %vendor_id,
+                        "the leg moved before the collection was recorded — not crediting");
+                    return Ok(());
+                }
+
+                // Read again: another leg may have moved meanwhile.
+                order = self.orders.find_by_id(tenant_id, order_id).await?
+                    .ok_or_else(|| anyhow::anyhow!("order {order_id} vanished"))?;
+                if let Some(l) = order.legs.iter_mut()
+                    .find(|l| l.id == leg_id && l.status != LegStatus::PickedUp)
+                {
+                    l.mark_picked_up();
+                }
+
+                // Only advances once every leg is resolved; still-pending legs
+                // leave the order in Collecting, which is correct.
+                let moved = order.status == OrderStatus::Collecting
+                    && order.all_legs_collected().is_ok();
+                // A redelivery that moves nothing was handled the first time.
+                if redelivery && !moved {
+                    return Ok(());
+                }
+                let (period, payout_cents) = (current_period(), vendor_payout);
 
                 announce = Some(Announce::LegPickedUp { vendor_id, period, payout_cents });
                 timeline.push(TimelineEntry {
                     kind: event_type::LEG_PICKED_UP, device_timestamp, actor_id: Some(courier_id),
                     payload: serde_json::json!({ "vendor_id": vendor_id, "leg_id": leg_id }),
                 });
-
-                // Only advances once every leg is resolved; still-pending legs
-                // leave the order in Collecting, which is correct.
-                let _ = order.all_legs_collected();
             }
 
             CourierEvent::Delivered { courier_id, device_timestamp, .. } => {
@@ -529,25 +544,21 @@ impl CourierMilestoneHandler {
         Ok(())
     }
 
-    async fn credit_vendor(
+    /// `false` when the leg no longer awaited the courier; nothing is written.
+    async fn collect_leg(
         &self,
         tenant_id: Uuid,
-        vendor_id: Uuid,
-        goods_cents: i64,
-        commission_cents: i64,
         order_id: Uuid,
-        leg_id: Uuid,
-    ) -> anyhow::Result<(String, i64)> {
+        leg: &VendorLeg,
+    ) -> anyhow::Result<bool> {
         let period = current_period();
-        let mut ledger = match self.ledgers.find_open(tenant_id, vendor_id, &period).await? {
+        let mut ledger = match self.ledgers.find_open(tenant_id, leg.vendor_id, &period).await? {
             Some(l) => l,
-            None => VendorLedger::open(tenant_id, vendor_id, period.clone()),
+            None => VendorLedger::open(tenant_id, leg.vendor_id, period),
         };
 
-        ledger.credit_leg(goods_cents, commission_cents, order_id, leg_id);
-        self.ledgers.save(&ledger).await?;
-        // The net accrued by this leg: what both lifecycle events report.
-        Ok((period, goods_cents - commission_cents))
+        ledger.credit_leg(leg.goods_subtotal_cents, leg.commission_cents, order_id, leg.id);
+        self.ledgers.save_collection(&ledger, leg.id).await
     }
 
     /// Telemetry is best-effort: losing a timeline entry is bad, but refusing a

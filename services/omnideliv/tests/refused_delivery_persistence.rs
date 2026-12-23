@@ -485,3 +485,67 @@ async fn a_redelivery_moves_on_an_order_left_behind_its_legs() {
 
     assert_eq!(f.load(o.id).await.status, OrderStatus::Delivering);
 }
+
+// ── Re-offering a paid order nobody was offered ─────────────────────────────
+
+impl Fixture {
+    /// A paid card order, `placed`, authorized `mins` ago.
+    async fn unoffered(&self, mins: i64) -> Order {
+        let mut o = self.order(&[Pending], PaymentMethod::Online, true).await;
+        o.payment_authorized_at = Some(chrono::Utc::now() - chrono::Duration::minutes(mins));
+        self.repo.save(&o).await.expect("age the hold");
+        o
+    }
+
+    async fn take(&self, o: &Order) -> bool {
+        self.repo.claim_reoffer(o.tenant_id, o.id, 2, 30).await.expect("claim_reoffer")
+    }
+}
+
+#[tokio::test]
+async fn a_reoffer_is_taken_by_one_sweep_at_a_time() {
+    let Some(url) = database_url() else { return };
+    let f = Fixture::new(&url).await;
+    for _ in 0..5 {
+        let o = f.unoffered(3).await;
+        let (a, b) = tokio::join!(f.take(&o), f.take(&o));
+        assert!(a ^ b, "exactly one takes it: {a} {b}");
+        assert!(!f.take(&o).await);
+    }
+}
+
+#[tokio::test]
+async fn a_reoffer_rechecks_the_stored_order() {
+    let Some(url) = database_url() else { return };
+    let f = Fixture::new(&url).await;
+
+    for mins in [1, 31] {
+        let o = f.unoffered(mins).await;
+        assert!(!f.take(&o).await, "{mins} minutes is outside the window");
+    }
+
+    let mut claimed = f.unoffered(3).await;
+    claimed.status = OrderStatus::Collecting;
+    f.repo.save(&claimed).await.expect("claim");
+    assert!(!f.take(&claimed).await);
+
+    let mut ended = f.unoffered(3).await;
+    ended.cancel().expect("cancel");
+    f.repo.save(&ended).await.expect("save");
+    assert!(!f.take(&ended).await);
+
+    let unpaid = f.order(&[Pending], PaymentMethod::Online, false).await;
+    assert!(!f.take(&unpaid).await);
+
+    let cash = f.order(&[Pending], PaymentMethod::Cod, false).await;
+    assert!(!f.take(&cash).await);
+
+    // The first offer is still owed: `authorization_followup` makes it.
+    let owed = f.unoffered(3).await;
+    f.repo.set_authorization_owed(f.tenant, owed.id).await.expect("owed");
+    assert!(!f.take(&owed).await);
+
+    let other = f.unoffered(3).await;
+    assert!(!f.repo.claim_reoffer(Uuid::new_v4(), other.id, 2, 30).await.expect("foreign"));
+    assert!(f.take(&other).await);
+}
