@@ -379,6 +379,9 @@ async fn trigger_for_recipient(
     // Build a single-recipient CAMPAIGN_TRIGGERED payload that mirrors the bulk
     // path so the engagement consumer can handle it identically.
     let payload = serde_json::json!({
+        // Each firing sends the campaign again on purpose, so each gets a new
+        // id; engagement ignores a repeated one.
+        "id":                      Uuid::new_v4(),
         "campaign_id":             campaign.id.inner(),
         "tenant_id":               campaign.tenant_id.inner(),
         "name":                    campaign.name,

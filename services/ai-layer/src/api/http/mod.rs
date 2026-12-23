@@ -659,6 +659,9 @@ async fn publish_escalation_resolved(
     };
 
     let payload = serde_json::json!({
+        // Engagement ignores a repeated `id`. A chat can be reopened and
+        // answered again, so the id names this resolution, not the session.
+        "id":         Uuid::new_v4(),
         "event_type": logisticos_events::topics::AGENT_ESCALATION_RESOLVED,
         "tenant_id":  session.tenant_id.inner().to_string(),
         "data": {

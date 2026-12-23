@@ -100,7 +100,7 @@ impl LegRecoveryService {
                 LegRecovery::None | LegRecovery::Wait => {}
 
                 LegRecovery::Realert => {
-                    // Republishes the same event checkout published. A transport
+                    // Publishes `leg.received` again, as a new event. A transport
                     // that missed the first gets another chance; one that
                     // delivered it delivers a duplicate, which for a store is a
                     // second chime about an order it has not answered — the
@@ -113,7 +113,7 @@ impl LegRecoveryService {
                         goods_subtotal_cents: leg.goods_subtotal_cents,
                         status:               LegStatus::Pending,
                     };
-                    if let Err(e) = self.events.leg_received(&r).await {
+                    if let Err(e) = self.events.leg_realerted(&r).await {
                         tracing::warn!(err = %e, leg_id = %leg.leg_id, "re-alert publish failed");
                     }
                 }
@@ -230,12 +230,17 @@ mod sweep_tests {
 
     #[derive(Default)]
     struct Events {
+        received: Mutex<Vec<Uuid>>,
         realerts: Mutex<Vec<Uuid>>,
     }
 
     #[async_trait::async_trait]
     impl VendorLegEvents for Events {
         async fn leg_received(&self, leg: &LegRef) -> anyhow::Result<()> {
+            self.received.lock().unwrap().push(leg.leg_id);
+            Ok(())
+        }
+        async fn leg_realerted(&self, leg: &LegRef) -> anyhow::Result<()> {
             self.realerts.lock().unwrap().push(leg.leg_id);
             Ok(())
         }
@@ -305,6 +310,7 @@ mod sweep_tests {
 
         assert_eq!(svc.sweep().await.unwrap(), 0, "not old enough to escalate");
         assert_eq!(ev.realerts.lock().unwrap().len(), 1, "re-alerted instead");
+        assert!(ev.received.lock().unwrap().is_empty(), "as a reminder, not as a first notice");
         assert!(legs.escalated.lock().unwrap().is_empty());
         assert!(tel.appended.lock().unwrap().is_empty());
     }
