@@ -243,15 +243,15 @@ export function ProfileScreen() {
         text: "Sign Out",
         style: "destructive",
         onPress: async () => {
-          // Order matters: unregister push first (still have a valid token),
-          // then call identity /v1/auth/logout + wipe SecureStore, then reset
-          // Redux. If the network call fails logoutApi still clears local
-          // storage so the user is definitely signed out on-device.
+          // Order matters: unregister push first (it takes the access token
+          // before it is wiped), then wipe SecureStore, then reset Redux.
+          // logoutApi tells the server without waiting for it, so this works
+          // offline.
           unregisterPushToken().catch(() => {});
           try {
             await logoutApi();
           } catch {
-            // SecureStore is cleared inside logoutApi's finally block regardless.
+            // Sign out of the app even if the store could not be cleared.
           }
           dispatch(authActions.logout());
         },

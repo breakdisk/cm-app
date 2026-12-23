@@ -1,5 +1,6 @@
 package io.logisticos.driver.feature.auth.data
 
+import io.logisticos.driver.core.network.auth.ServerSignOut
 import io.logisticos.driver.core.network.auth.SessionManager
 import io.logisticos.driver.core.network.service.ApiResponse
 import io.logisticos.driver.core.network.service.DriverOpsApiService
@@ -7,8 +8,10 @@ import io.logisticos.driver.core.network.service.IdentityApiService
 import io.logisticos.driver.core.network.service.OtpSendResponse
 import io.logisticos.driver.core.network.service.OtpVerifyResponse
 import io.mockk.coEvery
+import io.mockk.every
 import io.mockk.mockk
 import io.mockk.verify
+import io.mockk.verifyOrder
 import kotlinx.coroutines.test.runTest
 import okhttp3.OkHttpClient
 import org.junit.jupiter.api.Test
@@ -19,11 +22,13 @@ class AuthRepositoryTest {
     private val driverOpsApi: DriverOpsApiService = mockk(relaxed = true)
     private val sessionManager: SessionManager = mockk(relaxed = true)
     private val okHttpClient: OkHttpClient = mockk(relaxed = true)
+    private val serverSignOut: ServerSignOut = mockk(relaxed = true)
     private val repo = AuthRepository(
         apiService      = apiService,
         driverOpsApi    = driverOpsApi,
         sessionManager  = sessionManager,
         okHttpClient    = okHttpClient,
+        serverSignOut   = serverSignOut,
         devBypassEnabled = false,
     )
 
@@ -64,10 +69,24 @@ class AuthRepositoryTest {
             driverOpsApi    = driverOpsApi,
             sessionManager  = sessionManager,
             okHttpClient    = okHttpClient,
+            serverSignOut   = serverSignOut,
             devBypassEnabled = true,
         )
         val result = bypassRepo.verifyOtp(phone = "+639123456789", otp = "123456", tenantSlug = "demo")
         assertTrue(result.isSuccess)
         verify { sessionManager.saveTokens("dev-token", "dev-refresh") }
+    }
+
+    @Test
+    fun `logout reads the refresh token before clearing and then tells the server`() {
+        every { sessionManager.getRefreshToken() } returns "refresh-1"
+
+        repo.logout()
+
+        verifyOrder {
+            sessionManager.getRefreshToken()
+            sessionManager.clearSession()
+            serverSignOut.send("refresh-1")
+        }
     }
 }
