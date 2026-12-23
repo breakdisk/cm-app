@@ -85,6 +85,8 @@ struct Harness {
     spells:    InMemorySpellStore,
     customers: Arc<Mutex<Vec<Value>>>,
     cdp_url:   String,
+    /// What the checker carries from one cycle to the next.
+    resume:    Mutex<HashMap<(Uuid, u32), usize>>,
 }
 
 impl Harness {
@@ -110,7 +112,13 @@ impl Harness {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let cdp_url = format!("http://{}", listener.local_addr().expect("addr"));
         tokio::spawn(async move { axum::serve(listener, app).await });
-        Self { executor: Recorder::default(), spells: InMemorySpellStore::default(), customers, cdp_url }
+        Self {
+            executor: Recorder::default(),
+            spells: InMemorySpellStore::default(),
+            customers,
+            cdp_url,
+            resume: Mutex::default(),
+        }
     }
 
     fn cdp_lists(&self, customers: &[(Uuid, &str)]) {
@@ -122,6 +130,7 @@ impl Harness {
 
     /// One hourly cycle.
     async fn check(&self, rules: &[AutomationRule]) {
+        let mut resume = std::mem::take(&mut *self.resume.lock().expect("lock"));
         check_inactive_customers(
             rules.to_vec(),
             &self.executor,
@@ -129,9 +138,11 @@ impl Harness {
             &self.spells,
             &reqwest::Client::new(),
             &self.cdp_url,
+            &mut resume,
         )
         .await
         .expect("cycle");
+        *self.resume.lock().expect("lock") = resume;
     }
 }
 
@@ -231,30 +242,55 @@ fn reached(h: &Harness) -> HashSet<Uuid> {
 }
 
 #[tokio::test]
-async fn a_backlog_is_worked_off_200_customers_a_cycle() {
+async fn a_backlog_is_worked_off_50_customers_a_cycle() {
     let h = Harness::new().await;
     let customers = backlog(450);
     h.cdp_lists(&customers);
     let rules = [rule(Uuid::new_v4(), vec![webhook("hook")])];
 
-    for expected in [200, 400, 450, 450] {
+    for cycle in 1..=10 {
         h.check(&rules).await;
-        assert_eq!(h.executor.count("hook"), expected);
+        assert_eq!(h.executor.count("hook"), (cycle * 50).min(450), "cycle {cycle}");
     }
 
     assert_eq!(reached(&h), customers.iter().map(|(id, _)| *id).collect());
 }
 
-/// Failures must not use up the cycle, or the same few would be all it tries.
+/// One tenant's endpoint being down must not turn a cycle into a walk through
+/// its whole backlog while every other tenant waits.
 #[tokio::test]
-async fn customers_who_keep_failing_do_not_hold_back_the_rest() {
+async fn a_cycle_gives_up_after_50_failures() {
     let h = Harness::new().await;
-    let customers = backlog(250);
-    h.cdp_lists(&customers);
-    *h.executor.unreachable.lock().expect("lock") = customers[..200].iter().map(|(id, _)| *id).collect();
+    h.cdp_lists(&backlog(450));
+    *h.executor.failing.lock().expect("lock") = vec!["hook"];
     let rules = [rule(Uuid::new_v4(), vec![webhook("hook")])];
 
     h.check(&rules).await;
 
-    assert_eq!(reached(&h), customers[200..].iter().map(|(id, _)| *id).collect());
+    assert_eq!(h.executor.count("hook"), 50);
+}
+
+/// Giving up must not mean trying the same few for ever.
+#[tokio::test]
+async fn customers_who_keep_failing_do_not_hold_back_the_rest() {
+    let h = Harness::new().await;
+    let customers = backlog(130);
+    h.cdp_lists(&customers);
+    *h.executor.unreachable.lock().expect("lock") = customers[..100].iter().map(|(id, _)| *id).collect();
+    let rules = [rule(Uuid::new_v4(), vec![webhook("hook")])];
+
+    for _ in 0..3 {
+        h.check(&rules).await;
+    }
+
+    assert_eq!(reached(&h), customers[100..].iter().map(|(id, _)| *id).collect());
+
+    // Having reached the end, it starts again at the top.
+    let tried = h.executor.count("hook");
+    let newly_lapsed = (Uuid::new_v4(), NOVEMBER);
+    h.cdp_lists(&[&[newly_lapsed], &customers[..]].concat());
+    h.check(&rules).await;
+
+    assert!(reached(&h).contains(&newly_lapsed.0));
+    assert_eq!(h.executor.count("hook"), tried + 1 + 50);
 }

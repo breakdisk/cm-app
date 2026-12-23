@@ -511,7 +511,13 @@ fn extract_tenant_id(msg: &rdkafka::message::BorrowedMessage<'_>) -> Option<Uuid
 const INACTIVE_PAGE: usize = 200;
 /// The most customers one tenant's rules of one threshold act on in a cycle, so
 /// that a new rule works through a backlog instead of reaching all of it at once.
-const CUSTOMERS_PER_CYCLE: usize = 200;
+/// The same number may fail before the cycle moves on, so that an endpoint that
+/// is down cannot keep every other tenant waiting on the whole backlog.
+const CUSTOMERS_PER_CYCLE: usize = 50;
+
+/// Where in the list to start, for a tenant and threshold whose last cycle
+/// stopped on failures. Kept in memory: a restart starts at the top again.
+type Resume = std::collections::HashMap<(Uuid, u32), usize>;
 
 async fn run_inactive_checker(
     pg_repo:     Arc<PgRuleRepository>,
@@ -526,11 +532,12 @@ async fn run_inactive_checker(
     // would be a second batch of customers straight after the first.
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let http = reqwest::Client::new();
+    let mut resume = Resume::new();
     loop {
         ticker.tick().await;
         let cycle = async {
             let rules = pg_repo.load_all().await?;
-            check_inactive_customers(rules, executor.as_ref(), seg_checker.as_ref(), spells.as_ref(), &http, &cdp_url).await
+            check_inactive_customers(rules, executor.as_ref(), seg_checker.as_ref(), spells.as_ref(), &http, &cdp_url, &mut resume).await
         };
         if let Err(e) = cycle.await {
             tracing::warn!(err = %e, "CustomerInactive checker: cycle error");
@@ -545,6 +552,7 @@ async fn check_inactive_customers(
     spells:      &dyn SpellStore,
     http:        &reqwest::Client,
     cdp_url:     &str,
+    resume:      &mut Resume,
 ) -> anyhow::Result<()> {
     use crate::domain::entities::rule::RuleTrigger;
     use std::collections::HashMap;
@@ -562,10 +570,13 @@ async fn check_inactive_customers(
     }
 
     for ((tenant_id, days), rules) in &groups {
-        // Every page is read each cycle; customers already done cost no action.
+        // Pages are read until a limit or the end; customers already done cost
+        // no action and count against neither.
+        let key = (*tenant_id, *days);
         let mut left = CUSTOMERS_PER_CYCLE;
-        let mut offset = 0;
-        while left > 0 {
+        let mut failures_left = CUSTOMERS_PER_CYCLE;
+        let mut offset = resume.remove(&key).unwrap_or(0);
+        'pages: loop {
             let customers = match inactive_page(http, cdp_url, *tenant_id, *days, offset).await {
                 Ok(customers) => customers,
                 Err(e) => {
@@ -574,29 +585,37 @@ async fn check_inactive_customers(
                 }
             };
             let last_page = customers.len() < INACTIVE_PAGE;
-            offset += customers.len();
             tracing::info!(count = customers.len(), days, %tenant_id, "CustomerInactive: evaluating customers");
 
             for customer in customers {
-                if left == 0 {
-                    break;
+                if failures_left == 0 {
+                    resume.insert(key, offset);
+                    break 'pages;
                 }
+                if left == 0 {
+                    break 'pages;
+                }
+                offset += 1;
                 let Some(mut ctx) = inactive_context(*tenant_id, *days, &customer) else { continue };
                 let Some(spell) = ctx.occurrence else { continue };
                 crate::application::services::enrich_segments(&mut ctx, rules, seg_checker).await;
 
                 let mut acted = false;
+                let mut failed = false;
                 for rule in rules {
                     if rule.conditions_met(&ctx) {
                         if let Err(e) = run_once_per_spell(rule, spell, &ctx, executor, spells, &mut acted).await {
-                            tracing::warn!(rule_id = %rule.id, err = %e, "CustomerInactive rule action failed — retried next cycle");
+                            tracing::warn!(rule_id = %rule.id, err = %e, "CustomerInactive rule action failed — retried later");
+                            failed = true;
                         }
                     }
                 }
-                // Only customers something was done for count, so that ones who
-                // always fail cannot use up every cycle.
+                // Counted apart, so that ones who always fail do not use up the
+                // allowance of ones who can be reached.
                 if acted {
                     left -= 1;
+                } else if failed {
+                    failures_left -= 1;
                 }
             }
 
