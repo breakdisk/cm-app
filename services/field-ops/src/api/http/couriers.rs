@@ -118,6 +118,16 @@ struct OfferSummary {
 #[derive(Debug, Serialize)]
 struct MyOffersResponse {
     offers: Vec<OfferSummary>,
+    /// The job the caller holds. Always sent, `null` when none, so the app can
+    /// tell that from an older server.
+    claimed: Option<ClaimedJob>,
+}
+
+#[derive(Debug, Serialize)]
+struct ClaimedJob {
+    assignment_id: Uuid,
+    external_ref:  Uuid,
+    product:       String,
 }
 
 #[derive(Debug, Serialize)]
@@ -610,7 +620,21 @@ async fn my_offers(
             StatusCode::INTERNAL_SERVER_ERROR
         })?;
 
+    let claimed = st
+        .dispatch
+        .claimed_for_user(claims.tenant_id, claims.user_id)
+        .await
+        .map_err(|e| {
+            tracing::error!(err = %e, "reading the claimed job failed");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
+
     Ok(Json(MyOffersResponse {
+        claimed: claimed.map(|a| ClaimedJob {
+            assignment_id: a.id,
+            external_ref:  a.external_ref,
+            product:       a.product.as_str().to_string(),
+        }),
         offers: offers
             .iter()
             .map(|a| OfferSummary {
@@ -1356,6 +1380,8 @@ mod authorization_tests {
         }
         async fn find_offered_for_courier(&self, _: Uuid, _: Uuid)
             -> anyhow::Result<Vec<CourierAssignment>> { Ok(vec![]) }
+        async fn find_claimed_for_courier(&self, _: Uuid, _: Uuid)
+            -> anyhow::Result<Vec<CourierAssignment>> { Ok(vec![]) }
         async fn expire_other_offers(&self, _: Uuid, _: &ProductKey, _: Uuid, _: Uuid)
             -> anyhow::Result<u64> { Ok(0) }
     }
@@ -1528,6 +1554,17 @@ mod authorization_tests {
             state(&store), caller(courier.user_id, &[]), Path(Uuid::new_v4()), Json(body)).await;
 
         assert_eq!(res, Err(StatusCode::BAD_REQUEST));
+    }
+
+    #[tokio::test]
+    async fn mine_says_null_when_no_job_is_held() {
+        let store = Arc::new(Store::default());
+        let courier = add_courier(&store);
+
+        let Json(mine) = my_offers(state(&store), caller(courier.user_id, &[])).await.expect("mine");
+
+        let body = serde_json::to_value(&mine).expect("json");
+        assert_eq!(body.get("claimed"), Some(&serde_json::Value::Null));
     }
 
     // ── Approval ─────────────────────────────────────────────────────────
