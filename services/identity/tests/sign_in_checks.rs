@@ -1,18 +1,24 @@
-//! Password sign-in limits and deactivated accounts, against a real database
-//! and Redis. Skipped locally when either URL is unset; fatal in CI.
+//! Password sign-in limits, deactivated accounts and password resets, against a
+//! real database and Redis. Skipped locally when either URL is unset; fatal in CI.
 
 use std::sync::Arc;
 
-use logisticos_auth::{jwt::JwtService, password::hash_password};
+use logisticos_auth::{claims::RefreshClaims, jwt::JwtService, password::hash_password};
 use logisticos_errors::AppError;
 use logisticos_events::producer::KafkaProducer;
-use logisticos_identity::application::commands::{LoginCommand, OtpVerifyCommand};
+use logisticos_identity::application::commands::{
+    LoginCommand, OtpVerifyCommand, RefreshTokenCommand, ResetPasswordCommand,
+};
 use logisticos_identity::application::services::auth_service::AuthService;
+use logisticos_identity::domain::{entities::User, repositories::UserRepository};
 use logisticos_identity::infrastructure::{cache::RedisCache, db::*, external::email::LogEmailAdapter};
+use logisticos_types::TenantId;
+use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use uuid::Uuid;
 
 const PASSWORD: &str = "Correct-Horse-9!";
+const SIGNING_KEY: &str = "test-only-signing-key-0123456789abcdef";
 
 struct World {
     svc:    AuthService,
@@ -44,7 +50,7 @@ async fn world() -> Option<World> {
         Arc::new(PgAuthIdentityRepository::new(pool.clone())),
         Arc::new(PgPricingFeatureRepository::new(pool.clone())),
         Arc::new(PgPartnerMembershipRepository::new(pool.clone())),
-        Arc::new(JwtService::new("test-only-signing-key-0123456789abcdef", 3600, 86_400)),
+        Arc::new(JwtService::new(SIGNING_KEY, 3600, 86_400)),
         Arc::new(PgPasswordResetTokenRepository::new(pool.clone())),
         Arc::new(PgEmailVerificationTokenRepository::new(pool.clone())),
         cache.clone(),
@@ -60,6 +66,10 @@ async fn world() -> Option<World> {
 }
 
 impl World {
+    async fn refresh(&self, token: &str) -> Result<(), AppError> {
+        self.svc.refresh(RefreshTokenCommand { refresh_token: token.into() }).await.map(|_| ())
+    }
+
     async fn user(&self, email: &str, phone: Option<&str>, active: bool) {
         sqlx::query(
             "INSERT INTO identity.users
@@ -191,4 +201,51 @@ async fn an_old_phone_derived_password_is_refused_under_any_address() {
         let r = w.login("a@test.invalid", old).await;
         assert!(matches!(r, Err(AppError::Unauthorized(_))), "{r:?}");
     }
+}
+
+/// The reset itself, and that the general save cannot take it back.
+#[tokio::test]
+async fn a_password_reset_ends_earlier_sign_ins() {
+    let Some(w) = world().await else { return };
+    w.user("a@test.invalid", None, true).await;
+    let users = PgUserRepository::new(w.pool.clone());
+    let before = users
+        .find_by_email(&TenantId::from_uuid(w.tenant), "a@test.invalid")
+        .await.expect("query").expect("user");
+
+    // Issued a minute ago: `iat` has whole seconds.
+    let mut claims = RefreshClaims::new(before.id.inner(), w.tenant, 3600);
+    claims.iat -= 60;
+    let old = JwtService::new(SIGNING_KEY, 3600, 86_400)
+        .issue_refresh_token(claims).expect("token");
+    w.refresh(&old).await.expect("nothing is set yet");
+
+    let raw = Uuid::new_v4().to_string();
+    PgPasswordResetTokenRepository::new(w.pool.clone())
+        .create_reset_token(before.id.inner(), w.tenant, &format!("{:x}", Sha256::digest(raw.as_bytes())))
+        .await.expect("reset token");
+    let new_password = "Another-Horse-10!";
+    w.svc.reset_password(ResetPasswordCommand { token: raw, new_password: new_password.into() })
+        .await.expect("reset");
+
+    let r = w.refresh(&old).await;
+    assert!(matches!(r, Err(AppError::Unauthorized(_))), "{r:?}");
+
+    // A sign-in in the same second as the reset would be refused, so date the
+    // reset back rather than wait.
+    sqlx::query(
+        "UPDATE identity.users SET sessions_valid_from = sessions_valid_from - INTERVAL '5 seconds'
+         WHERE id = $1",
+    )
+    .bind(before.id.inner()).execute(&w.pool).await.expect("date back");
+    let signed_in = w.svc.login(LoginCommand {
+        tenant_slug: w.slug.clone(),
+        email:       "a@test.invalid".into(),
+        password:    new_password.into(),
+    }).await.expect("the new password");
+    w.refresh(&signed_in.refresh_token).await.expect("a sign-in after the reset");
+
+    users.save(&before).await.expect("save a copy read before the reset");
+    let r = w.refresh(&old).await;
+    assert!(matches!(r, Err(AppError::Unauthorized(_))), "{r:?}");
 }

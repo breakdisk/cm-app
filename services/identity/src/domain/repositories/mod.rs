@@ -1,4 +1,5 @@
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use logisticos_types::{TenantId, UserId};
 use crate::domain::entities::{Tenant, User, ApiKey, AuthIdentity, AuthProvider, PickupAddress, Branding, PricingFeature, PartnerMembership, NewPartnerMembership};
 
@@ -73,6 +74,11 @@ pub trait UserRepository: Send + Sync {
     async fn find_by_phone(&self, tenant_id: &TenantId, phone: &str) -> anyhow::Result<Option<User>>;
     async fn save(&self, user: &User) -> anyhow::Result<()>;
     async fn list_by_tenant(&self, tenant_id: &TenantId) -> anyhow::Result<Vec<User>>;
+    /// Change an existing password and end every sign-in made before `at`.
+    /// `save` leaves that moment alone, so a stale copy cannot undo it.
+    async fn set_password(&self, id: &UserId, password_hash: &str, at: DateTime<Utc>) -> anyhow::Result<()>;
+    /// Refresh tokens issued before this are refused. `None`: nothing was ended.
+    async fn sessions_valid_from(&self, id: &UserId) -> anyhow::Result<Option<DateTime<Utc>>>;
 }
 
 #[async_trait]

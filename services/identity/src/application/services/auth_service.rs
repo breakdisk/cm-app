@@ -309,6 +309,13 @@ impl AuthService {
         // Asked again so a sign-out that landed while we worked wins.
         self.refuse_ended_session(data.claims.session_id()).await?;
 
+        // Read after the new token's `iat` is fixed: a reset landing later than
+        // this read is later than that `iat`, so the next refresh refuses it.
+        let valid_from = self.user_repo.sessions_valid_from(&user.id).await.map_err(AppError::Internal)?;
+        if valid_from.is_some_and(|from| chrono::DateTime::from_timestamp(data.claims.iat, 0) < Some(from)) {
+            return Err(AppError::Unauthorized("Session ended".into()));
+        }
+
         Ok(LoginResult {
             access_token:  self.jwt.issue_access_token(claims).map_err(|e| AppError::Internal(anyhow::anyhow!(e.to_string())))?,
             refresh_token: self.jwt.issue_refresh_token(refresh_claims).map_err(|e| AppError::Internal(anyhow::anyhow!(e.to_string())))?,
@@ -397,15 +404,16 @@ impl AuthService {
             .ok_or_else(|| AppError::Unauthorized("Invalid or expired reset token".into()))?;
 
         let user_id_typed = logisticos_types::UserId::from_uuid(user_id);
-        let mut user = self.user_repo.find_by_id(&user_id_typed).await
+        self.user_repo.find_by_id(&user_id_typed).await
             .map_err(AppError::Internal)?
             .ok_or_else(|| AppError::NotFound { resource: "User", id: user_id.to_string() })?;
 
         let new_hash = logisticos_auth::password::hash_password(&cmd.new_password)
             .map_err(|e| AppError::Internal(anyhow::anyhow!(e.to_string())))?;
-        user.password_hash = new_hash;
-        user.updated_at = chrono::Utc::now();
-        self.user_repo.save(&user).await.map_err(AppError::Internal)?;
+        // Also ends every earlier sign-in: whoever had one must use the new password.
+        self.user_repo.set_password(&user_id_typed, &new_hash, chrono::Utc::now())
+            .await
+            .map_err(AppError::Internal)?;
 
         tracing::info!(user_id = %user_id, "Password reset completed");
         Ok(())

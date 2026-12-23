@@ -154,6 +154,36 @@ impl UserRepository for PgUserRepository {
         .await?;
         Ok(rows.into_iter().map(User::from).collect())
     }
+
+    async fn set_password(
+        &self,
+        id: &UserId,
+        password_hash: &str,
+        at: chrono::DateTime<chrono::Utc>,
+    ) -> anyhow::Result<()> {
+        let done = sqlx::query(
+            r#"UPDATE identity.users
+               SET password_hash = $2, updated_at = $3, sessions_valid_from = $3
+               WHERE id = $1"#
+        )
+        .bind(id.inner())
+        .bind(password_hash)
+        .bind(at)
+        .execute(&self.pool)
+        .await?;
+        anyhow::ensure!(done.rows_affected() == 1, "no user {id} to set a password for");
+        Ok(())
+    }
+
+    async fn sessions_valid_from(&self, id: &UserId) -> anyhow::Result<Option<chrono::DateTime<chrono::Utc>>> {
+        let value = sqlx::query_scalar::<_, Option<chrono::DateTime<chrono::Utc>>>(
+            "SELECT sessions_valid_from FROM identity.users WHERE id = $1"
+        )
+        .bind(id.inner())
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(value.flatten())
+    }
 }
 
 // ── Password reset token repository ──────────────────────────────────────────
