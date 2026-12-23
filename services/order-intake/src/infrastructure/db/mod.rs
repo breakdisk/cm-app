@@ -642,6 +642,22 @@ impl ShipmentRepository for PgShipmentRepository {
         })
     }
 
+    fn booking_fees<'a>(
+        &'a self,
+        shipment_ids: &'a [Uuid],
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<std::collections::HashMap<Uuid, (i64, String)>>> + Send + 'a>> {
+        Box::pin(async move {
+            let rows: Vec<(Uuid, i64, String)> = sqlx::query_as(
+                "SELECT id, fee_cents, fee_currency FROM order_intake.shipments
+                  WHERE id = ANY($1) AND fee_cents IS NOT NULL AND fee_currency IS NOT NULL",
+            )
+            .bind(shipment_ids)
+            .fetch_all(&self.pool)
+            .await?;
+            Ok(rows.into_iter().map(|(id, cents, currency)| (id, (cents, currency))).collect())
+        })
+    }
+
     fn find_by_idempotency_key<'a>(
         &'a self,
         tenant_id: Uuid,

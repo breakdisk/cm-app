@@ -143,11 +143,19 @@ async fn create_shipment(
                 fee_cents: Option<i64>,
                 #[serde(skip_serializing_if = "Option::is_none")]
                 fee_currency: Option<String>,
+                #[serde(skip_serializing_if = "std::ops::Not::not")]
+                discounts_unavailable: bool,
             }
             let (fee_cents, fee_currency) = result.fee.map_or((None, None), |(c, cur)| (Some(c), Some(cur)));
             Ok::<_, AppError>((
                 StatusCode::CREATED,
-                Json(Response { shipment: result.shipment, checkout_url: result.checkout_url, fee_cents, fee_currency }),
+                Json(Response {
+                    shipment: result.shipment,
+                    checkout_url: result.checkout_url,
+                    fee_cents,
+                    fee_currency,
+                    discounts_unavailable: result.discounts_unavailable,
+                }),
             ).into_response())
         }
         Err(e) if changed_price(&e).is_some() => Ok((
@@ -188,6 +196,8 @@ async fn bulk_create_shipments(
         // A customer's rows are customer bookings here too, or bulk would be
         // a way round the customer's price.
         row.booked_by_customer |= claims.roles.iter().any(|r| r == "customer");
+        // Points are redeemed one booking at a time, never by a file.
+        row.redeem_points = false;
         if row.tenant_code.is_empty() {
             row.tenant_code = derived_tenant_code.clone();
         }

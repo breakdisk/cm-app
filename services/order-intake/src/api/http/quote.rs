@@ -18,6 +18,7 @@ use logisticos_types::Currency;
 use crate::api::http::AppState;
 use crate::application::commands::AddressInput;
 use crate::domain::entities::shipment::{ae_base_fee_for, ae_piece_fee_for};
+use crate::domain::value_objects::customer_price::{gross_rows, DiscountRequest, PriceInput};
 use crate::domain::value_objects::quote_token::{self, QuoteTokenPayload, TokenDiscount};
 use crate::infrastructure::http::DiscountLine;
 use crate::domain::value_objects::{
@@ -78,6 +79,9 @@ pub struct QuoteRequest {
     pub weight_grams: u32,
     #[serde(default)]
     pub pieces: Option<Vec<QuotePieceInput>>,
+    /// Boxes sharing `weight_grams` when none are declared.
+    #[serde(default)]
+    pub piece_count: Option<u16>,
 
     // ── Rate-card inputs. Present for a consumer move, absent for a parcel. ──
     #[serde(default)]
@@ -156,6 +160,9 @@ pub struct QuoteResponse {
     /// The code was valid, but the corporate rate beat it; only the larger
     /// is taken.
     pub code_lost_to_corporate: bool,
+    /// A customer's loyalty tier could not be asked, so it is not taken off.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub discounts_unavailable: bool,
     pub currency: String,
     pub quote_token: String,
     pub expires_at: DateTime<Utc>,
@@ -189,6 +196,8 @@ pub async fn get_quote(
     let service_type = ServiceType::parse(&req.service_type).map_err(AppError::Validation)?;
 
     let is_move = req.origin.is_some() && req.destination.is_some();
+    // A customer's parcel or box is quoted as `/price` prices it.
+    let is_customer = claims.roles.iter().any(|r| r == "customer");
 
     let mut rows: Vec<PriceRow> = Vec::new();
     let mut distance_basis = None;
@@ -304,14 +313,29 @@ pub async fn get_quote(
             ));
         }
 
-        let amount = match (&req.pieces, service_type) {
-            (Some(inputs), ServiceType::Balikbayan | ServiceType::International)
-                if !inputs.is_empty() =>
-            {
-                let weights: Vec<u32> = inputs.iter().map(|p| p.weight_grams).collect();
-                ae_piece_fee_for(&weights).amount
-            }
-            _ => ae_base_fee_for(service_type, req.weight_grams).amount,
+        let weights: Vec<u32> = req.pieces.iter().flatten().map(|p| p.weight_grams).collect();
+        let amount = if is_customer {
+            // A parcel quote names no countries; the app sends pieces only for
+            // a box going abroad.
+            let (rows, _) = gross_rows(&PriceInput {
+                service: service_type,
+                pieces: &weights,
+                piece_count: req.piece_count,
+                weight_grams: req.weight_grams,
+                from_country: "",
+                to_country: "abroad",
+                freight_mode: None,
+                fragile: false,
+                aed: true,
+            })
+            .map_err(AppError::Validation)?;
+            rows.iter().map(|r| r.amount_cents).sum()
+        } else if !weights.is_empty()
+            && matches!(service_type, ServiceType::Balikbayan | ServiceType::International)
+        {
+            ae_piece_fee_for(&weights).amount
+        } else {
+            ae_base_fee_for(service_type, req.weight_grams).amount
         };
 
         (amount, "AED".into(), "parcel_tariff", None, None, None, None)
@@ -342,6 +366,22 @@ pub async fn get_quote(
     let mut promo_message: Option<String> = None;
     let mut code_lost_to_corporate = false;
     let code = req.promo_code.as_deref().map(str::trim).filter(|c| !c.is_empty());
+    // The loyalty tier, never points: those are redeemed at booking only.
+    let mut tier_off_cents = 0;
+    let mut discounts_unavailable = false;
+    if is_customer && !is_move {
+        let ask = DiscountRequest {
+            tenant_id: claims.tenant_id,
+            account_id: claims.user_id,
+            gross_cents: amount_cents,
+            currency: &currency,
+            redeem_points: false,
+        };
+        match s.svc.discounter.price(ask).await {
+            Some(off) => tier_off_cents = off.tier_off_cents.clamp(0, amount_cents),
+            None => discounts_unavailable = true,
+        }
+    }
     let unavailable = || (
         Some("PROMOTIONS_UNAVAILABLE".to_owned()),
         Some("Offers can't be checked right now. You can book without the code.".to_owned()),
@@ -357,7 +397,7 @@ pub async fn get_quote(
                 claims.user_id,
                 code,
                 &currency,
-                amount_cents,
+                amount_cents - tier_off_cents,
                 accessorial_cents,
                 claims.has_feature("loyalty_program"),
             )
@@ -379,7 +419,8 @@ pub async fn get_quote(
             }
         },
     }
-    let discount_cents: i64 = discounts.iter().map(|d| d.amount_cents.max(0)).sum();
+    let discount_cents: i64 =
+        tier_off_cents + discounts.iter().map(|d| d.amount_cents.max(0)).sum::<i64>();
     if discount_cents > total_cents {
         return Err(AppError::Internal(anyhow::anyhow!(
             "discounts of {discount_cents} exceed the {total_cents} they came off — refusing to quote"
@@ -427,6 +468,16 @@ pub async fn get_quote(
                 .collect()
         }),
     };
+    // Shown with the others, but not one of the signed lines: there is nothing
+    // for a booking to spend.
+    if tier_off_cents > 0 {
+        discounts.insert(0, DiscountLine {
+            kind: "points_tier".into(),
+            label: "Loyalty tier".into(),
+            amount_cents: tier_off_cents,
+            clipped: false,
+        });
+    }
     let quote_token = quote_token::sign(payment.quote_token_secret.as_bytes(), &payload);
 
     // A parcel quote has one number and no breakdown; a move always has one.
@@ -455,6 +506,7 @@ pub async fn get_quote(
             promo_refusal,
             promo_message,
             code_lost_to_corporate,
+            discounts_unavailable,
             currency,
             quote_token,
             expires_at,

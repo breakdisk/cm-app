@@ -49,8 +49,8 @@ use crate::{
             ServiceType, ShipmentWeight, ShipmentDimensions,
             AwbGenerator, generate_child_awbs,
             customer_price::{
-                booking_kind, gross_rows, is_box, price_changed, BookingKind, Discounter, KindSigns, NoDiscount, Price,
-                PriceInput, PriceRow,
+                booking_kind, gross_rows, is_box, price_changed, BookingKind, DiscountRequest, Discounter,
+                KindSigns, NoDiscount, Price, PriceInput, PriceRow, PIECES_NOT_ALLOWED,
             },
         },
     },
@@ -129,6 +129,23 @@ pub trait ShipmentRepository: Send + Sync {
         _shipment_id: uuid::Uuid,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<Option<(i64, String)>>> + Send + 'a>> {
         Box::pin(async { Ok(None) })
+    }
+
+    /// `booking_fee` of many shipments; only those with one are in the answer.
+    #[allow(clippy::type_complexity)]
+    fn booking_fees<'a>(
+        &'a self,
+        shipment_ids: &'a [uuid::Uuid],
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<std::collections::HashMap<uuid::Uuid, (i64, String)>>> + Send + 'a>> {
+        Box::pin(async move {
+            let mut fees = std::collections::HashMap::new();
+            for &id in shipment_ids {
+                if let Some(fee) = self.booking_fee(id).await? {
+                    fees.insert(id, fee);
+                }
+            }
+            Ok(fees)
+        })
     }
 
     fn find_by_id<'a>(
@@ -441,7 +458,7 @@ pub struct ShipmentService {
     pub router: Arc<dyn crate::infrastructure::external::RoadRouter>,
     /// Offset for the SLA day boundary (`SLA__UTC_OFFSET_HOURS`, default +08:00).
     pub sla_offset: chrono::FixedOffset,
-    /// What comes off a customer's price. Nothing until points are on the server.
+    /// Loyalty discounts on a customer's price; promotions, when configured.
     pub discounter: Arc<dyn Discounter>,
 }
 
@@ -461,6 +478,8 @@ pub struct CreateShipmentResult {
     pub checkout_url: Option<String>,
     /// The price fixed at booking, for a customer's parcel or box.
     pub fee: Option<(i64, String)>,
+    /// That price was fixed without asking promotions for its discounts.
+    pub discounts_unavailable: bool,
 }
 
 impl ShipmentService {
@@ -513,6 +532,9 @@ impl ShipmentService {
 
     #[must_use]
     pub fn with_promotions(mut self, promotions: Option<Arc<crate::infrastructure::http::PromotionsClient>>) -> Self {
+        if let Some(client) = &promotions {
+            self.discounter = Arc::clone(client) as Arc<dyn Discounter>;
+        }
         self.promotions = promotions;
         self
     }
@@ -534,7 +556,7 @@ impl ShipmentService {
             {
                 tracing::info!(shipment_id = %existing.id, "create: idempotent replay — returning existing shipment");
                 let fee = self.repo.booking_fee(existing.id.inner()).await.map_err(AppError::Internal)?;
-                return Ok(CreateShipmentResult { shipment: existing, checkout_url: None, fee });
+                return Ok(CreateShipmentResult { shipment: existing, checkout_url: None, fee, discounts_unavailable: false });
             }
         }
 
@@ -727,9 +749,7 @@ impl ShipmentService {
             false => {
                 // Standard / Express / SameDay — pieces array must not be provided.
                 if cmd.pieces.as_ref().map(|p| !p.is_empty()).unwrap_or(false) {
-                    return Err(AppError::Validation(
-                        "Per-piece declarations are only valid for Balikbayan and International shipments.".into()
-                    ));
+                    return Err(AppError::Validation(PIECES_NOT_ALLOWED.into()));
                 }
                 let count = cmd.piece_count.unwrap_or(1).clamp(1, 999);
                 let child_awbs = generate_child_awbs(&master_awb, count)
@@ -790,14 +810,15 @@ impl ShipmentService {
                 payload.check_route(&cmd.origin, &cmd.destination)
                     .map_err(|e| AppError::Validation(e.to_string()))?;
                 let lines = payload.discount_lines();
+                // A code, a tier and credit are all one account's, so the
+                // discount they bought books for that account only. A loyalty
+                // tier has no line to spend: the account on the token says it.
+                if (!lines.is_empty() || payload.account_id.is_some()) && payload.account_id != Some(cmd.merchant_id) {
+                    return Err(AppError::Validation(
+                        "This quote's discount was priced for a different account — get a new quote".into(),
+                    ));
+                }
                 if !lines.is_empty() {
-                    // A code, a tier and credit are all one account's, so the
-                    // discount they bought books for that account only.
-                    if payload.account_id != Some(cmd.merchant_id) {
-                        return Err(AppError::Validation(
-                            "This quote's discount was priced for a different account — get a new quote".into(),
-                        ));
-                    }
                     promo = Some(PricedDiscounts {
                         code: payload.promo_code.clone().filter(|_| lines.iter().any(|l| l.kind == "code")),
                         lines,
@@ -823,6 +844,8 @@ impl ShipmentService {
         // ── The customer's price, fixed now ──────────────────────────────────
         // A booking paid online is charged the quote, so that is its price.
         // Refused here, nothing is saved, spent or published.
+        // Points taken for this shipment: given back if it does not come to be.
+        let mut spent_points = false;
         let price = if !matches!(kind, Some(BookingKind::Parcel | BookingKind::Box)) {
             None
         } else {
@@ -847,10 +870,29 @@ impl ShipmentService {
                     })
                     .map_err(AppError::Validation)?;
                     let gross = rows.iter().map(|r| r.amount_cents).sum();
-                    let off = self.discounter
-                        .discounts(cmd.tenant_id, cmd.merchant_id, gross, currency, cmd.redeem_points)
-                        .await;
-                    Price::new(currency, rows, off)
+                    let ask = DiscountRequest {
+                        tenant_id: cmd.tenant_id,
+                        account_id: cmd.merchant_id,
+                        gross_cents: gross,
+                        currency,
+                        redeem_points: cmd.redeem_points,
+                    };
+                    let price = Price::discounted(currency, rows, self.discounter.price(ask).await);
+                    let too_dear = |p: &Price| cmd.expected_fee_cents.is_some_and(|shown| p.amount_cents > shown);
+                    if too_dear(&price) || price.points_spent == 0 {
+                        price
+                    } else {
+                        // The balance may have moved since: what spend answers is the price.
+                        let off = self.discounter.spend(ask, shipment_id.inner()).await;
+                        spent_points = off.is_some();
+                        let price = Price::discounted(currency, price.rows, off);
+                        // A spend with no answer may still have happened.
+                        if !spent_points || too_dear(&price) {
+                            self.discounter.release(shipment_id.inner()).await;
+                            spent_points = false;
+                        }
+                        price
+                    }
                 }
             };
             if cmd.expected_fee_cents.is_some_and(|shown| price.amount_cents > shown) {
@@ -859,6 +901,7 @@ impl ShipmentService {
             Some(price)
         };
         let fee = price.as_ref().map(|p| (p.amount_cents, p.currency.clone()));
+        let discounts_unavailable = price.as_ref().is_some_and(|p| p.discounts_unavailable);
         let extras = BookingExtras { fragile: cmd.fragile, kind, price };
 
         // ── Build shipment record ─────────────────────────────────────────────
@@ -1093,6 +1136,9 @@ impl ShipmentService {
                     client.release(shipment.id.inner()).await;
                 }
             }
+            if spent_points {
+                self.discounter.release(shipment.id.inner()).await;
+            }
             return Err(e);
         }
 
@@ -1176,7 +1222,7 @@ impl ShipmentService {
             service_type = service_type.as_str(),
             "Shipment created"
         );
-        Ok(CreateShipmentResult { shipment, checkout_url, fee })
+        Ok(CreateShipmentResult { shipment, checkout_url, fee, discounts_unavailable })
     }
 
     /// What cancelling now would cost: the policy's tier on the booked total,

@@ -126,6 +126,9 @@ async fn the_booked_price_survives_every_later_write() {
     repo.save(&s).await.expect("save");
     assert_eq!(stored(&pool, &s).await, booked);
     assert_eq!(repo.booking_fee(s.id.inner()).await.expect("fee"), Some((50_000, "PHP".into())));
+    // The whole chunk in one query, without the shipments that have no price.
+    let fees = repo.booking_fees(&[s.id.inner(), Uuid::new_v4()]).await.expect("fees");
+    assert_eq!(fees.into_iter().collect::<Vec<_>>(), vec![(s.id.inner(), (50_000, "PHP".to_string()))]);
 }
 
 #[tokio::test]

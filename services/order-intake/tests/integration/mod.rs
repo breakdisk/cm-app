@@ -4366,6 +4366,8 @@ mod billing_names_the_tenant {
     }
 }
 
+mod points;
+
 // ── One server price for a box ───────────────────────────────────────────────
 mod box_price {
     use logisticos_events::topics;
