@@ -69,7 +69,7 @@ class TokenAuthenticator @Inject constructor(
                         .header("Authorization-Retry", "true")
                         .build()
                 } catch (e: Exception) {
-                    sessionManager.clearSession()
+                    sessionManager.clearSessionIfUnchanged(spent = refreshToken)
                     null
                 }
             }
