@@ -82,6 +82,16 @@ async function register(signOutsAtStart: number): Promise<boolean> {
     const jwt = await currentToken();
     if (!jwt || signedOut()) return false;
 
+    // Stored before the request: the server can record the token and the answer
+    // still be lost, and sign-out has to name it then too. Naming one that was
+    // never recorded removes nothing.
+    await SecureStore.setItemAsync(PUSH_TOKEN_KEY, token);
+    if (signedOut()) {
+      // No newer sign-in can have written it: registrations are queued.
+      await SecureStore.deleteItemAsync(PUSH_TOKEN_KEY);
+      return false;
+    }
+
     let registered = false;
     try {
       const res = await pushTokens("POST", jwt, {
@@ -94,14 +104,11 @@ async function register(signOutsAtStart: number): Promise<boolean> {
       });
       registered = res.ok;
     } finally {
-      // Signed out while the request was out. The sign-out could not name this
-      // token, and a request that failed may still have reached the server.
+      // Signed out while the request was out. The sign-out may have reached the
+      // server first, and a request that failed may still have got there.
       if (signedOut()) await pushTokens("DELETE", jwt, { token });
     }
-    if (!registered || signedOut()) return false;
-
-    await SecureStore.setItemAsync(PUSH_TOKEN_KEY, token);
-    return true;
+    return registered && !signedOut();
   } catch {
     // Swallowed on purpose, with the same reasoning: nothing here is worth
     // blocking an order over.

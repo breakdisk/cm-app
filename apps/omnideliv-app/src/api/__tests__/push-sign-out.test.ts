@@ -138,3 +138,38 @@ it("registers a new sign-in only after the old one has been removed", async () =
   ]);
   await expect(SecureStore.getItemAsync("push_token")).resolves.toBe("push-1");
 });
+
+it("names the token at sign-out when the registration's answer was lost", async () => {
+  fetchMock.mockRejectedValueOnce(new TypeError("Network request failed"));
+  await expect(registerForPush()).resolves.toBe(false);
+
+  await signOut();
+
+  const [, init] = fetchMock.mock.calls[1];
+  expect(JSON.parse(init.body)).toEqual({ refresh_token: "refresh-1", push_token: "push-1" });
+});
+
+it("sends nothing when signed out while the token was being stored", async () => {
+  const store = SecureStore.setItemAsync as jest.Mock;
+  const write = store.getMockImplementation() as (k: string, v: string) => Promise<void>;
+  store.mockImplementationOnce(async (k: string, v: string) => {
+    await write(k, v);
+    await signOut();
+  });
+
+  await expect(registerForPush()).resolves.toBe(false);
+
+  expect(sent()).toEqual(["POST /v1/auth/logout"]);
+  await expect(SecureStore.getItemAsync("push_token")).resolves.toBeNull();
+});
+
+it("does not throw when the removal fails", async () => {
+  const held = holdFirstRegistration();
+  const registering = registerForPush();
+  await tick();
+  await signOut();
+  fetchMock.mockRejectedValue(new TypeError("Network request failed"));
+  held.answer();
+
+  await expect(registering).resolves.toBe(false);
+});
