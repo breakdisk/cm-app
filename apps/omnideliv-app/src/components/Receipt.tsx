@@ -27,6 +27,7 @@ export interface ReceiptProps {
    * line must never do.
    */
   cod_amount_cents: number;
+  prepaid_amount_cents: number;
   payment_status: PaymentStatus;
   /** Cash is only still owed while the order is in flight. */
   settled: boolean;
@@ -67,8 +68,21 @@ export function settlementLine(p: {
   };
 }
 
+/** What separates the total from the cash at the door. */
+export function receiptAdjustments(p: {
+  grand_total_cents: number;
+  prepaid_amount_cents: number;
+  cod_amount_cents: number;
+}): { paidOnline: number; notSupplied: number } {
+  return {
+    paidOnline: p.prepaid_amount_cents,
+    notSupplied: Math.max(0, p.grand_total_cents - p.prepaid_amount_cents - p.cod_amount_cents),
+  };
+}
+
 export function Receipt(p: ReceiptProps) {
   const line = settlementLine(p);
+  const { paidOnline, notSupplied } = receiptAdjustments(p);
   return (
     <View
       style={{
@@ -95,12 +109,8 @@ export function Receipt(p: ReceiptProps) {
         </Text>
       </View>
 
-      {p.cod_amount_cents !== p.grand_total_cents && (
-        <Line
-          label="Paid online"
-          value={peso(p.grand_total_cents - p.cod_amount_cents)}
-        />
-      )}
+      {notSupplied > 0 && <Line label="Not supplied by the store" value={`-${peso(notSupplied)}`} />}
+      {paidOnline > 0 && <Line label="Paid online" value={peso(paidOnline)} />}
 
       <Text style={{ color: line.owed ? theme.amber : theme.faint, fontSize: 12 }}>
         {line.text}

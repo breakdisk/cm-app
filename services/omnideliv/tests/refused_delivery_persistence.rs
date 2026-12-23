@@ -280,3 +280,41 @@ async fn a_stale_save_does_not_reopen_an_ended_order() {
         assert_eq!(now.payment_status, PaymentStatus::Captured, "money that moved is still recorded");
     }
 }
+
+/// Two legs of 340.00, 79.00 fee: the refused one is not owed at the door, on
+/// any screen that reads a summary rather than the order.
+#[tokio::test]
+async fn every_order_list_asks_for_the_cash_due_after_a_refusal() {
+    let Some(url) = database_url() else { return };
+    let f = Fixture::new(&url).await;
+    let due = 34_000 + 7_900;
+
+    let waiting = f.order(&[Rejected, Accepted], PaymentMethod::Cod, false).await;
+    f.repo.mark_escalated(f.tenant, waiting.id).await.unwrap();
+    let mut held = f.order(&[Rejected, Accepted], PaymentMethod::Cod, false).await;
+    held.status = OrderStatus::Collecting;
+    f.repo.save(&held).await.unwrap();
+
+    let mine = f.repo.list_summaries_for_customer(f.tenant, waiting.customer_id, 10).await.unwrap();
+    assert_eq!(mine[0].cod_amount_cents, due);
+    let escalated = f.repo.list_escalated(f.tenant).await.unwrap();
+    assert_eq!(escalated[0].cod_amount_cents, due);
+    let on_courier = f.repo.list_held(f.tenant, 0).await.unwrap();
+    assert_eq!(on_courier[0].cod_amount_cents, due);
+}
+
+/// A writer that read the order before the store refused (the courier claim)
+/// must not put the leg, and its cash, back.
+#[tokio::test]
+async fn a_stale_save_does_not_undo_a_refusal() {
+    let Some(url) = database_url() else { return };
+    let f = Fixture::new(&url).await;
+    let stale = f.order(&[Pending, Accepted], PaymentMethod::Cod, false).await;
+    let mut refused = stale.clone();
+    refused.legs[0].status = Rejected;
+    f.repo.save(&refused).await.unwrap();
+
+    f.repo.save(&stale).await.unwrap();
+
+    assert_eq!(f.load(stale.id).await.cod_amount_cents(), 34_000 + 7_900);
+}

@@ -146,7 +146,10 @@ impl OrderRepository for PgOrderRepository {
                     picked_up_at, created_at
                 ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
                 ON CONFLICT (id) DO UPDATE SET
-                    status       = EXCLUDED.status,
+                    -- A refusal is final: a writer that read the leg before it
+                    -- must not put it, and the cash for it, back.
+                    status       = CASE WHEN omnideliv.order_vendor_legs.status = 'rejected'
+                                        THEN 'rejected' ELSE EXCLUDED.status END,
                     picked_up_at = EXCLUDED.picked_up_at
                 "#,
             )
@@ -458,6 +461,10 @@ impl OrderRepository for PgOrderRepository {
                    o.prepaid_amount_cents AS prepaid_amount_cents,
                    o.placed_at         AS placed_at,
                    o.delivered_at      AS delivered_at,
+                   COALESCE(SUM(l.goods_subtotal_cents)
+                            FILTER (WHERE l.status IN ('rejected', 'failed')), 0)::BIGINT
+                       AS refused_goods_cents,
+                   COALESCE(BOOL_AND(l.status IN ('rejected', 'failed')), FALSE) AS every_leg_declined,
                    COUNT(l.id)         AS stops_total,
                    COALESCE(STRING_AGG(DISTINCT v.name, ', '), '') AS vendor_names
               FROM omnideliv.orders o
@@ -487,6 +494,7 @@ impl OrderRepository for PgOrderRepository {
                 payment_method:    r.get("payment_method"),
                 payment_status:    r.get("payment_status"),
                 prepaid_amount_cents: r.get("prepaid_amount_cents"),
+                cod_amount_cents:  cash_due_of(r),
                 stops_total:       r.get("stops_total"),
                 vendor_names:      r.get("vendor_names"),
                 placed_at:         r.get("placed_at"),
@@ -522,7 +530,12 @@ impl OrderRepository for PgOrderRepository {
                    o.status AS status, o.payment_method AS payment_method,
                    o.payment_status AS payment_status,
                    o.grand_total_cents AS grand_total_cents,
+                   o.prepaid_amount_cents AS prepaid_amount_cents,
                    o.delivery_lat AS delivery_lat, o.delivery_lng AS delivery_lng,
+                   COALESCE(SUM(l.goods_subtotal_cents)
+                            FILTER (WHERE l.status IN ('rejected', 'failed')), 0)::BIGINT
+                       AS refused_goods_cents,
+                   COALESCE(BOOL_AND(l.status IN ('rejected', 'failed')), FALSE) AS every_leg_declined,
                    COUNT(l.id) AS stops_total,
                    COALESCE(STRING_AGG(DISTINCT v.name, ', '), '') AS vendor_names,
                    (SELECT MAX(t.server_timestamp)
@@ -551,6 +564,7 @@ impl OrderRepository for PgOrderRepository {
             payment_method:    r.get("payment_method"),
             payment_status:    r.get("payment_status"),
             grand_total_cents: r.get("grand_total_cents"),
+            cod_amount_cents:  cash_due_of(r),
             delivery_lat:      r.get("delivery_lat"),
             delivery_lng:      r.get("delivery_lng"),
             stops_total:       r.get("stops_total"),
@@ -570,7 +584,12 @@ impl OrderRepository for PgOrderRepository {
             SELECT o.id AS id, o.placed_at AS placed_at, o.status AS status,
                    o.payment_method AS payment_method, o.payment_status AS payment_status,
                    o.grand_total_cents AS grand_total_cents,
+                   o.prepaid_amount_cents AS prepaid_amount_cents,
                    o.delivery_lat AS delivery_lat, o.delivery_lng AS delivery_lng,
+                   COALESCE(SUM(l.goods_subtotal_cents)
+                            FILTER (WHERE l.status IN ('rejected', 'failed')), 0)::BIGINT
+                       AS refused_goods_cents,
+                   COALESCE(BOOL_AND(l.status IN ('rejected', 'failed')), FALSE) AS every_leg_declined,
                    o.exception_open_at IS NOT NULL AS exception_open,
                    claim.at AS claimed_at,
                    COUNT(l.id) AS stops_total,
@@ -604,6 +623,7 @@ impl OrderRepository for PgOrderRepository {
             payment_method:    r.get("payment_method"),
             payment_status:    r.get("payment_status"),
             grand_total_cents: r.get("grand_total_cents"),
+            cod_amount_cents:  cash_due_of(r),
             delivery_lat:      r.get("delivery_lat"),
             delivery_lng:      r.get("delivery_lng"),
             stops_total:       r.get("stops_total"),
@@ -651,6 +671,14 @@ impl OrderRepository for PgOrderRepository {
 
         Ok(Some(order_from_row(&r, legs)?))
     }
+}
+
+/// The cash due for a list row, by the same rule as `Order::cod_amount_cents`.
+fn cash_due_of(r: &sqlx::postgres::PgRow) -> i64 {
+    crate::domain::entities::order::cod_amount_cents(
+        r.get("grand_total_cents"), r.get("prepaid_amount_cents"),
+        r.get("refused_goods_cents"), r.get("every_leg_declined"),
+    )
 }
 
 /// One `orders` row, with whatever legs the caller loaded. The single place the

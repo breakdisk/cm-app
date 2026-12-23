@@ -38,7 +38,8 @@ export function monthToDate(orders: OrderListItem[]): Rollup {
       if (o.status !== "delivered") return acc;
       const at = new Date(o.placed_at);
       if (at.getMonth() !== now.getMonth() || at.getFullYear() !== now.getFullYear()) return acc;
-      return { cents: acc.cents + o.grand_total_cents, count: acc.count + 1 };
+      // Not the grand total: a cash order with a refused store cost less.
+      return { cents: acc.cents + o.prepaid_amount_cents + o.cod_amount_cents, count: acc.count + 1 };
     },
     { cents: 0, count: 0 },
   );

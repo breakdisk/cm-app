@@ -167,3 +167,12 @@ describe("action outcomes", () => {
     expect(loadError(500).text).toContain("could not load");
   });
 });
+
+describe("a cash order with a refused store", () => {
+  it("says what the courier actually collects", () => {
+    expect(paymentText({ ...cash, grand_total_cents: 1000, cod_amount_cents: 600 }))
+      .toBe("Cash on delivery, ₱6.00 to collect");
+    expect(paymentText({ ...cash, grand_total_cents: 1000, cod_amount_cents: 1000 }))
+      .toBe("Cash on delivery");
+  });
+});

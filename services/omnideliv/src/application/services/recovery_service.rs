@@ -129,8 +129,8 @@ pub async fn offer_to_couriers(
                // offer on the platform.
                Some(serde_json::json!({
                    "v": 1,
-                   "stops": order.legs.len() + 1,
-                   "pickups": order.legs.len(),
+                   "stops": order.outstanding_pickups().len() + 1,
+                   "pickups": order.outstanding_pickups().len(),
                    "vendors": [],
                    "verticals": [],
                    "temperature": [],
@@ -332,6 +332,17 @@ impl RecoveryService {
                 Recovery::None | Recovery::Wait => {}
 
                 Recovery::Retry => {
+                    // The list carries no legs, and the offer needs them: what is
+                    // still to collect, and the cash due after a refusal.
+                    let order = match self.orders.find_by_id(order.tenant_id, order.id).await {
+                        Ok(Some(o)) => o,
+                        Ok(None) => continue,
+                        Err(err) => {
+                            tracing::error!(err = %err, order_id = %order.id,
+                                "could not load a stuck order");
+                            continue;
+                        }
+                    };
                     // Orders placed before migration 0013 have no destination.
                     // Re-offering to a guessed point would send a courier to the
                     // wrong address, which is worse than waiting for the
@@ -690,7 +701,8 @@ mod sweep_tests {
             Ok(self.0.lock().unwrap().iter().find(|o| o.id == id && o.tenant_id == tenant).cloned())
         }
         async fn find_awaiting_courier(&self) -> anyhow::Result<Vec<Order>> {
-            Ok(self.0.lock().unwrap().clone())
+            // Like the real query: no legs.
+            Ok(self.0.lock().unwrap().iter().cloned().map(|mut o| { o.legs.clear(); o }).collect())
         }
         async fn set_offer_withdrawal_pending(&self, tenant: Uuid, id: Uuid, pending: bool) -> anyhow::Result<()> {
             let mut list = self.2.lock().unwrap();
@@ -884,6 +896,20 @@ mod sweep_tests {
         assert_eq!(dispatch.refs.lock().unwrap()[0], stuck_pickups,
                    "a re-offer names what is still to be collected");
         assert_eq!(escalated, 0, "a retried order is not an escalation");
+    }
+
+    #[tokio::test]
+    async fn a_re_offer_after_a_refusal_asks_only_for_what_is_still_sold() {
+        let mut o = stuck_order(true);
+        let tenant = o.tenant_id;
+        let leg = || crate::domain::entities::VendorLeg::settle(tenant, Uuid::new_v4(), 1_000, 1_500);
+        o.legs = vec![leg(), leg()];
+        o.grand_total_cents += 2_000;
+        o.legs[1].status = crate::domain::entities::LegStatus::Rejected;
+
+        let (dispatch, _, _) = sweep_with(o, false).await;
+
+        assert_eq!(*dispatch.cod.lock().unwrap(), vec![5_900]);
     }
 
     /// Online orders leave the sweep before its Retry arm, so the prepaid

@@ -106,7 +106,7 @@ pub struct TrackResponse {
     pub payment_status:    String,
     /// Taken online. `0` for COD.
     pub prepaid_amount_cents: i64,
-    /// What the courier still collects at the door — `grand_total - prepaid`.
+    /// What the courier still collects at the door: see `Order::cod_amount_cents`.
     /// Computed here rather than left to the client to subtract, so a partly
     /// prepaid order cannot be rendered as fully paid by a client that never
     /// learned about the split.
@@ -346,9 +346,7 @@ pub struct OrderListItem {
     pub payment_method:    String,
     pub payment_status:    String,
     pub prepaid_amount_cents: i64,
-    /// `grand_total - prepaid`, through the same
-    /// `entities::order::cod_amount_cents` the tracking view and the domain
-    /// entity use — never re-derived per call site.
+    /// `Order::cod_amount_cents`: what is owed at the door.
     pub cod_amount_cents:  i64,
     pub stops_total:       i64,
     pub vendor_names:      String,
@@ -390,9 +388,7 @@ async fn my_orders(
                 payment_method:    s.payment_method,
                 payment_status:    s.payment_status,
                 prepaid_amount_cents: s.prepaid_amount_cents,
-                cod_amount_cents:  crate::domain::entities::order::cod_amount_cents(
-                    s.grand_total_cents, s.prepaid_amount_cents,
-                ),
+                cod_amount_cents:  s.cod_amount_cents,
                 stops_total:       s.stops_total,
                 vendor_names:      s.vendor_names,
                 placed_at:         s.placed_at,

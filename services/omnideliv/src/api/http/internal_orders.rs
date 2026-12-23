@@ -21,6 +21,8 @@ const READ_PICKUPS: &str = "omnideliv:read-pickups";
 #[derive(Debug, Serialize)]
 struct OutstandingPickups {
     pickup_refs: Vec<Uuid>,
+    /// What the courier still collects, after any refusal.
+    cash_due_cents: i64,
 }
 
 pub fn routes() -> Router<Arc<AppState>> {
@@ -35,15 +37,14 @@ async fn outstanding_pickups(
     claims: AuthClaims,
     Path(order_id): Path<Uuid>,
 ) -> Result<Json<OutstandingPickups>, StatusCode> {
-    let pickup_refs = outstanding_for(&*st.orders, &claims, order_id).await?;
-    Ok(Json(OutstandingPickups { pickup_refs }))
+    Ok(Json(outstanding_for(&*st.orders, &claims, order_id).await?))
 }
 
 async fn outstanding_for(
     orders: &dyn OrderRepository,
     claims: &Claims,
     order_id: Uuid,
-) -> Result<Vec<Uuid>, StatusCode> {
+) -> Result<OutstandingPickups, StatusCode> {
     if !claims.has_permission(READ_PICKUPS) {
         return Err(StatusCode::FORBIDDEN);
     }
@@ -56,7 +57,10 @@ async fn outstanding_for(
             StatusCode::INTERNAL_SERVER_ERROR
         })?
         .ok_or(StatusCode::NOT_FOUND)?;
-    Ok(order.outstanding_pickups())
+    Ok(OutstandingPickups {
+        pickup_refs: order.outstanding_pickups(),
+        cash_due_cents: order.cod_amount_cents(),
+    })
 }
 
 #[cfg(test)]
@@ -104,7 +108,7 @@ mod tests {
         let (orders, id, _) = orders();
         let claims = caller(TENANT, &["field-ops:offer-jobs"]);
 
-        assert_eq!(outstanding_for(&orders, &claims, id).await, Err(StatusCode::FORBIDDEN));
+        assert_eq!(outstanding_for(&orders, &claims, id).await.err(), Some(StatusCode::FORBIDDEN));
     }
 
     #[tokio::test]
@@ -112,7 +116,7 @@ mod tests {
         let (orders, id, _) = orders();
         let claims = caller(Uuid::from_u128(2), &[READ_PICKUPS]);
 
-        assert_eq!(outstanding_for(&orders, &claims, id).await, Err(StatusCode::NOT_FOUND));
+        assert_eq!(outstanding_for(&orders, &claims, id).await.err(), Some(StatusCode::NOT_FOUND));
     }
 
     #[tokio::test]
@@ -120,6 +124,19 @@ mod tests {
         let (orders, id, vendor) = orders();
         let claims = caller(TENANT, &[READ_PICKUPS]);
 
-        assert_eq!(outstanding_for(&orders, &claims, id).await, Ok(vec![vendor]));
+        assert_eq!(outstanding_for(&orders, &claims, id).await.unwrap().pickup_refs, vec![vendor]);
+    }
+
+    #[tokio::test]
+    async fn it_says_what_cash_is_still_due() {
+        let (mut orders, id, _) = orders();
+        orders.0.legs.push(VendorLeg::settle(TENANT, Uuid::new_v4(), 5_000, 1_500));
+        orders.0.grand_total_cents += 5_000;
+        orders.0.legs[1].status = crate::domain::entities::LegStatus::Rejected;
+        let claims = caller(TENANT, &[READ_PICKUPS]);
+
+        let answer = outstanding_for(&orders, &claims, id).await.unwrap();
+
+        assert_eq!(serde_json::to_value(answer).unwrap()["cash_due_cents"], 14_900);
     }
 }

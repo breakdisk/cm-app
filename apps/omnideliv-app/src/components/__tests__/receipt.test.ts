@@ -1,4 +1,4 @@
-import { settlementLine } from "../Receipt";
+import { receiptAdjustments, settlementLine } from "../Receipt";
 
 /**
  * One sentence decides whether someone answers the door holding cash. Getting
@@ -97,5 +97,17 @@ describe("settlementLine after a hold was released", () => {
   it("says the customer was not charged", () => {
     const l = settlementLine({ cod_amount_cents: 0, payment_status: "voided", settled: false });
     expect(l).toEqual({ text: "Hold released. You weren't charged.", owed: false });
+  });
+});
+
+describe("receiptAdjustments", () => {
+  it("never calls refused goods paid online", () => {
+    expect(receiptAdjustments({ grand_total_cents: 1000, prepaid_amount_cents: 0, cod_amount_cents: 600 }))
+      .toEqual({ paidOnline: 0, notSupplied: 400 });
+  });
+
+  it("shows a card order as paid, with nothing taken off", () => {
+    expect(receiptAdjustments({ grand_total_cents: 1000, prepaid_amount_cents: 1000, cod_amount_cents: 0 }))
+      .toEqual({ paidOnline: 1000, notSupplied: 0 });
   });
 });

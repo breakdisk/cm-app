@@ -295,6 +295,8 @@ pub struct OrderSummary {
     /// tracking screen does: without it a prepaid order in flight is
     /// indistinguishable from one whose full total is still owed in cash.
     pub prepaid_amount_cents: i64,
+    /// `Order::cod_amount_cents` for this row.
+    pub cod_amount_cents:  i64,
     pub stops_total:       i64,
     /// Comma-joined vendor names, for "Kuya's Silog House, Puregold Ermita".
     /// Empty when an order somehow has no legs — rendered as nothing rather
@@ -549,6 +551,7 @@ pub struct HeldOrder {
     pub payment_method:    String,
     pub payment_status:    String,
     pub grand_total_cents: i64,
+    pub cod_amount_cents:  i64,
     pub delivery_lat:      Option<f64>,
     pub delivery_lng:      Option<f64>,
     pub stops_total:       i64,
@@ -569,6 +572,7 @@ pub struct EscalatedOrder {
     pub payment_method:    String,
     pub payment_status:    String,
     pub grand_total_cents: i64,
+    pub cod_amount_cents:  i64,
     pub delivery_lat:      Option<f64>,
     pub delivery_lng:      Option<f64>,
     pub stops_total:       i64,
