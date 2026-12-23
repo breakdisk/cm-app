@@ -38,6 +38,10 @@ class OutboundRepository @Inject constructor(
 
     val pendingCount: Flow<Int> get() = dao.pendingCount()
 
+    /** Whether a milestone of this kind is still waiting to reach the server. */
+    suspend fun isWaiting(assignmentId: String, kind: MilestoneKind): Boolean =
+        dao.pending().any { it.assignmentId == assignmentId && it.kind == kind.name }
+
     /**
      * One drain at a time, whoever asked for it.
      *
