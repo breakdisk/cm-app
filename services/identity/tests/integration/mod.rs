@@ -399,6 +399,18 @@ fn build_test_server_with_members(
     api_key_repo: Arc<InMemoryApiKeyRepository>,
     members: Arc<dyn PartnerMembershipRepository>,
 ) -> (TestClient, Arc<JwtService>) {
+    // A closed port: RedisCache connects on first use, and sign-in and refresh
+    // must work without it.
+    build_test_server_on("redis://127.0.0.1:9999", tenant_repo, user_repo, api_key_repo, members)
+}
+
+fn build_test_server_on(
+    redis_url: &str,
+    tenant_repo: Arc<InMemoryTenantRepository>,
+    user_repo: Arc<InMemoryUserRepository>,
+    api_key_repo: Arc<InMemoryApiKeyRepository>,
+    members: Arc<dyn PartnerMembershipRepository>,
+) -> (TestClient, Arc<JwtService>) {
     use rdkafka::mocking::MockCluster;
 
     // rdkafka MockCluster — ephemeral, in-process Kafka broker
@@ -438,15 +450,14 @@ fn build_test_server_with_members(
     let push_token_repo = Arc::new(PgPushTokenRepository::new(fake_pool.clone()));
     let audit_log = Arc::new(PgAuditLogRepository::new(fake_pool.clone()));
     let auth_identity_repo = Arc::new(InMemoryAuthIdentityRepository);
-    // RedisCache: won't connect until first use; tests don't trigger OTP paths.
-    let redis_cache = Arc::new(RedisCache::new("redis://127.0.0.1:9999").expect("lazy redis"));
+    let redis_cache = Arc::new(RedisCache::new(redis_url).expect("lazy redis"));
 
     let auth_service = Arc::new(AuthService::new(
         Arc::clone(&tenant_repo) as Arc<dyn TenantRepository>,
         Arc::clone(&user_repo) as Arc<dyn UserRepository>,
         Arc::clone(&auth_identity_repo) as Arc<dyn AuthIdentityRepository>,
         Arc::new(EmptyPricingFeatureRepository),
-        Arc::new(NoPartnerMembershipRepository),
+        Arc::clone(&members),
         Arc::clone(&jwt),
         Arc::clone(&reset_token_repo),
         Arc::clone(&email_verification_token_repo),
@@ -1503,6 +1514,244 @@ mod token_refresh {
             .await;
 
         assert_eq!(resp.status_code(), 401);
+    }
+}
+
+mod sign_out {
+    use super::*;
+    use logisticos_auth::claims::RefreshClaims;
+    use std::time::{Duration, Instant};
+
+    const PASSWORD: &str = "sign-out-password";
+
+    /// Skipped locally when REDIS_URL is unset; fatal in CI.
+    fn redis_url() -> Option<String> {
+        let url = std::env::var("REDIS_URL").ok();
+        assert!(
+            url.is_some() || std::env::var("CI").is_err(),
+            "REDIS_URL is unset while CI is set; these tests must not be skipped here."
+        );
+        if url.is_none() {
+            eprintln!("skipping: REDIS_URL not set (this is fatal when CI is set)");
+        }
+        url
+    }
+
+    struct World {
+        server:  TestClient,
+        jwt:     Arc<JwtService>,
+        tenants: Arc<InMemoryTenantRepository>,
+        users:   Arc<InMemoryUserRepository>,
+    }
+
+    fn world_with(redis: &str, members: Arc<dyn PartnerMembershipRepository>) -> World {
+        let tenants = Arc::new(InMemoryTenantRepository::new());
+        let users = Arc::new(InMemoryUserRepository::new());
+        let (server, jwt) = build_test_server_on(
+            redis, tenants.clone(), users.clone(), Arc::new(InMemoryApiKeyRepository::new()), members,
+        );
+        World { server, jwt, tenants, users }
+    }
+
+    fn world(redis: &str) -> World {
+        world_with(redis, Arc::new(NoPartnerMembershipRepository))
+    }
+
+    impl World {
+        /// A new tenant and its owner. Unique per test: the Redis is shared.
+        fn owner(&self) -> (String, User) {
+            let slug = format!("so-{}", uuid::Uuid::new_v4().simple());
+            let (_, user) = seed_tenant_and_owner(&self.tenants, &self.users, &slug, PASSWORD);
+            (slug, user)
+        }
+
+        async fn sign_in(&self, slug: &str) -> String {
+            let r = self.server.post("/v1/auth/login").json(&json!({
+                "tenant_slug": slug,
+                "email":       format!("owner@{slug}.test"),
+                "password":    PASSWORD,
+            })).await;
+            assert_eq!(r.status_code(), 200);
+            refresh_token_of(&r)
+        }
+
+        async fn refresh(&self, token: &str) -> TestResponse {
+            self.server.post("/v1/auth/refresh").json(&json!({ "refresh_token": token })).await
+        }
+
+        /// The successor of a token that must still work.
+        async fn renew(&self, token: &str) -> String {
+            let r = self.refresh(token).await;
+            assert_eq!(r.status_code(), 200, "the sign-in should still be live");
+            refresh_token_of(&r)
+        }
+
+        async fn logout(&self, token: &str) -> StatusCode {
+            self.server.post("/v1/auth/logout").json(&json!({ "refresh_token": token })).await.status_code()
+        }
+
+        /// A token of the shape issued before `sid` existed.
+        fn old_token(&self, user: &User) -> String {
+            let mut claims = RefreshClaims::new(user.id.inner(), user.tenant_id.inner(), 3600);
+            claims.sid = None;
+            self.jwt.issue_refresh_token(claims).expect("token")
+        }
+    }
+
+    fn refresh_token_of(r: &TestResponse) -> String {
+        r.json::<Value>()["data"]["refresh_token"].as_str().expect("refresh token").to_owned()
+    }
+
+    #[tokio::test]
+    async fn no_token_of_the_sign_in_refreshes_after_logout() {
+        let Some(redis) = redis_url() else { return };
+        let w = world(&redis);
+        let (slug, _) = w.owner();
+        let first = w.sign_in(&slug).await;
+        let second = w.renew(&first).await;
+        let third = w.renew(&second).await;
+
+        assert_eq!(w.logout(&second).await, StatusCode::NO_CONTENT);
+
+        for (name, token) in [("the one signed out", &second), ("an earlier one", &first), ("a later one", &third)] {
+            assert_eq!(w.refresh(token).await.status_code(), 401, "{name}");
+        }
+        assert_eq!(w.logout(&second).await, StatusCode::NO_CONTENT, "signing out twice");
+    }
+
+    #[tokio::test]
+    async fn an_access_token_does_not_renew_a_sign_in() {
+        let Some(redis) = redis_url() else { return };
+        let w = world(&redis);
+        let (slug, _) = w.owner();
+        let renewed = w.refresh(&w.sign_in(&slug).await).await;
+        let access = renewed.json::<Value>()["data"]["access_token"].as_str().expect("access token").to_owned();
+
+        assert_eq!(w.refresh(&access).await.status_code(), 401);
+    }
+
+    #[tokio::test]
+    async fn other_sign_ins_and_other_users_are_untouched() {
+        let Some(redis) = redis_url() else { return };
+        let w = world(&redis);
+        let (slug, _) = w.owner();
+        let (other_slug, _) = w.owner();
+        let phone = w.sign_in(&slug).await;
+        let laptop = w.sign_in(&slug).await;
+        let someone_else = w.sign_in(&other_slug).await;
+
+        assert_eq!(w.logout(&phone).await, StatusCode::NO_CONTENT);
+
+        w.renew(&laptop).await;
+        w.renew(&someone_else).await;
+    }
+
+    #[tokio::test]
+    async fn a_token_without_sid_refreshes_and_logout_ends_it_and_its_successor() {
+        let Some(redis) = redis_url() else { return };
+        let w = world(&redis);
+        let (_, user) = w.owner();
+
+        for sign_out_with_successor in [false, true] {
+            let old = w.old_token(&user);
+            let next = w.renew(&old).await;
+            let used = if sign_out_with_successor { &next } else { &old };
+            assert_eq!(w.logout(used).await, StatusCode::NO_CONTENT);
+            assert_eq!(w.refresh(&old).await.status_code(), 401, "old, {sign_out_with_successor}");
+            assert_eq!(w.refresh(&next).await.status_code(), 401, "successor, {sign_out_with_successor}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_ended_session_is_remembered_as_long_as_any_of_its_tokens_could_live() {
+        let Some(redis) = redis_url() else { return };
+        let w = world(&redis);
+        let (_, user) = w.owner();
+        // Ten minutes left on this token; a later one of the same sign-in may have a day.
+        let claims = RefreshClaims::new(user.id.inner(), user.tenant_id.inner(), 600);
+        let key = format!("identity:revoked_session:{}", claims.session_id());
+        let token = w.jwt.issue_refresh_token(claims).expect("token");
+
+        assert_eq!(w.logout(&token).await, StatusCode::NO_CONTENT);
+
+        let client = redis::Client::open(redis.as_str()).expect("redis url");
+        let mut conn = client.get_multiplexed_async_connection().await.expect("redis");
+        let ttl: i64 = redis::cmd("TTL").arg(&key).query_async(&mut conn).await.expect("ttl");
+        let longest = 86_400 + JwtService::CLOCK_SKEW_LEEWAY_SECS as i64;
+        assert!((longest - 30..=longest).contains(&ttl), "ttl {ttl}, expected about {longest}");
+    }
+
+    /// Signs out from inside a refresh: the partner lookup runs after the
+    /// refresh has already found the session live.
+    #[derive(Default)]
+    struct SignOutMidRefresh(Mutex<Option<(TestClient, String)>>);
+
+    #[async_trait]
+    impl PartnerMembershipRepository for SignOutMidRefresh {
+        async fn binding(&self, _t: uuid::Uuid, _u: uuid::Uuid) -> anyhow::Result<PartnerBinding> {
+            let pending = self.0.lock().unwrap().take();
+            if let Some((server, token)) = pending {
+                let r = server.post("/v1/auth/logout").json(&json!({ "refresh_token": token })).await;
+                assert_eq!(r.status_code(), StatusCode::NO_CONTENT);
+            }
+            Ok(PartnerBinding::Unbound)
+        }
+        async fn find_active(&self, _t: uuid::Uuid, _u: uuid::Uuid) -> anyhow::Result<Option<PartnerMembership>> {
+            Ok(None)
+        }
+        async fn upsert_active(&self, _new: &NewPartnerMembership) -> anyhow::Result<UpsertOutcome> {
+            anyhow::bail!("not used here")
+        }
+    }
+
+    #[tokio::test]
+    async fn a_logout_that_lands_during_a_refresh_wins() {
+        let Some(redis) = redis_url() else { return };
+        let members = Arc::new(SignOutMidRefresh::default());
+        let w = world_with(&redis, members.clone());
+        let (slug, _) = w.owner();
+        let token = w.sign_in(&slug).await;
+        *members.0.lock().unwrap() = Some((world(&redis).server, token.clone()));
+
+        assert_eq!(w.refresh(&token).await.status_code(), 401);
+        assert!(members.0.lock().unwrap().is_none(), "the logout ran");
+    }
+
+    #[tokio::test]
+    async fn a_token_that_cannot_be_used_gets_the_same_204() {
+        let Some(redis) = redis_url() else { return };
+        let w = world(&redis);
+        let (_, user) = w.owner();
+        let expired = w.jwt
+            .issue_refresh_token(RefreshClaims::new(user.id.inner(), user.tenant_id.inner(), -600))
+            .expect("token");
+
+        for token in ["not.a.token", "", expired.as_str()] {
+            assert_eq!(w.logout(token).await, StatusCode::NO_CONTENT, "{token:?}");
+        }
+    }
+
+    /// Redis refusing connections, and Redis accepting them and never answering.
+    #[tokio::test]
+    async fn without_redis_refresh_still_works_and_logout_says_it_did_not_happen() {
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let silent_url = format!("redis://{}", silent.local_addr().expect("addr"));
+
+        for redis in ["redis://127.0.0.1:9999", silent_url.as_str()] {
+            let w = world(redis);
+            let (_, user) = w.owner();
+            let token = w.old_token(&user);
+
+            let started = Instant::now();
+            w.renew(&token).await;
+            assert!(started.elapsed() < Duration::from_secs(5), "refresh hung on {redis}");
+
+            let started = Instant::now();
+            assert_eq!(w.logout(&token).await, StatusCode::SERVICE_UNAVAILABLE, "{redis}");
+            assert!(started.elapsed() < Duration::from_secs(5), "logout hung on {redis}");
+
+            assert_eq!(w.logout("garbage").await, StatusCode::NO_CONTENT, "{redis}");
+        }
     }
 }
 

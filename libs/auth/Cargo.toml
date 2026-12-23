@@ -28,3 +28,7 @@ tower.workspace             = true
 subtle.workspace            = true
 tokio.workspace             = true
 async-trait                 = "0.1"
+
+[dev-dependencies]
+# `ServiceExt::oneshot` in the tests; without it they build only beside a crate that enables it.
+tower = { workspace = true, features = ["util"] }
