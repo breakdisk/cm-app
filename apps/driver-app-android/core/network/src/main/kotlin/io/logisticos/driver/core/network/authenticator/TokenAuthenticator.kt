@@ -25,7 +25,7 @@ class TokenAuthenticator @Inject constructor(
         // Only retry once — prevent infinite 401 loop
         if (response.request.header("Authorization-Retry") != null) return null
 
-        val refreshToken = sessionManager.getRefreshToken() ?: run {
+        if (sessionManager.getRefreshToken() == null) {
             sessionManager.clearSession()
             return null
         }
@@ -36,7 +36,7 @@ class TokenAuthenticator @Inject constructor(
                 // the session while we were waiting for the lock. Proceeding with a null
                 // refresh token would trigger another network call that would itself receive
                 // a 401, re-enter authenticate(), and deadlock the OkHttp dispatcher.
-                if (sessionManager.getRefreshToken() == null) {
+                val refreshToken = sessionManager.getRefreshToken() ?: run {
                     sessionManager.clearSession()
                     return@runBlocking null
                 }
@@ -57,10 +57,13 @@ class TokenAuthenticator @Inject constructor(
                     val tokenResponse = identityApiServiceProvider.get()
                         .refreshToken(RefreshRequest(refreshToken = refreshToken)).data
                     // Token rotation: save new JWT and new Refresh Token
-                    sessionManager.saveTokens(
+                    val saved = sessionManager.saveRefreshedTokens(
+                        spent = refreshToken,
                         jwt = tokenResponse.jwt,
                         refreshToken = tokenResponse.refreshToken
                     )
+                    // Signed out while the refresh was in flight.
+                    if (!saved) return@runBlocking null
                     response.request.newBuilder()
                         .header("Authorization", "Bearer ${tokenResponse.jwt}")
                         .header("Authorization-Retry", "true")

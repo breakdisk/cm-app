@@ -31,6 +31,18 @@ class SessionManager @Inject constructor(
         cachedJwt = jwt.takeIf { it.isNotBlank() }
     }
 
+    /**
+     * Stores the outcome of a refresh, but only if the session still holds the
+     * token that was spent. A sign-out while the refresh was in flight must not
+     * be undone by its answer.
+     */
+    @Synchronized
+    fun saveRefreshedTokens(spent: String, jwt: String, refreshToken: String): Boolean {
+        if (tokenStorage.getRefreshToken() != spent) return false
+        saveTokens(jwt, refreshToken)
+        return true
+    }
+
     fun getJwt(): String? = cachedJwt
     fun getRefreshToken(): String? = tokenStorage.getRefreshToken()
     fun getTenantId(): String? = tokenStorage.getTenantId()
@@ -60,6 +72,7 @@ class SessionManager @Inject constructor(
     fun isHubScanner(): Boolean = tokenStorage.isHubScanner()
     fun saveIsHubScanner(isHub: Boolean) = tokenStorage.saveIsHubScanner(isHub)
 
+    @Synchronized
     fun clearSession() {
         tokenStorage.clearAll()
         cachedJwt = null

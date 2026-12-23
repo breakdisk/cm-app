@@ -1,5 +1,6 @@
 package io.logisticos.driver.feature.auth.data
 
+import io.logisticos.driver.core.network.auth.ServerSignOut
 import io.logisticos.driver.core.network.auth.SessionManager
 import io.logisticos.driver.core.network.service.DriverOpsApiService
 import io.logisticos.driver.core.network.service.IdentityApiService
@@ -19,6 +20,7 @@ class AuthRepository @Inject constructor(
      *  that pending TokenAuthenticator.runBlocking calls don't deadlock the
      *  OkHttp dispatcher and prevent the next sendOtp call from being dispatched. */
     private val okHttpClient:   OkHttpClient,
+    private val serverSignOut:  ServerSignOut,
     /** True only in debug builds — gates the 123456 OTP shortcut for local development. */
     @Named("dev_bypass_enabled") private val devBypassEnabled: Boolean,
 ) {
@@ -122,9 +124,15 @@ class AuthRepository @Inject constructor(
      * Calling dispatcher.cancelAll() causes the in-progress socket reads to throw
      * IOException immediately, unwinding the runBlocking blocks and freeing the slots
      * before the new Activity's sendOtp call is enqueued.
+     *
+     * The server is then told on a separate client ([ServerSignOut]) and not
+     * waited for. For a sign-out the driver asked for only: the automatic clear
+     * after a refused refresh goes straight to [SessionManager.clearSession].
      */
     fun logout() {
         okHttpClient.dispatcher.cancelAll()
+        val refreshToken = sessionManager.getRefreshToken()
         sessionManager.clearSession()
+        serverSignOut.send(refreshToken)
     }
 }
