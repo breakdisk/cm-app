@@ -34,11 +34,12 @@ const CODES: Record<string, string> = {
   already_returning: "already_returning",
   not_eligible: "not_eligible",
   shipment_finished: "shipment_finished",
+  not_found: "not_found",
   FORBIDDEN: "forbidden",
   NOT_FOUND: "not_found",
 };
 
-export const STOP_REFUSAL_KEYS = [...Object.values(CODES), "unconfirmed", "unknown"].map((c) => `refusal.${c}`);
+export const STOP_REFUSAL_KEYS = [...Array.from(new Set(Object.values(CODES))), "unconfirmed", "unknown"].map((c) => `refusal.${c}`);
 
 /** No answer or a server fault can follow a stop that dispatch already made, so neither may claim it failed. */
 export function stopRefusalKey(err: unknown): string {

@@ -53,6 +53,7 @@ describe("stopRefusalKey", () => {
     }
     expect(stopRefusalKey({ code: "FORBIDDEN", status: 403 })).toBe("refusal.forbidden");
     expect(stopRefusalKey({ code: "NOT_FOUND", status: 404 })).toBe("refusal.not_found");
+    expect(stopRefusalKey({ code: "not_found", status: 404 })).toBe("refusal.not_found");
   });
   it("says the stop is not confirmed when nothing usable came back", () => {
     expect(stopRefusalKey({ code: "UNKNOWN_ERROR" })).toBe("refusal.unconfirmed");
