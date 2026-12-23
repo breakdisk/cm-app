@@ -334,7 +334,8 @@ impl RouteTable {
         rules.extend(plain(Carrier, &["/v1/carriers", "/v1/marketplace"]));
         rules.extend(plain(Pod, &["/v1/pod", "/v1/pops", "/v1/otps"]));
         rules.extend(plain(Payments, &[
-            "/v1/payments", "/v1/invoices", "/v1/wallet", "/v1/cod", "/v1/subscriptions",
+            "/v1/payments", "/v1/invoices", "/v1/wallet", "/v1/cod", "/v1/driver-cash",
+            "/v1/subscriptions",
         ]));
         rules.extend(plain(Analytics, &["/v1/analytics"]));
         rules.extend(plain(Marketing, &["/v1/campaigns", "/v1/journeys"]));

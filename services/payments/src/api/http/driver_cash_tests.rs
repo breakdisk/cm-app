@@ -83,6 +83,7 @@ fn app(pool: PgPool) -> App {
         kafka.clone(),
         accounts.clone(),
     ));
+    let merchants = Arc::new(crate::infrastructure::http::OrderIntakeClient::new("http://127.0.0.1:1"));
     let state = Arc::new(AppState {
         invoice_service: invoice_service.clone(),
         cod_service: cod_service.clone(),
@@ -90,7 +91,7 @@ fn app(pool: PgPool) -> App {
         wallet_service: Arc::new(WalletService::new(wallets.clone())),
         billing_service: Arc::new(BillingAggregationService::new(
             Arc::new(PgBillingRunRepository::new(pool.clone())),
-            intake,
+            merchants,
             invoice_service.clone(),
         )),
         jwt: jwt.clone(),
@@ -212,6 +213,44 @@ impl App {
         .bind(tenant)
         .fetch_one(&self.pool).await.expect("wallet")
     }
+}
+
+/// The pod outbox delivers at least once.
+#[tokio::test]
+async fn a_repeated_delivery_event_makes_one_cod_row_one_debit_and_one_receipt() {
+    let Some(db) = pool().await else { return };
+    let app = app(db);
+    let (tenant, driver) = (Uuid::new_v4(), Uuid::new_v4());
+    let mut event = pod_event(tenant, driver, 1_000);
+    event["data"]["booked_by_customer"] = json!(true);
+    event["data"]["customer_id"] = json!(Uuid::new_v4());
+
+    app.pod(&event).await;
+    app.pod(&event).await;
+    tokio::join!(app.pod(&event), app.pod(&event));
+
+    let count = |sql: &'static str| sqlx::query_scalar::<_, i64>(sql).bind(tenant).fetch_one(&app.pool);
+    let receipts = count(
+        "SELECT COUNT(*) FROM payments.invoices WHERE tenant_id = $1 AND invoice_type = 'payment_receipt'",
+    )
+    .await
+    .expect("receipts");
+    let cod = count("SELECT COUNT(*) FROM payments.cod_collections WHERE tenant_id = $1").await.expect("cod");
+    assert_eq!((receipts, cod), (1, 1));
+    assert_eq!(app.entries(tenant, "cod_debit").await, 1);
+
+    // The same with no earlier run, all at once.
+    let tenant = Uuid::new_v4();
+    let mut event = pod_event(tenant, driver, 0);
+    event["data"]["booked_by_customer"] = json!(true);
+    event["data"]["customer_id"] = json!(Uuid::new_v4());
+    tokio::join!(app.pod(&event), app.pod(&event), app.pod(&event));
+    let receipts: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM payments.invoices WHERE tenant_id = $1")
+        .bind(tenant)
+        .fetch_one(&app.pool)
+        .await
+        .expect("receipts");
+    assert_eq!(receipts, 1);
 }
 
 fn pod_event(tenant: Uuid, driver: Uuid, cents: i64) -> Value {

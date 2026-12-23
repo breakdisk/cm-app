@@ -74,6 +74,48 @@ pub async fn list_remittances(
     Ok(Json(serde_json::json!({ "data": data, "total": data.len() })))
 }
 
+/// Protected (JWT): GET /v1/cod/batches[?status=created]
+///
+/// Every merchant's batches in the caller's tenant, for finance and admins.
+pub async fn list_batches(
+    AuthClaims(claims): AuthClaims,
+    Query(q): Query<ListBatchesQuery>,
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    require_permission!(claims, logisticos_auth::rbac::permissions::PAYMENTS_RECONCILE);
+    logisticos_auth::partner::require_unscoped(&claims, "COD batches")?;
+    let batches = state.cod_remittance_service
+        .list_batches_for_tenant(&TenantId::from_uuid(claims.tenant_id), q.status.as_deref())
+        .await?;
+    let data: Vec<_> = batches.iter().map(render_batch).collect();
+    Ok(Json(serde_json::json!({ "data": data })))
+}
+
+/// Protected (JWT): POST /v1/cod/batches/:id/confirm
+///
+/// As the internal route, for the caller's tenant and recording who did it.
+pub async fn confirm_own_batch(
+    AuthClaims(claims): AuthClaims,
+    State(state): State<Arc<AppState>>,
+    Path(batch_id): Path<Uuid>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    require_permission!(claims, logisticos_auth::rbac::permissions::PAYMENTS_RECONCILE);
+    logisticos_auth::partner::require_unscoped(&claims, "COD batches")?;
+    let batch = state.cod_remittance_service
+        .confirm_batch(ConfirmCodBatchCommand {
+            tenant_id:    claims.tenant_id,
+            batch_id,
+            confirmed_by: Some(claims.user_id),
+        })
+        .await?;
+    Ok(Json(serde_json::json!({ "data": render_batch(&batch) })))
+}
+
+#[derive(Deserialize)]
+pub struct ListBatchesQuery {
+    status: Option<String>,
+}
+
 fn render_batch(b: &CodRemittanceBatch) -> serde_json::Value {
     let status_str = match b.status {
         CodBatchStatus::Created => "created",

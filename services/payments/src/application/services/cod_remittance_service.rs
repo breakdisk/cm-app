@@ -18,16 +18,15 @@ use std::sync::Arc;
 use chrono::{Duration, NaiveTime, TimeZone, Utc};
 use logisticos_errors::{AppError, AppResult};
 use logisticos_events::{envelope::Event, producer::KafkaProducer, topics};
-use logisticos_types::{MerchantId, Money, TenantId};
+use logisticos_types::{MerchantId, TenantId};
 
 use crate::{
     application::commands::{ConfirmCodBatchCommand, CreateCodBatchCommand},
     domain::{
-        entities::{CodBatchStatus, CodRemittanceBatch, WalletTransaction},
+        entities::CodRemittanceBatch,
         events::CodRemitted,
         repositories::{
             CodRemittanceBatchRepository, CodRepository, MerchantBillingAccountRepository,
-            WalletRepository,
         },
     },
 };
@@ -35,7 +34,6 @@ use crate::{
 pub struct CodRemittanceService {
     cod_repo:              Arc<dyn CodRepository>,
     batch_repo:            Arc<dyn CodRemittanceBatchRepository>,
-    wallet_repo:           Arc<dyn WalletRepository>,
     kafka:                 Arc<KafkaProducer>,
     billing_account_repo:  Arc<dyn MerchantBillingAccountRepository>,
 }
@@ -44,11 +42,10 @@ impl CodRemittanceService {
     pub fn new(
         cod_repo:             Arc<dyn CodRepository>,
         batch_repo:           Arc<dyn CodRemittanceBatchRepository>,
-        wallet_repo:          Arc<dyn WalletRepository>,
         kafka:                Arc<KafkaProducer>,
         billing_account_repo: Arc<dyn MerchantBillingAccountRepository>,
     ) -> Self {
-        Self { cod_repo, batch_repo, wallet_repo, kafka, billing_account_repo }
+        Self { cod_repo, batch_repo, kafka, billing_account_repo }
     }
 
     /// Create a Created-status batch for (tenant, merchant) up to cutoff_date.
@@ -182,79 +179,15 @@ impl CodRemittanceService {
     ) -> AppResult<CodRemittanceBatch> {
         let tenant_id = TenantId::from_uuid(cmd.tenant_id);
 
-        let mut batch = self.batch_repo
-            .find_by_id(cmd.batch_id)
-            .await
-            .map_err(AppError::Internal)?
-            .ok_or_else(|| AppError::NotFound {
-                resource: "CodRemittanceBatch",
-                id: cmd.batch_id.to_string(),
-            })?;
-
-        if batch.tenant_id != tenant_id {
-            return Err(AppError::Forbidden {
-                resource: format!("CodRemittanceBatch/{}", batch.id),
-            });
+        // One transaction, batch row locked: the wallet is credited once however
+        // often or concurrently this is called.
+        let (batch, newly_paid) = self.batch_repo
+            .confirm(&tenant_id, cmd.batch_id, cmd.confirmed_by)
+            .await?;
+        if !newly_paid {
+            tracing::info!(batch_id = %batch.id, "Batch already paid — returning");
+            return Ok(batch);
         }
-
-        match batch.status {
-            CodBatchStatus::Paid => {
-                tracing::info!(
-                    batch_id = %batch.id,
-                    "Batch already paid — returning"
-                );
-                return Ok(batch);
-            }
-            CodBatchStatus::Failed => {
-                return Err(AppError::BusinessRule(
-                    "Cannot confirm a failed batch".into(),
-                ));
-            }
-            CodBatchStatus::Created => {}
-        }
-
-        batch.mark_paid().map_err(|e| AppError::BusinessRule(e.to_string()))?;
-
-        // Flip COD rows in_batch → remitted.
-        let flipped = self.cod_repo
-            .mark_batch_remitted(&tenant_id, batch.id)
-            .await
-            .map_err(AppError::Internal)?;
-        if flipped as i64 != batch.cod_count as i64 {
-            tracing::warn!(
-                batch_id = %batch.id,
-                expected = batch.cod_count,
-                flipped  = flipped,
-                "COD row count mismatch on remittance — audit required",
-            );
-        }
-
-        // Credit merchant wallet net-of-fee.
-        let mut wallet = self.wallet_repo
-            .find_by_tenant(&tenant_id)
-            .await
-            .map_err(AppError::Internal)?
-            .ok_or_else(|| AppError::NotFound {
-                resource: "Wallet",
-                id: tenant_id.inner().to_string(),
-            })?;
-
-        let net_money = Money::new(batch.net_cents, batch.currency);
-        wallet.credit(net_money)
-            .map_err(|e| AppError::BusinessRule(e.to_string()))?;
-        self.wallet_repo.save_wallet(&wallet).await.map_err(AppError::Internal)?;
-
-        // Single ledger entry per batch — reference_id = batch.id.
-        let tx = WalletTransaction::cod_credit(
-            wallet.id,
-            tenant_id.clone(),
-            net_money,
-            batch.id,
-        );
-        self.wallet_repo.record_transaction(&tx).await.map_err(AppError::Internal)?;
-
-        // Persist the now-Paid batch.
-        self.batch_repo.save(&batch).await.map_err(AppError::Internal)?;
 
         // Look up billing email from merchant billing account (best-effort — no billing
         // account configured means the merchant just won't receive an email notification).
@@ -294,6 +227,17 @@ impl CodRemittanceService {
             "COD remittance batch paid; merchant wallet credited",
         );
         Ok(batch)
+    }
+
+    pub async fn list_batches_for_tenant(
+        &self,
+        tenant_id: &TenantId,
+        status:    Option<&str>,
+    ) -> AppResult<Vec<CodRemittanceBatch>> {
+        self.batch_repo
+            .list_by_tenant(tenant_id, status)
+            .await
+            .map_err(AppError::Internal)
     }
 
     pub async fn list_batches_for_merchant(

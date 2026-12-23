@@ -85,7 +85,9 @@ impl CodService {
         let merchant_credit = cod.merchant_credit().amount;
         let cod_id          = cod.id;
 
-        self.cod_repo.save(&cod).await.map_err(AppError::Internal)?;
+        if !self.cod_repo.record_collected(&cod).await.map_err(AppError::Internal)? {
+            return Ok(()); // another delivery of this event recorded it
+        }
 
         // cod.collected — the driver has the cash, batch/remit happens later.
         let event = Event::new(

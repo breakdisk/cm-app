@@ -111,6 +111,9 @@ pub struct CreateCodBatchCommand {
 pub struct ConfirmCodBatchCommand {
     pub tenant_id: Uuid,
     pub batch_id:  Uuid,
+    /// The signed-in user; absent on the internal route.
+    #[serde(skip)]
+    pub confirmed_by: Option<Uuid>,
 }
 
 /// Run the monthly billing aggregation for a single (tenant, merchant) and

@@ -66,6 +66,9 @@ pub enum AdjustmentWrite {
 
 #[async_trait]
 pub trait CodRepository: Send + Sync {
+    /// A new collection and the driver's debit for it, together. `false` when
+    /// the shipment already has a collection, and nothing is written.
+    async fn record_collected(&self, cod: &CodCollection) -> anyhow::Result<bool>;
     async fn find_by_id(&self, id: Uuid) -> anyhow::Result<Option<CodCollection>>;
     async fn find_by_shipment(&self, shipment_id: Uuid) -> anyhow::Result<Option<CodCollection>>;
     async fn list_pending_by_tenant(&self, tenant_id: &TenantId) -> anyhow::Result<Vec<CodCollection>>;
@@ -139,6 +142,20 @@ pub struct CodBalanceSummary {
 
 #[async_trait]
 pub trait CodRemittanceBatchRepository: Send + Sync {
+    /// Newest first, optionally only `created`, `paid` or `failed`.
+    async fn list_by_tenant(
+        &self,
+        tenant_id: &TenantId,
+        status:    Option<&str>,
+    ) -> anyhow::Result<Vec<CodRemittanceBatch>>;
+    /// In one transaction: marks the batch paid, its collections remitted and
+    /// credits the wallet. `false` when it was already paid.
+    async fn confirm(
+        &self,
+        tenant_id: &TenantId,
+        batch_id:  Uuid,
+        actor:     Option<Uuid>,
+    ) -> logisticos_errors::AppResult<(CodRemittanceBatch, bool)>;
     async fn find_by_id(&self, id: Uuid) -> anyhow::Result<Option<CodRemittanceBatch>>;
     async fn save(&self, batch: &CodRemittanceBatch) -> anyhow::Result<()>;
     async fn list_by_merchant(
