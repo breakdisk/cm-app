@@ -83,13 +83,16 @@ impl PgPushTokenRepository {
         Ok(rows.into_iter().map(|(t,)| t).collect())
     }
 
-    /// Delete a push token (on logout / uninstall).
-    pub async fn delete(&self, tenant_id: uuid::Uuid, token: &str) -> anyhow::Result<()> {
+    /// Delete a user's push token (on logout / uninstall). `upsert` moves a
+    /// token to whoever registers it next, and their row is not this user's to
+    /// remove.
+    pub async fn delete(&self, tenant_id: uuid::Uuid, user_id: uuid::Uuid, token: &str) -> anyhow::Result<()> {
         sqlx::query(
             r#"DELETE FROM identity.push_tokens
-               WHERE tenant_id = $1 AND token = $2"#,
+               WHERE tenant_id = $1 AND user_id = $2 AND token = $3"#,
         )
         .bind(tenant_id)
+        .bind(user_id)
         .bind(token)
         .execute(&self.pool)
         .await?;
