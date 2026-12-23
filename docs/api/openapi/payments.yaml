@@ -518,7 +518,9 @@ paths:
         "404":
           $ref: "#/components/responses/NotFound"
         "409":
-          description: Cancelled
+          description: |
+            Cancelled, or (`second_person_required`) the caller drafted the draft
+            or entered one of its adjustments.
         "422":
           description: The total is zero or negative
 

@@ -214,6 +214,81 @@ async fn an_approved_settlement_cannot_change() {
     }
 }
 
+/// A draft holding one adjustment, with who drafted it and who adjusted it.
+async fn adjusted_draft(s: &Store) -> (Settlement, Uuid, Uuid) {
+    let adjustment = s.adjustment(500, &Uuid::new_v4().to_string());
+    let adjuster = adjustment.actor_id;
+    s.repo.adjust(&adjustment).await.expect("adj");
+    // Adjustments are dated now.
+    let new = NewSettlement { period_end: Utc::now() + Duration::seconds(1), ..s.draft("PHP", 10) };
+    let draft = s.repo.create_draft(&new).await.expect("draft").0;
+    (draft, new.actor_id, adjuster)
+}
+
+const APPROVE_SQL: &str = "UPDATE payments.partner_settlements \
+    SET status = 'approved', approved_by = $2, approved_at = NOW() WHERE id = $1";
+
+#[tokio::test]
+async fn the_database_refuses_an_approval_by_the_drafter_or_an_adjuster() {
+    let Some(s) = store().await else { return };
+    let (draft, drafter, adjuster) = adjusted_draft(&s).await;
+    for who in [drafter, adjuster] {
+        let err = sqlx::query(APPROVE_SQL).bind(draft.id).bind(who).execute(&s.pool).await.expect_err("same person");
+        assert!(err.to_string().contains("someone else"), "{err}");
+    }
+    // Renaming the drafter first would sidestep the rule.
+    sqlx::query("UPDATE payments.partner_settlements SET created_by = $2 WHERE id = $1")
+        .bind(draft.id)
+        .bind(Uuid::new_v4())
+        .execute(&s.pool)
+        .await
+        .expect_err("created_by is fixed");
+    sqlx::query(APPROVE_SQL).bind(draft.id).bind(Uuid::new_v4()).execute(&s.pool).await.expect("third person");
+}
+
+#[tokio::test]
+async fn a_refused_approval_changes_nothing_and_a_third_person_approves() {
+    let Some(s) = store().await else { return };
+    let (draft, drafter, adjuster) = adjusted_draft(&s).await;
+    for who in [drafter, adjuster] {
+        assert!(s.repo.approve(s.tenant, draft.id, who).await.expect("refused").is_none());
+    }
+    let found = s.repo.settlement(s.tenant, draft.id, None).await.expect("found");
+    assert_eq!((found.status.as_str(), found.approved_by, found.approved_at), ("draft", None, None));
+
+    // Racing the drafter: whoever locks first, the third person is the approver.
+    let third = Uuid::new_v4();
+    let (a, b) = tokio::join!(
+        s.repo.approve(s.tenant, draft.id, drafter),
+        s.repo.approve(s.tenant, draft.id, third)
+    );
+    assert_eq!(b.expect("third").expect("approves").approved_by, Some(third));
+    assert!(a.expect("drafter").is_none_or(|x| x.approved_by == Some(third)));
+    s.repo.pay(s.tenant, draft.id, drafter, "BANK-S").await.expect("the drafter records the payment");
+}
+
+#[tokio::test]
+async fn an_adjustment_elsewhere_does_not_block_an_approver() {
+    let Some(s) = store().await else { return };
+    let approver = Uuid::new_v4();
+    let mine = |a: NewAdjustment| NewAdjustment { actor_id: approver, ..a };
+    let now = || Utc::now() + Duration::seconds(1);
+
+    // An earlier settlement of this store, another store, and another tenant.
+    s.repo.adjust(&mine(s.adjustment(5, "old"))).await.expect("adj");
+    s.repo.create_draft(&NewSettlement { period_end: now(), ..s.draft("PHP", 10) }).await.expect("old draft");
+    let other = Store { repo: s.repo.clone(), pool: s.pool.clone(), tenant: s.tenant, carrier: Uuid::new_v4() };
+    other.repo.adjust(&mine(other.adjustment(5, "other"))).await.expect("adj");
+    let Some(elsewhere) = store().await else { return };
+    let theirs = NewAdjustment { carrier_id: s.carrier, ..elsewhere.adjustment(5, "theirs") };
+    elsewhere.repo.adjust(&mine(theirs)).await.expect("adj");
+
+    s.earn(100, "PHP", 2).await;
+    let draft = s.settle(10).await;
+    let approved = s.repo.approve(s.tenant, draft.id, approver).await.expect("approve").expect("allowed");
+    assert_eq!(approved.approved_by, Some(approver));
+}
+
 #[tokio::test]
 async fn two_drafts_at_once_give_one_settlement() {
     let Some(s) = store().await else { return };
@@ -285,7 +360,7 @@ async fn approval_and_payment_happen_once() {
 
     let (x, y) = (Uuid::new_v4(), Uuid::new_v4());
     let (a, b) = tokio::join!(s.repo.approve(s.tenant, id, x), s.repo.approve(s.tenant, id, y));
-    let (a, b) = (a.expect("a"), b.expect("b"));
+    let (a, b) = (a.expect("a").expect("a approves"), b.expect("b").expect("b approves"));
     assert_eq!(a.approved_by, b.approved_by);
     assert!(a.approved_at.is_some());
 

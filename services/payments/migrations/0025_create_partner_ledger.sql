@@ -102,9 +102,9 @@ BEGIN
     IF TG_OP = 'DELETE' THEN
         RAISE EXCEPTION 'a settlement is never deleted';
     END IF;
-    IF (NEW.tenant_id, NEW.carrier_id, NEW.currency, NEW.period_start, NEW.period_end)
+    IF (NEW.tenant_id, NEW.carrier_id, NEW.currency, NEW.period_start, NEW.period_end, NEW.created_by)
        IS DISTINCT FROM
-       (OLD.tenant_id, OLD.carrier_id, OLD.currency, OLD.period_start, OLD.period_end) THEN
+       (OLD.tenant_id, OLD.carrier_id, OLD.currency, OLD.period_start, OLD.period_end, OLD.created_by) THEN
         RAISE EXCEPTION 'a settlement cannot be moved';
     END IF;
     IF (OLD.status, NEW.status) NOT IN
@@ -118,6 +118,15 @@ BEGIN
     IF OLD.status = 'approved'
        AND (NEW.approved_by, NEW.approved_at) IS DISTINCT FROM (OLD.approved_by, OLD.approved_at) THEN
         RAISE EXCEPTION 'the approval of a settlement is fixed';
+    END IF;
+    -- A second person: neither the drafter nor anyone who adjusted what it pays.
+    IF OLD.status = 'draft' AND NEW.status = 'approved'
+       AND (NEW.approved_by = OLD.created_by OR EXISTS (
+           SELECT 1 FROM payments.partner_settlement_entries l
+           JOIN payments.partner_ledger_entries e ON e.id = l.entry_id
+           WHERE l.settlement_id = OLD.id AND e.entry_type = 'adjustment'
+             AND e.actor_id = NEW.approved_by)) THEN
+        RAISE EXCEPTION 'someone else must approve this settlement';
     END IF;
     RETURN NEW;
 END $$;

@@ -9,6 +9,7 @@ use std::sync::Arc;
 use axum::{
     extract::{Path, Query, State},
     http::StatusCode,
+    response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
 };
@@ -215,10 +216,17 @@ async fn approve_settlement(
     AuthClaims(claims): AuthClaims,
     State(repo): Repo,
     Path(id): Path<Uuid>,
-) -> AppResult<Json<Value>> {
+) -> AppResult<Response> {
     finance(&claims)?;
-    let s = repo.approve(claims.tenant_id, id, claims.user_id).await?;
-    Ok(Json(json!({ "data": s })))
+    Ok(match repo.approve(claims.tenant_id, id, claims.user_id).await? {
+        Some(s) => Json(json!({ "data": s })).into_response(),
+        // Its own code, so a client can tell this from the other conflicts.
+        None => {
+            let message = "Someone who did not draft or adjust this settlement must approve it.";
+            let error = json!({ "error": { "code": "second_person_required", "message": message } });
+            (StatusCode::CONFLICT, Json(error)).into_response()
+        }
+    })
 }
 
 #[derive(Debug, Deserialize)]

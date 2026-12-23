@@ -186,13 +186,53 @@ async fn finance_settles_and_records_the_bank_reference() {
     let body = json!({ "bank_reference": "  TRX-9  " });
     assert_eq!(api.call("POST", &pay, &finance, body.clone()).await.0, StatusCode::CONFLICT);
     let approve = format!("/v1/partner-settlements/{id}/approve");
-    assert_eq!(api.call("POST", &approve, &finance, Value::Null).await.0, StatusCode::OK);
+    let second = api.token("finance", None);
+    assert_eq!(api.call("POST", &approve, &second, Value::Null).await.0, StatusCode::OK);
     let blank = json!({ "bank_reference": "  " });
     assert_eq!(api.call("POST", &pay, &finance, blank).await.0, StatusCode::UNPROCESSABLE_ENTITY);
     let (status, paid) = api.call("POST", &pay, &finance, body).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(paid["data"]["bank_reference"], "TRX-9");
     assert!(paid["data"]["approved_by"].is_string() && paid["data"]["paid_by"].is_string());
+}
+
+#[tokio::test]
+async fn approval_takes_a_second_person() {
+    let Some(api) = api().await else { return };
+    let store = Uuid::new_v4();
+    let (drafter, adjuster) = (api.token("finance", None), api.token("finance", None));
+    let adjustment = json!({
+        "carrier_id": store, "amount_cents": 500, "currency": "PHP",
+        "reason": "correction", "idempotency_key": Uuid::new_v4(),
+    });
+    let (status, _) = api.call("POST", "/v1/partner-ledger/adjustments", &adjuster, adjustment).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let draft = json!({
+        "carrier_id": store, "currency": "PHP",
+        "period_start": "2026-01-01T00:00:00Z", "period_end": Utc::now().to_rfc3339(),
+    });
+    let (_, created) = api.call("POST", "/v1/partner-settlements", &drafter, draft).await;
+    let uri = format!("/v1/partner-settlements/{}", created["data"]["id"].as_str().expect("id"));
+    let approve = format!("{uri}/approve");
+
+    for token in [&drafter, &adjuster] {
+        let (status, body) = api.call("POST", &approve, token, Value::Null).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["error"]["code"], "second_person_required");
+        assert!(body["error"]["message"].is_string(), "{body}");
+    }
+    let (_, unchanged) = api.call("GET", &uri, &drafter, Value::Null).await;
+    assert_eq!(unchanged["data"], created["data"]);
+
+    let third = api.token("finance", None);
+    let (status, approved) = api.call("POST", &approve, &third, Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{approved}");
+    // Already approved: returned as it is, whoever asks.
+    let (status, again) = api.call("POST", &approve, &drafter, Value::Null).await;
+    assert_eq!((status, &again["data"]), (StatusCode::OK, &approved["data"]));
+    let body = json!({ "bank_reference": "TRX-2" });
+    let (status, paid) = api.call("POST", &format!("{uri}/pay"), &drafter, body).await;
+    assert_eq!(status, StatusCode::OK, "{paid}");
 }
 
 #[tokio::test]

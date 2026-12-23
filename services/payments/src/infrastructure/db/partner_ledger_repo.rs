@@ -342,12 +342,13 @@ impl PartnerLedgerRepo {
         Ok((draft, true))
     }
 
-    /// Approving an approved or paid settlement returns it as it is.
-    pub async fn approve(&self, tenant: Uuid, id: Uuid, actor: Uuid) -> AppResult<Settlement> {
+    /// Approving an approved or paid settlement returns it as it is. `None`:
+    /// `actor` drafted this draft or entered one of its adjustments.
+    pub async fn approve(&self, tenant: Uuid, id: Uuid, actor: Uuid) -> AppResult<Option<Settlement>> {
         let mut tx = self.pool.begin().await?;
         let found = lock_settlement(&mut tx, tenant, id).await?;
         match found.status.as_str() {
-            "approved" | "paid" => return Ok(found),
+            "approved" | "paid" => return Ok(Some(found)),
             "draft" => {}
             other => return Err(AppError::Conflict(format!("a {other} settlement cannot be approved"))),
         }
@@ -355,6 +356,20 @@ impl PartnerLedgerRepo {
             return Err(AppError::BusinessRule(
                 "a settlement of zero or less cannot be paid; cancel it and settle later".into(),
             ));
+        }
+        let adjusted: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM payments.partner_settlement_entries l \
+             JOIN payments.partner_ledger_entries e ON e.id = l.entry_id \
+             WHERE l.settlement_id = $1 AND l.tenant_id = $2 \
+               AND e.entry_type = 'adjustment' AND e.actor_id = $3)",
+        )
+        .bind(id)
+        .bind(tenant)
+        .bind(actor)
+        .fetch_one(&mut *tx)
+        .await?;
+        if adjusted || found.created_by == Some(actor) {
+            return Ok(None);
         }
         let approved = sqlx::query_as::<_, Settlement>(&format!(
             "UPDATE payments.partner_settlements \
@@ -367,7 +382,7 @@ impl PartnerLedgerRepo {
         .fetch_one(&mut *tx)
         .await?;
         tx.commit().await?;
-        Ok(approved)
+        Ok(Some(approved))
     }
 
     /// Records a bank payment finance has already made: the status change and
