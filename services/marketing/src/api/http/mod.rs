@@ -318,6 +318,9 @@ struct TriggerForRecipientBody {
     rule_id:      Uuid,
     rule_name:    String,
     shipment_id:  Option<Uuid>,
+    /// Names the occasion for this send. A repeat of one already used is
+    /// accepted and sends nothing.
+    idempotency_key: Option<Uuid>,
 }
 
 /// `POST /v1/internal/campaigns/:id/trigger-for-recipient`
@@ -379,9 +382,6 @@ async fn trigger_for_recipient(
     // Build a single-recipient CAMPAIGN_TRIGGERED payload that mirrors the bulk
     // path so the engagement consumer can handle it identically.
     let payload = serde_json::json!({
-        // Each firing sends the campaign again on purpose, so each gets a new
-        // id; engagement ignores a repeated one.
-        "id":                      Uuid::new_v4(),
         "campaign_id":             campaign.id.inner(),
         "tenant_id":               campaign.tenant_id.inner(),
         "name":                    campaign.name,
@@ -395,12 +395,15 @@ async fn trigger_for_recipient(
         "recipients": [recipient],
     });
 
-    state.campaign_svc
-        .publish_campaign_triggered(&payload)
+    let sent = state.campaign_svc
+        .trigger_once(&campaign, body.idempotency_key, payload)
         .await
         .map_err(AppError::internal)?;
 
+    // Still a success: the caller has nothing to retry.
+    let status = if sent { "accepted" } else { "duplicate" };
     tracing::info!(
+        status,
         campaign_id = %campaign_id,
         customer_id = %body.customer_id,
         rule_id     = %body.rule_id,
@@ -409,7 +412,7 @@ async fn trigger_for_recipient(
     );
 
     Ok::<_, AppError>((StatusCode::ACCEPTED, Json(serde_json::json!({
-        "status":      "accepted",
+        "status":      status,
         "campaign_id": campaign_id,
         "customer_id": body.customer_id,
         "rule_id":     body.rule_id,

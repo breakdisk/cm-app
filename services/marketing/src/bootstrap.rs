@@ -7,7 +7,7 @@ use anyhow::Context;
 use logisticos_auth::jwt::JwtService;
 use crate::{
     api::http,
-    application::services::CampaignService,
+    application::services::{journey_send_key, CampaignService},
     config::Config,
     infrastructure::{
         db::{PgAbTestRepository, PgCampaignRepository, PgJourneyRepository},
@@ -543,13 +543,7 @@ async fn execute_due_journeys(
                 if let Some(campaign_id) = step.campaign_id {
                     // Call our own internal trigger endpoint for this customer.
                     let url = format!("{}/v1/internal/campaigns/{}/trigger-for-recipient", self_url, campaign_id);
-                    let body = serde_json::json!({
-                        "customer_id": enrollment.customer_id,
-                        "tenant_id":   enrollment.tenant_id,
-                        "rule_id":     uuid::Uuid::nil(),
-                        "rule_name":   format!("journey:{}", journey.name),
-                        "shipment_id": null,
-                    });
+                    let body = journey_trigger_body(&journey.name, &enrollment, current_order);
                     let req = http.post(&url).header(logisticos_auth::internal::HEADER, logisticos_auth::internal::secret()).json(&body);
                     if let Err(e) = req.send().await {
                         tracing::warn!(err = %e, campaign_id = %campaign_id, "Journey send_campaign step failed");
@@ -606,6 +600,22 @@ async fn execute_due_journeys(
     Ok(())
 }
 
+/// What the journey executor posts to send one step's campaign.
+fn journey_trigger_body(
+    journey_name: &str,
+    enrollment:   &crate::domain::entities::JourneyEnrollment,
+    step_order:   i32,
+) -> serde_json::Value {
+    serde_json::json!({
+        "customer_id": enrollment.customer_id,
+        "tenant_id":   enrollment.tenant_id,
+        "rule_id":     Uuid::nil(),
+        "rule_name":   format!("journey:{journey_name}"),
+        "shipment_id": null,
+        "idempotency_key": journey_send_key(enrollment, step_order),
+    })
+}
+
 async fn shutdown_signal() {
     use tokio::signal;
     let ctrl_c = async { signal::ctrl_c().await.expect("ctrl-c") };
@@ -617,4 +627,57 @@ async fn shutdown_signal() {
     let terminate = std::future::pending::<()>();
     tokio::select! { _ = ctrl_c => {}, _ = terminate => {} }
     tracing::info!("marketing shutdown");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::journey_trigger_body;
+    use crate::domain::entities::JourneyEnrollment;
+    use chrono::{Duration, Utc};
+    use uuid::Uuid;
+
+    fn due_enrollment() -> JourneyEnrollment {
+        let now = Utc::now();
+        JourneyEnrollment {
+            id: Uuid::new_v4(),
+            journey_id: Uuid::new_v4(),
+            tenant_id: Uuid::new_v4(),
+            customer_id: Uuid::new_v4(),
+            current_step_order: Some(1),
+            status: "active".into(),
+            next_action_at: Some(now),
+            enrolled_at: now,
+        }
+    }
+
+    fn key(enrollment: &JourneyEnrollment, step: i32) -> Uuid {
+        let body = journey_trigger_body("welcome", enrollment, step);
+        body["idempotency_key"]
+            .as_str()
+            .unwrap_or_else(|| panic!("no idempotency key: {body}"))
+            .parse()
+            .expect("key is a uuid")
+    }
+
+    /// The executor sends before it moves the enrollment on, so a crash in
+    /// between, or a second replica, runs the same step again.
+    #[test]
+    fn running_the_same_due_step_again_reuses_the_key() {
+        let enrollment = due_enrollment();
+        assert_eq!(key(&enrollment, 1), key(&enrollment.clone(), 1));
+    }
+
+    #[test]
+    fn a_new_step_run_gets_a_new_key() {
+        let first = due_enrollment();
+        // Enrolled again, or looped back to the step: the row keeps its id and
+        // gets a new due time.
+        let mut again = first.clone();
+        again.next_action_at = first.next_action_at.map(|t| t + Duration::days(1));
+        let someone_else = due_enrollment();
+
+        assert_ne!(key(&first, 1), key(&first, 2));
+        assert_ne!(key(&first, 1), key(&again, 1));
+        assert_ne!(key(&first, 1), key(&someone_else, 1));
+    }
 }

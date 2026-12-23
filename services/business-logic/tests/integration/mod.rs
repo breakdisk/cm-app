@@ -14,7 +14,7 @@ use logisticos_business_logic::{
     application::services::{
         ActionExecutor, RuleRepository, SegmentChecker, build_context, execute_actions, process_event,
     },
-    bootstrap::{decode_event, event_id},
+    bootstrap::{decode_event, event_id, record_occurrence},
     domain::entities::rule::{
         AutomationRule, RuleAction, RuleCondition, RuleContext, RuleTrigger,
     },
@@ -43,6 +43,7 @@ struct MockExecutor {
     reschedules:   Recorded<RescheduleCall>,
     alerts:        Recorded<AlertCall>,
     events:        Recorded<EventCall>,
+    occasions:     Recorded<Option<Uuid>>,
 }
 
 #[async_trait]
@@ -73,8 +74,9 @@ impl ActionExecutor for MockExecutor {
     }
 
     async fn trigger_campaign(
-        &self, _rule_id: Uuid, _rule_name: &str, _campaign_id: Uuid, _ctx: &RuleContext,
+        &self, _rule_id: Uuid, _rule_name: &str, _campaign_id: Uuid, ctx: &RuleContext,
     ) -> anyhow::Result<()> {
+        self.occasions.lock().unwrap().push(ctx.occurrence);
         Ok(())
     }
 
@@ -136,6 +138,7 @@ fn simple_ctx(tenant_id: Uuid) -> RuleContext {
         current_day: "Tuesday".into(),
         metadata: serde_json::json!({}),
         customer_segment_ids: Vec::new(),
+        occurrence: None,
     }
 }
 
@@ -285,7 +288,8 @@ async fn deliver(
     }
     let (t, data) = decode_event(None, &json).expect("tenant decodes");
     assert_eq!(t, tenant);
-    process_event(repo, exec, &NoSegments, store, t, topic, event_id(&json), data).await.len()
+    let occurrence = record_occurrence(event_id(&json), topic, 0, 0);
+    process_event(repo, exec, &NoSegments, store, t, topic, event_id(&json), occurrence, data).await.len()
 }
 
 fn failed(shipment: Uuid) -> serde_json::Value {
@@ -865,4 +869,40 @@ async fn end_to_end_inactive_rules_not_fired() {
         execute_actions(rule, &ctx, &executor).await.unwrap();
     }
     assert!(executor.alerts.lock().unwrap().is_empty());
+}
+
+/// The key that stops a campaign going out twice is built from this.
+#[tokio::test]
+async fn a_redelivered_event_runs_its_rule_as_the_same_occasion() {
+    let tenant = Uuid::new_v4();
+    let repo = RuleRepository::new(vec![AutomationRule {
+        id: Uuid::new_v4(),
+        tenant_id: tenant,
+        name: "thank you".into(),
+        description: String::new(),
+        is_active: true,
+        trigger: RuleTrigger::DeliveryCompleted,
+        conditions: vec![],
+        actions: vec![RuleAction::TriggerCampaign { campaign_id: Uuid::new_v4() }],
+        priority: 1,
+        created_at: chrono::Utc::now(),
+    }]);
+    let exec = MockExecutor::default();
+    let store = InMemoryAttemptStore::default();
+    let data = serde_json::json!({ "customer_id": Uuid::new_v4(), "shipment_id": Uuid::new_v4() });
+    let envelope = Uuid::new_v4();
+
+    for id in [envelope, envelope, Uuid::new_v4()] {
+        let fired = deliver(
+            &repo, &exec, &store, tenant,
+            logisticos_events::topics::DELIVERY_COMPLETED, data.clone(), Some(id),
+        )
+        .await;
+        assert_eq!(fired, 1);
+    }
+
+    let seen = exec.occasions.lock().unwrap();
+    assert!(seen[0].is_some());
+    assert_eq!(seen[0], seen[1], "redelivery");
+    assert_ne!(seen[0], seen[2], "another event");
 }

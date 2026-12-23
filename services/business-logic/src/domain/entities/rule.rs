@@ -149,6 +149,10 @@ pub struct RuleContext {
     /// Pre-resolved segment IDs for the customer — populated asynchronously before
     /// `conditions_met()` is called so the synchronous `evaluate()` can check membership.
     pub customer_segment_ids: Vec<Uuid>,
+    /// What made this context: one event, or one spell of inactivity. It is the
+    /// same however often that is processed, so a campaign is sent once for it.
+    #[serde(default)]
+    pub occurrence: Option<Uuid>,
 }
 
 impl RuleCondition {

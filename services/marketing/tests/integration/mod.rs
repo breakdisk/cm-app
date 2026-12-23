@@ -39,13 +39,23 @@ use logisticos_types::TenantId;
 #[derive(Default)]
 struct MockCampaignRepo {
     store: Mutex<HashMap<Uuid, Campaign>>,
+    trigger_keys: Mutex<std::collections::HashSet<(Uuid, Uuid)>>,
+    /// Returned by the next read instead of what is stored: a request that
+    /// read the campaign before another one changed it.
+    stale_read: Mutex<Option<Campaign>>,
 }
 
 #[async_trait]
 impl CampaignRepository for MockCampaignRepo {
     async fn find_by_id(&self, id: &CampaignId) -> anyhow::Result<Option<Campaign>> {
-        let store = self.store.lock().await;
-        Ok(store.get(&id.inner()).cloned())
+        if let Some(stale) = self.stale_read.lock().await.take() {
+            return Ok(Some(stale));
+        }
+        let found = self.store.lock().await.get(&id.inner()).cloned();
+        // Lets two requests both read before either writes, as they can
+        // against a real database.
+        tokio::task::yield_now().await;
+        Ok(found)
     }
 
     async fn list(&self, tenant_id: &TenantId, limit: i64, offset: i64) -> anyhow::Result<Vec<Campaign>> {
@@ -74,6 +84,26 @@ impl CampaignRepository for MockCampaignRepo {
     async fn save(&self, campaign: &Campaign) -> anyhow::Result<()> {
         let mut store = self.store.lock().await;
         store.insert(campaign.id.inner(), campaign.clone());
+        Ok(())
+    }
+
+    async fn save_if_status(&self, campaign: &Campaign, expected: &CampaignStatus) -> anyhow::Result<bool> {
+        let mut store = self.store.lock().await;
+        match store.get_mut(&campaign.id.inner()) {
+            Some(stored) if &stored.status == expected => {
+                *stored = campaign.clone();
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    async fn claim_trigger(&self, campaign: &Campaign, key: Uuid) -> anyhow::Result<bool> {
+        Ok(self.trigger_keys.lock().await.insert((campaign.id.inner(), key)))
+    }
+
+    async fn release_trigger(&self, campaign: &Campaign, key: Uuid) -> anyhow::Result<()> {
+        self.trigger_keys.lock().await.remove(&(campaign.id.inner(), key));
         Ok(())
     }
 
@@ -106,6 +136,9 @@ impl CampaignRepository for MockCampaignRepo {
 struct MockPublisher {
     published: Mutex<Vec<(String, String)>>, // (topic, key)
     payloads:  Mutex<Vec<Value>>,
+    /// Fail the next publish after recording it, like a broker that took the
+    /// message but never acknowledged it.
+    fail_next: std::sync::atomic::AtomicBool,
 }
 
 #[async_trait]
@@ -113,6 +146,9 @@ impl EventPublisher for MockPublisher {
     async fn publish(&self, topic: &str, key: &str, payload: &[u8]) -> anyhow::Result<()> {
         self.published.lock().await.push((topic.to_string(), key.to_string()));
         self.payloads.lock().await.push(serde_json::from_slice(payload)?);
+        if self.fail_next.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            anyhow::bail!("broker timed out");
+        }
         Ok(())
     }
 }
@@ -678,7 +714,7 @@ mod campaign_events_carry_an_id {
         assert_ne!(id_of(&events[0]), id_of(&events[1]));
     }
 
-    /// A rule firing again sends the campaign again, on purpose.
+    /// Without an idempotency key, every call is a send of its own.
     #[tokio::test]
     async fn triggering_a_campaign_again_publishes_a_new_id() {
         let app = TestApp::new();
@@ -710,5 +746,139 @@ mod campaign_events_carry_an_id {
         expected.extend(["triggered_by_rule_id", "triggered_by_rule_name"]);
         expected.sort_unstable();
         assert_eq!(keys(&events[0]), expected, "only the id is added");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// A campaign is not sent twice by accident
+// ---------------------------------------------------------------------------
+
+mod a_campaign_is_sent_once {
+    use super::*;
+    use logisticos_marketing::application::services::{CreateCampaignCommand, ScheduleCampaignCommand};
+
+    async fn draft() -> (CampaignService, Arc<MockPublisher>, Uuid) {
+        let publisher = Arc::new(MockPublisher::default());
+        let svc = CampaignService::new(Arc::new(MockCampaignRepo::default()), publisher.clone());
+        let cmd: CreateCampaignCommand =
+            serde_json::from_value(activatable_payload("Once")).expect("command");
+        let campaign = svc.create(&TenantId::new(), Uuid::new_v4(), cmd).await.expect("create");
+        (svc, publisher, campaign.id.inner())
+    }
+
+    /// A double click, or the scheduled poller meeting a manual activation.
+    #[tokio::test]
+    async fn two_activations_at_once_send_it_once() {
+        let (svc, publisher, id) = draft().await;
+
+        let (a, b) = tokio::join!(svc.activate(id, None), svc.activate(id, None));
+
+        assert_eq!(a.is_ok() as u8 + b.is_ok() as u8, 1, "exactly one activation wins");
+        assert_eq!(publisher.payloads.lock().await.len(), 1);
+    }
+
+    /// Back in `scheduled`, the poller would send it a second time.
+    #[tokio::test]
+    async fn scheduling_that_read_the_draft_first_cannot_reopen_a_sent_campaign() {
+        let repo = Arc::new(MockCampaignRepo::default());
+        let svc = CampaignService::new(repo.clone(), Arc::new(MockPublisher::default()));
+        let cmd: CreateCampaignCommand =
+            serde_json::from_value(activatable_payload("Once")).expect("command");
+        let draft = svc.create(&TenantId::new(), Uuid::new_v4(), cmd).await.expect("create");
+        let id = draft.id.inner();
+        svc.activate(id, None).await.expect("activate");
+
+        *repo.stale_read.lock().await = Some(draft);
+        let later = ScheduleCampaignCommand { scheduled_at: Utc::now() + Duration::hours(1) };
+        let scheduled = svc.schedule(id, later).await;
+
+        assert!(scheduled.is_err());
+        assert_eq!(svc.get(id).await.expect("get").status, CampaignStatus::Sending);
+    }
+
+    struct Automation {
+        app:       TestApp,
+        campaigns: Vec<(String, Value)>, // (id, tenant_id)
+        customer:  Uuid,
+    }
+
+    impl Automation {
+        async fn with_campaigns(n: usize) -> Self {
+            let app = TestApp::new();
+            let mut campaigns = Vec::new();
+            for _ in 0..n {
+                let c = body_json(
+                    app.request(app.post_json("/v1/campaigns", activatable_payload("Auto"))).await,
+                )
+                .await;
+                campaigns.push((c["id"].as_str().unwrap().to_string(), c["tenant_id"].clone()));
+            }
+            Self { app, campaigns, customer: Uuid::new_v4() }
+        }
+
+        async fn trigger(&self, campaign: usize, key: Uuid) -> axum::response::Response {
+            let (id, tenant_id) = &self.campaigns[campaign];
+            let body = json!({
+                "customer_id": self.customer,
+                "tenant_id":   tenant_id,
+                "rule_id":     Uuid::new_v4(),
+                "rule_name":   "thank you",
+                "shipment_id": null,
+                "idempotency_key": key,
+            });
+            let req = Request::builder()
+                .method("POST")
+                .uri(format!("/v1/internal/campaigns/{id}/trigger-for-recipient"))
+                .header("Content-Type", "application/json")
+                .header(logisticos_auth::internal::HEADER, INTERNAL_SECRET)
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            self.app.request(req).await
+        }
+
+        async fn sent(&self) -> usize {
+            self.app.publisher.payloads.lock().await.len()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_repeated_trigger_key_sends_once_and_is_not_an_error() {
+        let automation = Automation::with_campaigns(1).await;
+        let key = Uuid::new_v4();
+
+        assert_eq!(automation.trigger(0, key).await.status(), StatusCode::ACCEPTED);
+        let repeat = automation.trigger(0, key).await;
+
+        assert_eq!(repeat.status(), StatusCode::ACCEPTED, "the caller must not retry it");
+        assert_eq!(body_json(repeat).await["status"], "duplicate");
+        assert_eq!(automation.sent().await, 1);
+    }
+
+    #[tokio::test]
+    async fn another_key_or_another_campaign_sends() {
+        let automation = Automation::with_campaigns(2).await;
+        let key = Uuid::new_v4();
+
+        automation.trigger(0, key).await;
+        automation.trigger(0, Uuid::new_v4()).await;
+        automation.trigger(1, key).await;
+
+        assert_eq!(automation.sent().await, 3);
+    }
+
+    /// A publish that failed must not use up the key, and the retry has to
+    /// look like the same event in case the first one did arrive.
+    #[tokio::test]
+    async fn a_failed_publish_is_retried_as_the_same_event() {
+        let automation = Automation::with_campaigns(1).await;
+        let key = Uuid::new_v4();
+        automation.app.publisher.fail_next.store(true, std::sync::atomic::Ordering::SeqCst);
+
+        assert_eq!(automation.trigger(0, key).await.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(automation.trigger(0, key).await.status(), StatusCode::ACCEPTED);
+
+        let events = automation.app.publisher.payloads.lock().await;
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0]["id"], events[1]["id"]);
     }
 }

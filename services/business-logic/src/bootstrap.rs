@@ -25,6 +25,9 @@ use crate::{
 // HTTP client-backed ActionExecutor
 // ---------------------------------------------------------------------------
 
+#[cfg(test)]
+mod campaign_keys_tests;
+
 struct HttpActionExecutor {
     http:           reqwest::Client,
     engagement_url: String,
@@ -146,6 +149,9 @@ impl ActionExecutor for HttpActionExecutor {
                 "rule_id":                 rule_id,
                 "rule_name":               rule_name,
                 "shipment_id":             ctx.shipment_id,
+                // Marketing sends once per key: this rule, for this event or
+                // spell of inactivity, however often it is processed.
+                "idempotency_key":         ctx.occurrence.map(|o| Uuid::new_v5(&rule_id, o.as_bytes())),
             }))
             .send()
             .await?;
@@ -393,6 +399,7 @@ async fn run_consumer(
                                     tenant_id,
                                     &topic,
                                     event_id(&json),
+                                    record_occurrence(event_id(&json), &topic, msg.partition(), msg.offset()),
                                     data,
                                 ).await;
                                 for f in &fired {
@@ -451,6 +458,14 @@ pub fn decode_event(headers_tenant: Option<Uuid>, payload: &Value) -> Option<(Uu
 pub fn event_id(payload: &Value) -> Option<Uuid> {
     payload.get("data").filter(|d| d.is_object())?;
     payload.get("id").and_then(Value::as_str).and_then(|s| s.parse().ok())
+}
+
+/// Identifies an event however often it arrives: by its envelope id, or for a
+/// payload without one by where it sits in Kafka, which a redelivery repeats.
+pub fn record_occurrence(envelope_id: Option<Uuid>, topic: &str, partition: i32, offset: i64) -> Uuid {
+    envelope_id.unwrap_or_else(|| {
+        Uuid::new_v5(&Uuid::NAMESPACE_OID, format!("{topic}/{partition}/{offset}").as_bytes())
+    })
 }
 
 fn extract_tenant_id(msg: &rdkafka::message::BorrowedMessage<'_>) -> Option<Uuid> {
@@ -554,27 +569,13 @@ async fn check_inactive_customers(
         tracing::info!(count = customers.len(), days, %tenant_id, "CustomerInactive: evaluating customers");
 
         for customer in customers {
-            // Use external_customer_id — this matches the customer_id used in
-            // order-intake/dispatch Kafka events and the CDP segment membership API.
-            let Some(customer_id): Option<Uuid> =
-                customer["external_customer_id"].as_str().and_then(|s| s.parse().ok())
-            else { continue };
-
-            let event_payload = serde_json::json!({
-                "customer_id":   customer_id,
-                "tenant_id":     tenant_id,
-                "days_inactive": days,
-            });
-            let mut ctx = crate::application::services::build_context(
-                *tenant_id,
-                "logisticos.crm.customer.inactive",
-                &event_payload,
-            );
+            let Some(mut ctx) = inactive_context(*tenant_id, *days, &customer) else { continue };
+            let customer_id = ctx.customer_id;
             crate::application::services::enrich_segments(&mut ctx, rules, seg_checker).await;
 
             for rule in rules {
                 if rule.conditions_met(&ctx) {
-                    tracing::info!(rule_id = %rule.id, %customer_id, "CustomerInactive rule fired");
+                    tracing::info!(rule_id = %rule.id, customer_id = ?customer_id, "CustomerInactive rule fired");
                     if let Err(e) = crate::application::services::execute_actions(rule, &ctx, executor).await {
                         tracing::warn!(rule_id = %rule.id, err = %e, "CustomerInactive rule action failed");
                     }
@@ -584,6 +585,32 @@ async fn check_inactive_customers(
     }
 
     Ok(())
+}
+
+/// The context for one inactive customer, or `None` without an id to act on.
+/// The check finds the same customer every hour, so the occasion is the spell of
+/// inactivity, named by the last shipment before it.
+fn inactive_context(
+    tenant_id: Uuid,
+    days:      u32,
+    customer:  &Value,
+) -> Option<crate::domain::entities::rule::RuleContext> {
+    // Use external_customer_id — this matches the customer_id used in
+    // order-intake/dispatch Kafka events and the CDP segment membership API.
+    let customer_id: Uuid = customer["external_customer_id"].as_str()?.parse().ok()?;
+    let event_payload = serde_json::json!({
+        "customer_id":   customer_id,
+        "tenant_id":     tenant_id,
+        "days_inactive": days,
+    });
+    let mut ctx = crate::application::services::build_context(
+        tenant_id,
+        "logisticos.crm.customer.inactive",
+        &event_payload,
+    );
+    let last_shipment = customer["last_shipment_at"].as_str().unwrap_or_default();
+    ctx.occurrence = Some(Uuid::new_v5(&customer_id, format!("inactive/{last_shipment}").as_bytes()));
+    Some(ctx)
 }
 
 // ---------------------------------------------------------------------------

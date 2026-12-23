@@ -236,6 +236,48 @@ impl CampaignRepository for PgCampaignRepository {
         .await?;
         Ok(())
     }
+
+    async fn save_if_status(&self, c: &Campaign, expected: &CampaignStatus) -> anyhow::Result<bool> {
+        let status_str   = serde_json::to_value(&c.status)?.as_str().unwrap_or("draft").to_owned();
+        let expected_str = serde_json::to_value(expected)?.as_str().unwrap_or("draft").to_owned();
+        let done = sqlx::query(
+            r#"
+            UPDATE marketing.campaigns
+               SET status = $4, scheduled_at = $5, sent_at = $6, updated_at = $7
+             WHERE id = $1 AND tenant_id = $2 AND status = $3
+            "#
+        )
+        .bind(c.id.inner()).bind(c.tenant_id.inner()).bind(expected_str)
+        .bind(status_str).bind(c.scheduled_at).bind(c.sent_at).bind(c.updated_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(done.rows_affected() == 1)
+    }
+
+    async fn claim_trigger(&self, c: &Campaign, key: Uuid) -> anyhow::Result<bool> {
+        let done = sqlx::query(
+            r#"
+            INSERT INTO marketing.campaign_trigger_keys (tenant_id, campaign_id, idempotency_key)
+            VALUES ($1, $2, $3)
+            ON CONFLICT (campaign_id, idempotency_key) DO NOTHING
+            "#
+        )
+        .bind(c.tenant_id.inner()).bind(c.id.inner()).bind(key)
+        .execute(&self.pool)
+        .await?;
+        Ok(done.rows_affected() == 1)
+    }
+
+    async fn release_trigger(&self, c: &Campaign, key: Uuid) -> anyhow::Result<()> {
+        sqlx::query(
+            "DELETE FROM marketing.campaign_trigger_keys
+              WHERE tenant_id = $1 AND campaign_id = $2 AND idempotency_key = $3",
+        )
+        .bind(c.tenant_id.inner()).bind(c.id.inner()).bind(key)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
 }
 
 // ---------------------------------------------------------------------------
