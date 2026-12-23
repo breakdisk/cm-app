@@ -5,7 +5,7 @@ use serde_json;
 use crate::domain::{
     entities::{ProofOfDelivery, PodStatus, PodPhoto},
     events::OutboxEvent,
-    repositories::PodRepository,
+    repositories::{PodRepository, ProofConflict},
 };
 use super::outbox;
 
@@ -133,11 +133,9 @@ impl PodRepository for PgPodRepository {
     }
 
     async fn save(&self, pod: &ProofOfDelivery) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            upsert(&self.pool, pod).await? == 1,
-            "proof {} is no longer a draft",
-            pod.id
-        );
+        if upsert(&self.pool, pod).await? == 0 {
+            return Err(ProofConflict(pod.id).into());
+        }
         Ok(())
     }
 
@@ -158,8 +156,7 @@ async fn upsert<'e>(
 ) -> anyhow::Result<u64> {
     let status = status_str(pod.status);
     let photos = serde_json::to_value(&pod.photos)?;
-    let sql = format!(
-        r#"INSERT INTO pod.proofs AS p
+    let sql = r#"INSERT INTO pod.proofs AS p
                (id, tenant_id, shipment_id, task_id, driver_id, status,
                 signature_data, recipient_name, photos,
                 capture_lat, capture_lng, geofence_verified,
@@ -177,9 +174,9 @@ async fn upsert<'e>(
                otp_verified           = EXCLUDED.otp_verified,
                otp_id                 = EXCLUDED.otp_id,
                cod_collected_cents    = EXCLUDED.cod_collected_cents,
-               pin_exception          = EXCLUDED.pin_exception{only_if}"#
-    );
-    let done = sqlx::query(&sql)
+               pin_exception          = EXCLUDED.pin_exception
+           WHERE p.status = 'draft'"#;
+    let done = sqlx::query(sql)
     .bind(pod.id)
     .bind(pod.tenant_id)
     .bind(pod.shipment_id)
@@ -203,6 +200,6 @@ async fn upsert<'e>(
     .bind(pod.created_at)
     .bind(&pod.pin_exception)
     .execute(executor)
-    .await?;
+    .await.map_err(|e| super::save_failure(e, pod.id))?;
     Ok(done.rows_affected())
 }

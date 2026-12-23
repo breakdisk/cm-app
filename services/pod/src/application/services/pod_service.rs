@@ -14,7 +14,7 @@ use crate::{
         entities::{ProofOfDelivery, PodPhoto, OtpCode, ProofOfPickup},
         events::{OutboxEvent, PodCaptured, PickupCaptured},
         repositories::{
-            PodRepository, OtpRepository, PickupRepository, TelemetryRepository, TelemetryEntry,
+            ProofConflict, PodRepository, OtpRepository, PickupRepository, TelemetryRepository, TelemetryEntry,
             ShipmentBillingContext, ShipmentBillingContextSource,
         },
         value_objects::{
@@ -88,6 +88,8 @@ impl PodService {
         // by the old driver and the ownership check on submit would 403.
         // Instead we error out and let an operator delete the stale draft —
         // surfacing the inconsistency rather than silently overwriting it.
+        check_text("recipient_name", &cmd.recipient_name, MAX_NAME_CHARS)?;
+
         // The booking decides whose shipment this is, never who wrote a row first.
         self.verified_booking(tenant_id.inner(), cmd.shipment_id).await?;
 
@@ -147,14 +149,13 @@ impl PodService {
             cmd.requires_signature,
         );
 
-        self.pod_repo.save(&pod).await.map_err(AppError::Internal)?;
+        self.pod_repo.save(&pod).await.map_err(save_error)?;
         Ok(pod)
     }
 
     /// Step 2a: Attach recipient signature to the POD.
-    pub async fn attach_signature(&self, tenant_id: &TenantId, cmd: AttachSignatureCommand) -> AppResult<()> {
-        let mut pod = self.load_pod(tenant_id.inner(), cmd.pod_id).await?;
-        self.assert_draft(&pod)?;
+    pub async fn attach_signature(&self, driver_id: &DriverId, tenant_id: &TenantId, cmd: AttachSignatureCommand) -> AppResult<()> {
+        let mut pod = self.load_own_draft(driver_id, tenant_id, cmd.pod_id).await?;
 
         // Basic size check — signature data shouldn't exceed 500KB (compressed SVG/PNG)
         if cmd.signature_data.len() > 500 * 1024 {
@@ -162,7 +163,7 @@ impl PodService {
         }
 
         pod.attach_signature(cmd.signature_data);
-        self.pod_repo.save(&pod).await.map_err(AppError::Internal)
+        self.pod_repo.save(&pod).await.map_err(save_error)
     }
 
     /// Step 2b: Generate a pre-signed S3 upload URL for a delivery photo.
@@ -170,6 +171,7 @@ impl PodService {
     pub async fn get_upload_url(
         &self,
         pod_id: Uuid,
+        driver_id: &DriverId,
         tenant_id: &TenantId,
         content_type: &str,
     ) -> AppResult<UploadUrlResponse> {
@@ -179,8 +181,7 @@ impl PodService {
             )));
         }
 
-        let pod = self.load_pod(tenant_id.inner(), pod_id).await?;
-        self.assert_draft(&pod)?;
+        let pod = self.load_own_draft(driver_id, tenant_id, pod_id).await?;
 
         if pod.photos.len() >= MAX_PHOTOS_PER_POD {
             return Err(AppError::BusinessRule(format!(
@@ -234,9 +235,8 @@ impl PodService {
     }
 
     /// Step 2c: Register a completed photo upload (called after driver finishes S3 PUT).
-    pub async fn attach_photo(&self, tenant_id: &TenantId, cmd: AttachPhotoCommand) -> AppResult<()> {
-        let mut pod = self.load_pod(tenant_id.inner(), cmd.pod_id).await?;
-        self.assert_draft(&pod)?;
+    pub async fn attach_photo(&self, driver_id: &DriverId, tenant_id: &TenantId, cmd: AttachPhotoCommand) -> AppResult<()> {
+        let mut pod = self.load_own_draft(driver_id, tenant_id, cmd.pod_id).await?;
 
         if cmd.size_bytes > MAX_PHOTO_SIZE_BYTES {
             return Err(AppError::Validation(format!(
@@ -256,7 +256,7 @@ impl PodService {
             uploaded_at: chrono::Utc::now(),
         });
 
-        self.pod_repo.save(&pod).await.map_err(AppError::Internal)
+        self.pod_repo.save(&pod).await.map_err(save_error)
     }
 
     /// Step 3: Submit the completed POD. Validates all required evidence is present,
@@ -267,13 +267,11 @@ impl PodService {
         tenant_id: &TenantId,
         cmd: SubmitPodCommand,
     ) -> AppResult<Uuid> {
-        let mut pod = self.load_pod(tenant_id.inner(), cmd.pod_id).await?;
-        self.assert_draft(&pod)?;
-
-        // Validate driver owns this POD
-        if pod.driver_id != driver_id.inner() {
-            return Err(AppError::Forbidden { resource: "POD".into() });
-        }
+        let mut pod = self.load_own_draft(driver_id, tenant_id, cmd.pod_id).await?;
+        check_text("recipient_name", &pod.recipient_name, MAX_NAME_CHARS)?;
+        check_text("customer_email", cmd.customer_email.as_deref().unwrap_or(""), MAX_EMAIL_CHARS)?;
+        check_text("customer_phone", &cmd.customer_phone, MAX_PHONE_CHARS)?;
+        check_text("tenant_code", &cmd.tenant_code, MAX_TENANT_CODE_CHARS)?;
 
         // Delivery PIN. Required unless DELIVERY_PIN__REQUIRED=false, and a PIN
         // that is supplied is always checked. Every POD is a delivery, so there
@@ -373,8 +371,8 @@ impl PodService {
             // to send WhatsApp receipts without a cross-service customer lookup.
             customer_phone:         cmd.customer_phone.clone(),
         })
-        .map_err(|e| AppError::Internal(e.into()))?;
-        if !self.pod_repo.save_submitted(&pod, &event).await.map_err(AppError::Internal)? {
+        .map_err(AppError::Internal)?;
+        if !self.pod_repo.save_submitted(&pod, &event).await.map_err(save_error)? {
             return Err(AppError::BusinessRule("POD has already been submitted".into()));
         }
 
@@ -515,7 +513,7 @@ impl PodService {
             cmd.device_timestamp,
         );
 
-        self.pickup_repo.save(&pop).await.map_err(AppError::Internal)?;
+        self.pickup_repo.save(&pop).await.map_err(save_error)?;
         Ok(pop)
     }
 
@@ -614,6 +612,8 @@ impl PodService {
         if let Some(cents) = cmd.cash_collected_cents {
             check_cash_collected(&pop.service_code, cents)?;
         }
+        check_text("scanned_barcode", &cmd.scanned_barcode, MAX_REFERENCE_CHARS)?;
+        check_text("photo_s3_key", cmd.photo_s3_key.as_deref().unwrap_or(""), MAX_REFERENCE_CHARS)?;
         pop.cash_collected_cents = cmd.cash_collected_cents;
 
         pop.record_scan(cmd.scanned_barcode.clone());
@@ -672,8 +672,8 @@ impl PodService {
             device_timestamp:     pop.device_timestamp.map(|t| t.to_rfc3339()),
             tenant_code,
         })
-        .map_err(|e| AppError::Internal(e.into()))?;
-        if !self.pickup_repo.save_submitted(&pop, &event).await.map_err(AppError::Internal)? {
+        .map_err(AppError::Internal)?;
+        if !self.pickup_repo.save_submitted(&pop, &event).await.map_err(save_error)? {
             return Err(AppError::BusinessRule("POP has already been submitted".into()));
         }
 
@@ -729,6 +729,7 @@ impl PodService {
     pub async fn get_pop_upload_url(
         &self,
         pop_id: Uuid,
+        driver_id: &DriverId,
         tenant_id: &TenantId,
         content_type: &str,
     ) -> AppResult<UploadUrlResponse> {
@@ -741,6 +742,9 @@ impl PodService {
         let pop = self.pickup_repo.find_by_id(tenant_id.inner(), pop_id).await.map_err(AppError::Internal)?
             .ok_or_else(|| AppError::NotFound { resource: "POP", id: pop_id.to_string() })?;
 
+        if pop.driver_id != driver_id.inner() {
+            return Err(AppError::Forbidden { resource: "POP".into() });
+        }
         if pop.status == crate::domain::entities::PopStatus::Submitted {
             return Err(AppError::BusinessRule("POP has already been submitted — cannot attach photo".into()));
         }
@@ -1075,6 +1079,16 @@ impl PodService {
             .ok_or_else(|| AppError::NotFound { resource: "POD", id: pod_id.to_string() })
     }
 
+    /// A draft that may still be changed, by the one driver it belongs to.
+    async fn load_own_draft(&self, driver_id: &DriverId, tenant_id: &TenantId, pod_id: Uuid) -> AppResult<ProofOfDelivery> {
+        let pod = self.load_pod(tenant_id.inner(), pod_id).await?;
+        if pod.driver_id != driver_id.inner() {
+            return Err(AppError::Forbidden { resource: "POD".into() });
+        }
+        self.assert_draft(&pod)?;
+        Ok(pod)
+    }
+
     fn assert_draft(&self, pod: &ProofOfDelivery) -> AppResult<()> {
         use crate::domain::entities::PodStatus;
         if pod.status != PodStatus::Draft {
@@ -1131,6 +1145,28 @@ pub fn survey_key(tenant_id: Uuid, shipment_id: Uuid, content_type: &str) -> Str
 
 pub fn is_survey_key(key: &str) -> bool {
     key.starts_with("survey/") && !key.contains("..") && key.len() <= 200
+}
+
+/// Longest text taken from the app into a proof or its event: an event too big
+/// for the broker could never be sent.
+const MAX_NAME_CHARS: usize = 200;
+const MAX_EMAIL_CHARS: usize = 320;
+const MAX_PHONE_CHARS: usize = 64;
+const MAX_TENANT_CODE_CHARS: usize = 16;
+const MAX_REFERENCE_CHARS: usize = 512;
+
+fn check_text(field: &str, value: &str, max: usize) -> AppResult<()> {
+    if value.chars().count() > max {
+        return Err(AppError::Validation(format!("{field} is longer than {max} characters")));
+    }
+    Ok(())
+}
+
+fn save_error(e: anyhow::Error) -> AppError {
+    match e.downcast_ref::<ProofConflict>() {
+        Some(conflict) => AppError::Conflict(conflict.to_string()),
+        None => AppError::Internal(e),
+    }
 }
 
 /// PHP 100,000: far above any balikbayan fee, low enough to catch a typing slip.

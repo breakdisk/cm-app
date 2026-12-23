@@ -100,7 +100,11 @@ pub async fn attach_signature(
         .to_string();
 
     state.pod_service
-        .attach_signature(&TenantId::from_uuid(claims.tenant_id), AttachSignatureCommand { pod_id, signature_data })
+        .attach_signature(
+            &DriverId::from_uuid(claims.user_id),
+            &TenantId::from_uuid(claims.tenant_id),
+            AttachSignatureCommand { pod_id, signature_data },
+        )
         .await?;
     Ok(axum::http::StatusCode::NO_CONTENT)
 }
@@ -114,7 +118,9 @@ pub async fn get_upload_url(
     let content_type = body["content_type"].as_str()
         .ok_or_else(|| AppError::Validation("content_type required".into()))?;
     let tenant_id = TenantId::from_uuid(claims.tenant_id);
-    let result = state.pod_service.get_upload_url(pod_id, &tenant_id, content_type).await?;
+    let result = state.pod_service
+        .get_upload_url(pod_id, &DriverId::from_uuid(claims.user_id), &tenant_id, content_type)
+        .await?;
     Ok(Json(serde_json::json!({ "data": result })))
 }
 
@@ -158,7 +164,9 @@ pub async fn attach_photo(
     Json(cmd): Json<AttachPhotoCommand>,
 ) -> Result<axum::http::StatusCode, AppError> {
     let cmd = AttachPhotoCommand { pod_id, ..cmd };
-    state.pod_service.attach_photo(&TenantId::from_uuid(claims.tenant_id), cmd).await?;
+    state.pod_service
+        .attach_photo(&DriverId::from_uuid(claims.user_id), &TenantId::from_uuid(claims.tenant_id), cmd)
+        .await?;
     Ok(axum::http::StatusCode::NO_CONTENT)
 }
 
@@ -404,7 +412,9 @@ pub async fn get_pop_upload_url(
     let content_type = body["content_type"].as_str()
         .ok_or_else(|| AppError::Validation("content_type required".into()))?;
     let tenant_id = TenantId::from_uuid(claims.tenant_id);
-    let result = state.pod_service.get_pop_upload_url(pop_id, &tenant_id, content_type).await?;
+    let result = state.pod_service
+        .get_pop_upload_url(pop_id, &DriverId::from_uuid(claims.user_id), &tenant_id, content_type)
+        .await?;
     Ok(Json(serde_json::json!({ "data": result })))
 }
 

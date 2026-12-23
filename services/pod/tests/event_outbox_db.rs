@@ -497,3 +497,25 @@ async fn a_draft_saved_late_cannot_change_a_submitted_proof() {
     PgPickupRepository::new(pool.clone()).save(&pop).await.expect_err("a stale draft");
     assert_eq!(status_of(&pool, &pop).await, PopStatus::Submitted);
 }
+
+/// Two drivers' drafts raced for one shipment: the second to submit is told so.
+#[tokio::test]
+async fn a_second_proof_for_a_submitted_shipment_is_a_conflict_not_a_500() {
+    let Some(pool) = pool().await else { return };
+    let _turn = TABLE.lock().await;
+    let (tenant, shipment) = (Uuid::new_v4(), Uuid::new_v4());
+    let first = saved_pickup(&pool, tenant, shipment).await;
+    let second = saved_pickup(&pool, tenant, shipment).await;
+    submit_pickup(&pool, &first).await.expect("first");
+
+    let cmd: SubmitPickupCommand =
+        serde_json::from_value(serde_json::json!({ "pop_id": second.id, "scanned_barcode": "CM-1" }))
+            .expect("command");
+    let outcome = service(&pool)
+        .submit_pickup(&DriverId::from_uuid(second.driver_id), &TenantId::from_uuid(tenant), cmd, "PH1".into())
+        .await;
+
+    assert!(matches!(outcome, Err(AppError::Conflict(_))), "{outcome:?}");
+    assert_eq!(status_of(&pool, &second).await, PopStatus::Draft);
+    assert_eq!(queued(&pool, tenant).await, 1);
+}

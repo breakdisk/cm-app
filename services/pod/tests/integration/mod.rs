@@ -92,7 +92,6 @@ impl OtpRepository for InMemoryOtpRepo {
     }
 }
 
-/// Nothing in this suite drives the POP routes; these only satisfy `PodService::new`.
 #[derive(Default, Clone)]
 struct InMemoryPickupRepo {
     store: Arc<Mutex<HashMap<Uuid, ProofOfPickup>>>,
@@ -225,11 +224,13 @@ impl TestHarness {
         self
     }
 
-    fn build_app(&self) -> Router {
+    fn build_app(&self) -> Router { self.build_app_with(InMemoryPickupRepo::default()) }
+
+    fn build_app_with(&self, pickups: InMemoryPickupRepo) -> Router {
         let svc = Arc::new(PodService::new(
             Arc::new(self.pod_repo.clone()),
             Arc::new(self.otp_repo.clone()),
-            Arc::new(InMemoryPickupRepo::default()),
+            Arc::new(pickups),
             Arc::new(InMemoryTelemetry::default()),
             Arc::new(self.storage.clone()),
             Arc::new(self.storage.clone()),
@@ -772,4 +773,41 @@ async fn another_driver_cannot_add_evidence_to_a_proof() {
 
     let stored = h.pod_repo.find_by_id(h.tenant_id, pod.id).await.unwrap().unwrap();
     assert!(stored.signature_data.is_none() && stored.photos.is_empty());
+}
+
+#[tokio::test]
+async fn another_driver_cannot_presign_a_pickup_photo() {
+    let h = TestHarness::new();
+    let pickups = InMemoryPickupRepo::default();
+    let pop = ProofOfPickup::new(
+        h.tenant_id, Uuid::new_v4(), Uuid::new_v4(), h.driver_id,
+        14.5995, 120.9842, true, false, None, "standard".into(), None, None,
+    );
+    pickups.save(&pop).await.unwrap();
+
+    for (user, expected) in [(Uuid::new_v4(), StatusCode::FORBIDDEN), (h.driver_id, StatusCode::OK)] {
+        let req = Request::builder().method(Method::POST)
+            .uri(format!("/v1/pops/{}/upload-url", pop.id))
+            .header(header::AUTHORIZATION, format!("Bearer {}", h.make_jwt_as(user, &["driver"])))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(TestHarness::jbody(&serde_json::json!({ "content_type": "image/jpeg" }))).unwrap();
+        let resp = h.build_app_with(pickups.clone()).oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), expected);
+    }
+}
+
+#[tokio::test]
+async fn an_overlong_recipient_name_is_refused_when_the_pod_is_opened() {
+    let h = TestHarness::new();
+    let body = serde_json::json!({
+        "shipment_id": Uuid::new_v4(), "task_id": Uuid::new_v4(), "recipient_name": "x".repeat(201),
+        "capture_lat": 14.5995, "capture_lng": 120.9842,
+        "delivery_lat": 14.5995, "delivery_lng": 120.9842,
+    });
+    let req = Request::builder().method(Method::POST).uri("/v1/pods")
+        .header(header::AUTHORIZATION, h.bearer())
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(TestHarness::jbody(&body)).unwrap();
+    let (status, _) = h.call(req).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
 }

@@ -4,7 +4,7 @@ use uuid::Uuid;
 use crate::domain::{
     entities::{ProofOfPickup, PopStatus},
     events::OutboxEvent,
-    repositories::PickupRepository,
+    repositories::{PickupRepository, ProofConflict},
 };
 use super::outbox;
 
@@ -139,13 +139,15 @@ impl PickupRepository for PgPickupRepository {
     }
 
     async fn save(&self, pop: &ProofOfPickup) -> anyhow::Result<()> {
-        upsert(&self.pool, pop, "").await?;
+        if upsert(&self.pool, pop).await? == 0 {
+            return Err(ProofConflict(pop.id).into());
+        }
         Ok(())
     }
 
     async fn save_submitted(&self, pop: &ProofOfPickup, event: &OutboxEvent) -> anyhow::Result<bool> {
         let mut tx = self.pool.begin().await?;
-        if upsert(&mut *tx, pop, " WHERE p.status = 'draft'").await? == 0 {
+        if upsert(&mut *tx, pop).await? == 0 {
             return Ok(false);
         }
         outbox::insert(&mut tx, event).await?;
@@ -157,11 +159,9 @@ impl PickupRepository for PgPickupRepository {
 async fn upsert<'e>(
     executor: impl PgExecutor<'e>,
     pop: &ProofOfPickup,
-    only_if: &str,
 ) -> anyhow::Result<u64> {
     let status = if pop.status == PopStatus::Submitted { "submitted" } else { "draft" };
-    let sql = format!(
-        r#"INSERT INTO pod.proofs_of_pickup AS p
+    let sql = r#"INSERT INTO pod.proofs_of_pickup AS p
                (id, tenant_id, shipment_id, task_id, driver_id, status,
                 capture_lat, capture_lng, geofence_verified, out_of_bounds_handover,
                 photo_s3_key, photo_size_bytes,
@@ -192,9 +192,9 @@ async fn upsert<'e>(
                volumetric_weight_kg   = EXCLUDED.volumetric_weight_kg,
                box_quantity           = EXCLUDED.box_quantity,
                dimension_integrity    = EXCLUDED.dimension_integrity,
-               device_timestamp       = EXCLUDED.device_timestamp{only_if}"#
-    );
-    let done = sqlx::query(&sql)
+               device_timestamp       = EXCLUDED.device_timestamp
+           WHERE p.status = 'draft'"#;
+    let done = sqlx::query(sql)
     .bind(pop.id)
     .bind(pop.tenant_id)
     .bind(pop.shipment_id)
@@ -225,6 +225,6 @@ async fn upsert<'e>(
     .bind(pop.created_at)
     .bind(pop.cash_collected_cents)
     .execute(executor)
-    .await?;
+    .await.map_err(|e| super::save_failure(e, pop.id))?;
     Ok(done.rows_affected())
 }

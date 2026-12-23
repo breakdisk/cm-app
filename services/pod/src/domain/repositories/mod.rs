@@ -124,6 +124,19 @@ impl std::fmt::Display for ShipmentNotFound {
 
 impl std::error::Error for ShipmentNotFound {}
 
+/// A save that was refused because it would replace a submitted proof, or add a
+/// second one for its shipment. Carried inside the `anyhow::Error` of the save.
+#[derive(Debug)]
+pub struct ProofConflict(pub Uuid);
+
+impl std::fmt::Display for ProofConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "proof {} cannot be saved: it, or another for its shipment, is already recorded", self.0)
+    }
+}
+
+impl std::error::Error for ProofConflict {}
+
 /// Driven port — resolves a shipment's billing classification from order-intake,
 /// for the caller's tenant. Implemented in `infrastructure/external/order_intake.rs`.
 #[async_trait]
