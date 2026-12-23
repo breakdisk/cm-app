@@ -18,10 +18,11 @@ use axum::{
 };
 use logisticos_auth::middleware::AuthClaims;
 use logisticos_errors::AppError;
+use logisticos_outbound::OutboundClient;
 use serde::Deserialize;
 use uuid::Uuid;
 
-use crate::application::ConnectorService;
+use crate::application::{connector_service::check_shop_addresses, ConnectorService};
 
 // ── AppState ─────────────────────────────────────────────────────────────────
 
@@ -37,7 +38,7 @@ pub struct AppState {
     /// One pooled client for outbound calls to merchant storefronts. Building a
     /// `reqwest::Client` per request throws away the connection pool, which for
     /// a paginated catalog sync means a fresh TLS handshake per page.
-    pub http:       reqwest::Client,
+    pub http:       OutboundClient,
 }
 
 // ── Unauthenticated webhook handlers ─────────────────────────────────────────
@@ -136,6 +137,8 @@ async fn upsert_credentials(
     let platform = Platform::from_str(&body.platform).ok_or_else(|| {
         AppError::Validation(format!("Unknown platform '{}'. Supported: shopify, woocommerce", body.platform))
     })?;
+
+    check_shop_addresses(&body.config)?;
 
     let creds = ConnectorCredentials {
         id:             uuid::Uuid::new_v4(),

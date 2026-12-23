@@ -478,7 +478,7 @@ pub fn app_state(
             carriers,
             Arc::new(NoSla),
             Arc::new(CarrierPublisher::new(kafka.clone())),
-            Arc::new(ExternalCarrierClient::new(None)),
+            Arc::new(ExternalCarrierClient::new(None).expect("client")),
         )),
         marketplace_svc:  Arc::new(
             MarketplaceService::new(market, kafka)

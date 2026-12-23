@@ -1,8 +1,11 @@
 //! Shopify webhook payload types and mapping to LogisticOS commands.
 
 use logisticos_errors::{AppError, AppResult};
+use logisticos_outbound::{read_capped, OutboundClient};
+use reqwest::Method;
 use serde::{Deserialize, Serialize};
 
+use crate::adapters::ERROR_BODY_BYTES;
 use crate::{
     domain::entities::ConnectorCredentials,
     infrastructure::order_intake_client::{AddressPayload, InternalCreateShipmentRequest},
@@ -173,7 +176,7 @@ pub fn map_to_command(
 /// Push the assigned AWB and tracking URL back to the Shopify order as a fulfillment.
 /// Fire-and-forget: errors are logged but never propagate.
 pub async fn push_tracking_back(
-    client: &reqwest::Client,
+    client: &OutboundClient,
     creds: &ConnectorCredentials,
     order_id: u64,
     awb: &str,
@@ -214,7 +217,11 @@ pub async fn push_tracking_back(
     };
 
     let resp = client
-        .post(&url)
+        .request(Method::POST, &url)
+        .map_err(|e| AppError::ExternalService {
+            service: "shopify".into(),
+            message: e.to_string(),
+        })?
         .header("X-Shopify-Access-Token", admin_token)
         .header("Content-Type", "application/json")
         .json(&body)
@@ -227,7 +234,7 @@ pub async fn push_tracking_back(
 
     if !resp.status().is_success() {
         let status = resp.status();
-        let text   = resp.text().await.unwrap_or_default();
+        let text   = read_capped(resp, ERROR_BODY_BYTES).await;
         return Err(AppError::ExternalService {
             service: "shopify".into(),
             message: format!("fulfillment push-back failed: HTTP {status} — {text}"),
