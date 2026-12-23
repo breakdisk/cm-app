@@ -108,7 +108,7 @@ struct DeliveryFailed {
 
 /// Subscribes to `delivery.completed` and `delivery.failed` driver events.
 /// On each message:
-///   1. Looks up the SLA record by shipment_id to resolve the carrier.
+///   1. Looks up the event tenant's SLA record for the shipment to resolve the carrier.
 ///   2. Updates the SLA record (mark_delivered / mark_failed + save_outcome).
 ///   3. Calls carrier.record_delivery(on_time) and saves the updated carrier,
 ///      only for the record's first outcome.
@@ -184,7 +184,7 @@ async fn handle_delivery_completed(
         .map(|dt| dt.with_timezone(&chrono::Utc))
         .unwrap_or_else(|_| chrono::Utc::now());
 
-    let Some(mut sla) = sla_repo.find_by_shipment(payload.shipment_id).await? else {
+    let Some(mut sla) = sla_repo.find_for_tenant(event.tenant_id, payload.shipment_id).await? else {
         tracing::warn!(shipment_id = %payload.shipment_id, "No SLA record for delivered shipment — skipping");
         return Ok(());
     };
@@ -211,7 +211,7 @@ async fn handle_delivery_failed(
     let event: Event<DeliveryFailed> = serde_json::from_str(raw)?;
     let payload = &event.data;
 
-    let Some(mut sla) = sla_repo.find_by_shipment(payload.shipment_id).await? else {
+    let Some(mut sla) = sla_repo.find_for_tenant(event.tenant_id, payload.shipment_id).await? else {
         tracing::warn!(shipment_id = %payload.shipment_id, "No SLA record for failed shipment — skipping");
         return Ok(());
     };
@@ -493,9 +493,12 @@ mod delivery_tests {
     #[async_trait]
     impl SlaRecordRepository for OneSla {
         async fn create(&self, _: &SlaRecord) -> anyhow::Result<()> { Ok(()) }
-        async fn find_by_shipment(&self, id: Uuid) -> anyhow::Result<Option<SlaRecord>> {
+        async fn find_for_tenant(&self, tenant: Uuid, id: Uuid) -> anyhow::Result<Option<SlaRecord>> {
             let r = self.0.lock().unwrap().clone();
-            Ok((r.shipment_id == id).then_some(r))
+            Ok((r.tenant_id == tenant && r.shipment_id == id).then_some(r))
+        }
+        async fn find_by_shipment(&self, _: Uuid) -> anyhow::Result<Option<SlaRecord>> {
+            panic!("events must be looked up within their tenant")
         }
         async fn save_outcome(&self, r: &SlaRecord) -> anyhow::Result<()> {
             *self.0.lock().unwrap() = r.clone();
@@ -507,14 +510,14 @@ mod delivery_tests {
     }
 
     fn setup() -> (OneCarrier, OneSla) {
+        let event: serde_json::Value = serde_json::from_str(COMPLETED).unwrap();
         let carrier = Carrier::new(
-            TenantId::new(),
+            TenantId::from_uuid(event["tenant_id"].as_str().unwrap().parse().unwrap()),
             "Sample Carrier".into(),
             "SMP".into(),
             "ops@example.com".into(),
             SlaCommitment { on_time_target_pct: 95.0, max_delivery_days: 3, penalty_per_breach: 0 },
         );
-        let event: serde_json::Value = serde_json::from_str(COMPLETED).unwrap();
         let shipment_id = event["data"]["shipment_id"].as_str().unwrap().parse().unwrap();
         let sla = SlaRecord::new(
             carrier.tenant_id.inner(),
@@ -567,6 +570,16 @@ mod delivery_tests {
         assert_eq!(r.on_time, Some(true));
         assert_eq!(r.failure_reason, None);
         assert_eq!(counts(&carrier), (1, 0, 1));
+    }
+
+    #[tokio::test]
+    async fn another_tenants_record_for_the_same_shipment_is_not_touched() {
+        let (carrier, sla) = setup();
+        sla.0.lock().unwrap().tenant_id = Uuid::new_v4();
+        handle_delivery_failed(FAILED, &carrier, &sla).await.unwrap();
+        handle_delivery_completed(COMPLETED, &carrier, &sla).await.unwrap();
+        assert_eq!(sla.0.lock().unwrap().status, SlaStatus::InTransit);
+        assert_eq!(counts(&carrier), (0, 0, 0));
     }
 
     #[tokio::test]
