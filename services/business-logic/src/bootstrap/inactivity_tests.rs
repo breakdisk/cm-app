@@ -1,9 +1,10 @@
 //! The hourly `CustomerInactive` check finds the same customer every time. A
 //! rule runs once for that spell of inactivity, and a failed action is retried.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
-use axum::{routing::get, Json, Router};
+use axum::{extract::Query, routing::get, Json, Router};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
@@ -17,6 +18,10 @@ use crate::domain::entities::rule::{AutomationRule, RuleAction, RuleContext, Rul
 struct Recorder {
     calls:   Mutex<Vec<String>>,
     failing: Mutex<Vec<&'static str>>,
+    /// Customers whose webhooks always fail.
+    unreachable: Mutex<Vec<Uuid>>,
+    /// Customers a webhook ran for.
+    reached: Mutex<Vec<Uuid>>,
 }
 
 impl Recorder {
@@ -56,8 +61,14 @@ impl ActionExecutor for Recorder {
     async fn update_shipment_status(&self, _: Uuid, _: Uuid, _: &str) -> anyhow::Result<()> {
         self.record("status")
     }
-    async fn webhook_call(&self, url: &str, _: &str, _: &RuleContext) -> anyhow::Result<()> {
-        self.record(url)
+    async fn webhook_call(&self, url: &str, _: &str, ctx: &RuleContext) -> anyhow::Result<()> {
+        self.record(url)?;
+        let customer = ctx.customer_id.expect("customer");
+        if self.unreachable.lock().expect("lock").contains(&customer) {
+            anyhow::bail!("{customer} cannot be reached");
+        }
+        self.reached.lock().expect("lock").push(customer);
+        Ok(())
     }
 }
 
@@ -80,11 +91,20 @@ impl Harness {
     async fn new() -> Self {
         let customers = Arc::new(Mutex::new(Vec::new()));
         let listed = Arc::clone(&customers);
+        // Pages as CDP does: 50 unless asked, never more than 200.
         let app = Router::new().route(
-            "/v1/customers",
-            get(move || {
-                let profiles = listed.lock().expect("lock").clone();
-                async move { Json(json!({ "profiles": profiles })) }
+            "/v1/internal/customers",
+            get(move |Query(q): Query<HashMap<String, String>>| {
+                let number = |name: &str| q.get(name).and_then(|v| v.parse::<usize>().ok());
+                let page: Vec<Value> = listed
+                    .lock()
+                    .expect("lock")
+                    .iter()
+                    .skip(number("offset").unwrap_or(0))
+                    .take(number("limit").unwrap_or(50).min(200))
+                    .cloned()
+                    .collect();
+                async move { Json(json!({ "profiles": page })) }
             }),
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
@@ -200,4 +220,41 @@ async fn each_rule_runs_for_each_customer() {
     h.check(&rules).await;
 
     assert_eq!(["a", "b"].map(|a| h.executor.count(a)), [2, 2]);
+}
+
+fn backlog(size: usize) -> Vec<(Uuid, &'static str)> {
+    (0..size).map(|_| (Uuid::new_v4(), SEPTEMBER)).collect()
+}
+
+fn reached(h: &Harness) -> HashSet<Uuid> {
+    h.executor.reached.lock().expect("lock").iter().copied().collect()
+}
+
+#[tokio::test]
+async fn a_backlog_is_worked_off_200_customers_a_cycle() {
+    let h = Harness::new().await;
+    let customers = backlog(450);
+    h.cdp_lists(&customers);
+    let rules = [rule(Uuid::new_v4(), vec![webhook("hook")])];
+
+    for expected in [200, 400, 450, 450] {
+        h.check(&rules).await;
+        assert_eq!(h.executor.count("hook"), expected);
+    }
+
+    assert_eq!(reached(&h), customers.iter().map(|(id, _)| *id).collect());
+}
+
+/// Failures must not use up the cycle, or the same few would be all it tries.
+#[tokio::test]
+async fn customers_who_keep_failing_do_not_hold_back_the_rest() {
+    let h = Harness::new().await;
+    let customers = backlog(250);
+    h.cdp_lists(&customers);
+    *h.executor.unreachable.lock().expect("lock") = customers[..200].iter().map(|(id, _)| *id).collect();
+    let rules = [rule(Uuid::new_v4(), vec![webhook("hook")])];
+
+    h.check(&rules).await;
+
+    assert_eq!(reached(&h), customers[200..].iter().map(|(id, _)| *id).collect());
 }

@@ -32,13 +32,14 @@ pub trait SpellStore: Send + Sync {
 
 /// Run whatever `rule` still owes this spell, one action at a time, saving after
 /// each. A failed action stops the run and is where the next one resumes, so
-/// those before it are not repeated.
+/// those before it are not repeated. `acted` is set when an action ran.
 pub async fn run_once_per_spell(
     rule: &AutomationRule,
     spell: Uuid,
     ctx: &RuleContext,
     executor: &dyn ActionExecutor,
     store: &dyn SpellStore,
+    acted: &mut bool,
 ) -> anyhow::Result<()> {
     let progress = store.progress(ctx.tenant_id, rule.id, spell).await?;
     if progress.completed {
@@ -50,6 +51,7 @@ pub async fn run_once_per_spell(
     for (index, action) in rule.actions.iter().enumerate().skip(progress.actions_done) {
         step.actions = vec![action.clone()];
         execute_actions(&step, ctx, executor).await?;
+        *acted = true;
 
         let actions_done = index + 1;
         let completed = actions_done == rule.actions.len();

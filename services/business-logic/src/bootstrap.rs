@@ -18,7 +18,7 @@ use crate::{
     application::services::{
         process_event,ActionExecutor, RuleRepository, SegmentChecker,
     },
-    config::Config,
+    config::{Config, ServiceUrls},
     domain::entities::rule::{failed_delivery_rule, WEBHOOK_METHODS},
     infrastructure::db::{PgAttemptStore, PgRuleRepository, PgSpellStore},
 };
@@ -34,6 +34,8 @@ const WEBHOOK_ERROR_BODY_BYTES: usize = 500;
 mod campaign_keys_tests;
 #[cfg(test)]
 mod inactivity_tests;
+#[cfg(test)]
+mod service_call_tests;
 
 struct HttpActionExecutor {
     /// For our own services.
@@ -60,11 +62,10 @@ impl ActionExecutor for HttpActionExecutor {
     ) -> anyhow::Result<()> {
         // Resolve the customer's contact address from CDP before calling engagement.
         // The engagement service requires a non-empty recipient (phone or email).
-        let token = std::env::var("SERVICES__CDP_TOKEN").unwrap_or_default();
         let profile_resp = self.http
-            .get(format!("{}/v1/customers/{}", self.cdp_url, customer_id))
-            .bearer_auth(&token)
-            .header("X-Tenant-Id", ctx.tenant_id.to_string())
+            .get(format!("{}/v1/internal/customers/{}", self.cdp_url, customer_id))
+            .header(logisticos_auth::internal::HEADER, logisticos_auth::internal::secret())
+            .query(&[("tenant_id", ctx.tenant_id.to_string())])
             .send()
             .await?;
 
@@ -89,7 +90,7 @@ impl ActionExecutor for HttpActionExecutor {
             );
         }
 
-        self.http
+        let res = self.http
             .post(format!("{}/v1/notifications", self.engagement_url))
             .json(&serde_json::json!({
                 "customer_id":  customer_id,
@@ -101,6 +102,9 @@ impl ActionExecutor for HttpActionExecutor {
             }))
             .send()
             .await?;
+        if !res.status().is_success() {
+            anyhow::bail!("notify_customer: engagement returned {}", res.status());
+        }
         Ok(())
     }
 
@@ -240,13 +244,10 @@ impl SegmentChecker for HttpActionExecutor {
         tenant_id: Uuid,
         customer_id: Uuid,
     ) -> anyhow::Result<Vec<Uuid>> {
-        // Uses the internal service token stored in env rather than a user JWT.
-        let token = std::env::var("SERVICES__CDP_TOKEN").unwrap_or_default();
         let resp = self.http
-            .get(format!("{}/v1/segments/membership", self.cdp_url))
-            .bearer_auth(&token)
-            .header("X-Tenant-Id", tenant_id.to_string())
-            .query(&[("customer_id", customer_id.to_string())])
+            .get(format!("{}/v1/internal/segments/membership", self.cdp_url))
+            .header(logisticos_auth::internal::HEADER, logisticos_auth::internal::secret())
+            .query(&[("tenant_id", tenant_id.to_string()), ("customer_id", customer_id.to_string())])
             .send()
             .await?;
 
@@ -314,16 +315,16 @@ pub async fn run() -> anyhow::Result<()> {
         .set("message.timeout.ms", "5000")
         .create()?;
 
-    let cdp_url = std::env::var("CDP_URL").unwrap_or_else(|_| "http://cdp:8005".into());
-    let driver_ops_url = std::env::var("SERVICES__DRIVER_OPS_URL").unwrap_or_else(|_| "http://driver-ops:8006".into());
+    let urls = ServiceUrls::from_env();
+    let (cdp_url, driver_ops_url) = (urls.cdp, urls.driver_ops);
     let idle_poll_secs = parse_idle_poll_secs(std::env::var("BUSINESS_LOGIC__IDLE_POLL_SECS").ok().as_deref());
     let executor = Arc::new(HttpActionExecutor {
         http:           reqwest::Client::new(),
         outbound:       OutboundClient::new(WEBHOOK_TIMEOUT)?,
-        engagement_url: std::env::var("ENGAGEMENT_URL").unwrap_or_else(|_| "http://engagement:8010".into()),
-        order_url:      std::env::var("ORDER_INTAKE_URL").unwrap_or_else(|_| "http://order-intake:8003".into()),
-        dispatch_url:   std::env::var("DISPATCH_URL").unwrap_or_else(|_| "http://dispatch:8004".into()),
-        marketing_url:  std::env::var("MARKETING_URL").unwrap_or_else(|_| "http://marketing:8012".into()),
+        engagement_url: urls.engagement,
+        order_url:      urls.order_intake,
+        dispatch_url:   urls.dispatch,
+        marketing_url:  urls.marketing,
         cdp_url:        cdp_url.clone(),
         producer,
     });
@@ -506,6 +507,12 @@ fn extract_tenant_id(msg: &rdkafka::message::BorrowedMessage<'_>) -> Option<Uuid
 // (`application::inactivity`).
 // ---------------------------------------------------------------------------
 
+/// CDP's largest page.
+const INACTIVE_PAGE: usize = 200;
+/// The most customers one tenant's rules of one threshold act on in a cycle, so
+/// that a new rule works through a backlog instead of reaching all of it at once.
+const CUSTOMERS_PER_CYCLE: usize = 200;
+
 async fn run_inactive_checker(
     pg_repo:     Arc<PgRuleRepository>,
     executor:    Arc<dyn ActionExecutor>,
@@ -515,6 +522,9 @@ async fn run_inactive_checker(
 ) {
     use tokio::time::{interval, Duration};
     let mut ticker = interval(Duration::from_secs(3600));
+    // A cycle that overruns must not be followed by the next at once: that
+    // would be a second batch of customers straight after the first.
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let http = reqwest::Client::new();
     loop {
         ticker.tick().await;
@@ -551,57 +561,80 @@ async fn check_inactive_customers(
         return Ok(());
     }
 
-    let token = std::env::var("SERVICES__CDP_TOKEN").unwrap_or_default();
-
     for ((tenant_id, days), rules) in &groups {
-        // CDP endpoint: GET /v1/customers?days_inactive=N
-        // Returns `{ "data": [ { "id": "...", ... } ] }` — gracefully skip if unsupported.
-        let result = http
-            .get(format!("{}/v1/customers", cdp_url))
-            .bearer_auth(&token)
-            .header("X-Tenant-Id", tenant_id.to_string())
-            .query(&[("days_inactive", days.to_string())])
-            .send()
-            .await;
+        // Every page is read each cycle; customers already done cost no action.
+        let mut left = CUSTOMERS_PER_CYCLE;
+        let mut offset = 0;
+        while left > 0 {
+            let customers = match inactive_page(http, cdp_url, *tenant_id, *days, offset).await {
+                Ok(customers) => customers,
+                Err(e) => {
+                    tracing::warn!(err = %e, days, %tenant_id, "CDP call failed in CustomerInactive checker");
+                    break;
+                }
+            };
+            let last_page = customers.len() < INACTIVE_PAGE;
+            offset += customers.len();
+            tracing::info!(count = customers.len(), days, %tenant_id, "CustomerInactive: evaluating customers");
 
-        let customers: Vec<serde_json::Value> = match result {
-            Ok(resp) if resp.status().is_success() => {
-                #[derive(serde::Deserialize)]
-                struct Page { profiles: Vec<serde_json::Value> }
-                resp.json::<Page>().await.map(|p| p.profiles).unwrap_or_default()
-            }
-            Ok(resp) => {
-                tracing::debug!(
-                    status = %resp.status(),
-                    days,
-                    "CDP inactive filter not supported — skipping CustomerInactive cycle"
-                );
-                continue;
-            }
-            Err(e) => {
-                tracing::warn!(err = %e, days, "CDP call failed in CustomerInactive checker");
-                continue;
-            }
-        };
+            for customer in customers {
+                if left == 0 {
+                    break;
+                }
+                let Some(mut ctx) = inactive_context(*tenant_id, *days, &customer) else { continue };
+                let Some(spell) = ctx.occurrence else { continue };
+                crate::application::services::enrich_segments(&mut ctx, rules, seg_checker).await;
 
-        tracing::info!(count = customers.len(), days, %tenant_id, "CustomerInactive: evaluating customers");
-
-        for customer in customers {
-            let Some(mut ctx) = inactive_context(*tenant_id, *days, &customer) else { continue };
-            let Some(spell) = ctx.occurrence else { continue };
-            crate::application::services::enrich_segments(&mut ctx, rules, seg_checker).await;
-
-            for rule in rules {
-                if rule.conditions_met(&ctx) {
-                    if let Err(e) = run_once_per_spell(rule, spell, &ctx, executor, spells).await {
-                        tracing::warn!(rule_id = %rule.id, err = %e, "CustomerInactive rule action failed — retried next cycle");
+                let mut acted = false;
+                for rule in rules {
+                    if rule.conditions_met(&ctx) {
+                        if let Err(e) = run_once_per_spell(rule, spell, &ctx, executor, spells, &mut acted).await {
+                            tracing::warn!(rule_id = %rule.id, err = %e, "CustomerInactive rule action failed — retried next cycle");
+                        }
                     }
                 }
+                // Only customers something was done for count, so that ones who
+                // always fail cannot use up every cycle.
+                if acted {
+                    left -= 1;
+                }
+            }
+
+            if last_page {
+                break;
             }
         }
     }
 
     Ok(())
+}
+
+/// One page of the tenant's customers who have not shipped for `days` days.
+async fn inactive_page(
+    http:      &reqwest::Client,
+    cdp_url:   &str,
+    tenant_id: Uuid,
+    days:      u32,
+    offset:    usize,
+) -> anyhow::Result<Vec<Value>> {
+    #[derive(serde::Deserialize)]
+    struct Page { profiles: Vec<Value> }
+
+    let resp = http
+        .get(format!("{cdp_url}/v1/internal/customers"))
+        .header(logisticos_auth::internal::HEADER, logisticos_auth::internal::secret())
+        .query(&[
+            ("tenant_id", tenant_id.to_string()),
+            ("days_inactive", days.to_string()),
+            ("limit", INACTIVE_PAGE.to_string()),
+            ("offset", offset.to_string()),
+        ])
+        .send()
+        .await?;
+    if !resp.status().is_success() {
+        anyhow::bail!("CDP inactive list returned {}", resp.status());
+    }
+    Ok(resp.json::<Page>().await?.profiles)
 }
 
 /// The context for one inactive customer, or `None` without an id to act on.

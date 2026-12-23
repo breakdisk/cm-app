@@ -21,6 +21,7 @@ use uuid::Uuid;
 use async_trait::async_trait;
 use logisticos_auth::{
     claims::Claims,
+    internal::{self, InternalGuard},
     jwt::JwtService,
     middleware::require_auth,
     rbac::permissions,
@@ -111,6 +112,12 @@ impl CustomerProfileRepository for MockProfileRepo {
             .filter(|p| filter.email.as_ref().is_none_or(|e| p.email.as_deref() == Some(e)))
             .filter(|p| filter.phone.as_ref().is_none_or(|ph| p.phone.as_deref() == Some(ph)))
             .filter(|p| filter.min_clv.is_none_or(|min| p.clv_score >= min))
+            .filter(|p| {
+                filter.days_inactive.is_none_or(|days| {
+                    p.last_shipment_at
+                        .is_some_and(|at| at < Utc::now() - chrono::Duration::days(i64::from(days)))
+                })
+            })
             .cloned()
             .collect();
 
@@ -200,6 +207,8 @@ fn readonly_token() -> String {
 #[derive(Default)]
 struct MockSegmentRepo {
     store: Mutex<HashMap<Uuid, Segment>>,
+    /// (tenant, customer) -> the segments SQL would report.
+    memberships: Mutex<HashMap<(Uuid, Uuid), Vec<Uuid>>>,
 }
 
 fn unmodelled(method: &str) -> anyhow::Error {
@@ -281,10 +290,11 @@ impl SegmentRepository for MockSegmentRepo {
 
     async fn segment_ids_for_customer(
         &self,
-        _tenant_id: &TenantId,
-        _customer_id: Uuid,
+        tenant_id: &TenantId,
+        customer_id: Uuid,
     ) -> anyhow::Result<Vec<Uuid>> {
-        Err(unmodelled("segment_ids_for_customer"))
+        let memberships = self.memberships.lock().unwrap();
+        Ok(memberships.get(&(tenant_id.inner(), customer_id)).cloned().unwrap_or_default())
     }
 }
 
@@ -1274,4 +1284,144 @@ mod event_timeline {
         assert_eq!(events.len(), 90);
         assert_eq!(json["count"], 90);
     }
+}
+
+// ---------------------------------------------------------------------------
+// /v1/internal — our own services name the tenant they act for
+// ---------------------------------------------------------------------------
+
+const SECRET: &str = "cdp-test-internal-secret";
+const TENANT_A: Uuid = Uuid::from_u128(0xa);
+const TENANT_B: Uuid = Uuid::from_u128(0xb);
+
+/// One customer of `tenant`, whose last shipment was `quiet_days` ago.
+fn lapsed_customer(repo: &MockProfileRepo, tenant: Uuid, email: &str, quiet_days: i64) -> Uuid {
+    let external_id = Uuid::new_v4();
+    let mut profile = CustomerProfile::new(TenantId::from_uuid(tenant), external_id);
+    profile.enrich_identity(None, Some(email.to_owned()), None);
+    profile.last_shipment_at = Some(Utc::now() - chrono::Duration::days(quiet_days));
+    repo.store.lock().unwrap().insert(profile.id.inner(), profile);
+    external_id
+}
+
+fn internal_app(repo: MockProfileRepo, segments: MockSegmentRepo) -> Router {
+    let state = AppState {
+        profile_svc: Arc::new(ProfileService::new(Arc::new(repo))),
+        segment_svc: Arc::new(SegmentService::new(Arc::new(segments))),
+        consent_svc: Arc::new(ConsentService::new(Arc::new(MockConsentRepo::default()))),
+        jwt: Arc::new(JwtService::new(TEST_JWT_SECRET, 3600, 86400)),
+        kafka: mock_kafka(),
+    };
+    logisticos_cdp::api::http::app(state, InternalGuard::new(SECRET, false))
+}
+
+/// A call as another of our services makes it: the secret, no token.
+fn internal_get(uri: &str, secret: Option<&str>) -> Request<Body> {
+    let mut req = Request::builder().method(Method::GET).uri(uri);
+    if let Some(secret) = secret {
+        req = req.header(internal::HEADER, secret);
+    }
+    req.body(Body::empty()).unwrap()
+}
+
+#[tokio::test]
+async fn internal_inactive_list_holds_only_the_named_tenants_customers() {
+    let repo = MockProfileRepo::default();
+    lapsed_customer(&repo, TENANT_A, "a@example.com", 90);
+    let b = lapsed_customer(&repo, TENANT_B, "b@example.com", 90);
+    lapsed_customer(&repo, TENANT_B, "recent@example.com", 1);
+    let app = internal_app(repo, MockSegmentRepo::default());
+
+    let uri = format!("/v1/internal/customers?tenant_id={TENANT_B}&days_inactive=30");
+    let resp = send(app, internal_get(&uri, Some(SECRET))).await;
+
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = body_json(resp).await;
+    let listed: Vec<&str> = body["profiles"]
+        .as_array()
+        .expect("profiles")
+        .iter()
+        .filter_map(|p| p["external_customer_id"].as_str())
+        .collect();
+    assert_eq!(listed, [b.to_string()]);
+}
+
+#[tokio::test]
+async fn internal_inactive_list_pages() {
+    let repo = MockProfileRepo::default();
+    for n in 0..3 {
+        lapsed_customer(&repo, TENANT_A, &format!("{n}@example.com"), 90);
+    }
+    let app = internal_app(repo, MockSegmentRepo::default());
+
+    let uri = format!("/v1/internal/customers?tenant_id={TENANT_A}&days_inactive=30&limit=2&offset=2");
+    let resp = send(app, internal_get(&uri, Some(SECRET))).await;
+
+    assert_eq!(body_json(resp).await["count"], 1);
+}
+
+#[tokio::test]
+async fn internal_profile_is_read_within_the_named_tenant() {
+    let repo = MockProfileRepo::default();
+    let a = lapsed_customer(&repo, TENANT_A, "a@example.com", 90);
+    let app = internal_app(repo, MockSegmentRepo::default());
+
+    let own = format!("/v1/internal/customers/{a}?tenant_id={TENANT_A}");
+    let resp = send(app.clone(), internal_get(&own, Some(SECRET))).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(body_json(resp).await["email"], "a@example.com");
+
+    let other = format!("/v1/internal/customers/{a}?tenant_id={TENANT_B}");
+    let resp = send(app, internal_get(&other, Some(SECRET))).await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn internal_membership_is_read_within_the_named_tenant() {
+    let (customer, segment) = (Uuid::new_v4(), Uuid::new_v4());
+    let segments = MockSegmentRepo::default();
+    segments.memberships.lock().unwrap().insert((TENANT_B, customer), vec![segment]);
+    let app = internal_app(MockProfileRepo::default(), segments);
+
+    for (tenant, expected) in [(TENANT_B, vec![segment.to_string()]), (TENANT_A, vec![])] {
+        let uri = format!("/v1/internal/segments/membership?tenant_id={tenant}&customer_id={customer}");
+        let resp = send(app.clone(), internal_get(&uri, Some(SECRET))).await;
+
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(body_json(resp).await["segment_ids"], serde_json::json!(expected));
+    }
+}
+
+#[tokio::test]
+async fn internal_routes_need_the_secret_and_a_tenant() {
+    let repo = MockProfileRepo::default();
+    let a = lapsed_customer(&repo, TENANT_A, "a@example.com", 90);
+    let app = internal_app(repo, MockSegmentRepo::default());
+    let routes = [
+        "/v1/internal/customers".to_owned(),
+        format!("/v1/internal/customers/{a}"),
+        format!("/v1/internal/segments/membership?customer_id={a}"),
+    ];
+
+    for route in &routes {
+        for secret in [None, Some("wrong")] {
+            let resp = send(app.clone(), internal_get(route, secret)).await;
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "{route} {secret:?}");
+        }
+        // A token is no substitute for the secret.
+        let resp = send(app.clone(), get_request(route, &ops_token())).await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "{route} with a token");
+
+        let resp = send(app.clone(), internal_get(route, Some(SECRET))).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{route} without tenant_id");
+    }
+}
+
+#[tokio::test]
+async fn the_public_routes_still_need_a_token() {
+    let app = internal_app(MockProfileRepo::default(), MockSegmentRepo::default());
+
+    let resp = send(app, internal_get("/v1/customers", Some(SECRET))).await;
+
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
 }
