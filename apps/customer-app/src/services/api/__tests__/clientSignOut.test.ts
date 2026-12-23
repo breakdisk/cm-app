@@ -15,9 +15,10 @@ jest.mock('axios', () => ({
     }),
   },
 }));
-jest.mock('expo-secure-store', () => ({ getItemAsync: jest.fn() }));
+jest.mock('expo-secure-store', () => ({ getItemAsync: jest.fn(), deleteItemAsync: jest.fn(async () => {}) }));
 
-import { ApiError, createApiClient, noteSignOut } from '../client';
+import { ApiError, createApiClient, noteSignOut, signOutsSoFar } from '../client';
+import { logout } from '../auth';
 
 const token = SecureStore.getItemAsync as jest.Mock;
 beforeEach(() => { jest.clearAllMocks(); createApiClient('http://x'); });
@@ -50,4 +51,13 @@ test('a new request after a sign-out works', async () => {
   noteSignOut();
   token.mockResolvedValue('B');
   expect((await mockRequest({ headers: {} })).headers.Authorization).toBe('Bearer B');
+});
+
+test('work started while signing out is over once the sign-out is done', async () => {
+  token.mockResolvedValue(null);
+  let during = -1;
+  (SecureStore.deleteItemAsync as jest.Mock).mockImplementation(async () => { during = signOutsSoFar(); });
+  await logout();
+  expect(during).toBeGreaterThan(0);
+  expect(signOutsSoFar()).toBeGreaterThan(during);
 });
