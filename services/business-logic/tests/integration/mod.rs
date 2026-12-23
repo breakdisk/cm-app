@@ -49,7 +49,7 @@ struct MockExecutor {
 #[async_trait]
 impl ActionExecutor for MockExecutor {
     async fn notify_customer(
-        &self, tenant_id: Uuid, customer_id: Uuid,
+        &self, _send_id: Uuid, tenant_id: Uuid, customer_id: Uuid,
         channel: &str, template_id: &str, _ctx: &RuleContext,
     ) -> anyhow::Result<()> {
         self.notifications.lock().unwrap()

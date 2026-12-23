@@ -61,6 +61,7 @@ struct HttpActionExecutor {
 impl ActionExecutor for HttpActionExecutor {
     async fn notify_customer(
         &self,
+        send_id: Uuid,
         _tenant_id: Uuid,
         customer_id: Uuid,
         channel: &str,
@@ -98,8 +99,10 @@ impl ActionExecutor for HttpActionExecutor {
         }
 
         let res = self.http
-            .post(format!("{}/v1/notifications", self.engagement_url))
+            .post(format!("{}/v1/internal/notifications/send", self.engagement_url))
+            .header(logisticos_auth::internal::HEADER, logisticos_auth::internal::secret())
             .json(&serde_json::json!({
+                "id":           send_id,
                 "customer_id":  customer_id,
                 "tenant_id":    ctx.tenant_id,
                 "channel":      channel,

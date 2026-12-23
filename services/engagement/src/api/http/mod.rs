@@ -6,6 +6,7 @@
 //! liveness and readiness probes at `/health` and `/ready`.
 
 pub mod inbox;
+mod internal_send;
 pub mod job_call;
 pub mod job_chat;
 pub mod webhook;
@@ -734,7 +735,8 @@ pub fn internal_router(state: AppState) -> Router {
         .route(
             "/v1/internal/campaign-sends/:campaign_id/:customer_id",
             get(internal_campaign_engagement),
-        ))
+        )
+        .route("/v1/internal/notifications/send", post(internal_send::send)))
         .with_state(state)
 }
 
