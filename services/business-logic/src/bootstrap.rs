@@ -24,6 +24,13 @@ use crate::{
 };
 
 const WEBHOOK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The client for calls to the other services.
+fn service_client() -> reqwest::Result<reqwest::Client> {
+    reqwest::Client::builder().timeout(SERVICE_TIMEOUT).build()
+}
+
+const SERVICE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 const WEBHOOK_ERROR_BODY_BYTES: usize = 500;
 
 // ---------------------------------------------------------------------------
@@ -319,7 +326,7 @@ pub async fn run() -> anyhow::Result<()> {
     let (cdp_url, driver_ops_url) = (urls.cdp, urls.driver_ops);
     let idle_poll_secs = parse_idle_poll_secs(std::env::var("BUSINESS_LOGIC__IDLE_POLL_SECS").ok().as_deref());
     let executor = Arc::new(HttpActionExecutor {
-        http:           reqwest::Client::new(),
+        http:           service_client()?,
         outbound:       OutboundClient::new(WEBHOOK_TIMEOUT)?,
         engagement_url: urls.engagement,
         order_url:      urls.order_intake,
@@ -514,10 +521,18 @@ const INACTIVE_PAGE: usize = 200;
 /// The same number may fail before the cycle moves on, so that an endpoint that
 /// is down cannot keep every other tenant waiting on the whole backlog.
 const CUSTOMERS_PER_CYCLE: usize = 50;
+const TIME_PER_TENANT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Where in the list to start, for a tenant and threshold whose last cycle
 /// stopped on failures. Kept in memory: a restart starts at the top again.
 type Resume = std::collections::HashMap<(Uuid, u32), usize>;
+
+/// What the check carries from one cycle to the next, and its limits.
+struct Sweep {
+    resume:          Resume,
+    /// How long one tenant's rules may take in a cycle, over all its thresholds.
+    time_per_tenant: std::time::Duration,
+}
 
 async fn run_inactive_checker(
     pg_repo:     Arc<PgRuleRepository>,
@@ -531,13 +546,19 @@ async fn run_inactive_checker(
     // A cycle that overruns must not be followed by the next at once: that
     // would be a second batch of customers straight after the first.
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let http = reqwest::Client::new();
-    let mut resume = Resume::new();
+    let http = match service_client() {
+        Ok(client) => client,
+        Err(e) => {
+            tracing::error!(err = %e, "CustomerInactive checker not started: no HTTP client");
+            return;
+        }
+    };
+    let mut sweep = Sweep { resume: Resume::new(), time_per_tenant: TIME_PER_TENANT };
     loop {
         ticker.tick().await;
         let cycle = async {
             let rules = pg_repo.load_all().await?;
-            check_inactive_customers(rules, executor.as_ref(), seg_checker.as_ref(), spells.as_ref(), &http, &cdp_url, &mut resume).await
+            check_inactive_customers(rules, executor.as_ref(), seg_checker.as_ref(), spells.as_ref(), &http, &cdp_url, &mut sweep).await
         };
         if let Err(e) = cycle.await {
             tracing::warn!(err = %e, "CustomerInactive checker: cycle error");
@@ -552,7 +573,7 @@ async fn check_inactive_customers(
     spells:      &dyn SpellStore,
     http:        &reqwest::Client,
     cdp_url:     &str,
-    resume:      &mut Resume,
+    sweep:       &mut Sweep,
 ) -> anyhow::Result<()> {
     use crate::domain::entities::rule::RuleTrigger;
     use std::collections::HashMap;
@@ -569,13 +590,19 @@ async fn check_inactive_customers(
         return Ok(());
     }
 
+    // Tenants are served one after another, so each has a limited time.
+    let mut spent: HashMap<Uuid, std::time::Duration> = HashMap::new();
+
     for ((tenant_id, days), rules) in &groups {
         // Pages are read until a limit or the end; customers already done cost
         // no action and count against neither.
+        let started = std::time::Instant::now();
+        let used = spent.get(tenant_id).copied().unwrap_or_default();
+        let deadline = started + sweep.time_per_tenant.saturating_sub(used);
         let key = (*tenant_id, *days);
         let mut left = CUSTOMERS_PER_CYCLE;
         let mut failures_left = CUSTOMERS_PER_CYCLE;
-        let mut offset = resume.remove(&key).unwrap_or(0);
+        let mut offset = sweep.resume.remove(&key).unwrap_or(0);
         'pages: loop {
             let customers = match inactive_page(http, cdp_url, *tenant_id, *days, offset).await {
                 Ok(customers) => customers,
@@ -588,8 +615,8 @@ async fn check_inactive_customers(
             tracing::info!(count = customers.len(), days, %tenant_id, "CustomerInactive: evaluating customers");
 
             for customer in customers {
-                if failures_left == 0 {
-                    resume.insert(key, offset);
+                if failures_left == 0 || std::time::Instant::now() >= deadline {
+                    sweep.resume.insert(key, offset);
                     break 'pages;
                 }
                 if left == 0 {
@@ -604,7 +631,7 @@ async fn check_inactive_customers(
                 let mut failed = false;
                 for rule in rules {
                     if rule.conditions_met(&ctx) {
-                        if let Err(e) = run_once_per_spell(rule, spell, &ctx, executor, spells, &mut acted).await {
+                        if let Err(e) = run_once_per_spell(rule, spell, &ctx, executor, spells, deadline, &mut acted).await {
                             tracing::warn!(rule_id = %rule.id, err = %e, "CustomerInactive rule action failed — retried later");
                             failed = true;
                         }
@@ -623,6 +650,7 @@ async fn check_inactive_customers(
                 break;
             }
         }
+        spent.insert(*tenant_id, used + started.elapsed());
     }
 
     Ok(())

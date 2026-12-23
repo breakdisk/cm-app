@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 use tower::ServiceExt;
 use uuid::Uuid;
 
-use logisticos_auth::{claims::Claims, jwt::JwtService};
+use logisticos_auth::{claims::Claims, jwt::JwtService, rbac::permissions};
 use logisticos_business_logic::{
     api::http::{router, AppState},
     application::services::RuleRepository,
@@ -31,7 +31,7 @@ async fn send(method: &str, path: &str, body: Value) -> (u16, String) {
             "business".into(),
             "admin@example.com".into(),
             Vec::new(),
-            Vec::new(),
+            vec![permissions::TENANT_UPDATE_SELF.to_owned()],
             3600,
         ))
         .unwrap();

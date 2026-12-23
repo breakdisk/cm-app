@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use axum::{extract::Query, routing::get, Json, Router};
 use serde_json::{json, Value};
@@ -22,6 +23,8 @@ struct Recorder {
     unreachable: Mutex<Vec<Uuid>>,
     /// Customers a webhook ran for.
     reached: Mutex<Vec<Uuid>>,
+    /// How long a webhook takes to answer.
+    delay: Mutex<Duration>,
 }
 
 impl Recorder {
@@ -62,6 +65,8 @@ impl ActionExecutor for Recorder {
         self.record("status")
     }
     async fn webhook_call(&self, url: &str, _: &str, ctx: &RuleContext) -> anyhow::Result<()> {
+        let delay = *self.delay.lock().expect("lock");
+        tokio::time::sleep(delay).await;
         self.record(url)?;
         let customer = ctx.customer_id.expect("customer");
         if self.unreachable.lock().expect("lock").contains(&customer) {
@@ -87,6 +92,7 @@ struct Harness {
     cdp_url:   String,
     /// What the checker carries from one cycle to the next.
     resume:    Mutex<HashMap<(Uuid, u32), usize>>,
+    time_per_tenant: Duration,
 }
 
 impl Harness {
@@ -118,6 +124,7 @@ impl Harness {
             customers,
             cdp_url,
             resume: Mutex::default(),
+            time_per_tenant: Duration::from_secs(60),
         }
     }
 
@@ -130,7 +137,10 @@ impl Harness {
 
     /// One hourly cycle.
     async fn check(&self, rules: &[AutomationRule]) {
-        let mut resume = std::mem::take(&mut *self.resume.lock().expect("lock"));
+        let mut sweep = super::Sweep {
+            resume: std::mem::take(&mut *self.resume.lock().expect("lock")),
+            time_per_tenant: self.time_per_tenant,
+        };
         check_inactive_customers(
             rules.to_vec(),
             &self.executor,
@@ -138,11 +148,11 @@ impl Harness {
             &self.spells,
             &reqwest::Client::new(),
             &self.cdp_url,
-            &mut resume,
+            &mut sweep,
         )
         .await
         .expect("cycle");
-        *self.resume.lock().expect("lock") = resume;
+        *self.resume.lock().expect("lock") = sweep.resume;
     }
 }
 
@@ -293,4 +303,34 @@ async fn customers_who_keep_failing_do_not_hold_back_the_rest() {
 
     assert!(reached(&h).contains(&newly_lapsed.0));
     assert_eq!(h.executor.count("hook"), tried + 1 + 50);
+}
+
+/// Slow endpoints take one tenant's time, not every tenant's. The allowance
+/// covers all of that tenant's thresholds together.
+#[tokio::test]
+async fn a_tenant_has_only_so_much_of_a_cycle() {
+    let mut h = Harness::new().await;
+    let customers = backlog(12);
+    h.cdp_lists(&customers);
+    *h.executor.delay.lock().expect("lock") = Duration::from_millis(40);
+    h.time_per_tenant = Duration::from_millis(100);
+    let (slow, other) = (Uuid::new_v4(), Uuid::new_v4());
+    let after = |tenant, days, url| AutomationRule {
+        trigger: RuleTrigger::CustomerInactive { days },
+        ..rule(tenant, vec![webhook(url)])
+    };
+    let rules = [after(slow, 30, "slow"), after(slow, 60, "slow"), after(other, 30, "other")];
+
+    h.check(&rules).await;
+
+    // 100 ms at 40 ms a call is three calls; the second threshold gets no more.
+    assert!((1..=4).contains(&h.executor.count("slow")), "{}", h.executor.count("slow"));
+    assert!(h.executor.count("other") >= 1, "the other tenant was not served");
+
+    // And what was left is reached in later cycles.
+    for _ in 0..20 {
+        h.check(&rules).await;
+    }
+    assert_eq!(h.executor.count("slow"), 24);
+    assert_eq!(h.executor.count("other"), 12);
 }

@@ -7,6 +7,7 @@
 
 use std::collections::HashMap;
 use std::sync::Mutex;
+use std::time::Instant;
 
 use uuid::Uuid;
 
@@ -32,13 +33,15 @@ pub trait SpellStore: Send + Sync {
 
 /// Run whatever `rule` still owes this spell, one action at a time, saving after
 /// each. A failed action stops the run and is where the next one resumes, so
-/// those before it are not repeated. `acted` is set when an action ran.
+/// those before it are not repeated. `acted` is set when an action ran. Past
+/// `deadline` no further action starts; the rest are owed to a later call.
 pub async fn run_once_per_spell(
     rule: &AutomationRule,
     spell: Uuid,
     ctx: &RuleContext,
     executor: &dyn ActionExecutor,
     store: &dyn SpellStore,
+    deadline: Instant,
     acted: &mut bool,
 ) -> anyhow::Result<()> {
     let progress = store.progress(ctx.tenant_id, rule.id, spell).await?;
@@ -49,6 +52,9 @@ pub async fn run_once_per_spell(
 
     let mut step = rule.clone();
     for (index, action) in rule.actions.iter().enumerate().skip(progress.actions_done) {
+        if Instant::now() >= deadline {
+            break;
+        }
         step.actions = vec![action.clone()];
         execute_actions(&step, ctx, executor).await?;
         *acted = true;

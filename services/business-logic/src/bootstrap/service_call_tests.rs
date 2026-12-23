@@ -119,3 +119,16 @@ async fn a_notification_engagement_refuses_is_not_reported_as_sent() {
     let err = result.expect_err("refused");
     assert!(err.to_string().contains("405"), "{err}");
 }
+
+#[tokio::test]
+async fn a_service_that_never_answers_is_given_up_on() {
+    // Bound, so the connection is accepted, and never read from.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let url = format!("http://{}/", listener.local_addr().expect("addr"));
+    let client = super::service_client().expect("client");
+
+    let call = tokio::time::timeout(std::time::Duration::from_secs(20), client.get(url).send()).await;
+
+    let err = call.expect("the client waited indefinitely").expect_err("nothing answered");
+    assert!(err.is_timeout(), "{err}");
+}
