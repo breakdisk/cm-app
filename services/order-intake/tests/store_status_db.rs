@@ -5,6 +5,8 @@
 //! Needs Postgres with order-intake's migrations applied. Skipped locally when
 //! DATABASE_URL is unset; fatal in CI.
 
+use std::sync::{atomic::{AtomicU32, Ordering}, LazyLock};
+
 use chrono::{Duration, Utc};
 use sqlx::{postgres::PgPoolOptions, PgPool};
 use uuid::Uuid;
@@ -38,6 +40,15 @@ async fn pool() -> Option<PgPool> {
     }
 }
 
+/// These tests seed well over a thousand shipments, so random numbers would now
+/// and then repeat. Counts up from a random start, above the range that the
+/// other test files draw from.
+fn next_awb_number() -> u32 {
+    static START: LazyLock<u32> = LazyLock::new(|| Uuid::new_v4().as_u128() as u32 % 999_999);
+    static USED: AtomicU32 = AtomicU32::new(0);
+    9_000_001 + (*START + USED.fetch_add(1, Ordering::Relaxed)) % 999_999
+}
+
 fn shipment(tenant: Uuid) -> Shipment {
     let addr = Address {
         line1: "1 Seed Street".into(),
@@ -61,7 +72,7 @@ fn shipment(tenant: Uuid) -> Shipment {
         customer_email: None,
         booked_by_customer: false,
         auto_dispatch: true,
-        awb: Awb::generate(&tenant_code, ServiceCode::Standard, Uuid::new_v4().as_u128() as u32 % 9_000_000 + 1),
+        awb: Awb::generate(&tenant_code, ServiceCode::Standard, next_awb_number()),
         piece_count: 1,
         status: ShipmentStatus::Pending,
         service_type: ServiceType::Standard,
