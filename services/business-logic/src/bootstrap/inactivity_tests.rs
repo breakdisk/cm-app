@@ -1,0 +1,203 @@
+//! The hourly `CustomerInactive` check finds the same customer every time. A
+//! rule runs once for that spell of inactivity, and a failed action is retried.
+
+use std::sync::{Arc, Mutex};
+
+use axum::{routing::get, Json, Router};
+use serde_json::{json, Value};
+use uuid::Uuid;
+
+use super::check_inactive_customers;
+use crate::application::inactivity::InMemorySpellStore;
+use crate::application::services::{ActionExecutor, SegmentChecker};
+use crate::domain::entities::rule::{AutomationRule, RuleAction, RuleContext, RuleTrigger};
+
+/// Records each action it is asked for, and fails the ones named in `failing`.
+#[derive(Default)]
+struct Recorder {
+    calls:   Mutex<Vec<String>>,
+    failing: Mutex<Vec<&'static str>>,
+}
+
+impl Recorder {
+    fn record(&self, call: &str) -> anyhow::Result<()> {
+        self.calls.lock().expect("lock").push(call.to_owned());
+        if self.failing.lock().expect("lock").contains(&call) {
+            anyhow::bail!("{call} is down");
+        }
+        Ok(())
+    }
+
+    fn count(&self, call: &str) -> usize {
+        self.calls.lock().expect("lock").iter().filter(|c| *c == call).count()
+    }
+}
+
+#[async_trait::async_trait]
+impl ActionExecutor for Recorder {
+    async fn notify_customer(&self, _: Uuid, _: Uuid, _: &str, _: &str, _: &RuleContext) -> anyhow::Result<()> {
+        self.record("notify")
+    }
+    async fn reschedule_delivery(&self, _: Uuid, _: u32) -> anyhow::Result<()> {
+        self.record("reschedule")
+    }
+    async fn alert_dispatcher(&self, _: Uuid, message: &str, _: &str) -> anyhow::Result<()> {
+        self.record(if message.starts_with("Escalation") { "escalate" } else { "alert" })
+    }
+    async fn emit_event(&self, _: &str, _: &str, _: &[u8]) -> anyhow::Result<()> {
+        self.record("ai_dispatch")
+    }
+    async fn trigger_campaign(&self, _: Uuid, _: &str, _: Uuid, _: &RuleContext) -> anyhow::Result<()> {
+        self.record("campaign")
+    }
+    async fn assign_new_driver(&self, _: Uuid, _: Uuid) -> anyhow::Result<()> {
+        self.record("assign")
+    }
+    async fn update_shipment_status(&self, _: Uuid, _: Uuid, _: &str) -> anyhow::Result<()> {
+        self.record("status")
+    }
+    async fn webhook_call(&self, url: &str, _: &str, _: &RuleContext) -> anyhow::Result<()> {
+        self.record(url)
+    }
+}
+
+#[async_trait::async_trait]
+impl SegmentChecker for Recorder {
+    async fn segment_ids_for_customer(&self, _: Uuid, _: Uuid) -> anyhow::Result<Vec<Uuid>> {
+        Ok(Vec::new())
+    }
+}
+
+/// A stand-in for CDP, whose inactive customers the test can change.
+struct Harness {
+    executor:  Recorder,
+    spells:    InMemorySpellStore,
+    customers: Arc<Mutex<Vec<Value>>>,
+    cdp_url:   String,
+}
+
+impl Harness {
+    async fn new() -> Self {
+        let customers = Arc::new(Mutex::new(Vec::new()));
+        let listed = Arc::clone(&customers);
+        let app = Router::new().route(
+            "/v1/customers",
+            get(move || {
+                let profiles = listed.lock().expect("lock").clone();
+                async move { Json(json!({ "profiles": profiles })) }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let cdp_url = format!("http://{}", listener.local_addr().expect("addr"));
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        Self { executor: Recorder::default(), spells: InMemorySpellStore::default(), customers, cdp_url }
+    }
+
+    fn cdp_lists(&self, customers: &[(Uuid, &str)]) {
+        *self.customers.lock().expect("lock") = customers
+            .iter()
+            .map(|(id, last)| json!({ "external_customer_id": id, "last_shipment_at": last }))
+            .collect();
+    }
+
+    /// One hourly cycle.
+    async fn check(&self, rules: &[AutomationRule]) {
+        check_inactive_customers(
+            rules.to_vec(),
+            &self.executor,
+            &self.executor,
+            &self.spells,
+            &reqwest::Client::new(),
+            &self.cdp_url,
+        )
+        .await
+        .expect("cycle");
+    }
+}
+
+fn rule(tenant_id: Uuid, actions: Vec<RuleAction>) -> AutomationRule {
+    AutomationRule {
+        id: Uuid::new_v4(),
+        tenant_id,
+        name: "win back".into(),
+        description: String::new(),
+        is_active: true,
+        trigger: RuleTrigger::CustomerInactive { days: 30 },
+        conditions: vec![],
+        actions,
+        priority: 1,
+        created_at: chrono::Utc::now(),
+    }
+}
+
+fn webhook(url: &str) -> RuleAction {
+    RuleAction::WebhookCall { url: url.into(), method: "POST".into() }
+}
+
+const SEPTEMBER: &str = "2026-09-01T00:00:00Z";
+const NOVEMBER: &str = "2026-11-15T00:00:00Z";
+
+#[tokio::test]
+async fn a_rule_runs_once_however_often_the_check_finds_the_customer() {
+    let h = Harness::new().await;
+    h.cdp_lists(&[(Uuid::new_v4(), SEPTEMBER)]);
+    let rules = [rule(Uuid::new_v4(), vec![
+        webhook("hook"),
+        RuleAction::AlertDispatcher { message: "gone quiet".into(), priority: "low".into() },
+        RuleAction::EscalateToSupport { tier: 1 },
+        RuleAction::RunAiDispatch,
+    ])];
+
+    for _ in 0..3 {
+        h.check(&rules).await;
+    }
+
+    for action in ["hook", "alert", "escalate", "ai_dispatch"] {
+        assert_eq!(h.executor.count(action), 1, "{action}");
+    }
+}
+
+#[tokio::test]
+async fn shipping_again_and_going_quiet_is_a_new_spell() {
+    let h = Harness::new().await;
+    let customer = Uuid::new_v4();
+    let rules = [rule(Uuid::new_v4(), vec![webhook("hook")])];
+
+    for last_shipment in [SEPTEMBER, SEPTEMBER, NOVEMBER, NOVEMBER] {
+        h.cdp_lists(&[(customer, last_shipment)]);
+        h.check(&rules).await;
+    }
+
+    assert_eq!(h.executor.count("hook"), 2);
+}
+
+#[tokio::test]
+async fn a_failed_action_is_retried_without_repeating_those_before_it() {
+    let h = Harness::new().await;
+    h.cdp_lists(&[(Uuid::new_v4(), SEPTEMBER)]);
+    let rules = [rule(Uuid::new_v4(), vec![webhook("first"), webhook("second"), webhook("third")])];
+    let counts = || ["first", "second", "third"].map(|a| h.executor.count(a));
+
+    *h.executor.failing.lock().expect("lock") = vec!["second"];
+    h.check(&rules).await;
+    h.check(&rules).await;
+    assert_eq!(counts(), [1, 2, 0], "while the second is down");
+
+    h.executor.failing.lock().expect("lock").clear();
+    h.check(&rules).await;
+    h.check(&rules).await;
+    assert_eq!(counts(), [1, 3, 1], "after it recovers");
+}
+
+#[tokio::test]
+async fn each_rule_runs_for_each_customer() {
+    let h = Harness::new().await;
+    h.cdp_lists(&[(Uuid::new_v4(), SEPTEMBER), (Uuid::new_v4(), SEPTEMBER)]);
+    let tenant = Uuid::new_v4();
+    let rules = [rule(tenant, vec![webhook("a")]), rule(tenant, vec![webhook("b")])];
+
+    h.check(&rules).await;
+    h.check(&rules).await;
+
+    assert_eq!(["a", "b"].map(|a| h.executor.count(a)), [2, 2]);
+}

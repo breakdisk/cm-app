@@ -13,12 +13,13 @@ use uuid::Uuid;
 use crate::{
     api::http::{observability_router, router, AppState},
     application::attempts::AttemptStore,
+    application::inactivity::{run_once_per_spell, SpellStore},
     application::services::{
         process_event,ActionExecutor, RuleRepository, SegmentChecker,
     },
     config::Config,
     domain::entities::rule::failed_delivery_rule,
-    infrastructure::db::{PgAttemptStore, PgRuleRepository},
+    infrastructure::db::{PgAttemptStore, PgRuleRepository, PgSpellStore},
 };
 
 // ---------------------------------------------------------------------------
@@ -27,6 +28,8 @@ use crate::{
 
 #[cfg(test)]
 mod campaign_keys_tests;
+#[cfg(test)]
+mod inactivity_tests;
 
 struct HttpActionExecutor {
     http:           reqwest::Client,
@@ -277,6 +280,7 @@ pub async fn run() -> anyhow::Result<()> {
     logisticos_common::migrations::run(&pool, "business_logic", &sqlx::migrate!("./migrations")).await?;
 
     let attempts: Arc<dyn AttemptStore> = Arc::new(PgAttemptStore::new(pool.clone()));
+    let spells: Arc<dyn SpellStore> = Arc::new(PgSpellStore::new(pool.clone()));
     let pg_repo = Arc::new(PgRuleRepository::new(pool));
 
     // Seed in-memory engine from DB + platform defaults.
@@ -361,7 +365,7 @@ pub async fn run() -> anyhow::Result<()> {
             result?;
         }
         _ = run_consumer(Arc::clone(&consumer), Arc::clone(&rule_repo), executor.clone() as Arc<dyn ActionExecutor>, Arc::clone(&pg_repo), Arc::clone(&seg_checker), attempts) => {}
-        _ = run_inactive_checker(Arc::clone(&pg_repo), executor.clone() as Arc<dyn ActionExecutor>, Arc::clone(&seg_checker), cdp_url) => {}
+        _ = run_inactive_checker(Arc::clone(&pg_repo), executor.clone() as Arc<dyn ActionExecutor>, Arc::clone(&seg_checker), spells, cdp_url) => {}
         _ = run_idle_driver_checker(Arc::clone(&pg_repo), executor.clone() as Arc<dyn ActionExecutor>, seg_checker, driver_ops_url, idle_poll_secs) => {}
     }
 
@@ -487,13 +491,15 @@ fn extract_tenant_id(msg: &rdkafka::message::BorrowedMessage<'_>) -> Option<Uuid
 // Runs every hour. Loads active rules whose trigger is `CustomerInactive`,
 // queries the CDP for customers exceeding each configured inactivity threshold,
 // and executes matching rule actions — identical to the event-driven path but
-// time-driven rather than Kafka-driven.
+// time-driven rather than Kafka-driven, and once per spell of inactivity
+// (`application::inactivity`).
 // ---------------------------------------------------------------------------
 
 async fn run_inactive_checker(
     pg_repo:     Arc<PgRuleRepository>,
     executor:    Arc<dyn ActionExecutor>,
     seg_checker: Arc<dyn SegmentChecker>,
+    spells:      Arc<dyn SpellStore>,
     cdp_url:     String,
 ) {
     use tokio::time::{interval, Duration};
@@ -501,25 +507,26 @@ async fn run_inactive_checker(
     let http = reqwest::Client::new();
     loop {
         ticker.tick().await;
-        if let Err(e) = check_inactive_customers(
-            pg_repo.as_ref(), executor.as_ref(), seg_checker.as_ref(), &http, &cdp_url,
-        ).await {
+        let cycle = async {
+            let rules = pg_repo.load_all().await?;
+            check_inactive_customers(rules, executor.as_ref(), seg_checker.as_ref(), spells.as_ref(), &http, &cdp_url).await
+        };
+        if let Err(e) = cycle.await {
             tracing::warn!(err = %e, "CustomerInactive checker: cycle error");
         }
     }
 }
 
 async fn check_inactive_customers(
-    pg_repo:     &PgRuleRepository,
+    all_rules:   Vec<crate::domain::entities::rule::AutomationRule>,
     executor:    &dyn ActionExecutor,
     seg_checker: &dyn SegmentChecker,
+    spells:      &dyn SpellStore,
     http:        &reqwest::Client,
     cdp_url:     &str,
 ) -> anyhow::Result<()> {
     use crate::domain::entities::rule::RuleTrigger;
     use std::collections::HashMap;
-
-    let all_rules = pg_repo.load_all().await?;
 
     // Build map of (tenant_id, days) → matching rules
     let mut groups: HashMap<(Uuid, u32), Vec<crate::domain::entities::rule::AutomationRule>> = HashMap::new();
@@ -570,14 +577,13 @@ async fn check_inactive_customers(
 
         for customer in customers {
             let Some(mut ctx) = inactive_context(*tenant_id, *days, &customer) else { continue };
-            let customer_id = ctx.customer_id;
+            let Some(spell) = ctx.occurrence else { continue };
             crate::application::services::enrich_segments(&mut ctx, rules, seg_checker).await;
 
             for rule in rules {
                 if rule.conditions_met(&ctx) {
-                    tracing::info!(rule_id = %rule.id, customer_id = ?customer_id, "CustomerInactive rule fired");
-                    if let Err(e) = crate::application::services::execute_actions(rule, &ctx, executor).await {
-                        tracing::warn!(rule_id = %rule.id, err = %e, "CustomerInactive rule action failed");
+                    if let Err(e) = run_once_per_spell(rule, spell, &ctx, executor, spells).await {
+                        tracing::warn!(rule_id = %rule.id, err = %e, "CustomerInactive rule action failed — retried next cycle");
                     }
                 }
             }
