@@ -193,3 +193,40 @@ async fn the_unanswered_clock_of_an_online_order_starts_when_the_hold_lands() {
     let leg = f.swept(&cash).await.expect("cash");
     assert!((chrono::Utc::now() - leg.created_at).num_minutes() >= 19);
 }
+
+/// Legs never leave `pending` when their order ends or once they are raised, so
+/// they pile up. They must not take the sweep's page from a live order.
+#[tokio::test]
+async fn dead_legs_do_not_crowd_a_live_one_out_of_the_sweep() {
+    let Some(url) = database_url() else { return };
+    let f = Fixture::new(&url).await;
+
+    for dead in ["cancelled", "failed", "delivered", "escalated"] {
+        let order = f.order(LegStatus::Pending, None, false).await;
+        if dead == "escalated" {
+            f.legs.mark_escalated(f.tenant, order.legs[0].id).await.expect("stamp");
+        } else {
+            sqlx::query("UPDATE omnideliv.orders SET status = $2 WHERE id = $1")
+                .bind(order.id).bind(dead)
+                .execute(&f.pool).await.expect("end the order");
+        }
+        assert!(f.swept(&order).await.is_none(), "{dead} is still swept");
+
+        // More of them than the page holds, all older than anything live.
+        sqlx::query(
+            "INSERT INTO omnideliv.order_vendor_legs
+                 (id, order_id, tenant_id, vendor_id, goods_subtotal_cents, commission_bps,
+                  commission_cents, payout_cents, status, created_at, escalated_at)
+             SELECT gen_random_uuid(), order_id, tenant_id, vendor_id, goods_subtotal_cents,
+                    commission_bps, commission_cents, payout_cents, status,
+                    NOW() - INTERVAL '30 days', escalated_at
+               FROM omnideliv.order_vendor_legs, generate_series(1, 150)
+              WHERE order_id = $1",
+        )
+        .bind(order.id)
+        .execute(&f.pool).await.expect("pile up");
+    }
+
+    let live = f.order(LegStatus::Pending, None, false).await;
+    assert!(f.swept(&live).await.is_some(), "the new order was starved");
+}

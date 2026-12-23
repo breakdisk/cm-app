@@ -270,6 +270,10 @@ impl VendorLegRepository for PgVendorLegRepository {
                 ON o.id = l.order_id AND o.tenant_id = l.tenant_id
              WHERE l.status = 'pending'
                AND {PAID_FOR}
+               -- Ending an order or raising a leg leaves it `pending`. Those
+               -- only pile up, and must not fill the page.
+               AND o.status NOT IN ('cancelled', 'failed', 'delivered')
+               AND l.escalated_at IS NULL
              ORDER BY l.created_at ASC
              LIMIT 500
             "#,
