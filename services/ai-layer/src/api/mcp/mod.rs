@@ -400,7 +400,7 @@ mod tests {
     use uuid::Uuid;
 
     const ROLES: &[&str] = &[
-        "admin", "dispatcher", "merchant", "driver", "finance", "readonly", "customer",
+        "admin", "dispatcher", "merchant", "merchant_owner", "driver", "finance", "readonly", "customer",
         "partner", "tenant_admin", "hub_scanner", "store_manager", "store_clerk",
         "no_such_role",
     ];
