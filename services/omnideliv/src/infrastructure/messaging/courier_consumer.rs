@@ -9,6 +9,7 @@ use std::sync::Arc;
 use serde::Deserialize;
 use uuid::Uuid;
 
+use crate::application::services::offer_withdrawal;
 use crate::application::services::order_payments::OrderPayments;
 use crate::application::services::order_refunds::{settle_payment, RefundPolicy};
 use crate::domain::entities::order::TransitionError;
@@ -154,6 +155,8 @@ pub struct CourierMilestoneHandler {
     payments:  Arc<dyn OrderPayments>,
     /// How much a failed delivery refunds. Only `Full` exists.
     refund_policy: RefundPolicy,
+    /// Frees a courier who claimed an order that had already ended.
+    dispatch: Option<Arc<dyn crate::application::services::CourierDispatch>>,
 }
 
 impl CourierMilestoneHandler {
@@ -164,7 +167,17 @@ impl CourierMilestoneHandler {
         events: Arc<dyn crate::infrastructure::messaging::OrderEvents>,
         payments: Arc<dyn OrderPayments>,
     ) -> Self {
-        Self { orders, ledgers, telemetry, events, payments, refund_policy: RefundPolicy::default() }
+        Self { orders, ledgers, telemetry, events, payments, refund_policy: RefundPolicy::default(),
+               dispatch: None }
+    }
+
+    #[must_use]
+    pub fn with_dispatch(
+        mut self,
+        dispatch: Arc<dyn crate::application::services::CourierDispatch>,
+    ) -> Self {
+        self.dispatch = Some(dispatch);
+        self
     }
 
     #[must_use]
@@ -337,30 +350,35 @@ impl CourierMilestoneHandler {
                 // A claim that lost the race with a cancel: the order is over
                 // (every restaurant refused, or ops cancelled it), so there is
                 // nothing to capture and nothing to collect. Not an error to
-                // redeliver forever, but a courier now holds a dead job and
-                // only a person can tell them.
+                // redeliver forever; the courier holding a dead job is freed.
                 if order.status == crate::domain::entities::OrderStatus::Cancelled {
-                    tracing::error!(%order_id, %assignment_id, ?courier_user_id,
-                        "a courier claimed an order that is already cancelled — nothing captured;                          ops must tell the courier the job is off");
+                    tracing::warn!(%order_id, %assignment_id, ?courier_user_id,
+                        "a courier claimed an order that is already cancelled — nothing captured, releasing them");
+                    if let Some(dispatch) = &self.dispatch {
+                        offer_withdrawal::withdraw_or_queue(
+                            &*self.orders, &**dispatch, tenant_id, order_id,
+                        ).await;
+                    }
                     return Ok(());
                 }
 
                 // Every restaurant refused before the cancel landed. Capturing
                 // here would charge the customer in full for food nobody is
-                // making, so the claim cancels the order instead. No offers to
-                // withdraw: this claim already expired the others.
+                // making, so the claim cancels the order instead and the courier
+                // is released.
                 {
                     use crate::application::services::refused_delivery as refused;
                     if refused::decide_refused_delivery(&order) != refused::RefusedDelivery::Nothing {
                         let deps = refused::Deps {
                             orders: &*self.orders, payments: &*self.payments,
-                            events: &*self.events, telemetry: &*self.telemetry, dispatch: None,
+                            events: &*self.events, telemetry: &*self.telemetry,
+                            dispatch: self.dispatch.as_deref(),
                         };
                         // An error is returned so the event is redelivered and
                         // the void retried; nothing was captured either way.
                         refused::resolve(&deps, &order).await?;
                         tracing::error!(%order_id, %assignment_id, ?courier_user_id,
-                            "a courier claimed an order every restaurant refused — cancelled,                              nothing captured; ops must tell the courier the job is off");
+                            "a courier claimed an order every restaurant refused — cancelled, nothing captured");
                         return Ok(());
                     }
                 }
@@ -1044,6 +1062,44 @@ mod capture_on_acceptance {
         assert!(payments.capture_calls.lock().unwrap().is_empty());
         let saved = orders.0.lock().unwrap().iter().find(|o| o.id == order_id).cloned().unwrap();
         assert_eq!(saved.status, OrderStatus::Cancelled);
+    }
+
+    /// Field-ops' withdraw, as the handler sees it.
+    #[derive(Default)]
+    struct Withdrawn(Mutex<Vec<Uuid>>);
+    #[async_trait::async_trait]
+    impl crate::application::services::CourierDispatch for Withdrawn {
+        async fn offer(&self, _: Uuid, _: Uuid, _: f64, _: f64, _: f64, _: i64, _: i64, _: i64,
+                       _: Option<serde_json::Value>, _: Vec<Uuid>) -> anyhow::Result<Vec<Uuid>> {
+            unreachable!("never offers")
+        }
+        async fn withdraw(&self, _: Uuid, order_id: Uuid) -> anyhow::Result<u64> {
+            self.0.lock().unwrap().push(order_id);
+            Ok(0)
+        }
+    }
+
+    /// The order ended while the claim was on its way: the courier is freed.
+    #[tokio::test]
+    async fn a_claim_on_an_ended_order_frees_the_courier() {
+        let (mut cancelled, _) = authorized_online_order();
+        cancelled.cancel().unwrap();
+        let (mut refused, _) = authorized_online_order();
+        refused.legs.iter_mut().for_each(|l| l.status = LegStatus::Rejected);
+
+        for order in [cancelled, refused] {
+            let order_id = order.id;
+            let orders = Arc::new(Orders(Mutex::new(vec![order]), Default::default()));
+            let withdrawn = Arc::new(Withdrawn::default());
+            let h = handler(orders, Arc::new(Payments::default())).with_dispatch(withdrawn.clone());
+
+            h.handle(CourierEvent::Assigned {
+                tenant_id: TENANT, product: "omnideliv".into(), external_ref: order_id,
+                courier_id: Uuid::new_v4(), assignment_id: Uuid::new_v4(), courier_user_id: None,
+            }).await.unwrap();
+
+            assert_eq!(withdrawn.0.lock().unwrap().as_slice(), &[order_id]);
+        }
     }
 
     /// Kafka redelivers `Assigned` at least once — a second delivery for the

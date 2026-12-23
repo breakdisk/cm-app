@@ -148,17 +148,20 @@ async fn the_sweep_query_finds_exactly_the_orders_the_refusal_path_acts_on() {
     let mut claimed = f.order(&[Rejected], PaymentMethod::Cod, false).await;
     claimed.status = OrderStatus::Collecting;
     f.repo.save(&claimed).await.unwrap();
+    let mut claimed_card = f.order(&[Rejected], PaymentMethod::Online, true).await;
+    claimed_card.status = OrderStatus::Collecting;
+    f.repo.save(&claimed_card).await.unwrap();
     let table = f.table(&[Rejected]).await;
 
     let found = f.refused_ids().await;
 
     for (o, why) in [(&cod, "cash, all refused"), (&online, "online authorized, all refused"),
-                     (&failed_too, "rejected + failed")] {
+                     (&failed_too, "rejected + failed"), (&claimed, "a courier has a cash one")] {
         assert!(found.contains(&o.id), "{why} must be found");
     }
     for (o, why) in [(&unpaid, "online still pending"), (&mixed, "one restaurant accepted"),
                      (&waiting, "one restaurant has not answered"), (&no_legs, "no legs at all"),
-                     (&claimed, "a courier already has it"), (&table, "dine-in")] {
+                     (&claimed_card, "a courier has a card one"), (&table, "dine-in")] {
         assert!(!found.contains(&o.id), "{why} must not be found");
     }
 }
@@ -216,11 +219,12 @@ async fn the_cancel_is_guarded_on_tenant_status_and_fulfilment() {
             "another tenant's id moves nothing");
     assert_eq!(f.load(other_tenants.id).await.status, OrderStatus::Placed);
 
-    let mut claimed = f.order(&[Rejected], PaymentMethod::Cod, false).await;
+    let mut claimed = f.order(&[Rejected], PaymentMethod::Online, true).await;
+    claimed.payment_captured().unwrap();
     claimed.status = OrderStatus::Collecting;
     f.repo.save(&claimed).await.unwrap();
     assert!(!f.repo.cancel_refused_delivery(f.tenant, claimed.id, false).await.unwrap(),
-            "an order a courier holds is ops' business");
+            "a charged order a courier holds is ops' business");
     assert_eq!(f.load(claimed.id).await.status, OrderStatus::Collecting);
 
     let table = f.table(&[Rejected]).await;
@@ -317,4 +321,19 @@ async fn a_stale_save_does_not_undo_a_refusal() {
     f.repo.save(&stale).await.unwrap();
 
     assert_eq!(f.load(stale.id).await.cod_amount_cents(), 34_000 + 7_900);
+}
+
+#[tokio::test]
+async fn a_claimed_cash_order_cancels_and_drops_its_open_report() {
+    let Some(url) = database_url() else { return };
+    let f = Fixture::new(&url).await;
+    let mut o = f.order(&[Rejected], PaymentMethod::Cod, false).await;
+    o.status = OrderStatus::Collecting;
+    o.exception_raised(Uuid::new_v4());
+    f.repo.save(&o).await.unwrap();
+
+    assert!(f.repo.cancel_refused_delivery(f.tenant, o.id, false).await.unwrap());
+    let loaded = f.load(o.id).await;
+    assert_eq!(loaded.status, OrderStatus::Cancelled);
+    assert!(loaded.exception_open_at.is_none());
 }

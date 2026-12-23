@@ -277,6 +277,10 @@ pub const OFFER_JOBS: &str = "field-ops:offer-jobs";
 pub struct WithdrawRequest {
     pub product:      ProductKey,
     pub external_ref: Uuid,
+    /// The job is over, not only its offers: also free a courier who claimed it
+    /// and collected nothing.
+    #[serde(default)]
+    pub release_claimed: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -285,7 +289,8 @@ pub struct WithdrawResponse {
 }
 
 /// `POST /v1/field-ops/assignments/withdraw` — the offering product says the
-/// job is gone. Expires its still-open offers; a claimed one is left alone.
+/// job is gone. Expires its still-open offers; a claimed one is left alone
+/// unless `release_claimed` is asked.
 /// Tenant from the token, like every route here.
 async fn withdraw(
     State(st): State<Arc<AppState>>,
@@ -303,6 +308,21 @@ async fn withdraw(
             tracing::error!(err = %e, "withdraw failed");
             StatusCode::INTERNAL_SERVER_ERROR
         })?;
+    // After the offers, so nobody can claim between the two.
+    if req.release_claimed {
+        let released = st
+            .dispatch
+            .release_claims(claims.tenant_id, &req.product, req.external_ref)
+            .await
+            .map_err(|e| {
+                tracing::error!(err = %e, "claim release failed");
+                StatusCode::INTERNAL_SERVER_ERROR
+            })?;
+        if released > 0 {
+            tracing::warn!(external_ref = %req.external_ref, released,
+                "released a claimed job: the product ended it before any pickup");
+        }
+    }
     Ok(Json(WithdrawResponse { withdrawn }))
 }
 

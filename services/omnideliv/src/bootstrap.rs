@@ -275,7 +275,7 @@ pub async fn run() -> anyhow::Result<()> {
         telemetry.clone(),
         order_events.clone(),
         payments.clone(),
-    ).with_refund_policy(refund_policy));
+    ).with_refund_policy(refund_policy).with_dispatch(field_ops.clone()));
 
     match logisticos_events::consumer::KafkaConsumer::new(
         &cfg.kafka.brokers,

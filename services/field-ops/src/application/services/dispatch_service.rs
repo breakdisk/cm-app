@@ -625,6 +625,17 @@ impl DispatchService {
         self.assignments.expire_other_offers(tenant_id, product, external_ref, Uuid::nil()).await
     }
 
+    /// The job is over for whoever claimed it too (OmniDeliv: the order was
+    /// cancelled). See `AssignmentRepository::release_uncollected_claims`.
+    pub async fn release_claims(
+        &self,
+        tenant_id: Uuid,
+        product: &ProductKey,
+        external_ref: Uuid,
+    ) -> anyhow::Result<u64> {
+        self.assignments.release_uncollected_claims(tenant_id, product, external_ref).await
+    }
+
     /// A courier starts or ends their shift.
     ///
     /// This is the write that `find_available_near` reads. Without it a courier

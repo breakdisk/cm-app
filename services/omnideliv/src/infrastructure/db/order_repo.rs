@@ -393,7 +393,8 @@ impl OrderRepository for PgOrderRepository {
             SELECT o.tenant_id, o.id
               FROM omnideliv.orders o
              WHERE o.fulfilment = 'delivery'
-               AND o.status IN ('placed', 'awaiting_courier')
+               AND (o.status IN ('placed', 'awaiting_courier')
+                    OR (o.status = 'collecting' AND o.payment_method = 'cod'))
                AND (o.payment_method = 'cod' OR o.payment_status = 'authorized')
                AND EXISTS (SELECT 1 FROM omnideliv.order_vendor_legs l
                             WHERE l.order_id = o.id)
@@ -420,11 +421,14 @@ impl OrderRepository for PgOrderRepository {
             r#"
             UPDATE omnideliv.orders
                SET status         = 'cancelled',
-                   payment_status = CASE WHEN $3 THEN 'voided' ELSE payment_status END
+                   payment_status = CASE WHEN $3 THEN 'voided' ELSE payment_status END,
+                   exception_open_at = NULL,
+                   exception_open_id = NULL
              WHERE id         = $1
                AND tenant_id  = $2
                AND fulfilment = 'delivery'
-               AND status IN ('placed', 'awaiting_courier')
+               AND (status IN ('placed', 'awaiting_courier')
+                    OR (status = 'collecting' AND payment_method = 'cod'))
                AND (NOT $3 OR payment_status = 'authorized')
             "#,
         )
