@@ -9,7 +9,7 @@ const mockDispatch = jest.fn();
 jest.mock('react-redux', () => ({
   useDispatch: () => mockDispatch,
   useSelector: (select: (s: unknown) => unknown) => select({
-    auth: { name: 'Test User', loyaltyPts: 0, loyaltyPoints: 0, isGuest: false, kycStatus: 'none', verificationTier: 'none', email: null },
+    auth: { name: 'Test User', isGuest: false, kycStatus: 'none', verificationTier: 'none', email: null },
     prefs: {},
     shipments: { list: [] },
     tracking: { history: [] },

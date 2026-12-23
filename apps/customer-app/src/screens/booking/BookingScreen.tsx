@@ -415,7 +415,7 @@ export function BookingScreen({ route }: { route?: any }) {
 
   // ── Loyalty
   const [redeemPoints, setRedeemPoints] = useState(false);
-  const { points, reload: reloadPoints } = usePoints();
+  const { points, reload: reloadPoints } = usePoints(navigation);
 
   // Auto-detect shipment type
   const isIntl   = senderCountry !== receiverCountry;

@@ -83,7 +83,6 @@ jest.mock('react-redux', () => {
       const mockState = {
         auth: {
           name: 'Test User',
-          loyaltyPoints: 1000,
         },
         shipments: {
           list: [],
