@@ -25,6 +25,9 @@ class SessionManager @Inject constructor(
     fun isOfflineModeActive(): Boolean =
         cachedJwt.isNullOrBlank() && tokenStorage.getRefreshToken() != null
 
+    // Synchronized with the two compare-and-write functions below, so a sign-in
+    // cannot land between their comparison and their write.
+    @Synchronized
     fun saveTokens(jwt: String, refreshToken: String) {
         tokenStorage.saveJwt(jwt)
         tokenStorage.saveRefreshToken(refreshToken)
@@ -76,5 +79,17 @@ class SessionManager @Inject constructor(
     fun clearSession() {
         tokenStorage.clearAll()
         cachedJwt = null
+    }
+
+    /**
+     * Ends the session after a failed refresh, but only if it still holds the
+     * token that was spent. A driver who signed out and in again meanwhile has a
+     * new session, which that failure says nothing about.
+     */
+    @Synchronized
+    fun clearSessionIfUnchanged(spent: String): Boolean {
+        if (tokenStorage.getRefreshToken() != spent) return false
+        clearSession()
+        return true
     }
 }

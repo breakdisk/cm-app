@@ -122,6 +122,20 @@ async fn a_public_endpoint_is_saved_and_an_empty_one_clears_it() {
     assert_eq!(repo.0.lock().unwrap().api_endpoint, None);
 }
 
+#[tokio::test]
+async fn an_empty_phone_clears_it_and_a_missing_one_keeps_it() {
+    let (svc, repo) = service(None);
+    let id = repo.0.lock().unwrap().id.inner();
+    let phone = || repo.0.lock().unwrap().contact_phone.clone();
+
+    svc.update(id, change(None, Some(" +971500000001 "))).await.expect("set");
+    assert_eq!(phone().as_deref(), Some("+971500000001"));
+    svc.update(id, change(None, None)).await.expect("not sent");
+    assert_eq!(phone().as_deref(), Some("+971500000001"));
+    svc.update(id, change(None, Some("  "))).await.expect("cleared");
+    assert_eq!(phone(), None);
+}
+
 /// A local carrier system answering `status`, counting what reaches it.
 async fn carrier_system(status: u16, location: Option<String>, body: String) -> (SocketAddr, Arc<AtomicUsize>) {
     let hits = Arc::new(AtomicUsize::new(0));

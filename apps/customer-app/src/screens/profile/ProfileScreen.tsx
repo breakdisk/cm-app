@@ -15,8 +15,7 @@ import { useNavigation } from "@react-navigation/native";
 import type { RootState, AppDispatch } from "../../store";
 import { authActions, prefsActions } from "../../store";
 import type { KycStatus } from "../../store";
-import { unregisterPushToken } from "../../services/notifications";
-import { logout as logoutApi } from "../../services/api/auth";
+import { signOut } from "../../services/signOut";
 import { complianceApi, backendStatusToKyc } from "../../services/api/compliance";
 import { T } from "../shared/screenTheme";
 import { MoveBack } from "../shared/MoveBack";
@@ -242,19 +241,7 @@ export function ProfileScreen() {
       {
         text: "Sign Out",
         style: "destructive",
-        onPress: async () => {
-          // Order matters: unregister push first (it takes the access token
-          // before it is wiped), then wipe SecureStore, then reset Redux.
-          // logoutApi tells the server without waiting for it, so this works
-          // offline.
-          unregisterPushToken().catch(() => {});
-          try {
-            await logoutApi();
-          } catch {
-            // Sign out of the app even if the store could not be cleared.
-          }
-          dispatch(authActions.logout());
-        },
+        onPress: () => signOut(dispatch),
       },
     ]);
   }
