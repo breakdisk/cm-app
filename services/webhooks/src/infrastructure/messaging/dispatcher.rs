@@ -12,6 +12,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures::stream::{self, StreamExt};
 use hmac::{Hmac, Mac};
 use logisticos_outbound::{read_capped, refusal, OutboundClient};
 use rdkafka::{
@@ -50,6 +51,8 @@ const SUBSCRIBED_TOPICS: &[&str] = &[
 ];
 
 const MAX_RETRY_ATTEMPTS: u32 = 3;
+/// How many of one event's subscribers are sent to at the same time.
+const MAX_PARALLEL_DELIVERIES: usize = 16;
 const REQUEST_TIMEOUT_SECS: u64 = 10;
 const MAX_RESPONSE_BYTES: usize = 4096;
 
@@ -153,9 +156,14 @@ pub async fn handle(
         "data":       envelope.data,
     }))?;
 
-    for w in subscribers {
-        deliver_with_retry(http, webhook_repo, delivery_repo, &w.url, &w.id, &w.tenant_id, &w.secret, &envelope.event_type, &envelope.data, &body).await;
-    }
+    // All are awaited before the offset is committed, so each receiver gets events
+    // in order; a slow receiver still holds back the NEXT event (accepted).
+    let (event_type, data, body) = (envelope.event_type.as_str(), &envelope.data, body.as_slice());
+    stream::iter(subscribers)
+        .for_each_concurrent(MAX_PARALLEL_DELIVERIES, |w| async move {
+            deliver_with_retry(http, webhook_repo, delivery_repo, &w.url, &w.id, &w.tenant_id, &w.secret, event_type, data, body).await;
+        })
+        .await;
     Ok(())
 }
 
