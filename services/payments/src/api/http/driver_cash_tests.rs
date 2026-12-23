@@ -1,0 +1,457 @@
+//! Driver cash from delivery to merchant payout, against a real database.
+//! Skipped locally when DATABASE_URL is unset; fatal in CI.
+
+use std::sync::Arc;
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use chrono::NaiveDate;
+use logisticos_auth::claims::Claims;
+use logisticos_auth::jwt::JwtService;
+use logisticos_auth::rbac::default_permissions_for_role;
+use logisticos_events::producer::KafkaProducer;
+use logisticos_events::topics;
+use logisticos_types::invoice::InvoiceType;
+use serde_json::{json, Value};
+use sqlx::PgPool;
+use tower::ServiceExt;
+use uuid::Uuid;
+
+use super::{router, AppState};
+use crate::application::commands::CreateCodBatchCommand;
+use crate::application::services::invoice_service::InvoiceSequenceSource;
+use crate::application::services::*;
+use crate::domain::repositories::{ShipmentBillingDto, ShipmentBillingSource};
+use crate::infrastructure::db::*;
+use crate::infrastructure::messaging::pod_consumer::handle_pod_captured;
+use crate::infrastructure::messaging::test_support::{pool, Broker};
+
+struct Sequence;
+
+#[async_trait::async_trait]
+impl InvoiceSequenceSource for Sequence {
+    async fn next_sequence(&self, _t: InvoiceType, _c: &str, _p: NaiveDate) -> anyhow::Result<u32> {
+        Ok(u32::try_from(Uuid::new_v4().as_u128() % 99_999).unwrap_or(0) + 1)
+    }
+}
+
+/// Every shipment belongs to one merchant.
+struct Intake(Uuid);
+
+#[async_trait::async_trait]
+impl ShipmentBillingSource for Intake {
+    async fn fetch(&self, shipment_id: Uuid) -> anyhow::Result<ShipmentBillingDto> {
+        Ok(ShipmentBillingDto {
+            shipment_id,
+            awb: crate::infrastructure::messaging::test_support::awb(),
+            merchant_id: self.0,
+            currency: "PHP".into(),
+            base_freight_cents: 1_000,
+            fuel_surcharge_cents: 0,
+            insurance_cents: 0,
+            total_cents: 1_000,
+        })
+    }
+}
+
+struct App {
+    router:   axum::Router,
+    jwt:      Arc<JwtService>,
+    pool:     PgPool,
+    cod:      Arc<CodService>,
+    batches:  Arc<CodRemittanceService>,
+    invoices: Arc<InvoiceService>,
+    merchant: Uuid,
+    _broker:  Broker,
+}
+
+fn app(pool: PgPool) -> App {
+    let broker = Broker::start(&[topics::COD_COLLECTED, topics::COD_REMITTED, topics::INVOICE_GENERATED]);
+    let kafka = Arc::new(KafkaProducer::new(&broker.addr).expect("producer"));
+    let jwt = Arc::new(JwtService::new("test-only-signing-key-0123456789abcdef", 3600, 86_400));
+    let merchant = Uuid::new_v4();
+    let intake = Arc::new(Intake(merchant));
+    let invoices = Arc::new(PgInvoiceRepository::new(pool.clone()));
+    let cod = Arc::new(PgCodRepository::new(pool.clone()));
+    let wallets = Arc::new(PgWalletRepository::new(pool.clone()));
+    let accounts = Arc::new(PgMerchantBillingAccountRepository::new(pool.clone()));
+    let invoice_service = Arc::new(InvoiceService::new(invoices, kafka.clone(), Arc::new(Sequence), intake.clone()));
+    let cod_service = Arc::new(CodService::new(cod.clone(), intake.clone(), kafka.clone()));
+    let cod_remittance_service = Arc::new(CodRemittanceService::new(
+        cod,
+        Arc::new(PgCodRemittanceBatchRepository::new(pool.clone())),
+        kafka.clone(),
+        accounts.clone(),
+    ));
+    let state = Arc::new(AppState {
+        invoice_service: invoice_service.clone(),
+        cod_service: cod_service.clone(),
+        cod_remittance_service: cod_remittance_service.clone(),
+        wallet_service: Arc::new(WalletService::new(wallets.clone())),
+        billing_service: Arc::new(BillingAggregationService::new(
+            Arc::new(PgBillingRunRepository::new(pool.clone())),
+            intake,
+            invoice_service.clone(),
+        )),
+        jwt: jwt.clone(),
+        merchant_billing_account_repo: accounts,
+        commission_query: Arc::new(crate::application::queries::CommissionBreakdownQuery::new(pool.clone())),
+        partner_bonus_repo: Arc::new(partner_bonus_repo::PgPartnerBonusRepo::new(pool.clone())),
+        withdrawal_service: Arc::new(WithdrawalService::new(
+            wallets,
+            Arc::new(PgWithdrawalRequestRepository::new(pool.clone())),
+            kafka.clone(),
+        )),
+        pdf_renderer: None,
+        driver_ledger_repo: Arc::new(PgDriverLedgerRepository::new(pool.clone())),
+        driver_cash: Arc::new(PgDriverCashRepository::new(pool.clone())),
+        payment_intent_service: None,
+        subscription_service: Arc::new(SubscriptionService::new(
+            Arc::new(PgSubscriptionRepository::new(pool.clone())),
+            None,
+            None,
+            kafka,
+            "http://localhost".into(),
+        )),
+    });
+    App {
+        router: router(state),
+        jwt,
+        pool,
+        cod: cod_service,
+        batches: cod_remittance_service,
+        invoices: invoice_service,
+        merchant,
+        _broker: broker,
+    }
+}
+
+impl App {
+    fn token(&self, tenant: Uuid, role: &str, partner: Option<Uuid>) -> String {
+        let permissions = default_permissions_for_role(role).into_iter().map(str::to_owned).collect();
+        let claims = Claims::new(
+            Uuid::new_v4(), tenant, "t".into(), "business".into(), "a@test.invalid".into(),
+            vec![role.to_owned()], permissions, 3600,
+        )
+        .with_partner(partner);
+        self.jwt.issue_access_token(claims).expect("token")
+    }
+
+    async fn call(&self, method: &str, uri: &str, token: &str, body: Value) -> (StatusCode, Value) {
+        let request = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .expect("request");
+        let response = self.router.clone().oneshot(request).await.expect("response");
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.expect("body");
+        (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    }
+
+    async fn pod(&self, event: &Value) {
+        handle_pod_captured(self.cod.clone(), self.invoices.clone(), event.clone())
+            .await
+            .expect("pod.captured");
+    }
+
+    /// A delivery on which the driver took `cents` in cash.
+    async fn deliver(&self, tenant: Uuid, driver: Uuid, cents: i64) -> Uuid {
+        let event = pod_event(tenant, driver, cents);
+        self.pod(&event).await;
+        shipment_of(&event)
+    }
+
+    async fn hand_in(&self, token: &str, driver: Uuid, cents: i64, key: &str) -> (StatusCode, Value) {
+        let uri = format!("/v1/driver-cash/{driver}/hand-ins");
+        self.call("POST", &uri, token, json!({ "amount_cents": cents, "idempotency_key": key })).await
+    }
+
+    async fn balance(&self, tenant: Uuid, driver: Uuid) -> i64 {
+        sqlx::query_scalar(
+            "SELECT COALESCE(SUM(balance_cents), 0)::BIGINT FROM payments.driver_ledgers
+              WHERE tenant_id = $1 AND driver_id = $2",
+        )
+        .bind(tenant).bind(driver)
+        .fetch_one(&self.pool).await.expect("balance")
+    }
+
+    async fn entries(&self, tenant: Uuid, kind: &str) -> i64 {
+        sqlx::query_scalar(
+            "SELECT COUNT(*) FROM payments.driver_ledger_entries e
+               JOIN payments.driver_ledgers l ON l.id = e.ledger_id
+              WHERE l.tenant_id = $1 AND e.kind = $2",
+        )
+        .bind(tenant).bind(kind)
+        .fetch_one(&self.pool).await.expect("entries")
+    }
+
+    async fn handed_in(&self, shipment: Uuid) -> bool {
+        sqlx::query_scalar("SELECT handed_in_at IS NOT NULL FROM payments.cod_collections WHERE shipment_id = $1")
+            .bind(shipment)
+            .fetch_one(&self.pool).await.expect("cod row")
+    }
+
+    async fn batch(&self, tenant: Uuid) -> Result<crate::domain::entities::CodRemittanceBatch, logisticos_errors::AppError> {
+        self.batches
+            .create_batch(CreateCodBatchCommand {
+                tenant_id: tenant,
+                merchant_id: self.merchant,
+                cutoff_date: chrono::Utc::now().date_naive(),
+            })
+            .await
+    }
+
+    async fn wallet(&self, tenant: Uuid) -> (i64, i64) {
+        sqlx::query_as(
+            "SELECT COALESCE((SELECT SUM(balance_cents) FROM payments.wallets WHERE tenant_id = $1), 0)::BIGINT,
+                    (SELECT COUNT(*) FROM payments.wallet_transactions WHERE tenant_id = $1)",
+        )
+        .bind(tenant)
+        .fetch_one(&self.pool).await.expect("wallet")
+    }
+}
+
+fn pod_event(tenant: Uuid, driver: Uuid, cents: i64) -> Value {
+    json!({
+        "tenant_id": tenant,
+        "data": {
+            "pod_id": Uuid::new_v4(), "shipment_id": Uuid::new_v4(), "driver_id": driver,
+            "captured_at": "2026-12-23T01:00:00Z", "lat": null, "lng": null,
+            "cod_amount_cents": cents,
+        }
+    })
+}
+
+fn shipment_of(event: &Value) -> Uuid {
+    event["data"]["shipment_id"].as_str().and_then(|s| s.parse().ok()).expect("shipment")
+}
+
+#[tokio::test]
+async fn cash_at_delivery_is_debited_to_the_driver_once() {
+    let Some(db) = pool().await else { return };
+    let app = app(db);
+    let (tenant, driver) = (Uuid::new_v4(), Uuid::new_v4());
+    let event = pod_event(tenant, driver, 5_000);
+
+    app.pod(&event).await;
+    app.pod(&event).await;
+    assert_eq!(app.balance(tenant, driver).await, 5_000);
+    assert_eq!(app.entries(tenant, "cod_debit").await, 1);
+
+    let other = pod_event(tenant, driver, 700);
+    tokio::join!(app.pod(&other), app.pod(&other), app.pod(&other));
+    assert_eq!(app.balance(tenant, driver).await, 5_700);
+    assert_eq!(app.entries(tenant, "cod_debit").await, 2);
+}
+
+/// A row from before this release was never debited, and a late repeat of its
+/// event must not put cash on the driver that the old flow already dealt with.
+#[tokio::test]
+async fn a_row_from_the_old_flow_is_not_debited_and_is_still_batched() {
+    let Some(db) = pool().await else { return };
+    let app = app(db);
+    let (tenant, driver) = (Uuid::new_v4(), Uuid::new_v4());
+    let event = pod_event(tenant, driver, 900);
+    sqlx::query(
+        "INSERT INTO payments.cod_collections
+             (id, tenant_id, merchant_id, shipment_id, driver_id, pod_id, amount_cents,
+              currency, status, collected_at)
+         VALUES (gen_random_uuid(), $1, $2, $3, $4, gen_random_uuid(), 900, 'PHP', 'collected', NOW())",
+    )
+    .bind(tenant).bind(app.merchant).bind(shipment_of(&event)).bind(driver)
+    .execute(&app.pool).await.expect("old row");
+
+    app.pod(&event).await;
+    assert_eq!(app.balance(tenant, driver).await, 0);
+    assert_eq!(app.batch(tenant).await.expect("batch").gross_cents, 900);
+}
+
+#[tokio::test]
+async fn hand_ins_cover_the_oldest_cash_first_and_only_covered_cash_is_batched() {
+    let Some(db) = pool().await else { return };
+    let app = app(db);
+    let (tenant, driver) = (Uuid::new_v4(), Uuid::new_v4());
+    let finance = app.token(tenant, "finance", None);
+    let first = app.deliver(tenant, driver, 1_000).await;
+    let second = app.deliver(tenant, driver, 2_000).await;
+    assert!(app.batch(tenant).await.is_err(), "nothing is handed in yet");
+
+    let (status, body) = app.call("GET", "/v1/driver-cash", &finance, Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"][0]["driver_id"], json!(driver));
+    assert_eq!(body["data"][0]["balance_cents"], 3_000);
+    let oldest = body["data"][0]["oldest_unpaid_at"].clone();
+    assert!(oldest.is_string());
+
+    // 2,500 pays the first in full and only part of the second.
+    let (status, body) = app.hand_in(&finance, driver, 2_500, "k1").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(app.handed_in(first).await);
+    assert!(!app.handed_in(second).await);
+    assert_eq!(app.batch(tenant).await.expect("batch").gross_cents, 1_000);
+
+    let (_, body) = app.call("GET", "/v1/driver-cash", &finance, Value::Null).await;
+    assert_eq!(body["data"][0]["balance_cents"], 500);
+    assert_ne!(body["data"][0]["oldest_unpaid_at"], oldest, "the first delivery is paid");
+
+    let (status, _) = app.hand_in(&finance, driver, 500, "k2").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(app.handed_in(second).await);
+    assert_eq!(app.batch(tenant).await.expect("batch").gross_cents, 2_000);
+    let (_, body) = app.call("GET", "/v1/driver-cash", &finance, Value::Null).await;
+    assert_eq!(body["data"], json!([]));
+}
+
+#[tokio::test]
+async fn a_hand_in_is_refused_for_the_wrong_amount_person_or_tenant() {
+    let Some(db) = pool().await else { return };
+    let app = app(db);
+    let (tenant, driver) = (Uuid::new_v4(), Uuid::new_v4());
+    app.deliver(tenant, driver, 1_000).await;
+    let finance = app.token(tenant, "finance", None);
+
+    for cents in [0, -1, 1_001] {
+        let (status, _) = app.hand_in(&finance, driver, cents, &format!("bad{cents}")).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{cents}");
+    }
+    let (status, _) = app.hand_in(&finance, driver, 100, "").await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "no key");
+
+    for role in ["dispatcher", "merchant", "driver", "partner", "readonly"] {
+        let token = app.token(tenant, role, None);
+        let (status, _) = app.hand_in(&token, driver, 100, "role").await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{role}");
+        let (status, _) = app.call("GET", "/v1/driver-cash", &token, Value::Null).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{role}");
+    }
+    let bound = app.token(tenant, "finance", Some(Uuid::new_v4()));
+    let (status, _) = app.hand_in(&bound, driver, 100, "partner").await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let stranger = app.token(Uuid::new_v4(), "finance", None);
+    let (status, _) = app.hand_in(&stranger, driver, 100, "other").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (_, body) = app.call("GET", "/v1/driver-cash", &stranger, Value::Null).await;
+    assert_eq!(body["data"], json!([]));
+
+    assert_eq!(app.balance(tenant, driver).await, 1_000);
+    assert_eq!(app.entries(tenant, "remittance").await, 0);
+
+    for role in ["admin", "tenant_admin", "finance"] {
+        let (status, _) = app.hand_in(&app.token(tenant, role, None), driver, 100, role).await;
+        assert_eq!(status, StatusCode::OK, "{role}");
+    }
+}
+
+#[tokio::test]
+async fn a_repeated_or_concurrent_hand_in_is_recorded_once() {
+    let Some(db) = pool().await else { return };
+    let app = app(db);
+    let (tenant, driver) = (Uuid::new_v4(), Uuid::new_v4());
+    let finance = app.token(tenant, "finance", None);
+    app.deliver(tenant, driver, 1_000).await;
+
+    let (a, b) = tokio::join!(
+        app.hand_in(&finance, driver, 600, "same"),
+        app.hand_in(&finance, driver, 600, "same"),
+    );
+    assert_eq!((a.0, b.0), (StatusCode::OK, StatusCode::OK), "{} {}", a.1, b.1);
+    assert_eq!(a.1, b.1);
+    let again = app.hand_in(&finance, driver, 600, "same").await;
+    assert_eq!(again.1, a.1);
+    assert_eq!(app.balance(tenant, driver).await, 400);
+    assert_eq!(app.entries(tenant, "remittance").await, 1);
+
+    let (status, _) = app.hand_in(&finance, driver, 100, "same").await;
+    assert_eq!(status, StatusCode::CONFLICT, "one key, one hand-in");
+
+    // Two different hand-ins of everything that is left: only one can be true.
+    let (a, b) = tokio::join!(
+        app.hand_in(&finance, driver, 400, "x"),
+        app.hand_in(&finance, driver, 400, "y"),
+    );
+    let mut statuses = [a.0.as_u16(), b.0.as_u16()];
+    statuses.sort_unstable();
+    assert_eq!(statuses, [200, 422]);
+    assert_eq!(app.balance(tenant, driver).await, 0);
+}
+
+#[tokio::test]
+async fn confirming_a_batch_credits_the_wallet_once_and_records_who() {
+    let Some(db) = pool().await else { return };
+    let app = app(db);
+    let (tenant, driver) = (Uuid::new_v4(), Uuid::new_v4());
+    let finance = app.token(tenant, "finance", None);
+    app.deliver(tenant, driver, 10_000).await;
+    app.hand_in(&finance, driver, 10_000, "all").await;
+    let batch = app.batch(tenant).await.expect("batch");
+    let uri = format!("/v1/cod/batches/{}/confirm", batch.id);
+
+    let (status, body) = app.call("GET", "/v1/cod/batches?status=created", &finance, Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"][0]["id"], json!(batch.id));
+
+    for role in ["dispatcher", "merchant", "driver"] {
+        let token = app.token(tenant, role, None);
+        let (status, _) = app.call("POST", &uri, &token, json!({})).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{role}");
+        let (status, _) = app.call("GET", "/v1/cod/batches", &token, Value::Null).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{role}");
+    }
+    let stranger = app.token(Uuid::new_v4(), "finance", None);
+    let (status, _) = app.call("POST", &uri, &stranger, json!({})).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (_, body) = app.call("GET", "/v1/cod/batches", &stranger, Value::Null).await;
+    assert_eq!(body["data"], json!([]));
+    assert_eq!(app.wallet(tenant).await, (0, 0), "no wallet yet");
+
+    let (a, b, c) = tokio::join!(
+        app.call("POST", &uri, &finance, json!({})),
+        app.call("POST", &uri, &finance, json!({})),
+        app.call("POST", &uri, &finance, json!({})),
+    );
+    for (status, body) in [a, b, c] {
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["data"]["status"], "paid");
+    }
+    assert_eq!(app.wallet(tenant).await, (batch.net_cents, 1));
+    let confirmed: bool = sqlx::query_scalar(
+        "SELECT confirmed_by IS NOT NULL FROM payments.cod_remittance_batches WHERE id = $1",
+    )
+    .bind(batch.id)
+    .fetch_one(&app.pool).await.expect("batch row");
+    assert!(confirmed);
+}
+
+#[tokio::test]
+async fn a_batch_the_wallet_cannot_take_is_refused_before_anything_is_written() {
+    let Some(db) = pool().await else { return };
+    let app = app(db);
+    let (tenant, driver) = (Uuid::new_v4(), Uuid::new_v4());
+    let finance = app.token(tenant, "finance", None);
+    app.deliver(tenant, driver, 10_000).await;
+    app.hand_in(&finance, driver, 10_000, "all").await;
+    let batch = app.batch(tenant).await.expect("batch");
+    sqlx::query(
+        "INSERT INTO payments.wallets (id, tenant_id, owner_type, owner_id, balance_cents, currency,
+             version, reserved_cents, created_at, updated_at)
+         VALUES (gen_random_uuid(), $1, 'merchant', $1, 0, 'USD', 0, 0, NOW(), NOW())",
+    )
+    .bind(tenant)
+    .execute(&app.pool).await.expect("wallet");
+
+    let uri = format!("/v1/cod/batches/{}/confirm", batch.id);
+    let (status, _) = app.call("POST", &uri, &finance, json!({})).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let untouched: (String, i64) = sqlx::query_as(
+        "SELECT b.status, (SELECT COUNT(*) FROM payments.cod_collections c
+                            WHERE c.batch_id = b.id AND c.status = 'in_batch')
+           FROM payments.cod_remittance_batches b WHERE b.id = $1",
+    )
+    .bind(batch.id)
+    .fetch_one(&app.pool).await.expect("batch row");
+    assert_eq!(untouched, ("created".to_owned(), 1));
+}

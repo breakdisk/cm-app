@@ -57,7 +57,7 @@ impl PodConsumer {
     }
 }
 
-async fn handle_pod_captured(
+pub(crate) async fn handle_pod_captured(
     cod_service:     Arc<CodService>,
     invoice_service: Arc<InvoiceService>,
     json:            serde_json::Value,
