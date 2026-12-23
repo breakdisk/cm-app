@@ -11,8 +11,10 @@ use chrono::{DateTime, Duration, Utc};
 
 use crate::application::services::order_payments::OrderPayments;
 use crate::application::services::order_refunds::{request_refund, settle_payment, RefundPolicy};
-use crate::application::services::{offer_withdrawal, CourierDispatch};
-use crate::infrastructure::messaging::{NoopOrderEvents, OrderEvents};
+use crate::application::services::{authorization_followup, offer_withdrawal, CourierDispatch};
+use crate::infrastructure::messaging::{
+    NoopOrderEvents, NoopVendorLegEvents, OrderEvents, VendorLegEvents,
+};
 use crate::domain::entities::{
     telemetry::event_type, Order, OrderStatus, PaymentMethod, PaymentStatus, TelemetryEvent,
 };
@@ -75,6 +77,8 @@ pub struct RecoveryService {
     /// Tells the customer an order was cancelled. Defaults to a no-op so a
     /// caller that has no broker (and every test) need not supply one.
     events:    Arc<dyn OrderEvents>,
+    /// Tells stores of a paid order the payment consumer did not finish.
+    vendor_events: Arc<dyn VendorLegEvents>,
     refund_policy: RefundPolicy,
 }
 
@@ -220,6 +224,7 @@ impl RecoveryService {
         Self {
             orders, telemetry, dispatch, payments, online_no_courier_timeout_mins,
             events: Arc::new(NoopOrderEvents),
+            vendor_events: Arc::new(NoopVendorLegEvents),
             refund_policy: RefundPolicy::default(),
         }
     }
@@ -228,6 +233,12 @@ impl RecoveryService {
     #[must_use]
     pub fn with_events(mut self, events: Arc<dyn OrderEvents>) -> Self {
         self.events = events;
+        self
+    }
+
+    #[must_use]
+    pub fn with_vendor_events(mut self, events: Arc<dyn VendorLegEvents>) -> Self {
+        self.vendor_events = events;
         self
     }
 
@@ -303,6 +314,8 @@ impl RecoveryService {
         }
 
         let now = Utc::now();
+        // Before the list below is read, so it sees what this records.
+        self.complete_authorizations(now).await;
         let stuck = self.orders.find_awaiting_courier().await?;
         let mut escalated = 0;
 
@@ -423,6 +436,44 @@ impl RecoveryService {
         offer_withdrawal::retry_pending(&*self.orders, &*self.dispatch).await;
 
         Ok(escalated)
+    }
+
+    /// Finishes what the payment consumer could not: a paid, `placed` order
+    /// whose stores were not told or whose courier offer failed. A hold younger
+    /// than the grace window may still be in the consumer's hands, and one past
+    /// the no-courier timeout is about to be released.
+    async fn complete_authorizations(&self, now: DateTime<Utc>) {
+        let owed = match self.orders.find_authorization_owed().await {
+            Ok(o) => o,
+            Err(e) => {
+                tracing::error!(err = %e, "could not list authorized orders still to be offered");
+                return;
+            }
+        };
+        let deps = authorization_followup::Deps {
+            orders: &*self.orders, telemetry: &*self.telemetry, dispatch: &*self.dispatch,
+            vendor_events: &self.vendor_events,
+        };
+        for (tenant_id, order_id) in owed {
+            let order = match self.orders.find_by_id(tenant_id, order_id).await {
+                Ok(Some(o)) => o,
+                Ok(None) => continue,
+                Err(e) => {
+                    tracing::error!(%order_id, err = %e, "could not load an authorized order");
+                    continue;
+                }
+            };
+            let age = now - order.payment_authorized_at.unwrap_or(order.placed_at);
+            if age < Duration::minutes(GRACE_MINUTES)
+                || age >= Duration::minutes(self.online_no_courier_timeout_mins)
+            {
+                continue;
+            }
+            if let Err(e) = authorization_followup::complete(&deps, &order).await {
+                tracing::error!(%order_id, err = %e,
+                    "could not offer a paid order — will retry next sweep tick");
+            }
+        }
     }
 
     /// The no-courier timeout for a prepaid order: if nobody has accepted the
