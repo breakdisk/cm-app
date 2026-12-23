@@ -7,7 +7,8 @@ export async function POST() {
       ? "https://os.cargomarket.net"
       : "http://localhost:3004";
 
-  const res = NextResponse.redirect(new URL("/", baseUrl));
+  // 303 so the browser follows a form POST with a GET; the default 307 would POST again.
+  const res = NextResponse.redirect(new URL("/", baseUrl), 303);
   clearAllAuthCookies(res);
   return res;
 }

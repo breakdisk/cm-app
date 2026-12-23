@@ -1,9 +1,9 @@
 "use client";
 
 import { useState, type ReactNode } from "react";
-import { usePathname, useRouter } from "next/navigation";
+import { usePathname } from "next/navigation";
 import Link from "next/link";
-import { clearAuthCache } from "@/lib/auth/auth-fetch";
+import { signOut } from "@/lib/auth/sign-out";
 import { motion, AnimatePresence } from "framer-motion";
 import {
   LayoutDashboard,
@@ -226,8 +226,9 @@ function SuspendedScreen() {
 function DashboardLayoutInner({ children }: DashboardLayoutProps) {
   const [collapsed,   setCollapsed]   = useState(false);
   const [mobileOpen,  setMobileOpen]  = useState(false);
+  const [signingOut,  setSigningOut]  = useState(false);
+  const [signOutFailed, setSignOutFailed] = useState(false);
   const pathname  = usePathname();
-  const router    = useRouter();
   const pageTitle = getPageTitle(pathname);
 
   const { carrier, loading: carrierLoading } = useCarrier();
@@ -251,6 +252,14 @@ function DashboardLayoutInner({ children }: DashboardLayoutProps) {
     (carrier.status === "pending_verification" || carrier.status === "suspended") &&
     !isSettingsRoute;
 
+  async function handleSignOut() {
+    setSigningOut(true);
+    setSignOutFailed(false);
+    if (await signOut()) return;
+    setSigningOut(false);
+    setSignOutFailed(true);
+  }
+
   return (
     <div className="flex min-h-screen bg-canvas font-sans antialiased">
       {/* ── Mobile backdrop ──────────────────────────────────────────────── */}
@@ -267,6 +276,15 @@ function DashboardLayoutInner({ children }: DashboardLayoutProps) {
           />
         )}
       </AnimatePresence>
+
+      {signOutFailed && (
+        <p
+          role="alert"
+          className="fixed bottom-32 left-3 z-[60] w-max max-w-[min(18rem,calc(100vw-1.5rem))] rounded-lg border border-red-signal/40 bg-canvas-100 px-3 py-2 text-xs text-red-signal shadow-glass"
+        >
+          Sign-out failed. You are still signed in. Try again.
+        </p>
+      )}
 
       {/* ── Sidebar ─────────────────────────────────────────────────────── */}
       <aside
@@ -395,10 +413,12 @@ function DashboardLayoutInner({ children }: DashboardLayoutProps) {
           </div>
 
           <button
-            onClick={() => { clearAuthCache(); router.push("/auth/login"); }}
+            onClick={handleSignOut}
+            disabled={signingOut}
             className={cn(
               "group flex w-full items-center gap-3 rounded-lg px-3 py-2",
               "text-xs text-white/40 transition-all hover:bg-red-surface hover:text-red-signal",
+              "disabled:opacity-50",
               collapsed && "justify-center"
             )}
           >
