@@ -11,7 +11,7 @@ use sqlx::{ConnectOptions, PgPool};
 use uuid::Uuid;
 
 use logisticos_dispatch::infrastructure::db::{
-    CanEnd, ClaimOutcome, DispatchQueueRepository, DispatchQueueRow, EndedRelease, HoldOutcome, PgDispatchQueueRepository,
+    CancelOutcome, CanEnd, ClaimOutcome, DispatchQueueRepository, ReleaseCause, DispatchQueueRow, EndedRelease, HoldOutcome, PgDispatchQueueRepository,
     PgTaskOfferRepository,
 };
 
@@ -86,6 +86,7 @@ impl Scratch {
                 id          UUID PRIMARY KEY DEFAULT gen_random_uuid(),
                 route_id    UUID NOT NULL,
                 shipment_id UUID NOT NULL,
+                driver_id   UUID NOT NULL DEFAULT gen_random_uuid(),
                 task_type   TEXT NOT NULL DEFAULT 'delivery',
                 status      TEXT NOT NULL DEFAULT 'pending'
              )",
@@ -372,13 +373,13 @@ db_test!(admin_cancel_dispatch_refuses_a_marketplace_row, |_pool, repo| {
     repo.claim_held_for_marketplace(t, s, a, asg).await.unwrap();
 
     // Ops' cancel-dispatch must not hand a truck booking to the platform sweeper.
-    assert!(!repo.cancel_dispatch(s, t).await.unwrap());
+    assert_eq!(repo.cancel_dispatch(s, t, ReleaseCause::Ops).await.unwrap(), CancelOutcome::MarketplaceBooking);
     assert_eq!(state(&repo, s).await, ("dispatched".into(), Some(a)));
 
     // An ordinary dispatched row is still cancellable.
     let (t2, s2) = queued(&repo).await;
     repo.mark_dispatched(s2).await.unwrap();
-    assert!(repo.cancel_dispatch(s2, t2).await.unwrap());
+    assert_eq!(repo.cancel_dispatch(s2, t2, ReleaseCause::Ops).await.unwrap(), CancelOutcome::Released(vec![]));
     assert_eq!(state(&repo, s2).await.0, "pending");
 });
 

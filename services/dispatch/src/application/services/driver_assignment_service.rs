@@ -4,7 +4,7 @@ use logisticos_types::{Coordinates, DriverId, RouteId, TenantId, VehicleId};
 use logisticos_events::{producer::KafkaProducer, topics, envelope::Event};
 use tokio::sync::Mutex;
 use uuid::Uuid;
-use crate::infrastructure::db::{ComplianceCache, DispatchQueueRepository};
+use crate::infrastructure::db::{CancelOutcome, ComplianceCache, DispatchQueueRepository, ReleaseCause};
 
 use crate::{
     application::commands::{
@@ -678,9 +678,8 @@ impl DriverAssignmentService {
 
             // 5. Create assignment
             let mut assignment = DriverAssignment::new(tenant_id.clone(), driver_id.clone(), route_id.clone());
-            if matches!(mode, ClaimMode::Marketplace { .. }) {
-                assignment.id = assignment_id;
-            }
+            // Known out here so a failed dispatch can release exactly this one.
+            assignment.id = assignment_id;
             // The leg count is recorded in the same INSERT as the assignment.
             self.assignment_repo
                 .save_with_expected_tasks(
@@ -714,7 +713,9 @@ impl DriverAssignmentService {
             Err(e) => {
                 let reverted = match mode {
                     ClaimMode::Pending => self.queue_repo
-                        .cancel_dispatch(shipment_id, tenant_id.inner()).await,
+                        .cancel_dispatch(shipment_id, tenant_id.inner(), ReleaseCause::DispatchFailed(assignment_id))
+                        .await
+                        .map(|outcome| matches!(outcome, CancelOutcome::Released(_))),
                     ClaimMode::Marketplace { booking_id } => self.queue_repo
                         .revert_marketplace_claim(tenant_id.inner(), shipment_id, booking_id).await,
                 };
@@ -879,6 +880,23 @@ impl DriverAssignmentService {
                 && r.status == "dispatched"
                 && r.marketplace_booking_id == Some(req.booking_id)
         }))
+    }
+
+    /// Admin operation: take a dispatched shipment off its driver and put it
+    /// back in the queue.
+    pub async fn cancel_dispatch(&self, tenant_id: &TenantId, shipment_id: Uuid) -> AppResult<CancelOutcome> {
+        let outcome = self.queue_repo
+            .cancel_dispatch(shipment_id, tenant_id.inner(), ReleaseCause::Ops)
+            .await
+            .map_err(AppError::Internal)?;
+        if let CancelOutcome::Released(drivers) = &outcome {
+            for d in drivers {
+                super::assignment_events::announce_job_dropped(
+                    &self.kafka, tenant_id.inner(), d.driver_id, d.route_id, vec![shipment_id], "ops_cancelled",
+                ).await;
+            }
+        }
+        Ok(outcome)
     }
 
     /// Admin operation: cancel a planned or in-progress route.

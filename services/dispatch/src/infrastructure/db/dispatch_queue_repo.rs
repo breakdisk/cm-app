@@ -2,6 +2,8 @@ use async_trait::async_trait;
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use super::cancel_repo::{CancelOutcome, ReleaseCause};
+
 #[derive(Debug, Clone, sqlx::FromRow, serde::Serialize)]
 pub struct DispatchQueueRow {
     pub id:                   Uuid,
@@ -152,10 +154,9 @@ pub trait DispatchQueueRepository: Send + Sync {
     /// so operators know this is a retry. No-op if the row doesn't exist.
     async fn reset_to_pending(&self, shipment_id: Uuid) -> anyhow::Result<()>;
 
-    /// Cancel a dispatched shipment — reset it back to 'pending' in the queue
-    /// so ops can reassign manually, and clear the dispatched_at timestamp.
-    /// Returns `true` if the row was found and updated.
-    async fn cancel_dispatch(&self, shipment_id: Uuid, tenant_id: Uuid) -> anyhow::Result<bool>;
+    /// Takes a dispatched shipment off its driver and puts it back to
+    /// `pending`, in one transaction (see `cancel_repo`).
+    async fn cancel_dispatch(&self, shipment_id: Uuid, tenant_id: Uuid, cause: ReleaseCause) -> anyhow::Result<CancelOutcome>;
 
     /// Drivers who dropped this shipment. Auto-selection and offer waves pass
     /// them over; a dispatcher naming one explicitly still can.
@@ -929,26 +930,8 @@ impl DispatchQueueRepository for PgDispatchQueueRepository {
         Ok(())
     }
 
-    async fn cancel_dispatch(&self, shipment_id: Uuid, tenant_id: Uuid) -> anyhow::Result<bool> {
-        // Admin-initiated cancel: return a dispatched shipment back to pending.
-        // Scoped to tenant_id to prevent cross-tenant ops.
-        let result = sqlx::query(
-            "UPDATE dispatch.dispatch_queue
-             SET status       = 'pending',
-                 dispatched_at = NULL,
-                 last_dispatch_error = 'manually cancelled by ops',
-                 last_attempt_at     = NOW()
-             WHERE shipment_id = $1
-               AND tenant_id   = $2
-               AND status      = 'dispatched'
-               -- A truck booking owns its row; ops cannot hand it to the platform sweeper.
-               AND marketplace_booking_id IS NULL",
-        )
-        .bind(shipment_id)
-        .bind(tenant_id)
-        .execute(&self.pool)
-        .await?;
-        Ok(result.rows_affected() > 0)
+    async fn cancel_dispatch(&self, shipment_id: Uuid, tenant_id: Uuid, cause: ReleaseCause) -> anyhow::Result<CancelOutcome> {
+        super::cancel_repo::release_dispatch(&self.pool, tenant_id, shipment_id, cause).await
     }
 
     async fn list_all_pending(&self) -> anyhow::Result<Vec<DispatchQueueRow>> {
