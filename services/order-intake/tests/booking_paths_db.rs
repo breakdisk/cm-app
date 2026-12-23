@@ -22,11 +22,12 @@ use logisticos_order_intake::{
             AddressNormalizer, EventPublisher, PaymentCapability, ShipmentRepository, ShipmentService,
         },
     },
-    domain::value_objects::{home_move::HomeRates, AwbGenerator, AwbGeneratorError},
+    domain::value_objects::{home_move::HomeRates, AwbGenerator, AwbGeneratorError, ServiceType},
     infrastructure::{db::PgShipmentRepository, http::PaymentsClient},
 };
 use logisticos_types::{
     awb::{Awb, ServiceCode, TenantCode},
+    ShipmentId,
 };
 
 const JWT_SECRET: &str = "booking-paths-test";
@@ -205,4 +206,83 @@ async fn a_merchants_express_with_pieces_stays_refused() {
     let t = token(&jwt, "merchant");
     let (status, body) = call(&app, &t, "POST", "/v1/shipments", Some(&air_box("PH", "AE"))).await;
     assert_eq!(status, 422, "{body}");
+}
+
+/// Every variant, by an exhaustive match: a new one does not compile until it
+/// is added here, and then has to get past the database.
+fn every_service_type() -> Vec<ServiceType> {
+    std::iter::successors(Some(ServiceType::Standard), |s| match s {
+        ServiceType::Standard => Some(ServiceType::Express),
+        ServiceType::Express => Some(ServiceType::SameDay),
+        ServiceType::SameDay => Some(ServiceType::Balikbayan),
+        ServiceType::Balikbayan => Some(ServiceType::International),
+        ServiceType::International => Some(ServiceType::HomeMove),
+        ServiceType::HomeMove => None,
+    })
+    .collect()
+}
+
+#[tokio::test]
+async fn every_service_type_can_be_stored_and_read_back() {
+    let Some(pool) = pool().await else { return };
+    let (app, jwt) = app(&pool).await;
+    let t = token(&jwt, "customer");
+    let (status, created) = call(&app, &t, "POST", "/v1/shipments", Some(&air_box("PH", "AE"))).await;
+    assert_eq!(status, 201, "{created}");
+    let id = Uuid::parse_str(created["id"].as_str().expect("id")).expect("uuid");
+
+    let repo = PgShipmentRepository { pool: pool.clone() };
+    for service in every_service_type() {
+        sqlx::query("UPDATE order_intake.shipments SET service_type = $2 WHERE id = $1")
+            .bind(id)
+            .bind(service.as_str())
+            .execute(&pool)
+            .await
+            .unwrap_or_else(|e| panic!("{} cannot be stored: {e}", service.as_str()));
+        let read = repo.find_by_id(&ShipmentId::from_uuid(id)).await.expect("read").expect("row");
+        assert_eq!(read.service_type, service);
+    }
+}
+
+#[tokio::test]
+async fn a_home_move_can_be_booked_and_read_again() {
+    let Some(pool) = pool().await else { return };
+    let (app, jwt) = app(&pool).await;
+    let t = token(&jwt, "customer");
+    let quote = json!({
+        "origin": address("PH"), "destination": address("PH"),
+        "property": { "type": "apartment", "size": "Studio", "pickup_floor": 0, "pickup_has_lift": false,
+                      "dropoff_floor": 0, "dropoff_has_lift": false },
+        "items": [{ "room": "living", "item_key": "armchair", "qty": 2 }],
+    });
+    let (status, quoted) = call(&app, &t, "POST", "/v1/shipments/home/quote", Some(&quote)).await;
+    assert!(status < 300, "quote {status}: {quoted}");
+    let (status, slots) = call(&app, &t, "GET", "/v1/shipments/home/slots", None).await;
+    assert_eq!(status, 200, "{slots}");
+    // Well ahead, past any lead time.
+    let move_at = slots["data"]["move"].as_array().and_then(|m| m.last()).expect("slot")["starts_at"].clone();
+
+    let booking = json!({ "quote_token": quoted["quote_token"], "move_at": move_at, "contact_phone": "+639171234567" });
+    let (status, booked) = call(&app, &t, "POST", "/v1/shipments/home", Some(&booking)).await;
+    assert_eq!(status, 201, "{booked}");
+    let id = booked["shipment"]["id"].as_str().expect("id");
+
+    let (status, read) = call(&app, &t, "GET", &format!("/v1/shipments/{id}"), None).await;
+    assert_eq!(status, 200, "{read}");
+    assert_eq!(read["service_type"], booked["shipment"]["service_type"], "{read}");
+    let (status, home) = call(&app, &t, "GET", &format!("/v1/shipments/{id}/home"), None).await;
+    assert_eq!(status, 200, "{home}");
+
+    let row = sqlx::query(
+        "SELECT service_type, booking_kind, fee_cents, pending_dispatch_events IS NOT NULL AS held
+           FROM order_intake.shipments WHERE id = $1",
+    )
+    .bind(Uuid::parse_str(id).expect("uuid"))
+    .fetch_one(&pool)
+    .await
+    .expect("row");
+    assert_eq!(row.get::<String, _>("service_type"), "home_move");
+    assert_eq!(row.get::<String, _>("booking_kind"), "move");
+    assert_eq!(row.get::<Option<i64>, _>("fee_cents"), None);
+    assert!(row.get::<bool, _>("held"));
 }
