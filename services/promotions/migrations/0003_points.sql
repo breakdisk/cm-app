@@ -43,6 +43,13 @@ CREATE TABLE IF NOT EXISTS promotions.point_spends (
     created_at       TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+-- A release that found no spend. A spend for this shipment that arrives later
+-- takes nothing, or its points would never come back.
+CREATE TABLE IF NOT EXISTS promotions.point_releases (
+    shipment_id UUID        PRIMARY KEY,
+    released_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
 -- No row: the programme is on.
 CREATE TABLE IF NOT EXISTS promotions.point_programs (
     tenant_id  UUID        PRIMARY KEY,

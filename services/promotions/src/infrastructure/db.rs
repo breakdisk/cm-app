@@ -4,6 +4,7 @@ use sqlx::{postgres::PgRow, PgPool, Row};
 use uuid::Uuid;
 
 use crate::domain::offer::{AccountHistory, Discount, Offer};
+use crate::infrastructure::points_db::lock_shipment;
 
 /// One line of what came off a booking, for finance attribution.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -272,6 +273,16 @@ impl PromotionsStore for PgPromotionsStore {
 
     async fn release_booking(&self, shipment_id: Uuid, at: DateTime<Utc>) -> anyhow::Result<bool> {
         let mut tx = self.pool.begin().await?;
+        lock_shipment(&mut tx, shipment_id).await?;
+        sqlx::query(
+            "INSERT INTO promotions.point_releases (shipment_id, released_at)
+             SELECT $1, $2 WHERE NOT EXISTS (SELECT 1 FROM promotions.point_spends WHERE shipment_id = $1)
+             ON CONFLICT (shipment_id) DO NOTHING",
+        )
+        .bind(shipment_id)
+        .bind(at)
+        .execute(&mut *tx)
+        .await?;
         let code = sqlx::query(
             "UPDATE promotions.redemptions SET released_at = $2
              WHERE shipment_id = $1 AND released_at IS NULL",

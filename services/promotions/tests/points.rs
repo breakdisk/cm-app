@@ -285,6 +285,62 @@ async fn spending_takes_points_once_and_release_gives_them_back_once() {
 }
 
 #[tokio::test]
+async fn a_spend_that_arrives_after_its_release_takes_nothing() {
+    let Some(s) = svc().await else { return };
+    let account = Uuid::new_v4();
+    s.delivery(account, "box", None).await; // 250
+    let shipment = Uuid::new_v4();
+    // A credit on the same booking still comes back, once.
+    sqlx::query(
+        "INSERT INTO promotions.credit_entries (tenant_id, account_id, amount_cents, currency, kind, shipment_id, note)
+         VALUES ($1, $2, -500, 'PHP', 'applied', $3, 'test')",
+    )
+    .bind(s.tenant)
+    .bind(account)
+    .bind(shipment)
+    .execute(&s.pool)
+    .await
+    .expect("credit");
+    for _ in 0..2 {
+        assert_eq!(s.internal("release", json!({ "shipment_id": shipment })).await.0, 204);
+    }
+    assert_eq!(s.count("credit_entries").await, 2);
+    for _ in 0..2 {
+        assert_eq!(s.spend(account, shipment, 100_000, "PHP").await.0, 409);
+    }
+    assert_eq!(s.balance(account).await, 250);
+
+    let cancelled = Uuid::new_v4();
+    s.event(topics::SHIPMENT_CANCELLED, json!({ "shipment_id": cancelled })).await;
+    assert_eq!(s.spend(account, cancelled, 100_000, "PHP").await.0, 409);
+    assert_eq!(s.balance(account).await, 250);
+    s.drop_db().await;
+}
+
+#[tokio::test]
+async fn a_spend_and_its_release_at_once_never_lose_points() {
+    let Some(s) = svc().await else { return };
+    let account = Uuid::new_v4();
+    s.delivery(account, "box", None).await; // 250
+    for round in 0..40 {
+        let shipment = Uuid::new_v4();
+        let spend = s.spend(account, shipment, 100_000, "PHP");
+        let release = s.internal("release", json!({ "shipment_id": shipment }));
+        // Alternate which request is sent first.
+        let (spent, released) = if round % 2 == 0 {
+            tokio::join!(spend, release)
+        } else {
+            let (released, spent) = tokio::join!(release, spend);
+            (spent, released)
+        };
+        assert_eq!(released.0, 204);
+        assert!(spent.0 == 200 || spent.0 == 409, "{spent:?}");
+        assert_eq!(s.balance(account).await, 250, "round {round}");
+    }
+    s.drop_db().await;
+}
+
+#[tokio::test]
 async fn concurrent_spends_never_go_below_zero() {
     let Some(s) = svc().await else { return };
     let account = Uuid::new_v4();

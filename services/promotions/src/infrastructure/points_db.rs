@@ -137,6 +137,16 @@ async fn lock(c: &mut PgConnection, tenant: Uuid, account: Uuid) -> Result<(), s
     Ok(())
 }
 
+/// Spend and release of one shipment take turns. Taken before the account's
+/// lock, and release takes no other, so the two cannot deadlock.
+pub(crate) async fn lock_shipment(c: &mut PgConnection, shipment: Uuid) -> Result<(), sqlx::Error> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('points-shipment:' || $1::text, 0))")
+        .bind(shipment)
+        .execute(c)
+        .await?;
+    Ok(())
+}
+
 async fn enabled(c: &mut PgConnection, tenant: Uuid) -> Result<bool, sqlx::Error> {
     let row: Option<bool> = sqlx::query_scalar("SELECT enabled FROM promotions.point_programs WHERE tenant_id = $1")
         .bind(tenant)
@@ -283,11 +293,13 @@ impl PgPoints {
     }
 
     /// Take the points for a booking. The same shipment gets the same answer;
-    /// once released, it takes and discounts no points.
+    /// once released, it takes and discounts no points, and a first spend that
+    /// comes after the release is refused.
     pub async fn spend(&self, req: &SpendRequest) -> AppResult<PointsQuote> {
         let p = &req.price;
         let currency = check(p)?;
         let mut tx = self.pool.begin().await.map_err(db)?;
+        lock_shipment(&mut tx, req.shipment_id).await.map_err(db)?;
         lock(&mut tx, p.tenant_id, p.account_id).await.map_err(db)?;
 
         let before = sqlx::query("SELECT * FROM promotions.point_spends WHERE shipment_id = $1")
@@ -325,6 +337,15 @@ impl PgPoints {
                 answer.balance = totals(&mut tx, p.tenant_id, p.account_id).await.map_err(db)?.0;
             }
             return Ok(answer);
+        }
+
+        let released: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM promotions.point_releases WHERE shipment_id = $1)")
+            .bind(req.shipment_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(db)?;
+        if released {
+            return Err(AppError::Conflict("This shipment was already released".into()));
         }
 
         let on = enabled(&mut tx, p.tenant_id).await.map_err(db)?;
