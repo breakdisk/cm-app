@@ -6,11 +6,12 @@ import io.logisticos.driver.core.network.service.IdentityApiService
 import io.mockk.coEvery
 import io.mockk.mockk
 import okhttp3.Protocol
+import okhttp3.ResponseBody.Companion.toResponseBody
 import okhttp3.Request
 import okhttp3.Response
 import org.junit.jupiter.api.Assertions.*
 import org.junit.jupiter.api.Test
-import java.io.IOException
+import retrofit2.HttpException
 
 class TokenAuthenticatorTest {
 
@@ -29,9 +30,12 @@ class TokenAuthenticatorTest {
         .message("Unauthorized")
         .build()
 
+    private val refusal =
+        HttpException(retrofit2.Response.error<Unit>(401, "".toResponseBody()))
+
     @Test
-    fun `a refresh that fails ends the session`() {
-        coEvery { identity.refreshToken(any()) } throws IOException("refused")
+    fun `a refresh that is refused ends the session`() {
+        coEvery { identity.refreshToken(any()) } throws refusal
 
         assertNull(authenticator.authenticate(null, refused))
 
@@ -45,7 +49,7 @@ class TokenAuthenticatorTest {
             // Signed out and in again while the request was out.
             sessionManager.clearSession()
             sessionManager.saveTokens(jwt = "new.jwt", refreshToken = "new.refresh")
-            throw IOException("refused")
+            throw refusal
         }
 
         assertNull(authenticator.authenticate(null, refused))

@@ -17,6 +17,7 @@ import { SafeAreaView } from "react-native-safe-area-context";
 import { useRouter } from "expo-router";
 
 import { normalisePhone, requestOtp, verifyOtp } from "@/api/auth";
+import { registerForPush } from "@/api/push";
 import { theme } from "@/theme";
 
 type Step = "phone" | "code";
@@ -54,6 +55,8 @@ export default function SignIn() {
     setError(null);
     try {
       await verifyOtp(normalisePhone(phone), code);
+      // The root layout registers at launch only, before there was a user.
+      void registerForPush();
       // replace, not push: signing in must not leave a back route to itself.
       router.replace("/");
     } catch (e) {
