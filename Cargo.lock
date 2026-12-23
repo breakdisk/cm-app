@@ -3721,6 +3721,7 @@ dependencies = [
  "chrono",
  "config",
  "dotenvy",
+ "futures",
  "hex",
  "hmac 0.12.1",
  "logisticos-auth",

@@ -6,8 +6,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use axum::{http::header, routing::any, Router};
+use axum::{
+    http::{header, StatusCode, Uri},
+    routing::any,
+    Router,
+};
 use serde_json::{json, Value};
+use tokio::sync::Semaphore;
 use uuid::Uuid;
 
 use logisticos_errors::AppError;
@@ -89,25 +94,73 @@ async fn receiver(
 const TIMEOUT: Duration = Duration::from_secs(5);
 
 async fn subscribed(url: String) -> Arc<Memory> {
+    subscribed_all(vec![url]).await
+}
+
+/// One webhook per URL, found by the dispatcher in this order.
+async fn subscribed_all(urls: Vec<String>) -> Arc<Memory> {
     let memory = Arc::new(Memory::default());
     let now = chrono::Utc::now();
-    let webhook = Webhook {
-        id: Uuid::new_v4(),
-        tenant_id: Uuid::new_v4(),
-        url,
-        events: vec!["*".into()],
-        secret: "secret".into(),
-        status: WebhookStatus::Active,
-        description: None,
-        success_count: 0,
-        fail_count: 0,
-        last_delivery_at: None,
-        last_status_code: None,
-        created_at: now,
-        updated_at: now,
-    };
-    WebhookRepository::save(memory.as_ref(), &webhook).await.unwrap();
+    for url in urls {
+        let webhook = Webhook {
+            id: Uuid::new_v4(),
+            tenant_id: Uuid::new_v4(),
+            url,
+            events: vec!["*".into()],
+            secret: "secret".into(),
+            status: WebhookStatus::Active,
+            description: None,
+            success_count: 0,
+            fail_count: 0,
+            last_delivery_at: None,
+            last_status_code: None,
+            created_at: now,
+            updated_at: now,
+        };
+        WebhookRepository::save(memory.as_ref(), &webhook).await.unwrap();
+    }
     memory
+}
+
+/// Several receivers on one address, told apart by path. `/quick*` answers at
+/// once, `/slow` only after two quick ones were reached, `/fail` answers 500.
+async fn receivers() -> SocketAddr {
+    let quick = Arc::new(Semaphore::new(0));
+    let app = Router::new().fallback(any(move |uri: Uri| {
+        let quick = quick.clone();
+        async move {
+            match uri.path() {
+                "/slow" => quick.acquire_many(2).await.unwrap().forget(),
+                "/fail" => return StatusCode::INTERNAL_SERVER_ERROR,
+                _ => quick.add_permits(1),
+            }
+            StatusCode::OK
+        }
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    addr
+}
+
+/// The (attempt, status) pairs stored for the webhook with this path.
+fn attempts_for(memory: &Memory, path: &str) -> Vec<(i32, i32)> {
+    let id = memory
+        .webhooks
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|w| w.url.ends_with(path))
+        .unwrap()
+        .id;
+    memory
+        .deliveries
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|a| a.webhook_id == id)
+        .map(|a| (a.attempt, a.status_code))
+        .collect()
 }
 
 async fn dispatch(memory: &Memory, client: &OutboundClient) {
@@ -182,6 +235,34 @@ async fn a_refused_redirect_is_recorded_once_and_not_retried() {
     assert_eq!(stored[0].status_code, 0);
     let error = stored[0].response_body.as_deref().unwrap();
     assert!(error.contains("not a public address"), "{error}");
+}
+
+#[tokio::test]
+async fn a_slow_receiver_does_not_delay_the_others() {
+    let addr = receivers().await;
+    let urls = ["/slow", "/quick-a", "/quick-b"].map(|p| format!("http://{addr}{p}"));
+    let memory = subscribed_all(urls.to_vec()).await;
+
+    dispatch(&memory, &OutboundClient::allowing(TIMEOUT, addr).unwrap()).await;
+
+    // Sent one after another, `/slow` would time out waiting for the other two.
+    // All three are stored by the time `handle` returns.
+    for path in ["/slow", "/quick-a", "/quick-b"] {
+        assert_eq!(attempts_for(&memory, path), [(0, 200)], "{path}");
+    }
+}
+
+#[tokio::test]
+async fn a_failing_receiver_does_not_stop_the_others() {
+    let addr = receivers().await;
+    let urls = ["/fail", "/quick-a", "/quick-b"].map(|p| format!("http://{addr}{p}"));
+    let memory = subscribed_all(urls.to_vec()).await;
+
+    dispatch(&memory, &OutboundClient::allowing(TIMEOUT, addr).unwrap()).await;
+
+    assert_eq!(attempts_for(&memory, "/fail"), [(0, 500), (1, 500), (2, 500)]);
+    assert_eq!(attempts_for(&memory, "/quick-a"), [(0, 200)]);
+    assert_eq!(attempts_for(&memory, "/quick-b"), [(0, 200)]);
 }
 
 const BAD_URLS: [&str; 4] = [
