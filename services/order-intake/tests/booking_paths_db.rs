@@ -39,14 +39,18 @@ use logisticos_types::{
 
 const JWT_SECRET: &str = "booking-paths-test";
 
+/// Every payload published by any test in this file.
+static PUBLISHED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
 struct Silent;
 impl EventPublisher for Silent {
     fn publish<'a>(
         &'a self,
         _: &'a str,
         _: &'a str,
-        _: &'a str,
+        payload: &'a str,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<()>> + Send + 'a>> {
+        PUBLISHED.lock().expect("published").push(payload.to_owned());
         Box::pin(async { Ok(()) })
     }
 }
@@ -210,6 +214,28 @@ async fn todays_app_can_book_an_air_box() {
             .await
             .expect("pieces");
         assert_eq!(pieces, 2);
+        // Dispatch needs to know the booking crosses a border. The event is
+        // published now, or held on the row until the booking is paid.
+        let held: Option<Value> = sqlx::query_scalar(
+            "SELECT pending_dispatch_events->'shipment_created' FROM order_intake.shipments WHERE id = $1",
+        )
+        .bind(id)
+        .fetch_one(&pool)
+        .await
+        .expect("row");
+        let event = held.unwrap_or_else(|| {
+            PUBLISHED
+                .lock()
+                .expect("published")
+                .iter()
+                .filter_map(|p| serde_json::from_str::<Value>(p).ok())
+                .find(|e| e["data"]["shipment_id"] == json!(id) && e["data"]["origin_address"].is_string())
+                .expect("shipment.created")
+        });
+        assert_eq!(
+            (&event["data"]["origin_country"], &event["data"]["destination_country"]),
+            (&json!(from), &json!(to))
+        );
     }
 }
 

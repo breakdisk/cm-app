@@ -1516,6 +1516,8 @@ mod quick_dispatch {
             dispatched_at:          None,
             marketplace_booking_id: None,
             not_before: None,
+            cross_border: false,
+            at_hub: false,
         }
     }
 
@@ -1983,6 +1985,8 @@ mod marketplace_assign {
             dispatched_at: None,
             marketplace_booking_id: Some(booking_id),
             not_before: None,
+            cross_border: false,
+            at_hub: false,
         }
     }
 

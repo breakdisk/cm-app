@@ -13,6 +13,7 @@
 //! claimers fast if a winner's commit ever stalls.
 
 use chrono::{DateTime, Utc};
+use super::dispatch_queue_repo::{owed_legs_in, OwedLegs};
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
@@ -67,6 +68,8 @@ pub enum ClaimOutcome {
         assignment_id:     Uuid,
         route_id:          Uuid,
         all_candidate_ids: Vec<Uuid>,
+        /// The legs counted on the assignment; the events follow them.
+        legs:              OwedLegs,
     },
     /// CAS lost: another driver claimed it first.
     AlreadyTaken,
@@ -255,25 +258,23 @@ impl PgTaskOfferRepository {
         .execute(&mut *tx)
         .await?;
 
+        let legs = owed_legs_in(&mut tx, tenant_id, shipment_id).await?;
+
         // idx_one_active_assignment_per_driver fires here if the driver
         // grabbed another offer concurrently → DriverBusy (tx rolls back,
         // this offer stays open for everyone else).
         let assignment_insert = sqlx::query(
             r#"INSERT INTO dispatch.driver_assignments
                    (id, tenant_id, driver_id, route_id, status, assigned_at, accepted_at, shipment_id, expected_tasks)
-               VALUES ($1,$2,$3,$4,'accepted',NOW(),NOW(),$5,
-                       -- Same legs `emit_assignment_events` publishes: delivery, plus
-                       -- pickup when the queue row carries origin data. Recorded in this
-                       -- INSERT so the assignment never exists without its leg count.
-                       (SELECT CASE WHEN q.origin_address_line1 <> '' OR q.origin_lat IS NOT NULL
-                                    THEN 2 ELSE 1 END
-                          FROM dispatch.dispatch_queue q WHERE q.shipment_id = $5))"#,
+               VALUES ($1,$2,$3,$4,'accepted',NOW(),NOW(),$5,$6)"#,
         )
         .bind(assignment_id)
         .bind(tenant_id)
         .bind(driver_id)
         .bind(route_id)
         .bind(shipment_id)
+        // In this INSERT, so the assignment never exists without its leg count.
+        .bind(legs.map(OwedLegs::count))
         .execute(&mut *tx)
         .await;
 
@@ -325,6 +326,8 @@ impl PgTaskOfferRepository {
             assignment_id,
             route_id,
             all_candidate_ids,
+            // No queue row: nothing will be emitted either.
+            legs: legs.unwrap_or(OwedLegs { pickup: false, delivery: true }),
         })
     }
 

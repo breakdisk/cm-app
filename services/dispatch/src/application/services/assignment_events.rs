@@ -1,8 +1,9 @@
 //! Shared post-assignment event emission — used by BOTH the 1:1 quick-dispatch
 //! path and the gig offer claim path so the two can never drift.
 //!
-//! Emits TASK_ASSIGNED once per leg (pickup when origin data exists, then
-//! delivery) plus DRIVER_ASSIGNED for the customer-facing engagement flow.
+//! Emits TASK_ASSIGNED once per owed leg (pickup, then delivery; see
+//! `DispatchQueueRow::owed_legs`) plus DRIVER_ASSIGNED for the customer-facing
+//! engagement flow.
 //! Always called AFTER the assignment transaction commits — Kafka latency
 //! must never sit inside a claim's row-lock window.
 
@@ -15,20 +16,7 @@ use logisticos_events::{
 use uuid::Uuid;
 
 use crate::domain::events::DriverAssigned;
-use crate::infrastructure::db::DispatchQueueRow;
-
-/// Whether a pickup leg is emitted: only when origin data exists.
-fn has_pickup_leg(queue_item: &DispatchQueueRow) -> bool {
-    !queue_item.origin_address_line1.is_empty() || queue_item.origin_lat.is_some()
-}
-
-/// Number of `TASK_ASSIGNED` legs emitted for this job: delivery, plus pickup
-/// when origin data exists. The assignment close waits for this many tasks, so
-/// it is recorded with the assignment itself (`save_with_expected_tasks`, or the
-/// claim transaction), never as a separate step after it.
-pub(crate) fn expected_leg_count(queue_item: &DispatchQueueRow) -> i32 {
-    if has_pickup_leg(queue_item) { 2 } else { 1 }
-}
+use crate::infrastructure::db::dispatch_queue_repo::{DispatchQueueRow, OwedLegs};
 
 /// Tells delivery-experience to take the driver off the tracking page, with the
 /// event a dropped job already uses, at no fee. Dispatch's own consumer of it
@@ -67,15 +55,13 @@ pub(crate) async fn emit_assignment_events(
     shipment_id: Uuid,
     payout_cents: Option<i64>,
     driver_carrier_id: Option<Uuid>,
+    legs: OwedLegs,
 ) -> anyhow::Result<()> {
     // One event per leg — driver-ops creates one DriverTask row per event,
-    // sequenced pickup → delivery. Both share assignment_id (same job). The
-    // pickup leg is only emitted when origin data exists — legacy shipments
-    // without structured origin fall through to a single delivery task.
-    let has_origin = has_pickup_leg(queue_item);
+    // sequenced pickup → delivery. Both share assignment_id (same job).
 
     let mut next_sequence: i32 = 1;
-    if has_origin {
+    if legs.pickup {
         let pickup_event = Event::new("dispatch", "task.assigned", tenant_id, TaskAssigned {
             task_id:              Uuid::new_v4(),
             assignment_id,
@@ -112,39 +98,42 @@ pub(crate) async fn emit_assignment_events(
         next_sequence += 1;
     }
 
-    let delivery_event = Event::new("dispatch", "task.assigned", tenant_id, TaskAssigned {
-        task_id:              Uuid::new_v4(),
-        assignment_id,
-        shipment_id,
-        route_id,
-        driver_id,
-        tenant_id,
-        sequence:             next_sequence,
-        task_type:            "delivery".into(),
-        address_line1:        queue_item.dest_address_line1.clone(),
-        address_city:         queue_item.dest_city.clone(),
-        address_province:     queue_item.dest_province.clone(),
-        address_postal_code:  queue_item.dest_postal_code.clone(),
-        address_lat:          queue_item.dest_lat,
-        address_lng:          queue_item.dest_lng,
-        customer_name:        queue_item.customer_name.clone(),
-        customer_phone:       queue_item.customer_phone.clone(),
-        cod_amount_cents:     queue_item.cod_amount_cents,
-        special_instructions: queue_item.special_instructions.clone(),
-        tracking_number:      queue_item.tracking_number.clone().unwrap_or_default(),
-        customer_email:       queue_item.customer_email.clone().unwrap_or_default(),
-        customer_id:          Some(queue_item.customer_id),
-        merchant_name:        queue_item.merchant_name.clone(),
-        delivery_category:    queue_item.delivery_category.clone(),
-        weight_grams:         queue_item.weight_grams.max(0) as u32,
-        pickup_lat:           queue_item.origin_lat,
-        pickup_lng:           queue_item.origin_lng,
-        delivery_lat:         queue_item.dest_lat,
-        delivery_lng:         queue_item.dest_lng,
-        payout_cents,
-        driver_carrier_id,
-    });
-    kafka.publish_event(topics::TASK_ASSIGNED, &delivery_event).await?;
+    if legs.delivery {
+        let delivery_event = Event::new("dispatch", "task.assigned", tenant_id, TaskAssigned {
+            task_id:              Uuid::new_v4(),
+            assignment_id,
+            shipment_id,
+            route_id,
+            driver_id,
+            tenant_id,
+            sequence:             next_sequence,
+            task_type:            "delivery".into(),
+            address_line1:        queue_item.dest_address_line1.clone(),
+            address_city:         queue_item.dest_city.clone(),
+            address_province:     queue_item.dest_province.clone(),
+            address_postal_code:  queue_item.dest_postal_code.clone(),
+            address_lat:          queue_item.dest_lat,
+            address_lng:          queue_item.dest_lng,
+            customer_name:        queue_item.customer_name.clone(),
+            customer_phone:       queue_item.customer_phone.clone(),
+            cod_amount_cents:     queue_item.cod_amount_cents,
+            special_instructions: queue_item.special_instructions.clone(),
+            tracking_number:      queue_item.tracking_number.clone().unwrap_or_default(),
+            customer_email:       queue_item.customer_email.clone().unwrap_or_default(),
+            customer_id:          Some(queue_item.customer_id),
+            merchant_name:        queue_item.merchant_name.clone(),
+            delivery_category:    queue_item.delivery_category.clone(),
+            weight_grams:         queue_item.weight_grams.max(0) as u32,
+            // Not where this driver collects unless the pickup is theirs too.
+            pickup_lat:           queue_item.origin_lat.filter(|_| legs.pickup),
+            pickup_lng:           queue_item.origin_lng.filter(|_| legs.pickup),
+            delivery_lat:         queue_item.dest_lat,
+            delivery_lng:         queue_item.dest_lng,
+            payout_cents,
+            driver_carrier_id,
+        });
+        kafka.publish_event(topics::TASK_ASSIGNED, &delivery_event).await?;
+    }
 
     // DRIVER_ASSIGNED — engagement sends "pickup_scheduled" WhatsApp to the
     // customer. Contact fields denormalized so engagement needs no lookup.

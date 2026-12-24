@@ -5,6 +5,7 @@ use logisticos_events::{producer::KafkaProducer, topics, envelope::Event};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 use crate::infrastructure::db::{CancelOutcome, ComplianceCache, DispatchQueueRepository, ReleaseCause};
+use crate::infrastructure::db::dispatch_queue_repo::OwedLegs;
 
 use crate::{
     application::commands::{
@@ -524,6 +525,8 @@ impl DriverAssignmentService {
         }
 
         // 2. Find driver (explicit or auto-selected by proximity score)
+        // The legs a search was made for; none when the caller named the driver.
+        let mut searched_for = None;
         let driver_id = match cmd.preferred_driver_id {
             Some(id) => DriverId::from_uuid(id),
             None => {
@@ -532,11 +535,11 @@ impl DriverAssignmentService {
                 // Error explicitly if neither is set — a NULL-coord default (previously Manila)
                 // silently routed every undispatchable shipment to a false "no drivers nearby"
                 // response, hiding the real cause: the shipment was never geocoded on create.
-                let anchor = match (
-                    queue_item.origin_lat.or(queue_item.dest_lat),
-                    queue_item.origin_lng.or(queue_item.dest_lng),
-                ) {
-                    (Some(lat), Some(lng)) => Coordinates { lat, lng },
+                // A delivery-only job starts at the destination end.
+                let legs = self.queue_repo.owed_legs(&queue_item).await.map_err(AppError::Internal)?;
+                searched_for = Some(legs);
+                let anchor = match queue_item.search_from(legs) {
+                    Some((lat, lng)) => Coordinates { lat, lng },
                     _ => return Err(AppError::BusinessRule(
                         "Shipment has no origin/destination coordinates — cannot dispatch. \
                          Ensure the merchant address is geocoded before booking.".into(),
@@ -593,7 +596,7 @@ impl DriverAssignmentService {
         };
 
         self.dispatch_to_driver(
-            tenant_id, &queue_item, driver_id, agreed_payout_cents, mode,
+            tenant_id, &queue_item, driver_id, agreed_payout_cents, mode, searched_for,
         ).await
     }
 
@@ -616,6 +619,7 @@ impl DriverAssignmentService {
         driver_id: DriverId,
         agreed_payout_cents: Option<i64>,
         mode: ClaimMode,
+        searched_for: Option<OwedLegs>,
     ) -> AppResult<DriverAssignment> {
         let shipment_id = queue_item.shipment_id;
 
@@ -703,12 +707,23 @@ impl DriverAssignmentService {
             let mut assignment = DriverAssignment::new(tenant_id.clone(), driver_id.clone(), route_id.clone());
             // Known out here so a failed dispatch can release exactly this one.
             assignment.id = assignment_id;
+            // Decided once, from the row as claimed: the count and the events agree.
+            let current = self.queue_repo.find_by_shipment(shipment_id).await.map_err(AppError::Internal)?;
+            let queue_item = current.as_ref().unwrap_or(queue_item);
+            let legs = self.queue_repo.owed_legs(queue_item).await.map_err(AppError::Internal)?;
+            // The hub or the pickup got in between: this driver may be at the
+            // wrong end. The claim is given back and the next attempt searches again.
+            if searched_for.is_some_and(|searched| searched != legs) {
+                return Err(AppError::BusinessRule(format!(
+                    "Shipment {shipment_id} moved on while a driver was being found — dispatch it again"
+                )));
+            }
             // The leg count is recorded in the same INSERT as the assignment.
             self.assignment_repo
                 .save_with_expected_tasks(
                     &assignment,
                     shipment_id,
-                    super::assignment_events::expected_leg_count(queue_item),
+                    legs.count(),
                 )
                 .await
                 .map_err(AppError::Internal)?;
@@ -726,6 +741,7 @@ impl DriverAssignmentService {
                 shipment_id,
                 payout_cents,
                 driver_carrier_id,
+                legs,
             ).await.map_err(AppError::Internal)?;
             Ok::<DriverAssignment, AppError>(assignment)
 
@@ -853,6 +869,7 @@ impl DriverAssignmentService {
             DriverId::from_uuid(driver_uuid),
             Some(0),
             ClaimMode::Marketplace { booking_id: req.booking_id },
+            None,
         ).await;
         match result {
             Ok(assignment) => Ok(MarketplaceAssignment {

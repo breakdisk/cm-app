@@ -3,7 +3,99 @@ use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
 use crate::domain::entities::partner_job::JobStatus;
-use super::cancel_repo::{CancelOutcome, ReleaseCause};
+use super::cancel_repo::{CancelOutcome, ReleaseCause, ReleasedDriver};
+
+/// The legs a driver assigned now has to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OwedLegs {
+    pub pickup:   bool,
+    pub delivery: bool,
+}
+
+impl OwedLegs {
+    pub fn count(self) -> i32 {
+        i32::from(self.pickup) + i32::from(self.delivery)
+    }
+}
+
+impl DispatchQueueRow {
+    /// The only place that decides the owed legs. `collected`: a pickup task for
+    /// the shipment is completed.
+    pub fn owed_legs(&self, collected: bool) -> OwedLegs {
+        let has_origin = !self.origin_address_line1.is_empty() || self.origin_lat.is_some();
+        // A home move's lead and a booked truck take it the whole way.
+        let split = self.cross_border
+            && self.service_type != "home_move"
+            && self.marketplace_booking_id.is_none();
+        if self.at_hub || (split && (collected || !has_origin)) {
+            OwedLegs { pickup: false, delivery: true }
+        } else if split {
+            OwedLegs { pickup: true, delivery: false }
+        } else {
+            OwedLegs { pickup: has_origin, delivery: true }
+        }
+    }
+
+    /// Where to look for a driver: where their first leg starts. In one country
+    /// the sender's end still stands in for a destination nobody geocoded.
+    pub fn search_from(&self, legs: OwedLegs) -> Option<(f64, f64)> {
+        let (origin, dest) = (self.origin_lat.zip(self.origin_lng), self.dest_lat.zip(self.dest_lng));
+        match (legs.pickup, self.cross_border) {
+            (true, _) => origin.or(dest),
+            (false, true) => dest,
+            (false, false) => dest.or(origin),
+        }
+    }
+
+    /// Dispatched before the hub asked: that driver brought the parcel in, and
+    /// the last mile still needs somebody.
+    pub fn earlier_leg(&self, asked_at: chrono::DateTime<chrono::Utc>) -> bool {
+        self.status == "dispatched"
+            && !self.at_hub
+            && self.marketplace_booking_id.is_none()
+            && self.dispatched_at.is_some_and(|t| t < asked_at)
+    }
+}
+
+/// `owed_legs` with what driver-ops knows of the collection.
+pub(super) async fn owed_legs_with<'e>(
+    executor: impl sqlx::PgExecutor<'e>,
+    row: &DispatchQueueRow,
+) -> anyhow::Result<OwedLegs> {
+    // Only a job across a border depends on it.
+    if !row.cross_border {
+        return Ok(row.owed_legs(false));
+    }
+    let collected: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM driver_ops.tasks t
+                          JOIN driver_ops.drivers d ON d.id = t.driver_id
+                         WHERE t.shipment_id = $1 AND d.tenant_id = $2
+                           AND t.task_type = 'pickup' AND t.status = 'completed')",
+    )
+    .bind(row.shipment_id)
+    .bind(row.tenant_id)
+    .fetch_one(executor)
+    .await?;
+    Ok(row.owed_legs(collected))
+}
+
+/// The same inside a transaction; `None` when this tenant has no such row.
+pub(super) async fn owed_legs_in(
+    conn: &mut PgConnection,
+    tenant_id: Uuid,
+    shipment_id: Uuid,
+) -> anyhow::Result<Option<OwedLegs>> {
+    let row: Option<DispatchQueueRow> =
+        sqlx::query_as("SELECT * FROM dispatch.dispatch_queue WHERE shipment_id = $1 AND tenant_id = $2")
+            .bind(shipment_id)
+            .bind(tenant_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+    match row {
+        Some(row) => Ok(Some(owed_legs_with(&mut *conn, &row).await?)),
+        None => Ok(None),
+    }
+}
 
 #[derive(Debug, Clone, sqlx::FromRow, serde::Serialize)]
 pub struct DispatchQueueRow {
@@ -61,6 +153,12 @@ pub struct DispatchQueueRow {
     /// The customer's rescheduled date: not dispatched before it.
     #[serde(default)]
     pub not_before:             Option<chrono::DateTime<chrono::Utc>>,
+    /// Collected in one country and delivered in another.
+    #[serde(default)]
+    pub cross_border:         bool,
+    /// Hub-ops has asked for the last mile.
+    #[serde(default)]
+    pub at_hub:               bool,
 }
 
 /// What a customer's reschedule did to the queue.
@@ -133,6 +231,10 @@ const ENDABLE_ROW: &str = "(q.status = 'held'
 #[async_trait]
 pub trait DispatchQueueRepository: Send + Sync {
     async fn upsert(&self, row: &DispatchQueueRow) -> anyhow::Result<()>;
+    /// The legs a driver assigned to this row now has to do.
+    async fn owed_legs(&self, row: &DispatchQueueRow) -> anyhow::Result<OwedLegs> {
+        Ok(row.owed_legs(false))
+    }
     async fn find_by_shipment(&self, shipment_id: Uuid) -> anyhow::Result<Option<DispatchQueueRow>>;
     /// What may be given to a driver now without anyone deciding.
     async fn list_pending(&self, tenant_id: Uuid) -> anyhow::Result<Vec<DispatchQueueRow>>;
@@ -401,6 +503,24 @@ pub struct ShipmentHolders {
     pub anyone: bool,
 }
 
+/// What a hub dispatch request finds.
+#[derive(Debug)]
+pub enum HubArrival {
+    /// Not a row the arrival changes; the request is handled on its status.
+    Unchanged,
+    /// Somebody's work on the shipment is not over: nothing was changed.
+    Busy,
+    /// Delivered already: there is no last mile.
+    Delivered,
+    /// The last mile is what is left.
+    Arrived {
+        /// The row went back in the queue.
+        reopened: bool,
+        /// Drivers whose waiting work on it was cancelled.
+        released: Vec<ReleasedDriver>,
+    },
+}
+
 impl PgDispatchQueueRepository {
     /// A queued row that nothing has happened to: never offered, assigned,
     /// dropped, rescheduled, booked or reserved. A home move's failed sweeps do
@@ -426,8 +546,18 @@ impl PgDispatchQueueRepository {
     pub async fn holders(&self, shipment_id: Uuid) -> anyhow::Result<ShipmentHolders> {
         let (live_assignment, anyone): (bool, bool) = sqlx::query_as(
             "SELECT
-               EXISTS (SELECT 1 FROM dispatch.driver_assignments
-                        WHERE shipment_id = $1 AND status IN ('pending', 'accepted')),
+               EXISTS (SELECT 1 FROM dispatch.driver_assignments a
+                        WHERE a.shipment_id = $1 AND a.status IN ('pending', 'accepted')
+                          -- At the hub, a driver who collected it and has nothing
+                          -- left to do on it does not hold the last mile.
+                          AND NOT (
+                              EXISTS (SELECT 1 FROM driver_ops.tasks t
+                                        JOIN dispatch.dispatch_queue q ON q.shipment_id = t.shipment_id
+                                       WHERE t.route_id = a.route_id AND t.shipment_id = $1
+                                         AND t.task_type = 'pickup' AND t.status = 'completed' AND q.at_hub)
+                              AND NOT EXISTS (SELECT 1 FROM driver_ops.tasks o
+                                               WHERE o.route_id = a.route_id AND o.shipment_id = $1
+                                                 AND o.status IN ('pending', 'in_progress')))),
                EXISTS (SELECT 1 FROM dispatch.driver_assignments WHERE shipment_id = $1)
                OR EXISTS (SELECT 1 FROM dispatch.route_stops WHERE shipment_id = $1)
                OR EXISTS (SELECT 1 FROM driver_ops.tasks WHERE shipment_id = $1)
@@ -438,6 +568,155 @@ impl PgDispatchQueueRepository {
         .fetch_one(&self.pool)
         .await?;
         Ok(ShipmentHolders { live_assignment, anyone })
+    }
+
+    /// Hub-ops has the parcel: the last mile is what is left. A row whose
+    /// earlier leg is over goes back in the queue. A driver still waiting to
+    /// collect it, or to deliver what they brought in, is let go of this
+    /// shipment only. Work under way or not yet listed, a delivered parcel, a
+    /// booked truck and a row somebody else owns are left as they are.
+    pub async fn arrive_at_hub(
+        &self,
+        tenant_id: Uuid,
+        shipment_id: Uuid,
+        asked_at: chrono::DateTime<chrono::Utc>,
+    ) -> anyhow::Result<HubArrival> {
+        let mut tx = self.pool.begin().await?;
+        let row: Option<DispatchQueueRow> = sqlx::query_as(
+            "SELECT * FROM dispatch.dispatch_queue WHERE shipment_id = $1 AND tenant_id = $2 FOR UPDATE",
+        )
+        .bind(shipment_id)
+        .bind(tenant_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(row) = row.filter(|r| r.marketplace_booking_id.is_none()) else {
+            return Ok(HubArrival::Unchanged);
+        };
+
+        // Assignments, then tasks: the order `release_dispatch` locks in.
+        let assignments: Vec<(Uuid, Uuid)> = sqlx::query_as(
+            "SELECT a.id, a.route_id FROM dispatch.driver_assignments a
+              WHERE a.tenant_id = $1 AND a.status IN ('pending', 'accepted')
+                AND (a.shipment_id = $2
+                  OR a.route_id IN (SELECT route_id FROM driver_ops.tasks WHERE shipment_id = $2
+                                    UNION SELECT route_id FROM dispatch.route_stops WHERE shipment_id = $2))
+              ORDER BY a.id
+              FOR UPDATE",
+        )
+        .bind(tenant_id)
+        .bind(shipment_id)
+        .fetch_all(&mut *tx)
+        .await?;
+        let tasks: Vec<(Uuid, String, String)> = sqlx::query_as(
+            "SELECT route_id, task_type, status FROM driver_ops.tasks WHERE shipment_id = $1
+              ORDER BY id FOR UPDATE",
+        )
+        .bind(shipment_id)
+        .fetch_all(&mut *tx)
+        .await?;
+        let any = |kind: &str, status: &str| tasks.iter().any(|(_, k, s)| k == kind && s == status);
+        if any("delivery", "completed") {
+            return Ok(HubArrival::Delivered);
+        }
+
+        // An attempt that failed brings the parcel back, to be sent out again.
+        let failed_back = row.status == "dispatched"
+            && row.dispatched_at.is_some_and(|t| t < asked_at)
+            && any("delivery", "failed")
+            && !tasks.iter().any(|(_, _, s)| s == "pending" || s == "in_progress");
+        let reopen = row.earlier_leg(asked_at) || failed_back;
+        if !(reopen || row.status == "pending") {
+            return Ok(HubArrival::Unchanged);
+        }
+        // An assignment with no task yet may be on its way to the driver.
+        let unlisted = assignments.iter().any(|(_, route)| !tasks.iter().any(|(r, _, _)| r == route));
+        if unlisted || tasks.iter().any(|(_, _, s)| s == "in_progress") {
+            return Ok(HubArrival::Busy);
+        }
+
+        sqlx::query("UPDATE dispatch.dispatch_queue SET at_hub = TRUE WHERE shipment_id = $1 AND tenant_id = $2")
+            .bind(shipment_id)
+            .bind(tenant_id)
+            .execute(&mut *tx)
+            .await?;
+
+        let has_pickup = |route: &Uuid| tasks.iter().any(|(r, k, _)| r == route && k == "pickup");
+        // A waiting delivery on a route with no pickup: the last mile is given out.
+        let given_out = tasks
+            .iter()
+            .any(|(route, k, s)| k == "delivery" && s == "pending" && !has_pickup(route));
+        // Routes that were to collect it. What waits on them will not happen: the
+        // delivery, and the pickup too where it was never made.
+        let collecting: Vec<Uuid> = tasks
+            .iter()
+            .filter(|(_, k, _)| k == "pickup")
+            .map(|(route, _, _)| *route)
+            .collect();
+        let cancelled: Vec<(Uuid, Uuid)> = sqlx::query_as(
+            "UPDATE driver_ops.tasks SET status = 'cancelled'
+              WHERE shipment_id = $1 AND route_id = ANY($2) AND status = 'pending'
+              RETURNING driver_id, route_id",
+        )
+        .bind(shipment_id)
+        .bind(&collecting)
+        .fetch_all(&mut *tx)
+        .await?;
+        let mut released: Vec<ReleasedDriver> = cancelled
+            .into_iter()
+            .map(|(driver_id, route_id)| ReleasedDriver { driver_id, route_id })
+            .collect();
+        released.sort_unstable();
+        released.dedup();
+        // As for an ops release: recorded here, so dispatch's own consumer of
+        // the announcement does not requeue the shipment from its next driver.
+        for gone in &released {
+            sqlx::query(
+                "INSERT INTO dispatch.shipment_drops (shipment_id, driver_id, route_id, tenant_id, dropped_at)
+                 VALUES ($1, $2, $3, $4, NOW()) ON CONFLICT DO NOTHING",
+            )
+            .bind(shipment_id)
+            .bind(gone.driver_id)
+            .bind(gone.route_id)
+            .bind(tenant_id)
+            .execute(&mut *tx)
+            .await?;
+        }
+        sqlx::query("DELETE FROM dispatch.route_stops WHERE shipment_id = $1 AND route_id = ANY($2)")
+            .bind(shipment_id)
+            .bind(&collecting)
+            .execute(&mut *tx)
+            .await?;
+        // Closed only where nothing else is left on the route.
+        let ids: Vec<Uuid> = assignments.iter().map(|(id, _)| *id).collect();
+        let routes: Vec<Uuid> = assignments.iter().map(|(_, route)| *route).collect();
+        super::cancel_repo::close_idle(&mut tx, tenant_id, &ids, &routes, "hub: released").await?;
+
+        let reopened = reopen && !given_out;
+        // An offer made before the parcel got here went out from the sender's end.
+        if reopened || (!row.at_hub && !given_out) {
+            sqlx::query(
+                "UPDATE dispatch.task_offers SET status = 'cancelled'
+                  WHERE shipment_id = $1 AND tenant_id = $2 AND status = 'open'",
+            )
+            .bind(shipment_id)
+            .bind(tenant_id)
+            .execute(&mut *tx)
+            .await?;
+        }
+        if reopened {
+            sqlx::query(
+                "UPDATE dispatch.dispatch_queue
+                    SET status = 'pending', dispatched_at = NULL,
+                        auto_dispatch_attempts = 0, not_before = NULL
+                  WHERE shipment_id = $1 AND tenant_id = $2",
+            )
+            .bind(shipment_id)
+            .bind(tenant_id)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(HubArrival::Arrived { reopened, released })
     }
 
     /// Was this `hub.shipment.dispatch_requested` event given a driver or a
@@ -865,6 +1144,10 @@ impl DispatchQueueRepository for PgDispatchQueueRepository {
             .await?)
     }
 
+    async fn owed_legs(&self, row: &DispatchQueueRow) -> anyhow::Result<OwedLegs> {
+        owed_legs_with(&self.pool, row).await
+    }
+
     async fn upsert(&self, row: &DispatchQueueRow) -> anyhow::Result<()> {
         sqlx::query(
             r#"
@@ -876,8 +1159,8 @@ impl DispatchQueueRepository for PgDispatchQueueRepository {
                 origin_address_line1, origin_city, origin_province, origin_postal_code,
                 origin_lat, origin_lng,
                 cod_amount_cents, special_instructions, service_type, status,
-                merchant_name, delivery_category, weight_grams
-            ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27)
+                merchant_name, delivery_category, weight_grams, cross_border
+            ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28)
             ON CONFLICT (shipment_id) DO NOTHING -- a held row stays held with its booking
             "#,
         )
@@ -908,6 +1191,7 @@ impl DispatchQueueRepository for PgDispatchQueueRepository {
         .bind(&row.merchant_name)
         .bind(&row.delivery_category)
         .bind(row.weight_grams)
+        .bind(row.cross_border)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -924,7 +1208,7 @@ impl DispatchQueueRepository for PgDispatchQueueRepository {
                     cod_amount_cents, special_instructions, service_type, status,
                     merchant_name, delivery_category, weight_grams,
                     auto_dispatch_attempts, last_dispatch_error, last_attempt_at,
-                    queued_at, dispatched_at, marketplace_booking_id, not_before
+                    queued_at, dispatched_at, marketplace_booking_id, not_before, cross_border, at_hub
              FROM dispatch.dispatch_queue WHERE shipment_id = $1",
         )
         .bind(shipment_id)
@@ -962,7 +1246,7 @@ impl DispatchQueueRepository for PgDispatchQueueRepository {
                            cod_amount_cents, special_instructions, service_type, status,
                            merchant_name, delivery_category, weight_grams,
                            auto_dispatch_attempts, last_dispatch_error, last_attempt_at,
-                           queued_at, dispatched_at, marketplace_booking_id, not_before
+                           queued_at, dispatched_at, marketplace_booking_id, not_before, cross_border, at_hub
                     FROM dispatch.dispatch_queue
                     WHERE tenant_id = $1";
         // Pending stays FIFO (oldest first) so dispatchers naturally work
@@ -1090,7 +1374,7 @@ impl DispatchQueueRepository for PgDispatchQueueRepository {
                     cod_amount_cents, special_instructions, service_type, status,
                     merchant_name, delivery_category, weight_grams,
                     auto_dispatch_attempts, last_dispatch_error, last_attempt_at,
-                    queued_at, dispatched_at, marketplace_booking_id, not_before
+                    queued_at, dispatched_at, marketplace_booking_id, not_before, cross_border, at_hub
              FROM dispatch.dispatch_queue
              WHERE status = 'pending'
                -- A home move goes to a lead who claims it, then is activated
