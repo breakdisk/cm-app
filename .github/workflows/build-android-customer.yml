@@ -1,11 +1,9 @@
 name: Build Android Customer App
 
+# Manual only: every push used to start a build here, and all of them failed once
+# the Expo plan's monthly Android builds were used up. A merge now builds on
+# GitHub, in build-customer-apk-github.yml.
 on:
-  push:
-    branches: [master]
-    paths:
-      - "apps/customer-app/**"
-      - ".github/workflows/build-android-customer.yml"
   workflow_dispatch:
 
 jobs:
