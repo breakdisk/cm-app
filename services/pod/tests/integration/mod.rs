@@ -51,6 +51,10 @@ impl PodRepository for InMemoryPodRepo {
         self.save(pod).await?;
         Ok(true)
     }
+    async fn replace_draft(&self, draft: Uuid, pod: &ProofOfDelivery) -> anyhow::Result<()> {
+        self.store.lock().unwrap().remove(&draft);
+        self.save(pod).await
+    }
     async fn save(&self, pod: &ProofOfDelivery) -> anyhow::Result<()> {
         self.store.lock().unwrap().insert(pod.id, pod.clone());
         Ok(())

@@ -11,7 +11,9 @@ use sqlx::{postgres::PgPoolOptions, PgPool};
 use uuid::Uuid;
 
 use logisticos_errors::AppError;
-use logisticos_pod::application::commands::{InitiatePickupCommand, InitiatePodCommand};
+use logisticos_pod::application::commands::{
+    InitiatePickupCommand, InitiatePodCommand, SubmitPickupCommand, SubmitPodCommand,
+};
 use logisticos_pod::application::services::PodService;
 use logisticos_pod::domain::repositories::{
     JobHolderSource, JobLeg, ShipmentBillingContext, ShipmentBillingContextSource,
@@ -264,4 +266,90 @@ async fn report_mode_lets_a_refusal_and_an_outage_through() {
         read_due(&svc, j).await.expect("payment");
         assert_eq!(rows(&pool, j).await, 2);
     }
+}
+
+async fn submit_pod(svc: &PodService, job: Job, pod_id: Uuid) -> Result<Uuid, AppError> {
+    let cmd: SubmitPodCommand = serde_json::from_value(serde_json::json!({ "pod_id": pod_id })).expect("command");
+    svc.submit(&DriverId::from_uuid(job.driver), &TenantId::from_uuid(job.tenant), cmd).await
+}
+
+async fn submit_pop(svc: &PodService, job: Job, pop_id: Uuid) -> Result<Uuid, AppError> {
+    let cmd: SubmitPickupCommand =
+        serde_json::from_value(serde_json::json!({ "pop_id": pop_id, "scanned_barcode": "CM-PH1-S0000001A" })).expect("command");
+    svc.submit_pickup(&DriverId::from_uuid(job.driver), &TenantId::from_uuid(job.tenant), cmd, "PH1".into()).await
+}
+
+async fn submitted(pool: &PgPool, job: Job) -> i64 {
+    sqlx::query_scalar(
+        "SELECT (SELECT count(*) FROM pod.proofs WHERE shipment_id = $1 AND status <> 'draft')
+              + (SELECT count(*) FROM pod.proofs_of_pickup WHERE shipment_id = $1 AND status <> 'draft')",
+    )
+    .bind(job.shipment)
+    .fetch_one(pool)
+    .await
+    .expect("count")
+}
+
+#[tokio::test]
+async fn a_draft_cannot_be_submitted_once_the_job_is_gone() {
+    let Some(pool) = pool().await else { return };
+    let j = job();
+    let before = service(&pool, Some(holder(Some(true))), JobHolderCheck::Enforce);
+    let pod = open_pod(&before, j).await.expect("delivery");
+    let pop = open_pop(&before, j).await.expect("pickup");
+
+    let gone = holder(Some(false));
+    let svc = service(&pool, Some(Arc::clone(&gone)), JobHolderCheck::Enforce);
+    not_yours(submit_pod(&svc, j, pod).await);
+    not_yours(submit_pop(&svc, j, pop).await);
+    let down = service(&pool, Some(holder(None)), JobHolderCheck::Enforce);
+    unavailable(submit_pod(&down, j, pod).await);
+    unavailable(submit_pop(&down, j, pop).await);
+    assert_eq!(submitted(&pool, j).await, 0);
+    assert_eq!(
+        *gone.asked.lock().expect("lock"),
+        vec![
+            (j.tenant, j.shipment, j.driver, JobLeg::Delivery, Some(j.task)),
+            (j.tenant, j.shipment, j.driver, JobLeg::Pickup, Some(j.task)),
+        ]
+    );
+    submit_pop(&before, j, pop).await.expect("the holder submits");
+    assert_eq!(submitted(&pool, j).await, 1);
+}
+
+#[tokio::test]
+async fn the_new_driver_takes_over_from_an_unsubmitted_draft() {
+    let Some(pool) = pool().await else { return };
+    let earlier = job();
+    let svc = service(&pool, Some(holder(Some(true))), JobHolderCheck::Enforce);
+    let old_pod = open_pod(&svc, earlier).await.expect("delivery");
+    let old_pop = open_pop(&svc, earlier).await.expect("pickup");
+
+    let now = Job { driver: Uuid::new_v4(), task: Uuid::new_v4(), ..earlier };
+    // Unconfirmed, so nothing is replaced.
+    let report = service(&pool, Some(holder(Some(false))), JobHolderCheck::Report);
+    assert!(matches!(open_pod(&report, now).await, Err(AppError::BusinessRule(_))));
+    assert!(matches!(open_pop(&report, now).await, Err(AppError::BusinessRule(_))));
+
+    let pod = open_pod(&svc, now).await.expect("delivery");
+    let pop = open_pop(&svc, now).await.expect("pickup");
+    assert!(pod != old_pod && pop != old_pop);
+    assert_eq!(open_pod(&svc, now).await.expect("again"), pod);
+    assert_eq!(open_pop(&svc, now).await.expect("again"), pop);
+}
+
+#[tokio::test]
+async fn a_submitted_proof_is_never_replaced() {
+    let Some(pool) = pool().await else { return };
+    let earlier = job();
+    let svc = service(&pool, Some(holder(Some(true))), JobHolderCheck::Enforce);
+    let pod = open_pod(&svc, earlier).await.expect("delivery");
+    let pop = open_pop(&svc, earlier).await.expect("pickup");
+    submit_pop(&svc, earlier, pop).await.expect("submit");
+    sqlx::query("UPDATE pod.proofs SET status = 'submitted' WHERE id = $1").bind(pod).execute(&pool).await.expect("submit");
+
+    let now = Job { driver: Uuid::new_v4(), ..earlier };
+    assert!(matches!(open_pod(&svc, now).await, Err(AppError::BusinessRule(_))));
+    assert!(matches!(open_pop(&svc, now).await, Err(AppError::BusinessRule(_))));
+    assert_eq!(rows(&pool, earlier).await, 2);
 }
