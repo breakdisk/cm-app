@@ -614,7 +614,8 @@ async fn releasing_at_the_hub_leaves_other_shipments_on_the_route_alone() {
 
     assert_eq!(task_statuses(&s.pool, shipment).await, ["cancelled", "cancelled"]);
     assert_eq!(task_statuses(&s.pool, other).await, ["completed", "pending"]);
-    assert_eq!(e.assignments(shipment).await[0].1, "accepted", "the route still has work");
+    let first = e.assignments(shipment).await[0].clone();
+    assert_eq!((first.0, first.1.as_str()), (sender, "pending"), "the route still has work");
     assert_eq!(e.assignments(shipment).await.len(), 2);
     s.drop_db().await;
 }
@@ -648,7 +649,7 @@ async fn an_offer_made_before_the_hub_has_the_parcel_is_withdrawn() {
 
     let arrived = e.repo.arrive_at_hub(e.tenant, shipment, Utc::now()).await.expect("arrive");
 
-    assert!(matches!(arrived, HubArrival::Arrived { reopened: false, .. }), "{arrived:?}");
+    assert!(matches!(arrived, HubArrival::Arrived { reopened: true, .. }), "{arrived:?}");
     e.offers.claim(&DriverId::from_uuid(sender), offer.id).await.expect_err("withdrawn");
     assert!(e.assignments(shipment).await.is_empty());
     s.drop_db().await;

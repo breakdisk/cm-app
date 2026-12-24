@@ -692,8 +692,7 @@ impl PgDispatchQueueRepository {
         super::cancel_repo::close_idle(&mut tx, tenant_id, &ids, &routes, "hub: released").await?;
 
         let reopened = reopen && !given_out;
-        // An offer made before the parcel got here went out from the sender's end.
-        if reopened || (!row.at_hub && !given_out) {
+        if reopened {
             sqlx::query(
                 "UPDATE dispatch.task_offers SET status = 'cancelled'
                   WHERE shipment_id = $1 AND tenant_id = $2 AND status = 'open'",
@@ -702,8 +701,6 @@ impl PgDispatchQueueRepository {
             .bind(tenant_id)
             .execute(&mut *tx)
             .await?;
-        }
-        if reopened {
             sqlx::query(
                 "UPDATE dispatch.dispatch_queue
                     SET status = 'pending', dispatched_at = NULL,
