@@ -376,14 +376,14 @@ pub struct PickupPaymentQuery {
 
 /// GET /v1/pod/pickup-payment?shipment_id= — what the driver collects at pickup.
 /// Open to whoever may open the pickup (`POST /v1/pops`): the booking must be
-/// the caller's tenant's.
+/// the caller's tenant's and the pickup job the caller's.
 pub async fn pickup_payment(
     AuthClaims(claims): AuthClaims,
     Query(q): Query<PickupPaymentQuery>,
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let payment = state.pod_service
-        .pickup_payment(&TenantId::from_uuid(claims.tenant_id), q.shipment_id)
+        .pickup_payment(&DriverId::from_uuid(claims.user_id), &TenantId::from_uuid(claims.tenant_id), q.shipment_id)
         .await?;
     Ok(Json(serde_json::json!({ "data": payment })))
 }

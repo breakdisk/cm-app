@@ -48,3 +48,14 @@ pub fn verify_otp(code: &str, stored_hash: &str) -> bool {
     let a = hash_otp(code);
     a.as_bytes().ct_eq(stored_hash.as_bytes()).into()
 }
+
+/// `JOB_HOLDER_CHECK`: what to do when the driver does not hold the job, or
+/// driver-ops cannot say. Any other value stops the service at startup.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum JobHolderCheck {
+    #[default]
+    Enforce,
+    /// Log it and let the request through.
+    Report,
+}

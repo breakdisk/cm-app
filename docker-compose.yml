@@ -890,6 +890,8 @@ services:
       DATABASE__URL: postgres://logisticos:password@postgres:5432/svc_pod
       # An unpaid box cannot be picked up. Turn on once drivers have the app that collects it.
       REQUIRE_BOX_PAYMENT: "${REQUIRE_BOX_PAYMENT:-false}"
+      # Only the driver holding a job may open its proof. `report` logs instead of refusing.
+      JOB_HOLDER_CHECK: ${JOB_HOLDER_CHECK:-enforce}
       DATABASE__MAX_CONNECTIONS: "5"
       KAFKA__BROKERS: kafka:29092
       KAFKA__GROUP_ID: pod-dev

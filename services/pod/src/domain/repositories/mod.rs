@@ -155,3 +155,35 @@ pub trait ShipmentBillingContextSource: Send + Sync {
     /// fails with [`ShipmentNotFound`]; every other failure is an outage.
     async fn fetch(&self, tenant_id: Uuid, shipment_id: Uuid) -> anyhow::Result<ShipmentBillingContext>;
 }
+
+// ── Job holder (driven port → driver-ops) ─────────────────────────────────────
+
+/// Which leg of a shipment a proof is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JobLeg {
+    Pickup,
+    Delivery,
+}
+
+impl JobLeg {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pickup => "pickup",
+            Self::Delivery => "delivery",
+        }
+    }
+}
+
+/// Driven port — whether the driver holds this leg of the shipment. An error
+/// means driver-ops did not answer, never "no".
+#[async_trait]
+pub trait JobHolderSource: Send + Sync {
+    async fn holds(
+        &self,
+        tenant_id: Uuid,
+        shipment_id: Uuid,
+        driver_id: Uuid,
+        leg: JobLeg,
+        task_id: Option<Uuid>,
+    ) -> anyhow::Result<bool>;
+}
