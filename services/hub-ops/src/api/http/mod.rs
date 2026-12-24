@@ -262,7 +262,11 @@ async fn dispatch_induction(
     claims.require_permission(permissions::SHIPMENT_UPDATE)?;
 
     let tenant_id = TenantId::from_uuid(claims.tenant_id);
-    let induction = state.hub_svc.dispatch_parcel(&tenant_id, id).await?;
+    let induction = state
+        .hub_svc
+        .dispatch_parcel(&tenant_id, id)
+        .await?
+        .ok_or_else(|| AppError::Conflict("This parcel belongs to a store".to_owned()))?;
 
     Ok::<_, AppError>((StatusCode::OK, Json(induction)))
 }

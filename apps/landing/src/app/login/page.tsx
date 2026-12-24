@@ -14,6 +14,7 @@ import {
   signInWithEmailLink,
 } from "firebase/auth";
 import { Building2, ShieldCheck, Handshake, User, Loader2, Mail, Zap } from "lucide-react";
+import { asPortal, returnPath } from "@/lib/return-path";
 
 const ROLES = [
   {
@@ -39,7 +40,7 @@ const ROLES = [
   {
     id:          "partner",
     label:       "Partner",
-    description: "Carrier & SLA dashboard",
+    description: "Carriers & stores",
     icon:        Handshake,
     accent:      "#FFAB00",
     glow:        "shadow-glow-amber",
@@ -75,7 +76,7 @@ function LoginPageInner() {
   const router       = useRouter();
   const searchParams = useSearchParams();
   const [selectedRole, setSelectedRole] = useState<RoleId | null>(
-    (searchParams.get("role") as RoleId) ?? null
+    asPortal(searchParams.get("role"))
   );
   const [loading, setLoading]     = useState(false);
   const [email, setEmail]         = useState("");
@@ -114,7 +115,7 @@ function LoginPageInner() {
   }, []);
 
   async function completeSignIn(idToken: string) {
-    const role = selectedRole ?? (searchParams.get("role") as RoleId) ?? "customer";
+    const role = selectedRole ?? asPortal(searchParams.get("role")) ?? "customer";
     const res  = await fetch("/api/auth/session", {
       method:  "POST",
       headers: { "Content-Type": "application/json" },
@@ -125,7 +126,9 @@ function LoginPageInner() {
       const status = res.status;
 
       if (status === 403) {
-        if (role === "admin" || role === "partner") {
+        if (body.code === "STORE_NOT_LINKED") {
+          setError("Your account exists but is not linked to a store yet. Ask your administrator to link it, then sign in again.");
+        } else if (role === "admin" || role === "partner") {
           if (body.code === "USER_NOT_INVITED") {
             setError("No account found for this email address. You need to be added as a user by your LogisticOS administrator.");
           } else if (body.code === "ROLE_MISMATCH") {
@@ -133,6 +136,8 @@ function LoginPageInner() {
           } else {
             setError("This portal requires prior activation. Contact your LogisticOS administrator to get access.");
           }
+        } else if (body.code === "ROLE_MISMATCH") {
+          setError("This email is registered under a different role and cannot access this portal. Sign in with the correct portal.");
         } else if (role === "customer") {
           setError("Customer accounts must sign in via your dedicated tracking link or the LogisticOS app.");
         } else {
@@ -147,13 +152,19 @@ function LoginPageInner() {
     }
     // Draft merchants are redirected to the onboarding wizard; everyone else
     // lands on their portal home (or the returnTo path set by portal middleware).
-    const body = (await res.json().catch(() => ({}))) as { onboarding_required?: boolean };
+    const body = (await res.json().catch(() => ({}))) as { onboarding_required?: boolean; store_user?: boolean };
     if (body.onboarding_required) {
       router.push(`/setup?role=${role}`);
       return;
     }
     const returnTo = searchParams.get("returnTo");
-    router.push(returnTo ?? `/${role}`);
+    if (body.store_user) {
+      // A store has only the partner portal's store pages.
+      const path = returnPath("partner", returnTo);
+      router.push(/^\/partner\/store(\/|\?|$)/.test(path) ? path : "/partner/store");
+      return;
+    }
+    router.push(returnPath(role, returnTo));
   }
 
   async function signInWithGoogle() {
@@ -278,7 +289,7 @@ function LoginPageInner() {
           </p>
 
           {error && (
-            <div className="mb-4 rounded-xl border border-red-500/20 bg-red-500/10 px-4 py-3 text-sm text-red-400">
+            <div role="alert" className="mb-4 rounded-xl border border-red-500/20 bg-red-500/10 px-4 py-3 text-sm text-red-400">
               {error}
             </div>
           )}

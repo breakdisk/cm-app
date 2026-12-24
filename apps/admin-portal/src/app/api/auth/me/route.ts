@@ -31,5 +31,6 @@ export async function GET(req: NextRequest) {
     roles:       Array.isArray(claims.roles)       ? claims.roles       : [],
     permissions: Array.isArray(claims.permissions) ? claims.permissions : [],
     tenant_id:   claims.tenant_id   ?? null,
+    currency:    claims.currency    ?? null,
   });
 }

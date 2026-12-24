@@ -111,6 +111,29 @@ class LocationRepository @Inject constructor(
         return fresh ?: getLastKnownLocation()
     }
 
+    /**
+     * A fix of where the phone is now, or null. No last-known fallback: an old
+     * position must not be reported as this moment's.
+     */
+    @SuppressLint("MissingPermission")
+    suspend fun getFixNow(): LatLng? {
+        val cts = CancellationTokenSource()
+        return try {
+            val req = CurrentLocationRequest.Builder()
+                .setPriority(Priority.PRIORITY_HIGH_ACCURACY)
+                .setMaxUpdateAgeMillis(30_000L)
+                .setDurationMillis(4_000L)
+                .build()
+            fusedClient.getCurrentLocation(req, cts.token).await()?.let { LatLng(it.latitude, it.longitude) }
+        } catch (e: kotlin.coroutines.cancellation.CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        } finally {
+            cts.cancel()
+        }
+    }
+
     suspend fun getUnsyncedBreadcrumbs() = breadcrumbDao.getUnsynced()
 
     suspend fun markBreadcrumbsSynced(ids: List<Long>) = breadcrumbDao.markSynced(ids)

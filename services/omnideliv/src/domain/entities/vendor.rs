@@ -80,6 +80,11 @@ pub struct Vendor {
     /// **Opt-in.** False means the storefront 404s even with a slug set.
     /// Publishing a catalog and its prices to the open internet is a decision.
     pub public_enabled:    bool,
+    /// **Opt-in**, switched by an operator. Written only by
+    /// `VendorRepository::set_web_ordering`, never by `save`.
+    pub web_ordering_enabled: bool,
+    /// The company slug a web customer signs in under. Set with the switch.
+    pub web_ordering_tenant_slug: Option<String>,
     /// E.164. What the store typed; **not** proof that anyone answers it, so
     /// alerts go through [`Vendor::verified_contact_phone`] and never read this.
     pub contact_phone:     Option<String>,
@@ -125,6 +130,8 @@ impl Vendor {
             custom_domain_token: None,
             tagline: None,
             public_enabled: false,
+            web_ordering_enabled: false,
+            web_ordering_tenant_slug: None,
             contact_phone: None,
             contact_phone_verified_at: None,
             contact_phone_verification_method: None,
@@ -164,6 +171,19 @@ impl Vendor {
             .map(|d| format!("{DOMAIN_CHALLENGE_LABEL}.{d}"))
     }
 
+    /// `(0, 0)` is what a store nobody has placed on the map carries.
+    pub fn has_location(&self) -> bool {
+        self.lat != 0.0 || self.lng != 0.0
+    }
+
+    /// Whether the public storefront accepts orders for this store. Says nothing
+    /// about whether it is open: see `is_orderable`.
+    pub fn takes_web_orders(&self) -> bool {
+        self.web_ordering_enabled
+            && self.public_enabled
+            && self.web_ordering_tenant_slug.as_deref().is_some_and(|s| !s.is_empty())
+    }
+
     pub fn is_orderable(&self) -> bool {
         self.status == VendorStatus::Active
     }
@@ -195,71 +215,6 @@ impl Vendor {
     /// Always exactly `subtotal - commission`, so the two can never drift.
     pub fn payout_on(&self, subtotal_cents: i64) -> i64 {
         subtotal_cents - self.commission_on(subtotal_cents)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use uuid::Uuid;
-
-    fn vendor() -> Vendor {
-        Vendor::new(Uuid::new_v4(), Vertical::Restaurant, "Kuya's Silog House".into(),
-                    "123 Mabini St".into(), 14.5995, 120.9842)
-    }
-
-    #[test]
-    fn a_new_vendor_starts_onboarding_and_is_not_orderable() {
-        let v = vendor();
-        assert_eq!(v.status, VendorStatus::Onboarding);
-        assert!(!v.is_orderable());
-    }
-
-    /// The gate the onboarding flow relies on. An applied-but-unapproved store
-    /// must not be searchable, proposable by an agent, or orderable — if
-    /// `Onboarding` were orderable, "apply" would be "go live".
-    #[test]
-    fn an_applied_but_unapproved_store_cannot_be_ordered_from() {
-        let v = vendor();
-        assert_eq!(v.status, VendorStatus::Onboarding);
-        assert!(!v.is_orderable(), "applying is not approval");
-    }
-
-    #[test]
-    fn only_an_active_vendor_is_orderable() {
-        let mut v = vendor();
-        v.activate();
-        assert!(v.is_orderable());
-        v.pause();
-        assert!(!v.is_orderable());
-    }
-
-    /// Commission is the Partner's revenue leg. Basis-point maths must round
-    /// down so the platform never over-charges a vendor by a rounding cent.
-    #[test]
-    fn commission_rounds_down_in_the_vendors_favour() {
-        let mut v = vendor();
-        v.commission_bps = 1500; // 15%
-
-        assert_eq!(v.commission_on(10_000), 1_500);
-        // 999 * 0.15 = 149.85 → 149, not 150
-        assert_eq!(v.commission_on(999), 149);
-    }
-
-    #[test]
-    fn payout_is_the_subtotal_less_commission() {
-        let mut v = vendor();
-        v.commission_bps = 1500;
-        assert_eq!(v.payout_on(10_000), 8_500);
-        assert_eq!(v.commission_on(10_000) + v.payout_on(10_000), 10_000,
-                   "commission and payout must always sum to the subtotal");
-    }
-
-    #[test]
-    fn zero_commission_pays_out_the_whole_subtotal() {
-        let mut v = vendor();
-        v.commission_bps = 0;
-        assert_eq!(v.payout_on(12_345), 12_345);
     }
 }
 
@@ -393,4 +348,69 @@ pub fn check_custom_domain(raw: &str) -> Result<String, HandleInvalid> {
         return Err(HandleInvalid::DomainReserved(d));
     }
     Ok(d)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use uuid::Uuid;
+
+    fn vendor() -> Vendor {
+        Vendor::new(Uuid::new_v4(), Vertical::Restaurant, "Kuya's Silog House".into(),
+                    "123 Mabini St".into(), 14.5995, 120.9842)
+    }
+
+    #[test]
+    fn a_new_vendor_starts_onboarding_and_is_not_orderable() {
+        let v = vendor();
+        assert_eq!(v.status, VendorStatus::Onboarding);
+        assert!(!v.is_orderable());
+    }
+
+    /// The gate the onboarding flow relies on. An applied-but-unapproved store
+    /// must not be searchable, proposable by an agent, or orderable — if
+    /// `Onboarding` were orderable, "apply" would be "go live".
+    #[test]
+    fn an_applied_but_unapproved_store_cannot_be_ordered_from() {
+        let v = vendor();
+        assert_eq!(v.status, VendorStatus::Onboarding);
+        assert!(!v.is_orderable(), "applying is not approval");
+    }
+
+    #[test]
+    fn only_an_active_vendor_is_orderable() {
+        let mut v = vendor();
+        v.activate();
+        assert!(v.is_orderable());
+        v.pause();
+        assert!(!v.is_orderable());
+    }
+
+    /// Commission is the Partner's revenue leg. Basis-point maths must round
+    /// down so the platform never over-charges a vendor by a rounding cent.
+    #[test]
+    fn commission_rounds_down_in_the_vendors_favour() {
+        let mut v = vendor();
+        v.commission_bps = 1500; // 15%
+
+        assert_eq!(v.commission_on(10_000), 1_500);
+        // 999 * 0.15 = 149.85 → 149, not 150
+        assert_eq!(v.commission_on(999), 149);
+    }
+
+    #[test]
+    fn payout_is_the_subtotal_less_commission() {
+        let mut v = vendor();
+        v.commission_bps = 1500;
+        assert_eq!(v.payout_on(10_000), 8_500);
+        assert_eq!(v.commission_on(10_000) + v.payout_on(10_000), 10_000,
+                   "commission and payout must always sum to the subtotal");
+    }
+
+    #[test]
+    fn zero_commission_pays_out_the_whole_subtotal() {
+        let mut v = vendor();
+        v.commission_bps = 0;
+        assert_eq!(v.payout_on(12_345), 12_345);
+    }
 }

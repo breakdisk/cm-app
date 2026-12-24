@@ -5,7 +5,9 @@
 //!   logisticos.driver.pickup.completed    → picked_up (driver-ops task completion)
 //!   logisticos.pod.pickup.captured        → picked_up (POP submission — authoritative)
 //!   logisticos.driver.delivery.completed  → delivered
-//!   logisticos.driver.delivery.failed     → failed
+//!   logisticos.driver.delivery.failed     → failed, unless a store holds the parcel
+//!   logisticos.partner.job.changed        → see `store_status`
+//!   logisticos.hub.store_parcel.changed   → see `store_status`
 //!
 //! Both PICKUP_COMPLETED and PICKUP_CAPTURED advance the shipment to `picked_up`.
 //! PICKUP_CAPTURED is the canonical chain-of-custody signal (POP submitted) — it
@@ -20,11 +22,17 @@
 //! cannot replace a newer status, and driver-ops credits each share once.
 
 use chrono::{DateTime, Utc};
-use logisticos_events::{consumer::KafkaConsumer, retry::{Permanent, RetryPolicy}};
+use logisticos_events::{
+    consumer::KafkaConsumer,
+    payloads::{PartnerJobChanged, StoreParcelChanged},
+    retry::{Permanent, RetryPolicy},
+};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sqlx::PgPool;
 use uuid::Uuid;
 use logisticos_events::{Event, topics};
+
+use super::store_status;
 
 #[derive(Serialize, Deserialize)]
 struct DriverAssignedEvt {
@@ -145,6 +153,9 @@ pub async fn start_status_consumer(
             topics::HUB_CARRIER_BOOKING_REQUESTED,
             // Consolidation milestones
             topics::CONSOLIDATION_PLAN_LOADED,
+            // Parcels a neighborhood store carries
+            topics::PARTNER_JOB_CHANGED,
+            topics::STORE_PARCEL_CHANGED,
         ],
     )?
     .with_retry(RetryPolicy::idempotent());
@@ -257,11 +268,20 @@ pub async fn handle(pool: &PgPool, topic: &str, payload: &[u8]) -> anyhow::Resul
         }
         topics::DELIVERY_FAILED => {
             let evt = decode::<Event<DeliveryFailedEvt>>(payload)?.data;
+            // Locked first, so a store event being applied right now is seen.
+            let mut tx = pool.begin().await?;
+            if store_status::lock_shipment(&mut tx, tenant, evt.shipment_id).await?
+                && crate::infrastructure::db::store_holds(&mut tx, tenant, evt.shipment_id).await?
+            {
+                tracing::debug!(shipment_id = %evt.shipment_id, "a store holds the parcel - its job decides the status");
+                return Ok(());
+            }
             let n = apply_transition(
-                pool, &stamp, evt.shipment_id, tenant, "failed",
-                &[], &["delivered", "cancelled"],
+                &mut *tx, &stamp, evt.shipment_id, tenant, "failed",
+                &[], &["delivered", "cancelled", "returned"],
                 "status_changed", "driver", serde_json::json!({}),
             ).await?;
+            tx.commit().await?;
             warn_if_no_op(pool, n, topic, evt.shipment_id, tenant).await;
         }
         topics::DELIVERY_ATTEMPTED => {
@@ -272,6 +292,14 @@ pub async fn handle(pool: &PgPool, topic: &str, payload: &[u8]) -> anyhow::Resul
                 "status_changed", "driver", serde_json::json!({}),
             ).await?;
             warn_if_no_op(pool, n, topic, evt.shipment_id, tenant).await;
+        }
+        topics::PARTNER_JOB_CHANGED => {
+            let evt = decode::<Event<PartnerJobChanged>>(payload)?.data;
+            store_status::apply_job(pool, tenant, stamp.id, stamp.time, evt).await?;
+        }
+        topics::STORE_PARCEL_CHANGED => {
+            let evt = decode::<Event<StoreParcelChanged>>(payload)?.data;
+            store_status::apply_parcel(pool, tenant, stamp.id, stamp.time, evt).await?;
         }
         _ => {}
     }
@@ -365,7 +393,7 @@ impl EventStamp {
 // Arity mirrors the record's field count; a params struct would move it, not remove it.
 #[allow(clippy::too_many_arguments)]
 async fn apply_transition(
-    pool: &PgPool,
+    exec: impl sqlx::PgExecutor<'_>,
     stamp: &EventStamp,
     shipment_id: Uuid,
     tenant_id: Uuid,
@@ -389,7 +417,7 @@ async fn apply_transition(
         .bind(tenant_id)
         .bind(stamp.id)
         .bind(stamp.time)
-        .execute(pool)
+        .execute(exec)
         .await?
         .rows_affected();
     Ok(rows)

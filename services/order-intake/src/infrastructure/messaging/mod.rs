@@ -1,6 +1,7 @@
 pub mod partner_link_consumer;
 pub mod payment_consumer;
 pub mod status_consumer;
+mod store_status;
 
 use std::pin::Pin;
 use std::future::Future;

@@ -199,6 +199,9 @@ impl DriverRepository for PgDriverRepository {
         Ok(result.rows_affected() > 0)
     }
 
+    /// Writes the whole row from what the caller read earlier. A location ping
+    /// read before a store linked the driver must not undo the link, so an absent
+    /// carrier leaves the stored one alone; nothing clears it through here.
     async fn save(&self, d: &Driver) -> anyhow::Result<()> {
         let status = status_str(d.status);
         let driver_type = driver_type_str(d.driver_type);
@@ -225,7 +228,7 @@ impl DriverRepository for PgDriverRepository {
                    cod_commission_rate_bps = EXCLUDED.cod_commission_rate_bps,
                    zone                    = EXCLUDED.zone,
                    vehicle_type            = EXCLUDED.vehicle_type,
-                   carrier_id              = EXCLUDED.carrier_id,
+                   carrier_id              = COALESCE(EXCLUDED.carrier_id, drivers.carrier_id),
                    hub_id                  = EXCLUDED.hub_id,
                    updated_at              = EXCLUDED.updated_at"#
         )

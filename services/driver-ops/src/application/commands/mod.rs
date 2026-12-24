@@ -77,6 +77,15 @@ pub struct FailTaskCommand {
     pub task_id: Uuid,
     #[validate(length(min = 3, max = 500))]
     pub reason: String,
+    /// Where the driver stood when they confirmed. Both or neither.
+    #[serde(default)]
+    pub lat: Option<f64>,
+    #[serde(default)]
+    pub lng: Option<f64>,
+    /// RFC 3339, the phone's clock at that moment. Any JSON is accepted, so
+    /// that a bad value never blocks the report.
+    #[serde(default)]
+    pub device_timestamp: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Serialize)]

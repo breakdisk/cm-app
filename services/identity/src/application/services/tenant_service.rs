@@ -5,11 +5,23 @@ use logisticos_events::{producer::KafkaProducer, topics, payloads::{TenantCreate
 use crate::{
     application::commands::{CreateTenantCommand, FinalizeTenantCommand, GenerateDriverInviteLinkResult, InviteUserCommand},
     domain::{
-        entities::{Tenant, User},
-        repositories::{TenantRepository, UserRepository},
+        entities::{is_store_user, mixes_store_and_other_roles, Tenant, User},
+        repositories::{InviteOutcome, RoleChange, TenantRepository, UserRepository},
     },
     infrastructure::db::PgDriverInviteTokenRepository,
 };
+
+/// The roles that can be granted or revoked one at a time. Keeps a compromised
+/// admin account from handing out office roles.
+const ASSIGNABLE_ROLES: &[&str] = &[
+    "hub_scanner", "driver", "readonly", "dispatcher", "store_manager", "store_clerk",
+];
+
+/// Says nothing about which company holds the address.
+const EMAIL_TAKEN: &str = "This email address is already in use. Use a different one.";
+
+const MIXED_ROLES: &str =
+    "A store login holds store roles only. Use a separate email address for other roles.";
 
 pub struct TenantService {
     tenant_repo: Arc<dyn TenantRepository>,
@@ -271,6 +283,14 @@ impl TenantService {
             return Err(AppError::BusinessRule("Cannot invite users to a suspended tenant".into()));
         }
 
+        let is_store = is_store_user(&cmd.roles);
+        if mixes_store_and_other_roles(&cmd.roles) {
+            return Err(AppError::Validation(MIXED_ROLES.into()));
+        }
+        // Sign-in finds a store user by address alone, so it is stored the way
+        // the identity provider sends it.
+        let email = if is_store { cmd.email.trim().to_lowercase() } else { cmd.email.clone() };
+
         // Drivers MUST be onboarded with a phone number — the Driver App logs
         // in via SMS OTP and resolves the pre-registered user by phone (see
         // AuthService::otp_verify). Without it, OTP login falls through to
@@ -295,7 +315,13 @@ impl TenantService {
         // Driver App OTP login) would let anyone holding `users:invite` take
         // over any account in the tenant. Lookup is tenant-scoped, so another
         // tenant's user is never matched. Conflicting roles still raise an error.
-        if let Some(existing) = self.user_repo.find_by_email(tenant_id, &cmd.email).await.map_err(AppError::Internal)? {
+        // A store invite is decided against the whole platform further down.
+        let in_tenant = if is_store {
+            None
+        } else {
+            self.user_repo.find_by_email(tenant_id, &email).await.map_err(AppError::Internal)?
+        };
+        if let Some(existing) = in_tenant {
             let same_roles = !cmd.roles.is_empty()
                 && cmd.roles.iter().all(|r| existing.roles.contains(r));
             if !same_roles {
@@ -317,7 +343,7 @@ impl TenantService {
 
         let mut user = User::new(
             tenant_id.clone(),
-            cmd.email.clone(),
+            email,
             password_hash,
             cmd.first_name,
             cmd.last_name,
@@ -335,7 +361,11 @@ impl TenantService {
             user.email_verified = true;
         }
 
-        self.user_repo.save(&user).await.map_err(AppError::Internal)?;
+        match self.user_repo.insert_invited(&user).await.map_err(AppError::Internal)? {
+            InviteOutcome::Created => {}
+            InviteOutcome::AlreadyInvited(existing) => return Ok(*existing),
+            InviteOutcome::EmailTaken => return Err(AppError::Conflict(EMAIL_TAKEN.into())),
+        }
 
         // Emit USER_CREATED so downstream services (e.g. dispatch) can populate caches.
         // Fire-and-forget: a missing Kafka topic must not roll back user creation.
@@ -357,6 +387,26 @@ impl TenantService {
         tracing::info!(user_id = %user.id, roles = ?user.roles, "User invited");
 
         Ok(user)
+    }
+
+    /// Grant or revoke one role on a user of this tenant.
+    pub async fn change_user_role(
+        &self,
+        tenant_id: &logisticos_types::TenantId,
+        user_id: uuid::Uuid,
+        role: &str,
+        assign: bool,
+    ) -> AppResult<User> {
+        if !ASSIGNABLE_ROLES.contains(&role) {
+            return Err(AppError::Validation(format!("Role '{role}' cannot be managed via this endpoint")));
+        }
+        let id = logisticos_types::UserId::from_uuid(user_id);
+        match self.user_repo.change_role(tenant_id, &id, role, assign).await.map_err(AppError::Internal)? {
+            RoleChange::Changed(user) => Ok(*user),
+            RoleChange::NotFound => Err(AppError::NotFound { resource: "User", id: user_id.to_string() }),
+            RoleChange::MixedRoles => Err(AppError::Conflict(MIXED_ROLES.into())),
+            RoleChange::EmailTaken => Err(AppError::Conflict(EMAIL_TAKEN.into())),
+        }
     }
 
     /// Generates a signed driver invite link.

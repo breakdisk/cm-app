@@ -10,7 +10,7 @@ use crate::infrastructure::db::{
     PgDispatchQueueRepository, PgDriverProfilesRepository,
 };
 use crate::infrastructure::messaging::compliance_consumer::start_compliance_consumer;
-use crate::infrastructure::messaging::{start_driver_available_consumer, start_hub_dispatch_consumer, start_job_dropped_consumer, start_shipment_cancelled_consumer, start_shipment_consumer, start_shipment_rescheduled_consumer, start_task_outcome_consumer, start_user_consumer};
+use crate::infrastructure::messaging::{start_partner_consumer, start_driver_available_consumer, start_hub_dispatch_consumer, start_job_dropped_consumer, start_shipment_cancelled_consumer, start_shipment_consumer, start_shipment_rescheduled_consumer, start_task_outcome_consumer, start_user_consumer};
 use crate::application::commands::QuickDispatchCommand;
 use crate::api::http::{router, AppState};
 use logisticos_types::TenantId;
@@ -407,12 +407,8 @@ pub async fn run() -> anyhow::Result<()> {
             if pending.is_empty() { continue; }
             tracing::info!(count = pending.len(), "dispatch-sweep: retrying pending queue items");
             for row in pending {
-                let cmd = QuickDispatchCommand {
-                    shipment_id:         row.shipment_id,
-                    preferred_driver_id: None,
-                };
                 match dispatch_svc_sweep
-                    .quick_dispatch(TenantId::from_uuid(row.tenant_id), cmd)
+                    .auto_dispatch(TenantId::from_uuid(row.tenant_id), row.shipment_id)
                     .await
                 {
                     Ok(a) => tracing::info!(
@@ -430,6 +426,31 @@ pub async fn run() -> anyhow::Result<()> {
         }
     });
 
+    // Neighborhood stores: the store projection, custody scans and delivery
+    // outcomes, and the relay for the events those changes record.
+    let partner = Arc::new(crate::application::services::PartnerDelivery::new(pool.clone(), Arc::clone(&kafka)));
+    {
+        use logisticos_events::topics::{self, DELIVERY_ATTEMPTED, DELIVERY_COMPLETED, DELIVERY_FAILED};
+        let consumers: [(&str, Vec<&'static str>); 3] = [
+            ("partner-store", vec![topics::PARTNER_STORE_UPDATED]),
+            ("partner-parcel", vec![topics::STORE_PARCEL_CHANGED]),
+            ("partner-outcome", vec![DELIVERY_COMPLETED, DELIVERY_FAILED, DELIVERY_ATTEMPTED]),
+        ];
+        for (name, subscribed) in consumers {
+            let brokers = cfg.kafka.brokers.clone();
+            let group = format!("{}-{name}", cfg.kafka.group_id);
+            let delivery = Arc::clone(&partner);
+            let shutdown = shutdown_tx.subscribe();
+            tokio::spawn(async move {
+                if let Err(e) = start_partner_consumer(&brokers, &group, &subscribed, delivery, shutdown).await {
+                    tracing::error!("{group} consumer crashed: {e}");
+                }
+            });
+        }
+        let delivery = Arc::clone(&partner);
+        tokio::spawn(async move { delivery.run_relay().await });
+    }
+
     let state = Arc::new(AppState {
         dispatch_service,
         offer_service,
@@ -437,6 +458,7 @@ pub async fn run() -> anyhow::Result<()> {
         queue_repo:   queue_repo as Arc<dyn DispatchQueueRepository>,
         drivers_repo: drivers_repo as Arc<dyn DriverProfilesRepository>,
         home:         Some(home_repo),
+        partner:      Some(partner),
     });
     use tower_http::cors::CorsLayer;
     use axum::http::{HeaderName, HeaderValue, Method};

@@ -51,6 +51,8 @@ services/carrier/src/api/http/mod.rs::suspend_carrier: scoped  # tenant authorit
 services/carrier/src/api/http/mod.rs::update_carrier: scoped  # CarrierAuthority: own carrier only, no compliance override for a partner
 services/carrier/src/api/http/mod.rs::update_listing: scoped  # only the caller's own carrier's listings
 services/carrier/src/api/http/mod.rs::upload_compliance_document: scoped  # load_writable_carrier: own carrier only
+services/carrier/src/store_partners/http.rs::directory: denied  # tenant staff only; partner-bound tokens refused
+services/carrier/src/store_partners/http.rs::my_store: scoped  # the store named by the token's pid
 
 # ── delivery-experience: tenant-wide tracking ────────────────────────────────
 services/delivery-experience/src/api/http/mod.rs::get_by_shipment_id: denied  # tracking carries the driver's phone and position; owner-scoped for merchants, so partners are refused
@@ -109,6 +111,12 @@ services/hub-ops/src/bootstrap.rs::list_routing_handler: denied  # hub routing c
 services/hub-ops/src/bootstrap.rs::list_scans_handler: denied  # scan history of any shipment in the tenant
 services/hub-ops/src/bootstrap.rs::manifest: denied  # hub manifest
 services/hub-ops/src/bootstrap.rs::shipment_by_awb_handler: denied  # resolves any tracking number in the tenant to its shipment
+services/hub-ops/src/store_parcels/http.rs::hub_actor: denied  # hub custody routes; a partner-bound token is refused
+services/hub-ops/src/store_parcels/http.rs::list: scoped  # a store sees only its own pid's parcels, without customer data
+services/hub-ops/src/store_parcels/http.rs::receive: scoped  # own pid's parcels only
+services/hub-ops/src/store_parcels/http.rs::release: scoped  # own pid's parcels only
+services/hub-ops/src/store_parcels/http.rs::report: scoped  # store: own pid's parcels; the hub path refuses a partner token
+services/hub-ops/src/store_parcels/http.rs::store_actor: scoped  # yields only the token pid; refuses a token without one
 
 # MCP tools: hub-ops' MCP module is not mounted by any router yet (nothing builds
 # an McpContext outside McpContext::from_claims), so these are unreachable today.
@@ -155,3 +163,9 @@ services/payments/src/api/http/wallet.rs::get_wallet: denied  # the tenant's wal
 services/payments/src/api/http/wallet.rs::list_transactions: denied  # the tenant's wallet transactions
 services/payments/src/api/http/wallet.rs::list_withdrawal_requests: denied  # the tenant's withdrawal requests
 services/payments/src/api/http/wallet.rs::request_withdrawal: denied  # moves the tenant's money
+services/payments/src/api/http/partner_ledger.rs::own_store: scoped  # a store's own ledger and settlements, pinned to the token's pid
+services/driver-ops/src/api/http/hub_drop.rs::get_fee: denied  # tenant billing setting; a partner-bound token is refused
+services/driver-ops/src/api/http/hub_drop.rs::add_fee: denied  # tenant billing setting; a partner-bound token is refused
+services/dispatch/src/api/http/partner_delivery.rs::create_batch: scoped  # own pid's jobs and riders only
+services/dispatch/src/api/http/partner_delivery.rs::list_jobs: scoped  # a store sees only its own pid's jobs
+services/dispatch/src/api/http/partner_delivery.rs::unassign: scoped  # own pid's jobs only

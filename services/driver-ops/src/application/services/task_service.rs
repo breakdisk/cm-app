@@ -13,6 +13,7 @@ use crate::{
             DailyEarning, DriverRepository, EarningAdjustment, EarningEntry, JobDrop, JobDropRepository,
             LocationRepository, TaskRepository, TaskEnded, TenantTaskSummary,
         },
+        value_objects::failure_position::{contradicts, device_time, fix_window, not_before, on_the_map, usable_fix},
         value_objects::leave_policy::{
             acceptance_pct, at_the_stop, drop_fee_cents, leave_mode, minutes_past, waiting_fee_cents,
             LeaveMode, LeaveQuote, LeaveRefusal, PenaltyPolicy, StopState,
@@ -63,6 +64,8 @@ pub struct TaskService {
     location_repo: Arc<dyn LocationRepository>,
     kafka: Arc<KafkaProducer>,
     policy: PenaltyPolicy,
+    /// Ends a delivery leg whose parcel the hub already scanned.
+    hub_drops: Option<crate::infrastructure::db::PgHubDropStore>,
 }
 
 impl TaskService {
@@ -74,7 +77,13 @@ impl TaskService {
         kafka: Arc<KafkaProducer>,
         policy: PenaltyPolicy,
     ) -> Self {
-        Self { task_repo, driver_repo, drop_repo, location_repo, kafka, policy: policy.clamped() }
+        Self { task_repo, driver_repo, drop_repo, location_repo, kafka, policy: policy.clamped(), hub_drops: None }
+    }
+
+    #[must_use]
+    pub fn with_hub_drops(mut self, hub_drops: crate::infrastructure::db::PgHubDropStore) -> Self {
+        self.hub_drops = Some(hub_drops);
+        self
     }
 
     /// Returns the driver's current task queue — pending and in-progress tasks for their active route.
@@ -182,7 +191,11 @@ impl TaskService {
             task_id:           t.id,
             shipment_id:       t.shipment_id,
             sequence:          t.sequence as u32,
-            status:            format!("{:?}", t.status).to_lowercase(),
+            // The app knows "inprogress"; the rest match the stored names.
+            status:            match t.status {
+                TaskStatus::InProgress => "inprogress".to_owned(),
+                other => other.as_str().to_owned(),
+            },
             task_type:         format!("{:?}", t.task_type).to_lowercase(),
             customer_name:     t.customer_name.clone(),
             customer_phone:    t.customer_phone.clone(),
@@ -261,6 +274,15 @@ impl TaskService {
 
         self.task_repo.save(&task).await.map_err(save_error)?;
 
+        // The hub may have scanned the parcel before this pickup was synced.
+        // Before the publish, so dispatch sees the delivery leg ended. A failure
+        // here does not undo the completion; a repeated scan applies it.
+        if let (TaskType::Pickup, Some(hub_drops)) = (task.task_type, &self.hub_drops) {
+            if let Err(e) = hub_drops.close(tenant_id.inner(), task.shipment_id).await {
+                tracing::error!(shipment_id = %task.shipment_id, err = %e, "hub drop after pickup failed");
+            }
+        }
+
         // Determine event topic based on task type — pickup vs delivery
         let (event_type, topic) = match task.task_type {
             TaskType::Pickup   => ("pickup.completed",   topics::PICKUP_COMPLETED),
@@ -305,6 +327,18 @@ impl TaskService {
             return Err(AppError::BusinessRule("Can only fail an active task".into()));
         }
 
+        let now = chrono::Utc::now();
+        let sent = on_the_map(cmd.lat, cmd.lng);
+        if sent.is_none() && (cmd.lat.is_some() || cmd.lng.is_some()) {
+            return Err(AppError::Validation("lat and lng go together, within range".into()));
+        }
+        let claimed = device_time(cmd.device_timestamp.as_ref(), now);
+        // An unreadable start time falls back to the age cap: the report stands.
+        let begun_at = self.task_repo.begun_at(task.id).await.ok().flatten();
+        let device_timestamp = claimed.and_then(|at| not_before(at, begun_at, now));
+        let times = (claimed, device_timestamp);
+        let position = self.event_position(sent, tenant_id.inner(), &task, times, now).await;
+
         task.fail(cmd.reason.clone());
         self.task_repo.save(&task).await.map_err(save_error)?;
 
@@ -321,6 +355,9 @@ impl TaskService {
             tracking_number: task.tracking_number.clone().unwrap_or_default(),
             customer_id: task.customer_id,
             waiting_fee_cents: None,
+            gps_lat: position.map(|p| p.0),
+            gps_lng: position.map(|p| p.1),
+            device_timestamp,
         });
         self.kafka.publish_event(topics::DELIVERY_FAILED, &event).await
             .map_err(AppError::Internal)?;
@@ -374,6 +411,37 @@ impl TaskService {
             tracing::info!(task_id = %task.id, driver_id = %driver_id, "Arrived — grace clock started");
         }
         self.leave_quote(driver_id, task_id).await
+    }
+
+    /// The position for a failure event: the one the app sent unless the
+    /// driver's trail rules it out, else their last fix if recent enough.
+    ///
+    /// `times` is (claimed, accepted). A claimed time that was refused still
+    /// keeps a later fix from standing in for that moment.
+    async fn event_position(
+        &self,
+        sent: Option<(f64, f64)>,
+        tenant_id: Uuid,
+        task: &DriverTask,
+        times: (Option<chrono::DateTime<chrono::Utc>>, Option<chrono::DateTime<chrono::Utc>>),
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Option<(f64, f64)> {
+        let (claimed, accepted) = times;
+        let Some(sent) = sent else {
+            let fix = self.location_repo.latest(&task.driver_id).await
+                .ok().flatten()
+                .map(|l| (l.lat, l.lng, l.recorded_at));
+            return usable_fix(fix, claimed, now);
+        };
+        let trail = self.location_repo
+            .nearest(tenant_id, &task.driver_id, accepted.unwrap_or(now), fix_window())
+            .await
+            .ok().flatten();
+        if trail.is_some_and(|l| contradicts(sent, (l.lat, l.lng))) {
+            tracing::warn!(task_id = %task.id, "Reported position is far from the driver's trail; left out");
+            return None;
+        }
+        Some(sent)
     }
 
     /// The driver's last fix, under five minutes old, inside the stop's geofence.
@@ -478,6 +546,8 @@ impl TaskService {
                 );
             }
             LeaveMode::Release => {
+                let sent = on_the_map(cmd.lat, cmd.lng);
+                let position = self.event_position(sent, tenant_id.inner(), &job.stop, (None, None), now).await;
                 let mut stop = job.stop.clone();
                 stop.release(RELEASE_REASON.into(), quote.waiting_fee_cents);
                 self.task_repo.save(&stop).await.map_err(save_error)?;
@@ -500,6 +570,9 @@ impl TaskService {
                     tracking_number: stop.tracking_number.clone().unwrap_or_default(),
                     customer_id: stop.customer_id,
                     waiting_fee_cents: Some(quote.waiting_fee_cents),
+                    gps_lat: position.map(|p| p.0),
+                    gps_lng: position.map(|p| p.1),
+                    device_timestamp: None,
                 });
                 self.kafka.publish_event(topics::DELIVERY_FAILED, &event).await
                     .map_err(AppError::Internal)?;
@@ -608,11 +681,13 @@ impl TaskService {
             .find_by_user_id(driver_user_id)
             .await
             .map_err(AppError::Internal)?
+            // Another tenant's driver answers like an unknown one.
+            .filter(|d| d.tenant_id == *tenant_id)
             .map(|d| d.id)
             .unwrap_or_else(|| DriverId::from_uuid(driver_user_id));
 
         let count = self.task_repo
-            .cancel_all_for_driver(&driver_id)
+            .cancel_all_for_driver(tenant_id, &driver_id)
             .await
             .map_err(AppError::Internal)?;
 

@@ -35,6 +35,11 @@ tags:
     description: Cash on Delivery reconciliation
   - name: Wallet
     description: Merchant wallet and withdrawal management
+  - name: Store earnings
+    description: |
+      What a neighborhood store earns and how finance pays it out. Money is
+      integer cents plus a currency; balances are never added across currencies.
+      Nothing pays out automatically.
 
 paths:
   /invoices:
@@ -283,6 +288,288 @@ paths:
               example:
                 error: "Insufficient available balance. Available: PHP 45.00, requested: PHP 5000.00"
 
+  /partner-ledger/me:
+    get:
+      operationId: getMyPartnerLedger
+      tags: [Store earnings]
+      summary: The calling store's entries and balances
+      description: Needs `store_ledger:read` and a partner-bound token. The store is always the token's `pid`.
+      parameters:
+        - $ref: "#/components/parameters/Page"
+        - $ref: "#/components/parameters/PerPage"
+      responses:
+        "200":
+          description: Entries, newest first, with one balance per currency
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/PageMeta"
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items:
+                          $ref: "#/components/schemas/PartnerLedgerEntry"
+                      balances:
+                        type: array
+                        items:
+                          type: object
+                          properties:
+                            currency: { type: string }
+                            balance_cents: { type: integer, format: int64 }
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: Missing permission, or the token names no partner
+
+  /partner-ledger/adjustments:
+    post:
+      operationId: createPartnerAdjustment
+      tags: [Store earnings]
+      summary: Add a signed manual adjustment
+      description: Needs `payments:reconcile`; partner and store tokens are refused.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [carrier_id, amount_cents, currency, reason, idempotency_key]
+              properties:
+                carrier_id: { type: string, format: uuid }
+                amount_cents: { type: integer, format: int64, description: "Signed, not zero" }
+                currency: { type: string, pattern: "^[A-Z]{3}$" }
+                reason: { type: string, maxLength: 500 }
+                idempotency_key: { type: string, maxLength: 100 }
+                shipment_id: { type: string, format: uuid, nullable: true }
+      responses:
+        "201":
+          description: Entry written
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: "#/components/schemas/PartnerLedgerEntry" }
+        "200":
+          description: The same key and content again; the existing entry
+        "403":
+          description: Not tenant finance
+        "409":
+          description: The key was used for a different adjustment
+        "422":
+          $ref: "#/components/responses/UnprocessableEntity"
+
+  /partner-ledger/unsettled:
+    get:
+      operationId: listUnsettledPartnerTotals
+      tags: [Store earnings]
+      summary: What no live settlement holds yet, per store and currency
+      description: |
+        Needs `payments:reconcile`; partner and store tokens are refused. Counts
+        the entries a draft would take with a late enough period end, including
+        those freed by a cancelled settlement. Payouts are not counted.
+      parameters:
+        - $ref: "#/components/parameters/Page"
+        - $ref: "#/components/parameters/PerPage"
+      responses:
+        "200":
+          description: One row per store and currency, longest waiting first
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/PageMeta"
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items:
+                          type: object
+                          properties:
+                            carrier_id: { type: string, format: uuid }
+                            currency: { type: string }
+                            entry_count: { type: integer }
+                            total_cents:
+                              type: integer
+                              format: int64
+                              description: Can be zero or negative after adjustments
+                            oldest_entry_at: { type: string, format: date-time }
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: Not tenant finance
+
+  /partner-settlements/me:
+    get:
+      operationId: listMyPartnerSettlements
+      tags: [Store earnings]
+      summary: The calling store's settlements
+      description: Needs `store_ledger:read` and a partner-bound token. Staff ids are omitted.
+      parameters:
+        - $ref: "#/components/parameters/Page"
+        - $ref: "#/components/parameters/PerPage"
+      responses:
+        "200":
+          $ref: "#/components/responses/PartnerSettlementPage"
+        "403":
+          description: Missing permission, or the token names no partner
+
+  /partner-settlements:
+    get:
+      operationId: listPartnerSettlements
+      tags: [Store earnings]
+      summary: Settlements of the tenant
+      description: Needs `payments:reconcile`; partner and store tokens are refused.
+      parameters:
+        - name: carrier_id
+          in: query
+          schema: { type: string, format: uuid }
+        - name: status
+          in: query
+          schema: { type: string, enum: [draft, approved, paid, cancelled] }
+        - $ref: "#/components/parameters/Page"
+        - $ref: "#/components/parameters/PerPage"
+      responses:
+        "200":
+          $ref: "#/components/responses/PartnerSettlementPage"
+        "403":
+          description: Not tenant finance
+    post:
+      operationId: createPartnerSettlement
+      tags: [Store earnings]
+      summary: Draft a settlement for one store, currency and period
+      description: |
+        Takes every unsettled entry of that store and currency dated before
+        `period_end`. A late entry goes into the next settlement.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [carrier_id, currency, period_start, period_end]
+              properties:
+                carrier_id: { type: string, format: uuid }
+                currency: { type: string, pattern: "^[A-Z]{3}$" }
+                period_start: { type: string, format: date-time }
+                period_end: { type: string, format: date-time, description: "Exclusive, not in the future" }
+      responses:
+        "201":
+          $ref: "#/components/responses/PartnerSettlement"
+        "200":
+          $ref: "#/components/responses/PartnerSettlement"
+        "403":
+          description: Not tenant finance
+        "409":
+          description: Another settlement already ends at this time
+        "422":
+          description: Invalid input, or nothing to settle
+
+  /partner-settlements/{id}:
+    get:
+      operationId: getPartnerSettlement
+      tags: [Store earnings]
+      summary: A settlement and one page of the entries it pays
+      description: Needs `payments:reconcile`; partner and store tokens are refused.
+      parameters:
+        - $ref: "#/components/parameters/SettlementId"
+        - $ref: "#/components/parameters/Page"
+        - $ref: "#/components/parameters/PerPage"
+      responses:
+        "200":
+          $ref: "#/components/responses/PartnerSettlementDetail"
+        "403":
+          description: Not tenant finance
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /partner-settlements/me/{id}:
+    get:
+      operationId: getMyPartnerSettlement
+      tags: [Store earnings]
+      summary: One of the calling store's settlements, with its entries
+      description: Needs `store_ledger:read` and a partner-bound token. Staff ids are omitted.
+      parameters:
+        - $ref: "#/components/parameters/SettlementId"
+        - $ref: "#/components/parameters/Page"
+        - $ref: "#/components/parameters/PerPage"
+      responses:
+        "200":
+          $ref: "#/components/responses/PartnerSettlementDetail"
+        "403":
+          description: Missing permission, or the token names no partner
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /partner-settlements/{id}/approve:
+    post:
+      operationId: approvePartnerSettlement
+      tags: [Store earnings]
+      summary: Approve a draft
+      parameters:
+        - $ref: "#/components/parameters/SettlementId"
+      responses:
+        "200":
+          $ref: "#/components/responses/PartnerSettlement"
+        "403":
+          description: Not tenant finance
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: |
+            Cancelled, or (`second_person_required`) the caller drafted the draft
+            or entered one of its adjustments.
+        "422":
+          description: The total is zero or negative
+
+  /partner-settlements/{id}/pay:
+    post:
+      operationId: payPartnerSettlement
+      tags: [Store earnings]
+      summary: Record the bank payment of an approved settlement
+      description: No gateway is called. Writes the `payout` entry in the same transaction.
+      parameters:
+        - $ref: "#/components/parameters/SettlementId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [bank_reference]
+              properties:
+                bank_reference: { type: string, maxLength: 100 }
+      responses:
+        "200":
+          $ref: "#/components/responses/PartnerSettlement"
+        "403":
+          description: Not tenant finance
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: Not approved, paid under another reference, or the reference is already used
+        "422":
+          $ref: "#/components/responses/UnprocessableEntity"
+
+  /partner-settlements/{id}/cancel:
+    post:
+      operationId: cancelPartnerSettlement
+      tags: [Store earnings]
+      summary: Cancel a draft and free its entries
+      parameters:
+        - $ref: "#/components/parameters/SettlementId"
+      responses:
+        "200":
+          $ref: "#/components/responses/PartnerSettlement"
+        "403":
+          description: Not tenant finance
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: Approved or paid
+
 components:
   securitySchemes:
     bearerAuth:
@@ -290,7 +577,62 @@ components:
       scheme: bearer
       bearerFormat: JWT
 
+  parameters:
+    Page:
+      name: page
+      in: query
+      schema: { type: integer, default: 1, minimum: 1 }
+    PerPage:
+      name: per_page
+      in: query
+      schema: { type: integer, default: 20, maximum: 100 }
+    SettlementId:
+      name: id
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+
   responses:
+    PartnerSettlement:
+      description: The settlement
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              data:
+                $ref: "#/components/schemas/PartnerSettlement"
+    PartnerSettlementDetail:
+      description: The settlement, and the entries it pays, oldest first
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              data:
+                $ref: "#/components/schemas/PartnerSettlement"
+              entries:
+                allOf:
+                  - $ref: "#/components/schemas/PageMeta"
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items:
+                          $ref: "#/components/schemas/PartnerLedgerEntry"
+    PartnerSettlementPage:
+      description: Settlements, latest period first
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: "#/components/schemas/PageMeta"
+              - type: object
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/PartnerSettlement"
     Unauthorized:
       description: Missing or invalid JWT
       content:
@@ -311,6 +653,50 @@ components:
             $ref: "#/components/schemas/ErrorResponse"
 
   schemas:
+    PageMeta:
+      type: object
+      properties:
+        total: { type: integer }
+        page: { type: integer }
+        per_page: { type: integer }
+        total_pages: { type: integer }
+
+    PartnerLedgerEntry:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        carrier_id: { type: string, format: uuid }
+        entry_type: { type: string, enum: [delivery_fee, failed_attempt_fee, adjustment, payout] }
+        bucket: { type: string, enum: [earnings, cod_held] }
+        amount_cents: { type: integer, format: int64 }
+        currency: { type: string }
+        shipment_id: { type: string, format: uuid, nullable: true }
+        awb: { type: string, nullable: true }
+        attempt_no: { type: integer, nullable: true }
+        reason: { type: string, nullable: true }
+        occurred_at: { type: string, format: date-time }
+        recorded_at: { type: string, format: date-time }
+        settlement_id: { type: string, format: uuid, nullable: true }
+
+    PartnerSettlement:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        carrier_id: { type: string, format: uuid }
+        currency: { type: string }
+        period_start: { type: string, format: date-time }
+        period_end: { type: string, format: date-time }
+        status: { type: string, enum: [draft, approved, paid, cancelled] }
+        total_cents: { type: integer, format: int64 }
+        entry_count: { type: integer }
+        created_by: { type: string, format: uuid }
+        created_at: { type: string, format: date-time }
+        approved_by: { type: string, format: uuid }
+        approved_at: { type: string, format: date-time, nullable: true }
+        paid_by: { type: string, format: uuid }
+        paid_at: { type: string, format: date-time, nullable: true }
+        bank_reference: { type: string, nullable: true }
+
     InvoiceStatus:
       type: string
       enum: [pending, paid, void]

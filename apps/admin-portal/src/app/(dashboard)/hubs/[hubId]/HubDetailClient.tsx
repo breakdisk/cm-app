@@ -5,6 +5,7 @@ import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { motion, AnimatePresence } from 'framer-motion';
 import {
+  Store,
   Building2, ChevronLeft, MapPin, Layers,
   Package, Boxes, AlertTriangle, RefreshCw,
   FileText, ArrowRight, Users,
@@ -20,16 +21,22 @@ import {
 } from '@/lib/api/hubs';
 import ConsolidationPageClient from './consolidation/ConsolidationPageClient';
 import HubStaffTab from './HubStaffTab';
+import { useTranslations } from 'next-intl';
+import { HubStoreParcels } from '@/components/stores/HubStoreParcels';
+import { usePermissions } from '@/hooks/usePermissions';
+import { storeAccess } from '@/lib/stores/access';
 
 // ── Tab types ─────────────────────────────────────────────────────────────────
 
-const HUB_TABS = ['overview', 'plan-load', 'hub-staff'] as const;
+const HUB_TABS = ['overview', 'plan-load', 'hub-staff', 'store-parcels'] as const;
 type HubTab = (typeof HUB_TABS)[number];
 
 const TAB_LABELS: Record<HubTab, string> = {
   'overview':   'Overview',
   'plan-load':  'Plan Load (3D)',
   'hub-staff':  'Hub Staff',
+  // Translated where the tab is drawn.
+  'store-parcels': '',
 };
 
 // ── Status config ─────────────────────────────────────────────────────────────
@@ -223,6 +230,10 @@ interface Props {
 
 export default function HubDetailClient({ hubId, token, initialTab }: Props) {
   const router = useRouter();
+  const tStores = useTranslations('stores');
+  const { hasPermission } = usePermissions();
+  const canScanStores = storeAccess(hasPermission).hubParcels;
+  const tabs = HUB_TABS.filter((tab) => tab !== 'store-parcels' || canScanStores);
 
   const [activeTab,       setActiveTab]       = useState<HubTab>(initialTab);
   const [hub,             setHub]             = useState<Hub | null>(null);
@@ -342,13 +353,13 @@ export default function HubDetailClient({ hubId, token, initialTab }: Props) {
 
       {/* ── Tab bar ───────────────────────────────────────────────────── */}
       <div className="flex-shrink-0 pb-4">
-        <div className="flex gap-1 bg-white/[0.03] border border-white/[0.08] rounded-xl p-1 w-fit">
-          {HUB_TABS.map((tab) => (
+        <div className="flex gap-1 bg-white/[0.03] border border-white/[0.08] rounded-xl p-1 w-fit max-w-full flex-wrap">
+          {tabs.map((tab) => (
             <button
               key={tab}
               onClick={() => switchTab(tab)}
               className={cn(
-                'flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-medium transition-all',
+                'flex shrink-0 items-center gap-2 whitespace-nowrap px-4 py-2 rounded-lg text-sm font-medium transition-all',
                 activeTab === tab
                   ? 'bg-[#00E5FF]/10 text-[#00E5FF] border border-[#00E5FF]/20'
                   : 'text-white/40 hover:text-white/70',
@@ -357,7 +368,8 @@ export default function HubDetailClient({ hubId, token, initialTab }: Props) {
               {tab === 'plan-load'  && <Boxes   size={13} />}
               {tab === 'overview'   && <Package size={13} />}
               {tab === 'hub-staff'  && <Users   size={13} />}
-              {TAB_LABELS[tab]}
+              {tab === 'store-parcels' && <Store size={13} />}
+              {tab === 'store-parcels' ? tStores('hubTab') : TAB_LABELS[tab]}
             </button>
           ))}
         </div>
@@ -415,6 +427,19 @@ export default function HubDetailClient({ hubId, token, initialTab }: Props) {
               className="h-full overflow-y-auto"
             >
               <HubStaffTab hubId={hubId} />
+            </motion.div>
+          )}
+
+          {activeTab === 'store-parcels' && canScanStores && (
+            <motion.div
+              key="store-parcels-tab"
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              transition={{ duration: 0.15 }}
+              className="h-full overflow-y-auto pb-6"
+            >
+              <HubStoreParcels hubId={hubId} canRead={hasPermission('shipments:read')} />
             </motion.div>
           )}
 

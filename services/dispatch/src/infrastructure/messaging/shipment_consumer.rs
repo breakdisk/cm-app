@@ -78,6 +78,12 @@ pub async fn handle_shipment_created(
         return Ok(());
     }
 
+    // Two country codes that differ. Anything that is no code counts as domestic.
+    let cross_border = matches!(
+        (d.origin_country.as_deref().map(str::trim), d.destination_country.as_deref().map(str::trim)),
+        (Some(from), Some(to)) if from.len() == 2 && to.len() == 2 && !from.eq_ignore_ascii_case(to)
+    );
+
     let row = DispatchQueueRow {
         id:                   Uuid::new_v4(),
         tenant_id,
@@ -113,6 +119,8 @@ pub async fn handle_shipment_created(
         dispatched_at:          None,
         marketplace_booking_id: None,
         not_before:             None,
+        cross_border,
+        at_hub:                 false,
     };
 
     repo.upsert(&row).await?;

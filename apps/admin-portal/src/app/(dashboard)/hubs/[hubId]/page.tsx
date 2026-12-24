@@ -26,7 +26,8 @@ export default async function HubDetailPage({ params, searchParams }: Props) {
     redirect('/login');
   }
 
-  const initialTab = searchParams.tab === 'plan-load' ? 'plan-load' : 'overview';
+  const initialTab =
+    searchParams.tab === 'plan-load' || searchParams.tab === 'store-parcels' ? searchParams.tab : 'overview';
 
   return (
     <HubDetailClient hubId={hubId} token={token} initialTab={initialTab} />

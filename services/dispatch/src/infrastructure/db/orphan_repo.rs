@@ -14,6 +14,7 @@
 //! refuse a task that arrives late.
 
 use sqlx::PgPool;
+use super::dispatch_queue_repo::owed_legs_in;
 use uuid::Uuid;
 
 /// `rejection_reason` of an assignment whose work went back to the queue.
@@ -143,17 +144,13 @@ async fn release_one(pool: &PgPool, assignment_id: Uuid) -> anyhow::Result<Optio
     .await?;
     // driver-ops' custody rule (`job_view`): a delivery with no pickup leg
     // means the load came from the hub and may be aboard. That is for ops.
-    // The queue row's origin says the same before the task has arrived (the
-    // test `has_pickup_leg` applies when the legs are emitted).
-    let no_origin: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT shipment_id FROM dispatch.dispatch_queue
-          WHERE tenant_id = $1 AND shipment_id = ANY($2)
-            AND origin_address_line1 = '' AND origin_lat IS NULL",
-    )
-    .bind(tenant_id)
-    .bind(&shipments)
-    .fetch_all(&mut *tx)
-    .await?;
+    // The owed legs say the same before the task has arrived.
+    let mut no_pickup = Vec::new();
+    for s in &shipments {
+        if owed_legs_in(&mut tx, tenant_id, *s).await?.is_some_and(|legs| !legs.pickup) {
+            no_pickup.push(*s);
+        }
+    }
     let aboard: Vec<Uuid> = shipments
         .iter()
         .copied()
@@ -162,7 +159,7 @@ async fn release_one(pool: &PgPool, assignment_id: Uuid) -> anyhow::Result<Optio
             let delivery_only = leg("pickup").is_none()
                 && match leg("delivery") {
                     Some((_, _, status)) => status == "pending",
-                    None => no_origin.contains(s),
+                    None => no_pickup.contains(s),
                 };
             delivery_only && !finished && !protected.contains(s)
         })

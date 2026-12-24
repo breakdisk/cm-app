@@ -5,6 +5,7 @@ use logisticos_events::{producer::KafkaProducer, topics, envelope::Event};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 use crate::infrastructure::db::{CancelOutcome, ComplianceCache, DispatchQueueRepository, ReleaseCause};
+use crate::infrastructure::db::dispatch_queue_repo::OwedLegs;
 
 use crate::{
     application::commands::{
@@ -27,6 +28,8 @@ use crate::{
 enum ClaimMode {
     /// Ordinary dispatch: claims `pending`, reverts to `pending`.
     Pending,
+    /// The same with nobody deciding: not a shipment a carrier was asked to take.
+    Automatic,
     /// Marketplace assign: claims the `held` row owned by this booking, reverts to `held`.
     Marketplace { booking_id: Uuid },
 }
@@ -122,6 +125,28 @@ impl DriverAssignmentService {
         Self { route_repo, assignment_repo, driver_avail_repo, kafka, compliance_cache, queue_repo }
     }
 
+    /// A driver the caller names must be an active driver of the tenant. Before
+    /// their first task only dispatch's own profile tells whose they are; one
+    /// known to neither is let through, as older drivers have no profile.
+    async fn check_named_driver(&self, tenant_id: &TenantId, driver_id: &DriverId) -> AppResult<()> {
+        let row = self.driver_avail_repo.marketplace_driver(driver_id).await.map_err(AppError::Internal)?;
+        let theirs = match &row {
+            Some(driver) => Some(driver.tenant_id),
+            None => self.driver_avail_repo.profile_tenant(driver_id).await.map_err(AppError::Internal)?,
+        };
+        match theirs {
+            Some(t) if t != tenant_id.inner() => {
+                return Err(AppError::NotFound { resource: "Driver", id: driver_id.inner().to_string() });
+            }
+            Some(_) => {}
+            None => tracing::warn!(%driver_id, %tenant_id, "named driver is unknown here — tenant not checked"),
+        }
+        if row.is_some_and(|driver| !driver.is_active) {
+            return Err(AppError::BusinessRule("Driver is deactivated and cannot be assigned".into()));
+        }
+        Ok(())
+    }
+
     /// Create a new route for a driver. The route starts as Planned and gets stops added.
     /// Caller is responsible for verifying the driver is available before calling.
     pub async fn create_route(
@@ -131,6 +156,7 @@ impl DriverAssignmentService {
     ) -> AppResult<Route> {
         // Validate driver doesn't already have an active route
         let driver_id = DriverId::from_uuid(cmd.driver_id);
+        self.check_named_driver(&tenant_id, &driver_id).await?;
         let existing = self.route_repo
             .find_active_by_driver(&driver_id).await
             .map_err(AppError::Internal)?;
@@ -202,7 +228,9 @@ impl DriverAssignmentService {
 
         let driver_id = if let Some(preferred_id) = cmd.preferred_driver_id {
             // Dispatcher explicitly chose a driver — still validate they're available
-            DriverId::from_uuid(preferred_id)
+            let named = DriverId::from_uuid(preferred_id);
+            self.check_named_driver(&tenant_id, &named).await?;
+            named
         } else {
             // Find nearest available driver automatically
             let candidates = self.driver_avail_repo
@@ -471,6 +499,23 @@ impl DriverAssignmentService {
         cmd: QuickDispatchCommand,
         agreed_payout_cents: Option<i64>,
     ) -> AppResult<DriverAssignment> {
+        self.dispatch_queued(tenant_id, cmd, agreed_payout_cents, ClaimMode::Pending).await
+    }
+
+    /// A retry over the queue: the nearest driver, unless a carrier was asked
+    /// to take the shipment meanwhile.
+    pub async fn auto_dispatch(&self, tenant_id: TenantId, shipment_id: Uuid) -> AppResult<DriverAssignment> {
+        let cmd = QuickDispatchCommand { shipment_id, preferred_driver_id: None };
+        self.dispatch_queued(tenant_id, cmd, None, ClaimMode::Automatic).await
+    }
+
+    async fn dispatch_queued(
+        &self,
+        tenant_id: TenantId,
+        cmd: QuickDispatchCommand,
+        agreed_payout_cents: Option<i64>,
+        mode: ClaimMode,
+    ) -> AppResult<DriverAssignment> {
         // 1. Load shipment from queue
         let queue_item = self.queue_repo
             .find_by_shipment(cmd.shipment_id)
@@ -505,19 +550,25 @@ impl DriverAssignmentService {
         }
 
         // 2. Find driver (explicit or auto-selected by proximity score)
+        // The legs a search was made for; none when the caller named the driver.
+        let mut searched_for = None;
         let driver_id = match cmd.preferred_driver_id {
-            Some(id) => DriverId::from_uuid(id),
+            Some(id) => {
+                let named = DriverId::from_uuid(id);
+                self.check_named_driver(&tenant_id, &named).await?;
+                named
+            }
             None => {
                 // Use origin (pickup point) as anchor for driver proximity — the driver
                 // needs to travel to the origin first. Fall back to destination if no origin.
                 // Error explicitly if neither is set — a NULL-coord default (previously Manila)
                 // silently routed every undispatchable shipment to a false "no drivers nearby"
                 // response, hiding the real cause: the shipment was never geocoded on create.
-                let anchor = match (
-                    queue_item.origin_lat.or(queue_item.dest_lat),
-                    queue_item.origin_lng.or(queue_item.dest_lng),
-                ) {
-                    (Some(lat), Some(lng)) => Coordinates { lat, lng },
+                // A delivery-only job starts at the destination end.
+                let legs = self.queue_repo.owed_legs(&queue_item).await.map_err(AppError::Internal)?;
+                searched_for = Some(legs);
+                let anchor = match queue_item.search_from(legs) {
+                    Some((lat, lng)) => Coordinates { lat, lng },
                     _ => return Err(AppError::BusinessRule(
                         "Shipment has no origin/destination coordinates — cannot dispatch. \
                          Ensure the merchant address is geocoded before booking.".into(),
@@ -574,13 +625,13 @@ impl DriverAssignmentService {
         };
 
         self.dispatch_to_driver(
-            tenant_id, &queue_item, driver_id, agreed_payout_cents, ClaimMode::Pending,
+            tenant_id, &queue_item, driver_id, agreed_payout_cents, mode, searched_for,
         ).await
     }
 
     /// Whether the compliance cache lets this driver be assigned. A miss or a
     /// cache error is assignable; skipped (assignable) where there is no cache.
-    async fn driver_is_assignable(&self, driver_id: &DriverId) -> bool {
+    pub async fn driver_is_assignable(&self, driver_id: &DriverId) -> bool {
         let Some(ref cc) = self.compliance_cache else { return true };
         let mut cache = cc.lock().await;
         assignable_from_cache(driver_id, cache.get_status(driver_id.inner()).await)
@@ -597,6 +648,7 @@ impl DriverAssignmentService {
         driver_id: DriverId,
         agreed_payout_cents: Option<i64>,
         mode: ClaimMode,
+        searched_for: Option<OwedLegs>,
     ) -> AppResult<DriverAssignment> {
         let shipment_id = queue_item.shipment_id;
 
@@ -643,6 +695,7 @@ impl DriverAssignmentService {
         let assignment_id = Uuid::new_v4();
         let claimed = match mode {
             ClaimMode::Pending => self.queue_repo.claim_for_dispatch(shipment_id).await,
+            ClaimMode::Automatic => self.queue_repo.claim_automatically(shipment_id).await,
             ClaimMode::Marketplace { booking_id } => self.queue_repo
                 .claim_held_for_marketplace(tenant_id.inner(), shipment_id, booking_id, assignment_id)
                 .await,
@@ -651,7 +704,10 @@ impl DriverAssignmentService {
         if !claimed {
             return Err(AppError::BusinessRule(format!(
                 "Shipment {shipment_id} is no longer {} — cannot dispatch",
-                match mode { ClaimMode::Pending => "pending", ClaimMode::Marketplace { .. } => "held for this booking" },
+                match mode {
+                    ClaimMode::Pending | ClaimMode::Automatic => "pending",
+                    ClaimMode::Marketplace { .. } => "held for this booking",
+                },
             )));
         }
 
@@ -680,12 +736,23 @@ impl DriverAssignmentService {
             let mut assignment = DriverAssignment::new(tenant_id.clone(), driver_id.clone(), route_id.clone());
             // Known out here so a failed dispatch can release exactly this one.
             assignment.id = assignment_id;
+            // Decided once, from the row as claimed: the count and the events agree.
+            let current = self.queue_repo.find_by_shipment(shipment_id).await.map_err(AppError::Internal)?;
+            let queue_item = current.as_ref().unwrap_or(queue_item);
+            let legs = self.queue_repo.owed_legs(queue_item).await.map_err(AppError::Internal)?;
+            // The hub or the pickup got in between: this driver may be at the
+            // wrong end. The claim is given back and the next attempt searches again.
+            if searched_for.is_some_and(|searched| searched != legs) {
+                return Err(AppError::BusinessRule(format!(
+                    "Shipment {shipment_id} moved on while a driver was being found — dispatch it again"
+                )));
+            }
             // The leg count is recorded in the same INSERT as the assignment.
             self.assignment_repo
                 .save_with_expected_tasks(
                     &assignment,
                     shipment_id,
-                    super::assignment_events::expected_leg_count(queue_item),
+                    legs.count(),
                 )
                 .await
                 .map_err(AppError::Internal)?;
@@ -703,6 +770,7 @@ impl DriverAssignmentService {
                 shipment_id,
                 payout_cents,
                 driver_carrier_id,
+                legs,
             ).await.map_err(AppError::Internal)?;
             Ok::<DriverAssignment, AppError>(assignment)
 
@@ -712,7 +780,7 @@ impl DriverAssignmentService {
             Ok(a) => a,
             Err(e) => {
                 let reverted = match mode {
-                    ClaimMode::Pending => self.queue_repo
+                    ClaimMode::Pending | ClaimMode::Automatic => self.queue_repo
                         .cancel_dispatch(shipment_id, tenant_id.inner(), ReleaseCause::DispatchFailed(assignment_id))
                         .await
                         .map(|outcome| matches!(outcome, CancelOutcome::Released(_))),
@@ -830,6 +898,7 @@ impl DriverAssignmentService {
             DriverId::from_uuid(driver_uuid),
             Some(0),
             ClaimMode::Marketplace { booking_id: req.booking_id },
+            None,
         ).await;
         match result {
             Ok(assignment) => Ok(MarketplaceAssignment {
@@ -941,7 +1010,7 @@ impl DriverAssignmentService {
         tenant_id: &TenantId,
     ) -> AppResult<bool> {
         let cancelled = self.assignment_repo
-            .cancel_active_for_driver(&driver_id)
+            .cancel_active_for_driver(tenant_id.inner(), &driver_id)
             .await
             .map_err(AppError::Internal)?;
 

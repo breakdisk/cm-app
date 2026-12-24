@@ -241,6 +241,25 @@ impl Fulfilment {
     }
 }
 
+/// Where an order was placed from. Fixed at checkout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum OrderSource {
+    #[default]
+    App,
+    /// The public storefront page.
+    Web,
+}
+
+impl OrderSource {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            OrderSource::App => "app",
+            OrderSource::Web => "web",
+        }
+    }
+}
+
 /// Where an `Online` order's authorization hold stands. Meaningless for `Cod`
 /// orders — cash never touches a gateway, so this simply never leaves
 /// `Pending` for one, and nothing reads it for a `Cod` order.
@@ -444,6 +463,8 @@ pub struct Order {
     pub status:             OrderStatus,
     /// See `Fulfilment`. `Delivery` for every order placed before dine-in.
     pub fulfilment:         Fulfilment,
+    #[serde(default)]
+    pub source:             OrderSource,
     pub goods_total_cents:  i64,
     pub delivery_fee_cents: i64,
     pub tip_cents:          i64,
@@ -597,57 +618,6 @@ pub fn contact_phone(claims_phone: Option<&str>, login: &str) -> Option<String> 
     from_claims.or_else(|| phone_from_login(login))
 }
 
-#[cfg(test)]
-mod contact_phone_tests {
-    use super::{contact_phone, phone_from_login};
-
-    #[test]
-    fn the_token_phone_wins_when_identity_has_one() {
-        assert_eq!(
-            contact_phone(Some("+971553604321"), "testdriverone@gmail.com"),
-            Some("+971553604321".to_string()),
-        );
-    }
-
-    /// The case that made this necessary. A real mailbox yields nothing from
-    /// the login, and before the token carried a number there was nothing else
-    /// to fall back to — so the courier got a blank where the phone should be.
-    #[test]
-    fn a_real_mailbox_alone_yields_nothing() {
-        assert_eq!(contact_phone(None, "testdriverone@gmail.com"), None);
-        assert_eq!(phone_from_login("testdriverone@gmail.com"), None);
-    }
-
-    /// Tokens minted before identity carried the phone still work.
-    #[test]
-    fn the_minted_login_is_still_decoded_when_the_token_is_silent() {
-        assert_eq!(
-            contact_phone(None, "639170000123@customer.logisticos.app"),
-            Some("639170000123".to_string()),
-        );
-    }
-
-    /// An empty or whitespace claim is not a phone number. Treating it as one
-    /// would suppress the fallback and put a blank on the manifest.
-    #[test]
-    fn a_blank_claim_falls_through_to_the_login() {
-        assert_eq!(
-            contact_phone(Some(""), "639170000123@customer.logisticos.app"),
-            Some("639170000123".to_string()),
-        );
-        assert_eq!(
-            contact_phone(Some("   "), "639170000123@customer.logisticos.app"),
-            Some("639170000123".to_string()),
-        );
-    }
-
-    #[test]
-    fn nothing_anywhere_is_still_nothing() {
-        assert_eq!(contact_phone(None, "merchant@demo.com"), None);
-    }
-}
-
-
 /// The longest delivery note a customer may leave.
 ///
 /// This lands on a courier's phone, on a screen read one-handed at a door. It
@@ -671,52 +641,6 @@ pub fn clean_delivery_note(raw: Option<&str>) -> Option<String> {
         return None;
     }
     Some(trimmed.chars().take(MAX_DELIVERY_NOTE_CHARS).collect())
-}
-
-#[cfg(test)]
-mod delivery_note_tests {
-    use super::{clean_delivery_note, MAX_DELIVERY_NOTE_CHARS};
-
-    #[test]
-    fn a_real_note_survives() {
-        assert_eq!(
-            clean_delivery_note(Some("Unit 12B, gate code 4417")),
-            Some("Unit 12B, gate code 4417".to_string()),
-        );
-    }
-
-    /// A blank note is no note. Storing `""` would render an empty line on the
-    /// manifest that looks like a rendering fault.
-    #[test]
-    fn blank_and_whitespace_are_no_note_at_all() {
-        assert_eq!(clean_delivery_note(None), None);
-        assert_eq!(clean_delivery_note(Some("")), None);
-        assert_eq!(clean_delivery_note(Some("   \n\t ")), None);
-    }
-
-    #[test]
-    fn surrounding_whitespace_is_trimmed() {
-        assert_eq!(clean_delivery_note(Some("  ring twice  ")), Some("ring twice".to_string()));
-    }
-
-    /// Bounded at the boundary. The client is not trusted to have limited it.
-    #[test]
-    fn an_overlong_note_is_cut_to_the_limit() {
-        let long = "x".repeat(MAX_DELIVERY_NOTE_CHARS + 50);
-        let cleaned = clean_delivery_note(Some(&long)).unwrap();
-        assert_eq!(cleaned.chars().count(), MAX_DELIVERY_NOTE_CHARS);
-    }
-
-    /// Characters, not bytes. Cutting at a byte offset would split a multi-byte
-    /// character and produce a note that is not valid text at all.
-    #[test]
-    fn a_multibyte_note_is_measured_in_characters() {
-        let note = "ñ".repeat(MAX_DELIVERY_NOTE_CHARS + 10);
-        let cleaned = clean_delivery_note(Some(&note)).unwrap();
-        assert_eq!(cleaned.chars().count(), MAX_DELIVERY_NOTE_CHARS);
-        // Still valid UTF-8 by construction — this would panic on a byte slice.
-        assert!(cleaned.ends_with('ñ'));
-    }
 }
 
 impl Order {
@@ -751,6 +675,7 @@ impl Order {
             status: OrderStatus::Placed,
             // Delivery unless a caller says otherwise — `for_dine_in()` below.
             fulfilment: Fulfilment::Delivery,
+            source: OrderSource::default(),
             goods_total_cents,
             delivery_fee_cents,
             tip_cents,
@@ -822,6 +747,11 @@ impl Order {
     pub fn with_payment(mut self, method: PaymentMethod, prepaid_amount_cents: i64) -> Self {
         self.payment_method = method;
         self.prepaid_amount_cents = prepaid_amount_cents;
+        self
+    }
+
+    pub fn with_source(mut self, source: OrderSource) -> Self {
+        self.source = source;
         self
     }
 
@@ -2009,5 +1939,101 @@ mod cash_after_a_refusal {
         let mut o = order().with_payment(PaymentMethod::Online, total);
         o.legs[1].status = LegStatus::Rejected;
         assert_eq!(o.cod_amount_cents(), 0);
+    }
+}
+
+#[cfg(test)]
+mod contact_phone_tests {
+    use super::{contact_phone, phone_from_login};
+
+    #[test]
+    fn the_token_phone_wins_when_identity_has_one() {
+        assert_eq!(
+            contact_phone(Some("+971553604321"), "testdriverone@gmail.com"),
+            Some("+971553604321".to_string()),
+        );
+    }
+
+    /// The case that made this necessary. A real mailbox yields nothing from
+    /// the login, and before the token carried a number there was nothing else
+    /// to fall back to — so the courier got a blank where the phone should be.
+    #[test]
+    fn a_real_mailbox_alone_yields_nothing() {
+        assert_eq!(contact_phone(None, "testdriverone@gmail.com"), None);
+        assert_eq!(phone_from_login("testdriverone@gmail.com"), None);
+    }
+
+    /// Tokens minted before identity carried the phone still work.
+    #[test]
+    fn the_minted_login_is_still_decoded_when_the_token_is_silent() {
+        assert_eq!(
+            contact_phone(None, "639170000123@customer.logisticos.app"),
+            Some("639170000123".to_string()),
+        );
+    }
+
+    /// An empty or whitespace claim is not a phone number. Treating it as one
+    /// would suppress the fallback and put a blank on the manifest.
+    #[test]
+    fn a_blank_claim_falls_through_to_the_login() {
+        assert_eq!(
+            contact_phone(Some(""), "639170000123@customer.logisticos.app"),
+            Some("639170000123".to_string()),
+        );
+        assert_eq!(
+            contact_phone(Some("   "), "639170000123@customer.logisticos.app"),
+            Some("639170000123".to_string()),
+        );
+    }
+
+    #[test]
+    fn nothing_anywhere_is_still_nothing() {
+        assert_eq!(contact_phone(None, "merchant@demo.com"), None);
+    }
+}
+
+#[cfg(test)]
+mod delivery_note_tests {
+    use super::{clean_delivery_note, MAX_DELIVERY_NOTE_CHARS};
+
+    #[test]
+    fn a_real_note_survives() {
+        assert_eq!(
+            clean_delivery_note(Some("Unit 12B, gate code 4417")),
+            Some("Unit 12B, gate code 4417".to_string()),
+        );
+    }
+
+    /// A blank note is no note. Storing `""` would render an empty line on the
+    /// manifest that looks like a rendering fault.
+    #[test]
+    fn blank_and_whitespace_are_no_note_at_all() {
+        assert_eq!(clean_delivery_note(None), None);
+        assert_eq!(clean_delivery_note(Some("")), None);
+        assert_eq!(clean_delivery_note(Some("   \n\t ")), None);
+    }
+
+    #[test]
+    fn surrounding_whitespace_is_trimmed() {
+        assert_eq!(clean_delivery_note(Some("  ring twice  ")), Some("ring twice".to_string()));
+    }
+
+    /// Bounded at the boundary. The client is not trusted to have limited it.
+    #[test]
+    fn an_overlong_note_is_cut_to_the_limit() {
+        let long = "x".repeat(MAX_DELIVERY_NOTE_CHARS + 50);
+        let cleaned = clean_delivery_note(Some(&long)).unwrap();
+        assert_eq!(cleaned.chars().count(), MAX_DELIVERY_NOTE_CHARS);
+    }
+
+    /// Characters, not bytes. Cutting at a byte offset would split a multi-byte
+    /// character and produce a note that is not valid text at all.
+    #[test]
+    fn a_multibyte_note_is_measured_in_characters() {
+        let note = "ñ".repeat(MAX_DELIVERY_NOTE_CHARS + 10);
+        let cleaned = clean_delivery_note(Some(&note)).unwrap();
+        assert_eq!(cleaned.chars().count(), MAX_DELIVERY_NOTE_CHARS);
+        // Still valid UTF-8 by construction — this would panic on a byte slice.
+        assert!(cleaned.ends_with('ñ'));
     }
 }

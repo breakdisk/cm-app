@@ -20,11 +20,8 @@ import {
   type VendorSummary,
 } from "@/api/catalog";
 import { currentDeliveryPoint } from "@/deliveryPoint";
+import { money } from "@/money";
 import { theme } from "@/theme";
-
-function peso(cents: number): string {
-  return `₱${(cents / 100).toFixed(2)}`;
-}
 
 // `currentDeliveryPoint()` is deliberately NOT read here at module scope.
 // Route modules are evaluated when the bundle loads, which is before the root
@@ -258,7 +255,7 @@ export default function Browse() {
               <View style={{ flex: 1 }}>
                 <Text style={{ color: theme.text, fontSize: 13 }}>{item.name}</Text>
                 <Text style={{ color: theme.muted, fontSize: 11, marginTop: 2 }}>
-                  {peso(item.price_cents)}
+                  {money(item.price_cents)}
                   {item.availability === "out_of_stock" && "  ·  out of stock"}
                   {item.availability === "limited" && "  ·  only a few left"}
                 </Text>
@@ -302,7 +299,7 @@ export default function Browse() {
           <Pressable
             onPress={() => router.push({ pathname: "/review", params: { basketId: basket.id } })}
             accessibilityRole="button"
-            accessibilityLabel={`Review basket, ${peso(basket.goods_total_cents)}`}
+            accessibilityLabel={`Review basket, ${money(basket.goods_total_cents)}`}
             style={{
               borderTopWidth: 1,
               borderTopColor: theme.border,
@@ -316,7 +313,7 @@ export default function Browse() {
               Review basket ›
             </Text>
             <Text style={{ color: theme.text, fontSize: 13, fontWeight: "700" }}>
-              {peso(basket.goods_total_cents)}
+              {money(basket.goods_total_cents)}
             </Text>
           </Pressable>
         )}

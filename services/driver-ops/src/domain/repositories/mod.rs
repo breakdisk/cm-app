@@ -72,6 +72,8 @@ pub trait DriverRepository: Send + Sync {
 
 #[async_trait]
 pub trait TaskRepository: Send + Sync {
+    /// When the task was assigned or started, whichever is earlier.
+    async fn begun_at(&self, id: Uuid) -> anyhow::Result<Option<chrono::DateTime<chrono::Utc>>>;
     async fn find_by_id(&self, id: Uuid) -> anyhow::Result<Option<DriverTask>>;
     /// The phone of the driver who holds an open task on this shipment, for
     /// the masked-call bridge. None when nobody does.
@@ -114,7 +116,7 @@ pub trait TaskRepository: Send + Sync {
     /// driver (identified by their `drivers.id`). Used to clear a stale task
     /// queue so the driver can receive new auto-dispatch assignments.
     /// Returns the number of rows updated.
-    async fn cancel_all_for_driver(&self, driver_id: &DriverId) -> anyhow::Result<u64>;
+    async fn cancel_all_for_driver(&self, tenant_id: &TenantId, driver_id: &DriverId) -> anyhow::Result<u64>;
 
     /// Per-task earnings entries for the driver (identified by identity
     /// user_id), newest first. Only completed DELIVERY tasks count — a
@@ -170,6 +172,14 @@ pub trait LocationRepository: Send + Sync {
     async fn record(&self, location: &DriverLocation) -> anyhow::Result<()>;
     /// Get the most recent location for a driver.
     async fn latest(&self, driver_id: &DriverId) -> anyhow::Result<Option<DriverLocation>>;
+    /// The fix nearest `at`, no further from it than `window`.
+    async fn nearest(
+        &self,
+        tenant_id: Uuid,
+        driver_id: &DriverId,
+        at: chrono::DateTime<chrono::Utc>,
+        window: chrono::Duration,
+    ) -> anyhow::Result<Option<DriverLocation>>;
     /// Get location trail over a time range (for replay/audit).
     async fn history(
         &self,
@@ -218,12 +228,15 @@ pub struct JobDrop {
 /// drop fee (negative).
 #[derive(Debug, Clone, Serialize)]
 pub struct EarningAdjustment {
-    /// "waiting_fee" | "drop_fee", or a credit's kind ("survey_fee", …)
+    /// "waiting_fee" | "drop_fee" | "hub_drop_fee", or a credit's kind ("survey_fee", …)
     pub kind:            String,
     pub reference_id:    Uuid,
     pub tracking_number: Option<String>,
     pub amount_cents:    i64,
     pub at:              DateTime<Utc>,
+    /// Set where the line carries its own currency (the hub drop fee).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub currency:        Option<String>,
 }
 
 /// Drops, and the penalty side of earnings and acceptance.

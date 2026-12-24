@@ -14,6 +14,7 @@ import io.logisticos.driver.core.network.service.InitiatePopData
 import io.logisticos.driver.core.network.service.InitiatePopResponse
 import io.logisticos.driver.core.network.service.SubmitPopRequest
 import io.logisticos.driver.core.network.auth.SessionManager
+import io.logisticos.driver.core.network.service.FailTaskRequest
 import io.logisticos.driver.core.network.service.DriverOpsApiService
 import io.logisticos.driver.core.network.service.HubOpsApiService
 import io.logisticos.driver.core.network.service.PodApiService
@@ -128,6 +129,36 @@ class OutboundSyncWorkerTest {
         // meant WorkManager never applied the one-shot exponential backoff and
         // recovery silently fell through to the 15-minute periodic tick.
         assertEquals(Result.retry(), result)
+    }
+
+    @Test
+    fun `a queued failure sends the position and time stored with it`() = runTest {
+        val payload = """{"taskId":"t1","status":"FAILED","reason":"REFUSED","lat":"14.5","lng":"121.0",""" +
+            """"deviceTimestamp":"2026-12-22T08:00:00Z"}"""
+        coEvery { syncQueueDao.getPendingItems(any()) } returns
+            listOf(item(9L, SyncAction.TASK_STATUS_UPDATE, payload))
+
+        buildWorker().doWork()
+
+        coVerify {
+            driverOpsApi.failTask("t1", FailTaskRequest("REFUSED", 14.5, 121.0, "2026-12-22T08:00:00Z"))
+        }
+        coVerify { syncQueueDao.remove(9L) }
+    }
+
+    /** Written by the app before positions: no lat, lng or time in the payload. */
+    @Test
+    fun `an older queued failure still syncs, dated when it was queued`() = runTest {
+        val payload = """{"taskId":"t1","status":"FAILED","reason":"REFUSED"}"""
+        coEvery { syncQueueDao.getPendingItems(any()) } returns
+            listOf(item(10L, SyncAction.TASK_STATUS_UPDATE, payload, createdAt = 0L))
+
+        buildWorker().doWork()
+
+        coVerify {
+            driverOpsApi.failTask("t1", FailTaskRequest("REFUSED", null, null, "1970-01-01T00:00:00Z"))
+        }
+        coVerify { syncQueueDao.remove(10L) }
     }
 
     @Test

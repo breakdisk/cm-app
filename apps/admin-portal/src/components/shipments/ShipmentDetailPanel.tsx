@@ -34,9 +34,12 @@ import {
   cancelShipment,
   rescheduleShipment,
   overrideShipmentStatus,
+  failureMessage,
 } from "@/lib/api/shipments";
 import { usePermissions } from "@/hooks/usePermissions";
+import { STOP_PERMISSION } from "@/lib/shipments/stop";
 import { HomeMoveSection } from "./HomeMoveSection";
+import { StopAndReturn } from "./StopAndReturn";
 
 const API_BASE = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
 
@@ -148,6 +151,8 @@ interface ShipmentDetailPanelProps {
   shipment: ApiShipment | null;
   onClose: () => void;
   onActionComplete?: () => void;
+  /** Reload the list and this shipment, keeping the panel open. */
+  onShipmentChanged?: () => void;
 }
 
 // ── Status timeline ────────────────────────────────────────────────────────────
@@ -212,7 +217,7 @@ function formatDate(iso: string): string {
 
 // ── Component ──────────────────────────────────────────────────────────────────
 
-export function ShipmentDetailPanel({ shipment, onClose, onActionComplete }: ShipmentDetailPanelProps) {
+export function ShipmentDetailPanel({ shipment, onClose, onActionComplete, onShipmentChanged }: ShipmentDetailPanelProps) {
   const [pod,        setPod]        = useState<PodData | null>(null);
   const [podLoading, setPodLoading] = useState(false);
   const [podError,   setPodError]   = useState<string | null>(null);
@@ -225,6 +230,9 @@ export function ShipmentDetailPanel({ shipment, onClose, onActionComplete }: Shi
   const { hasPermission } = usePermissions();
   const canCancel   = hasPermission("shipments:cancel");
   const canUpdate   = hasPermission("shipments:update");
+  const canReroute  = hasPermission(STOP_PERMISSION);
+  // A stop writes a timeline event without always changing the status.
+  const [timelineTurn, setTimelineTurn] = useState(0);
 
   // ── Action state ──────────────────────────────────────────────────────────
   const [actionBusy,    setActionBusy]    = useState(false);
@@ -264,7 +272,7 @@ export function ShipmentDetailPanel({ shipment, onClose, onActionComplete }: Shi
       setShowReschedule(false);
       onActionComplete?.();
     } catch (e: unknown) {
-      setActionError(e instanceof Error ? e.message : "Reschedule failed");
+      setActionError(failureMessage(e, "Reschedule failed"));
     } finally {
       setActionBusy(false);
     }
@@ -440,7 +448,7 @@ export function ShipmentDetailPanel({ shipment, onClose, onActionComplete }: Shi
     }
     fetchEvents();
     return () => { cancelled = true; };
-  }, [shipment?.id]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [shipment?.id, timelineTurn]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Close on Escape
   useEffect(() => {
@@ -737,7 +745,7 @@ export function ShipmentDetailPanel({ shipment, onClose, onActionComplete }: Shi
               </section>
 
               {/* ── Admin Actions — only rendered when caller has at least one mutation permission ── */}
-              {(canCancel || canUpdate) && (
+              {(canCancel || canUpdate || canReroute) && (
               <section>
                 <SectionHeading>Admin Actions</SectionHeading>
 
@@ -781,6 +789,12 @@ export function ShipmentDetailPanel({ shipment, onClose, onActionComplete }: Shi
                     </button>
                   )}
                 </div>
+
+                <StopAndReturn
+                  key={shipment.id}
+                  shipment={shipment}
+                  onStopped={() => { setTimelineTurn((n) => n + 1); onShipmentChanged?.(); }}
+                />
 
                 {/* Reschedule inline form */}
                 {showReschedule && (

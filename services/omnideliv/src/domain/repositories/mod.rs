@@ -81,6 +81,19 @@ pub trait VendorRepository: Send + Sync {
     /// UPDATE so a changed domain can never keep its predecessor's proof.
     async fn set_public_handle(&self, tenant_id: Uuid, vendor: &Vendor) -> anyhow::Result<bool>;
 
+    /// Switch web ordering on (`Some(tenant_slug)`) or off (`None`). Returns
+    /// false when the vendor is not this tenant's.
+    ///
+    /// Defaulted to an error so a test double that forgets it fails loudly.
+    async fn set_web_ordering(
+        &self,
+        _tenant_id:   Uuid,
+        _vendor_id:   Uuid,
+        _tenant_slug: Option<&str>,
+    ) -> anyhow::Result<bool> {
+        anyhow::bail!("set_web_ordering is not implemented by this repository")
+    }
+
     /// Record a successful ownership proof. Conditional on the domain AND token
     /// still being what was checked, so a domain changed while a DNS lookup was
     /// in flight cannot be marked verified by the old answer. Returns whether a
@@ -277,6 +290,8 @@ pub trait CatalogRepository: Send + Sync {
 #[derive(Debug, Clone)]
 pub struct OrderSummary {
     pub id:                Uuid,
+    /// Lets a client that lost the checkout answer find the order it made.
+    pub basket_id:         Uuid,
     pub status:            String,
     /// The breakdown a receipt needs. Already columns on `omnideliv.orders` —
     /// the list simply never selected them, so a customer could see what they
@@ -373,6 +388,11 @@ pub trait OrderRepository: Send + Sync {
     /// concern, not a customer request, and scoping it per tenant would mean
     /// the sweep only runs for tenants someone remembered to enumerate.
     async fn find_awaiting_courier(&self) -> anyhow::Result<Vec<Order>>;
+
+    /// This customer's cash deliveries that have not ended.
+    async fn count_open_cash(&self, _tenant_id: Uuid, _customer_id: Uuid) -> anyhow::Result<i64> {
+        Ok(0)
+    }
 
     /// Failed (or cancelled) orders whose money has not yet been confirmed back
     /// to the customer: `payment_status` is `authorized` on an online order (the

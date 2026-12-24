@@ -214,6 +214,7 @@ pub async fn run() -> anyhow::Result<()> {
         .with_promotions(promotions)
         .with_router(road_router(cfg.geocoder.mapbox_access_token.as_deref()))
         .with_home_rates(cfg.home_move.clone())
+        .with_dispatch_stop(cfg.services.dispatch_url.clone().filter(|u| !u.trim().is_empty()))
         .with_sla_offset(cfg.sla.offset())
         .with_home_teams(
             crate::infrastructure::http::home_capacity_client::HomeTeamsClient::new(

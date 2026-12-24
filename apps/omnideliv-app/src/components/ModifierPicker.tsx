@@ -17,9 +17,8 @@ import { useMemo, useState } from "react";
 import { Pressable, ScrollView, Text, View } from "react-native";
 
 import type { ModifierGroup, SearchHit } from "@/api/catalog";
+import { money } from "@/money";
 import { theme } from "@/theme";
-
-const peso = (cents: number) => `₱${(cents / 100).toFixed(2)}`;
 
 /** How a group reads to a customer, rather than as min/max numbers. */
 function groupHint(g: ModifierGroup): string {
@@ -104,7 +103,7 @@ export function ModifierPicker({
       >
         <View>
           <Text style={{ color: theme.text, fontSize: 16, fontWeight: "600" }}>{item.name}</Text>
-          <Text style={{ color: theme.muted, fontSize: 12 }}>{peso(item.price_cents)} base</Text>
+          <Text style={{ color: theme.muted, fontSize: 12 }}>{money(item.price_cents)} base</Text>
         </View>
 
         <ScrollView style={{ flexGrow: 0 }} contentContainerStyle={{ gap: 16 }}>
@@ -124,7 +123,7 @@ export function ModifierPicker({
                     accessibilityRole="button"
                     accessibilityState={{ selected: on }}
                     accessibilityLabel={`${o.name}${
-                      o.price_delta_cents !== 0 ? `, ${peso(o.price_delta_cents)}` : ""
+                      o.price_delta_cents !== 0 ? `, ${money(o.price_delta_cents)}` : ""
                     }`}
                     style={{
                       flexDirection: "row",
@@ -144,7 +143,7 @@ export function ModifierPicker({
                     {o.price_delta_cents !== 0 && (
                       <Text style={{ color: theme.muted, fontSize: 12 }}>
                         {o.price_delta_cents > 0 ? "+" : "−"}
-                        {peso(Math.abs(o.price_delta_cents))}
+                        {money(Math.abs(o.price_delta_cents))}
                       </Text>
                     )}
                   </Pressable>
@@ -181,7 +180,7 @@ export function ModifierPicker({
             disabled={unmet.length > 0}
             accessibilityRole="button"
             accessibilityState={{ disabled: unmet.length > 0 }}
-            accessibilityLabel={`Add for ${peso(total)}`}
+            accessibilityLabel={`Add for ${money(total)}`}
             style={{
               flex: 1,
               paddingVertical: 12,
@@ -199,7 +198,7 @@ export function ModifierPicker({
                 fontWeight: "600",
               }}
             >
-              Add · {peso(total)}
+              Add · {money(total)}
             </Text>
           </Pressable>
         </View>
