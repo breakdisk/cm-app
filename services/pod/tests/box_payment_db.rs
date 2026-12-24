@@ -3,6 +3,8 @@
 //! Needs Postgres with the pod migrations applied. Skipped locally when
 //! DATABASE_URL is unset; fatal in CI.
 
+mod common;
+
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -109,7 +111,8 @@ fn app(pool: &PgPool, booking: &Booking, required: bool) -> App {
         Some(Arc::new(booking.clone())),
         DeliveryPinPolicy::default(),
     )
-    .requiring_box_payment(required);
+    .requiring_box_payment(required)
+    .checking_job_holder(Some(Arc::new(common::Holds)), Default::default());
     let jwt = Arc::new(JwtService::new(SECRET, 3600, 86_400));
     let claims = Claims::new(
         Uuid::new_v4(), booking.tenant, "demo".into(), "growth".into(), "d@test.invalid".into(),

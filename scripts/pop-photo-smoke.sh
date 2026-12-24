@@ -24,7 +24,7 @@
 set -euo pipefail
 
 : "${GATEWAY:?set GATEWAY, e.g. https://api.yourdomain}"
-: "${TOKEN:?set TOKEN to a valid driver or admin JWT}"
+: "${TOKEN:?set TOKEN to a JWT of the driver who holds that task}"
 : "${SHIPMENT_ID:?set SHIPMENT_ID to a real shipment uuid}"
 : "${TASK_ID:?set TASK_ID to the pickup task uuid for that shipment}"
 

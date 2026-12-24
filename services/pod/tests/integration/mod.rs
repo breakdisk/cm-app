@@ -51,6 +51,10 @@ impl PodRepository for InMemoryPodRepo {
         self.save(pod).await?;
         Ok(true)
     }
+    async fn replace_draft(&self, draft: Uuid, pod: &ProofOfDelivery) -> anyhow::Result<()> {
+        self.store.lock().unwrap().remove(&draft);
+        self.save(pod).await
+    }
     async fn save(&self, pod: &ProofOfDelivery) -> anyhow::Result<()> {
         self.store.lock().unwrap().insert(pod.id, pod.clone());
         Ok(())
@@ -195,6 +199,23 @@ impl SmsAdapter for MockSms {
 // App builder
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// driver-ops stand-in: the driver holds the job.
+struct Holds;
+
+#[async_trait]
+impl logisticos_pod::domain::repositories::JobHolderSource for Holds {
+    async fn holds(
+        &self,
+        _tenant_id: Uuid,
+        _shipment_id: Uuid,
+        _driver_id: Uuid,
+        _leg: logisticos_pod::domain::repositories::JobLeg,
+        _task_id: Option<Uuid>,
+    ) -> anyhow::Result<bool> {
+        Ok(true)
+    }
+}
+
 struct TestHarness {
     pod_repo:  InMemoryPodRepo,
     otp_repo:  InMemoryOtpRepo,
@@ -238,7 +259,8 @@ impl TestHarness {
             Arc::new(self.sms.clone()),
             Some(Arc::new(BookingSource)),
             self.pin_policy.clone(),
-        ));
+        )
+        .checking_job_holder(Some(Arc::new(Holds)), Default::default()));
         let jwt_svc = Arc::new(JwtService::new(JWT_SECRET, 3600, 86400));
         let state = Arc::new(AppState { pod_service: svc, jwt: jwt_svc });
         // `router` mounts `require_auth` over the /v1 routes itself, as bootstrap uses it.

@@ -10,6 +10,9 @@ pub trait PodRepository: Send + Sync {
     async fn find_by_id(&self, tenant_id: Uuid, id: Uuid) -> anyhow::Result<Option<ProofOfDelivery>>;
     async fn find_by_shipment(&self, tenant_id: Uuid, shipment_id: Uuid) -> anyhow::Result<Option<ProofOfDelivery>>;
     async fn save(&self, pod: &ProofOfDelivery) -> anyhow::Result<()>;
+    /// Saves `pod` in place of another driver's draft, which is deleted. Fails
+    /// with [`ProofConflict`], changing nothing, if that one was submitted meanwhile.
+    async fn replace_draft(&self, draft: Uuid, pod: &ProofOfDelivery) -> anyhow::Result<()>;
     /// Saves a submitted proof and queues its event, both or neither. False,
     /// with nothing written, when the stored proof is no longer a draft.
     async fn save_submitted(&self, pod: &ProofOfDelivery, event: &OutboxEvent) -> anyhow::Result<bool>;
@@ -154,4 +157,36 @@ pub trait ShipmentBillingContextSource: Send + Sync {
     /// A shipment that is missing, or belongs to a tenant other than `tenant_id`,
     /// fails with [`ShipmentNotFound`]; every other failure is an outage.
     async fn fetch(&self, tenant_id: Uuid, shipment_id: Uuid) -> anyhow::Result<ShipmentBillingContext>;
+}
+
+// ── Job holder (driven port → driver-ops) ─────────────────────────────────────
+
+/// Which leg of a shipment a proof is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JobLeg {
+    Pickup,
+    Delivery,
+}
+
+impl JobLeg {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pickup => "pickup",
+            Self::Delivery => "delivery",
+        }
+    }
+}
+
+/// Driven port — whether the driver holds this leg of the shipment. An error
+/// means driver-ops did not answer, never "no".
+#[async_trait]
+pub trait JobHolderSource: Send + Sync {
+    async fn holds(
+        &self,
+        tenant_id: Uuid,
+        shipment_id: Uuid,
+        driver_id: Uuid,
+        leg: JobLeg,
+        task_id: Option<Uuid>,
+    ) -> anyhow::Result<bool>;
 }

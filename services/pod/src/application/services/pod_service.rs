@@ -15,11 +15,11 @@ use crate::{
         events::{OutboxEvent, PodCaptured, PickupCaptured},
         repositories::{
             ProofConflict, PodRepository, OtpRepository, PickupRepository, TelemetryRepository, TelemetryEntry,
-            ShipmentBillingContext, ShipmentBillingContextSource,
+            ShipmentBillingContext, ShipmentBillingContextSource, JobHolderSource, JobLeg,
         },
         value_objects::{
             POD_GEOFENCE_METERS, OUT_OF_BOUNDS_HANDOVER_METERS,
-            MAX_PHOTOS_PER_POD, MAX_PHOTO_SIZE_BYTES,
+            MAX_PHOTOS_PER_POD, MAX_PHOTO_SIZE_BYTES, JobHolderCheck,
             is_allowed_content_type, generate_otp, hash_otp, verify_otp,
             delivery_pin::{
                 attempts_left, delivered_via, issue_decision, pin_requirement, DeliveryPinPolicy, IssueDecision,
@@ -63,6 +63,9 @@ pub struct PodService {
     pin_policy:   DeliveryPinPolicy,
     /// `REQUIRE_BOX_PAYMENT`: refuse to complete the pickup of an unpaid box.
     require_box_payment: bool,
+    /// Who holds a job, from driver-ops. `None` when its URL is unset.
+    job_holder: Option<Arc<dyn JobHolderSource>>,
+    holder_check: JobHolderCheck,
 }
 
 impl PodService {
@@ -78,13 +81,56 @@ impl PodService {
         shipment_ctx: Option<Arc<dyn ShipmentBillingContextSource>>,
         pin_policy:  DeliveryPinPolicy,
     ) -> Self {
-        Self { pod_repo, otp_repo, pickup_repo, telemetry, pod_storage, pop_storage, sms, shipment_ctx, pin_policy, require_box_payment: false }
+        Self {
+            pod_repo, otp_repo, pickup_repo, telemetry, pod_storage, pop_storage, sms, shipment_ctx, pin_policy, require_box_payment: false,
+            job_holder: None, holder_check: JobHolderCheck::Enforce }
     }
 
     #[must_use]
     pub fn requiring_box_payment(mut self, required: bool) -> Self {
         self.require_box_payment = required;
         self
+    }
+
+    #[must_use]
+    pub fn checking_job_holder(mut self, source: Option<Arc<dyn JobHolderSource>>, check: JobHolderCheck) -> Self {
+        self.job_holder = source;
+        self.holder_check = check;
+        self
+    }
+
+    /// Only the driver who holds a job may file its proof or read what is due.
+    /// `false`: not confirmed, let through by `JOB_HOLDER_CHECK=report`.
+    async fn check_holder(
+        &self,
+        tenant_id:   Uuid,
+        shipment_id: Uuid,
+        driver_id:   Uuid,
+        leg:         JobLeg,
+        task_id:     Option<Uuid>,
+    ) -> AppResult<bool> {
+        let answer = match self.job_holder.as_ref() {
+            Some(source) => source.holds(tenant_id, shipment_id, driver_id, leg, task_id).await,
+            None => Err(anyhow::anyhow!("SERVICES__DRIVER_OPS_URL is not set")),
+        };
+        let refusal = match answer {
+            Ok(true) => return Ok(true),
+            Ok(false) => {
+                tracing::warn!(%tenant_id, %shipment_id, %driver_id, leg = leg.as_str(), ?task_id, "driver does not hold this job");
+                AppError::BusinessRule("This job is not assigned to you".into())
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, %tenant_id, %shipment_id, %driver_id, leg = leg.as_str(), ?task_id, "job holder could not be checked with driver-ops");
+                AppError::ServiceUnavailable(
+                    "Your job assignment could not be checked. Nothing was recorded; retry the request.".into(),
+                )
+            }
+        };
+        if self.holder_check == JobHolderCheck::Report {
+            tracing::warn!(%shipment_id, %driver_id, would_refuse = %refusal, "JOB_HOLDER_CHECK=report: let through");
+            return Ok(false);
+        }
+        Err(refusal)
     }
 
     /// Step 1: Driver initiates POD capture at delivery location.
@@ -97,27 +143,24 @@ impl PodService {
         delivery_lat: f64,
         delivery_lng: f64,
     ) -> AppResult<ProofOfDelivery> {
-        // Idempotency: one *active* POD per shipment per driver. If a POD
-        // already exists for this shipment, return it only when the calling
-        // driver owns it — same driver hitting Submit twice or replaying
-        // initiate after a network blip should not create duplicates.
-        //
-        // If the existing POD belongs to a *different* driver (e.g. the
-        // shipment was reassigned after a stale orphan-pending assignment was
-        // cancelled and re-dispatched), the prior draft is now stranded.
-        // Returning it would route the new driver's submit to a row owned
-        // by the old driver and the ownership check on submit would 403.
-        // Instead we error out and let an operator delete the stale draft —
-        // surfacing the inconsistency rather than silently overwriting it.
+        // One *active* POD per shipment. The calling driver's own is returned, so
+        // a replayed initiate creates no duplicate. An earlier driver's draft gives
+        // way to the driver who holds the job now; a submitted one never does.
         check_text("recipient_name", &cmd.recipient_name, MAX_NAME_CHARS)?;
 
         // The booking decides whose shipment this is, never who wrote a row first.
         self.verified_booking(tenant_id.inner(), cmd.shipment_id).await?;
 
-        if let Some(existing) = self.pod_repo.find_by_shipment(tenant_id.inner(), cmd.shipment_id).await.map_err(AppError::Internal)? {
-            if existing.driver_id == driver_id.inner() {
-                return Ok(existing);
-            }
+        let existing = self.pod_repo.find_by_shipment(tenant_id.inner(), cmd.shipment_id).await.map_err(AppError::Internal)?;
+        // A lost answer must be repeatable, whatever has happened to the job since.
+        if let Some(own) = existing.as_ref().filter(|p| p.driver_id == driver_id.inner()) {
+            return Ok(own.clone());
+        }
+        let holds = self
+            .check_holder(tenant_id.inner(), cmd.shipment_id, driver_id.inner(), JobLeg::Delivery, Some(cmd.task_id))
+            .await?;
+        let stranded = existing.as_ref().filter(|p| holds && p.status == crate::domain::entities::PodStatus::Draft).map(|p| p.id);
+        if let Some(existing) = existing.filter(|_| stranded.is_none()) {
             return Err(AppError::BusinessRule(format!(
                 "POD for shipment {} already initiated by another driver ({}). \
                  Ask ops to clear the stale draft before retrying.",
@@ -170,7 +213,13 @@ impl PodService {
             cmd.requires_signature,
         );
 
-        self.pod_repo.save(&pod).await.map_err(save_error)?;
+        match stranded {
+            Some(draft) => {
+                tracing::warn!(shipment_id = %pod.shipment_id, %driver_id, replaced = %draft, "unsubmitted POD of an earlier driver replaced");
+                self.pod_repo.replace_draft(draft, &pod).await.map_err(save_error)?;
+            }
+            None => self.pod_repo.save(&pod).await.map_err(save_error)?,
+        }
         Ok(pod)
     }
 
@@ -294,6 +343,8 @@ impl PodService {
         cmd: SubmitPodCommand,
     ) -> AppResult<Uuid> {
         let mut pod = self.load_own_draft(driver_id, tenant_id, cmd.pod_id).await?;
+        // The job may have gone to another driver since the draft was opened.
+        self.check_holder(tenant_id.inner(), pod.shipment_id, driver_id.inner(), JobLeg::Delivery, Some(pod.task_id)).await?;
         check_text("recipient_name", &pod.recipient_name, MAX_NAME_CHARS)?;
         check_text("customer_email", cmd.customer_email.as_deref().unwrap_or(""), MAX_EMAIL_CHARS)?;
         check_text("customer_phone", &cmd.customer_phone, MAX_PHONE_CHARS)?;
@@ -470,8 +521,9 @@ impl PodService {
     // ── Proof of Pickup ────────────────────────────────────────────────────────
 
     /// What the driver is to collect before completing a pickup. Stores nothing.
-    pub async fn pickup_payment(&self, tenant_id: &TenantId, shipment_id: Uuid) -> AppResult<PickupPayment> {
+    pub async fn pickup_payment(&self, driver_id: &DriverId, tenant_id: &TenantId, shipment_id: Uuid) -> AppResult<PickupPayment> {
         let due = self.verified_booking(tenant_id.inner(), shipment_id).await?.due;
+        self.check_holder(tenant_id.inner(), shipment_id, driver_id.inner(), JobLeg::Pickup, None).await?;
         Ok(PickupPayment {
             due_cents:   due.as_ref().map(|d| d.cents),
             paid_online: due.as_ref().is_some_and(|d| d.paid_online),
@@ -493,7 +545,15 @@ impl PodService {
         let booking = self.verified_booking(tenant_id.inner(), cmd.shipment_id).await?;
 
         // Idempotency: return existing draft if this driver already started one.
-        if let Some(mut existing) = self.pickup_repo.find_by_shipment(tenant_id.inner(), cmd.shipment_id).await.map_err(AppError::Internal)? {
+        let existing = self.pickup_repo.find_by_shipment(tenant_id.inner(), cmd.shipment_id).await.map_err(AppError::Internal)?;
+        let own = existing.as_ref().is_some_and(|p| p.driver_id == driver_id.inner());
+        let holds = !own
+            && self
+                .check_holder(tenant_id.inner(), cmd.shipment_id, driver_id.inner(), JobLeg::Pickup, Some(cmd.task_id))
+                .await?;
+        // An earlier driver's draft does not stand in the way of who holds the job now.
+        let existing = existing.filter(|p| !(holds && p.status == crate::domain::entities::PopStatus::Draft));
+        if let Some(mut existing) = existing {
             if existing.driver_id == driver_id.inner() {
                 // The draft keeps up with the booking: it may have been paid online since.
                 if existing.status == crate::domain::entities::PopStatus::Draft {
@@ -659,6 +719,7 @@ impl PodService {
         if pop.status == crate::domain::entities::PopStatus::Submitted {
             return Err(AppError::BusinessRule("POP has already been submitted".into()));
         }
+        self.check_holder(tenant_id.inner(), pop.shipment_id, driver_id.inner(), JobLeg::Pickup, Some(pop.task_id)).await?;
         // Required, and not known when the pickup was opened: ask again, and
         // refuse for now rather than let an unpaid box through.
         if self.require_box_payment && pop.due_cents.is_none() {

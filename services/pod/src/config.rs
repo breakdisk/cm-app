@@ -1,6 +1,6 @@
 use serde::Deserialize;
 
-use crate::domain::value_objects::delivery_pin::DeliveryPinPolicy;
+use crate::domain::value_objects::{delivery_pin::DeliveryPinPolicy, JobHolderCheck};
 
 #[derive(Debug, Deserialize, Clone)]
 pub struct Config {
@@ -27,6 +27,9 @@ pub struct Config {
     /// an unpaid box. Turn on once the driver app that collects it is out.
     #[serde(default)]
     pub require_box_payment: bool,
+    /// `JOB_HOLDER_CHECK` = enforce (default) | report.
+    #[serde(default)]
+    pub job_holder_check: JobHolderCheck,
 }
 
 /// Base URLs of sibling services POD calls over the internal mesh.
@@ -36,6 +39,9 @@ pub struct ServicesConfig {
     /// track and declared value at POP initiation. Optional: when absent, POP
     /// falls back to the driver device's own classification.
     pub order_intake_url: Option<String>,
+    /// e.g. http://driver-ops:8006 — says who holds a job. Without it no proof
+    /// can be opened (unless `JOB_HOLDER_CHECK=report`).
+    pub driver_ops_url: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -88,5 +94,32 @@ impl Config {
             .build()?
             .try_deserialize()
             .map_err(Into::into)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn load(check: Option<&str>) -> Result<Config, serde_json::Error> {
+        let mut cfg = serde_json::json!({
+            "app": { "host": "0.0.0.0", "port": 1, "env": "test" },
+            "database": { "url": "u", "max_connections": 1 },
+            "redis": { "url": "u" },
+            "kafka": { "brokers": "b", "group_id": "g" },
+        });
+        if let Some(check) = check {
+            cfg["job_holder_check"] = check.into();
+        }
+        serde_json::from_value(cfg)
+    }
+
+    #[test]
+    fn the_job_holder_check_enforces_unless_told_to_report() {
+        let check = |v| load(v).map(|c| c.job_holder_check);
+        assert_eq!(check(None).expect("default"), JobHolderCheck::Enforce);
+        assert_eq!(check(Some("enforce")).expect("enforce"), JobHolderCheck::Enforce);
+        assert_eq!(check(Some("report")).expect("report"), JobHolderCheck::Report);
+        assert!(check(Some("off")).is_err());
     }
 }

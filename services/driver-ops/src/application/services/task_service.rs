@@ -373,6 +373,21 @@ impl TaskService {
         self.task_repo.driver_phone_on_shipment(shipment_id).await.map_err(AppError::Internal)
     }
 
+    /// See [`TaskRepository::driver_holds_job`].
+    pub async fn driver_holds_job(
+        &self,
+        tenant_id: Uuid,
+        driver_id: Uuid,
+        shipment_id: Uuid,
+        leg: TaskType,
+        task_id: Option<Uuid>,
+    ) -> AppResult<bool> {
+        self.task_repo
+            .driver_holds_job(tenant_id, driver_id, shipment_id, leg, task_id)
+            .await
+            .map_err(AppError::Internal)
+    }
+
     /// Acceptance over impression-verified offers, net of drops. None before
     /// any offer has been seen, or where dispatch's offers are not reachable.
     pub async fn acceptance(&self, user_id: Uuid) -> Option<i64> {

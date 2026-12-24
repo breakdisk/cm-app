@@ -139,6 +139,24 @@ impl PodRepository for PgPodRepository {
         Ok(())
     }
 
+    async fn replace_draft(&self, draft: Uuid, pod: &ProofOfDelivery) -> anyhow::Result<()> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(
+            "DELETE FROM pod.proofs WHERE id = $1 AND tenant_id = $2 AND shipment_id = $3 AND status = 'draft'",
+        )
+        .bind(draft)
+        .bind(pod.tenant_id)
+        .bind(pod.shipment_id)
+        .execute(&mut *tx)
+        .await?;
+        // A submitted one is still there and conflicts here.
+        if upsert(&mut *tx, pod).await? == 0 {
+            return Err(ProofConflict(pod.id).into());
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
     async fn save_submitted(&self, pod: &ProofOfDelivery, event: &OutboxEvent) -> anyhow::Result<bool> {
         let mut tx = self.pool.begin().await?;
         if upsert(&mut *tx, pod).await? == 0 {

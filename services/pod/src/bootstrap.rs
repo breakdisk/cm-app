@@ -177,6 +177,21 @@ pub async fn run() -> anyhow::Result<()> {
             }
         };
 
+    let job_holder: Option<Arc<dyn crate::domain::repositories::JobHolderSource>> =
+        match cfg.services.driver_ops_url.as_deref().map(str::trim) {
+            Some(url) if !url.is_empty() => Some(Arc::new(
+                crate::infrastructure::external::driver_ops::DriverOpsClient::new(url),
+            )),
+            _ => {
+                tracing::error!(
+                    "SERVICES__DRIVER_OPS_URL not set — job holders cannot be checked, so POD/POP \
+                     initiate is REFUSED (503) while JOB_HOLDER_CHECK=enforce. Set it in production."
+                );
+                None
+            }
+        };
+    tracing::info!(mode = ?cfg.job_holder_check, "Job holder check");
+
     // A bad PIN policy stops the deploy here rather than every delivery.
     cfg.delivery_pin.validate().map_err(anyhow::Error::msg).context("DELIVERY_PIN__* is invalid")?;
     tracing::info!(
@@ -200,7 +215,8 @@ pub async fn run() -> anyhow::Result<()> {
         shipment_ctx,
         cfg.delivery_pin.clone(),
     )
-    .requiring_box_payment(cfg.require_box_payment));
+    .requiring_box_payment(cfg.require_box_payment)
+    .checking_job_holder(job_holder, cfg.job_holder_check));
     tracing::info!(required = cfg.require_box_payment, "Box payment at pickup");
 
     // Sends the events queued with submitted proofs.

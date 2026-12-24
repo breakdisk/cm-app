@@ -2,6 +2,8 @@
 //! however long that takes. Needs Postgres with the pod migrations applied:
 //! skipped locally without DATABASE_URL, fatal in CI.
 
+mod common;
+
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -113,6 +115,7 @@ fn service(pool: &PgPool) -> PodService {
         None,
         DeliveryPinPolicy { required: false, ..Default::default() },
     )
+    .checking_job_holder(Some(Arc::new(common::Holds)), Default::default())
 }
 
 fn draft_pickup(tenant: Uuid, driver: Uuid, shipment: Uuid) -> ProofOfPickup {

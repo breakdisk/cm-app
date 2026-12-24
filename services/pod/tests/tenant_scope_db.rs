@@ -7,6 +7,8 @@
 //! DATABASE_URL is unset; fatal in CI, where a missing database means the
 //! harness broke and a green pass over nothing would be worse than no test.
 
+mod common;
+
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -73,6 +75,7 @@ fn service_with(
         ctx,
         DeliveryPinPolicy::default(),
     )
+    .checking_job_holder(Some(Arc::new(common::Holds)), Default::default())
 }
 
 fn pod_for(tenant: Uuid) -> ProofOfDelivery {

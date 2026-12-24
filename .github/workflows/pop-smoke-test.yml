@@ -7,7 +7,7 @@ name: POP Photo Smoke Test
 #
 # Required secrets (per environment):
 #   POP_SMOKE_GATEWAY  - base URL of the API gateway, e.g. https://api.example.com
-#   POP_SMOKE_TOKEN    - a valid driver or admin JWT
+#   POP_SMOKE_TOKEN    - a JWT of the driver who holds the pickup task
 # Required inputs:
 #   shipment_id, task_id - a real shipment + its pickup task
 
