@@ -180,6 +180,12 @@ class PickupRepository @Inject constructor(
         }
         if (!TaskStateMachine.canTransition(task.status, TaskStatus.COMPLETED)) return
         cashBlock(task, cashCollectedCents)?.let { throw PickupBlockedException(it) }
+        // A session can end while this screen is open. Cash without a name on it would
+        // be charged to whoever signs in next.
+        val driverId = sessionManager.getDriverId().orEmpty()
+        if (cashCollectedCents != null && driverId.isBlank()) {
+            throw PickupBlockedException("You are signed out. Sign in again, then confirm the cash.")
+        }
         if (task.pickupRefusal != null) taskDao.setPickupRefusal(taskId, null)
         // The server requires `scanned_barcode` — use the task AWB when no
         // real scan happened (auto-confirmed UUID AWBs).
@@ -206,7 +212,7 @@ class PickupRepository @Inject constructor(
                     "photoPath"       to (photoPath ?: ""),
                     "deviceTimestamp" to deviceTimestamp,
                     // Only this driver's session may send it.
-                    "driverId"        to sessionManager.getDriverId().orEmpty(),
+                    "driverId"        to driverId,
                     // Carried through the offline path so a queued Balikbayan
                     // pickup still bills as Track A when it finally ships.
                     "serviceCode"     to serviceCode,

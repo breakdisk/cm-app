@@ -115,6 +115,14 @@ class PickupCashRepositoryTest {
     @Test fun `nor a balikbayan box whose amount is unknown`() { stored(null); refuses(null) }
 
     @Test
+    fun `cash cannot be confirmed when the session has ended`() {
+        every { session.getDriverId() } returns null
+        stored(50_000)
+        refuses(50_000)
+        assertEquals(emptyList<SyncQueueEntity>(), rows)
+    }
+
+    @Test
     fun `the confirmed amount is submitted`() = runTest {
         stored(50_000)
         val sent = slot<SubmitPopRequest>()
