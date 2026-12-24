@@ -972,3 +972,22 @@ async fn the_paid_date_is_the_phones_only_when_it_is_believable() {
         assert!(data["invoice_number"].as_str().is_some_and(|n| n.contains(&month)), "{data}");
     }
 }
+
+#[tokio::test]
+async fn driver_cash_names_the_tenants_currency() {
+    let Some(db) = pool().await else { return };
+    let app = app(db);
+    let tenant = Uuid::new_v4();
+    for (claim, currency) in [(Some("AED"), "AED"), (None, "PHP")] {
+        let permissions = default_permissions_for_role("finance").into_iter().map(str::to_owned).collect();
+        let claims = Claims::new(
+            Uuid::new_v4(), tenant, "t".into(), "business".into(), "a@test.invalid".into(),
+            vec!["finance".into()], permissions, 3600,
+        )
+        .with_currency(claim.map(str::to_owned));
+        let token = app.jwt.issue_access_token(claims).expect("token");
+        let (status, body) = app.call("GET", "/v1/driver-cash", &token, Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["currency"], currency);
+    }
+}

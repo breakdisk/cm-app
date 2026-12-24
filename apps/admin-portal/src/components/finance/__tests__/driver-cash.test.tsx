@@ -37,8 +37,9 @@ describe("/finance/cash", () => {
 
   it("opens the hand-in dialog with what the driver holds filled in", () => {
     const html = render(
-      <RecordCashDialog driverId="d1" name="Juan" heldCents={38_900} onClose={() => {}} onDone={() => {}} />,
+      <RecordCashDialog driverId="d1" name="Juan" heldCents={38_900} currency="AED" onClose={() => {}} onDone={() => {}} />,
     );
+    expect(html).toContain("AED");
     expect(html).toContain('role="dialog"');
     expect(html).toContain('value="389.00"');
     expect(html).toContain(en.cash.confirmReceived);

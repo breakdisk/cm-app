@@ -18,9 +18,6 @@ import { createIdentityApi } from "@/lib/api/identity";
 import { cashErrorKey, money, parseCashAmount } from "@/lib/finance/driver-cash";
 import { useDialogA11y } from "@/lib/hooks/use-dialog-a11y";
 
-/** Driver cash is always collected in pesos (the COD record is). */
-const CASH_CURRENCY = "PHP";
-
 const button =
   "inline-flex min-h-[44px] w-full items-center justify-center gap-2 rounded-lg border px-4 text-sm font-medium focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-neon disabled:opacity-50 sm:w-auto";
 const primary = `${button} border-cyan-neon/40 bg-cyan-neon/10 text-cyan-neon`;
@@ -53,11 +50,12 @@ function Dialog({ title, onClose, children }: { title: string; onClose: () => vo
 }
 
 export function RecordCashDialog({
-  driverId, name, heldCents, onClose, onDone,
+  driverId, name, heldCents, currency, onClose, onDone,
 }: {
   driverId: string;
   name: string;
   heldCents: number;
+  currency: string;
   onClose: () => void;
   onDone: () => void;
 }) {
@@ -69,7 +67,7 @@ export function RecordCashDialog({
   const [error, setError] = useState<string | null>(null);
   // One key while the dialog is open, so a retry counts the cash once.
   const [key] = useState(() => crypto.randomUUID());
-  const held = money(heldCents, CASH_CURRENCY, locale);
+  const held = money(heldCents, currency, locale);
 
   async function submit() {
     const cents = parseCashAmount(amount, heldCents);
@@ -81,7 +79,7 @@ export function RecordCashDialog({
     setError(null);
     try {
       await recordHandIn(driverId, cents, note, key);
-      toast.success(t("recorded", { amount: money(cents, CASH_CURRENCY, locale) }));
+      toast.success(t("recorded", { amount: money(cents, currency, locale) }));
       onDone();
     } catch (e) {
       setError(t(`error.${cashErrorKey(statusOf(e))}`));
@@ -229,7 +227,13 @@ const rowClass = "flex flex-col gap-3 py-3 sm:flex-row sm:items-center sm:justif
 export function DriverCashScreen() {
   const t = useTranslations("cash");
   const locale = useLocale();
-  const drivers = useList<DriverCash>(fetchDriverCash);
+  const [currency, setCurrency] = useState("PHP");
+  const loadDrivers = useCallback(async () => {
+    const cash = await fetchDriverCash();
+    setCurrency(cash.currency);
+    return cash.rows;
+  }, []);
+  const drivers = useList<DriverCash>(loadDrivers);
   const batches = useList<CodBatch>(fetchWaitingBatches);
   const nameOf = useNames();
   const [receiving, setReceiving] = useState<DriverCash | null>(null);
@@ -265,7 +269,7 @@ export function DriverCashScreen() {
           <li key={d.driver_id} className={rowClass}>
             <div className="min-w-0">
               <p className="break-words text-sm text-white">{nameOf(d.driver_id)}</p>
-              <p className="font-mono text-base text-amber-signal">{money(d.balance_cents, CASH_CURRENCY, locale)}</p>
+              <p className="font-mono text-base text-amber-signal">{money(d.balance_cents, currency, locale)}</p>
               {d.oldest_unpaid_at && (
                 <p className="text-xs text-white/40">{t("oldest", { date: day(d.oldest_unpaid_at) })}</p>
               )}
@@ -295,6 +299,7 @@ export function DriverCashScreen() {
           driverId={receiving.driver_id}
           name={nameOf(receiving.driver_id)}
           heldCents={receiving.balance_cents}
+          currency={currency}
           onClose={close}
           onDone={close}
         />
