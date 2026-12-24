@@ -265,3 +265,36 @@ async fn another_tenants_ids_are_not_found_and_ones_own_still_work() {
         assert_eq!(app.call(method, &account, &admin, body).await, StatusCode::OK, "{method}");
     }
 }
+
+#[tokio::test]
+async fn a_partner_token_reaches_no_billing_account_or_tenant_invoice_list() {
+    let Some(db) = pool().await else { return };
+    let app = app(db);
+    let tenant = Uuid::new_v4();
+    let partner = app.token(tenant, &["admin"], Some(Uuid::new_v4()));
+    let account = format!("/v1/admin/merchants/{}/billing-account", Uuid::new_v4());
+    let body = r#"{"billing_email":"a@test.invalid"}"#;
+    for (method, uri) in [
+        ("GET", account.as_str()), ("POST", &account), ("PATCH", &account),
+        ("GET", "/v1/invoices/tenant"),
+    ] {
+        assert_eq!(app.call(method, uri, &partner, body).await, StatusCode::FORBIDDEN, "{method} {uri}");
+    }
+    let admin = app.token(tenant, &["admin"], None);
+    assert_eq!(app.call("GET", "/v1/invoices/tenant", &admin, "").await, StatusCode::OK);
+}
+
+/// The read before the write can be overtaken: the write itself keeps to its tenant.
+#[tokio::test]
+async fn an_upsert_never_rewrites_another_tenants_billing_account() {
+    use crate::domain::{entities::MerchantBillingAccount, repositories::MerchantBillingAccountRepository};
+    let Some(db) = pool().await else { return };
+    let repo = PgMerchantBillingAccountRepository::new(db);
+    let (tenant, merchant) = (Uuid::new_v4(), Uuid::new_v4());
+    let own = MerchantBillingAccount::new(tenant, merchant, "a@test.invalid".into());
+    assert!(repo.upsert(&own).await.expect("own"));
+    let other = MerchantBillingAccount::new(Uuid::new_v4(), merchant, "b@test.invalid".into());
+    assert!(!repo.upsert(&other).await.expect("other"));
+    let stored = repo.find_by_merchant(merchant).await.expect("read").expect("row");
+    assert_eq!((stored.tenant_id, stored.billing_email.as_str()), (tenant, "a@test.invalid"));
+}

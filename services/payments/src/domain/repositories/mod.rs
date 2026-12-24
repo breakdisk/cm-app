@@ -257,7 +257,7 @@ pub struct BillingRunRecord {
 #[async_trait]
 pub trait MerchantBillingAccountRepository: Send + Sync {
     async fn find_by_merchant(&self, merchant_id: Uuid) -> anyhow::Result<Option<crate::domain::entities::MerchantBillingAccount>>;
-    async fn upsert(&self, account: &crate::domain::entities::MerchantBillingAccount) -> anyhow::Result<()>;
+    async fn upsert(&self, account: &crate::domain::entities::MerchantBillingAccount) -> anyhow::Result<bool>;
 }
 
 /// Repository for the driver cash-flow ledger.

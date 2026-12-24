@@ -28,6 +28,7 @@ pub async fn list_tenant_invoices(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     require_permission!(claims, logisticos_auth::rbac::permissions::BILLING_MANAGE);
+    logisticos_auth::partner::require_unscoped(&claims, "tenant invoices")?;
     let tenant_id = TenantId::from_uuid(claims.tenant_id);
     let invoices = state.invoice_service.list_for_tenant(&tenant_id).await?;
     Ok(Json(serde_json::json!({ "data": invoices })))
