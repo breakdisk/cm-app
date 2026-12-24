@@ -12,11 +12,10 @@ use uuid::Uuid;
 use serde::Deserialize;
 
 use logisticos_auth::middleware::AuthClaims;
-use logisticos_auth::require_permission;
 use logisticos_errors::AppError;
 use logisticos_types::TenantId;
 use crate::{
-    api::http::AppState,
+    api::http::{invoices::require_billing_read, AppState},
     application::commands::{ConfirmCodBatchCommand, CreateCodBatchCommand},
     domain::entities::{CodBatchStatus, CodRemittanceBatch},
 };
@@ -62,7 +61,8 @@ pub async fn list_remittances(
     Query(q): Query<ListRemittancesQuery>,
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    require_permission!(claims, logisticos_auth::rbac::permissions::BILLING_VIEW);
+    require_billing_read(&claims)?;
+    logisticos_auth::partner::require_unscoped(&claims, "tenant COD remittances")?;
     let tenant_id = TenantId::from_uuid(claims.tenant_id);
     let limit     = q.limit.unwrap_or(50).min(200);
 

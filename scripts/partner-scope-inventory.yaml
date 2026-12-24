@@ -137,6 +137,8 @@ services/pod/src/api/http/pod.rs::list_pops: scoped  # a pid-bound caller sees o
 services/pod/src/api/http/pod.rs::may_view_evidence: scoped  # the read check itself: a pid-bound caller sees only proofs it captured (driver_id); others by role via EvidenceAccess
 
 # ── payments: the tenant's own money ─────────────────────────────────────────
+services/payments/src/api/http/cod_batches.rs::list_remittances: denied  # the tenant's COD payouts
+services/payments/src/api/http/invoices.rs::get_invoice: denied  # one of the tenant's invoices
 services/payments/src/api/http/invoices.rs::list_invoices: denied  # the tenant's invoices
 services/payments/src/api/http/wallet.rs::get_cod_balance: denied  # tenant COD balance
 services/payments/src/api/http/wallet.rs::get_wallet: denied  # the tenant's wallet

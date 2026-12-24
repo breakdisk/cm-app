@@ -11,7 +11,7 @@ pub async fn list_invoices(
     AuthClaims(claims): AuthClaims,
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    require_permission!(claims, logisticos_auth::rbac::permissions::BILLING_VIEW);
+    require_billing_read(&claims)?;
     logisticos_auth::partner::require_unscoped(&claims, "tenant invoices")?;
     // Merchant ID == tenant's primary merchant (1:1 in simple case)
     let merchant_id = MerchantId::from_uuid(claims.tenant_id);
@@ -52,9 +52,19 @@ pub(crate) fn scope_for(has_tenant_read: bool, has_own_read: bool) -> Option<Bil
     }
 }
 
+/// Tenant billing, for staff or for the self-signed-up merchant whose tenant it
+/// is. Reading only: writes keep their own checks.
+pub(crate) fn require_billing_read(claims: &logisticos_auth::claims::Claims) -> Result<(), AppError> {
+    use logisticos_auth::rbac::permissions;
+    if claims.has_permission(permissions::BILLING_VIEW) || claims.has_permission(permissions::BILLING_VIEW_OWN) {
+        return Ok(());
+    }
+    Err(AppError::Forbidden { resource: "billing".into() })
+}
+
 fn billing_read_scope(claims: &logisticos_auth::claims::Claims) -> Result<BillingReadScope, AppError> {
     scope_for(
-        claims.has_permission(logisticos_auth::rbac::permissions::BILLING_VIEW),
+        require_billing_read(claims).is_ok(),
         claims.has_permission(logisticos_auth::rbac::permissions::BILLING_READ_OWN),
     )
     .ok_or_else(|| AppError::Forbidden { resource: "invoices".into() })
@@ -66,6 +76,7 @@ pub async fn get_invoice(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let scope = billing_read_scope(&claims)?;
+    logisticos_auth::partner::require_unscoped(&claims, "tenant invoices")?;
     let invoice_id = InvoiceId::from_uuid(id);
     let invoice = state.invoice_service.get(&invoice_id).await?;
 
