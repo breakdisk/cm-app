@@ -10,7 +10,7 @@
  */
 import { useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
-import { useParams } from "next/navigation";
+import { useParams, useRouter } from "next/navigation";
 import {
   AlertTriangle,
   ArrowLeft,
@@ -31,7 +31,6 @@ import {
   type DayRow,
 } from "@/components/venues/hours-editor";
 import {
-  minuteToHhmm,
   notOrderableReason,
   venuesApi,
   type TableRow,
@@ -40,6 +39,7 @@ import {
   type VenueRow,
 } from "@/lib/api/venues";
 import { parseLabels } from "@/lib/venues/parse-labels";
+import { localTimeAt, offsetOptions } from "@/lib/venues/timezone";
 
 const FIELD =
   "w-full rounded-lg border border-white/10 bg-white/5 px-3 py-2 text-sm text-white placeholder:text-white/30 outline-none transition focus:border-cyan-neon/50 focus:bg-white/10";
@@ -47,6 +47,7 @@ const FIELD =
 export default function VenueDetailPage() {
   const params = useParams<{ venueId: string }>();
   const venueId = params.venueId;
+  const router = useRouter();
 
   const [venue, setVenue] = useState<VenueRow | null>(null);
   const [tables, setTables] = useState<TableRow[]>([]);
@@ -62,6 +63,7 @@ export default function VenueDetailPage() {
   const [trading, setTrading_] = useState(false);
   // `null` until the venue loads; editing is off until then.
   const [days, setDays] = useState<DayRow[] | null>(null);
+  const [offset, setOffset] = useState(0);
   const [savingHours, setSavingHours] = useState(false);
 
   const refresh = useCallback(async () => {
@@ -77,6 +79,7 @@ export default function VenueDetailPage() {
       // Re-seeded on every refresh, so the editor always reflects what is
       // actually stored rather than a stale local edit.
       setDays(daysFromHours(v.hours));
+      setOffset(v.utc_offset_minutes);
       setError(null);
     } catch (e) {
       setError(e instanceof Error ? e.message : "Could not load this venue");
@@ -172,7 +175,7 @@ export default function VenueDetailPage() {
     try {
       // The response carries a fresh `not_orderable`, so the warning banner
       // updates in the same beat as the hours that caused it.
-      setVenue(await venuesApi.update(venueId, { hours }));
+      setVenue(await venuesApi.update(venueId, { hours, utc_offset_minutes: offset }));
     } catch (e) {
       setError(e instanceof Error ? e.message : "Could not save the opening hours");
     } finally {
@@ -191,7 +194,8 @@ export default function VenueDetailPage() {
     setError(null);
     try {
       await venuesApi.remove(venueId);
-      window.location.href = "/venues";
+      // The router, not `window.location`: the portal lives under /admin.
+      router.push("/venues");
     } catch (e) {
       // The server refuses while tables remain, and says how many. That message
       // is more useful than anything this screen could invent.
@@ -318,11 +322,18 @@ export default function VenueDetailPage() {
           // Without a linked vendor the venue guard refuses every basket add,
           // so the codes scan and then nothing can be ordered. Worth its own
           // warning because it looks like a working venue until a diner tries.
-          <p className="flex items-start gap-2 rounded-lg border border-amber-signal/30 bg-amber-signal/10 px-4 py-3 text-sm text-amber-signal">
-            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
-            No vendors sell here yet. Codes will scan, but diners will have nothing to
-            order.
-          </p>
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-amber-signal/30 bg-amber-signal/10 px-4 py-3 text-sm text-amber-signal">
+            <p className="flex min-w-0 items-start gap-2">
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+              No store sells here yet. Codes scan, but diners see an empty menu.
+            </p>
+            <a
+              href="#vendors"
+              className="shrink-0 rounded-lg border border-amber-signal/40 px-3 py-1.5 font-medium transition hover:bg-amber-signal/20"
+            >
+              Add a store
+            </a>
+          </div>
         )}
 
         {error && (
@@ -337,12 +348,30 @@ export default function VenueDetailPage() {
               Opening hours
             </h2>
             <p className="mt-1 text-xs text-white/40">
-              Local time at the venue (UTC
-              {venue.utc_offset_minutes >= 0 ? "+" : "\u2212"}
-              {minuteToHhmm(Math.abs(venue.utc_offset_minutes))}). Codes refuse
-              to scan outside these hours.
+              Local time at the venue. Codes refuse to scan outside these hours.
             </p>
           </div>
+
+          <label className="block space-y-1.5 sm:max-w-xs">
+            <span className="text-xs font-medium uppercase tracking-wide text-white/50">
+              Timezone
+            </span>
+            <select
+              value={offset}
+              onChange={(e) => setOffset(Number(e.target.value))}
+              className={FIELD}
+            >
+              {offsetOptions(venue.utc_offset_minutes).map((o) => (
+                <option key={o.minutes} value={o.minutes}>
+                  {o.label}
+                </option>
+              ))}
+            </select>
+            <span className="block text-xs text-white/50">
+              It is {localTimeAt(offset, new Date())} there now. If that is wrong, choose
+              another timezone and save.
+            </span>
+          </label>
 
           {days && <HoursEditor days={days} onChange={setDays} />}
 
@@ -352,11 +381,11 @@ export default function VenueDetailPage() {
             className="inline-flex items-center gap-2 rounded-lg border border-cyan-neon/40 bg-cyan-neon/10 px-4 py-2 text-sm font-medium text-cyan-neon transition hover:bg-cyan-neon/20 disabled:opacity-40"
           >
             {savingHours && <Loader2 className="h-4 w-4 animate-spin" />}
-            Save opening hours
+            Save hours and timezone
           </button>
         </section>
 
-        <section className="rounded-xl border border-white/10 bg-white/[0.03] p-4 backdrop-blur-xl">
+        <section id="vendors" className="scroll-mt-20 rounded-xl border border-white/10 bg-white/[0.03] p-4 backdrop-blur-xl">
           <h2 className="font-heading text-base font-semibold text-white">
             Vendors selling here
           </h2>
