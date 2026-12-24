@@ -9,6 +9,8 @@
  * Expo Go, so every call here is guarded and the mic is simply not offered.
  */
 
+import { listeningLanguage, PLACE_HINTS } from './voiceLanguage';
+
 export type VoiceEvent = 'start' | 'end' | 'result' | 'error' | 'nomatch';
 
 interface Subscription {
@@ -68,13 +70,14 @@ export const VOICE_MAX_MS = 60_000;
 /** A pause this long ends a phrase, not the recording. */
 const PAUSE_MS = 4_000;
 
-export function startListening(lang = 'en-US'): void {
+export function startListening(): void {
   try {
     // continuous: keep listening past a pause (iOS, Android 13+). Older
     // Android stops at the first final result anyway; the screen restarts it
     // and keeps what was heard (shouldResume below).
     speechModule()?.start({
-      lang,
+      lang: listeningLanguage(),
+      contextualStrings: PLACE_HINTS,
       interimResults: true,
       continuous: true,
       androidIntentOptions: {
