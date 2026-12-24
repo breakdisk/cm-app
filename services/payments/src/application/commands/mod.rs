@@ -64,6 +64,9 @@ pub struct IssuePaymentReceiptCommand {
     pub customer_name:  String,
     /// Customer phone for WhatsApp receipt dispatch.
     pub customer_phone: String,
+    /// When the money changed hands, where that was before now (cash at pickup).
+    #[serde(default)]
+    pub paid_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 #[derive(Debug, Deserialize)]

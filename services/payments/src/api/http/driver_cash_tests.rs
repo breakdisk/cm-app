@@ -26,6 +26,7 @@ use crate::application::services::invoice_service::InvoiceSequenceSource;
 use crate::application::services::*;
 use crate::domain::repositories::{ShipmentBillingDto, ShipmentBillingSource};
 use crate::infrastructure::db::*;
+use crate::infrastructure::messaging::pickup_consumer::handle_pickup_captured;
 use crate::infrastructure::messaging::pod_consumer::handle_pod_captured;
 use crate::infrastructure::messaging::test_support::{pool, Broker};
 
@@ -54,6 +55,9 @@ impl ShipmentBillingSource for Intake {
             insurance_cents: 0,
             total_cents: self.1.unwrap_or(1_000),
             fee_cents: self.1,
+            customer_name: "Juan".into(),
+            customer_phone: "+639171234567".into(),
+            customer_email: Some("juan@test.invalid".into()),
         })
     }
 }
@@ -740,4 +744,175 @@ async fn the_tax_column_migration_runs_twice() {
         .execute(&db)
         .await
         .expect("second run");
+}
+
+// ── A box paid in cash at pickup ────────────────────────────────────────────
+
+/// `pickup.captured` for an express (air) box: `cash` taken against `due`.
+fn pickup_event(tenant: Uuid, driver: Uuid, cash: Option<i64>, due: Option<i64>) -> Value {
+    json!({ "data": {
+        "pop_id": Uuid::new_v4(), "shipment_id": Uuid::new_v4(), "task_id": Uuid::new_v4(),
+        "tenant_id": tenant, "driver_id": driver,
+        "geofence_verified": true, "barcode_scanned": true, "service_code": "express",
+        "cash_collected_cents": cash, "due_cents": due, "due_currency": "PHP",
+        "captured_at": "2026-12-21T03:00:00Z", "device_timestamp": "2026-12-20T01:00:00Z",
+        "tenant_code": "PH1",
+    }})
+}
+
+/// The delivery of the same shipment, some days later.
+fn delivery_of(pickup: &Value, customer: Uuid) -> Value {
+    let mut event = pod_event(Uuid::new_v4(), Uuid::new_v4(), 0);
+    event["tenant_id"] = pickup["data"]["tenant_id"].clone();
+    event["data"]["shipment_id"] = pickup["data"]["shipment_id"].clone();
+    event["data"]["booked_by_customer"] = json!(true);
+    event["data"]["customer_id"] = json!(customer);
+    event
+}
+
+impl App {
+    async fn pickup_with(&self, invoices: Arc<InvoiceService>, event: &Value) -> anyhow::Result<()> {
+        let ledger = Arc::new(PgDriverLedgerRepository::new(self.pool.clone()));
+        handle_pickup_captured(ledger, invoices, event.clone()).await
+    }
+
+    async fn pickup(&self, event: &Value) {
+        self.pickup_with(self.invoices.clone(), event).await.expect("pickup.captured");
+    }
+
+    fn invoices_with_broker(&self, broker: &str, fee: Option<i64>) -> Arc<InvoiceService> {
+        Arc::new(InvoiceService::new(
+            Arc::new(PgInvoiceRepository::new(self.pool.clone())),
+            Arc::new(KafkaProducer::new(broker).expect("producer")),
+            Arc::new(Sequence),
+            Arc::new(Intake(self.merchant, fee)),
+        ))
+    }
+
+    /// `(customer, shipment, paid-at day, status)` of each receipt of the tenant.
+    async fn receipts(&self, tenant: Uuid) -> Vec<(Option<Uuid>, Option<Uuid>, Option<NaiveDate>, String)> {
+        sqlx::query_as(
+            "SELECT customer_id, shipment_id, (paid_at AT TIME ZONE 'UTC')::date, status
+               FROM payments.invoices WHERE tenant_id = $1 AND invoice_type = 'payment_receipt'",
+        )
+        .bind(tenant)
+        .fetch_all(&self.pool).await.expect("receipts")
+    }
+
+    /// The receipt made at the pickup: one, for the booker, dated that day.
+    async fn assert_one_pickup_receipt(&self, tenant: Uuid, pickup: &Value) {
+        let shipment = shipment_of(pickup);
+        let day = NaiveDate::from_ymd_opt(2026, 12, 20);
+        assert_eq!(self.receipts(tenant).await, vec![(Some(self.merchant), Some(shipment), day, "paid".to_owned())]);
+        let sent = self.published_on(topics::INVOICE_GENERATED, tenant);
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        let data = &sent[0]["data"];
+        assert_eq!((&data["total_cents"], &data["paid_at"]), (&json!(50_000), &json!("2026-12-20")));
+        assert_eq!(data["customer_id"], json!(self.merchant));
+    }
+}
+
+#[tokio::test]
+async fn cash_for_a_box_at_pickup_debits_the_driver_and_issues_one_receipt() {
+    let Some(db) = pool().await else { return };
+    let app = app_priced(db, Some(50_000));
+    let (tenant, driver) = (Uuid::new_v4(), Uuid::new_v4());
+    let event = pickup_event(tenant, driver, Some(50_000), Some(50_000));
+
+    app.pickup(&event).await;
+    app.assert_one_pickup_receipt(tenant, &event).await;
+    assert_eq!(app.published_on(topics::INVOICE_GENERATED, tenant)[0]["data"]["customer_name"], "Juan");
+
+    // Replayed, alone and at once, then the delivery and its replay.
+    app.pickup(&event).await;
+    tokio::join!(app.pickup(&event), app.pickup(&event));
+    let delivery = delivery_of(&event, Uuid::new_v4());
+    app.pod(&delivery).await;
+    app.pod(&delivery).await;
+    app.assert_one_pickup_receipt(tenant, &event).await;
+    assert_eq!(app.balance(tenant, driver).await, 50_000);
+    assert_eq!(app.entries(tenant, "pickup_debit").await, 1);
+}
+
+#[tokio::test]
+async fn the_same_pickup_twice_at_once_debits_and_receipts_once() {
+    let Some(db) = pool().await else { return };
+    let app = app_priced(db, Some(50_000));
+    let (tenant, driver) = (Uuid::new_v4(), Uuid::new_v4());
+    let event = pickup_event(tenant, driver, Some(50_000), Some(50_000));
+    let (a, b) = tokio::join!(
+        app.pickup_with(app.invoices.clone(), &event),
+        app.pickup_with(app.invoices.clone(), &event),
+    );
+    // One may lose a race and be delivered again; nothing is doubled.
+    assert!(a.is_ok() || b.is_ok(), "{a:?} {b:?}");
+    app.pickup(&event).await;
+    assert_eq!(app.receipts(tenant).await.len(), 1);
+    assert_eq!(app.balance(tenant, driver).await, 50_000);
+    assert_eq!(app.entries(tenant, "pickup_debit").await, 1);
+}
+
+#[tokio::test]
+async fn a_pickup_that_did_not_pay_the_amount_due_gets_no_receipt() {
+    let Some(db) = pool().await else { return };
+    let app = app_priced(db, Some(50_000));
+    for (cash, due, owed) in [
+        (Some(20_000), Some(50_000), 20_000),
+        (Some(20_000), None, 20_000),
+        (Some(20_000), Some(0), 20_000),
+        (None, Some(50_000), 0),
+    ] {
+        let (tenant, driver) = (Uuid::new_v4(), Uuid::new_v4());
+        app.pickup(&pickup_event(tenant, driver, cash, due)).await;
+        assert!(app.receipts(tenant).await.is_empty(), "{cash:?} {due:?}");
+        assert_eq!(app.balance(tenant, driver).await, owed);
+    }
+}
+
+#[tokio::test]
+async fn a_receipt_not_published_at_pickup_is_finished_with_the_pickups_date() {
+    let Some(db) = pool().await else { return };
+    let app = app_priced(db, Some(50_000));
+    let unreachable = app.invoices_with_broker("127.0.0.1:1", Some(50_000));
+    for by_delivery in [false, true] {
+        let (tenant, driver) = (Uuid::new_v4(), Uuid::new_v4());
+        let event = pickup_event(tenant, driver, Some(50_000), Some(50_000));
+        app.pickup_with(unreachable.clone(), &event).await.expect_err("publish fails");
+        assert_eq!(app.balance(tenant, driver).await, 50_000);
+        assert!(app.published_on(topics::INVOICE_GENERATED, tenant).is_empty());
+
+        if by_delivery {
+            app.pod(&delivery_of(&event, Uuid::new_v4())).await;
+        } else {
+            app.pickup(&event).await;
+        }
+        app.assert_one_pickup_receipt(tenant, &event).await;
+        assert_eq!(app.entries(tenant, "pickup_debit").await, 1);
+    }
+}
+
+#[tokio::test]
+async fn a_receipt_that_cannot_be_built_does_not_lose_the_debit() {
+    struct Down;
+    #[async_trait::async_trait]
+    impl ShipmentBillingSource for Down {
+        async fn fetch(&self, _: Uuid) -> anyhow::Result<ShipmentBillingDto> {
+            anyhow::bail!("order-intake unreachable")
+        }
+    }
+    let Some(db) = pool().await else { return };
+    let app = app_priced(db, Some(50_000));
+    let invoices = Arc::new(InvoiceService::new(
+        Arc::new(PgInvoiceRepository::new(app.pool.clone())),
+        Arc::new(KafkaProducer::new(&app.broker.addr).expect("producer")),
+        Arc::new(Sequence),
+        Arc::new(Down),
+    ));
+    let (tenant, driver) = (Uuid::new_v4(), Uuid::new_v4());
+    let event = pickup_event(tenant, driver, Some(50_000), Some(50_000));
+    for _ in 0..2 {
+        app.pickup_with(invoices.clone(), &event).await.expect_err("no billing facts");
+    }
+    assert_eq!(app.balance(tenant, driver).await, 50_000);
+    assert_eq!(app.entries(tenant, "pickup_debit").await, 1);
 }

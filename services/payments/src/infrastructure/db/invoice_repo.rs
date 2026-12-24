@@ -34,8 +34,8 @@ impl PgInvoiceRepository {
                  (id, invoice_number, invoice_type, tenant_id, merchant_id, customer_id,
                   billing_start, billing_end,
                   status, line_items, adjustments, currency,
-                  issued_at, due_at, paid_at, created_at, updated_at, tax_included)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)
+                  issued_at, due_at, paid_at, created_at, updated_at, tax_included, shipment_id)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)
              ON CONFLICT (id) {on_conflict}"
         ))
         .bind(inv.id.inner())
@@ -56,6 +56,7 @@ impl PgInvoiceRepository {
         .bind(inv.created_at)
         .bind(inv.updated_at)
         .bind(inv.tax_included)
+        .bind(inv.shipment_id)
         .execute(&self.pool)
         .await?;
         Ok(res.rows_affected())
@@ -84,6 +85,7 @@ struct InvoiceRow {
     created_at:      chrono::DateTime<chrono::Utc>,
     updated_at:      chrono::DateTime<chrono::Utc>,
     tax_included:    bool,
+    shipment_id:     Option<Uuid>,
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
@@ -159,6 +161,7 @@ impl From<InvoiceRow> for Invoice {
             tenant_id:      TenantId::from_uuid(r.tenant_id),
             merchant_id:    MerchantId::from_uuid(r.merchant_id),
             customer_id:    r.customer_id.map(CustomerId::from_uuid),
+            shipment_id:    r.shipment_id,
             billing_period: BillingPeriod { start: r.billing_start, end: r.billing_end },
             line_items,
             adjustments,
@@ -178,7 +181,7 @@ impl From<InvoiceRow> for Invoice {
 
 const SELECT: &str = "SELECT id, invoice_number, invoice_type, tenant_id, merchant_id,
     customer_id, billing_start, billing_end, status, line_items, adjustments, currency,
-    issued_at, due_at, paid_at, created_at, updated_at, tax_included
+    issued_at, due_at, paid_at, created_at, updated_at, tax_included, shipment_id
     FROM payments.invoices";
 
 #[async_trait]
@@ -391,7 +394,7 @@ impl crate::application::services::overdue_sweep::OverdueStore for PgInvoiceRepo
             "SELECT id, invoice_number, invoice_type, tenant_id, merchant_id,
                     customer_id, billing_start, billing_end, status, line_items,
                     adjustments, currency, issued_at, due_at, paid_at, created_at,
-                    updated_at, tax_included, overdue_days_notified
+                    updated_at, tax_included, shipment_id, overdue_days_notified
                FROM payments.invoices
               WHERE status = 'overdue'
                 AND overdue_days_notified <

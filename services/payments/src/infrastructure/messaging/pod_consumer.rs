@@ -143,6 +143,7 @@ pub(crate) async fn handle_pod_captured(
                     // from canonical PodCaptured (alias of local "recipient_name" field).
                     customer_name:  payload.customer_name.clone(),
                     customer_phone: payload.customer_phone.clone(),
+                    paid_at: None,
                 },
             )
             .await

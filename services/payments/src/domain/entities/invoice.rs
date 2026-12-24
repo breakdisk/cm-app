@@ -196,6 +196,9 @@ pub struct Invoice {
     /// Set on PaymentReceipt invoices — the B2C customer who paid.
     /// NULL on all merchant/B2B invoices.
     pub customer_id:    Option<CustomerId>,
+    /// The one shipment a per-shipment document is for.
+    #[serde(default)]
+    pub shipment_id:    Option<uuid::Uuid>,
     /// Billing window covered by this invoice.
     pub billing_period: BillingPeriod,
     pub line_items:     Vec<InvoiceLineItem>,
@@ -231,6 +234,7 @@ impl Invoice {
             tenant_id,
             merchant_id,
             customer_id,
+            shipment_id:    None,
             billing_period,
             line_items:     Vec::new(),
             adjustments:    Vec::new(),

@@ -4,14 +4,10 @@
 //!
 //! On every `pickup.captured` event:
 //!
-//! 1. **Track A (Balikbayan)** — `service_code == "balikbayan"` AND `cash_collected_cents > 0`:
-//!    Opens (or re-uses) the driver's active ledger for this shift, debits the
-//!    cash the driver reported taking at pickup, and saves. The declared value
-//!    of the goods is never charged; with no cash reported nothing is debited.
-//!
-//! 2. **All other service codes** (standard, express, …):
-//!    No-op — weight-based surcharges are handled by the hub weigh-in consumer
-//!    once the parcel is scanned at the hub.
+//! 1. Cash reported (`cash_collected_cents > 0`, any service code): debits it to
+//!    the driver's ledger. The declared value of the goods is never charged.
+//! 2. That cash equals `due_cents`, the booked price of a box: issues the
+//!    customer's receipt now instead of at delivery.
 //!
 //! # Idempotency
 //!
@@ -32,11 +28,12 @@ use logisticos_events::{
 };
 use logisticos_types::TenantId;
 
-use crate::domain::repositories::DriverLedgerRepository;
+use crate::{application::services::InvoiceService, domain::repositories::DriverLedgerRepository};
 
 pub struct PickupCapturedConsumer {
     inner:          KafkaConsumer,
     ledger_repo:    Arc<dyn DriverLedgerRepository>,
+    invoices:       Arc<InvoiceService>,
 }
 
 impl PickupCapturedConsumer {
@@ -44,21 +41,25 @@ impl PickupCapturedConsumer {
         brokers:      &str,
         group_id:     &str,
         ledger_repo:  Arc<dyn DriverLedgerRepository>,
+        invoices:     Arc<InvoiceService>,
     ) -> anyhow::Result<Self> {
         let inner = KafkaConsumer::new(brokers, group_id, &[PICKUP_CAPTURED])
             .context("Failed to create PickupCapturedConsumer Kafka client")?
             // Safe to run again: the debit is one transaction, version-guarded,
-            // and skipped when an entry for the pop_id exists.
+            // and skipped when an entry for the pop_id exists; the receipt id is
+            // derived and republished until marked announced.
             .with_retry(RetryPolicy::idempotent());
-        Ok(Self { inner, ledger_repo })
+        Ok(Self { inner, ledger_repo, invoices })
     }
 
     pub async fn run(self) {
         let ledger_repo = self.ledger_repo;
+        let invoices = self.invoices;
 
         let result = self.inner.run(move |_topic, json| {
             let repo = Arc::clone(&ledger_repo);
-            async move { handle_pickup_captured(repo, json).await }
+            let invoices = Arc::clone(&invoices);
+            async move { handle_pickup_captured(repo, invoices, json).await }
         }).await;
 
         if let Err(e) = result {
@@ -67,8 +68,9 @@ impl PickupCapturedConsumer {
     }
 }
 
-async fn handle_pickup_captured(
+pub(crate) async fn handle_pickup_captured(
     ledger_repo: Arc<dyn DriverLedgerRepository>,
+    invoices:    Arc<InvoiceService>,
     json:        serde_json::Value,
 ) -> anyhow::Result<()> {
     let payload: PickupCaptured = serde_json::from_value(
@@ -77,26 +79,40 @@ async fn handle_pickup_captured(
     .context("Failed to deserialise PickupCaptured payload")
     .map_err(Permanent)?;
 
-    // ── Only Track A (Balikbayan) triggers a driver ledger debit ──────────────
-    // Standard / express pickups are weight-billed at hub — no pre-debit needed.
-    let is_track_a = payload.service_code.to_lowercase() == "balikbayan";
-    if !is_track_a {
-        tracing::debug!(
-            pop_id       = %payload.pop_id,
-            service_code = %payload.service_code,
-            "pickup.captured — non-Track-A; skipping ledger debit"
-        );
-        return Ok(());
-    }
-    let Some(debit_cents) = payload.cash_collected_cents.filter(|c| *c > 0) else {
-        tracing::info!(
-            pop_id    = %payload.pop_id,
-            driver_id = %payload.driver_id,
-            "pickup.captured — no cash reported; skipping ledger debit"
-        );
+    // The cash the driver reported is what the driver owes, whatever the
+    // service: pod has checked it (an air box is booked as express).
+    let Some(cash) = payload.cash_collected_cents.filter(|c| *c > 0) else {
+        tracing::debug!(pop_id = %payload.pop_id, "pickup.captured — no cash reported");
         return Ok(());
     };
 
+    // Debit first: a receipt that fails is retried and must not cost the debit.
+    debit_driver(ledger_repo, &payload, cash).await?;
+
+    // Cash equal to the price due pays for the box: the receipt is issued now,
+    // under the id delivery would use, so delivery raises no second one.
+    if payload.due_cents == Some(cash) {
+        let paid_at = payload.device_timestamp.as_deref()
+            .into_iter()
+            .chain([payload.captured_at.as_str()])
+            .find_map(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
+            .map_or_else(chrono::Utc::now, |t| t.with_timezone(&chrono::Utc));
+        let tenant_code = Some(payload.tenant_code.clone())
+            .filter(|c| !c.is_empty())
+            .unwrap_or_else(|| "PH1".to_owned());
+        invoices
+            .issue_pickup_receipt(&TenantId::from_uuid(payload.tenant_id), payload.shipment_id, tenant_code, paid_at)
+            .await
+            .map_err(|e| anyhow::anyhow!("Payment receipt at pickup failed: {e:?}"))?;
+    }
+    Ok(())
+}
+
+async fn debit_driver(
+    ledger_repo: Arc<dyn DriverLedgerRepository>,
+    payload:     &PickupCaptured,
+    debit_cents: i64,
+) -> anyhow::Result<()> {
     let tenant_id = TenantId::from_uuid(payload.tenant_id);
 
     tracing::info!(
@@ -105,7 +121,7 @@ async fn handle_pickup_captured(
         driver_id    = %payload.driver_id,
         debit_cents  = debit_cents,
         service_code = %payload.service_code,
-        "Track A pickup — debiting driver ledger"
+        "Cash taken at pickup — debiting driver ledger"
     );
 
     // Find or create the driver's open ledger for this shift.
@@ -125,7 +141,7 @@ async fn handle_pickup_captured(
     if already_debited {
         tracing::info!(
             pop_id = %payload.pop_id,
-            "Track A debit already recorded for this pop_id — idempotent skip"
+            "Pickup debit already recorded for this pop_id — idempotent skip"
         );
         return Ok(());
     }
@@ -141,7 +157,7 @@ async fn handle_pickup_captured(
                 driver_id   = %payload.driver_id,
                 ledger_id   = %ledger.id,
                 balance     = ledger.balance_cents,
-                "Driver ledger debited for Track A pickup"
+                "Driver ledger debited for pickup"
             );
         }
         Err(e) if e.to_string().contains("Optimistic lock conflict") => {
@@ -211,8 +227,11 @@ mod tests {
     /// `(balance, debit amounts)` after handling each event in turn.
     async fn handle(repo: &Arc<PgDriverLedgerRepository>, tenant: Uuid, driver: Uuid,
                     events: &[serde_json::Value]) -> (i64, Vec<i64>) {
+        let pool = crate::infrastructure::messaging::test_support::pool().await.expect("pool");
+        // No event here names an amount due, so no receipt is asked for.
+        let invoices = crate::infrastructure::messaging::test_support::invoice_service(&pool, "127.0.0.1:1");
         for e in events {
-            handle_pickup_captured(repo.clone(), e.clone()).await.expect("handled");
+            handle_pickup_captured(repo.clone(), invoices.clone(), e.clone()).await.expect("handled");
         }
         match repo
             .find_active_for_driver(&TenantId::from_uuid(tenant), driver)
@@ -241,10 +260,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn other_services_are_not_debited() {
+    async fn cash_reported_on_any_service_is_debited() {
         let Some(repo) = repo().await else { return };
-        let (t, d) = (Uuid::new_v4(), Uuid::new_v4());
-        let events = [event(t, d, "standard", Some(250_000))];
-        assert_eq!(handle(&repo, t, d, &events).await, (0, vec![]));
+        // An air box is booked as express.
+        for service in ["express", "standard"] {
+            let (t, d) = (Uuid::new_v4(), Uuid::new_v4());
+            let e = event(t, d, service, Some(250_000));
+            assert_eq!(handle(&repo, t, d, &[e.clone(), e]).await, (250_000, vec![250_000]), "{service}");
+        }
     }
 }

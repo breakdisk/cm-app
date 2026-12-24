@@ -40,6 +40,12 @@ struct BillingResponse {
     total:                i64,
     #[serde(default)]
     fee_cents:            Option<i64>,
+    #[serde(default)]
+    customer_name:        Option<String>,
+    #[serde(default)]
+    customer_phone:       Option<String>,
+    #[serde(default)]
+    customer_email:       Option<String>,
 }
 
 #[async_trait]
@@ -70,6 +76,9 @@ impl ShipmentBillingSource for OrderIntakeClient {
             insurance_cents:      resp.insurance,
             total_cents:          resp.total,
             fee_cents:            resp.fee_cents,
+            customer_name:        resp.customer_name.unwrap_or_default(),
+            customer_phone:       resp.customer_phone.unwrap_or_default(),
+            customer_email:       resp.customer_email,
         })
     }
 }
