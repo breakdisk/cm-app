@@ -95,7 +95,6 @@ pub async fn run() -> anyhow::Result<()> {
     let cod_remittance_service = Arc::new(CodRemittanceService::new(
         Arc::clone(&cod_repo) as _,
         Arc::clone(&cod_batch_repo) as _,
-        Arc::clone(&wallet_repo) as _,
         Arc::clone(&kafka),
         Arc::clone(&merchant_billing_account_repo) as _,
     ));
@@ -205,6 +204,7 @@ pub async fn run() -> anyhow::Result<()> {
         withdrawal_service,
         pdf_renderer,
         driver_ledger_repo:                Arc::clone(&driver_ledger_repo) as _,
+        driver_cash:                       Arc::new(crate::infrastructure::db::PgDriverCashRepository::new(pool.clone())),
         payment_intent_service:            payment_intent_service.clone(),
         subscription_service:              Arc::clone(&subscription_service),
     });

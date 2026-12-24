@@ -291,11 +291,23 @@ impl InvoiceService {
     /// `booked_by_customer == true`.  The customer's card was preauthorised at
     /// booking time; this call records the receipt and marks it Paid in one
     /// atomic domain transition (`Invoice::issue_and_capture`).
+    ///
+    /// One per shipment: the id is derived from it, so a repeated `pod.captured`
+    /// only finishes an unpublished announcement. `None`: nothing left to do.
     pub async fn issue_payment_receipt(
         &self,
         tenant_id: &TenantId,
         cmd:       IssuePaymentReceiptCommand,
-    ) -> AppResult<Invoice> {
+    ) -> AppResult<Option<Invoice>> {
+        let name = format!("receipt:{}:{}", tenant_id.inner(), cmd.shipment_id);
+        let invoice_id = InvoiceId::from_uuid(uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, name.as_bytes()));
+        let existing = self.invoice_repo.find_by_id(&invoice_id).await.map_err(AppError::Internal)?;
+        if existing.is_some()
+            && self.invoice_repo.is_announced(&invoice_id).await.map_err(AppError::Internal)?
+        {
+            return Ok(None);
+        }
+
         // ── Fetch fee breakdown from order-intake ─────────────────────────────
         let billing = self.billing_source
             .fetch(cmd.shipment_id)
@@ -377,10 +389,20 @@ impl InvoiceService {
         invoice.issue_and_capture()
             .map_err(|e| AppError::BusinessRule(e.to_string()))?;
 
-        self.invoice_repo.save(&invoice).await.map_err(AppError::Internal)?;
+        let invoice = match existing {
+            Some(saved) => saved, // saved earlier, never announced
+            None => {
+                invoice.id = invoice_id;
+                if !self.invoice_repo.insert_if_absent(&invoice).await.map_err(AppError::Internal)? {
+                    return Ok(None); // another delivery is raising it now
+                }
+                invoice
+            }
+        };
 
         // ── Publish InvoiceGenerated with recipient_type = "customer" ─────────
-        let event = Event::new(
+        let event = Event::with_id(
+            invoice.id.inner(),
             "payments",
             "invoice.generated",
             tenant_id.inner(),
@@ -408,6 +430,7 @@ impl InvoiceService {
             .publish_event(topics::INVOICE_GENERATED, &event)
             .await
             .map_err(AppError::Internal)?;
+        self.invoice_repo.mark_announced(&invoice.id).await.map_err(AppError::Internal)?;
 
         tracing::info!(
             invoice_id     = %invoice.id,
@@ -418,7 +441,7 @@ impl InvoiceService {
             total_cents    = invoice.total_due().amount,
             "Payment receipt issued and captured"
         );
-        Ok(invoice)
+        Ok(Some(invoice))
     }
 
     pub async fn list(&self, merchant_id: &MerchantId) -> AppResult<Vec<InvoiceSummary>> {

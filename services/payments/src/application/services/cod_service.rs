@@ -19,7 +19,7 @@ use crate::{
     domain::{
         entities::CodCollection,
         events::CodReconciled,
-        repositories::{CodBalanceSummary, CodRepository, ShipmentBillingSource},
+        repositories::{CodBalanceSummary, CodRepository, ShipmentBillingDto, ShipmentBillingSource},
     },
 };
 
@@ -51,55 +51,72 @@ impl CodService {
             return Err(AppError::BusinessRule("COD amount must be positive".into()));
         }
 
-        // Idempotency: one COD record per shipment.
-        if self.cod_repo.find_by_shipment(cmd.shipment_id).await
+        // Idempotency: one COD record per shipment. A record whose event never
+        // reached the broker is announced by the next delivery.
+        if let Some(saved) = self.cod_repo.find_by_shipment(cmd.shipment_id).await
             .map_err(AppError::Internal)?
-            .is_some()
         {
-            tracing::warn!(
-                shipment_id = %cmd.shipment_id,
-                "COD already recorded for shipment — skipping",
-            );
-            return Ok(());
+            if saved.tenant_id != *tenant_id {
+                return Err(AppError::BusinessRule(
+                    "Shipment has a COD record under another tenant".into(),
+                ));
+            }
+            if self.cod_repo.is_announced(saved.id).await.map_err(AppError::Internal)? {
+                tracing::warn!(
+                    shipment_id = %cmd.shipment_id,
+                    "COD already recorded for shipment — skipping",
+                );
+                return Ok(());
+            }
+            let awb = self.shipment(cmd.shipment_id).await?.awb;
+            return self.announce(&saved, awb, &cmd).await;
         }
 
         // Resolve merchant owner of the shipment from order-intake.
-        // ShipmentBillingSource is our existing port; reusing it avoids a
-        // second round-trip or a new per-merchant lookup API.
-        let shipment = self.shipment_source
-            .fetch(cmd.shipment_id)
-            .await
-            .map_err(AppError::Internal)?;
-        let merchant_id = MerchantId::from_uuid(shipment.merchant_id);
-
-        let amount = Money::new(cmd.amount_cents, Currency::PHP);
+        let shipment = self.shipment(cmd.shipment_id).await?;
         let cod = CodCollection::new(
             tenant_id.clone(),
-            merchant_id,
+            MerchantId::from_uuid(shipment.merchant_id),
             cmd.shipment_id,
             cmd.driver_id,
             cmd.pod_id,
-            amount,
+            Money::new(cmd.amount_cents, Currency::PHP),
         );
-        let platform_fee    = cod.platform_fee().amount;
-        let merchant_credit = cod.merchant_credit().amount;
-        let cod_id          = cod.id;
 
-        self.cod_repo.save(&cod).await.map_err(AppError::Internal)?;
+        if !self.cod_repo.record_collected(&cod).await.map_err(AppError::Internal)? {
+            return Ok(()); // another delivery of this event recorded it
+        }
+        self.announce(&cod, shipment.awb, &cmd).await
+    }
 
-        // cod.collected — the driver has the cash, batch/remit happens later.
-        let event = Event::new(
+    /// ShipmentBillingSource is our existing port; reusing it avoids a second
+    /// round-trip or a new per-merchant lookup API.
+    async fn shipment(&self, shipment_id: uuid::Uuid) -> AppResult<ShipmentBillingDto> {
+        self.shipment_source.fetch(shipment_id).await.map_err(AppError::Internal)
+    }
+
+    /// cod.collected — the driver has the cash, batch/remit happens later.
+    /// The money comes from the saved row; `cmd` only supplies the contact.
+    async fn announce(
+        &self,
+        cod: &CodCollection,
+        awb: String,
+        cmd: &ReconcileCodCommand,
+    ) -> AppResult<()> {
+        // The row id, so a repeat is the same event to consumers.
+        let event = Event::with_id(
+            cod.id,
             "payments",
             "cod.collected",
-            tenant_id.inner(),
+            cod.tenant_id.inner(),
             CodReconciled {
-                cod_id,
-                shipment_id:           cmd.shipment_id,
-                tenant_id:             tenant_id.inner(),
-                amount_cents:          cmd.amount_cents,
-                merchant_credit_cents: merchant_credit,
-                platform_fee_cents:    platform_fee,
-                tracking_number:       shipment.awb.clone(),
+                cod_id:                cod.id,
+                shipment_id:           cod.shipment_id,
+                tenant_id:             cod.tenant_id.inner(),
+                amount_cents:          cod.amount.amount,
+                merchant_credit_cents: cod.merchant_credit().amount,
+                platform_fee_cents:    cod.platform_fee().amount,
+                tracking_number:       awb,
                 // Customer contact — forwarded from SubmitPodCommand via PodCaptured.
                 // Enables engagement's "cod_receipt" WhatsApp to reach the customer
                 // without a cross-service lookup at notification time.
@@ -109,12 +126,13 @@ impl CodService {
         );
         self.kafka.publish_event(topics::COD_COLLECTED, &event)
             .await.map_err(AppError::Internal)?;
+        self.cod_repo.mark_announced(cod.id).await.map_err(AppError::Internal)?;
 
         tracing::info!(
-            cod_id      = %cod_id,
-            shipment_id = %cmd.shipment_id,
+            cod_id      = %cod.id,
+            shipment_id = %cod.shipment_id,
             merchant_id = %cod.merchant_id,
-            amount      = cmd.amount_cents,
+            amount      = cod.amount.amount,
             "COD collection recorded (pending remittance)",
         );
         Ok(())

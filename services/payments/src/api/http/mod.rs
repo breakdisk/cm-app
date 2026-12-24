@@ -2,6 +2,9 @@ pub mod invoices;
 #[cfg(test)]
 mod permission_tests;
 pub mod invoice_pdf;
+pub mod driver_cash;
+#[cfg(test)]
+mod driver_cash_tests;
 pub mod driver_ledger;
 pub mod wallet;
 pub mod billing;
@@ -34,6 +37,7 @@ pub struct AppState {
     pub withdrawal_service:             Arc<crate::application::services::WithdrawalService>,
     pub pdf_renderer:                   Option<Arc<crate::application::services::pdf_renderer::PdfRenderer>>,
     pub driver_ledger_repo:             Arc<dyn crate::domain::repositories::DriverLedgerRepository>,
+    pub driver_cash:                    Arc<crate::infrastructure::db::PgDriverCashRepository>,
     /// `None` when Network International is not configured for this
     /// deployment (see `Config::network_international`) — online card
     /// payment is an optional capability layered on top of the rest of this
@@ -83,6 +87,11 @@ fn protected_router(state: Arc<AppState>) -> Router<Arc<AppState>> {
         .route("/cod/reconcile",                         post(wallet::reconcile_cod))
         .route("/cod/balance/:merchant_id",              get(wallet::get_cod_balance))
         .route("/cod/remittances",                       get(cod_batches::list_remittances))
+        // Finance and admins: cash drivers hold, and payouts waiting for them.
+        .route("/driver-cash",                           get(driver_cash::list_balances))
+        .route("/driver-cash/:driver_id/hand-ins",       post(driver_cash::record_hand_in))
+        .route("/cod/batches",                           get(cod_batches::list_batches))
+        .route("/cod/batches/:id/confirm",               post(cod_batches::confirm_own_batch))
         // Driver app: own COD cash position (Cash-to-Remit card + history)
         .route("/cod/driver-ledger/me",                  get(driver_ledger::get_my_ledger))
         .route("/wallet",                                get(wallet::get_wallet))
