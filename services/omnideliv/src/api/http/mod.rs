@@ -31,6 +31,10 @@ pub struct AppState {
     pub baskets: Arc<BasketService>,
     pub mesh:    Arc<MeshRunner>,
     pub checkout: Arc<CheckoutService>,
+    /// The currency every price of this deployment is in. See `Config::payment_currency`.
+    pub currency: String,
+    pub tariff: crate::domain::entities::Tariff,
+    pub max_delivery_km: f64,
     pub orders:    Arc<dyn OrderRepository>,
     pub telemetry: Arc<dyn TelemetryRepository>,
     /// Offers a job to couriers. Used by the ops re-offer action.

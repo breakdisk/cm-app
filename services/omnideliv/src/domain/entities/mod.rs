@@ -3,6 +3,7 @@ pub mod catalog;
 pub mod consolidation;
 pub mod eta;
 pub mod order;
+pub mod tariff;
 pub mod telemetry;
 pub mod venue;
 pub mod vendor;
@@ -22,6 +23,7 @@ pub use order::{Fulfilment,
     AcceptanceState, FundingSource, LegStatus, Order, OrderStatus, PaymentMethod, PaymentStatus,
     PaymentTransitionError, Settlement, VendorLeg,
 };
+pub use tariff::Tariff;
 pub use telemetry::TelemetryEvent;
 pub use venue::{
     new_table_token, orderable_now, NotOrderable, OpeningWindow, Table, TableSession,

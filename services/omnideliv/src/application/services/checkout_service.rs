@@ -10,7 +10,8 @@ use uuid::Uuid;
 
 use crate::application::services::order_payments::OrderPayments;
 use crate::domain::entities::{Fulfilment, 
-    Basket, BasketStatus, ConsolidationPlan, Order, PaymentMethod, PendingStop, TemperatureClass, VendorLeg,
+    Basket, BasketStatus, ConsolidationPlan, Order, PaymentMethod, PendingStop, Tariff,
+    TemperatureClass, VendorLeg,
 };
 use crate::domain::repositories::{BasketRepository, VendorRepository};
 
@@ -185,6 +186,7 @@ pub struct CheckoutService {
     /// `return_url`. `order.id` is appended as a query parameter so the
     /// landing page can look the order back up.
     payment_return_url_base: String,
+    tariff: Tariff,
 }
 
 impl CheckoutService {
@@ -196,7 +198,15 @@ impl CheckoutService {
         currency: String,
         payment_return_url_base: String,
     ) -> Self {
-        Self { baskets, vendors, dispatch, payments, currency, payment_return_url_base }
+        Self {
+            baskets, vendors, dispatch, payments, currency, payment_return_url_base,
+            tariff: Tariff::default(),
+        }
+    }
+
+    pub fn with_tariff(mut self, tariff: Tariff) -> Self {
+        self.tariff = tariff;
+        self
     }
 
     /// Place an order from a reviewed basket.
@@ -345,14 +355,10 @@ impl CheckoutService {
             });
         }
 
-        // Placeholder pricing until a tariff service owns it. Visible and
-        // testable here rather than hidden behind a stub.
-        //
-        // The fee rises less per extra stop than the courier cost does, which is
-        // the consolidation margin working as intended — but note it does rise,
-        // so `flat` means flat per order, not identical across baskets.
-        let flat_fee_cents = 4_900 + (stops.len() as i64 - 1).max(0) * 1_000;
-        let courier_trip_cents = 3_500 + (stops.len() as i64 - 1).max(0) * 700;
+        // `flat` means flat per order, not identical across baskets: both rise
+        // with each extra stop.
+        let flat_fee_cents = self.tariff.customer_fee(stops.len());
+        let courier_trip_cents = self.tariff.courier_trip(stops.len());
 
         let plan = ConsolidationPlan::sequence(tenant_id, basket.id, stops, 0, flat_fee_cents);
 

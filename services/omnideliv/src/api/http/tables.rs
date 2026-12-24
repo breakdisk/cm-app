@@ -47,6 +47,8 @@ pub struct ScanResponse {
     /// rather than discovered at checkout, because a payment choice that fails
     /// only once the basket is full is the worst possible moment to find out.
     pub online_payment: bool,
+    /// What the menu prices are in.
+    pub currency: String,
     /// Who sells at this venue.
     ///
     /// Without this a diner cannot reach a menu at all: `catalog/search`
@@ -270,6 +272,7 @@ async fn scan(
         venue_name: venue.name,
         table_label: table.label,
         online_payment: st.online_payment_enabled,
+        currency: st.currency.clone(),
         vendors: vendors
             .into_iter()
             .map(|(vendor_id, name)| VendorBrief { vendor_id, name })

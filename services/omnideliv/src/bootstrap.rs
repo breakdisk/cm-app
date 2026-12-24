@@ -144,7 +144,7 @@ pub async fn run() -> anyhow::Result<()> {
         payments.clone(),
         cfg.payment_currency.clone(),
         cfg.payment_return_url_base.clone(),
-    ));
+    ).with_tariff(cfg.tariff()));
     let orders: Arc<dyn OrderRepository> = Arc::new(PgOrderRepository::new(pool.clone()));
     let telemetry: Arc<dyn TelemetryRepository> = Arc::new(PgTelemetryRepository::new(pool.clone()));
 
@@ -232,6 +232,9 @@ pub async fn run() -> anyhow::Result<()> {
     let state = Arc::new(AppState {
         catalog,
         baskets,
+        currency: cfg.payment_currency.clone(),
+        tariff: cfg.tariff(),
+        max_delivery_km: cfg.max_delivery_km,
         mesh,
         checkout,
         orders: orders.clone(),
