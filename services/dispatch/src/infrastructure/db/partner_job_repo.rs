@@ -1040,9 +1040,11 @@ impl PgPartnerJobRepository {
         let mut reason = None;
         let to = match (p.status.as_str(), from) {
             ("received", S::Reserved | S::Failed) => Some(S::AtStore),
-            // Back on the shelf with no outcome yet. The task id stays, so a
-            // late report from the rider is still recorded.
+            // Back on the shelf with no outcome yet, so no attempt is counted.
+            // The task id stays, so a late report from the rider is still
+            // recorded, and counts it then.
             ("received", S::OutForDelivery) => {
+                job.attempt_no -= 1;
                 take_from_rider(&mut tx, &job).await?;
                 Some(S::AtStore)
             }
@@ -1131,8 +1133,9 @@ impl PgPartnerJobRepository {
         let route = job.route_id;
         let from = job.status;
         job.task_id = None;
-        // The report can beat the scan-out that would have counted the attempt.
-        if from == S::Assigned {
+        // The report can beat the scan-out that would have counted the attempt,
+        // or follow a scan back that took it off.
+        if from != S::OutForDelivery {
             job.attempt_no += 1;
         }
         match &o.failure {
@@ -1144,8 +1147,8 @@ impl PgPartnerJobRepository {
                 let evidence = evidence_ok(f.reason.as_deref(), f.gps, (job.dest_lat, job.dest_lng));
                 job.status = if job.attempts_exhausted() { S::ReturnPending } else { S::Failed };
                 change(&mut tx, &mut job, from, evidence, f.reason.clone(), f.at).await?;
-                // The store had already scanned it back in.
-                if from == S::AtStore && job.status == S::Failed {
+                // It is on the shelf: scanned back in, or never scanned out.
+                if from != S::OutForDelivery && job.status == S::Failed {
                     job.status = S::AtStore;
                     change(&mut tx, &mut job, S::Failed, false, None, Utc::now()).await?;
                 }

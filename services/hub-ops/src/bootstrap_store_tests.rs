@@ -443,6 +443,28 @@ async fn a_parcel_goes_from_hub_to_rider_and_is_closed_by_delivery() {
 }
 
 #[tokio::test]
+async fn a_store_scans_back_a_parcel_whose_rider_filed_no_report() {
+    let Some(w) = world().await else { return };
+    let rider = Uuid::new_v4();
+    w.received("AWB1").await;
+    w.job_event("AWB1", "assigned", 2, Some(rider)).await;
+    assert_eq!(w.release("AWB1", rider, "o").await.0, StatusCode::OK);
+    w.job_event("AWB1", "out_for_delivery", 3, Some(rider)).await;
+
+    let (st, _) = w.scan(Who::Clerk(Uuid::new_v4()), "receive", "AWB1", "x").await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "another store");
+    let (st, body) = w.scan(Who::Clerk(w.store), "receive", "AWB1", "back").await;
+    assert_eq!((st, body["status"].as_str()), (StatusCode::OK, Some("received")), "{body}");
+    let (st, body) = w.scan(Who::Clerk(w.store), "receive", "AWB1", "back").await;
+    assert_eq!((st, body["status"].as_str()), (StatusCode::OK, Some("received")), "a repeat");
+
+    // Dispatch puts the job back; a late report does not move the parcel.
+    w.job_event("AWB1", "at_store", 4, None).await;
+    w.job_event("AWB1", "failed", 5, Some(rider)).await;
+    assert_eq!(w.status_of("AWB1").await, "received");
+}
+
+#[tokio::test]
 async fn a_failed_parcel_is_scanned_back_in_and_a_last_failure_goes_back_to_the_hub() {
     let Some(w) = world().await else { return };
     w.received("AWB1").await;
@@ -450,7 +472,7 @@ async fn a_failed_parcel_is_scanned_back_in_and_a_last_failure_goes_back_to_the_
     w.job_event("AWB1", "assigned", 2, Some(rider)).await;
     w.release("AWB1", rider, "x1").await;
 
-    let (st, body) = w.scan(Who::Clerk(w.store), "receive", "AWB1", "early").await;
+    let (st, body) = w.scan(Who::Hub, "return", "AWB1", "early").await;
     assert_eq!((st, code(&body)), (StatusCode::CONFLICT, "parcel_with_rider"));
 
     w.job_event("AWB1", "failed", 4, Some(rider)).await;

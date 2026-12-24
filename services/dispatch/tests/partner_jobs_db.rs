@@ -525,6 +525,62 @@ async fn delivery_failed_twice_goes_back_to_the_hub_and_is_not_redispatched() {
 }
 
 #[tokio::test]
+async fn a_parcel_scanned_back_without_a_report_counts_no_attempt_and_a_late_report_still_lands() {
+    let Some(e) = Env::new(10).await else { return };
+    let (shipment, job) = e.shelved(1).await;
+    let (other, late) = e.shelved(2).await;
+    let rider = e.rider(e.store).await;
+    e.batch(rider, &[job, late]).await;
+    let task = e.task_of(late).await;
+    e.scan(job, shipment, "with_rider", Some(rider), 2).await;
+    e.scan(late, other, "with_rider", Some(rider), 2).await;
+
+    e.scan(job, shipment, "received", None, 3).await;
+    e.scan(late, other, "received", None, 3).await;
+    assert_eq!((e.job(job).await.0, e.job(job).await.1), ("at_store".to_string(), 0));
+    assert_eq!(e.announced(job).await.last(), Some(&("at_store".to_string(), false)));
+    assert_eq!(e.count("SELECT COUNT(*) FROM dispatch.driver_assignments WHERE status = 'accepted'").await, 0);
+
+    // The rider's report turns up afterwards: recorded, and counted then.
+    let at_door = serde_json::json!({ "reason": "nobody home", "lat": 14.002, "lng": 121.0 });
+    e.outcome(DELIVERY_FAILED, task, rider, at_door).await;
+    assert_eq!((e.job(late).await.0, e.job(late).await.1), ("at_store".to_string(), 1));
+    let announced = e.announced(late).await;
+    assert_eq!(announced[announced.len() - 2], ("failed".to_string(), true));
+
+    e.batch(rider, &[job]).await;
+    e.scan(job, shipment, "with_rider", Some(rider), 4).await;
+    assert_eq!(e.job(job).await.1, 1, "the first attempt that reached the road again");
+    e.done().await;
+}
+
+#[tokio::test]
+async fn a_failure_reported_before_the_scan_out_leaves_the_parcel_on_the_shelf() {
+    let Some(e) = Env::new(10).await else { return };
+    let (shipment, job) = e.shelved(1).await;
+    let rider = e.rider(e.store).await;
+    e.batch(rider, &[job]).await;
+    let task = e.task_of(job).await;
+
+    e.outcome(DELIVERY_FAILED, task, rider, serde_json::json!({ "reason": "refused" })).await;
+    assert_eq!((e.job(job).await.0, e.job(job).await.1), ("at_store".to_string(), 1));
+    assert_eq!(e.announced(job).await.iter().filter(|a| a.0 == "failed").count(), 1);
+    assert_eq!(e.count("SELECT COUNT(*) FROM dispatch.driver_assignments WHERE status = 'accepted'").await, 0);
+
+    // The scan-out it beat arrives late, then the store scans the parcel back in.
+    e.scan(job, shipment, "with_rider", Some(rider), 2).await;
+    e.scan(job, shipment, "received", None, 3).await;
+    assert_eq!((e.job(job).await.0, e.job(job).await.1), ("at_store".to_string(), 1));
+
+    // It can go out again, and the second failure is the last one.
+    e.batch(rider, &[job]).await;
+    let task = e.task_of(job).await;
+    e.outcome(DELIVERY_FAILED, task, rider, serde_json::json!({ "reason": "refused" })).await;
+    assert_eq!((e.job(job).await.0, e.job(job).await.1), ("return_pending".to_string(), 2));
+    e.done().await;
+}
+
+#[tokio::test]
 async fn delivered_closes_the_route() {
     let Some(e) = Env::new(10).await else { return };
     let (shipment, job) = e.shelved(1).await;
