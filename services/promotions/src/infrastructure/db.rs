@@ -4,6 +4,7 @@ use sqlx::{postgres::PgRow, PgPool, Row};
 use uuid::Uuid;
 
 use crate::domain::offer::{AccountHistory, Discount, Offer};
+use crate::infrastructure::points_db::lock_shipment;
 
 /// One line of what came off a booking, for finance attribution.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -272,6 +273,16 @@ impl PromotionsStore for PgPromotionsStore {
 
     async fn release_booking(&self, shipment_id: Uuid, at: DateTime<Utc>) -> anyhow::Result<bool> {
         let mut tx = self.pool.begin().await?;
+        lock_shipment(&mut tx, shipment_id).await?;
+        sqlx::query(
+            "INSERT INTO promotions.point_releases (shipment_id, released_at)
+             SELECT $1, $2 WHERE NOT EXISTS (SELECT 1 FROM promotions.point_spends WHERE shipment_id = $1)
+             ON CONFLICT (shipment_id) DO NOTHING",
+        )
+        .bind(shipment_id)
+        .bind(at)
+        .execute(&mut *tx)
+        .await?;
         let code = sqlx::query(
             "UPDATE promotions.redemptions SET released_at = $2
              WHERE shipment_id = $1 AND released_at IS NULL",
@@ -293,8 +304,20 @@ impl PromotionsStore for PgPromotionsStore {
         .execute(&mut *tx)
         .await?
         .rows_affected();
+        // Spent loyalty points go back with the rest, once.
+        let points = sqlx::query(
+            "INSERT INTO promotions.point_entries (tenant_id, account_id, points, kind, shipment_id)
+             SELECT tenant_id, account_id, -points, 'returned', shipment_id
+             FROM promotions.point_entries
+             WHERE shipment_id = $1 AND kind = 'spent'
+             ON CONFLICT (shipment_id, kind) DO NOTHING",
+        )
+        .bind(shipment_id)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
         tx.commit().await?;
-        Ok(code + credit > 0)
+        Ok(code + credit + points > 0)
     }
 
     async fn list_offers(&self, tenant_id: Uuid) -> anyhow::Result<Vec<Offer>> {

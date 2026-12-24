@@ -6,7 +6,9 @@
 //!   tenant's offers.
 //! - **Internal** (`/v1/internal/promotions/...`, no JWT): pricing and
 //!   redemption for order-intake. The gateway refuses every `/internal/` path;
-//!   Istio mTLS asserts the caller inside the mesh.
+//!   Istio mTLS asserts the caller inside the mesh. Whatever moves loyalty
+//!   points, release included, refuses a call without the internal secret
+//!   even while `INTERNAL_AUTH_MODE=report`.
 
 use std::sync::Arc;
 
@@ -17,7 +19,7 @@ use axum::{
     Json, Router,
 };
 use chrono::Utc;
-use logisticos_auth::{middleware::AuthClaims, rbac::permissions};
+use logisticos_auth::{internal::InternalGuard, middleware::AuthClaims, rbac::permissions};
 use logisticos_errors::AppError;
 use serde::Deserialize;
 use uuid::Uuid;
@@ -26,11 +28,13 @@ use crate::application::{
     CommitRequest, CreateCorporateRequest, CreateOfferRequest, GrantCreditRequest, PriceRequest, Promotions,
 };
 use crate::domain::tier::NewTier;
+use crate::infrastructure::points_db::{ImportRequest, PgPoints, PriceRequest as PointsPriceRequest, SpendRequest};
 
 pub mod health;
 
 pub struct AppState {
     pub promotions: Arc<Promotions>,
+    pub points: Arc<PgPoints>,
     pub jwt: Arc<logisticos_auth::jwt::JwtService>,
 }
 
@@ -60,16 +64,26 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/v1/promotions/admin/offers", get(admin_list).post(admin_create))
         .route("/v1/promotions/admin/offers/:id/deactivate", post(admin_deactivate))
         .route("/v1/promotions/admin/offers/:id/activate", post(admin_activate))
+        .route("/v1/promotions/points/me", get(my_points))
+        .route("/v1/promotions/admin/points-program", get(admin_points_program).put(admin_set_points_program))
         .layer(auth_layer);
+
+    let strict = logisticos_auth::internal::protect_with(
+        Router::new()
+            .route("/v1/internal/promotions/release", post(internal_release))
+            .route("/v1/internal/promotions/points/price", post(points_price))
+            .route("/v1/internal/promotions/points/spend", post(points_spend))
+            .route("/v1/internal/promotions/points/import", post(points_import)),
+        InternalGuard::new(logisticos_auth::internal::secret(), false),
+    );
 
     let internal = logisticos_auth::internal::protect(Router::new()
         .route("/v1/internal/promotions/price", post(internal_price))
-        .route("/v1/internal/promotions/redeem", post(internal_redeem))
-        .route("/v1/internal/promotions/release", post(internal_release)));
+        .route("/v1/internal/promotions/redeem", post(internal_redeem)));
 
     Router::new()
         .merge(health::routes())
-        .merge(authed.merge(internal).with_state(state))
+        .merge(authed.merge(internal).merge(strict).with_state(state))
 }
 
 // ── Customer ────────────────────────────────────────────────────────────────
@@ -287,4 +301,50 @@ struct ReleaseRequest {
 async fn internal_release(State(s): Shared, Json(req): Json<ReleaseRequest>) -> Result<StatusCode, AppError> {
     s.promotions.release(req.shipment_id, Utc::now()).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+// ── Loyalty points ──────────────────────────────────────────────────────────
+
+/// `GET /v1/promotions/points/me` — balance, tier and recent entries.
+async fn my_points(State(s): Shared, claims: AuthClaims) -> Result<Json<serde_json::Value>, AppError> {
+    let view = s.points.mine(claims.tenant_id, claims.user_id).await?;
+    Ok(Json(serde_json::json!({ "data": view })))
+}
+
+async fn admin_points_program(State(s): Shared, claims: AuthClaims) -> Result<Json<serde_json::Value>, AppError> {
+    claims.require_permission(permissions::CAMPAIGNS_CREATE)?;
+    let enabled = s.points.program_enabled(claims.tenant_id).await?;
+    Ok(Json(serde_json::json!({ "data": { "enabled": enabled } })))
+}
+
+#[derive(Deserialize)]
+struct ProgramBody {
+    enabled: bool,
+}
+
+/// `PUT /v1/promotions/admin/points-program` — the tenant's switch.
+async fn admin_set_points_program(State(s): Shared, claims: AuthClaims, Json(body): Json<ProgramBody>) -> Result<Json<serde_json::Value>, AppError> {
+    claims.require_permission(permissions::CAMPAIGNS_CREATE)?;
+    s.points.set_program(claims.tenant_id, body.enabled).await?;
+    tracing::info!(tenant_id = %claims.tenant_id, user_id = %claims.user_id, enabled = body.enabled, "points programme switched");
+    Ok(Json(serde_json::json!({ "data": { "enabled": body.enabled } })))
+}
+
+async fn points_price(State(s): Shared, Json(req): Json<PointsPriceRequest>) -> Result<Json<serde_json::Value>, AppError> {
+    Ok(Json(serde_json::json!({ "data": s.points.price(&req).await? })))
+}
+
+async fn points_spend(State(s): Shared, Json(req): Json<SpendRequest>) -> Result<Json<serde_json::Value>, AppError> {
+    let taken = s.points.spend(&req).await?;
+    tracing::info!(
+        tenant_id = %req.price.tenant_id, account_id = %req.price.account_id, shipment_id = %req.shipment_id,
+        points = taken.points_spent, "loyalty points spent"
+    );
+    Ok(Json(serde_json::json!({ "data": taken })))
+}
+
+async fn points_import(State(s): Shared, Json(req): Json<ImportRequest>) -> Result<Json<serde_json::Value>, AppError> {
+    let report = s.points.import(&req).await?;
+    tracing::info!(dry_run = report.dry_run, records = report.records, skipped = report.skipped, "loyalty history import");
+    Ok(Json(serde_json::json!({ "data": report })))
 }
