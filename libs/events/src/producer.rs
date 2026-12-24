@@ -57,7 +57,10 @@ impl KafkaProducer {
                 Timeout::After(Duration::from_secs(5)),
             )
             .await
-            .map_err(|(err, _msg)| anyhow::anyhow!("Kafka publish failed: {err}"))?;
+            .map_err(|(err, _msg)| {
+                let text = format!("Kafka publish failed: {err}");
+                anyhow::Error::new(err).context(text)
+            })?;
         Ok(())
     }
 }

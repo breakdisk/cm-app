@@ -1,5 +1,39 @@
+use logisticos_events::envelope::Event;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+
+/// Far above any real event and far below the broker's limit (1 MB by
+/// default), past which a message could never be sent.
+const MAX_PAYLOAD_BYTES: usize = 64 * 1024;
+
+/// An event as it will go on the wire, to be stored with the proof it reports.
+#[derive(Debug, Clone)]
+pub struct OutboxEvent {
+    pub id:        Uuid,
+    pub tenant_id: Uuid,
+    pub topic:     &'static str,
+    pub payload:   String,
+}
+
+impl OutboxEvent {
+    /// The id is derived from the proof, so one proof has one event per topic.
+    pub fn new<T: Serialize>(
+        proof_id:   Uuid,
+        topic:      &'static str,
+        event_type: &str,
+        tenant_id:  Uuid,
+        data:       T,
+    ) -> anyhow::Result<Self> {
+        let id = Uuid::new_v5(&proof_id, topic.as_bytes());
+        let payload = serde_json::to_string(&Event::with_id(id, "pod", event_type, tenant_id, data))?;
+        anyhow::ensure!(
+            payload.len() <= MAX_PAYLOAD_BYTES,
+            "{event_type} event is {} bytes, over the {MAX_PAYLOAD_BYTES} allowed",
+            payload.len()
+        );
+        Ok(Self { id, tenant_id, topic, payload })
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PodCaptured {

@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use logisticos_errors::{AppError, AppResult};
 use logisticos_types::{Coordinates, DriverId, TenantId};
-use logisticos_events::{producer::KafkaProducer, topics, envelope::Event};
+use logisticos_events::topics;
 use uuid::Uuid;
 
 use crate::{
@@ -12,9 +12,9 @@ use crate::{
     },
     domain::{
         entities::{ProofOfDelivery, PodPhoto, OtpCode, ProofOfPickup},
-        events::{PodCaptured, PickupCaptured},
+        events::{OutboxEvent, PodCaptured, PickupCaptured},
         repositories::{
-            PodRepository, OtpRepository, PickupRepository, TelemetryRepository, TelemetryEntry,
+            ProofConflict, PodRepository, OtpRepository, PickupRepository, TelemetryRepository, TelemetryEntry,
             ShipmentBillingContext, ShipmentBillingContextSource,
         },
         value_objects::{
@@ -42,7 +42,6 @@ pub struct PodService {
     /// Keeps pickup evidence partitioned from delivery evidence in R2.
     pop_storage:  Arc<dyn StorageAdapter>,
     sms:          Arc<dyn SmsAdapter>,
-    kafka:        Arc<KafkaProducer>,
     /// Resolves the shipment's billing track + declared value from order-intake
     /// at POP initiation. `None` when `ORDER_INTAKE_URL` is unset, in which case
     /// POP falls back to the client-supplied classification.
@@ -61,11 +60,10 @@ impl PodService {
         pod_storage: Arc<dyn StorageAdapter>,
         pop_storage: Arc<dyn StorageAdapter>,
         sms:         Arc<dyn SmsAdapter>,
-        kafka:       Arc<KafkaProducer>,
         shipment_ctx: Option<Arc<dyn ShipmentBillingContextSource>>,
         pin_policy:  DeliveryPinPolicy,
     ) -> Self {
-        Self { pod_repo, otp_repo, pickup_repo, telemetry, pod_storage, pop_storage, sms, kafka, shipment_ctx, pin_policy }
+        Self { pod_repo, otp_repo, pickup_repo, telemetry, pod_storage, pop_storage, sms, shipment_ctx, pin_policy }
     }
 
     /// Step 1: Driver initiates POD capture at delivery location.
@@ -90,6 +88,8 @@ impl PodService {
         // by the old driver and the ownership check on submit would 403.
         // Instead we error out and let an operator delete the stale draft —
         // surfacing the inconsistency rather than silently overwriting it.
+        check_text("recipient_name", &cmd.recipient_name, MAX_NAME_CHARS)?;
+
         // The booking decides whose shipment this is, never who wrote a row first.
         self.verified_booking(tenant_id.inner(), cmd.shipment_id).await?;
 
@@ -149,14 +149,13 @@ impl PodService {
             cmd.requires_signature,
         );
 
-        self.pod_repo.save(&pod).await.map_err(AppError::Internal)?;
+        self.pod_repo.save(&pod).await.map_err(save_error)?;
         Ok(pod)
     }
 
     /// Step 2a: Attach recipient signature to the POD.
-    pub async fn attach_signature(&self, tenant_id: &TenantId, cmd: AttachSignatureCommand) -> AppResult<()> {
-        let mut pod = self.load_pod(tenant_id.inner(), cmd.pod_id).await?;
-        self.assert_draft(&pod)?;
+    pub async fn attach_signature(&self, driver_id: &DriverId, tenant_id: &TenantId, cmd: AttachSignatureCommand) -> AppResult<()> {
+        let mut pod = self.load_own_draft(driver_id, tenant_id, cmd.pod_id).await?;
 
         // Basic size check — signature data shouldn't exceed 500KB (compressed SVG/PNG)
         if cmd.signature_data.len() > 500 * 1024 {
@@ -164,7 +163,7 @@ impl PodService {
         }
 
         pod.attach_signature(cmd.signature_data);
-        self.pod_repo.save(&pod).await.map_err(AppError::Internal)
+        self.pod_repo.save(&pod).await.map_err(save_error)
     }
 
     /// Step 2b: Generate a pre-signed S3 upload URL for a delivery photo.
@@ -172,6 +171,7 @@ impl PodService {
     pub async fn get_upload_url(
         &self,
         pod_id: Uuid,
+        driver_id: &DriverId,
         tenant_id: &TenantId,
         content_type: &str,
     ) -> AppResult<UploadUrlResponse> {
@@ -181,8 +181,7 @@ impl PodService {
             )));
         }
 
-        let pod = self.load_pod(tenant_id.inner(), pod_id).await?;
-        self.assert_draft(&pod)?;
+        let pod = self.load_own_draft(driver_id, tenant_id, pod_id).await?;
 
         if pod.photos.len() >= MAX_PHOTOS_PER_POD {
             return Err(AppError::BusinessRule(format!(
@@ -236,9 +235,8 @@ impl PodService {
     }
 
     /// Step 2c: Register a completed photo upload (called after driver finishes S3 PUT).
-    pub async fn attach_photo(&self, tenant_id: &TenantId, cmd: AttachPhotoCommand) -> AppResult<()> {
-        let mut pod = self.load_pod(tenant_id.inner(), cmd.pod_id).await?;
-        self.assert_draft(&pod)?;
+    pub async fn attach_photo(&self, driver_id: &DriverId, tenant_id: &TenantId, cmd: AttachPhotoCommand) -> AppResult<()> {
+        let mut pod = self.load_own_draft(driver_id, tenant_id, cmd.pod_id).await?;
 
         if cmd.size_bytes > MAX_PHOTO_SIZE_BYTES {
             return Err(AppError::Validation(format!(
@@ -250,6 +248,11 @@ impl PodService {
             return Err(AppError::Validation("Invalid photo content type".into()));
         }
 
+        // The view signs a link to whatever key is stored here.
+        if !pod.owns_photo_key(&cmd.s3_key) {
+            return Err(AppError::Validation("s3_key is not an upload of this POD".into()));
+        }
+
         pod.attach_photo(PodPhoto {
             id: Uuid::new_v4(),
             s3_key: cmd.s3_key,
@@ -258,7 +261,7 @@ impl PodService {
             uploaded_at: chrono::Utc::now(),
         });
 
-        self.pod_repo.save(&pod).await.map_err(AppError::Internal)
+        self.pod_repo.save(&pod).await.map_err(save_error)
     }
 
     /// Step 3: Submit the completed POD. Validates all required evidence is present,
@@ -269,13 +272,10 @@ impl PodService {
         tenant_id: &TenantId,
         cmd: SubmitPodCommand,
     ) -> AppResult<Uuid> {
-        let mut pod = self.load_pod(tenant_id.inner(), cmd.pod_id).await?;
-        self.assert_draft(&pod)?;
-
-        // Validate driver owns this POD
-        if pod.driver_id != driver_id.inner() {
-            return Err(AppError::Forbidden { resource: "POD".into() });
-        }
+        let mut pod = self.load_own_draft(driver_id, tenant_id, cmd.pod_id).await?;
+        check_text("recipient_name", &pod.recipient_name, MAX_NAME_CHARS)?;
+        check_text("customer_email", cmd.customer_email.as_deref().unwrap_or(""), MAX_EMAIL_CHARS)?;
+        check_text("customer_phone", &cmd.customer_phone, MAX_PHONE_CHARS)?;
 
         // Delivery PIN. Required unless DELIVERY_PIN__REQUIRED=false, and a PIN
         // that is supplied is always checked. Every POD is a delivery, so there
@@ -347,7 +347,38 @@ impl PodService {
         // Finalize — validates evidence completeness
         pod.submit().map_err(|e| AppError::BusinessRule(e.to_string()))?;
         let pod_id = pod.id;
-        self.pod_repo.save(&pod).await.map_err(AppError::Internal)?;
+
+        // POD captured: payments reconciles COD and issues a payment receipt for
+        // customer-booked shipments. Stored with the POD; the relay sends it, so
+        // a Kafka outage neither fails the driver's submit nor loses the event.
+        let event = OutboxEvent::new(pod.id, topics::POD_CAPTURED, "pod.captured", tenant_id.inner(), PodCaptured {
+            pod_id:                 pod.id,
+            shipment_id:            pod.shipment_id,
+            task_id:                pod.task_id,
+            tenant_id:              tenant_id.inner(),
+            driver_id:              driver_id.inner(),
+            recipient_name:         pod.recipient_name.clone(),
+            has_signature:          pod.signature_data.is_some(),
+            photo_count:            pod.photos.len(),
+            otp_verified:           pod.otp_verified,
+            cod_amount_cents:       pod.cod_collected_cents.unwrap_or(0),
+            captured_at:            pod.captured_at.to_rfc3339(),
+            // device_timestamp forwarded for chain-of-custody audit; absent on older clients.
+            device_timestamp:       pod.device_timestamp.map(|t| t.to_rfc3339()),
+            // Soft audit flag written to billing workflow_metadata by payments consumer.
+            out_of_bounds_handover: pod.out_of_bounds_handover,
+            tenant_code:            cmd.tenant_code.clone(),
+            booked_by_customer:     cmd.booked_by_customer,
+            customer_id:            cmd.customer_id,
+            customer_email:         cmd.customer_email.clone(),
+            // customer_phone from driver app task screen — enables payments/engagement
+            // to send WhatsApp receipts without a cross-service customer lookup.
+            customer_phone:         cmd.customer_phone.clone(),
+        })
+        .map_err(AppError::Internal)?;
+        if !self.pod_repo.save_submitted(&pod, &event).await.map_err(save_error)? {
+            return Err(AppError::BusinessRule("POD has already been submitted".into()));
+        }
 
         if pin_waived {
             if let Err(e) = self.telemetry.append(TelemetryEntry {
@@ -376,43 +407,6 @@ impl PodService {
             if let Err(e) = self.otp_repo.save(&otp).await {
                 tracing::error!(error = %e, otp_id = %otp.id, "POD submitted but its delivery PIN was not marked used");
             }
-        }
-
-        // Publish POD captured event — payments service reconciles COD and
-        // issues a payment receipt for customer-booked shipments.
-        // Fire-and-forget: POD is already persisted; a Kafka outage must not
-        // fail the driver's submit. Missed events are recovered by reconciliation.
-        let event = Event::new("pod", "pod.captured", tenant_id.inner(), PodCaptured {
-            pod_id:                 pod.id,
-            shipment_id:            pod.shipment_id,
-            task_id:                pod.task_id,
-            tenant_id:              tenant_id.inner(),
-            driver_id:              driver_id.inner(),
-            recipient_name:         pod.recipient_name.clone(),
-            has_signature:          pod.signature_data.is_some(),
-            photo_count:            pod.photos.len(),
-            otp_verified:           pod.otp_verified,
-            cod_amount_cents:       pod.cod_collected_cents.unwrap_or(0),
-            captured_at:            pod.captured_at.to_rfc3339(),
-            // device_timestamp forwarded for chain-of-custody audit; absent on older clients.
-            device_timestamp:       pod.device_timestamp.map(|t| t.to_rfc3339()),
-            // Soft audit flag written to billing workflow_metadata by payments consumer.
-            out_of_bounds_handover: pod.out_of_bounds_handover,
-            tenant_code:            cmd.tenant_code.clone(),
-            booked_by_customer:     cmd.booked_by_customer,
-            customer_id:            cmd.customer_id,
-            customer_email:         cmd.customer_email.clone(),
-            // customer_phone from driver app task screen — enables payments/engagement
-            // to send WhatsApp receipts without a cross-service customer lookup.
-            customer_phone:         cmd.customer_phone.clone(),
-        });
-        if let Err(e) = self.kafka.publish_event(topics::POD_CAPTURED, &event).await {
-            tracing::error!(
-                error = %e,
-                pod_id = %pod_id,
-                shipment_id = %pod.shipment_id,
-                "POD_CAPTURED event publish failed — POD saved, event will be reconciled"
-            );
         }
 
         // Append telemetry log entry (fire-and-forget — never block the POD submit).
@@ -523,7 +517,7 @@ impl PodService {
             cmd.device_timestamp,
         );
 
-        self.pickup_repo.save(&pop).await.map_err(AppError::Internal)?;
+        self.pickup_repo.save(&pop).await.map_err(save_error)?;
         Ok(pop)
     }
 
@@ -622,6 +616,10 @@ impl PodService {
         if let Some(cents) = cmd.cash_collected_cents {
             check_cash_collected(&pop.service_code, cents)?;
         }
+        check_text("scanned_barcode", &cmd.scanned_barcode, MAX_REFERENCE_CHARS)?;
+        if cmd.photo_s3_key.as_deref().is_some_and(|key| !pop.owns_photo_key(key)) {
+            return Err(AppError::Validation("photo_s3_key is not an upload of this POP".into()));
+        }
         pop.cash_collected_cents = cmd.cash_collected_cents;
 
         pop.record_scan(cmd.scanned_barcode.clone());
@@ -656,7 +654,34 @@ impl PodService {
 
         pop.submit();
         let pop_id = pop.id;
-        self.pickup_repo.save(&pop).await.map_err(AppError::Internal)?;
+
+        // PickupCaptured: driver-ops marks the task IN_PROGRESS; payments opens
+        // the billing chain of custody for Track A/B invoicing.
+        let event = OutboxEvent::new(pop.id, topics::PICKUP_CAPTURED, "pickup.captured", tenant_id.inner(), PickupCaptured {
+            pop_id:               pop.id,
+            shipment_id:          pop.shipment_id,
+            task_id:              pop.task_id,
+            tenant_id:            tenant_id.inner(),
+            driver_id:            driver_id.inner(),
+            geofence_verified:    pop.geofence_verified,
+            out_of_bounds_handover: pop.out_of_bounds_handover,
+            barcode_scanned:      pop.barcode_scanned,
+            // Billing routing — "balikbayan" triggers Track A driver ledger debit.
+            service_code:         pop.service_code.clone(),
+            declared_value_cents: pop.declared_value_cents,
+            cash_collected_cents: pop.cash_collected_cents,
+            actual_weight_g:      pop.actual_weight_g,
+            declared_weight_g:    pop.declared_weight_g,
+            weight_overage_ratio: pop.weight_overage_ratio(),
+            photo_s3_key:         pop.photo_s3_key.clone(),
+            captured_at:          pop.captured_at.to_rfc3339(),
+            device_timestamp:     pop.device_timestamp.map(|t| t.to_rfc3339()),
+            tenant_code,
+        })
+        .map_err(AppError::Internal)?;
+        if !self.pickup_repo.save_submitted(&pop, &event).await.map_err(save_error)? {
+            return Err(AppError::BusinessRule("POP has already been submitted".into()));
+        }
 
         // Append telemetry log (fire-and-forget).
         let device_ts = pop.device_timestamp.unwrap_or(pop.captured_at);
@@ -697,37 +722,6 @@ impl PodService {
             tracing::warn!(error = %e, pop_id = %pop_id, "Failed to append pop_submitted telemetry — non-fatal");
         }
 
-        // Publish PickupCaptured — driver-ops marks task IN_PROGRESS; payments opens
-        // the billing chain of custody for Track A/B invoicing.
-        let event = Event::new("pod", "pickup.captured", tenant_id.inner(), PickupCaptured {
-            pop_id:               pop.id,
-            shipment_id:          pop.shipment_id,
-            task_id:              pop.task_id,
-            tenant_id:            tenant_id.inner(),
-            driver_id:            driver_id.inner(),
-            geofence_verified:    pop.geofence_verified,
-            out_of_bounds_handover: pop.out_of_bounds_handover,
-            barcode_scanned:      pop.barcode_scanned,
-            // Billing routing — "balikbayan" triggers Track A driver ledger debit.
-            service_code:         pop.service_code.clone(),
-            declared_value_cents: pop.declared_value_cents,
-            cash_collected_cents: pop.cash_collected_cents,
-            actual_weight_g:      pop.actual_weight_g,
-            declared_weight_g:    pop.declared_weight_g,
-            weight_overage_ratio: pop.weight_overage_ratio(),
-            photo_s3_key:         pop.photo_s3_key.clone(),
-            captured_at:          pop.captured_at.to_rfc3339(),
-            device_timestamp:     pop.device_timestamp.map(|t| t.to_rfc3339()),
-            tenant_code,
-        });
-        if let Err(e) = self.kafka.publish_event(topics::PICKUP_CAPTURED, &event).await {
-            tracing::error!(
-                error = %e,
-                pop_id = %pop_id,
-                "PICKUP_CAPTURED event publish failed — POP saved, event will be reconciled"
-            );
-        }
-
         tracing::info!(pop_id = %pop_id, shipment_id = %pop.shipment_id, driver_id = %driver_id, "POP submitted");
         Ok(pop_id)
     }
@@ -741,6 +735,7 @@ impl PodService {
     pub async fn get_pop_upload_url(
         &self,
         pop_id: Uuid,
+        driver_id: &DriverId,
         tenant_id: &TenantId,
         content_type: &str,
     ) -> AppResult<UploadUrlResponse> {
@@ -753,6 +748,9 @@ impl PodService {
         let pop = self.pickup_repo.find_by_id(tenant_id.inner(), pop_id).await.map_err(AppError::Internal)?
             .ok_or_else(|| AppError::NotFound { resource: "POP", id: pop_id.to_string() })?;
 
+        if pop.driver_id != driver_id.inner() {
+            return Err(AppError::Forbidden { resource: "POP".into() });
+        }
         if pop.status == crate::domain::entities::PopStatus::Submitted {
             return Err(AppError::BusinessRule("POP has already been submitted — cannot attach photo".into()));
         }
@@ -762,10 +760,8 @@ impl PodService {
             else { "jpg" };
 
         let s3_key = format!(
-            "pop/{}/{}/{}/{}.{}",
-            tenant_id.inner(),
-            pop.shipment_id,
-            pop_id,
+            "{}{}.{}",
+            pop.upload_key_prefix(),
             Uuid::new_v4(),
             ext,
         );
@@ -909,7 +905,7 @@ impl PodService {
     /// URL), so without this check the admin portal would render a presigned
     /// URL that returns 404 to the browser.
     pub async fn pop_to_view(&self, pop: &ProofOfPickup) -> serde_json::Value {
-        let photo_url: Option<String> = if let Some(ref key) = pop.photo_s3_key {
+        let photo_url: Option<String> = if let Some(key) = pop.photo_s3_key.as_ref().filter(|k| pop.owns_photo_key(k)) {
             let storage: &dyn StorageAdapter = match self.pop_storage.object_exists(key).await {
                 Ok(true)  => self.pop_storage.as_ref(),
                 Ok(false) => {
@@ -974,7 +970,7 @@ impl PodService {
     /// delivery-experience service can embed full photo evidence in tracking responses.
     pub async fn pod_evidence_to_view(&self, pod: &ProofOfDelivery) -> serde_json::Value {
         let mut photo_urls: Vec<String> = Vec::new();
-        for photo in &pod.photos {
+        for photo in pod.photos.iter().filter(|p| pod.owns_photo_key(&p.s3_key)) {
             match self.pod_storage.presign_download(&photo.s3_key, 3600).await {
                 Ok(url) => photo_urls.push(url),
                 Err(e)  => tracing::warn!(
@@ -1002,7 +998,7 @@ impl PodService {
     /// Generates a presigned download URL for the first photo (1-hour TTL)
     /// and converts signature base64 to a data URI the browser can render.
     pub async fn pod_to_view(&self, pod: &ProofOfDelivery) -> serde_json::Value {
-        let photo_url: Option<String> = if let Some(photo) = pod.photos.first() {
+        let photo_url: Option<String> = if let Some(photo) = pod.photos.iter().find(|p| pod.owns_photo_key(&p.s3_key)) {
             self.pod_storage.presign_download(&photo.s3_key, 3600).await
                 .map_err(|e| tracing::warn!(error = %e, s3_key = %photo.s3_key, "Failed to presign POD photo"))
                 .ok()
@@ -1087,6 +1083,16 @@ impl PodService {
             .ok_or_else(|| AppError::NotFound { resource: "POD", id: pod_id.to_string() })
     }
 
+    /// A draft that may still be changed, by the one driver it belongs to.
+    async fn load_own_draft(&self, driver_id: &DriverId, tenant_id: &TenantId, pod_id: Uuid) -> AppResult<ProofOfDelivery> {
+        let pod = self.load_pod(tenant_id.inner(), pod_id).await?;
+        if pod.driver_id != driver_id.inner() {
+            return Err(AppError::Forbidden { resource: "POD".into() });
+        }
+        self.assert_draft(&pod)?;
+        Ok(pod)
+    }
+
     fn assert_draft(&self, pod: &ProofOfDelivery) -> AppResult<()> {
         use crate::domain::entities::PodStatus;
         if pod.status != PodStatus::Draft {
@@ -1143,6 +1149,27 @@ pub fn survey_key(tenant_id: Uuid, shipment_id: Uuid, content_type: &str) -> Str
 
 pub fn is_survey_key(key: &str) -> bool {
     key.starts_with("survey/") && !key.contains("..") && key.len() <= 200
+}
+
+/// Longest text taken from the app into a proof or its event: an event too big
+/// for the broker could never be sent.
+const MAX_NAME_CHARS: usize = 200;
+const MAX_EMAIL_CHARS: usize = 320;
+const MAX_PHONE_CHARS: usize = 64;
+const MAX_REFERENCE_CHARS: usize = 512;
+
+fn check_text(field: &str, value: &str, max: usize) -> AppResult<()> {
+    if value.chars().count() > max {
+        return Err(AppError::Validation(format!("{field} is longer than {max} characters")));
+    }
+    Ok(())
+}
+
+fn save_error(e: anyhow::Error) -> AppError {
+    match e.downcast_ref::<ProofConflict>() {
+        Some(conflict) => AppError::Conflict(conflict.to_string()),
+        None => AppError::Internal(e),
+    }
 }
 
 /// PHP 100,000: far above any balikbayan fee, low enough to catch a typing slip.
