@@ -252,9 +252,12 @@ impl PgRuleRepository {
         Ok(())
     }
 
+    /// One company's runs of a rule. A platform rule runs for every company,
+    /// and each run is recorded under the company whose event fired it.
     pub async fn list_executions(
         &self,
         rule_id: Uuid,
+        tenant_id: Uuid,
         limit: i64,
         cursor_fired_at: Option<DateTime<Utc>>,
     ) -> anyhow::Result<Vec<RuleExecutionRow>> {
@@ -264,12 +267,12 @@ impl PgRuleRepository {
                 SELECT id, rule_id, tenant_id, kafka_topic, shipment_id,
                        conditions_passed, actions_executed, outcome, error_message, fired_at
                 FROM business_logic.rule_executions
-                WHERE rule_id = $1 AND fired_at < $2
+                WHERE rule_id = $1 AND tenant_id = $2 AND fired_at < $3
                 ORDER BY fired_at DESC
-                LIMIT $3
+                LIMIT $4
                 "#
             )
-            .bind(rule_id).bind(cursor).bind(limit)
+            .bind(rule_id).bind(tenant_id).bind(cursor).bind(limit)
             .fetch_all(&self.pool)
             .await?
         } else {
@@ -278,12 +281,12 @@ impl PgRuleRepository {
                 SELECT id, rule_id, tenant_id, kafka_topic, shipment_id,
                        conditions_passed, actions_executed, outcome, error_message, fired_at
                 FROM business_logic.rule_executions
-                WHERE rule_id = $1
+                WHERE rule_id = $1 AND tenant_id = $2
                 ORDER BY fired_at DESC
-                LIMIT $2
+                LIMIT $3
                 "#
             )
-            .bind(rule_id).bind(limit)
+            .bind(rule_id).bind(tenant_id).bind(limit)
             .fetch_all(&self.pool)
             .await?
         };

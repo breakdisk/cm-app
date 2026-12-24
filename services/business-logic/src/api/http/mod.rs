@@ -364,7 +364,7 @@ async fn list_executions(
 
     let limit = q.limit.unwrap_or(50).clamp(1, 200);
     let rows = state.pg_repo
-        .list_executions(id, limit, q.cursor)
+        .list_executions(id, claims.tenant_id, limit, q.cursor)
         .await
         .map_err(AppError::internal)?;
 
@@ -565,8 +565,15 @@ async fn mcp_handler(
                             .parse::<Uuid>()
                             .map_err(|_| "invalid rule_id UUID".to_owned())?;
                         let limit = args["limit"].as_i64().unwrap_or(20).clamp(1, 100);
+                        // The same rules are visible here as over HTTP.
+                        state.pg_repo
+                            .find_by_id(rule_id)
+                            .await
+                            .map_err(|e| format!("DB error: {e}"))?
+                            .filter(|r| r.tenant_id == claims.tenant_id || r.tenant_id == Uuid::nil())
+                            .ok_or_else(|| format!("rule {rule_id} not found"))?;
                         let rows = state.pg_repo
-                            .list_executions(rule_id, limit, None)
+                            .list_executions(rule_id, claims.tenant_id, limit, None)
                             .await
                             .map_err(|e| format!("DB error: {e}"))?;
                         serde_json::to_value(&rows).map_err(|e| e.to_string())
