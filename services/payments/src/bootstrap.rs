@@ -508,11 +508,13 @@ pub async fn run() -> anyhow::Result<()> {
     let brokers_for_pickup = cfg.kafka.brokers.clone();
     let group_for_pickup = cfg.kafka.group_id.clone();
     let driver_ledger_repo_for_pickup = Arc::clone(&driver_ledger_repo) as Arc<dyn crate::domain::repositories::DriverLedgerRepository>;
+    let invoice_service_for_pickup = Arc::clone(&invoice_service);
     tokio::spawn(async move {
         match PickupCapturedConsumer::new(
             &brokers_for_pickup,
             &group_for_pickup,
             driver_ledger_repo_for_pickup,
+            invoice_service_for_pickup,
         ) {
             Ok(consumer) => consumer.run().await,
             Err(e) => tracing::error!("PickupCapturedConsumer could not start: {e}"),

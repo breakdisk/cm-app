@@ -1,4 +1,9 @@
-use axum::{extract::{Path, Query, State}, Json};
+use axum::{
+    extract::{Path, Query, State},
+    http::StatusCode,
+    response::{IntoResponse, Response},
+    Json,
+};
 use std::sync::Arc;
 use uuid::Uuid;
 use logisticos_auth::middleware::AuthClaims;
@@ -8,7 +13,7 @@ use logisticos_types::{DriverId, TenantId};
 use logisticos_types::awb::TenantCode;
 use crate::{
     api::http::AppState,
-    application::commands::*,
+    application::{commands::*, services::pod_service::BOX_NOT_PAID},
     domain::value_objects::{delivery_pin::IssuedPin, evidence_access::EvidenceAccess},
 };
 
@@ -364,6 +369,25 @@ pub async fn initiate_pickup(
     })))
 }
 
+#[derive(Debug, serde::Deserialize)]
+pub struct PickupPaymentQuery {
+    pub shipment_id: Uuid,
+}
+
+/// GET /v1/pod/pickup-payment?shipment_id= — what the driver collects at pickup.
+/// Open to whoever may open the pickup (`POST /v1/pops`): the booking must be
+/// the caller's tenant's.
+pub async fn pickup_payment(
+    AuthClaims(claims): AuthClaims,
+    Query(q): Query<PickupPaymentQuery>,
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let payment = state.pod_service
+        .pickup_payment(&TenantId::from_uuid(claims.tenant_id), q.shipment_id)
+        .await?;
+    Ok(Json(serde_json::json!({ "data": payment })))
+}
+
 /// PUT /v1/pops/:id/submit — driver finalises a Proof of Pickup.
 ///
 /// Validates the barcode scan, records actual weight (Track B), registers
@@ -373,7 +397,7 @@ pub async fn submit_pickup(
     Path(pop_id): Path<Uuid>,
     State(state): State<Arc<AppState>>,
     Json(cmd): Json<SubmitPickupCommand>,
-) -> Result<Json<serde_json::Value>, AppError> {
+) -> Result<Response, AppError> {
     let driver_id   = DriverId::from_uuid(claims.user_id);
     let tenant_id   = TenantId::from_uuid(claims.tenant_id);
     // Same derivation as `submit` — the driver app has no 3-char code to send, so
@@ -384,13 +408,21 @@ pub async fn submit_pickup(
         .unwrap_or_default();
     let cmd = SubmitPickupCommand { pop_id, tenant_code: tenant_code.clone(), ..cmd };
 
-    let pop_id = state.pod_service
-        .submit_pickup(&driver_id, &tenant_id, cmd, tenant_code)
-        .await?;
-
-    Ok(Json(serde_json::json!({
-        "data": { "pop_id": pop_id, "status": "submitted" }
-    })))
+    match state.pod_service.submit_pickup(&driver_id, &tenant_id, cmd, tenant_code).await {
+        Ok(pop_id) => Ok(Json(serde_json::json!({
+            "data": { "pop_id": pop_id, "status": "submitted" }
+        }))
+        .into_response()),
+        // No AppError variant carries this code, and the app tells it apart.
+        Err(AppError::BusinessRule(m)) if m.starts_with(BOX_NOT_PAID) => Ok((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(serde_json::json!({
+                "error": { "code": "BOX_NOT_PAID", "message": &m[BOX_NOT_PAID.len()..] }
+            })),
+        )
+            .into_response()),
+        Err(e) => Err(e),
+    }
 }
 
 /// POST /v1/pops/:id/upload-url — driver requests a presigned R2 PUT URL for

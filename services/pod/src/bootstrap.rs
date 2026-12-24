@@ -199,7 +199,9 @@ pub async fn run() -> anyhow::Result<()> {
         Arc::clone(&sms)          as _,
         shipment_ctx,
         cfg.delivery_pin.clone(),
-    ));
+    )
+    .requiring_box_payment(cfg.require_box_payment));
+    tracing::info!(required = cfg.require_box_payment, "Box payment at pickup");
 
     // Sends the events queued with submitted proofs.
     {

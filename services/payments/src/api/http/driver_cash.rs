@@ -36,7 +36,9 @@ pub async fn list_balances(
         .balances(&TenantId::from_uuid(claims.tenant_id))
         .await
         .map_err(AppError::Internal)?;
-    Ok(Json(json!({ "data": balances })))
+    // The tenant's, from the token; a token from before the claim is pesos.
+    let currency = claims.currency.as_deref().unwrap_or("PHP");
+    Ok(Json(json!({ "data": balances, "currency": currency })))
 }
 
 pub async fn record_hand_in(

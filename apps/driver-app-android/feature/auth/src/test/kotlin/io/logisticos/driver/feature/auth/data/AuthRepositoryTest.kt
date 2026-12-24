@@ -45,6 +45,11 @@ class AuthRepositoryTest {
         val result = repo.verifyOtp(phone = "+639123456789", otp = "123456", tenantSlug = "demo")
         assertTrue(result.isSuccess)
         verify { sessionManager.saveTokens("new.jwt", "new.refresh") }
+        // The sync worker must never see the new token beside no, or the old, driver.
+        verifyOrder {
+            sessionManager.saveDriverId(any())
+            sessionManager.saveTokens(any(), any())
+        }
         verify { sessionManager.saveTenantId("t-1") }
     }
 

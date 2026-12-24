@@ -8,9 +8,9 @@ use std::sync::Arc;
 use logisticos_auth::middleware::AuthClaims;
 use logisticos_auth::require_permission;
 use logisticos_errors::AppError;
-use logisticos_types::InvoiceId;
+use crate::domain::entities::Invoice;
 use tera::Context;
-use crate::api::http::AppState;
+use crate::api::http::{invoices::{authorised_invoice, BillingReadScope}, AppState};
 
 /// GET /v1/invoices/:id/pdf
 pub async fn download_invoice_pdf(
@@ -20,11 +20,36 @@ pub async fn download_invoice_pdf(
 ) -> Result<impl IntoResponse, AppError> {
     require_permission!(claims, logisticos_auth::rbac::permissions::BILLING_VIEW);
 
-    let invoice_id = InvoiceId::from_uuid(id);
-    let invoice = state.invoice_service.get(&invoice_id).await?;
+    let invoice = authorised_invoice(&state, &claims, BillingReadScope::Tenant, id).await?;
 
+    let ctx = invoice_context(&invoice, &claims.tenant_id.to_string());
+
+    let renderer = state.pdf_renderer.as_ref()
+        .ok_or_else(|| AppError::ServiceUnavailable("PDF renderer not initialised — Chrome unavailable".into()))?;
+
+    let pdf_bytes = renderer.render_invoice(&ctx).await
+        .map_err(AppError::Internal)?;
+
+    let safe_name: String = invoice.invoice_number
+        .to_string()
+        .chars()
+        .filter(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        .collect();
+    let filename = format!("{safe_name}.pdf");
+    let response = Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/pdf")
+        .header(header::CONTENT_DISPOSITION, format!("attachment; filename=\"{filename}\""))
+        .body(Body::from(pdf_bytes))
+        .map_err(|e| AppError::Internal(anyhow::anyhow!("{e}")))?;
+
+    Ok(response)
+}
+
+/// What `templates/invoice.html` is rendered from.
+pub(crate) fn invoice_context(invoice: &Invoice, tenant_name: &str) -> Context {
     let mut ctx = Context::new();
-    ctx.insert("tenant_name",        &claims.tenant_id.to_string());
+    ctx.insert("tenant_name",        tenant_name);
     ctx.insert("invoice_number",     &invoice.invoice_number.to_string());
     ctx.insert("merchant_id",        &invoice.merchant_id.inner().to_string());
     let status_str = match invoice.status {
@@ -64,25 +89,6 @@ pub async fn download_invoice_pdf(
     ctx.insert("subtotal_php", &format!("{:.2}", invoice.subtotal().amount as f64 / 100.0));
     ctx.insert("vat_php",      &format!("{:.2}", invoice.vat_amount().amount as f64 / 100.0));
     ctx.insert("total_php",    &format!("{:.2}", invoice.total_due().amount as f64 / 100.0));
-
-    let renderer = state.pdf_renderer.as_ref()
-        .ok_or_else(|| AppError::ServiceUnavailable("PDF renderer not initialised — Chrome unavailable".into()))?;
-
-    let pdf_bytes = renderer.render_invoice(&ctx).await
-        .map_err(AppError::Internal)?;
-
-    let safe_name: String = invoice.invoice_number
-        .to_string()
-        .chars()
-        .filter(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.'))
-        .collect();
-    let filename = format!("{safe_name}.pdf");
-    let response = Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, "application/pdf")
-        .header(header::CONTENT_DISPOSITION, format!("attachment; filename=\"{filename}\""))
-        .body(Body::from(pdf_bytes))
-        .map_err(|e| AppError::Internal(anyhow::anyhow!("{e}")))?;
-
-    Ok(response)
+    ctx.insert("tax_included", &invoice.tax_included);
+    ctx
 }

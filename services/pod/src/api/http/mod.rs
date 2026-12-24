@@ -52,6 +52,7 @@ fn protected_router(state: Arc<AppState>) -> Router<Arc<AppState>> {
         .route("/pod/pops/:id/upload-url",       post(pod::get_pop_upload_url))
         .route("/pod/pops/:id/submit",           put(pod::submit_pickup))
         .route("/pod/pops/:id",                  get(pod::get_pop))
+        .route("/pod/pickup-payment",            get(pod::pickup_payment))
         // Whole-home survey photos (condition evidence, access constraints)
         .route("/pod/survey-photos/upload-url",  post(pod::survey_photo_upload_url))
         // OTP management

@@ -3,6 +3,8 @@ package io.logisticos.driver.feature.profile.presentation
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import dagger.hilt.android.lifecycle.HiltViewModel
+import io.logisticos.driver.core.database.dao.SyncQueueDao
+import io.logisticos.driver.core.database.dao.hasUnsentCash
 import io.logisticos.driver.core.network.auth.ServerSignOut
 import io.logisticos.driver.core.network.auth.SessionManager
 import io.logisticos.driver.core.network.service.DailyEarningItem
@@ -44,6 +46,8 @@ data class ProfileUiState(
     val isHomeLead: Boolean = false,
     /** Home moves this lead has reserved and not yet run. */
     val reservedHomeMoves: Int = 0,
+    /** Sign-out was asked for while confirmed cash is still unsent. */
+    val warnUnsentCash: Boolean = false,
 )
 
 @HiltViewModel
@@ -55,6 +59,7 @@ class ProfileViewModel @Inject constructor(
     private val okHttpClient: OkHttpClient,
     private val homeMoveApi: HomeMoveApiService,
     private val serverSignOut: ServerSignOut,
+    private val syncQueueDao: SyncQueueDao,
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(
@@ -142,6 +147,18 @@ class ProfileViewModel @Inject constructor(
                     ) }
                 }
         }
+    }
+
+    /** Runs [proceed], unless confirmed cash is unsent: then warns first. */
+    fun requestLogout(proceed: () -> Unit) {
+        viewModelScope.launch {
+            val unsent = runCatching { syncQueueDao.hasUnsentCash() }.getOrDefault(false)
+            if (unsent) _uiState.update { it.copy(warnUnsentCash = true) } else proceed()
+        }
+    }
+
+    fun dismissUnsentCashWarning() {
+        _uiState.update { it.copy(warnUnsentCash = false) }
     }
 
     /**

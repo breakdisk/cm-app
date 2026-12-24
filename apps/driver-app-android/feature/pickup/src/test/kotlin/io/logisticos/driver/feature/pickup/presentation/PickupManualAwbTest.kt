@@ -43,6 +43,7 @@ class PickupManualAwbTest {
         Dispatchers.setMain(UnconfinedTestDispatcher())
         every { repo.observeTask("t1") } returns flowOf(task)
         coEvery { repo.transitionToInProgress("t1") } just runs
+        coEvery { repo.refreshPickupPayment("t1") } returns true
         vm = PickupViewModel(repo, location, home)
         vm.load("t1")
     }

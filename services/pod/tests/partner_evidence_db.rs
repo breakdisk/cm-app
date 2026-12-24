@@ -97,6 +97,7 @@ impl ShipmentBillingContextSource for Booked {
             declared_value_cents: None,
             customer_phone: None,
             merchant_id: self.booker,
+            due: None,
         })
     }
 }
