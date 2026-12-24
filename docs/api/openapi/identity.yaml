@@ -120,6 +120,9 @@ paths:
         No refresh token of that sign-in works afterwards. Other sign-ins of the
         same user are not affected. Access tokens already issued stay valid
         until they expire (1 hour).
+
+        A `push_token` sent with a valid refresh token stops being notified, if
+        it is still registered to the token's user. No access token is needed.
       security: []
       requestBody:
         required: true
@@ -130,6 +133,13 @@ paths:
               properties:
                 refresh_token:
                   type: string
+                push_token:
+                  type: string
+                  nullable: true
+                  maxLength: 2704
+                  description: >
+                    The signing-out device's push token. Surrounding space is
+                    trimmed; an empty or over-long value is ignored.
               required: [refresh_token]
       responses:
         "204":
@@ -137,7 +147,9 @@ paths:
             Signed out. Also returned for a token that is invalid, expired or
             already signed out.
         "503":
-          description: The sign-out could not be recorded; try again
+          description: >
+            The sign-out or the push token removal could not be recorded; try
+            again
           content:
             application/json:
               schema:

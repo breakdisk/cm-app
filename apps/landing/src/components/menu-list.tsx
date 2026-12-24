@@ -18,6 +18,8 @@
  */
 import { Plus } from "lucide-react";
 
+import type { ModifierGroup } from "@/lib/modifiers";
+
 /** The subset both callers actually have. */
 export interface MenuItem {
   item_id: string;
@@ -33,6 +35,8 @@ export interface MenuItem {
    * finished URL keeps this component from needing to know either.
    */
   photo_url?: string | null;
+  /** Choices offered against the dish; empty for most. */
+  modifiers?: ModifierGroup[];
 }
 
 /**
@@ -115,7 +119,7 @@ export function MenuList({
                     onClick={() => onAdd(item)}
                     disabled={busyItemId === item.item_id}
                     aria-label={`Add ${item.name}`}
-                    className="shrink-0 rounded-lg border border-cyan-400/40 bg-cyan-400/10 p-2 text-cyan-300 transition active:scale-95 disabled:opacity-40"
+                    className="flex h-11 w-11 shrink-0 items-center justify-center rounded-lg border border-cyan-400/40 bg-cyan-400/10 text-cyan-300 transition active:scale-95 disabled:opacity-40"
                   >
                     <Plus className="h-4 w-4" />
                   </button>

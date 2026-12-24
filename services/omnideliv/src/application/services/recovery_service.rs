@@ -11,8 +11,10 @@ use chrono::{DateTime, Duration, Utc};
 
 use crate::application::services::order_payments::OrderPayments;
 use crate::application::services::order_refunds::{request_refund, settle_payment, RefundPolicy};
-use crate::application::services::{offer_withdrawal, CourierDispatch};
-use crate::infrastructure::messaging::{NoopOrderEvents, OrderEvents};
+use crate::application::services::{authorization_followup, offer_withdrawal, CourierDispatch};
+use crate::infrastructure::messaging::{
+    NoopOrderEvents, NoopVendorLegEvents, OrderEvents, VendorLegEvents,
+};
 use crate::domain::entities::{
     telemetry::event_type, Order, OrderStatus, PaymentMethod, PaymentStatus, TelemetryEvent,
 };
@@ -75,6 +77,8 @@ pub struct RecoveryService {
     /// Tells the customer an order was cancelled. Defaults to a no-op so a
     /// caller that has no broker (and every test) need not supply one.
     events:    Arc<dyn OrderEvents>,
+    /// Tells stores of a paid order the payment consumer did not finish.
+    vendor_events: Arc<dyn VendorLegEvents>,
     refund_policy: RefundPolicy,
 }
 
@@ -112,6 +116,10 @@ pub async fn offer_to_couriers(
     lng:       f64,
     radius_km: f64,
 ) -> anyhow::Result<Vec<uuid::Uuid>> {
+    // Every store refused, or everything is already collected: no job to offer.
+    if order.outstanding_pickups().is_empty() {
+        return Ok(Vec::new());
+    }
     dispatch
         .offer(order.tenant_id, order.id, lat, lng, radius_km,
                order.courier_trip_cents, order.tip_cents,
@@ -125,8 +133,8 @@ pub async fn offer_to_couriers(
                // offer on the platform.
                Some(serde_json::json!({
                    "v": 1,
-                   "stops": order.legs.len() + 1,
-                   "pickups": order.legs.len(),
+                   "stops": order.outstanding_pickups().len() + 1,
+                   "pickups": order.outstanding_pickups().len(),
                    "vendors": [],
                    "verticals": [],
                    "temperature": [],
@@ -135,6 +143,22 @@ pub async fn offer_to_couriers(
                // Only what is left: legs already collected are not asked for again.
                order.outstanding_pickups())
         .await
+}
+
+/// An order can end while its offer is being made; those offers are taken back.
+async fn withdraw_if_ended(
+    orders:    &dyn OrderRepository,
+    dispatch:  &dyn CourierDispatch,
+    tenant_id: uuid::Uuid,
+    order_id:  uuid::Uuid,
+) {
+    match orders.find_by_id(tenant_id, order_id).await {
+        Ok(Some(o)) if o.is_closed() => {
+            offer_withdrawal::withdraw_or_queue(orders, dispatch, tenant_id, order_id).await;
+        }
+        Ok(_) => {}
+        Err(err) => tracing::error!(err = %err, %order_id, "could not re-check a re-offered order"),
+    }
 }
 
 /// Why an ops re-offer was refused.
@@ -182,7 +206,7 @@ pub async fn reoffer_order(
     // An unpaid online order has had no courier offered on purpose.
     let payable = order.payment_method != PaymentMethod::Online
         || order.payment_status == PaymentStatus::Authorized;
-    if !awaiting || !payable {
+    if !awaiting || !payable || order.outstanding_pickups().is_empty() {
         return Err(ReofferError::NotAwaitingCourier);
     }
 
@@ -192,6 +216,9 @@ pub async fn reoffer_order(
 
     let ids = offer_to_couriers(dispatch, &order, lat, lng, radius_km).await
         .map_err(ReofferError::Upstream)?;
+    if !ids.is_empty() {
+        withdraw_if_ended(orders, dispatch, tenant_id, order_id).await;
+    }
 
     let e = TelemetryEvent::new(
         tenant_id, order_id, event_type::COURIER_REOFFERED, None, actor_id,
@@ -220,6 +247,7 @@ impl RecoveryService {
         Self {
             orders, telemetry, dispatch, payments, online_no_courier_timeout_mins,
             events: Arc::new(NoopOrderEvents),
+            vendor_events: Arc::new(NoopVendorLegEvents),
             refund_policy: RefundPolicy::default(),
         }
     }
@@ -228,6 +256,12 @@ impl RecoveryService {
     #[must_use]
     pub fn with_events(mut self, events: Arc<dyn OrderEvents>) -> Self {
         self.events = events;
+        self
+    }
+
+    #[must_use]
+    pub fn with_vendor_events(mut self, events: Arc<dyn VendorLegEvents>) -> Self {
+        self.vendor_events = events;
         self
     }
 
@@ -303,6 +337,8 @@ impl RecoveryService {
         }
 
         let now = Utc::now();
+        // Before the list below is read, so it sees what this records.
+        self.complete_authorizations(now).await;
         let stuck = self.orders.find_awaiting_courier().await?;
         let mut escalated = 0;
 
@@ -319,6 +355,21 @@ impl RecoveryService {
                 Recovery::None | Recovery::Wait => {}
 
                 Recovery::Retry => {
+                    // The list carries no legs, and the offer needs them: what is
+                    // still to collect, and the cash due after a refusal.
+                    let order = match self.orders.find_by_id(order.tenant_id, order.id).await {
+                        Ok(Some(o)) => o,
+                        Ok(None) => continue,
+                        Err(err) => {
+                            tracing::error!(err = %err, order_id = %order.id,
+                                "could not load a stuck order");
+                            continue;
+                        }
+                    };
+                    // It may have moved since the list was read.
+                    if decide(order.status, order.placed_at, now) != Recovery::Retry {
+                        continue;
+                    }
                     // Orders placed before migration 0013 have no destination.
                     // Re-offering to a guessed point would send a courier to the
                     // wrong address, which is worse than waiting for the
@@ -342,6 +393,7 @@ impl RecoveryService {
                                 "re-offer reached no couriers");
                         }
                         Ok(ids) => {
+                            withdraw_if_ended(&*self.orders, &*self.dispatch, order.tenant_id, order.id).await;
                             tracing::info!(order_id = %order.id, offered = ids.len(),
                                 radius_km = RETRY_RADIUS_KM, "re-offered a stuck order");
 
@@ -425,6 +477,44 @@ impl RecoveryService {
         Ok(escalated)
     }
 
+    /// Finishes what the payment consumer could not: a paid, `placed` order
+    /// whose stores were not told or whose courier offer failed. A hold younger
+    /// than the grace window may still be in the consumer's hands, and one past
+    /// the no-courier timeout is about to be released.
+    async fn complete_authorizations(&self, now: DateTime<Utc>) {
+        let owed = match self.orders.find_authorization_owed().await {
+            Ok(o) => o,
+            Err(e) => {
+                tracing::error!(err = %e, "could not list authorized orders still to be offered");
+                return;
+            }
+        };
+        let deps = authorization_followup::Deps {
+            orders: &*self.orders, telemetry: &*self.telemetry, dispatch: &*self.dispatch,
+            vendor_events: &self.vendor_events,
+        };
+        for (tenant_id, order_id) in owed {
+            let order = match self.orders.find_by_id(tenant_id, order_id).await {
+                Ok(Some(o)) => o,
+                Ok(None) => continue,
+                Err(e) => {
+                    tracing::error!(%order_id, err = %e, "could not load an authorized order");
+                    continue;
+                }
+            };
+            let age = now - order.payment_authorized_at.unwrap_or(order.placed_at);
+            if age < Duration::minutes(GRACE_MINUTES)
+                || age >= Duration::minutes(self.online_no_courier_timeout_mins)
+            {
+                continue;
+            }
+            if let Err(e) = authorization_followup::complete(&deps, &order).await {
+                tracing::error!(%order_id, err = %e,
+                    "could not offer a paid order — will retry next sweep tick");
+            }
+        }
+    }
+
     /// The no-courier timeout for a prepaid order: if nobody has accepted the
     /// job within `online_no_courier_timeout_mins` of the authorization
     /// landing, release the hold and cancel the order rather than continuing
@@ -455,11 +545,76 @@ impl RecoveryService {
             | PaymentStatus::Refunded => {}
             PaymentStatus::Authorized => {
                 let authorized_at = order.payment_authorized_at.unwrap_or(order.placed_at);
-                if now - authorized_at < Duration::minutes(self.online_no_courier_timeout_mins) {
-                    return; // still inside the window
+                let age = now - authorized_at;
+                if age >= Duration::minutes(self.online_no_courier_timeout_mins) {
+                    self.void_and_cancel(order).await;
+                // Still `placed` this long after the hold: the first offer
+                // reached nobody.
+                } else if order.status == OrderStatus::Placed
+                    && age >= Duration::minutes(GRACE_MINUTES)
+                {
+                    self.reoffer_paid(order.tenant_id, order.id, now).await;
                 }
-                self.void_and_cancel(order).await;
             }
+        }
+    }
+
+    /// Offers a paid card order again, on the cash ladder's rhythm: every tick
+    /// after the grace, until an offer reaches someone or the window closes.
+    async fn reoffer_paid(&self, tenant_id: uuid::Uuid, order_id: uuid::Uuid, now: DateTime<Utc>) {
+        // Rechecks the stored row, and keeps a second sweep out.
+        match self.orders
+            .claim_reoffer(tenant_id, order_id, GRACE_MINUTES, self.online_no_courier_timeout_mins)
+            .await
+        {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(err) => {
+                tracing::error!(err = %err, %order_id, "could not take a re-offer");
+                return;
+            }
+        }
+        // With its legs: they are the pickups the offer names.
+        let order = match self.orders.find_by_id(tenant_id, order_id).await {
+            Ok(Some(o)) => o,
+            Ok(None) => return,
+            Err(err) => {
+                tracing::error!(err = %err, %order_id, "could not load an order to re-offer");
+                return;
+            }
+        };
+        let (Some(lat), Some(lng)) = (order.delivery_lat, order.delivery_lng) else { return };
+
+        let ids = match offer_to_couriers(&*self.dispatch, &order, lat, lng, RETRY_RADIUS_KM).await {
+            Ok(ids) if ids.is_empty() => {
+                tracing::warn!(%order_id, "re-offer of a paid order reached no couriers");
+                return;
+            }
+            Ok(ids) => ids,
+            Err(err) => {
+                tracing::error!(err = %err, %order_id, "re-offer of a paid order failed");
+                return;
+            }
+        };
+        match self.orders.record_offer(tenant_id, order_id, ids.first().copied()).await {
+            Ok(false) => {}
+            Ok(true) => {
+                offer_withdrawal::withdraw_or_queue(
+                    &*self.orders, &*self.dispatch, tenant_id, order_id,
+                ).await;
+            }
+            Err(err) => tracing::error!(err = %err, %order_id, "could not record the re-offer"),
+        }
+        let e = TelemetryEvent::new(
+            tenant_id, order_id, event_type::COURIER_REOFFERED, None, None,
+            serde_json::json!({
+                "offered_to": ids.len(),
+                "radius_km":  RETRY_RADIUS_KM,
+                "minutes_waiting": (now - order.placed_at).num_minutes(),
+            }),
+        );
+        if let Err(err) = self.telemetry.append(&e).await {
+            tracing::error!(err = %err, %order_id, "re-offer telemetry failed");
         }
     }
 
@@ -615,11 +770,16 @@ mod sweep_tests {
     const TEST_TIMEOUT_MINS: i64 = 30;
 
     #[derive(Default)]
-    struct Orders(Mutex<Vec<Order>>, bool, Mutex<Vec<(Uuid, Uuid)>>);
+    struct Orders(Mutex<Vec<Order>>, bool, Mutex<Vec<(Uuid, Uuid)>>, Mutex<Option<OrderStatus>>,
+                  /// Re-offers claimed, to show what the sweep asks for.
+                  Mutex<Vec<Uuid>>);
     impl Orders {
-        fn seeded(orders: Vec<Order>) -> Self { Self(Mutex::new(orders), false, Mutex::default()) }
+        fn seeded(orders: Vec<Order>) -> Self { Self(Mutex::new(orders), false, Mutex::default(), Mutex::default(), Mutex::default()) }
         /// A double whose `mark_escalated` always errors.
-        fn with_failing_stamp(orders: Vec<Order>) -> Self { Self(Mutex::new(orders), true, Mutex::default()) }
+        fn with_failing_stamp(orders: Vec<Order>) -> Self { Self(Mutex::new(orders), true, Mutex::default(), Mutex::default(), Mutex::default()) }
+        fn set_status(&self, id: Uuid, status: OrderStatus) {
+            self.0.lock().unwrap().iter_mut().filter(|o| o.id == id).for_each(|o| o.status = status);
+        }
         fn get(&self, id: Uuid) -> Order {
             self.0.lock().unwrap().iter().find(|o| o.id == id).cloned().unwrap()
         }
@@ -636,10 +796,28 @@ mod sweep_tests {
             Ok(())
         }
         async fn find_by_id(&self, tenant: Uuid, id: Uuid) -> anyhow::Result<Option<Order>> {
-            Ok(self.0.lock().unwrap().iter().find(|o| o.id == id && o.tenant_id == tenant).cloned())
+            let mut found = self.0.lock().unwrap().iter().find(|o| o.id == id && o.tenant_id == tenant).cloned();
+            // A status that moved after the sweep's list was read.
+            if let (Some(o), Some(moved)) = (found.as_mut(), *self.3.lock().unwrap()) {
+                o.status = moved;
+            }
+            Ok(found)
+        }
+        async fn claim_reoffer(&self, _t: Uuid, id: Uuid, _g: i64, _w: i64) -> anyhow::Result<bool> {
+            self.4.lock().unwrap().push(id);
+            Ok(true)
+        }
+        async fn record_offer(&self, _t: Uuid, id: Uuid, task: Option<Uuid>) -> anyhow::Result<bool> {
+            let mut list = self.0.lock().unwrap();
+            let Some(o) = list.iter_mut().find(|o| o.id == id) else { return Ok(false) };
+            if o.status == OrderStatus::Placed && task.is_some() {
+                o.status = OrderStatus::AwaitingCourier;
+            }
+            Ok(matches!(o.status, OrderStatus::Cancelled | OrderStatus::Failed))
         }
         async fn find_awaiting_courier(&self) -> anyhow::Result<Vec<Order>> {
-            Ok(self.0.lock().unwrap().clone())
+            // Like the real query: no legs.
+            Ok(self.0.lock().unwrap().iter().cloned().map(|mut o| { o.legs.clear(); o }).collect())
         }
         async fn set_offer_withdrawal_pending(&self, tenant: Uuid, id: Uuid, pending: bool) -> anyhow::Result<()> {
             let mut list = self.2.lock().unwrap();
@@ -688,6 +866,8 @@ mod sweep_tests {
         calls: Mutex<Vec<(Uuid, f64, f64, f64)>>,
         cod:   Mutex<Vec<i64>>,
         fail:  bool,
+        /// The order moves to this while the offer is being made.
+        during_offer: Mutex<Option<(Arc<Orders>, OrderStatus)>>,
         withdrawn: Mutex<Vec<Uuid>>,
         withdraw_fails: std::sync::atomic::AtomicBool,
         /// The pickups each re-offer named.
@@ -705,6 +885,9 @@ mod sweep_tests {
             self.calls.lock().unwrap().push((order_id, lat, lng, radius_km));
             self.cod.lock().unwrap().push(cod);
             self.cards.lock().unwrap().push(card);
+            if let Some((orders, status)) = self.during_offer.lock().unwrap().as_ref() {
+                orders.set_status(order_id, *status);
+            }
             if self.fail { anyhow::bail!("field-ops unreachable") }
             Ok(vec![Uuid::new_v4()])
         }
@@ -763,6 +946,10 @@ mod sweep_tests {
         async fn vendor_payout_accrued(&self, _: Uuid, _: Uuid, _: &str, _: i64) -> anyhow::Result<()> { Ok(()) }
     }
 
+    fn a_leg(tenant: Uuid) -> crate::domain::entities::VendorLeg {
+        crate::domain::entities::VendorLeg::settle(tenant, Uuid::new_v4(), 1_000, 1_500)
+    }
+
     /// Old enough to be retried, not old enough to escalate.
     fn stuck_order(with_point: bool) -> Order {
         let mut o = Order::place(
@@ -770,6 +957,7 @@ mod sweep_tests {
             vec![], 4_900, 0, 3_500, 14.5995, 120.9842,
         );
         o.status = OrderStatus::AwaitingCourier;
+        o.legs = vec![a_leg(o.tenant_id)];
         o.placed_at = Utc::now() - Duration::minutes(GRACE_MINUTES + 1);
         if !with_point {
             o.delivery_lat = None;
@@ -789,6 +977,7 @@ mod sweep_tests {
         o = o.with_payment(PaymentMethod::Online, prepaid);
         let intent_id = Uuid::new_v4();
         o.payment_authorized(intent_id).unwrap();
+        o.legs = vec![a_leg(o.tenant_id)];
         o.payment_authorized_at = Some(Utc::now() - Duration::minutes(mins_since_authorized));
         o.status = OrderStatus::AwaitingCourier;
         (o, intent_id)
@@ -833,6 +1022,98 @@ mod sweep_tests {
         assert_eq!(dispatch.refs.lock().unwrap()[0], stuck_pickups,
                    "a re-offer names what is still to be collected");
         assert_eq!(escalated, 0, "a retried order is not an escalation");
+    }
+
+    #[tokio::test]
+    async fn a_re_offer_after_a_refusal_asks_only_for_what_is_still_sold() {
+        let mut o = stuck_order(true);
+        let tenant = o.tenant_id;
+        let leg = || crate::domain::entities::VendorLeg::settle(tenant, Uuid::new_v4(), 1_000, 1_500);
+        o.legs = vec![leg(), leg()];
+        o.grand_total_cents += 2_000;
+        o.legs[1].status = crate::domain::entities::LegStatus::Rejected;
+
+        let (dispatch, _, _) = sweep_with(o, false).await;
+
+        assert_eq!(*dispatch.cod.lock().unwrap(), vec![5_900]);
+    }
+
+    #[tokio::test]
+    async fn an_order_that_moved_after_the_list_was_read_is_not_re_offered() {
+        for moved in [OrderStatus::Cancelled, OrderStatus::Collecting] {
+            let orders = Arc::new(Orders::seeded(vec![stuck_order(true)]));
+            *orders.3.lock().unwrap() = Some(moved);
+            let dispatch = Arc::new(Dispatch::default());
+            let svc = RecoveryService::new(
+                orders, Arc::new(Telemetry::default()), dispatch.clone(),
+                Arc::new(Payments::default()), TEST_TIMEOUT_MINS,
+            );
+            svc.sweep().await.unwrap();
+            assert!(dispatch.calls.lock().unwrap().is_empty(), "{moved:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn nothing_left_to_collect_is_never_offered_by_anyone() {
+        use crate::domain::entities::LegStatus;
+        for status in [LegStatus::Rejected, LegStatus::PickedUp] {
+            let mut o = stuck_order(true);
+            o.legs[0].status = status;
+            let dispatch = Dispatch::default();
+            let ids = offer_to_couriers(&dispatch, &o, 14.6, 121.0, 12.0).await.unwrap();
+            assert!(ids.is_empty() && dispatch.calls.lock().unwrap().is_empty(), "{status:?}");
+
+            let (id, tenant) = (o.id, o.tenant_id);
+            let out = reoffer(&Orders::seeded(vec![o]), &Telemetry::default(), &dispatch, tenant, id, None).await;
+            assert!(matches!(out, Err(ReofferError::NotAwaitingCourier)), "{status:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn offers_made_for_an_order_that_ended_meanwhile_are_withdrawn() {
+        for (status, withdrawn) in [(OrderStatus::Cancelled, 1), (OrderStatus::Collecting, 0)] {
+            let o = stuck_order(true);
+            let (id, tenant) = (o.id, o.tenant_id);
+            let orders = Arc::new(Orders::seeded(vec![o]));
+            let dispatch = Arc::new(Dispatch::default());
+            *dispatch.during_offer.lock().unwrap() = Some((orders.clone(), status));
+            let svc = RecoveryService::new(
+                orders.clone(), Arc::new(Telemetry::default()), dispatch.clone(),
+                Arc::new(Payments::default()), TEST_TIMEOUT_MINS,
+            );
+            svc.sweep().await.unwrap();
+            assert_eq!(dispatch.withdrawn.lock().unwrap().len(), withdrawn, "sweep, {status:?}");
+
+            orders.set_status(id, OrderStatus::AwaitingCourier);
+            reoffer(&orders, &Telemetry::default(), &dispatch, tenant, id, None).await.unwrap();
+            assert_eq!(dispatch.withdrawn.lock().unwrap().len(), withdrawn * 2, "ops, {status:?}");
+        }
+    }
+
+    /// A paid card order whose first offer reached nobody stays `placed`.
+    #[tokio::test]
+    async fn a_paid_order_nobody_was_offered_is_offered_again_inside_the_window() {
+        for (mins, offers) in [(1, 0), (3, 1), (TEST_TIMEOUT_MINS - 1, 1), (TEST_TIMEOUT_MINS + 1, 0)] {
+            let (mut o, _) = authorized_online_order(mins);
+            o.status = OrderStatus::Placed;
+            let id = o.id;
+            let orders = Arc::new(Orders::seeded(vec![o]));
+            let dispatch = Arc::new(Dispatch::default());
+            let svc = RecoveryService::new(
+                orders.clone(), Arc::new(Telemetry::default()), dispatch.clone(),
+                Arc::new(Payments::default()), TEST_TIMEOUT_MINS,
+            );
+            svc.sweep().await.unwrap();
+            svc.sweep().await.unwrap();
+
+            // Once offered it is `awaiting_courier`, and is not offered again.
+            assert_eq!(dispatch.calls.lock().unwrap().len(), offers, "{mins} minutes");
+            assert_eq!(orders.4.lock().unwrap().len(), offers, "{mins} minutes");
+            if offers == 1 {
+                assert_eq!(*dispatch.cod.lock().unwrap(), vec![0]);
+                assert_eq!(orders.get(id).status, OrderStatus::AwaitingCourier);
+            }
+        }
     }
 
     /// Online orders leave the sweep before its Retry arm, so the prepaid

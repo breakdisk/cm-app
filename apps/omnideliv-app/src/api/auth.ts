@@ -29,6 +29,8 @@ export const TOKEN_KEY = "auth_token";
  * reinstall, because nothing refreshed and nothing signed you out.
  */
 export const REFRESH_KEY = "refresh_token";
+/** The phone's push token, kept so that signing out can name it. */
+export const PUSH_TOKEN_KEY = "push_token";
 
 export interface Session {
   token: string;
@@ -175,6 +177,10 @@ export async function currentToken(): Promise<string | null> {
  */
 let signOutCount = 0;
 
+export function signOuts(): number {
+  return signOutCount;
+}
+
 /** Forget the session on this phone. */
 async function clearSession(): Promise<void> {
   cachedToken = null;
@@ -185,10 +191,11 @@ async function clearSession(): Promise<void> {
 const SIGN_OUT_TIMEOUT_MS = 5000;
 
 /**
- * Tell the server to end this sign-in. Best effort and never awaited, and not
- * through `apiFetch`, which answers a 401 by refreshing.
+ * Tell the server to end this sign-in and to stop notifying this phone. Best
+ * effort and never awaited, and not through `apiFetch`, which answers a 401 by
+ * refreshing.
  */
-function endServerSession(refreshToken: string): void {
+function endServerSession(refreshToken: string, pushToken: string | null): void {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), SIGN_OUT_TIMEOUT_MS);
   void (async () => {
@@ -196,7 +203,7 @@ function endServerSession(refreshToken: string): void {
       await fetch(`${AUTH_BASE}/v1/auth/logout`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ refresh_token: refreshToken }),
+        body: JSON.stringify({ refresh_token: refreshToken, push_token: pushToken ?? undefined }),
         signal: controller.signal,
       });
     } catch {
@@ -214,9 +221,13 @@ export async function signOut(): Promise<void> {
   signOutCount += 1;
   cachedToken = null;
   // Read before the store is cleared.
-  const refresh = await SecureStore.getItemAsync(REFRESH_KEY).catch(() => null);
-  if (refresh) endServerSession(refresh);
+  const [refresh, push] = await Promise.all([
+    SecureStore.getItemAsync(REFRESH_KEY).catch(() => null),
+    SecureStore.getItemAsync(PUSH_TOKEN_KEY).catch(() => null),
+  ]);
+  if (refresh) endServerSession(refresh, push);
   await clearSession();
+  await SecureStore.deleteItemAsync(PUSH_TOKEN_KEY);
 }
 
 /**
@@ -242,10 +253,13 @@ export async function refreshSession(): Promise<string | null> {
     return null;
   }
   if (signOutCount !== signOutsAtStart) return null;
-  if (!res.ok) {
+  // Only a refusal ends the session. A broken server or a full rate limit is
+  // like being offline: keep the tokens and let a later request try again.
+  if (res.status === 401 || res.status === 403) {
     await clearSession();
     return null;
   }
+  if (!res.ok) return null;
 
   const body = (await res.json().catch(() => ({}))) as {
     data?: { access_token?: string; refresh_token?: string };
@@ -254,10 +268,8 @@ export async function refreshSession(): Promise<string | null> {
   // and the first write below.
   if (signOutCount !== signOutsAtStart) return null;
   const token = body.data?.access_token;
-  if (!token) {
-    await clearSession();
-    return null;
-  }
+  // Not our server's answer: a hotel or cafe Wi-Fi page also says 200.
+  if (!token) return null;
 
   cachedToken = token;
   // Both writes are queued before anything else can run, so a sign-out that

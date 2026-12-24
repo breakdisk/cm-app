@@ -47,6 +47,9 @@ data class Dropoff(
     val notes: String?,
 )
 
+/** The order ended without a delivery: nothing to collect or deliver. */
+fun Manifest.isCalledOff(): Boolean = status == "cancelled" || status == "failed"
+
 /**
  * Where the courier is in the job.
  *

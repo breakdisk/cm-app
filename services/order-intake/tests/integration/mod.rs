@@ -171,7 +171,7 @@ use logisticos_order_intake::{
     application::{
         queries::ShipmentQueryService,
         services::shipment_service::{
-            EventPublisher, PaymentCapability, ShipmentListFilter, ShipmentRepository, ShipmentService,
+            BookingExtras, EventPublisher, PaymentCapability, ShipmentListFilter, ShipmentRepository, ShipmentService,
         },
     },
     domain::{
@@ -192,6 +192,7 @@ pub struct InMemoryShipmentRepository {
     fail_save: bool,
     /// (tenant, shipment, carrier) partner links, as `shipment_partner_links`.
     links: Mutex<Vec<(uuid::Uuid, uuid::Uuid, uuid::Uuid)>>,
+    fees: Mutex<std::collections::HashMap<uuid::Uuid, (i64, String)>>,
 }
 
 impl Default for InMemoryShipmentRepository {
@@ -202,12 +203,12 @@ impl Default for InMemoryShipmentRepository {
 
 impl InMemoryShipmentRepository {
     pub fn new() -> Self {
-        Self { shipments: Mutex::new(Vec::new()), fail_save: false, links: Mutex::new(Vec::new()) }
+        Self { shipments: Mutex::new(Vec::new()), fail_save: false, links: Mutex::new(Vec::new()), fees: Default::default() }
     }
 
     /// A repo whose `save` always fails.
     pub fn failing_save() -> Self {
-        Self { shipments: Mutex::new(Vec::new()), fail_save: true, links: Mutex::new(Vec::new()) }
+        Self { shipments: Mutex::new(Vec::new()), fail_save: true, links: Mutex::new(Vec::new()), fees: Default::default() }
     }
 
     /// Record that `carrier` handles `shipment`.
@@ -221,6 +222,28 @@ impl InMemoryShipmentRepository {
 }
 
 impl ShipmentRepository for InMemoryShipmentRepository {
+    fn save_booking<'a>(
+        &'a self,
+        shipment: &'a Shipment,
+        extras: &'a BookingExtras,
+        _pieces: &'a [Piece],
+    ) -> Pin<Box<dyn std::future::Future<Output = anyhow::Result<()>> + Send + 'a>> {
+        Box::pin(async move {
+            self.save(shipment).await?;
+            if let Some(p) = &extras.price {
+                self.fees.lock().unwrap().insert(shipment.id.inner(), (p.amount_cents, p.currency.clone()));
+            }
+            Ok(())
+        })
+    }
+
+    fn booking_fee<'a>(
+        &'a self,
+        shipment_id: uuid::Uuid,
+    ) -> Pin<Box<dyn std::future::Future<Output = anyhow::Result<Option<(i64, String)>>> + Send + 'a>> {
+        Box::pin(async move { Ok(self.fees.lock().unwrap().get(&shipment_id).cloned()) })
+    }
+
     fn is_linked<'a>(
         &'a self,
         tenant_id: uuid::Uuid,
@@ -254,13 +277,6 @@ impl ShipmentRepository for InMemoryShipmentRepository {
             store.push(shipment.clone());
             Ok(())
         })
-    }
-
-    fn save_pieces<'a>(
-        &'a self,
-        _pieces: &'a [Piece],
-    ) -> Pin<Box<dyn std::future::Future<Output = anyhow::Result<()>> + Send + 'a>> {
-        Box::pin(async { Ok(()) })
     }
 
     fn find_by_idempotency_key<'a>(
@@ -1544,6 +1560,39 @@ mod bulk_create_shipments {
     }
 }
 
+mod booking_path {
+    use super::*;
+
+    /// The body does not choose who is billed: only a customer's token makes a
+    /// customer booking.
+    #[tokio::test]
+    async fn a_merchant_sending_booked_by_customer_is_still_a_merchant_booking() {
+        let repo = Arc::new(InMemoryShipmentRepository::new());
+        let (server, jwt) = build_test_server(Arc::clone(&repo));
+        let token = mint_merchant_token(&jwt, uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        let mut body = valid_shipment_body();
+        body["booked_by_customer"] = json!(true);
+        body["redeem_points"] = json!(true);
+        for (uri, payload, expected) in [
+            ("/v1/shipments", body.clone(), 201),
+            ("/v1/shipments/bulk", json!({ "rows": [body] }), 207),
+        ] {
+            let resp = server
+                .post(uri)
+                .add_header(
+                    axum::http::header::AUTHORIZATION,
+                    format!("Bearer {token}").parse::<axum::http::HeaderValue>().unwrap(),
+                )
+                .json(&payload)
+                .await;
+            assert_eq!(resp.status_code().as_u16(), expected, "{uri}");
+        }
+        let store = repo.shipments.lock().unwrap();
+        assert_eq!(store.len(), 2);
+        assert!(store.iter().all(|s| !s.booked_by_customer), "billed by invoice, not receipt");
+    }
+}
+
 mod tracking_number_format {
     use super::*;
 
@@ -2262,6 +2311,7 @@ mod payment_aware_create {
     /// cross-checks against the booking request.
     fn sign_quote_token(tenant_id: uuid::Uuid, service_type: &str, weight_grams: u32, amount_cents: i64) -> String {
         let payload = QuoteTokenPayload {
+            piece_weights: None,
             v: quote_token::TOKEN_VERSION,
             route: None,
             tenant_id,
@@ -2629,6 +2679,7 @@ mod payment_aware_create {
         let origin: AddressInput = serde_json::from_value(body["origin"].clone()).expect("origin");
         let dest: AddressInput = serde_json::from_value(body["destination"].clone()).expect("destination");
         let payload = QuoteTokenPayload {
+            piece_weights: None,
             v: version,
             route: Some(quote_token::route_fingerprint(&origin, &dest)),
             pricing_mode: Some("rate_card".to_string()),
@@ -2670,6 +2721,30 @@ mod payment_aware_create {
             .json(&body)
             .await;
         (resp.status_code().as_u16(), resp.json())
+    }
+
+    #[tokio::test]
+    async fn a_move_quote_cannot_book_listed_boxes() {
+        let repo = Arc::new(InMemoryShipmentRepository::new());
+        let (status, body) = book_with(
+            &repo,
+            |t, b| {
+                let signed = route_bound_token(t, b, quote_token::TOKEN_VERSION);
+                let secret = TEST_QUOTE_TOKEN_SECRET.as_bytes();
+                let mut quote = quote_token::verify(secret, &signed).expect("fresh token");
+                quote.service_type = "balikbayan".into();
+                quote_token::sign(secret, &quote)
+            },
+            |b| {
+                b["service_type"] = json!("balikbayan");
+                b["weight_grams"] = json!(1_500);
+                b["pieces"] = json!([{ "weight_grams": 40_000 }]);
+            },
+        )
+        .await;
+        assert_eq!(status, 422, "{body}");
+        assert!(body["error"]["message"].as_str().is_some_and(|m| m.contains("listed pieces")), "{body}");
+        assert_eq!(repo.shipments.lock().unwrap().len(), 0, "nothing may be stored");
     }
 
     #[tokio::test]
@@ -2718,6 +2793,7 @@ mod payment_aware_create {
             &repo,
             |t, _| {
                 let payload = QuoteTokenPayload {
+                    piece_weights: None,
                     route: None,
                     pricing_mode: Some("rate_card".to_string()),
                     ..serde_json::from_str::<QuoteTokenPayload>(&sign_then_open(t)).expect("base")
@@ -3626,6 +3702,7 @@ mod promo_booking {
     /// A quote discounted by MOVE20, priced for `account`.
     fn promo_token(tenant_id: uuid::Uuid, account: uuid::Uuid) -> String {
         let payload = QuoteTokenPayload {
+            piece_weights: None,
             v: quote_token::TOKEN_VERSION,
             route: None,
             tenant_id,
@@ -3648,6 +3725,7 @@ mod promo_booking {
     /// A quote discounted by the Gold tier and 300 of account credit — no code.
     fn stacked_token(tenant_id: uuid::Uuid, account: uuid::Uuid) -> String {
         let payload = QuoteTokenPayload {
+            piece_weights: None,
             v: quote_token::TOKEN_VERSION,
             route: None,
             tenant_id,
@@ -4341,5 +4419,409 @@ mod billing_names_the_tenant {
         assert_eq!(body["tenant_id"], json!(tenant_id));
         // Existing consumers' fields are untouched.
         assert!(body["service_code"].is_string() && body["customer_phone"].is_string());
+    }
+}
+
+mod points;
+
+// ── One server price for a box ───────────────────────────────────────────────
+mod box_price {
+    use logisticos_events::topics;
+    use super::*;
+    use logisticos_order_intake::domain::value_objects::quote_token::{self, QuoteTokenPayload};
+
+    fn token(jwt: &JwtService, role: &str, currency: Option<&str>, tenant: uuid::Uuid) -> String {
+        let permissions = default_permissions_for_role(role).iter().map(|p| p.to_string()).collect();
+        let claims = Claims::new(
+            uuid::Uuid::new_v4(), tenant, "test-tenant".into(), "starter".into(),
+            format!("{role}@test.local"), vec![role.to_string()], permissions, 3600,
+        )
+        .with_currency(currency.map(str::to_string));
+        jwt.issue_access_token(claims).expect("token")
+    }
+
+    async fn post(server: &TestServer, uri: &str, token: &str, body: &Value) -> (u16, Value) {
+        let resp = server.post(uri)
+            .add_header(axum::http::header::AUTHORIZATION, format!("Bearer {token}").parse().unwrap())
+            .json(body).await;
+        let status = resp.status_code().as_u16();
+        (status, serde_json::from_slice(&resp.bytes).unwrap_or(Value::Null))
+    }
+
+    async fn billing(server: &TestServer, id: &Value) -> Value {
+        server.get(&format!("/v1/internal/shipments/{}/billing", id.as_str().expect("id")))
+            .add_header(
+                axum::http::HeaderName::from_static(logisticos_auth::internal::HEADER),
+                axum::http::HeaderValue::from_static(INTERNAL_SECRET),
+            )
+            .await.json()
+    }
+
+    /// The body the customer app sends for a box.
+    fn box_body(service: &str, weights: &[u32]) -> Value {
+        let mut body = valid_shipment_body();
+        body["destination"]["country_code"] = json!("AE");
+        body["service_type"] = json!(service);
+        body["weight_grams"] = json!(weights.iter().sum::<u32>());
+        body["pieces"] = json!(weights.iter().map(|g| json!({ "weight_grams": g })).collect::<Vec<_>>());
+        body["declared_value_cents"] = json!(92_400);
+        body
+    }
+
+    struct Ctx { server: TestServer, jwt: JwtService, events: Arc<RecordingEventPublisher>, repo: Arc<InMemoryShipmentRepository> }
+
+    fn ctx() -> Ctx {
+        std::env::set_var(logisticos_auth::internal::SECRET_ENV, INTERNAL_SECRET);
+        let events = Arc::new(RecordingEventPublisher::new());
+        let repo = Arc::new(InMemoryShipmentRepository::new());
+        let (server, jwt, _) = build_test_server_with_publisher_and_payments(
+            Arc::clone(&repo),
+            Arc::clone(&events) as Arc<dyn EventPublisher>,
+            "http://127.0.0.1:1",
+        );
+        Ctx { server, jwt, events, repo }
+    }
+
+    /// Books as a customer and returns the create response and its billing answer.
+    async fn book(c: &Ctx, currency: Option<&str>, body: &Value) -> (Value, Value) {
+        let t = token(&c.jwt, "customer", currency, uuid::Uuid::new_v4());
+        let (status, created) = post(&c.server, "/v1/shipments", &t, body).await;
+        assert_eq!(status, 201, "{created}");
+        let bill = billing(&c.server, &created["id"]).await;
+        (created, bill)
+    }
+
+    /// `booking_kind` on the SHIPMENT_CREATED event, published or held for payment.
+    fn kind_of(event: &Value) -> Option<&str> {
+        event["data"]["booking_kind"].as_str()
+    }
+
+    fn created_event(c: &Ctx) -> Value {
+        serde_json::from_str(&c.events.payload_for(topics::SHIPMENT_CREATED).expect("event")).expect("json")
+    }
+
+    async fn assert_fee(body: Value, cents: i64) {
+        let c = ctx();
+        let (created, bill) = book(&c, None, &body).await;
+        assert_eq!(created["fee_cents"], cents, "{created}");
+        assert_eq!(created["fee_currency"], "PHP");
+        assert_eq!(bill["total"], cents, "{bill}");
+        assert_eq!(bill["base_freight"], cents);
+        assert_eq!((&bill["fuel_surcharge"], &bill["insurance"]), (&json!(0), &json!(0)));
+        assert_eq!(bill["currency"], "PHP");
+        let event = created_event(&c);
+        assert_eq!(event["data"]["total_fee_cents"], cents);
+        let kind = if body.get("pieces").is_some() || body["service_type"] == "balikbayan" { "box" } else { "parcel" };
+        assert_eq!(kind_of(&event), Some(kind));
+    }
+
+    #[tokio::test]
+    async fn one_20kg_box_is_500() {
+        assert_fee(box_body("balikbayan", &[20_000]), 50_000).await;
+    }
+
+    #[tokio::test]
+    async fn two_boxes_one_over_25kg() {
+        // 26 kg: two started half kilos over 25.
+        assert_fee(box_body("balikbayan", &[20_000, 26_000]), 102_000).await;
+        assert_fee(box_body("balikbayan", &[25_000]), 50_000).await;
+        assert_fee(box_body("balikbayan", &[25_001]), 51_000).await;
+    }
+
+    #[tokio::test]
+    async fn air_adds_800_once_per_shipment() {
+        let mut body = box_body("balikbayan", &[20_000, 20_000]);
+        body["freight_mode"] = json!("air");
+        assert_fee(body, 180_000).await;
+    }
+
+    #[tokio::test]
+    async fn an_air_box_booked_as_express_with_pieces() {
+        assert_fee(box_body("express", &[20_000]), 130_000).await;
+        // Over the single-parcel 70 kg cap in total.
+        assert_fee(box_body("express", &[40_000, 40_000]), 240_000).await;
+    }
+
+    #[tokio::test]
+    async fn express_by_sea_is_refused() {
+        let c = ctx();
+        let t = token(&c.jwt, "customer", None, uuid::Uuid::new_v4());
+        let mut body = box_body("express", &[20_000]);
+        body["freight_mode"] = json!("sea");
+        assert_eq!(post(&c.server, "/v1/shipments", &t, &body).await.0, 422);
+        assert_eq!(post(&c.server, "/v1/shipments/price", &t, &body).await.0, 422);
+    }
+
+    /// A domestic parcel as the app books it.
+    fn parcel(grams: u32) -> Value {
+        let mut body = valid_shipment_body();
+        body["weight_grams"] = json!(grams);
+        body["declared_value_cents"] = json!(12_500);
+        body
+    }
+
+    #[tokio::test]
+    async fn a_customers_parcel_is_the_price_the_app_shows() {
+        assert_fee(parcel(1_000), 8_500).await;
+        assert_fee(parcel(1_500), 9_500).await;
+        let mut fragile = parcel(1_501);
+        fragile["fragile"] = json!(true);
+        assert_fee(fragile, 13_500).await;
+        let mut express = parcel(500);
+        express["service_type"] = json!("express");
+        assert_fee(express, 8_500).await;
+        // AED keeps the AE tariff, which has no fragile charge.
+        let c = ctx();
+        let mut aed = parcel(1_500);
+        aed["fragile"] = json!(true);
+        let (created, bill) = book(&c, Some("AED"), &aed).await;
+        assert_eq!((created["fee_cents"].as_i64(), bill["currency"].as_str()), (Some(2_200), Some("AED")));
+    }
+
+    #[tokio::test]
+    async fn merchant_bookings_get_no_stored_fee() {
+        let c = ctx();
+        let t = token(&c.jwt, "merchant", None, uuid::Uuid::new_v4());
+        let mut express = parcel(1_500);
+        express["service_type"] = json!("express");
+        express["fragile"] = json!(true);
+        express["expected_fee_cents"] = json!(1);
+        let (status, created) = post(&c.server, "/v1/shipments", &t, &express).await;
+        assert_eq!(status, 201, "{created}");
+        assert!(created.get("fee_cents").is_none(), "{created}");
+        assert_eq!(kind_of(&created_event(&c)), None);
+        // 150 + one half kilo over 1 kg, 5 % fuel, 0.5 % of declared: as before.
+        assert_eq!(billing(&c.server, &created["id"]).await["total"], 16_000 + 800 + 63);
+
+        let (status, created) = post(&c.server, "/v1/shipments", &t, &box_body("balikbayan", &[20_000])).await;
+        assert_eq!(status, 201, "{created}");
+        assert!(created.get("fee_cents").is_none(), "{created}");
+        // 500 + 38 half kilos over 1 kg, 5 % fuel, 0.5 % of declared: as before.
+        assert_eq!(billing(&c.server, &created["id"]).await["total"], 92_400 + 462);
+        // A merchant may not use the express-with-pieces form either.
+        assert_eq!(post(&c.server, "/v1/shipments", &t, &box_body("express", &[20_000])).await.0, 422);
+    }
+
+    #[tokio::test]
+    async fn a_domestic_express_never_takes_pieces() {
+        let c = ctx();
+        let mut domestic = box_body("express", &[1_500]);
+        domestic["destination"]["country_code"] = json!("PH");
+        let t = token(&c.jwt, "customer", None, uuid::Uuid::new_v4());
+        assert_eq!(post(&c.server, "/v1/shipments", &t, &domestic).await.0, 422);
+    }
+
+    #[tokio::test]
+    async fn a_price_higher_than_shown_refuses_the_booking_and_saves_nothing() {
+        let c = ctx();
+        let t = token(&c.jwt, "customer", None, uuid::Uuid::new_v4());
+        let mut body = box_body("balikbayan", &[20_000]);
+        body["expected_fee_cents"] = json!(49_999);
+        body["idempotency_key"] = json!("shown-1");
+        let (status, refused) = post(&c.server, "/v1/shipments", &t, &body).await;
+        assert_eq!(status, 409, "{refused}");
+        assert_eq!(refused["error"]["code"], "PRICE_CHANGED");
+        assert_eq!(refused["price"]["amount_cents"], 50_000);
+        assert!(c.repo.shipments.lock().unwrap().is_empty());
+        assert!(c.events.published.lock().unwrap().is_empty());
+
+        // Equal or lower: booked at the server's price.
+        body["expected_fee_cents"] = json!(60_000);
+        let (status, created) = post(&c.server, "/v1/shipments", &t, &body).await;
+        assert_eq!((status, created["fee_cents"].as_i64()), (201, Some(50_000)), "{created}");
+        // A repeat returns the first booking before any price check.
+        body["expected_fee_cents"] = json!(1);
+        let (status, again) = post(&c.server, "/v1/shipments", &t, &body).await;
+        assert_eq!((status, &again["id"], again["fee_cents"].as_i64()), (201, &created["id"], Some(50_000)));
+        assert_eq!(c.repo.shipments.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_customers_bulk_rows_are_customer_bookings() {
+        let c = ctx();
+        let t = token(&c.jwt, "customer", None, uuid::Uuid::new_v4());
+        let mut row = box_body("balikbayan", &[20_000]);
+        row["customer_email"] = json!("a@test.local");
+        let (status, out) = post(&c.server, "/v1/shipments/bulk", &t, &json!({ "rows": [row] })).await;
+        assert_eq!(status, 207, "{out}");
+        assert_eq!(billing(&c.server, &out["created"][0]).await["total"], 50_000, "{out}");
+    }
+
+    #[tokio::test]
+    async fn a_discount_or_total_sent_by_the_app_is_ignored() {
+        let mut body = box_body("balikbayan", &[20_000]);
+        for field in ["discount_cents", "loyalty_discount_cents", "total_fee_cents", "fee_cents", "booking_amount_cents"] {
+            body[field] = json!(1);
+        }
+        body["fee_currency"] = json!("AED");
+        body["tenant_currency"] = json!("AED");
+        assert_fee(body, 50_000).await;
+    }
+
+    #[tokio::test]
+    async fn an_aed_tenant_keeps_the_piece_tariff_and_air_adds_nothing() {
+        let c = ctx();
+        let (created, bill) = book(&c, Some("AED"), &box_body("express", &[20_000, 26_000])).await;
+        assert_eq!((created["fee_cents"].as_i64(), created["fee_currency"].as_str()), (Some(25_000), Some("AED")));
+        assert_eq!((bill["total"].as_i64(), bill["currency"].as_str()), (Some(25_000), Some("AED")));
+    }
+
+    #[tokio::test]
+    async fn cancelling_an_unpaid_box_quotes_no_refund() {
+        let c = ctx();
+        let t = token(&c.jwt, "customer", None, uuid::Uuid::new_v4());
+        let (status, created) = post(&c.server, "/v1/shipments", &t, &box_body("balikbayan", &[20_000])).await;
+        assert_eq!(status, 201);
+        let preview: Value = c.server
+            .get(&format!("/v1/shipments/{}/cancellation-preview", created["id"].as_str().unwrap()))
+            .add_header(axum::http::header::AUTHORIZATION, format!("Bearer {t}").parse().unwrap())
+            .await.json();
+        assert!(preview["refund_cents"].is_null() && preview["fee_cents"].is_null(), "{preview}");
+    }
+
+    #[tokio::test]
+    async fn a_paid_online_box_stores_the_quoted_amount_and_a_replay_repeats_it() {
+        let c = ctx();
+        let (payments_url, _) = mock_payments().await;
+        let (server, jwt, _) = build_test_server_with_publisher_and_payments(
+            Arc::new(InMemoryShipmentRepository::new()),
+            Arc::clone(&c.events) as Arc<dyn EventPublisher>,
+            &payments_url,
+        );
+        let tenant = uuid::Uuid::new_v4();
+        let t = token(&jwt, "customer", Some("AED"), tenant);
+        let quote = quote(tenant, "balikbayan", 20_000, 11_111, "AED");
+        let mut body = box_body("balikbayan", &[20_000]);
+        body["quote_token"] = json!(quote);
+        body["idempotency_key"] = json!("box-1");
+        for _ in 0..2 {
+            let (status, created) = post(&server, "/v1/shipments", &t, &body).await;
+            assert_eq!(status, 201, "{created}");
+            assert_eq!(created["fee_cents"], 11_111, "{created}");
+        }
+    }
+
+    async fn mock_payments() -> (String, ()) {
+        use axum::{routing::post, Json, Router};
+        let app = Router::new().route("/v1/internal/payments/intents", post(|| async {
+            Json(json!({ "intent_id": uuid::Uuid::new_v4(), "checkout_url": "https://pay.test/x" }))
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move { let _ = axum::serve(listener, app).await; });
+        (format!("http://{addr}"), ())
+    }
+
+    #[tokio::test]
+    async fn the_price_route_answers_what_booking_stores() {
+        let c = ctx();
+        let t = token(&c.jwt, "customer", None, uuid::Uuid::new_v4());
+        let body = json!({
+            "service_type": "express",
+            "pieces": [{ "weight_grams": 20_000 }, { "weight_grams": 26_000 }],
+            "origin": { "country_code": "PH" }, "destination": { "country_code": "AE" },
+        });
+        let (status, price) = post(&c.server, "/v1/shipments/price", &t, &body).await;
+        assert_eq!(status, 200, "{price}");
+        assert_eq!((price["amount_cents"].as_i64(), price["currency"].as_str()), (Some(182_000), Some("PHP")));
+        let rows: Vec<i64> = price["rows"].as_array().unwrap().iter().map(|r| r["amount_cents"].as_i64().unwrap()).collect();
+        assert_eq!(rows, vec![100_000, 2_000, 80_000]);
+        assert_eq!(price["gross_cents"], 182_000);
+        assert_eq!((&price["tier_discount_cents"], &price["points_discount_cents"], &price["points_spent"]), (&json!(0), &json!(0), &json!(0)));
+        assert!(c.events.published.lock().unwrap().is_empty());
+
+        // A balikbayan booking without per-box weights: split evenly.
+        let split = json!({
+            "service_type": "balikbayan", "piece_count": 2, "weight_grams": 60_000,
+            "origin": { "country_code": "PH" }, "destination": { "country_code": "AE" },
+        });
+        assert_eq!(post(&c.server, "/v1/shipments/price", &t, &split).await.1["amount_cents"], 120_000);
+    }
+
+    #[tokio::test]
+    async fn the_price_route_refuses_the_unsigned_other_roles_and_moves() {
+        let c = ctx();
+        let body = box_body("balikbayan", &[20_000]);
+        assert_eq!(c.server.post("/v1/shipments/price").json(&body).await.status_code(), 401);
+        for role in ["driver", "merchant"] {
+            let t = token(&c.jwt, role, None, uuid::Uuid::new_v4());
+            assert_eq!(post(&c.server, "/v1/shipments/price", &t, &body).await.0, 403, "{role}");
+        }
+        let customer = token(&c.jwt, "customer", None, uuid::Uuid::new_v4());
+        let mut moving = valid_shipment_body();
+        moving["service_type"] = json!("home_move");
+        assert_eq!(post(&c.server, "/v1/shipments/price", &customer, &moving).await.0, 422);
+        let mut redeem = parcel(1_500);
+        redeem["redeem_points"] = json!(true);
+        let (status, price) = post(&c.server, "/v1/shipments/price", &customer, &redeem).await;
+        assert_eq!((status, price["amount_cents"].as_i64()), (200, Some(9_500)), "{price}");
+    }
+
+    #[tokio::test]
+    async fn a_vehicle_move_off_the_rate_card_gets_no_stored_fee() {
+        let c = ctx();
+        let (payments_url, _) = mock_payments().await;
+        let (server, jwt, _) = build_test_server_with_publisher_and_payments(
+            Arc::new(InMemoryShipmentRepository::new()),
+            Arc::clone(&c.events) as Arc<dyn EventPublisher>,
+            &payments_url,
+        );
+        let tenant = uuid::Uuid::new_v4();
+        let t = token(&jwt, "customer", None, tenant);
+        let mut body = parcel(1_500);
+        // A rate-card quote is bound to the route it was priced on.
+        let origin = serde_json::from_value(body["origin"].clone()).expect("origin");
+        let dest = serde_json::from_value(body["destination"].clone()).expect("destination");
+        body["quote_token"] = json!(quote_token::sign(TEST_QUOTE_TOKEN_SECRET.as_bytes(), &QuoteTokenPayload {
+            piece_weights: None,
+            v: quote_token::TOKEN_VERSION,
+            route: Some(quote_token::route_fingerprint(&origin, &dest)),
+            tenant_id: tenant, service_type: "standard".into(), weight_grams: 1_500, amount_cents: 99_000,
+            currency: "PHP".into(), expires_at: chrono::Utc::now() + chrono::Duration::minutes(15),
+            pricing_mode: Some("rate_card".into()), billable_grams: None, accessorial_paid_cents: None,
+            discount_cents: None, promo_code: None, account_id: None, discounts: None,
+        }));
+        let (status, created) = post(&server, "/v1/shipments", &t, &body).await;
+        assert_eq!(status, 201, "{created}");
+        assert!(created.get("fee_cents").is_none(), "{created}");
+        assert_eq!(kind_of(&created["pending_dispatch_events"]["shipment_created"]), Some("move"));
+    }
+
+    /// The move screen with online payment refused: `standard`, sizes, no token,
+    /// no declared value.
+    #[tokio::test]
+    async fn a_move_without_a_token_is_a_move_and_is_billed_as_before() {
+        let mut body = parcel(30_000);
+        body.as_object_mut().unwrap().remove("declared_value_cents");
+        body["length_cm"] = json!(100);
+        body["width_cm"] = json!(60);
+        body["height_cm"] = json!(60);
+        let mut prompted = parcel(1_500);
+        prompted["intake"] = json!({ "source": "prompt_ai" });
+        let mut home = valid_shipment_body();
+        home["weight_grams"] = json!(1_000);
+        for body in [body, prompted] {
+            let c = ctx();
+            let (created, bill) = book(&c, None, &body).await;
+            assert!(created.get("fee_cents").is_none(), "{created}");
+            assert_eq!(kind_of(&created_event(&c)), Some("move"));
+            // The 5 % fuel is still on it: not the customer price.
+            assert!(bill["fuel_surcharge"].as_i64() > Some(0), "{bill}");
+        }
+        // Nothing shows it is a parcel: in doubt, a move.
+        let c = ctx();
+        book(&c, None, &home).await;
+        assert_eq!(kind_of(&created_event(&c)), Some("move"));
+    }
+
+    fn quote(tenant: uuid::Uuid, service: &str, grams: u32, cents: i64, currency: &str) -> String {
+        quote_token::sign(TEST_QUOTE_TOKEN_SECRET.as_bytes(), &QuoteTokenPayload {
+            piece_weights: None,
+            v: quote_token::TOKEN_VERSION, route: None, tenant_id: tenant,
+            service_type: service.into(), weight_grams: grams, amount_cents: cents,
+            currency: currency.into(), expires_at: chrono::Utc::now() + chrono::Duration::minutes(15),
+            pricing_mode: Some("parcel_tariff".into()), billable_grams: None, accessorial_paid_cents: None,
+            discount_cents: None, promo_code: None, account_id: None, discounts: None,
+        })
     }
 }

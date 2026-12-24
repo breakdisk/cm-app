@@ -11,7 +11,7 @@ use logisticos_pod::{
     api::http::{router, AppState},
     application::services::PodService,
     domain::{
-        entities::{OtpCode, PodStatus, PopStatus, ProofOfDelivery, ProofOfPickup},
+        entities::{OtpCode, PodPhoto, PodStatus, PopStatus, ProofOfDelivery, ProofOfPickup},
         repositories::{
             OtpRepository, PickupRepository, PodRepository, ShipmentBillingContext,
             ShipmentBillingContextSource, TelemetryEntry, TelemetryRepository,
@@ -23,7 +23,7 @@ use logisticos_pod::{
         storage::{PresignedUpload, StorageAdapter},
     },
 };
-use logisticos_events::producer::KafkaProducer;
+use logisticos_pod::domain::events::OutboxEvent;
 
 const JWT_SECRET: &str = "test-secret-key-for-logisticos-testing";
 /// The recipient phone order-intake holds on every booking in this suite.
@@ -46,6 +46,10 @@ impl PodRepository for InMemoryPodRepo {
     async fn find_by_shipment(&self, tenant_id: Uuid, sid: Uuid) -> anyhow::Result<Option<ProofOfDelivery>> {
         Ok(self.store.lock().unwrap().values()
             .find(|p| p.tenant_id == tenant_id && p.shipment_id == sid).cloned())
+    }
+    async fn save_submitted(&self, pod: &ProofOfDelivery, _event: &OutboxEvent) -> anyhow::Result<bool> {
+        self.save(pod).await?;
+        Ok(true)
     }
     async fn save(&self, pod: &ProofOfDelivery) -> anyhow::Result<()> {
         self.store.lock().unwrap().insert(pod.id, pod.clone());
@@ -88,7 +92,6 @@ impl OtpRepository for InMemoryOtpRepo {
     }
 }
 
-/// Nothing in this suite drives the POP routes; these only satisfy `PodService::new`.
 #[derive(Default, Clone)]
 struct InMemoryPickupRepo {
     store: Arc<Mutex<HashMap<Uuid, ProofOfPickup>>>,
@@ -107,6 +110,10 @@ impl PickupRepository for InMemoryPickupRepo {
         Ok(self.store.lock().unwrap().values()
             .find(|p| p.tenant_id == tenant_id && p.shipment_id == sid && p.status == PopStatus::Submitted)
             .cloned())
+    }
+    async fn save_submitted(&self, pop: &ProofOfPickup, _event: &OutboxEvent) -> anyhow::Result<bool> {
+        self.save(pop).await?;
+        Ok(true)
     }
     async fn save(&self, pop: &ProofOfPickup) -> anyhow::Result<()> {
         self.store.lock().unwrap().insert(pop.id, pop.clone());
@@ -183,15 +190,6 @@ impl SmsAdapter for MockSms {
     }
 }
 
-/// rdkafka's in-process mock broker. Leaked so it outlives every router built from it.
-fn mock_brokers() -> String {
-    let cluster = rdkafka::mocking::MockCluster::new(1).expect("mock kafka cluster");
-    let brokers = cluster.bootstrap_servers();
-    assert!(!brokers.is_empty());
-    Box::leak(Box::new(cluster));
-    brokers
-}
-
 // ─────────────────────────────────────────────────────────────────────────────
 // App builder
 // ─────────────────────────────────────────────────────────────────────────────
@@ -226,17 +224,17 @@ impl TestHarness {
         self
     }
 
-    fn build_app(&self) -> Router {
-        let kafka = Arc::new(KafkaProducer::new(&mock_brokers()).expect("kafka producer"));
+    fn build_app(&self) -> Router { self.build_app_with(InMemoryPickupRepo::default()) }
+
+    fn build_app_with(&self, pickups: InMemoryPickupRepo) -> Router {
         let svc = Arc::new(PodService::new(
             Arc::new(self.pod_repo.clone()),
             Arc::new(self.otp_repo.clone()),
-            Arc::new(InMemoryPickupRepo::default()),
+            Arc::new(pickups),
             Arc::new(InMemoryTelemetry::default()),
             Arc::new(self.storage.clone()),
             Arc::new(self.storage.clone()),
             Arc::new(self.sms.clone()),
-            kafka,
             Some(Arc::new(BookingSource)),
             self.pin_policy.clone(),
         ));
@@ -475,7 +473,7 @@ async fn attach_photo_to_pod() {
 
     let payload = serde_json::json!({
         "pod_id": pod_id,
-        "s3_key": "pod/test/photo.jpg",
+        "s3_key": format!("{}a.jpg", pod.upload_key_prefix()),
         "content_type": "image/jpeg",
         "size_bytes": 204800
     });
@@ -741,4 +739,115 @@ async fn submit_pod_accepts_the_pin_issued_for_the_shipment() {
     assert_eq!(b["data"]["status"], "submitted");
     let saved = h.pod_repo.find_by_id(h.tenant_id, pod_id).await.unwrap().unwrap();
     assert!(saved.otp_verified);
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Evidence may be added only by the proof's own driver
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn another_driver_cannot_add_evidence_to_a_proof() {
+    let h = TestHarness::new();
+    let pod = ProofOfDelivery::new(
+        h.tenant_id, Uuid::new_v4(), Uuid::new_v4(), h.driver_id,
+        "Test".into(), 14.5995, 120.9842, true, false, None, true, true,
+    );
+    h.pod_repo.save(&pod).await.unwrap();
+    let intruder = format!("Bearer {}", h.make_jwt_as(Uuid::new_v4(), &["driver"]));
+
+    for (method, path, body) in [
+        (Method::PUT, "signature", serde_json::json!({ "signature_data": "data:," })),
+        (Method::POST, "upload-url", serde_json::json!({ "content_type": "image/jpeg" })),
+        (Method::POST, "photos", serde_json::json!({
+            "s3_key": "k", "content_type": "image/jpeg", "size_bytes": 1,
+        })),
+    ] {
+        let req = Request::builder().method(method)
+            .uri(format!("/v1/pods/{}/{path}", pod.id))
+            .header(header::AUTHORIZATION, intruder.clone())
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(TestHarness::jbody(&body)).unwrap();
+        let (status, _) = h.call(req).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{path}");
+    }
+
+    let stored = h.pod_repo.find_by_id(h.tenant_id, pod.id).await.unwrap().unwrap();
+    assert!(stored.signature_data.is_none() && stored.photos.is_empty());
+}
+
+#[tokio::test]
+async fn a_photo_key_from_elsewhere_is_never_recorded_or_shown() {
+    let h = TestHarness::new();
+    let mut pod = ProofOfDelivery::new(
+        h.tenant_id, Uuid::new_v4(), Uuid::new_v4(), h.driver_id,
+        "Test".into(), 14.5995, 120.9842, true, false, None, true, true,
+    );
+    h.pod_repo.save(&pod).await.unwrap();
+    let other = format!("pod/{}/{}/{}/a.jpg", Uuid::new_v4(), pod.shipment_id, pod.id);
+    let climbing = format!("{}../a.jpg", pod.upload_key_prefix());
+
+    for key in [&other, &climbing] {
+        let req = Request::builder().method(Method::POST)
+            .uri(format!("/v1/pods/{}/photos", pod.id))
+            .header(header::AUTHORIZATION, h.bearer())
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(TestHarness::jbody(&serde_json::json!({
+                "s3_key": key, "content_type": "image/jpeg", "size_bytes": 1,
+            }))).unwrap();
+        assert_eq!(h.call(req).await.0, StatusCode::UNPROCESSABLE_ENTITY, "{key}");
+    }
+    let stored = h.pod_repo.find_by_id(h.tenant_id, pod.id).await.unwrap().unwrap();
+    assert!(stored.photos.is_empty());
+
+    // One recorded before keys were checked gets no link either.
+    pod.attach_photo(PodPhoto {
+        id: Uuid::new_v4(), s3_key: other, content_type: "image/jpeg".into(), size_bytes: 1,
+        uploaded_at: chrono::Utc::now(),
+    });
+    h.pod_repo.save(&pod).await.unwrap();
+    let req = Request::builder().method(Method::GET)
+        .uri(format!("/v1/pods/{}", pod.id))
+        .header(header::AUTHORIZATION, h.bearer())
+        .body(axum::body::Body::empty()).unwrap();
+    let (status, body) = h.call(req).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.to_string().contains(&pod.id.to_string()), "{body}");
+    assert!(!body.to_string().contains("/a.jpg"), "{body}");
+}
+
+#[tokio::test]
+async fn another_driver_cannot_presign_a_pickup_photo() {
+    let h = TestHarness::new();
+    let pickups = InMemoryPickupRepo::default();
+    let pop = ProofOfPickup::new(
+        h.tenant_id, Uuid::new_v4(), Uuid::new_v4(), h.driver_id,
+        14.5995, 120.9842, true, false, None, "standard".into(), None, None,
+    );
+    pickups.save(&pop).await.unwrap();
+
+    for (user, expected) in [(Uuid::new_v4(), StatusCode::FORBIDDEN), (h.driver_id, StatusCode::OK)] {
+        let req = Request::builder().method(Method::POST)
+            .uri(format!("/v1/pops/{}/upload-url", pop.id))
+            .header(header::AUTHORIZATION, format!("Bearer {}", h.make_jwt_as(user, &["driver"])))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(TestHarness::jbody(&serde_json::json!({ "content_type": "image/jpeg" }))).unwrap();
+        let resp = h.build_app_with(pickups.clone()).oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), expected);
+    }
+}
+
+#[tokio::test]
+async fn an_overlong_recipient_name_is_refused_when_the_pod_is_opened() {
+    let h = TestHarness::new();
+    let body = serde_json::json!({
+        "shipment_id": Uuid::new_v4(), "task_id": Uuid::new_v4(), "recipient_name": "x".repeat(201),
+        "capture_lat": 14.5995, "capture_lng": 120.9842,
+        "delivery_lat": 14.5995, "delivery_lng": 120.9842,
+    });
+    let req = Request::builder().method(Method::POST).uri("/v1/pods")
+        .header(header::AUTHORIZATION, h.bearer())
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(TestHarness::jbody(&body)).unwrap();
+    let (status, _) = h.call(req).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
 }

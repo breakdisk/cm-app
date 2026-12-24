@@ -9,8 +9,10 @@ use crate::domain::entities::rule::{
 #[async_trait::async_trait]
 pub trait ActionExecutor: Send + Sync {
     /// Notify customer via engagement service.
+    /// `send_id` names this one message: engagement sends it once.
     async fn notify_customer(
         &self,
+        send_id: Uuid,
         tenant_id: Uuid,
         customer_id: Uuid,
         channel: &str,
@@ -209,6 +211,7 @@ pub fn build_context(tenant_id: Uuid, topic: &str, payload: &Value) -> RuleConte
         current_day: chrono::Local::now().format("%A").to_string(),
         metadata: payload.clone(),
         customer_segment_ids: Vec::new(),
+        occurrence: None,
     }
 }
 
@@ -292,7 +295,7 @@ pub async fn execute_actions(
     executor: &dyn ActionExecutor,
 ) -> anyhow::Result<ExecutionReport> {
     let mut report = ExecutionReport::default();
-    for action in &rule.actions {
+    for (position, action) in rule.actions.iter().enumerate() {
         let label = format!("{action:?}");
         // Some(reason) when the action cannot run for this event.
         let skip_reason: Option<&str> = match action {
@@ -306,7 +309,13 @@ pub async fn execute_actions(
             RuleAction::NotifyCustomer { channel, template_id } => {
                 match (ctx.customer_id, ctx.shipment_id) {
                     (Some(customer_id), Some(_)) => {
+                        // The same for this event, rule and action however often
+                        // the event is delivered.
+                        let send_id = ctx.occurrence.map_or_else(Uuid::new_v4, |o| {
+                            Uuid::new_v5(&rule.id, format!("notify/{o}/{position}").as_bytes())
+                        });
                         executor.notify_customer(
+                            send_id,
                             ctx.tenant_id,
                             customer_id,
                             channel,
@@ -407,7 +416,8 @@ pub struct FiredRule {
 /// facts, match rules for the tenant, check conditions, execute actions.
 ///
 /// `data` is the envelope's `data`; `event_id` is the envelope's `id` (needed to
-/// make attempt counting idempotent under redelivery).
+/// make attempt counting idempotent under redelivery). `occurrence` identifies
+/// this event to the actions, and is the same when it is delivered again.
 #[allow(clippy::too_many_arguments)]
 pub async fn process_event(
     rules: &RuleRepository,
@@ -417,6 +427,7 @@ pub async fn process_event(
     tenant_id: Uuid,
     topic: &str,
     event_id: Option<Uuid>,
+    occurrence: Uuid,
     data: Value,
 ) -> Vec<FiredRule> {
     let mut data = data;
@@ -447,6 +458,7 @@ pub async fn process_event(
 
     let matching = rules.rules_for_topic(tenant_id, topic, &data).await;
     let mut ctx = build_context(tenant_id, topic, &data);
+    ctx.occurrence = Some(occurrence);
     enrich_segments(&mut ctx, &matching, seg_checker).await;
 
     let mut fired = Vec::new();
@@ -582,7 +594,7 @@ mod tests {
 
     #[async_trait::async_trait]
     impl ActionExecutor for NoopExecutor {
-        async fn notify_customer(&self, _: Uuid, _: Uuid, _: &str, _: &str, _: &RuleContext) -> anyhow::Result<()> { Ok(()) }
+        async fn notify_customer(&self, _: Uuid, _: Uuid, _: Uuid, _: &str, _: &str, _: &RuleContext) -> anyhow::Result<()> { Ok(()) }
         async fn reschedule_delivery(&self, _: Uuid, _: u32) -> anyhow::Result<()> { Ok(()) }
         async fn alert_dispatcher(&self, _: Uuid, _: &str, _: &str) -> anyhow::Result<()> {
             self.alerts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);

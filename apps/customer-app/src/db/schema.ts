@@ -21,6 +21,8 @@ export const schema = [
       createdAt TEXT NOT NULL,
       syncedAt TEXT,
       isPending INTEGER DEFAULT 0,
+      requestJson TEXT,
+      passportJson TEXT,
       UNIQUE(awb)
     );
   `,

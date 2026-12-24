@@ -43,7 +43,7 @@ use uuid::Uuid;
 
 use crate::application::services::order_payments::OrderPayments;
 use crate::application::services::order_refunds::{settle_payment, RefundPolicy};
-use crate::application::services::{CourierDispatch, FIRST_OFFER_RADIUS_KM};
+use crate::application::services::{authorization_followup, CourierDispatch};
 use crate::domain::entities::telemetry::event_type;
 use crate::domain::entities::{Order, OrderStatus, PaymentStatus, TelemetryEvent};
 use crate::domain::repositories::{OrderRepository, TelemetryRepository};
@@ -160,11 +160,12 @@ async fn handle_refunded(
     Ok(())
 }
 
-/// Funds are ring-fenced — offer the job. Idempotent: an order already past
-/// `Placed` (already offered by an earlier delivery of this same event, or
-/// resolved some other way since) is a no-op on the offer, though the
-/// (already-idempotent) `payment_authorized` transition still runs so a
-/// stale `payment_intent_id`/`payment_authorized_at` is never left behind.
+/// Funds are ring-fenced. Saved first, so a failed offer cannot strand the
+/// order as unpaid; then the stores are told and the job offered
+/// (`authorization_followup`), and the recovery sweep finishes what failed.
+///
+/// Idempotent: a redelivery only does what is still owed, which after a
+/// complete first delivery is nothing.
 #[allow(clippy::too_many_arguments)]
 async fn handle_authorized(
     tenant_id: Uuid,
@@ -188,6 +189,7 @@ async fn handle_authorized(
     }
 
     let already_offered = order.status != OrderStatus::Placed;
+    let first_word = order.payment_status == PaymentStatus::Pending;
 
     order.payment_authorized(intent_id).map_err(|e| anyhow::anyhow!("{e}"))?;
 
@@ -196,73 +198,20 @@ async fn handle_authorized(
         return Ok(());
     }
 
-    // A dine-in order is paid online but never dispatched: the food crosses a
-    // room. It has no delivery point by construction, so it must skip the
-    // courier offer entirely rather than fall into the "no delivery point"
-    // error path below — which returned early and therefore never reached the
-    // notification loop, leaving a paid table order the kitchen was never told
-    // about.
-    let offered: Vec<uuid::Uuid> = if order.fulfilment.needs_a_courier() {
-        let (Some(lat), Some(lng)) = (order.delivery_lat, order.delivery_lng) else {
-            // Cannot happen for a delivery order placed through this feature —
-            // `place` always sets both — but an order is never worth
-            // crash-looping the consumer over. Leave it `Placed`; the recovery
-            // sweep's no-courier timeout will eventually void it.
-            tracing::error!(%order_id, "authorized delivery order has no delivery point — cannot offer a courier");
-            orders.save(&order).await?;
-            return Ok(());
-        };
-
-        let offered = dispatch
-            .offer(
-                tenant_id, order.id, lat, lng, FIRST_OFFER_RADIUS_KM,
-                order.courier_trip_cents, order.tip_cents, order.cod_amount_cents(),
-                order.pending_offer_card.clone(), order.outstanding_pickups(),
-            )
-            .await?;
-
-        if offered.is_empty() {
-            // Not fatal: this converges with the ordinary "offered but nobody
-            // accepted" case, and the recovery sweep's no-courier timeout voids
-            // either one the same way.
-            tracing::warn!(%order_id, "payment authorized but no courier could be offered");
-        } else {
-            order.courier_task_id = offered.first().copied();
-            if let Err(e) = order.courier_offered() {
-                tracing::error!(err = %e, %order_id, "could not mark the order awaiting a courier");
-            }
-        }
-        offered
-    } else {
-        tracing::info!(%order_id, "dine-in order paid — no courier to offer, telling the kitchen");
-        Vec::new()
-    };
-
-    orders.save(&order).await?;
-
-    // Now the stores are told, and not before. Until the hold landed, this
-    // order was a checkout page the customer might still abandon; a kitchen
-    // told to start cooking then would be cooking for nothing.
-    //
-    // Reached only on the first delivery of this event — an order already past
-    // `Placed` returned above — so a redelivery does not re-notify a store that
-    // is already cooking.
-    for leg in &order.legs {
-        if let Err(err) = vendor_events.leg_received(&super::LegRef::of(leg)).await {
-            tracing::warn!(err = %err, %order_id, vendor_id = %leg.vendor_id,
-                "vendor.leg.received publish failed — the queue is still correct");
-        }
+    if first_word {
+        // Raised before the save: a crash in between leaves the order unpaid,
+        // and the redelivery starts again.
+        orders.set_authorization_owed(tenant_id, order_id).await?;
+        orders.save(&order).await?;
     }
 
-    let e = TelemetryEvent::new(
-        tenant_id, order_id, event_type::PAYMENT_AUTHORIZED, None, None,
-        serde_json::json!({ "intent_id": intent_id, "offered_to": offered.len() }),
-    );
-    if let Err(err) = telemetry.append(&e).await {
-        tracing::error!(err = %err, %order_id, "payment-authorized telemetry failed");
-    }
-
-    Ok(())
+    authorization_followup::complete(
+        &authorization_followup::Deps {
+            orders: &**orders, telemetry: &**telemetry, dispatch: &**dispatch, vendor_events,
+        },
+        &order,
+    )
+    .await
 }
 
 /// The order ended before its hold landed: release it.
@@ -371,7 +320,7 @@ mod tests {
     async fn authorize_ended(order: Order, payments: Arc<Payments>, times: usize)
         -> (Vec<anyhow::Result<()>>, Order, usize, Uuid) {
         let (order_id, intent) = (order.id, Uuid::new_v4());
-        let orders: Arc<dyn OrderRepository> = Arc::new(Orders(Mutex::new(vec![order])));
+        let orders: Arc<dyn OrderRepository> = Arc::new(Orders(Mutex::new(vec![order]), Mutex::default(), Mutex::default()));
         let telemetry: Arc<dyn TelemetryRepository> = Arc::new(Telemetry::default());
         let dispatch = Arc::new(Dispatch::default());
         let dispatch_trait: Arc<dyn CourierDispatch> = dispatch.clone();
@@ -447,10 +396,34 @@ mod tests {
         async fn vendor_payout_accrued(&self, _: Uuid, _: Uuid, _: &str, _: i64) -> anyhow::Result<()> { Ok(()) }
     }
 
+    /// The orders, then those whose stores are untold and those owed an offer.
     #[derive(Default)]
-    struct Orders(Mutex<Vec<Order>>);
+    struct Orders(Mutex<Vec<Order>>, Mutex<Vec<Uuid>>, Mutex<Vec<Uuid>>);
     #[async_trait::async_trait]
     impl OrderRepository for Orders {
+        async fn set_authorization_owed(&self, _: Uuid, id: Uuid) -> anyhow::Result<()> {
+            self.1.lock().unwrap().push(id);
+            self.2.lock().unwrap().push(id);
+            Ok(())
+        }
+        async fn claim_store_notice(&self, _: Uuid, id: Uuid) -> anyhow::Result<bool> {
+            let mut untold = self.1.lock().unwrap();
+            let before = untold.len();
+            untold.retain(|o| *o != id);
+            Ok(untold.len() < before)
+        }
+        async fn offer_owed(&self, _: Uuid, id: Uuid) -> anyhow::Result<bool> {
+            Ok(self.2.lock().unwrap().contains(&id))
+        }
+        async fn record_offer(&self, _: Uuid, id: Uuid, task: Option<Uuid>) -> anyhow::Result<bool> {
+            self.2.lock().unwrap().retain(|o| *o != id);
+            let mut list = self.0.lock().unwrap();
+            if let (Some(o), Some(task)) = (list.iter_mut().find(|o| o.id == id), task) {
+                o.courier_task_id = Some(task);
+                o.courier_offered().map_err(|e| anyhow::anyhow!("{e}"))?;
+            }
+            Ok(false)
+        }
         async fn save(&self, o: &Order) -> anyhow::Result<()> {
             let mut list = self.0.lock().unwrap();
             if let Some(existing) = list.iter_mut().find(|e| e.id == o.id) {
@@ -552,7 +525,7 @@ mod tests {
         let order = online_order();
         let order_id = order.id;
         let vendor_id = order.legs[0].vendor_id;
-        let orders: Arc<dyn OrderRepository> = Arc::new(Orders(Mutex::new(vec![order])));
+        let orders: Arc<dyn OrderRepository> = Arc::new(Orders(Mutex::new(vec![order]), Mutex::default(), Mutex::default()));
         let telemetry: Arc<dyn TelemetryRepository> = Arc::new(Telemetry::default());
         let dispatch = Arc::new(Dispatch::default());
         let dispatch_trait: Arc<dyn CourierDispatch> = dispatch.clone();
@@ -579,7 +552,7 @@ mod tests {
     async fn a_redelivered_authorization_does_not_re_offer() {
         let order = online_order();
         let order_id = order.id;
-        let orders: Arc<dyn OrderRepository> = Arc::new(Orders(Mutex::new(vec![order])));
+        let orders: Arc<dyn OrderRepository> = Arc::new(Orders(Mutex::new(vec![order]), Mutex::default(), Mutex::default()));
         let telemetry: Arc<dyn TelemetryRepository> = Arc::new(Telemetry::default());
         let dispatch = Arc::new(Dispatch::default());
         let dispatch_trait: Arc<dyn CourierDispatch> = dispatch.clone();
@@ -603,7 +576,7 @@ mod tests {
     async fn failed_cancels_the_order_without_ever_offering_a_courier() {
         let order = online_order();
         let order_id = order.id;
-        let orders: Arc<dyn OrderRepository> = Arc::new(Orders(Mutex::new(vec![order])));
+        let orders: Arc<dyn OrderRepository> = Arc::new(Orders(Mutex::new(vec![order]), Mutex::default(), Mutex::default()));
         let telemetry: Arc<dyn TelemetryRepository> = Arc::new(Telemetry::default());
         let dispatch = Arc::new(Dispatch::default());
         let dispatch_trait: Arc<dyn CourierDispatch> = dispatch.clone();
@@ -689,7 +662,7 @@ mod tests {
     async fn refunded_completes_a_pending_refund_records_the_amount_and_tells_the_customer() {
         let (order, intent) = refund_pending_order();
         let order_id = order.id;
-        let orders: Arc<dyn OrderRepository> = Arc::new(Orders(Mutex::new(vec![order])));
+        let orders: Arc<dyn OrderRepository> = Arc::new(Orders(Mutex::new(vec![order]), Mutex::default(), Mutex::default()));
         let rec = Arc::new(RefundedEvents::default());
         let events: Arc<dyn super::super::OrderEvents> = rec.clone();
 
@@ -708,7 +681,7 @@ mod tests {
     async fn a_duplicate_refunded_event_does_not_notify_twice() {
         let (order, intent) = refund_pending_order();
         let order_id = order.id;
-        let orders: Arc<dyn OrderRepository> = Arc::new(Orders(Mutex::new(vec![order])));
+        let orders: Arc<dyn OrderRepository> = Arc::new(Orders(Mutex::new(vec![order]), Mutex::default(), Mutex::default()));
         let rec = Arc::new(RefundedEvents::default());
         let events: Arc<dyn super::super::OrderEvents> = rec.clone();
 
@@ -727,7 +700,7 @@ mod tests {
         let (mut order, intent) = refund_pending_order();
         order.payment_status = PaymentStatus::Captured;
         let order_id = order.id;
-        let orders: Arc<dyn OrderRepository> = Arc::new(Orders(Mutex::new(vec![order])));
+        let orders: Arc<dyn OrderRepository> = Arc::new(Orders(Mutex::new(vec![order]), Mutex::default(), Mutex::default()));
         let events = noop_events();
 
         deliver_refunded(&orders, &events, refunded_event(order_id, intent, "omnideliv_order", 1_000)).await;
@@ -740,7 +713,7 @@ mod tests {
     async fn another_purposes_refund_is_not_ours() {
         let (order, intent) = refund_pending_order();
         let order_id = order.id;
-        let orders: Arc<dyn OrderRepository> = Arc::new(Orders(Mutex::new(vec![order])));
+        let orders: Arc<dyn OrderRepository> = Arc::new(Orders(Mutex::new(vec![order]), Mutex::default(), Mutex::default()));
         let events = noop_events();
 
         deliver_refunded(&orders, &events, refunded_event(order_id, intent, "shipping_fee", 1_000)).await;
@@ -753,7 +726,7 @@ mod tests {
     async fn a_refund_of_a_different_intent_does_not_settle_this_order() {
         let (order, _intent) = refund_pending_order();
         let order_id = order.id;
-        let orders: Arc<dyn OrderRepository> = Arc::new(Orders(Mutex::new(vec![order])));
+        let orders: Arc<dyn OrderRepository> = Arc::new(Orders(Mutex::new(vec![order]), Mutex::default(), Mutex::default()));
         let events = noop_events();
 
         deliver_refunded(&orders, &events, refunded_event(order_id, Uuid::new_v4(), "omnideliv_order", 1_000)).await;
@@ -770,7 +743,7 @@ mod tests {
         let intent = Uuid::new_v4();
         order.payment_authorized(intent).unwrap();
         let order_id = order.id;
-        let orders: Arc<dyn OrderRepository> = Arc::new(Orders(Mutex::new(vec![order])));
+        let orders: Arc<dyn OrderRepository> = Arc::new(Orders(Mutex::new(vec![order]), Mutex::default(), Mutex::default()));
         let events = noop_events();
 
         deliver_refunded(&orders, &events, refunded_event(order_id, intent, "omnideliv_order", 1_000)).await;

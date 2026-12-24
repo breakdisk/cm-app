@@ -10,6 +10,9 @@ export interface OrderFacts {
   payment_status: string;
   delivery_lat:   number | null;
   delivery_lng:   number | null;
+  grand_total_cents?: number;
+  /** Cash due at the door. Absent from an older server. */
+  cod_amount_cents?:  number;
 }
 
 export type Resolution = "retry" | "failed";
@@ -57,7 +60,12 @@ export const statusText = (s: string) => STATUS[s] ?? "Unknown status";
 export const reasonText = (r: string) => REASON[r] ?? "Other problem";
 
 export function paymentText(o: OrderFacts): string {
-  if (o.payment_method === "cod") return "Cash on delivery";
+  if (o.payment_method === "cod") {
+    // A refused store takes its goods off what the courier collects.
+    return o.cod_amount_cents != null && o.cod_amount_cents !== o.grand_total_cents
+      ? `Cash on delivery, ${money(o.cod_amount_cents)} to collect`
+      : "Cash on delivery";
+  }
   return `Online, ${PAYMENT[o.payment_status] ?? "payment state unknown"}`;
 }
 

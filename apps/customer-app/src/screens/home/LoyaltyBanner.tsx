@@ -2,18 +2,21 @@ import React from 'react';
 import { View, Text, TouchableOpacity, StyleSheet } from 'react-native';
 import { LinearGradient } from 'expo-linear-gradient';
 import { Ionicons } from '@expo/vector-icons';
-import { getTier, getNextTier, ptsToNextTier, tierProgress } from '../../utils/loyalty';
+import type { MyPoints } from '../../services/api/points';
+import { tierLook, tierProgress } from '../../utils/tierLook';
 
 interface LoyaltyBannerProps {
-  points: number;
+  /** Null until the server answers. */
+  points: MyPoints | null;
+  failed: boolean;
   onPress?: () => void;
 }
 
-export default function LoyaltyBanner({ points, onPress }: LoyaltyBannerProps) {
-  const tier     = getTier(points);
-  const nextTier = getNextTier(points);
-  const progress = tierProgress(points);
-  const toNext   = ptsToNextTier(points);
+export default function LoyaltyBanner({ points, failed, onPress }: LoyaltyBannerProps) {
+  if (!points) return failed ? <Text style={s.progressText}>Your points can't be loaded right now.</Text> : null;
+  if (!points.enabled) return null;
+  const tier     = tierLook(points.tier);
+  const nextTier = points.next_tier;
 
   // Gradient colors per tier
   const gradients: Record<string, [string, string]> = {
@@ -22,7 +25,7 @@ export default function LoyaltyBanner({ points, onPress }: LoyaltyBannerProps) {
     Gold:     ["#92610A", "#FFAB00"],
     Platinum: ["#0891B2", "#00E5FF"],
   };
-  const [gradStart, gradEnd] = gradients[tier.label] ?? ["#A855F7", "#00E5FF"];
+  const [gradStart, gradEnd] = gradients[points.tier] ?? ["#A855F7", "#00E5FF"];
 
   return (
     <TouchableOpacity onPress={onPress} activeOpacity={0.85}>
@@ -35,16 +38,16 @@ export default function LoyaltyBanner({ points, onPress }: LoyaltyBannerProps) {
         <View style={s.topRow}>
           <View style={s.tierBadge}>
             <Ionicons name={tier.icon as any} size={14} color={tier.color} />
-            <Text style={[s.tierLabel, { color: tier.color }]}>{tier.label}</Text>
+            <Text style={[s.tierLabel, { color: tier.color }]}>{points.tier}</Text>
           </View>
           <Text style={s.discountBadge}>
-            {tier.discount > 0 ? `${tier.discount}% off all bookings` : "Earn points on every booking"}
+            {points.percent > 0 ? `${points.percent}% off your bookings` : "Earn points on every delivery"}
           </Text>
         </View>
 
         {/* Points */}
         <View style={s.ptsRow}>
-          <Text style={s.ptsValue}>{points.toLocaleString()}</Text>
+          <Text style={s.ptsValue}>{points.balance.toLocaleString()}</Text>
           <Text style={s.ptsLabel}>points</Text>
         </View>
 
@@ -52,17 +55,17 @@ export default function LoyaltyBanner({ points, onPress }: LoyaltyBannerProps) {
         {nextTier && (
           <View style={s.progressSection}>
             <View style={s.progressBar}>
-              <View style={[s.progressFill, { width: `${Math.round(progress * 100)}%` as any, backgroundColor: tier.color }]} />
+              <View style={[s.progressFill, { width: `${tierProgress(points)}%` as any, backgroundColor: tier.color }]} />
             </View>
             <Text style={s.progressText}>
-              {toNext} pts to {nextTier.label}
+              {nextTier.points_to_go} pts to {nextTier.name}
             </Text>
           </View>
         )}
 
         {!nextTier && (
           <Text style={[s.maxTierText, { color: tier.color }]}>
-            Maximum tier reached · All perks unlocked
+            Maximum tier reached
           </Text>
         )}
       </LinearGradient>

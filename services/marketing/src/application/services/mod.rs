@@ -8,7 +8,7 @@ use logisticos_events::topics;
 use logisticos_types::TenantId;
 
 use crate::domain::{
-    entities::{Campaign, CampaignId, CampaignRecipient, Channel, MessageTemplate, TargetingRule, WeeklyStat},
+    entities::{Campaign, CampaignId, CampaignRecipient, Channel, JourneyEnrollment, MessageTemplate, TargetingRule, WeeklyStat},
     repositories::CampaignRepository,
 };
 
@@ -30,6 +30,15 @@ pub struct CreateCampaignCommand {
 #[derive(Debug, Deserialize)]
 pub struct ScheduleCampaignCommand {
     pub scheduled_at: DateTime<Utc>,
+}
+
+/// The key one run of a journey's send step is sent under. Reading the same due
+/// enrollment again (a crash before the step advanced, or a second replica)
+/// gives the same key. Enrolling the customer again, or looping back to the
+/// step, gives a new one, because both set a new due time.
+pub fn journey_send_key(enrollment: &JourneyEnrollment, step_order: i32) -> Uuid {
+    let due = enrollment.next_action_at.map_or(0, |t| t.timestamp_micros());
+    Uuid::new_v5(&enrollment.id, format!("{step_order}/{due}").as_bytes())
 }
 
 pub struct CampaignService {
@@ -69,6 +78,15 @@ impl CampaignService {
             .ok_or_else(|| AppError::NotFound { resource: "Campaign", id: id.to_string() })
     }
 
+    /// The campaign, refused if it belongs to another tenant.
+    pub async fn get_owned(&self, tenant_id: &TenantId, id: Uuid) -> AppResult<Campaign> {
+        let campaign = self.get(id).await?;
+        if &campaign.tenant_id != tenant_id {
+            return Err(AppError::Forbidden { resource: "campaign".to_owned() });
+        }
+        Ok(campaign)
+    }
+
     pub async fn list(&self, tenant_id: &TenantId, limit: i64, offset: i64) -> AppResult<Vec<Campaign>> {
         self.repo
             .list(tenant_id, limit.clamp(1, 100), offset.max(0))
@@ -87,11 +105,36 @@ impl CampaignService {
             .map_err(AppError::internal)
     }
 
-    pub async fn schedule(&self, id: Uuid, cmd: ScheduleCampaignCommand) -> AppResult<Campaign> {
-        let mut campaign = self.get(id).await?;
-        campaign.schedule(cmd.scheduled_at)
-            .map_err(|e| AppError::BusinessRule(e.to_string()))?;
-        self.repo.save(&campaign).await.map_err(AppError::internal)?;
+    pub async fn schedule(
+        &self,
+        tenant_id: &TenantId,
+        id:        Uuid,
+        cmd:       ScheduleCampaignCommand,
+    ) -> AppResult<Campaign> {
+        self.transition(tenant_id, id, |c| c.schedule(cmd.scheduled_at)).await
+    }
+
+    /// Change the status of the tenant's own campaign, refusing if another
+    /// request changed it since it was read. A plain save would let two activations both send, or let a
+    /// late schedule put a sent campaign back in the poller's queue.
+    async fn transition(
+        &self,
+        tenant_id: &TenantId,
+        id:        Uuid,
+        change:    impl FnOnce(&mut Campaign) -> anyhow::Result<()> + Send,
+    ) -> AppResult<Campaign> {
+        let mut campaign = self.get_owned(tenant_id, id).await?;
+        let before = campaign.status.clone();
+        change(&mut campaign).map_err(|e| AppError::BusinessRule(e.to_string()))?;
+        let saved = self.repo
+            .save_if_status(&campaign, &before)
+            .await
+            .map_err(AppError::internal)?;
+        if !saved {
+            return Err(AppError::BusinessRule(
+                "Campaign was changed by another request — reload it and try again".to_owned(),
+            ));
+        }
         Ok(campaign)
     }
 
@@ -135,12 +178,12 @@ impl CampaignService {
     /// content per variant rather than just recording variant assignment for stats.
     pub async fn activate(
         &self,
+        tenant_id: &TenantId,
         id: Uuid,
         variant_plan: Option<Vec<(String, Vec<CampaignRecipient>)>>,
     ) -> AppResult<Campaign> {
-        let mut campaign = self.get(id).await?;
-        campaign.activate().map_err(|e| AppError::BusinessRule(e.to_string()))?;
-        self.repo.save(&campaign).await.map_err(AppError::internal)?;
+        // Claims the send: of two concurrent activations only one gets past here.
+        let campaign = self.transition(tenant_id, id, Campaign::activate).await?;
 
         // Publish CAMPAIGN_TRIGGERED event(s) so the engagement service starts sending.
         // Embed recipients with full contact details so the engagement consumer can
@@ -214,11 +257,8 @@ impl CampaignService {
         Ok(campaign)
     }
 
-    pub async fn cancel(&self, id: Uuid) -> AppResult<Campaign> {
-        let mut campaign = self.get(id).await?;
-        campaign.cancel().map_err(|e| AppError::BusinessRule(e.to_string()))?;
-        self.repo.save(&campaign).await.map_err(AppError::internal)?;
-        Ok(campaign)
+    pub async fn cancel(&self, tenant_id: &TenantId, id: Uuid) -> AppResult<Campaign> {
+        self.transition(tenant_id, id, Campaign::cancel).await
     }
 
     /// Mark a campaign as completed after the engagement service finishes fan-out.
@@ -242,21 +282,49 @@ impl CampaignService {
         self.repo.weekly_stats(tenant_id).await.map_err(AppError::internal)
     }
 
-    /// Publish a pre-built CAMPAIGN_TRIGGERED payload to Kafka.
+    /// Publish a single-recipient CAMPAIGN_TRIGGERED for the internal
+    /// `trigger_for_recipient` endpoint, at most once per `idempotency_key`.
+    /// `Ok(false)` means the key was already used and nothing was sent.
     ///
-    /// Called by the internal `trigger_for_recipient` endpoint when the
-    /// business-logic rules engine fires a TriggerCampaign action.
-    /// The payload is already fully assembled by the HTTP handler (campaign
-    /// metadata + single resolved recipient + rule attribution fields).
-    pub async fn publish_campaign_triggered(&self, payload: &serde_json::Value) -> anyhow::Result<()> {
-        let key = payload["campaign_id"]
-            .as_str()
-            .unwrap_or("")
-            .to_owned();
-        let payload_bytes = serde_json::to_vec(payload)?;
-        self.publisher
-            .publish(topics::CAMPAIGN_TRIGGERED, &key, &payload_bytes)
-            .await
+    /// The payload arrives fully assembled except for its `id`.
+    pub async fn trigger_once(
+        &self,
+        campaign:        &Campaign,
+        idempotency_key: Option<Uuid>,
+        mut payload:     serde_json::Value,
+    ) -> anyhow::Result<bool> {
+        if let Some(key) = idempotency_key {
+            if !self.repo.claim_trigger(campaign, key).await? {
+                return Ok(false);
+            }
+        }
+
+        // Engagement ignores a repeated `id`. A keyed send keeps one id across
+        // retries, in case a publish that reported failure did arrive; without a
+        // key every call is a send of its own.
+        let event_id = match idempotency_key {
+            Some(key) => Uuid::new_v5(&campaign.id.inner(), key.as_bytes()),
+            None => Uuid::new_v4(),
+        };
+        payload["id"] = serde_json::json!(event_id);
+
+        let published = match serde_json::to_vec(&payload) {
+            Ok(bytes) => {
+                self.publisher
+                    .publish(topics::CAMPAIGN_TRIGGERED, &campaign.id.inner().to_string(), &bytes)
+                    .await
+            }
+            Err(e) => Err(e.into()),
+        };
+        if published.is_err() {
+            if let Some(key) = idempotency_key {
+                if let Err(e) = self.repo.release_trigger(campaign, key).await {
+                    tracing::warn!(err = %e, campaign_id = %campaign.id.inner(), %key,
+                        "Could not release the trigger key; a retry will be treated as a duplicate");
+                }
+            }
+        }
+        published.map(|()| true)
     }
 
     /// Activate all scheduled campaigns whose `scheduled_at` has elapsed.
@@ -266,7 +334,7 @@ impl CampaignService {
         let count = due.len();
         for campaign in due {
             let id = campaign.id.inner();
-            if let Err(e) = self.activate(id, None).await {
+            if let Err(e) = self.activate(&campaign.tenant_id, id, None).await {
                 tracing::warn!(campaign_id = %id, err = %e, "Failed to auto-activate due campaign");
             } else {
                 tracing::info!(campaign_id = %id, "Scheduled campaign auto-activated");

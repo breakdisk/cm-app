@@ -20,7 +20,7 @@ use logisticos_types::{
 };
 
 use crate::{
-    application::services::shipment_service::{NewShipmentEvent, ShipmentListFilter, ShipmentRepository},
+    application::services::shipment_service::{BookingExtras, NewShipmentEvent, ShipmentListFilter, ShipmentRepository},
     domain::{
         entities::{shipment::{PaymentRequirement, Shipment}, piece::Piece},
         value_objects::{GeocodingRecord, ServiceType, ShipmentDimensions, ShipmentWeight},
@@ -350,6 +350,189 @@ fn row_to_shipment_row(r: &sqlx::postgres::PgRow) -> ShipmentRow {
     }
 }
 
+/// The one write of a shipment row, on the pool or inside a transaction.
+async fn upsert<'e>(executor: impl sqlx::PgExecutor<'e>, s: &Shipment) -> anyhow::Result<()> {
+    let status = status_str(&s.status);
+    let service_type = s.service_type.as_str();
+
+    sqlx::query(
+        r#"INSERT INTO order_intake.shipments (
+            id, tenant_id, merchant_id, customer_id,
+            customer_name, customer_phone, customer_email, booked_by_customer, auto_dispatch,
+            awb, piece_count, status, service_type,
+            origin_line1, origin_line2, origin_barangay, origin_city, origin_province,
+            origin_postal_code, origin_country_code, origin_lat, origin_lng,
+            dest_line1, dest_line2, dest_barangay, dest_city, dest_province,
+            dest_postal_code, dest_country_code, dest_lat, dest_lng,
+            dest_geocoding_quality, dest_geocoding_source, dest_geocoding_provider,
+            dest_geocoding_place_id, dest_geocoding_confidence, dest_geocoded_at,
+            weight_grams, length_cm, width_cm, height_cm,
+            declared_value_cents, cod_amount_cents, special_instructions,
+            merchant_reference, source_platform, external_order_id,
+            payment_intent_id, payment_status, pending_dispatch_events, idempotency_key,
+            created_at, updated_at,
+            scheduled_pickup_at, cancellation_policy_version, booking_amount_cents, booking_currency,
+            dest_building, dest_unit, dest_area, sla_due_at
+        ) VALUES (
+            $1,$2,$3,$4,$5,$6,$7,$8,$9,
+            $10,$11,$12,$13,
+            $14,$15,$16,$17,$18,$19,$20,$21,$22,
+            $23,$24,$25,$26,$27,$28,$29,$30,$31,
+            $32,$33,$34,$35,$36,$37,
+            $38,$39,$40,$41,$42,$43,$44,$45,$46,$47,
+            $48,$49,$50,$51,$52,$53,
+            $54,$55,$56,$57,
+            $58,$59,$60,$61
+        )
+        ON CONFLICT (id) DO UPDATE SET
+            status               = EXCLUDED.status,
+            customer_name        = EXCLUDED.customer_name,
+            customer_phone       = EXCLUDED.customer_phone,
+            customer_email       = EXCLUDED.customer_email,
+            booked_by_customer   = EXCLUDED.booked_by_customer,
+            auto_dispatch        = EXCLUDED.auto_dispatch,
+            origin_lat           = EXCLUDED.origin_lat,
+            origin_lng           = EXCLUDED.origin_lng,
+            dest_lat             = EXCLUDED.dest_lat,
+            dest_lng             = EXCLUDED.dest_lng,
+            dest_geocoding_quality    = EXCLUDED.dest_geocoding_quality,
+            dest_geocoding_source     = EXCLUDED.dest_geocoding_source,
+            dest_geocoding_provider   = EXCLUDED.dest_geocoding_provider,
+            dest_geocoding_place_id   = EXCLUDED.dest_geocoding_place_id,
+            dest_geocoding_confidence = EXCLUDED.dest_geocoding_confidence,
+            dest_geocoded_at          = EXCLUDED.dest_geocoded_at,
+            dest_building             = EXCLUDED.dest_building,
+            dest_unit                 = EXCLUDED.dest_unit,
+            dest_area                 = EXCLUDED.dest_area,
+            special_instructions = EXCLUDED.special_instructions,
+            merchant_reference   = EXCLUDED.merchant_reference,
+            source_platform      = EXCLUDED.source_platform,
+            external_order_id    = EXCLUDED.external_order_id,
+            payment_intent_id       = EXCLUDED.payment_intent_id,
+            payment_status          = EXCLUDED.payment_status,
+            pending_dispatch_events = EXCLUDED.pending_dispatch_events,
+            idempotency_key         = EXCLUDED.idempotency_key,
+            scheduled_pickup_at  = EXCLUDED.scheduled_pickup_at,
+            -- sla_due_at is set once at create and intentionally not updated on conflict.
+            -- The version and the quoted total are fixed at booking.
+            cancellation_policy_version = COALESCE(order_intake.shipments.cancellation_policy_version, EXCLUDED.cancellation_policy_version),
+            booking_amount_cents = COALESCE(order_intake.shipments.booking_amount_cents, EXCLUDED.booking_amount_cents),
+            booking_currency     = COALESCE(order_intake.shipments.booking_currency, EXCLUDED.booking_currency),
+            updated_at           = EXCLUDED.updated_at"#,
+    )
+    .bind(s.id.inner())
+    .bind(s.tenant_id.inner())
+    .bind(s.merchant_id.inner())
+    .bind(s.customer_id.inner())
+    .bind(&s.customer_name)
+    .bind(&s.customer_phone)
+    .bind(s.customer_email.as_deref())
+    .bind(s.booked_by_customer)
+    .bind(s.auto_dispatch)
+    .bind(s.awb.as_str())
+    .bind(s.piece_count as i16)
+    .bind(status)
+    .bind(service_type)
+    // origin
+    .bind(&s.origin.line1)
+    .bind(s.origin.line2.as_deref())
+    .bind(s.origin.barangay.as_deref())
+    .bind(&s.origin.city)
+    .bind(&s.origin.province)
+    .bind(&s.origin.postal_code)
+    .bind(&s.origin.country_code)
+    .bind(s.origin.coordinates.map(|c| c.lat))
+    .bind(s.origin.coordinates.map(|c| c.lng))
+    // destination
+    .bind(&s.destination.line1)
+    .bind(s.destination.line2.as_deref())
+    .bind(s.destination.barangay.as_deref())
+    .bind(&s.destination.city)
+    .bind(&s.destination.province)
+    .bind(&s.destination.postal_code)
+    .bind(&s.destination.country_code)
+    .bind(s.destination.coordinates.map(|c| c.lat))
+    .bind(s.destination.coordinates.map(|c| c.lng))
+    .bind(s.dest_geocoding.quality.as_str())
+    .bind(s.dest_geocoding.source.as_deref())
+    .bind(s.dest_geocoding.provider.as_deref())
+    .bind(s.dest_geocoding.place_id.as_deref())
+    .bind(s.dest_geocoding.confidence.as_deref())
+    .bind(s.dest_geocoding.geocoded_at)
+    // parcel
+    .bind(s.weight.grams as i32)
+    .bind(s.dimensions.map(|d| d.length_cm as i32))
+    .bind(s.dimensions.map(|d| d.width_cm as i32))
+    .bind(s.dimensions.map(|d| d.height_cm as i32))
+    .bind(s.declared_value.map(|m| m.amount))
+    .bind(s.cod_amount.map(|m| m.amount))
+    .bind(s.special_instructions.as_deref())
+    .bind(s.merchant_reference.as_deref())
+    .bind(s.source_platform.as_deref())
+    .bind(s.external_order_id.as_deref())
+    .bind(s.payment_intent_id)
+    .bind(s.payment_status.as_str())
+    .bind(&s.pending_dispatch_events)
+    .bind(s.idempotency_key.as_deref())
+    .bind(s.created_at)
+    .bind(s.updated_at)
+    .bind(s.scheduled_pickup_at)
+    .bind(s.cancellation_policy_version.as_deref())
+    .bind(s.booking_amount_cents)
+    .bind(s.booking_currency.as_deref())
+    .bind(s.dest_parts.building.as_deref())
+    .bind(s.dest_parts.unit.as_deref())
+    .bind(s.dest_parts.area.as_deref())
+    .bind(s.sla_due_at)
+    .execute(executor)
+    .await?;
+    Ok(())
+}
+
+async fn insert_pieces(conn: &mut sqlx::PgConnection, pieces: &[Piece]) -> anyhow::Result<()> {
+    for p in pieces {
+        let status = match p.status {
+            PieceStatus::Pending    => "pending",
+            PieceStatus::ScannedIn  => "at_hub",
+            PieceStatus::InTransit  => "in_transit",
+            PieceStatus::ScannedOut => "out_for_delivery",
+            PieceStatus::Delivered  => "delivered",
+            PieceStatus::Missing    => "exception",
+            PieceStatus::Damaged    => "exception",
+        };
+        sqlx::query(
+            r#"INSERT INTO order_intake.shipment_pieces (
+                id, shipment_id, tenant_id, piece_number, piece_awb,
+                declared_weight_g,
+                length_cm, width_cm, height_cm,
+                description, status,
+                created_at, updated_at
+            )
+            SELECT $1, $2,
+                   (SELECT tenant_id FROM order_intake.shipments WHERE id = $2),
+                   $3, $4, $5, $6, $7, $8, $9, $10, $11, $12
+            ON CONFLICT (id) DO UPDATE SET
+                status     = EXCLUDED.status,
+                updated_at = EXCLUDED.updated_at"#,
+        )
+        .bind(p.id)
+        .bind(p.shipment_id.inner())
+        .bind(p.piece_number as i16)
+        .bind(p.piece_awb.as_str())
+        .bind(p.declared_weight.grams as i32)
+        .bind(p.dimensions.map(|d| d.length_cm as i32))
+        .bind(p.dimensions.map(|d| d.width_cm as i32))
+        .bind(p.dimensions.map(|d| d.height_cm as i32))
+        .bind(p.description.as_deref())
+        .bind(status)
+        .bind(p.created_at)
+        .bind(p.updated_at)
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(())
+}
+
 impl ShipmentRepository for PgShipmentRepository {
     fn is_linked<'a>(
         &'a self,
@@ -457,142 +640,67 @@ impl ShipmentRepository for PgShipmentRepository {
         &'a self,
         s: &'a Shipment,
     ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>> {
-        Box::pin(async move {
-            let status = status_str(&s.status);
-            let service_type = s.service_type.as_str();
+        Box::pin(upsert(&self.pool, s))
+    }
 
+    fn save_booking<'a>(
+        &'a self,
+        s: &'a Shipment,
+        extras: &'a BookingExtras,
+        pieces: &'a [Piece],
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>> {
+        Box::pin(async move {
+            let breakdown = extras.price.as_ref().map(serde_json::to_value).transpose()?;
+            let mut tx = self.pool.begin().await?;
+            upsert(&mut *tx, s).await?;
+            // Written here only: `upsert` never names these columns.
             sqlx::query(
-                r#"INSERT INTO order_intake.shipments (
-                    id, tenant_id, merchant_id, customer_id,
-                    customer_name, customer_phone, customer_email, booked_by_customer, auto_dispatch,
-                    awb, piece_count, status, service_type,
-                    origin_line1, origin_line2, origin_barangay, origin_city, origin_province,
-                    origin_postal_code, origin_country_code, origin_lat, origin_lng,
-                    dest_line1, dest_line2, dest_barangay, dest_city, dest_province,
-                    dest_postal_code, dest_country_code, dest_lat, dest_lng,
-                    dest_geocoding_quality, dest_geocoding_source, dest_geocoding_provider,
-                    dest_geocoding_place_id, dest_geocoding_confidence, dest_geocoded_at,
-                    weight_grams, length_cm, width_cm, height_cm,
-                    declared_value_cents, cod_amount_cents, special_instructions,
-                    merchant_reference, source_platform, external_order_id,
-                    payment_intent_id, payment_status, pending_dispatch_events, idempotency_key,
-                    created_at, updated_at,
-                    scheduled_pickup_at, cancellation_policy_version, booking_amount_cents, booking_currency,
-                    dest_building, dest_unit, dest_area, sla_due_at
-                ) VALUES (
-                    $1,$2,$3,$4,$5,$6,$7,$8,$9,
-                    $10,$11,$12,$13,
-                    $14,$15,$16,$17,$18,$19,$20,$21,$22,
-                    $23,$24,$25,$26,$27,$28,$29,$30,$31,
-                    $32,$33,$34,$35,$36,$37,
-                    $38,$39,$40,$41,$42,$43,$44,$45,$46,$47,
-                    $48,$49,$50,$51,$52,$53,
-                    $54,$55,$56,$57,
-                    $58,$59,$60,$61
-                )
-                ON CONFLICT (id) DO UPDATE SET
-                    status               = EXCLUDED.status,
-                    customer_name        = EXCLUDED.customer_name,
-                    customer_phone       = EXCLUDED.customer_phone,
-                    customer_email       = EXCLUDED.customer_email,
-                    booked_by_customer   = EXCLUDED.booked_by_customer,
-                    auto_dispatch        = EXCLUDED.auto_dispatch,
-                    origin_lat           = EXCLUDED.origin_lat,
-                    origin_lng           = EXCLUDED.origin_lng,
-                    dest_lat             = EXCLUDED.dest_lat,
-                    dest_lng             = EXCLUDED.dest_lng,
-                    dest_geocoding_quality    = EXCLUDED.dest_geocoding_quality,
-                    dest_geocoding_source     = EXCLUDED.dest_geocoding_source,
-                    dest_geocoding_provider   = EXCLUDED.dest_geocoding_provider,
-                    dest_geocoding_place_id   = EXCLUDED.dest_geocoding_place_id,
-                    dest_geocoding_confidence = EXCLUDED.dest_geocoding_confidence,
-                    dest_geocoded_at          = EXCLUDED.dest_geocoded_at,
-                    dest_building             = EXCLUDED.dest_building,
-                    dest_unit                 = EXCLUDED.dest_unit,
-                    dest_area                 = EXCLUDED.dest_area,
-                    special_instructions = EXCLUDED.special_instructions,
-                    merchant_reference   = EXCLUDED.merchant_reference,
-                    source_platform      = EXCLUDED.source_platform,
-                    external_order_id    = EXCLUDED.external_order_id,
-                    payment_intent_id       = EXCLUDED.payment_intent_id,
-                    payment_status          = EXCLUDED.payment_status,
-                    pending_dispatch_events = EXCLUDED.pending_dispatch_events,
-                    idempotency_key         = EXCLUDED.idempotency_key,
-                    scheduled_pickup_at  = EXCLUDED.scheduled_pickup_at,
-                    -- sla_due_at is set once at create and intentionally not updated on conflict.
-                    -- The version and the quoted total are fixed at booking.
-                    cancellation_policy_version = COALESCE(order_intake.shipments.cancellation_policy_version, EXCLUDED.cancellation_policy_version),
-                    booking_amount_cents = COALESCE(order_intake.shipments.booking_amount_cents, EXCLUDED.booking_amount_cents),
-                    booking_currency     = COALESCE(order_intake.shipments.booking_currency, EXCLUDED.booking_currency),
-                    updated_at           = EXCLUDED.updated_at"#,
+                "UPDATE order_intake.shipments
+                    SET fragile = $2, fee_cents = $3, fee_currency = $4, fee_breakdown = $5, booking_kind = $6
+                  WHERE id = $1",
             )
             .bind(s.id.inner())
-            .bind(s.tenant_id.inner())
-            .bind(s.merchant_id.inner())
-            .bind(s.customer_id.inner())
-            .bind(&s.customer_name)
-            .bind(&s.customer_phone)
-            .bind(s.customer_email.as_deref())
-            .bind(s.booked_by_customer)
-            .bind(s.auto_dispatch)
-            .bind(s.awb.as_str())
-            .bind(s.piece_count as i16)
-            .bind(status)
-            .bind(service_type)
-            // origin
-            .bind(&s.origin.line1)
-            .bind(s.origin.line2.as_deref())
-            .bind(s.origin.barangay.as_deref())
-            .bind(&s.origin.city)
-            .bind(&s.origin.province)
-            .bind(&s.origin.postal_code)
-            .bind(&s.origin.country_code)
-            .bind(s.origin.coordinates.map(|c| c.lat))
-            .bind(s.origin.coordinates.map(|c| c.lng))
-            // destination
-            .bind(&s.destination.line1)
-            .bind(s.destination.line2.as_deref())
-            .bind(s.destination.barangay.as_deref())
-            .bind(&s.destination.city)
-            .bind(&s.destination.province)
-            .bind(&s.destination.postal_code)
-            .bind(&s.destination.country_code)
-            .bind(s.destination.coordinates.map(|c| c.lat))
-            .bind(s.destination.coordinates.map(|c| c.lng))
-            .bind(s.dest_geocoding.quality.as_str())
-            .bind(s.dest_geocoding.source.as_deref())
-            .bind(s.dest_geocoding.provider.as_deref())
-            .bind(s.dest_geocoding.place_id.as_deref())
-            .bind(s.dest_geocoding.confidence.as_deref())
-            .bind(s.dest_geocoding.geocoded_at)
-            // parcel
-            .bind(s.weight.grams as i32)
-            .bind(s.dimensions.map(|d| d.length_cm as i32))
-            .bind(s.dimensions.map(|d| d.width_cm as i32))
-            .bind(s.dimensions.map(|d| d.height_cm as i32))
-            .bind(s.declared_value.map(|m| m.amount))
-            .bind(s.cod_amount.map(|m| m.amount))
-            .bind(s.special_instructions.as_deref())
-            .bind(s.merchant_reference.as_deref())
-            .bind(s.source_platform.as_deref())
-            .bind(s.external_order_id.as_deref())
-            .bind(s.payment_intent_id)
-            .bind(s.payment_status.as_str())
-            .bind(&s.pending_dispatch_events)
-            .bind(s.idempotency_key.as_deref())
-            .bind(s.created_at)
-            .bind(s.updated_at)
-            .bind(s.scheduled_pickup_at)
-            .bind(s.cancellation_policy_version.as_deref())
-            .bind(s.booking_amount_cents)
-            .bind(s.booking_currency.as_deref())
-            .bind(s.dest_parts.building.as_deref())
-            .bind(s.dest_parts.unit.as_deref())
-            .bind(s.dest_parts.area.as_deref())
-            .bind(s.sla_due_at)
-            .execute(&self.pool)
+            .bind(extras.fragile)
+            .bind(extras.price.as_ref().map(|p| p.amount_cents))
+            .bind(extras.price.as_ref().map(|p| p.currency.as_str()))
+            .bind(breakdown)
+            .bind(extras.kind.map(|k| k.as_str()))
+            .execute(&mut *tx)
             .await?;
+            insert_pieces(&mut tx, pieces).await?;
+            tx.commit().await?;
             Ok(())
+        })
+    }
+
+    fn booking_fee<'a>(
+        &'a self,
+        shipment_id: Uuid,
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<Option<(i64, String)>>> + Send + 'a>> {
+        Box::pin(async move {
+            let row: Option<(Option<i64>, Option<String>)> = sqlx::query_as(
+                "SELECT fee_cents, fee_currency FROM order_intake.shipments WHERE id = $1",
+            )
+            .bind(shipment_id)
+            .fetch_optional(&self.pool)
+            .await?;
+            Ok(row.and_then(|(cents, currency)| cents.zip(currency)))
+        })
+    }
+
+    fn booking_fees<'a>(
+        &'a self,
+        shipment_ids: &'a [Uuid],
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<std::collections::HashMap<Uuid, (i64, String)>>> + Send + 'a>> {
+        Box::pin(async move {
+            let rows: Vec<(Uuid, i64, String)> = sqlx::query_as(
+                "SELECT id, fee_cents, fee_currency FROM order_intake.shipments
+                  WHERE id = ANY($1) AND fee_cents IS NOT NULL AND fee_currency IS NOT NULL",
+            )
+            .bind(shipment_ids)
+            .fetch_all(&self.pool)
+            .await?;
+            Ok(rows.into_iter().map(|(id, cents, currency)| (id, (cents, currency))).collect())
         })
     }
 
@@ -782,55 +890,6 @@ impl ShipmentRepository for PgShipmentRepository {
             .bind(extracted)
             .execute(&self.pool)
             .await?;
-            Ok(())
-        })
-    }
-
-    fn save_pieces<'a>(
-        &'a self,
-        pieces: &'a [Piece],
-    ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>> {
-        Box::pin(async move {
-            for p in pieces {
-                let status = match p.status {
-                    PieceStatus::Pending    => "pending",
-                    PieceStatus::ScannedIn  => "at_hub",
-                    PieceStatus::InTransit  => "in_transit",
-                    PieceStatus::ScannedOut => "out_for_delivery",
-                    PieceStatus::Delivered  => "delivered",
-                    PieceStatus::Missing    => "exception",
-                    PieceStatus::Damaged    => "exception",
-                };
-                sqlx::query(
-                    r#"INSERT INTO order_intake.shipment_pieces (
-                        id, shipment_id, tenant_id, piece_number, piece_awb,
-                        declared_weight_g,
-                        length_cm, width_cm, height_cm,
-                        description, status,
-                        created_at, updated_at
-                    )
-                    SELECT $1, $2,
-                           (SELECT tenant_id FROM order_intake.shipments WHERE id = $2),
-                           $3, $4, $5, $6, $7, $8, $9, $10, $11, $12
-                    ON CONFLICT (id) DO UPDATE SET
-                        status     = EXCLUDED.status,
-                        updated_at = EXCLUDED.updated_at"#,
-                )
-                .bind(p.id)
-                .bind(p.shipment_id.inner())
-                .bind(p.piece_number as i16)
-                .bind(p.piece_awb.as_str())
-                .bind(p.declared_weight.grams as i32)
-                .bind(p.dimensions.map(|d| d.length_cm as i32))
-                .bind(p.dimensions.map(|d| d.width_cm as i32))
-                .bind(p.dimensions.map(|d| d.height_cm as i32))
-                .bind(p.description.as_deref())
-                .bind(status)
-                .bind(p.created_at)
-                .bind(p.updated_at)
-                .execute(&self.pool)
-                .await?;
-            }
             Ok(())
         })
     }

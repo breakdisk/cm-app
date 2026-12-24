@@ -17,7 +17,7 @@ use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use uuid::Uuid;
 
-use logisticos_auth::middleware::AuthClaims;
+use logisticos_auth::{claims::Claims, middleware::AuthClaims, rbac::permissions};
 use logisticos_errors::AppError;
 use logisticos_outbound::check_url;
 
@@ -64,6 +64,17 @@ pub fn router() -> Router<AppState> {
         .route("/v1/rules/:id/executions",     get(list_executions))
         // MCP endpoint — consumed by the AI layer for rule management
         .route("/mcp",                         post(mcp_handler))
+}
+
+/// A rule reads customers and acts on shipments for the whole tenant, so
+/// changing one is for the tenant's administrators.
+fn ensure_may_change_rules(claims: &Claims) -> Result<(), AppError> {
+    // An account still signing up holds the permission for its profile only.
+    if !claims.onboarding && claims.has_permission(permissions::TENANT_UPDATE_SELF) {
+        Ok(())
+    } else {
+        Err(AppError::Forbidden { resource: "automation rule".to_owned() })
+    }
 }
 
 // ── GET /v1/rules ─────────────────────────────────────────────────────────────
@@ -161,6 +172,7 @@ async fn create_rule(
     claims: AuthClaims,
     Json(body): Json<CreateRuleBody>,
 ) -> impl IntoResponse {
+    ensure_may_change_rules(&claims)?;
     if body.actions.is_empty() {
         return Err(AppError::Validation("rules must have at least one action".into()));
     }
@@ -226,6 +238,7 @@ async fn update_rule(
     Path(id): Path<Uuid>,
     Json(body): Json<UpdateRuleBody>,
 ) -> impl IntoResponse {
+    ensure_may_change_rules(&claims)?;
     ensure_actions_allowed(&body.actions)?;
 
     let mut rule = state.pg_repo
@@ -264,6 +277,7 @@ async fn delete_rule(
     claims: AuthClaims,
     Path(id): Path<Uuid>,
 ) -> impl IntoResponse {
+    ensure_may_change_rules(&claims)?;
     let deleted = state.pg_repo
         .delete(id, claims.tenant_id)
         .await
@@ -291,6 +305,7 @@ async fn toggle_rule(
     Path(id): Path<Uuid>,
     Json(body): Json<ToggleBody>,
 ) -> impl IntoResponse {
+    ensure_may_change_rules(&claims)?;
     let updated = state.pg_repo
         .set_active(id, claims.tenant_id, body.is_active)
         .await
@@ -315,8 +330,9 @@ async fn toggle_rule(
 
 async fn reload_rules(
     State(state): State<AppState>,
-    _claims: AuthClaims,
+    claims: AuthClaims,
 ) -> impl IntoResponse {
+    ensure_may_change_rules(&claims)?;
     let rules = reload_from_db(&state).await?;
     Ok::<_, AppError>((StatusCode::OK, Json(serde_json::json!({"rules_loaded": rules}))))
 }
@@ -474,6 +490,12 @@ async fn mcp_handler(
             let tool_name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
             let args      = params.get("arguments").unwrap_or(&serde_json::Value::Null);
 
+            if matches!(tool_name, "create_automation_rule" | "toggle_automation_rule") {
+                if let Err(e) = ensure_may_change_rules(&claims) {
+                    return e.into_response();
+                }
+            }
+
             let result: Result<serde_json::Value, String> = async {
                 match tool_name {
                     "list_automation_rules" => {
@@ -589,6 +611,9 @@ async fn reload_from_db(state: &AppState) -> Result<usize, AppError> {
     tracing::info!(count, "Rules engine hot-reloaded");
     Ok(count)
 }
+
+#[cfg(test)]
+mod permission_tests;
 
 #[cfg(test)]
 mod tests {

@@ -17,6 +17,27 @@ pub enum ClaimOutcome {
 pub trait AssignmentRepository: Send + Sync {
     async fn save(&self, a: &CourierAssignment) -> anyhow::Result<()>;
 
+    /// Frees the courier holding a job that has ended: the claimed assignment
+    /// becomes `released`, which credits and debits nothing. Left alone once
+    /// anything was collected, or while the courier's own report is open.
+    async fn release_uncollected_claims(
+        &self,
+        _tenant_id: Uuid,
+        _product: &ProductKey,
+        _external_ref: Uuid,
+    ) -> anyhow::Result<u64> {
+        anyhow::bail!("this repository cannot release claims")
+    }
+
+    /// Jobs this courier holds, newest claim first.
+    async fn find_claimed_for_courier(
+        &self,
+        _tenant_id: Uuid,
+        _courier_id: Uuid,
+    ) -> anyhow::Result<Vec<CourierAssignment>> {
+        anyhow::bail!("this repository cannot list claimed jobs")
+    }
+
     /// Atomically claim an offered assignment. Returns `Lost` when another
     /// assignment already holds this courier.
     async fn try_claim(&self, tenant_id: Uuid, assignment_id: Uuid) -> anyhow::Result<ClaimOutcome>;
@@ -241,6 +262,28 @@ impl AssignmentRepository for PgAssignmentRepository {
         rows.iter().map(map_row).collect()
     }
 
+    async fn find_claimed_for_courier(
+        &self,
+        tenant_id: Uuid,
+        courier_id: Uuid,
+    ) -> anyhow::Result<Vec<CourierAssignment>> {
+        let rows = sqlx::query(
+            r#"
+            SELECT * FROM field_ops.courier_assignments
+             WHERE tenant_id = $1
+               AND courier_id = $2
+               AND status = 'claimed'
+             ORDER BY claimed_at DESC
+            "#,
+        )
+        .bind(tenant_id)
+        .bind(courier_id)
+        .fetch_all(&self.pool)
+        .await?;
+
+        rows.iter().map(map_row).collect()
+    }
+
     async fn expire_other_offers(
         &self,
         tenant_id: Uuid,
@@ -266,6 +309,36 @@ impl AssignmentRepository for PgAssignmentRepository {
         .bind(product.as_str())
         .bind(external_ref)
         .bind(winner)
+        .execute(&self.pool)
+        .await?;
+
+        Ok(result.rows_affected())
+    }
+
+    async fn release_uncollected_claims(
+        &self,
+        tenant_id: Uuid,
+        product: &ProductKey,
+        external_ref: Uuid,
+    ) -> anyhow::Result<u64> {
+        let result = sqlx::query(
+            r#"
+            UPDATE field_ops.courier_assignments a
+               SET status = 'released'
+             WHERE a.tenant_id    = $1
+               AND a.product      = $2
+               AND a.external_ref = $3
+               AND a.status       = 'claimed'
+               AND cardinality(a.collected_refs) = 0
+               AND NOT EXISTS (
+                   SELECT 1 FROM field_ops.assignment_exceptions e
+                    WHERE e.assignment_id = a.id AND e.resolved_at IS NULL
+               )
+            "#,
+        )
+        .bind(tenant_id)
+        .bind(product.as_str())
+        .bind(external_ref)
         .execute(&self.pool)
         .await?;
 

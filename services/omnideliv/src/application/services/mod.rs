@@ -1,3 +1,4 @@
+pub mod authorization_followup;
 pub mod basket_service;
 pub mod checkout_service;
 pub mod domain_verification;

@@ -26,6 +26,11 @@ use crate::domain::entities::SelectedModifier;
 /// courier has it, the store refused it, or it is settled.
 const LIVE_STATUSES: [&str; 4] = ["pending", "accepted", "preparing", "ready"];
 
+/// An online order is the store's only once its money is held or taken: before
+/// that the customer may still abandon the checkout page. Expects `orders o`.
+const PAID_FOR: &str =
+    "(o.payment_method <> 'online' OR o.payment_status IN ('authorized', 'captured'))";
+
 pub struct PgVendorLegRepository {
     pool: PgPool,
 }
@@ -71,7 +76,7 @@ impl VendorLegRepository for PgVendorLegRepository {
         // event straight after this and needs the order it belongs to. Reading
         // it back separately would also be a read of a row another writer may
         // have moved in between.
-        let applied = sqlx::query(
+        let applied = sqlx::query(&format!(
             r#"
             UPDATE omnideliv.order_vendor_legs
                SET status           = $5,
@@ -93,9 +98,14 @@ impl VendorLegRepository for PgVendorLegRepository {
                      SELECT 1 FROM omnideliv.orders o
                       WHERE o.id = order_vendor_legs.order_id
                         AND o.fulfilment = 'dine_in'))
+               -- A store's own moves. An unpaid order reads as a conflict.
+               AND ($5 NOT IN ('accepted', 'rejected', 'preparing', 'ready') OR EXISTS (
+                     SELECT 1 FROM omnideliv.orders o
+                      WHERE o.id = order_vendor_legs.order_id
+                        AND {PAID_FOR}))
          RETURNING order_id, goods_subtotal_cents
             "#,
-        )
+        ))
         .bind(leg_id)
         .bind(tenant_id)
         .bind(vendor_id)
@@ -151,7 +161,7 @@ impl VendorLegRepository for PgVendorLegRepository {
         // `customer_id` IS the table session id (`Claims::for_table_session`).
         // LEFT JOINs, so a table deleted since still shows its order — without
         // a label rather than not at all.
-        let rows = sqlx::query(
+        let rows = sqlx::query(&format!(
             r#"
             SELECT l.id, l.order_id, l.status, l.goods_subtotal_cents,
                    l.ready_in_minutes, l.accepted_at, l.created_at,
@@ -168,9 +178,10 @@ impl VendorLegRepository for PgVendorLegRepository {
                AND l.status    = ANY($3)
                -- Ending an order leaves its legs where they were.
                AND o.status NOT IN ('cancelled', 'failed')
+               AND {PAID_FOR}
              ORDER BY l.created_at ASC
             "#,
-        )
+        ))
         .bind(tenant_id)
         .bind(vendor_id)
         .bind(&LIVE_STATUSES[..])
@@ -248,15 +259,25 @@ impl VendorLegRepository for PgVendorLegRepository {
         // Bounded like `find_awaiting_courier`: a sweep that returns everything
         // turns one bad hour into an unbounded query. Oldest first, so the legs
         // nearest escalation are still handled when the cap bites.
-        let rows = sqlx::query(
+        // `created_at` is when the store could first be asked: for an online
+        // order that is when the hold landed, not when checkout began.
+        let rows = sqlx::query(&format!(
             r#"
-            SELECT id, order_id, tenant_id, vendor_id, goods_subtotal_cents, created_at, escalated_at
-              FROM omnideliv.order_vendor_legs
-             WHERE status = 'pending'
-             ORDER BY created_at ASC
+            SELECT l.id, l.order_id, l.tenant_id, l.vendor_id, l.goods_subtotal_cents, l.escalated_at,
+                   GREATEST(l.created_at, o.payment_authorized_at) AS created_at
+              FROM omnideliv.order_vendor_legs l
+              JOIN omnideliv.orders o
+                ON o.id = l.order_id AND o.tenant_id = l.tenant_id
+             WHERE l.status = 'pending'
+               AND {PAID_FOR}
+               -- Ending an order or raising a leg leaves it `pending`. Those
+               -- only pile up, and must not fill the page.
+               AND o.status NOT IN ('cancelled', 'failed', 'delivered')
+               AND l.escalated_at IS NULL
+             ORDER BY l.created_at ASC
              LIMIT 500
             "#,
-        )
+        ))
         .fetch_all(&self.pool)
         .await?;
 

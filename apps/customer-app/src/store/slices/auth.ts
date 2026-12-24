@@ -12,8 +12,6 @@ export interface AuthState {
   email: string | null;
   kycStatus: KycStatus;
   onboardingStep: 'phone' | 'profile' | 'kyc' | 'complete';
-  loyaltyPoints: number;
-  loyaltyPts?: number;
   isGuest: boolean;
   verificationTier?: 'none' | 'verified';
 }
@@ -27,8 +25,6 @@ const initialState: AuthState = {
   email: null,
   kycStatus: 'none',
   onboardingStep: 'phone',
-  loyaltyPoints: 0,
-  loyaltyPts: 0,
   isGuest: true,
   verificationTier: 'none',
 };
@@ -70,14 +66,6 @@ const authSlice = createSlice({
       state.kycStatus = 'rejected';
       state.verificationTier = 'none';
     },
-    addLoyaltyPoints: (state, action: PayloadAction<number>) => {
-      state.loyaltyPoints += action.payload;
-      state.loyaltyPts = state.loyaltyPoints;
-    },
-    addLoyaltyPts: (state, action: PayloadAction<number>) => {
-      state.loyaltyPoints += action.payload;
-      state.loyaltyPts = state.loyaltyPoints;
-    },
     logout: (state) => {
       return initialState;
     },
@@ -92,8 +80,6 @@ export const {
   skipKyc,
   approveKyc,
   rejectKyc,
-  addLoyaltyPoints,
-  addLoyaltyPts,
   logout
 } = authSlice.actions;
 export default authSlice.reducer;

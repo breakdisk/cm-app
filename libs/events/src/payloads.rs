@@ -79,6 +79,10 @@ pub struct HomeMoveRequirement {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ShipmentCreated {
+    /// `parcel` | `box` | `move`, decided once at booking for a customer's.
+    /// Absent for merchant bookings and on older events.
+    #[serde(default)]
+    pub booking_kind:         Option<String>,
     pub shipment_id:          Uuid,
     pub merchant_id:          Uuid,
     pub customer_id:          Uuid,

@@ -116,6 +116,44 @@ impl CodRepository for PgCodRepository {
         Ok(())
     }
 
+    async fn record_collected(&self, c: &CodCollection) -> anyhow::Result<bool> {
+        let mut tx = self.pool.begin().await?;
+        let inserted = sqlx::query(
+            "INSERT INTO payments.cod_collections
+                 (id, tenant_id, merchant_id, shipment_id, driver_id, pod_id, amount_cents,
+                  currency, status, collected_at, needs_handin, announced)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,TRUE,FALSE)
+             ON CONFLICT (shipment_id) DO NOTHING",
+        )
+        .bind(c.id).bind(c.tenant_id.inner()).bind(c.merchant_id.inner())
+        .bind(c.shipment_id).bind(c.driver_id).bind(c.pod_id)
+        .bind(c.amount.amount).bind(c.amount.currency.to_string()).bind(status_str(c.status))
+        .bind(c.collected_at)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected() == 1;
+        if inserted {
+            crate::infrastructure::db::driver_cash_repo::debit_cod(&mut tx, c).await?;
+            tx.commit().await?;
+        }
+        Ok(inserted)
+    }
+
+    async fn is_announced(&self, id: Uuid) -> anyhow::Result<bool> {
+        Ok(sqlx::query_scalar("SELECT announced FROM payments.cod_collections WHERE id = $1")
+            .bind(id)
+            .fetch_one(&self.pool)
+            .await?)
+    }
+
+    async fn mark_announced(&self, id: Uuid) -> anyhow::Result<()> {
+        sqlx::query("UPDATE payments.cod_collections SET announced = TRUE WHERE id = $1")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
     async fn list_unbatched_for_merchant(
         &self,
         tenant_id:   &TenantId,
@@ -129,6 +167,7 @@ impl CodRepository for PgCodRepository {
                 AND merchant_id = $2
                 AND status      = 'collected'
                 AND batch_id    IS NULL
+                AND (NOT needs_handin OR handed_in_at IS NOT NULL)
                 AND collected_at <= $3
               ORDER BY collected_at ASC"
         );
@@ -138,30 +177,6 @@ impl CodRepository for PgCodRepository {
             .bind(cutoff)
             .fetch_all(&self.pool).await?;
         Ok(rows.into_iter().map(CodCollection::from).collect())
-    }
-
-    async fn assign_to_batch(
-        &self,
-        tenant_id: &TenantId,
-        cod_ids:   &[Uuid],
-        batch_id:  Uuid,
-    ) -> anyhow::Result<u64> {
-        if cod_ids.is_empty() {
-            return Ok(0);
-        }
-        let res = sqlx::query(
-            r#"UPDATE payments.cod_collections
-                  SET status = 'in_batch', batch_id = $1
-                WHERE tenant_id = $2
-                  AND id = ANY($3)
-                  AND status = 'collected'
-                  AND batch_id IS NULL"#
-        )
-        .bind(batch_id)
-        .bind(tenant_id.inner())
-        .bind(cod_ids)
-        .execute(&self.pool).await?;
-        Ok(res.rows_affected())
     }
 
     async fn list_for_driver_on_day(
@@ -204,6 +219,7 @@ impl CodRepository for PgCodRepository {
                FROM payments.cod_collections
                WHERE batch_id IS NULL
                  AND status = 'collected'
+                 AND (NOT needs_handin OR handed_in_at IS NOT NULL)
                  AND collected_at <= $1"#
         )
         .bind(cutoff)

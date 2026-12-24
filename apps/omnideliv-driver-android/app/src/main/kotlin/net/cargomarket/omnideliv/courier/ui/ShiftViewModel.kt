@@ -10,9 +10,13 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import net.cargomarket.omnideliv.courier.data.ClaimedDto
 import net.cargomarket.omnideliv.courier.data.CourierApi
+import net.cargomarket.omnideliv.courier.data.DismissedJobs
+import net.cargomarket.omnideliv.courier.data.OutboundRepository
 import net.cargomarket.omnideliv.courier.data.OfferDto
 import net.cargomarket.omnideliv.courier.data.SetStatusRequest
+import net.cargomarket.omnideliv.courier.domain.MilestoneKind
 import net.cargomarket.omnideliv.courier.domain.OfferCard
 import net.cargomarket.omnideliv.courier.domain.parseOfferCard
 import javax.inject.Inject
@@ -33,13 +37,16 @@ data class OfferRow(
 }
 
 sealed interface ShiftState {
+    /** Asking whether the courier already holds a job. */
+    data object Checking : ShiftState
+
     /**
      * Off duty. Nothing is polled and no offers arrive.
      *
      * [notice] carries why, when this is the result of a failed attempt to go
      * on duty rather than a courier's own choice.
      */
-    data class Offline(val notice: String? = null) : ShiftState
+    data class Offline(val notice: String? = null, val checkFailed: Boolean = false) : ShiftState
 
     /** On duty, listing whatever is currently offered. */
     data class Online(
@@ -48,6 +55,8 @@ sealed interface ShiftState {
         /** Set when the last poll failed, cleared by the next success. */
         val stale: Boolean = false,
         val notice: String? = null,
+        /** Why a job they hold is not being opened. Set afresh by every poll. */
+        val heldNotice: String? = null,
     ) : ShiftState
 
     /** A job was claimed. The host navigates to the manifest. */
@@ -57,9 +66,11 @@ sealed interface ShiftState {
 @HiltViewModel
 class ShiftViewModel @Inject constructor(
     private val api: CourierApi,
+    private val outbound: OutboundRepository,
+    private val dismissed: DismissedJobs,
 ) : ViewModel() {
 
-    private val _state = MutableStateFlow<ShiftState>(ShiftState.Offline())
+    private val _state = MutableStateFlow<ShiftState>(ShiftState.Checking)
     val state: StateFlow<ShiftState> = _state.asStateFlow()
 
     private var poller: Job? = null
@@ -72,6 +83,56 @@ class ShiftViewModel @Inject constructor(
      * second poller.
      */
     private var goingOnDuty = false
+
+    init {
+        askForHeldJob()
+    }
+
+    /** Ask again after the check on opening failed. */
+    fun checkForHeldJob() {
+        if ((_state.value as? ShiftState.Offline)?.checkFailed != true) return
+        _state.value = ShiftState.Checking
+        askForHeldJob()
+    }
+
+    /**
+     * The claim lives on the server, not in this process: a restart or a lost
+     * answer must not leave a courier holding a job they cannot see.
+     */
+    private fun askForHeldJob() {
+        viewModelScope.launch {
+            val body = runCatching { api.myOffers() }.getOrNull()
+                ?.takeIf { it.isSuccessful }
+                ?.body()
+            if (body == null) {
+                _state.value = ShiftState.Offline(
+                    "Could not check for a job you already hold.",
+                    checkFailed = true,
+                )
+                return@launch
+            }
+            val held = ours(body.claimed)
+            val notice = held?.let { whyNotOpened(it) }
+            _state.value = if (held != null && notice == null) {
+                ShiftState.Claimed(held.externalRef, held.assignmentId)
+            } else {
+                ShiftState.Offline(notice)
+            }
+        }
+    }
+
+    /** This app can only work omnideliv jobs. */
+    private fun ours(claimed: ClaimedDto?): ClaimedDto? = claimed?.takeIf { it.product == "omnideliv" }
+
+    /** Why a held job stays closed, or `null` to open it. */
+    private suspend fun whyNotOpened(job: ClaimedDto): String? = when {
+        job.assignmentId in dismissed ->
+            "A called-off job is still on your account. Contact support."
+        // Finished without signal: the server says claimed until the queue lands.
+        outbound.isWaiting(job.assignmentId, MilestoneKind.DELIVERED) ->
+            "Your last delivery is still being sent."
+        else -> null
+    }
 
     /**
      * Go on duty.
@@ -147,26 +208,30 @@ class ShiftViewModel @Inject constructor(
     }
 
     private suspend fun refresh() {
+        if (_state.value !is ShiftState.Online) return
+        val body = runCatching { api.myOffers() }.getOrNull()
+            ?.takeIf { it.isSuccessful }
+            ?.body()
+        val held = ours(body?.claimed)
+        val notice = held?.let { whyNotOpened(it) }
+        // Read after the awaits: the courier may have gone off duty meanwhile.
         val current = _state.value as? ShiftState.Online ?: return
-        val result = runCatching { api.myOffers() }
 
-        result.fold(
-            onSuccess = { res ->
-                val body = res.body()
-                if (res.isSuccessful && body != null) {
-                    _state.value = current.copy(
-                        offers = body.offers.map(::toRow),
-                        stale = false,
-                    )
-                } else {
-                    // Keep whatever is on screen and mark it stale. Blanking the
-                    // list on one bad poll would make a job the courier is
-                    // reading vanish under them.
-                    _state.value = current.copy(stale = true)
-                }
-            },
-            onFailure = { _state.value = current.copy(stale = true) },
-        )
+        when {
+            // Keep whatever is on screen and mark it stale. Blanking the list on
+            // one bad poll would make a job the courier is reading vanish under
+            // them.
+            body == null -> _state.value = current.copy(stale = true)
+            held != null && notice == null -> {
+                stopPolling()
+                _state.value = ShiftState.Claimed(held.externalRef, held.assignmentId)
+            }
+            else -> _state.value = current.copy(
+                offers = body.offers.map(::toRow),
+                stale = false,
+                heldNotice = notice,
+            )
+        }
     }
 
     /**
@@ -193,27 +258,25 @@ class ShiftViewModel @Inject constructor(
                         stopPolling()
                         _state.value = ShiftState.Claimed(row.externalRef, row.assignmentId)
                     } else {
-                        val after = _state.value as? ShiftState.Online ?: return@fold
-                        _state.value = after.copy(
-                            claiming = null,
-                            notice = if (res.isSuccessful) {
-                                "That job was taken."
-                            } else {
-                                "Could not take that job. Try again."
-                            },
+                        notTaken(
+                            if (res.isSuccessful) "That job was taken."
+                            else "Could not take that job. Try again.",
                         )
-                        refresh()
                     }
                 },
-                onFailure = {
-                    val after = _state.value as? ShiftState.Online ?: return@fold
-                    _state.value = after.copy(
-                        claiming = null,
-                        notice = "No signal. Could not take that job.",
-                    )
-                },
+                onFailure = { notTaken("No signal. Could not take that job.") },
             )
         }
+    }
+
+    /**
+     * The claim may have landed and only its answer been lost, so the server is
+     * asked once before the courier is told they do not have the job.
+     */
+    private suspend fun notTaken(notice: String) {
+        refresh()
+        val after = _state.value as? ShiftState.Online ?: return
+        _state.value = after.copy(claiming = null, notice = notice)
     }
 
     private fun toRow(dto: OfferDto) = OfferRow(

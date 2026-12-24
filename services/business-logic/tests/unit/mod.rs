@@ -35,6 +35,7 @@ fn base_ctx(tenant_id: Uuid) -> RuleContext {
         // Resolved before evaluate() runs; empty is "this customer is in no
         // segment", which is what these fixtures mean.
         customer_segment_ids: Vec::new(),
+        occurrence: None,
     }
 }
 
@@ -567,6 +568,7 @@ mod rule_context {
             current_day: "Monday".into(),
             metadata: serde_json::json!({ "custom_key": "value" }),
             customer_segment_ids: Vec::new(),
+            occurrence: None,
         };
 
         assert_eq!(ctx.tenant_id, tenant_id);

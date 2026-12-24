@@ -10,6 +10,7 @@ import okhttp3.Authenticator
 import okhttp3.Request
 import okhttp3.Response
 import okhttp3.Route
+import retrofit2.HttpException
 import javax.inject.Inject
 import javax.inject.Provider
 
@@ -24,6 +25,9 @@ class TokenAuthenticator @Inject constructor(
     override fun authenticate(route: Route?, response: Response): Request? {
         // Only retry once — prevent infinite 401 loop
         if (response.request.header("Authorization-Retry") != null) return null
+        // The refresh goes through this client too. Refreshing for its own 401
+        // would wait forever on the lock the outer refresh holds.
+        if (response.request.url.encodedPath.endsWith("/v1/auth/refresh")) return null
 
         if (sessionManager.getRefreshToken() == null) {
             sessionManager.clearSession()
@@ -69,7 +73,12 @@ class TokenAuthenticator @Inject constructor(
                         .header("Authorization-Retry", "true")
                         .build()
                 } catch (e: Exception) {
-                    sessionManager.clearSession()
+                    // Only a refusal ends the session. With no signal or a broken
+                    // server this request fails and a later one tries again.
+                    val code = (e as? HttpException)?.code()
+                    if (code == 401 || code == 403) {
+                        sessionManager.clearSessionIfUnchanged(spent = refreshToken)
+                    }
                     null
                 }
             }

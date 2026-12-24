@@ -146,20 +146,29 @@ impl ShipmentQueryService {
             let (chunk, _total) = self.repo.list(&filter).await.map_err(AppError::Internal)?;
             if chunk.is_empty() { break; }
             let chunk_len = chunk.len() as i64;
+            let ids: Vec<Uuid> = chunk.iter().map(|s| s.id.inner()).collect();
+            let fees = self.repo.booking_fees(&ids).await.map_err(AppError::Internal)?;
             for s in chunk {
-                let base_freight   = s.compute_base_fee();
-                let fuel_surcharge = (base_freight.amount as f64 * 0.05).round() as i64;
-                let insurance      = s.declared_value
-                    .as_ref()
-                    .map(|v| (v.amount as f64 * 0.005).round() as i64)
-                    .unwrap_or(0);
-                let total = base_freight.amount + fuel_surcharge + insurance;
+                // A price fixed at booking is billed as it is: nothing on top.
+                let (base_freight, fuel_surcharge, insurance, currency) = match fees.get(&s.id.inner()) {
+                    Some((fee, currency)) => (*fee, 0, 0, currency.clone()),
+                    None => {
+                        let base = s.compute_base_fee();
+                        let fuel = (base.amount as f64 * 0.05).round() as i64;
+                        let insurance = s.declared_value
+                            .as_ref()
+                            .map(|v| (v.amount as f64 * 0.005).round() as i64)
+                            .unwrap_or(0);
+                        (base.amount, fuel, insurance, format!("{:?}", base.currency))
+                    }
+                };
+                let total = base_freight + fuel_surcharge + insurance;
                 out.push(BillingShipmentDto {
                     shipment_id:          s.id.inner(),
                     awb:                  s.awb.as_str().to_string(),
                     merchant_id:          s.merchant_id.inner(),
-                    currency:             format!("{:?}", base_freight.currency),
-                    base_freight_cents:   base_freight.amount,
+                    currency,
+                    base_freight_cents:   base_freight,
                     fuel_surcharge_cents: fuel_surcharge,
                     insurance_cents:      insurance,
                     total_cents:          total,

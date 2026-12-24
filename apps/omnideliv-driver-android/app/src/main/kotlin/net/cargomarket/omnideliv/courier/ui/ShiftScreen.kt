@@ -118,12 +118,18 @@ fun ShiftScreen(
     // so a routine offer-list refresh does not restart the service every six
     // seconds.
     //
-    // `!is Offline` rather than `is Online`, because a courier who has claimed
-    // a job is working and must still be tracked — that is the whole point of
-    // the manifest screen having a live position behind it.
-    val onShift = state !is ShiftState.Offline
+    // `Claimed` as well as `Online`, because a courier who has claimed a job is
+    // working and must still be tracked — that is the whole point of the
+    // manifest screen having a live position behind it.
+    val onShift = state is ShiftState.Online || state is ShiftState.Claimed
     LaunchedEffect(onShift) {
-        if (onShift) ShiftLocationService.start(context) else ShiftLocationService.stop(context)
+        // A reopened job arrives without the duty toggle's permission check,
+        // and Android 14 crashes a location service started without it.
+        val granted = ContextCompat.checkSelfPermission(
+            context, Manifest.permission.ACCESS_FINE_LOCATION,
+        ) == PackageManager.PERMISSION_GRANTED
+        if (onShift && granted) ShiftLocationService.start(context)
+        else if (!onShift) ShiftLocationService.stop(context)
     }
 
     // Navigation is a side effect of state, not of the tap. A tap that claimed
@@ -135,7 +141,7 @@ fun ShiftScreen(
 
     Column(Modifier.fillMaxSize().background(Tokens.Base)) {
         DutyBar(
-            online = state !is ShiftState.Offline,
+            online = onShift,
             stale = (state as? ShiftState.Online)?.stale == true,
             onToggle = { on -> setDuty(on) },
             onEarnings = onEarnings,
@@ -144,13 +150,26 @@ fun ShiftScreen(
         )
 
         when (val s = state) {
-            is ShiftState.Offline -> Centered(
-                "You are off duty",
-                s.notice ?: "Go on duty to start receiving offers.",
-            )
+            ShiftState.Checking -> Centered("Loading", "Checking for your job…")
+
+            is ShiftState.Offline -> {
+                if (s.checkFailed) {
+                    TextButton(
+                        onClick = vm::checkForHeldJob,
+                        modifier = Modifier.fillMaxWidth().heightIn(min = Tokens.MinTarget),
+                    ) {
+                        Text("Try again", color = Tokens.Cyan)
+                    }
+                }
+                Centered(
+                    "You are off duty",
+                    s.notice ?: "Go on duty to start receiving offers.",
+                )
+            }
 
             is ShiftState.Online -> {
                 s.notice?.let { NoticeLine(it) }
+                s.heldNotice?.let { NoticeLine(it) }
                 if (s.offers.isEmpty()) {
                     Centered(
                         "No offers right now",

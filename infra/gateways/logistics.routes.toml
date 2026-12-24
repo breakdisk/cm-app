@@ -186,6 +186,9 @@ upstream = "payments"
 prefix = "/v1/cod"
 upstream = "payments"
 [[routes]]
+prefix = "/v1/driver-cash"
+upstream = "payments"
+[[routes]]
 prefix = "/v1/subscriptions"
 upstream = "payments"
 [[routes]]

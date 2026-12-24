@@ -17,13 +17,25 @@ pub trait PickupCheck: Send + Sync {
         true
     }
 
-    /// The pickup refs the product still expects for one job.
+    /// What the product still expects of one job.
     async fn outstanding(
         &self,
         tenant_id: Uuid,
         product: &str,
         external_ref: Uuid,
-    ) -> anyhow::Result<Vec<Uuid>>;
+    ) -> anyhow::Result<Outstanding>;
+}
+
+/// The product's answer about one job.
+#[derive(Debug, Default, Clone, PartialEq, Deserialize)]
+pub struct Outstanding {
+    pub pickup_refs: Vec<Uuid>,
+    /// Pickups that will not be supplied. Empty from a product that does not say.
+    #[serde(default)]
+    pub refused_refs: Vec<Uuid>,
+    /// Cash still due at the door. `None` from a product that does not say.
+    #[serde(default)]
+    pub cash_due_cents: Option<i64>,
 }
 
 /// What a service built without a check answers: an error, so a delivery that
@@ -32,7 +44,7 @@ pub struct UnconfiguredPickupCheck;
 
 #[async_trait::async_trait]
 impl PickupCheck for UnconfiguredPickupCheck {
-    async fn outstanding(&self, _: Uuid, _: &str, _: Uuid) -> anyhow::Result<Vec<Uuid>> {
+    async fn outstanding(&self, _: Uuid, _: &str, _: Uuid) -> anyhow::Result<Outstanding> {
         anyhow::bail!("no pickup check is configured")
     }
 }
@@ -86,11 +98,6 @@ impl HttpPickupCheck {
     }
 }
 
-#[derive(Deserialize)]
-struct OutstandingResponse {
-    pickup_refs: Vec<Uuid>,
-}
-
 #[async_trait::async_trait]
 impl PickupCheck for HttpPickupCheck {
     fn can_ask(&self, product: &str) -> bool {
@@ -102,7 +109,7 @@ impl PickupCheck for HttpPickupCheck {
         tenant_id: Uuid,
         product: &str,
         external_ref: Uuid,
-    ) -> anyhow::Result<Vec<Uuid>> {
+    ) -> anyhow::Result<Outstanding> {
         anyhow::ensure!(self.can_ask(product), "no pickup check for product {product}");
         let res = self
             .http
@@ -114,7 +121,7 @@ impl PickupCheck for HttpPickupCheck {
             .send()
             .await?
             .error_for_status()?;
-        Ok(res.json::<OutstandingResponse>().await?.pickup_refs)
+        Ok(res.json::<Outstanding>().await?)
     }
 }
 
@@ -163,9 +170,20 @@ mod tests {
         let (tenant, job, pickup) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
         let check = HttpPickupCheck::new(product(tenant, job, pickup).await, jwt()).unwrap();
 
-        assert_eq!(check.outstanding(tenant, OMNIDELIV, job).await.unwrap(), vec![pickup]);
+        let answer = check.outstanding(tenant, OMNIDELIV, job).await.unwrap();
+        assert_eq!(answer.pickup_refs, vec![pickup]);
+        // An older product sends no cash figure.
+        assert_eq!(answer.cash_due_cents, None);
+        assert!(answer.refused_refs.is_empty());
         // A refusal is an error, never "nothing outstanding".
         assert!(check.outstanding(Uuid::new_v4(), OMNIDELIV, job).await.is_err());
+    }
+
+    #[test]
+    fn the_cash_due_is_read_when_the_product_sends_it() {
+        let answer: Outstanding =
+            serde_json::from_str(r#"{"pickup_refs":[],"cash_due_cents":14900}"#).unwrap();
+        assert_eq!(answer.cash_due_cents, Some(14_900));
     }
 
     #[test]

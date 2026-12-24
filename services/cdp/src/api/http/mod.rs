@@ -1,3 +1,5 @@
+mod internal;
+
 use axum::{
     extract::{Path, Query, State},
     http::StatusCode,
@@ -9,7 +11,8 @@ use chrono::Utc;
 use serde::Deserialize;
 use uuid::Uuid;
 
-use logisticos_auth::middleware::AuthClaims;
+use logisticos_auth::internal::{protect_with, InternalGuard};
+use logisticos_auth::middleware::{require_auth, AuthClaims};
 use logisticos_auth::rbac::permissions;
 use logisticos_errors::AppError;
 use logisticos_events::{envelope::Event, topics};
@@ -41,6 +44,15 @@ pub fn router() -> Router<AppState> {
         .route("/v1/segments/:id",               get(get_segment).put(update_segment).delete(delete_segment))
         .route("/v1/segments/:id/preview",       get(preview_segment))
         .route("/v1/segments/:id/members",       get(list_segment_members))
+}
+
+/// The service's API: the JWT routes, and the `/v1/internal` routes our own
+/// services call.
+pub fn app(state: AppState, guard: InternalGuard) -> Router {
+    router()
+        .layer(axum::middleware::from_fn_with_state(state.jwt.clone(), require_auth))
+        .merge(protect_with(internal::router(), guard))
+        .with_state(state)
 }
 
 // ---------------------------------------------------------------------------

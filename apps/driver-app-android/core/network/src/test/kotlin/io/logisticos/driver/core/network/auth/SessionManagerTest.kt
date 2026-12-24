@@ -103,6 +103,64 @@ class SessionManagerTest {
     }
 
     @Test
+    fun `clearSessionIfUnchanged ends the session still holding the spent token`() {
+        val held = StoredSession(jwt = "jwt1", refresh = "spent")
+        val sm = SessionManager(held.storage)
+
+        assertTrue(sm.clearSessionIfUnchanged("spent"))
+
+        assertNull(held.refresh)
+        assertFalse(sm.isLoggedIn())
+    }
+
+    @Test
+    fun `clearSessionIfUnchanged leaves a later sign-in alone`() {
+        val held = StoredSession(jwt = "jwt2", refresh = "refresh2")
+        val sm = SessionManager(held.storage)
+
+        assertFalse(sm.clearSessionIfUnchanged("spent"))
+
+        assertEquals("refresh2", held.refresh)
+        assertEquals("jwt2", sm.getJwt())
+    }
+
+    /**
+     * Signs in on another thread between the compare and the write. The join
+     * times out when the sign-in is made to wait its turn.
+     */
+    private fun signInDuring(held: StoredSession, sm: SessionManager, write: () -> Unit) {
+        val signIn = Thread { sm.saveTokens(jwt = "new.jwt", refreshToken = "new.refresh") }
+        held.onRefreshRead = {
+            signIn.start()
+            signIn.join(300)
+        }
+        write()
+        signIn.join()
+    }
+
+    @Test
+    fun `a sign-in cannot land inside clearSessionIfUnchanged`() {
+        val held = StoredSession(jwt = "jwt1", refresh = "spent")
+        val sm = SessionManager(held.storage)
+
+        signInDuring(held, sm) { sm.clearSessionIfUnchanged("spent") }
+
+        assertEquals("new.refresh", held.refresh)
+        assertEquals("new.jwt", sm.getJwt())
+    }
+
+    @Test
+    fun `a sign-in cannot land inside saveRefreshedTokens`() {
+        val held = StoredSession(jwt = "jwt1", refresh = "spent")
+        val sm = SessionManager(held.storage)
+
+        signInDuring(held, sm) { sm.saveRefreshedTokens("spent", "jwt2", "refresh2") }
+
+        assertEquals("new.refresh", held.refresh)
+        assertEquals("new.jwt", sm.getJwt())
+    }
+
+    @Test
     fun `isOfflineModeActive returns true when jwt null but refresh token exists`() {
         every { tokenStorage.getJwt() } returns null
         every { tokenStorage.getRefreshToken() } returns "refresh456"

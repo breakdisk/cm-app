@@ -154,6 +154,12 @@ impl FieldOpsDispatch {
     }
 }
 
+/// Every withdraw here is of an order that has ended, so a courier who already
+/// claimed it is released too (field-ops keeps one who has collected goods).
+fn withdraw_body(order_id: Uuid) -> serde_json::Value {
+    serde_json::json!({ "product": "omnideliv", "external_ref": order_id, "release_claimed": true })
+}
+
 #[derive(Debug, Deserialize)]
 struct WithdrawResponse {
     withdrawn: u64,
@@ -250,7 +256,7 @@ impl CourierDispatch for FieldOpsDispatch {
             .http
             .post(format!("{}/v1/field-ops/assignments/withdraw", self.base_url))
             .bearer_auth(token)
-            .json(&serde_json::json!({ "product": "omnideliv", "external_ref": order_id }))
+            .json(&withdraw_body(order_id))
             .send()
             .await?;
         if !res.status().is_success() {
@@ -317,6 +323,11 @@ impl crate::application::services::CourierTelemetry for FieldOpsDispatch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_withdraw_also_releases_a_claim() {
+        assert_eq!(withdraw_body(Uuid::nil())["release_claimed"], true);
+    }
 
     fn dispatch() -> FieldOpsDispatch {
         FieldOpsDispatch::new(

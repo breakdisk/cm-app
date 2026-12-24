@@ -196,6 +196,7 @@ export default function Track() {
           tip_cents={order.tip_cents}
           grand_total_cents={order.grand_total_cents}
           cod_amount_cents={order.cod_amount_cents}
+          prepaid_amount_cents={order.prepaid_amount_cents}
           payment_status={order.payment_status}
           settled={order.status === "delivered"}
           refused={refused}

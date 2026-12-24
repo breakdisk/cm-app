@@ -278,7 +278,7 @@ impl CustomerProfileRepository for PgCustomerProfileRepository {
               AND ($5::float4 IS NULL OR clv_score >= $5)
               AND ($6::text IS NULL OR profile_type = $6)
               AND ($9::bigint IS NULL OR last_shipment_at < NOW() - ($9 * INTERVAL '1 day'))
-            ORDER BY last_shipment_at DESC NULLS LAST
+            ORDER BY last_shipment_at DESC NULLS LAST, id
             LIMIT $7 OFFSET $8
             "#
         )

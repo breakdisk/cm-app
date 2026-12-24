@@ -271,7 +271,6 @@ mod tests {
         let cod_remittance_service = Arc::new(CodRemittanceService::new(
             Arc::clone(&cod_repo) as _,
             Arc::clone(&cod_batch_repo) as _,
-            Arc::clone(&wallet_repo) as _,
             Arc::clone(&kafka),
             Arc::clone(&merchant_billing_account_repo) as _,
         ));
@@ -300,6 +299,7 @@ mod tests {
             withdrawal_service,
             pdf_renderer: None,
             driver_ledger_repo: driver_ledger_repo as _,
+            driver_cash: Arc::new(crate::infrastructure::db::PgDriverCashRepository::new(pool.clone())),
             payment_intent_service: None,
             // Present even with the gateway disabled: only `checkout` needs a
             // gateway, and the catalogue and current-plan reads must not

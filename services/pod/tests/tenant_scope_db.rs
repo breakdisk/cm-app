@@ -14,7 +14,6 @@ use sqlx::{postgres::PgPoolOptions, PgPool};
 use uuid::Uuid;
 
 use logisticos_errors::AppError;
-use logisticos_events::producer::KafkaProducer;
 use logisticos_pod::application::services::PodService;
 use logisticos_pod::domain::entities::{ProofOfDelivery, ProofOfPickup};
 use logisticos_pod::domain::repositories::{PickupRepository, PodRepository};
@@ -71,7 +70,6 @@ fn service_with(
         Arc::new(NoStorage),
         Arc::new(NoStorage),
         Arc::new(NoOpSmsAdapter),
-        Arc::new(KafkaProducer::new("localhost:9092").expect("producer")),
         ctx,
         DeliveryPinPolicy::default(),
     )
@@ -139,7 +137,7 @@ async fn the_mutating_paths_are_scoped_too() {
     let me = TenantId::from_uuid(mine);
 
     let err = svc
-        .get_upload_url(pod.id, &me, "image/jpeg")
+        .get_upload_url(pod.id, &logisticos_types::DriverId::from_uuid(pod.driver_id), &me, "image/jpeg")
         .await
         .expect_err("presigning an upload against another tenant's POD");
     assert!(is_not_found(&err), "{err:?}");
@@ -160,7 +158,7 @@ async fn pop_of_another_tenant_is_not_found_and_own_is_returned() {
     assert!(is_not_found(&err), "{err:?}");
     assert!(svc.get_pop_by_shipment(&me, their_pop.shipment_id).await.expect("query").is_none());
     let err = svc
-        .get_pop_upload_url(their_pop.id, &me, "image/jpeg")
+        .get_pop_upload_url(their_pop.id, &logisticos_types::DriverId::from_uuid(their_pop.driver_id), &me, "image/jpeg")
         .await
         .expect_err("presigning an upload against another tenant's POP");
     assert!(is_not_found(&err), "{err:?}");

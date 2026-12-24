@@ -270,6 +270,11 @@ impl TenantService {
     }
 
     pub async fn invite_user(&self, tenant_id: &logisticos_types::TenantId, cmd: InviteUserCommand) -> AppResult<User> {
+        // It opens the whole tenant's billing; only self-signup grants it.
+        if cmd.roles.iter().any(|r| r == "merchant_owner") {
+            return Err(AppError::Validation("the merchant_owner role cannot be granted by invite".into()));
+        }
+
         // Verify tenant is active before allowing user creation
         let tenant = self.tenant_repo.find_by_id(tenant_id).await.map_err(AppError::Internal)?
             .ok_or_else(|| AppError::NotFound { resource: "Tenant", id: tenant_id.inner().to_string() })?;

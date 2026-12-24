@@ -18,6 +18,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import net.cargomarket.omnideliv.courier.data.CourierApi
+import net.cargomarket.omnideliv.courier.data.DismissedJobs
 import net.cargomarket.omnideliv.courier.data.OutboundRepository
 import net.cargomarket.omnideliv.courier.data.ProofEncoder
 import net.cargomarket.omnideliv.courier.data.location.CourierLocationSource
@@ -34,6 +35,7 @@ import net.cargomarket.omnideliv.courier.domain.MilestoneKind
 import net.cargomarket.omnideliv.courier.domain.Manifest
 import net.cargomarket.omnideliv.courier.domain.Stop
 import net.cargomarket.omnideliv.courier.domain.currentLeg
+import net.cargomarket.omnideliv.courier.domain.isCalledOff
 import java.io.File
 import javax.inject.Inject
 import kotlin.coroutines.coroutineContext
@@ -119,6 +121,10 @@ data class ManifestUiState(
      * since circumstances change at a doorstep.
      */
     val issueReported: Boolean = false,
+    /** The order ended, or is no longer this courier's. Nothing left to tap. */
+    val calledOff: Boolean = false,
+    /** A stop was collected, so a called-off courier may be holding goods. */
+    val collectedGoods: Boolean = false,
 )
 
 @HiltViewModel
@@ -127,6 +133,7 @@ class ManifestViewModel @Inject constructor(
     private val outbound: OutboundRepository,
     private val proofs: ProofEncoder,
     private val location: CourierLocationSource,
+    private val dismissed: DismissedJobs,
 ) : ViewModel() {
 
     private val _state = MutableStateFlow(ManifestUiState())
@@ -152,15 +159,71 @@ class ManifestViewModel @Inject constructor(
      * the specification has the agent rewriting a route mid-job — a cached
      * manifest would let a courier keep working a route that no longer exists.
      */
-    fun start(orderId: String) {
+    fun start(orderId: String, assignmentId: String) {
         if (started || orderId.isBlank()) return
         started = true
         viewModelScope.launch {
-            while (coroutineContext.isActive) {
-                fetch(orderId)
+            // Nothing follows a called-off job, so the poll ends with it.
+            while (coroutineContext.isActive && !_state.value.calledOff) {
+                refresh(orderId, assignmentId)
                 delay(POLL_MS)
             }
         }
+    }
+
+    /** The courier is leaving a called-off job: do not bring them back to it. */
+    fun dismiss(assignmentId: String) {
+        dismissed.add(assignmentId)
+    }
+
+    /** One poll. */
+    internal suspend fun refresh(orderId: String, assignmentId: String) {
+        val result = runCatching { api.manifest(orderId) }
+        val res = result.getOrNull()
+        // A 404 alone proves nothing: just after the claim the order does not
+        // know its courier yet. Only a job that was ours and that the job list
+        // no longer names is withdrawn.
+        if (res?.code() == 404 && _state.value.manifest != null && noLongerHeld(assignmentId)) {
+            callOff(_state.value.manifest)
+            return
+        }
+        show(res?.takeIf { it.isSuccessful }?.body()?.toDomain())
+    }
+
+    private suspend fun noLongerHeld(assignmentId: String): Boolean {
+        val body = runCatching { api.myOffers() }.getOrNull()
+            ?.takeIf { it.isSuccessful }
+            ?.body()
+        return body != null && body.claimed?.assignmentId != assignmentId
+    }
+
+    private fun show(manifest: Manifest?) {
+        val state = _state.value
+        when {
+            // Keep what is on screen. A courier mid-route needs the stop they
+            // are driving to more than they need an error page.
+            manifest == null -> _state.value = state.copy(servedFromCache = true, loading = false)
+            manifest.isCalledOff() -> callOff(manifest)
+            else -> _state.value = state.copy(
+                manifest = manifest,
+                servedFromCache = false,
+                loading = false,
+                collectedGoods = state.collectedGoods || manifest.stops.any { it.pickedUp },
+            )
+        }
+    }
+
+    private fun callOff(manifest: Manifest?) {
+        val state = _state.value
+        _state.value = state.copy(
+            manifest = manifest,
+            servedFromCache = false,
+            loading = false,
+            calledOff = true,
+            collectedGoods = state.collectedGoods || manifest?.stops?.any { it.pickedUp } == true,
+            capturingProof = false,
+            reportingIssue = false,
+        )
     }
 
     /**
@@ -185,7 +248,7 @@ class ManifestViewModel @Inject constructor(
                 proofPath = encoded?.file?.absolutePath,
             )
             runCatching { outbound.drain() }
-            fetch(manifest.orderId)
+            refresh(manifest.orderId, assignmentId)
         }
     }
 
@@ -198,7 +261,7 @@ class ManifestViewModel @Inject constructor(
         viewModelScope.launch {
             outbound.record(MilestoneKind.DELIVERED, assignmentId, stopRef)
             runCatching { outbound.drain() }
-            fetch(manifest.orderId)
+            refresh(manifest.orderId, assignmentId)
         }
     }
 
@@ -229,25 +292,6 @@ class ManifestViewModel @Inject constructor(
         }
     }
 
-    private suspend fun fetch(orderId: String) {
-        val result = runCatching { api.manifest(orderId) }
-        result.fold(
-            onSuccess = { res ->
-                val body = res.body()
-                _state.value = if (res.isSuccessful && body != null) {
-                    _state.value.copy(manifest = body.toDomain(), servedFromCache = false, loading = false)
-                } else {
-                    // Keep what is on screen. A courier mid-route needs the stop
-                    // they are driving to more than they need an error page.
-                    _state.value.copy(servedFromCache = true, loading = false)
-                }
-            },
-            onFailure = {
-                _state.value = _state.value.copy(servedFromCache = true, loading = false)
-            },
-        )
-    }
-
     /**
      * Record the next milestone for whatever the courier is doing.
      *
@@ -267,6 +311,7 @@ class ManifestViewModel @Inject constructor(
             is Leg.ToDropoff -> leg.dropoff.stopRef
             Leg.Done -> return
         }
+        if (_state.value.calledOff) return
         if (stopRef in _state.value.arrivedStops) return
 
         _state.value = _state.value.copy(arrivedStops = _state.value.arrivedStops + stopRef)
@@ -278,6 +323,7 @@ class ManifestViewModel @Inject constructor(
 
     fun advance(assignmentId: String) {
         val manifest = _state.value.manifest ?: return
+        if (_state.value.calledOff) return
         val (kind, stopRef) = when (val leg = manifest.currentLeg()) {
             is Leg.ToPickup -> MilestoneKind.COLLECTED to leg.stop.stopRef
             is Leg.ToDropoff -> MilestoneKind.DELIVERED to leg.dropoff.stopRef
@@ -291,6 +337,9 @@ class ManifestViewModel @Inject constructor(
             return
         }
 
+        if (kind == MilestoneKind.COLLECTED) {
+            _state.value = _state.value.copy(collectedGoods = true)
+        }
         viewModelScope.launch {
             outbound.record(kind, assignmentId, stopRef)
             // Best-effort. A failure here changes nothing: the row is on disk
@@ -298,7 +347,7 @@ class ManifestViewModel @Inject constructor(
             runCatching { outbound.drain() }
             // Re-read so a leg the server accepted stops showing as outstanding
             // without waiting out the poll interval.
-            _state.value.manifest?.orderId?.let { fetch(it) }
+            _state.value.manifest?.orderId?.let { refresh(it, assignmentId) }
         }
     }
 
@@ -348,7 +397,7 @@ fun ManifestRoute(
     // In an effect rather than in composition: composition can run many times
     // and must stay free of side effects. Keyed on the order, which is fixed for
     // this screen's lifetime, so the poll starts once.
-    LaunchedEffect(orderId) { vm.start(orderId) }
+    LaunchedEffect(orderId) { vm.start(orderId, assignmentId) }
 
     ManifestScreen(
         manifest = state.manifest,
@@ -359,7 +408,12 @@ fun ManifestRoute(
         // The job is over. Going back on duty is the only thing left, and until
         // this existed there was nothing to tap: the button was disabled and
         // the shift screen had been popped off the back stack at claim time.
-        onFinish = onFinished,
+        onFinish = {
+            if (state.calledOff) vm.dismiss(assignmentId)
+            onFinished()
+        },
+        calledOff = state.calledOff,
+        collectedGoods = state.collectedGoods,
         arrivedHere = state.manifest?.currentLeg()?.let { leg ->
             when (leg) {
                 is Leg.ToPickup -> leg.stop.stopRef in state.arrivedStops

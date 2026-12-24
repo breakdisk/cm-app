@@ -22,7 +22,6 @@ use logisticos_auth::jwt::JwtService;
 use logisticos_auth::middleware::AuthClaims;
 use logisticos_errors::AppError;
 use logisticos_pod::api::http::{pod as h, AppState};
-use logisticos_events::producer::KafkaProducer;
 use logisticos_pod::application::services::PodService;
 use logisticos_pod::domain::entities::{ProofOfDelivery, ProofOfPickup};
 use logisticos_pod::domain::repositories::{
@@ -77,7 +76,6 @@ fn service_with(pool: &PgPool, source: Option<Arc<dyn ShipmentBillingContextSour
         Arc::new(NoStorage),
         Arc::new(NoStorage),
         Arc::new(NoOpSmsAdapter),
-        Arc::new(KafkaProducer::new("localhost:9092").expect("producer")),
         source,
         DeliveryPinPolicy::default(),
     )

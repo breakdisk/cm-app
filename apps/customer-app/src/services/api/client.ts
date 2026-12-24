@@ -24,6 +24,11 @@ export function noteSignOut(): void {
   signOutCount += 1;
 }
 
+/** Work that spans several requests compares this to stay with one sign-in. */
+export function signOutsSoFar(): number {
+  return signOutCount;
+}
+
 export function createApiClient(baseURL: string): AxiosInstance {
   const client = axios.create({
     baseURL,
@@ -36,6 +41,10 @@ export function createApiClient(baseURL: string): AxiosInstance {
   // Request interceptor: Add JWT token
   client.interceptors.request.use(
     async config => {
+      // A request belongs to the sign-in it was made in. A retry comes through
+      // here again, and must not go out with the next customer's token.
+      const own = config as typeof config & { _signOuts?: number };
+      own._signOuts ??= signOutCount;
       try {
         const token = await SecureStore.getItemAsync('auth_token');
         if (token) {
@@ -44,6 +53,7 @@ export function createApiClient(baseURL: string): AxiosInstance {
       } catch (error) {
         console.warn('Failed to read auth token:', error);
       }
+      if (own._signOuts !== signOutCount) throw new ApiError(0, 'Signed out');
       return config;
     },
     error => Promise.reject(error)
@@ -55,6 +65,8 @@ export function createApiClient(baseURL: string): AxiosInstance {
   client.interceptors.response.use(
     response => response,
     async (error: AxiosError) => {
+      // Refused above, before it was sent.
+      if ((error as unknown) instanceof ApiError) throw error;
       const config = error.config as any;
 
       // Retry on network errors (except 4xx/5xx) — retryCount is per-config to avoid
@@ -70,7 +82,9 @@ export function createApiClient(baseURL: string): AxiosInstance {
 
       // Handle 401: refresh via the identity service, not this client.
       // _retry guards against re-entering on the refresh call itself.
-      if (error.response?.status === 401 && !config._retry) {
+      // Only for a request sent with an access token: a refused sign-in must not
+      // bring back the session whose refresh token is still stored.
+      if (error.response?.status === 401 && !config._retry && config.headers?.Authorization) {
         config._retry = true;
         const signOutsAtStart = signOutCount;
         try {
@@ -95,8 +109,9 @@ export function createApiClient(baseURL: string): AxiosInstance {
           console.error('Token refresh failed:', refreshError);
           // After a sign-out the store belongs to whoever signs in next.
           if (signOutCount === signOutsAtStart) {
+            // The refresh token stays: signing out needs it to end the sign-in and
+            // to stop this phone's notifications.
             await SecureStore.deleteItemAsync('auth_token');
-            await SecureStore.deleteItemAsync('refresh_token');
           }
         }
       }

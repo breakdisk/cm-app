@@ -107,6 +107,8 @@ const GOLDEN: &[(&str, Option<&str>)] = &[
         ("/v1/invoices", Some("http://payments")),
         ("/v1/wallet", Some("http://payments")),
         ("/v1/cod/remittances", Some("http://payments")),
+        ("/v1/driver-cash", Some("http://payments")),
+        ("/v1/driver-cash/d1/hand-ins", Some("http://payments")),
         ("/v1/subscriptions/current", Some("http://payments")),
         ("/v1/customers/c1/invoices", Some("http://payments")),
         // analytics / marketing

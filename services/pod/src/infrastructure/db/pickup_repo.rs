@@ -1,10 +1,12 @@
 use async_trait::async_trait;
-use sqlx::PgPool;
+use sqlx::{PgExecutor, PgPool};
 use uuid::Uuid;
 use crate::domain::{
     entities::{ProofOfPickup, PopStatus},
-    repositories::PickupRepository,
+    events::OutboxEvent,
+    repositories::{PickupRepository, ProofConflict},
 };
+use super::outbox;
 
 pub struct PgPickupRepository {
     pool: PgPool,
@@ -137,72 +139,92 @@ impl PickupRepository for PgPickupRepository {
     }
 
     async fn save(&self, pop: &ProofOfPickup) -> anyhow::Result<()> {
-        let status = if pop.status == PopStatus::Submitted { "submitted" } else { "draft" };
-        sqlx::query(
-            r#"INSERT INTO pod.proofs_of_pickup
-                   (id, tenant_id, shipment_id, task_id, driver_id, status,
-                    capture_lat, capture_lng, geofence_verified, out_of_bounds_handover,
-                    photo_s3_key, photo_size_bytes,
-                    actual_weight_g, declared_weight_g,
-                    barcode_scanned, scanned_barcode,
-                    service_code, declared_value_cents,
-                    verified_length_cm, verified_width_cm, verified_height_cm,
-                    verified_cbm, volumetric_weight_kg, box_quantity, dimension_integrity,
-                    device_timestamp, captured_at, created_at, cash_collected_cents)
-               VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,
-                       $19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29)
-               ON CONFLICT (id) DO UPDATE SET
-                   status                 = EXCLUDED.status,
-                   photo_s3_key           = EXCLUDED.photo_s3_key,
-                   photo_size_bytes       = EXCLUDED.photo_size_bytes,
-                   actual_weight_g        = EXCLUDED.actual_weight_g,
-                   declared_weight_g      = EXCLUDED.declared_weight_g,
-                   barcode_scanned        = EXCLUDED.barcode_scanned,
-                   scanned_barcode        = EXCLUDED.scanned_barcode,
-                   out_of_bounds_handover = EXCLUDED.out_of_bounds_handover,
-                   service_code           = EXCLUDED.service_code,
-                   declared_value_cents   = EXCLUDED.declared_value_cents,
-                   cash_collected_cents   = EXCLUDED.cash_collected_cents,
-                   verified_length_cm     = EXCLUDED.verified_length_cm,
-                   verified_width_cm      = EXCLUDED.verified_width_cm,
-                   verified_height_cm     = EXCLUDED.verified_height_cm,
-                   verified_cbm           = EXCLUDED.verified_cbm,
-                   volumetric_weight_kg   = EXCLUDED.volumetric_weight_kg,
-                   box_quantity           = EXCLUDED.box_quantity,
-                   dimension_integrity    = EXCLUDED.dimension_integrity,
-                   device_timestamp       = EXCLUDED.device_timestamp"#
-        )
-        .bind(pop.id)
-        .bind(pop.tenant_id)
-        .bind(pop.shipment_id)
-        .bind(pop.task_id)
-        .bind(pop.driver_id)
-        .bind(status)
-        .bind(pop.capture_lat)
-        .bind(pop.capture_lng)
-        .bind(pop.geofence_verified)
-        .bind(pop.out_of_bounds_handover)
-        .bind(&pop.photo_s3_key)
-        .bind(pop.photo_size_bytes.map(|v| v as i64))
-        .bind(pop.actual_weight_g)
-        .bind(pop.declared_weight_g)
-        .bind(pop.barcode_scanned)
-        .bind(&pop.scanned_barcode)
-        .bind(&pop.service_code)
-        .bind(pop.declared_value_cents)
-        .bind(pop.verified_length_cm)
-        .bind(pop.verified_width_cm)
-        .bind(pop.verified_height_cm)
-        .bind(pop.verified_cbm)
-        .bind(pop.volumetric_weight_kg)
-        .bind(pop.box_quantity)
-        .bind(&pop.dimension_integrity)
-        .bind(pop.device_timestamp)
-        .bind(pop.captured_at)
-        .bind(pop.created_at)
-        .bind(pop.cash_collected_cents)
-        .execute(&self.pool)
-        .await?;
+        if upsert(&self.pool, pop).await? == 0 {
+            return Err(ProofConflict(pop.id).into());
+        }
         Ok(())
     }
+
+    async fn save_submitted(&self, pop: &ProofOfPickup, event: &OutboxEvent) -> anyhow::Result<bool> {
+        let mut tx = self.pool.begin().await?;
+        if upsert(&mut *tx, pop).await? == 0 {
+            return Ok(false);
+        }
+        outbox::insert(&mut tx, event).await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+}
+
+async fn upsert<'e>(
+    executor: impl PgExecutor<'e>,
+    pop: &ProofOfPickup,
+) -> anyhow::Result<u64> {
+    let status = if pop.status == PopStatus::Submitted { "submitted" } else { "draft" };
+    let sql = r#"INSERT INTO pod.proofs_of_pickup AS p
+               (id, tenant_id, shipment_id, task_id, driver_id, status,
+                capture_lat, capture_lng, geofence_verified, out_of_bounds_handover,
+                photo_s3_key, photo_size_bytes,
+                actual_weight_g, declared_weight_g,
+                barcode_scanned, scanned_barcode,
+                service_code, declared_value_cents,
+                verified_length_cm, verified_width_cm, verified_height_cm,
+                verified_cbm, volumetric_weight_kg, box_quantity, dimension_integrity,
+                device_timestamp, captured_at, created_at, cash_collected_cents)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,
+                   $19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29)
+           ON CONFLICT (id) DO UPDATE SET
+               status                 = EXCLUDED.status,
+               photo_s3_key           = EXCLUDED.photo_s3_key,
+               photo_size_bytes       = EXCLUDED.photo_size_bytes,
+               actual_weight_g        = EXCLUDED.actual_weight_g,
+               declared_weight_g      = EXCLUDED.declared_weight_g,
+               barcode_scanned        = EXCLUDED.barcode_scanned,
+               scanned_barcode        = EXCLUDED.scanned_barcode,
+               out_of_bounds_handover = EXCLUDED.out_of_bounds_handover,
+               service_code           = EXCLUDED.service_code,
+               declared_value_cents   = EXCLUDED.declared_value_cents,
+               cash_collected_cents   = EXCLUDED.cash_collected_cents,
+               verified_length_cm     = EXCLUDED.verified_length_cm,
+               verified_width_cm      = EXCLUDED.verified_width_cm,
+               verified_height_cm     = EXCLUDED.verified_height_cm,
+               verified_cbm           = EXCLUDED.verified_cbm,
+               volumetric_weight_kg   = EXCLUDED.volumetric_weight_kg,
+               box_quantity           = EXCLUDED.box_quantity,
+               dimension_integrity    = EXCLUDED.dimension_integrity,
+               device_timestamp       = EXCLUDED.device_timestamp
+           WHERE p.status = 'draft'"#;
+    let done = sqlx::query(sql)
+    .bind(pop.id)
+    .bind(pop.tenant_id)
+    .bind(pop.shipment_id)
+    .bind(pop.task_id)
+    .bind(pop.driver_id)
+    .bind(status)
+    .bind(pop.capture_lat)
+    .bind(pop.capture_lng)
+    .bind(pop.geofence_verified)
+    .bind(pop.out_of_bounds_handover)
+    .bind(&pop.photo_s3_key)
+    .bind(pop.photo_size_bytes.map(|v| v as i64))
+    .bind(pop.actual_weight_g)
+    .bind(pop.declared_weight_g)
+    .bind(pop.barcode_scanned)
+    .bind(&pop.scanned_barcode)
+    .bind(&pop.service_code)
+    .bind(pop.declared_value_cents)
+    .bind(pop.verified_length_cm)
+    .bind(pop.verified_width_cm)
+    .bind(pop.verified_height_cm)
+    .bind(pop.verified_cbm)
+    .bind(pop.volumetric_weight_kg)
+    .bind(pop.box_quantity)
+    .bind(&pop.dimension_integrity)
+    .bind(pop.device_timestamp)
+    .bind(pop.captured_at)
+    .bind(pop.created_at)
+    .bind(pop.cash_collected_cents)
+    .execute(executor)
+    .await.map_err(|e| super::save_failure(e, pop.id))?;
+    Ok(done.rows_affected())
 }
