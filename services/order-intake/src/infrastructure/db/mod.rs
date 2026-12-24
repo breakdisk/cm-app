@@ -596,7 +596,8 @@ impl ShipmentRepository for PgShipmentRepository {
                            SELECT 1 FROM order_intake.shipment_partner_links l
                             WHERE l.shipment_id = shipments.id
                               AND l.tenant_id   = shipments.tenant_id
-                              AND l.carrier_id  = $6))"#,
+                              AND l.carrier_id  = $6))
+                     AND ($7::text IS NULL OR awb = $7)"#,
             )
             .bind(filter.tenant_id)
             .bind(filter.merchant_id)
@@ -604,6 +605,7 @@ impl ShipmentRepository for PgShipmentRepository {
             .bind(filter.updated_from)
             .bind(filter.updated_to)
             .bind(filter.partner_id)
+            .bind(filter.awb.as_deref())
             .fetch_one(&self.pool)
             .await?;
 
@@ -619,6 +621,7 @@ impl ShipmentRepository for PgShipmentRepository {
                             WHERE l.shipment_id = shipments.id
                               AND l.tenant_id   = shipments.tenant_id
                               AND l.carrier_id  = $8))
+                     AND ($9::text IS NULL OR awb = $9)
                    ORDER BY created_at DESC
                    LIMIT $6 OFFSET $7"#,
                 SHIPMENT_COLS,
@@ -633,6 +636,7 @@ impl ShipmentRepository for PgShipmentRepository {
                 .bind(filter.limit)
                 .bind(filter.offset)
                 .bind(filter.partner_id)
+                .bind(filter.awb.as_deref())
                 .fetch_all(&self.pool)
                 .await?;
 

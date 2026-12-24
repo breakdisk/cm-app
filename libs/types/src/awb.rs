@@ -279,6 +279,10 @@ impl Awb {
     /// Normalise raw string to dash form. Accepts compact or dash form.
     fn normalise(raw: &str) -> Result<String, AwbError> {
         let s = raw.trim().to_uppercase();
+        // The slices here and in `parse` are by byte.
+        if !s.is_ascii() {
+            return Err(AwbError::InvalidFormat);
+        }
         // already dash form: CM-XXX-XNNNNNNNX (16 chars)
         if s.starts_with("CM-") && s.len() == 16 {
             return Ok(s);
@@ -586,5 +590,19 @@ mod tests {
         let master = Awb::generate(&ph1(), ServiceCode::Balikbayan, 9012);
         let child  = ChildAwb::new(&master, 1).unwrap();
         assert!(!child.barcode_str().contains('-'));
+    }
+
+    /// Scanned text reaches the parser as it came, and it slices by byte.
+    #[test]
+    fn text_that_is_not_ascii_is_refused_not_a_panic() {
+        for raw in ["CMÀ1234567890", "CM-PH1-S00001\u{20ac}", "CM-\u{20ac}-S0000001X", "\u{645}\u{631}\u{62d}\u{628}\u{627}"] {
+            assert!(Awb::parse(raw).is_err(), "{raw:?}");
+            assert!(ChildAwb::parse(raw).is_err(), "{raw:?}");
+            assert!(ChildAwb::parse(&format!("{raw}-001")).is_err(), "{raw:?}");
+        }
+        for len in 0..20 {
+            let raw = format!("CM{}", "\u{e9}".repeat(len));
+            assert!(Awb::parse(&raw).is_err() && Awb::parse(&format!("{raw}0")).is_err());
+        }
     }
 }

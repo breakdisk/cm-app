@@ -65,6 +65,12 @@ export interface ListHubsResponse {
   count: number;
 }
 
+export interface InductBody {
+  hub_id:          string;
+  shipment_id:     string;
+  tracking_number: string;
+}
+
 export interface CreateHubBody {
   name:          string;
   address:       string;
@@ -127,6 +133,12 @@ export function createHubsApi() {
     async throughputToday(): Promise<HubThroughputBucket[]> {
       const { data } = await http.get<{ buckets: HubThroughputBucket[] }>("/v1/hubs/throughput/today");
       return data.buckets ?? [];
+    },
+
+    /** Safe to repeat: a parcel this hub already recorded comes back as it was. */
+    async induct(body: InductBody): Promise<ParcelInduction> {
+      const { data } = await http.post<ParcelInduction>("/v1/hubs/induct", body);
+      return data;
     },
 
     async create(body: CreateHubBody): Promise<Hub> {

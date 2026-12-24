@@ -5,7 +5,7 @@ use uuid::Uuid;
 
 use logisticos_auth::partner::PartnerAccess;
 use logisticos_errors::{AppError, AppResult};
-use logisticos_types::ShipmentId;
+use logisticos_types::{awb::Awb, ShipmentId};
 
 use crate::{
     application::services::shipment_service::{authorize_shipment, ShipmentListFilter, ShipmentRepository},
@@ -17,6 +17,8 @@ use crate::{
 pub struct ListShipmentsQuery {
     pub status:      Option<String>,
     pub merchant_id: Option<Uuid>,
+    /// One tracking number, in any form `Awb::parse` reads.
+    pub awb:         Option<String>,
     pub page:        Option<i64>,
     pub per_page:    Option<i64>,
 }
@@ -113,6 +115,8 @@ impl ShipmentQueryService {
                 PartnerAccess::Scoped(carrier_id) => Some(carrier_id),
                 PartnerAccess::Unscoped => None,
             },
+            // A number that does not parse still filters: it matches nothing.
+            awb: q.awb.map(|raw| Awb::parse(&raw).map_or_else(|_| raw.trim().to_owned(), |awb| awb.as_str().to_owned())),
             limit:  per_page,
             offset: (page - 1) * per_page,
         };
@@ -140,6 +144,7 @@ impl ShipmentQueryService {
                 updated_to:   Some(q.to),
                 // Mesh-internal billing reads the merchant's whole period.
                 partner_id:   None,
+                awb:          None,
                 limit:        CHUNK,
                 offset,
             };

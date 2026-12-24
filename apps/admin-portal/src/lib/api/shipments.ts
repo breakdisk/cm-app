@@ -70,6 +70,12 @@ export const listShipments = (params?: {
     .get<ListShipmentsResult>("/v1/shipments", { params })
     .then((r) => r.data);
 
+/** The shipment with this tracking number, if the caller may see one. */
+export const findShipmentsByAwb = (awb: string) =>
+  createApiClient()
+    .get<ListShipmentsResult>("/v1/shipments", { params: { awb } })
+    .then((r) => r.data.shipments);
+
 /** Get a single shipment by ID. */
 export const getShipment = (id: string) =>
   createApiClient()

@@ -118,6 +118,14 @@ paths:
           in: query
           schema:
             $ref: "#/components/schemas/ShipmentStatus"
+        - name: awb
+          in: query
+          schema:
+            type: string
+          description: |
+            One tracking number, with or without dashes, in either case. Returns
+            that shipment if the caller may see it, otherwise an empty list.
+          example: "CM-PH1-S0000001X"
         - name: from
           in: query
           schema:

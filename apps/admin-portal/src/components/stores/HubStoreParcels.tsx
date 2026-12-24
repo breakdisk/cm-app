@@ -1,9 +1,10 @@
 "use client";
-/** The hub's side of a store parcel: assign, scan out, scan back in, open cases. */
+/** The hub's side of a store parcel: scan in, assign, scan out, scan back in, open cases. */
 import { useEffect, useState, useSyncExternalStore } from "react";
 import { useTranslations } from "next-intl";
 import { createStoresApi, type DirectoryEntry } from "@/lib/api/stores";
 import { ScanSession } from "@/lib/stores/scans";
+import { scanIntoHub } from "@/lib/stores/induct";
 import type { ScanAction } from "@/lib/stores/refusals";
 import { cn } from "@/lib/design-system/cn";
 import { OpenCases } from "./OpenCases";
@@ -12,7 +13,7 @@ import { ScanList } from "./ScanList";
 import { StorePicker } from "./StorePicker";
 import { Panel } from "./ui";
 
-const ACTIONS: ScanAction[] = ["assign", "dispatch", "return"];
+const ACTIONS: ScanAction[] = ["induct", "assign", "dispatch", "return"];
 
 // Kept outside the component so changing tabs does not lose this session's scans.
 const sessions = new Map<string, ScanSession>();
@@ -21,6 +22,7 @@ function sessionFor(hubId: string): ScanSession {
   let session = sessions.get(hubId);
   if (!session) {
     session = new ScanSession(({ action, body }) => {
+      if (action === "induct") return scanIntoHub({ awb: body.awb, hub_id: hubId });
       const api = createStoresApi();
       const { carrier_id, hub_id, ...scan } = body;
       if (action === "assign") return api.assignParcel({ ...scan, carrier_id: carrier_id!, hub_id: hub_id! });
@@ -33,7 +35,9 @@ function sessionFor(hubId: string): ScanSession {
 
 export function HubStoreParcels({ hubId, canRead }: { hubId: string; canRead: boolean }) {
   const t = useTranslations("stores");
-  const [action, setAction] = useState<ScanAction>("assign");
+  // Scanning in looks the shipment up, so it needs the right to read shipments.
+  const actions = canRead ? ACTIONS : ACTIONS.filter((a) => a !== "induct");
+  const [action, setAction] = useState<ScanAction>(actions[0]);
   const [store, setStore] = useState<DirectoryEntry>();
   const session = sessionFor(hubId);
   const entries = useSyncExternalStore(session.subscribe, session.snapshot, session.snapshot);
@@ -59,8 +63,8 @@ export function HubStoreParcels({ hubId, canRead }: { hubId: string; canRead: bo
         <div className="space-y-4">
           <fieldset>
             <legend className="mb-2 text-xs font-medium text-white/60">{t("scanMode")}</legend>
-            <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
-              {ACTIONS.map((a) => (
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 xl:grid-cols-4">
+              {actions.map((a) => (
                 <label
                   key={a}
                   // Pointer only: arrow keys must be able to move between the choices.
