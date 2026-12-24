@@ -16,12 +16,13 @@ use uuid::Uuid;
 
 use logisticos_dispatch::application::commands::QuickDispatchCommand;
 use logisticos_dispatch::application::services::DriverAssignmentService;
+use logisticos_dispatch::domain::repositories::DriverAssignmentRepository;
 use logisticos_dispatch::infrastructure::db::{
     CancelOutcome, DispatchQueueRepository, PgDispatchQueueRepository, PgDriverAssignmentRepository,
     PgDriverAvailabilityRepository, PgRouteRepository, ReleaseCause, ReleasedDriver,
 };
 use logisticos_events::{envelope::Event, payloads::JobDropped, producer::KafkaProducer, topics};
-use logisticos_types::TenantId;
+use logisticos_types::{DriverId, TenantId};
 use support::*;
 
 struct Job {
@@ -339,5 +340,21 @@ async fn a_dispatch_that_cannot_be_published_releases_the_driver() {
     .bind(driver).fetch_one(&s.pool).await.expect("assignment");
     assert_eq!((status.as_str(), reason.as_deref()), ("cancelled", Some("dispatch failed: released")));
     assert!(drops(&s.pool, shipment).await.is_empty(), "the driver did nothing");
+    s.drop_db().await;
+}
+
+#[tokio::test]
+async fn cancelling_a_drivers_assignment_stays_inside_the_tenant() {
+    let s = db!();
+    let j = job(&s.pool).await;
+    let repo = PgDriverAssignmentRepository::new(s.pool.clone());
+    let driver = DriverId::from_uuid(j.driver);
+
+    assert!(!repo.cancel_active_for_driver(Uuid::new_v4(), &driver).await.expect("other tenant"));
+    assert_eq!(assignment_state(&s.pool, j.assignment).await.0, "accepted");
+
+    assert!(repo.cancel_active_for_driver(j.tenant, &driver).await.expect("own tenant"));
+    assert_eq!(assignment_state(&s.pool, j.assignment).await.0, "cancelled");
+    assert!(!repo.cancel_active_for_driver(j.tenant, &driver).await.expect("repeat"));
     s.drop_db().await;
 }

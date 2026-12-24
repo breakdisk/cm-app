@@ -666,11 +666,13 @@ impl TaskService {
             .find_by_user_id(driver_user_id)
             .await
             .map_err(AppError::Internal)?
+            // Another tenant's driver answers like an unknown one.
+            .filter(|d| d.tenant_id == *tenant_id)
             .map(|d| d.id)
             .unwrap_or_else(|| DriverId::from_uuid(driver_user_id));
 
         let count = self.task_repo
-            .cancel_all_for_driver(&driver_id)
+            .cancel_all_for_driver(tenant_id, &driver_id)
             .await
             .map_err(AppError::Internal)?;
 

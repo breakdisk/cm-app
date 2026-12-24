@@ -964,7 +964,7 @@ impl DriverAssignmentService {
         tenant_id: &TenantId,
     ) -> AppResult<bool> {
         let cancelled = self.assignment_repo
-            .cancel_active_for_driver(&driver_id)
+            .cancel_active_for_driver(tenant_id.inner(), &driver_id)
             .await
             .map_err(AppError::Internal)?;
 

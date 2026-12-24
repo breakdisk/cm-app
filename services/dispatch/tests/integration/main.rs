@@ -162,9 +162,9 @@ impl DriverAssignmentRepository for MockAssignmentRepo {
         Ok(())
     }
 
-    async fn cancel_active_for_driver(&self, driver_id: &DriverId) -> anyhow::Result<bool> {
+    async fn cancel_active_for_driver(&self, tenant_id: Uuid, driver_id: &DriverId) -> anyhow::Result<bool> {
         let mut guard = self.store.lock().unwrap();
-        if let Some(assignment) = guard.values_mut().find(|a| a.driver_id.inner() == driver_id.inner() && a.is_active()) {
+        if let Some(assignment) = guard.values_mut().find(|a| a.tenant_id.inner() == tenant_id && a.driver_id.inner() == driver_id.inner() && a.is_active()) {
             assignment.cancel().ok();
             Ok(true)
         } else {
@@ -2218,7 +2218,7 @@ mod marketplace_assign {
             async fn find_by_id(&self, id: Uuid) -> anyhow::Result<Option<DriverAssignment>> { self.0.find_by_id(id).await }
             async fn find_active_by_driver(&self, d: &DriverId) -> anyhow::Result<Option<DriverAssignment>> { self.0.find_active_by_driver(d).await }
             async fn save(&self, a: &DriverAssignment) -> anyhow::Result<()> { self.0.save(a).await }
-            async fn cancel_active_for_driver(&self, d: &DriverId) -> anyhow::Result<bool> { self.0.cancel_active_for_driver(d).await }
+            async fn cancel_active_for_driver(&self, t: Uuid, d: &DriverId) -> anyhow::Result<bool> { self.0.cancel_active_for_driver(t, d).await }
             async fn cancel_active_for_route(&self, t: Uuid, r: Uuid) -> anyhow::Result<bool> { self.0.cancel_active_for_route(t, r).await }
             async fn find_route_for_outcome(&self, t: Uuid, a: Option<Uuid>, b: Option<Uuid>) -> anyhow::Result<Option<Uuid>> { self.0.find_route_for_outcome(t, a, b).await }
             async fn close_if_finished(&self, t: Uuid, r: Uuid) -> anyhow::Result<bool> { self.0.close_if_finished(t, r).await }

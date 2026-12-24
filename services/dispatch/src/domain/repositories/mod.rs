@@ -29,7 +29,7 @@ pub trait DriverAssignmentRepository: Send + Sync {
     /// this driver so they re-enter the auto-dispatch pool.
     /// Returns `true` if a row was cancelled, `false` if the driver had no
     /// active assignment.
-    async fn cancel_active_for_driver(&self, driver_id: &DriverId) -> anyhow::Result<bool>;
+    async fn cancel_active_for_driver(&self, tenant_id: Uuid, driver_id: &DriverId) -> anyhow::Result<bool>;
 
     /// Closes the active (`pending`/`accepted`) assignment of a route that has
     /// been cancelled, as `cancelled`. Does nothing unless the route's status

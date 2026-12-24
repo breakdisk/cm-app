@@ -166,14 +166,16 @@ impl DriverAssignmentRepository for PgDriverAssignmentRepository {
         Ok(row.map(DriverAssignment::from))
     }
 
-    async fn cancel_active_for_driver(&self, driver_id: &DriverId) -> anyhow::Result<bool> {
+    async fn cancel_active_for_driver(&self, tenant_id: Uuid, driver_id: &DriverId) -> anyhow::Result<bool> {
         let result = sqlx::query(
             r#"UPDATE dispatch.driver_assignments
                SET status = 'cancelled'
                WHERE driver_id = $1
+                 AND tenant_id = $2
                  AND status IN ('pending', 'accepted')"#,
         )
         .bind(driver_id.inner())
+        .bind(tenant_id)
         .execute(&self.pool)
         .await?;
         Ok(result.rows_affected() > 0)
