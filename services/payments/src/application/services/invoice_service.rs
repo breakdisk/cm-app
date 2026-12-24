@@ -499,9 +499,9 @@ impl InvoiceService {
     }
 
     /// List PaymentReceipt invoices for a B2C customer (customer app Profile → Receipts).
-    pub async fn list_for_customer(&self, customer_id: &CustomerId) -> AppResult<Vec<InvoiceSummary>> {
+    pub async fn list_for_customer(&self, tenant_id: &TenantId, customer_id: &CustomerId) -> AppResult<Vec<InvoiceSummary>> {
         let invoices = self.invoice_repo
-            .list_by_customer(customer_id)
+            .list_by_customer(tenant_id, customer_id)
             .await
             .map_err(AppError::Internal)?;
 

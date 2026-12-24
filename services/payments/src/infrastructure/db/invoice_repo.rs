@@ -206,11 +206,12 @@ impl InvoiceRepository for PgInvoiceRepository {
         Ok(rows.into_iter().map(Invoice::from).collect())
     }
 
-    async fn list_by_customer(&self, customer_id: &CustomerId) -> anyhow::Result<Vec<Invoice>> {
+    async fn list_by_customer(&self, tenant_id: &TenantId, customer_id: &CustomerId) -> anyhow::Result<Vec<Invoice>> {
         let rows = sqlx::query_as::<_, InvoiceRow>(
-            &format!("{SELECT} WHERE customer_id = $1 ORDER BY issued_at DESC"),
+            &format!("{SELECT} WHERE customer_id = $1 AND tenant_id = $2 ORDER BY issued_at DESC"),
         )
         .bind(customer_id.inner())
+        .bind(tenant_id.inner())
         .fetch_all(&self.pool)
         .await?;
         Ok(rows.into_iter().map(Invoice::from).collect())

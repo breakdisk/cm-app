@@ -20,6 +20,7 @@ pub async fn get_billing_account(
     let acct = state.merchant_billing_account_repo
         .find_by_merchant(merchant_id).await
         .map_err(AppError::Internal)?
+        .filter(|a| a.tenant_id == claims.tenant_id)
         .ok_or_else(|| AppError::NotFound { resource: "billing_account", id: merchant_id.to_string() })?;
     Ok(Json(account_to_json(&acct)))
 }
@@ -38,6 +39,9 @@ pub async fn upsert_billing_account(
 
     let is_new = existing.is_none();
     let mut acct = if let Some(existing_acct) = existing {
+        if existing_acct.tenant_id != claims.tenant_id {
+            return Err(AppError::NotFound { resource: "billing_account", id: merchant_id.to_string() });
+        }
         existing_acct
     } else {
         let email = body.billing_email.clone()
@@ -65,6 +69,7 @@ pub async fn patch_billing_account(
     let mut acct = state.merchant_billing_account_repo
         .find_by_merchant(merchant_id).await
         .map_err(AppError::Internal)?
+        .filter(|a| a.tenant_id == claims.tenant_id)
         .ok_or_else(|| AppError::NotFound { resource: "billing_account", id: merchant_id.to_string() })?;
 
     apply_body(&mut acct, body);

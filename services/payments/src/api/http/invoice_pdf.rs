@@ -8,10 +8,9 @@ use std::sync::Arc;
 use logisticos_auth::middleware::AuthClaims;
 use logisticos_auth::require_permission;
 use logisticos_errors::AppError;
-use logisticos_types::InvoiceId;
 use crate::domain::entities::Invoice;
 use tera::Context;
-use crate::api::http::AppState;
+use crate::api::http::{invoices::{authorised_invoice, BillingReadScope}, AppState};
 
 /// GET /v1/invoices/:id/pdf
 pub async fn download_invoice_pdf(
@@ -21,8 +20,7 @@ pub async fn download_invoice_pdf(
 ) -> Result<impl IntoResponse, AppError> {
     require_permission!(claims, logisticos_auth::rbac::permissions::BILLING_VIEW);
 
-    let invoice_id = InvoiceId::from_uuid(id);
-    let invoice = state.invoice_service.get(&invoice_id).await?;
+    let invoice = authorised_invoice(&state, &claims, BillingReadScope::Tenant, id).await?;
 
     let ctx = invoice_context(&invoice, &claims.tenant_id.to_string());
 

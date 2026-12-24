@@ -13,7 +13,7 @@ pub trait InvoiceRepository: Send + Sync {
     async fn find_by_id(&self, id: &InvoiceId) -> anyhow::Result<Option<Invoice>>;
     async fn list_by_merchant(&self, merchant_id: &MerchantId) -> anyhow::Result<Vec<Invoice>>;
     /// Lists PaymentReceipt invoices for a B2C customer (customer app inbox).
-    async fn list_by_customer(&self, customer_id: &CustomerId) -> anyhow::Result<Vec<Invoice>>;
+    async fn list_by_customer(&self, tenant_id: &TenantId, customer_id: &CustomerId) -> anyhow::Result<Vec<Invoice>>;
     /// Lists all invoices for a tenant — admin/ops oversight across every merchant.
     /// Excludes PaymentReceipt (customer-facing) invoices so the admin console
     /// only shows B2B billing state.

@@ -75,7 +75,7 @@ impl InvoiceRepository for MockInvoiceRepo {
         Ok(list)
     }
 
-    async fn list_by_customer(&self, customer_id: &CustomerId) -> anyhow::Result<Vec<Invoice>> {
+    async fn list_by_customer(&self, _tenant_id: &TenantId, customer_id: &CustomerId) -> anyhow::Result<Vec<Invoice>> {
         let guard = self.store.lock().unwrap();
         let list: Vec<Invoice> = guard
             .values()
