@@ -31,6 +31,9 @@ jest.mock('../../../services/api/auth', () => ({
 jest.mock('../../../services/signOut', () => ({ signOut: jest.fn() }));
 jest.mock('../../../db/sync', () => ({ savePendingShipment: jest.fn(async () => 'pending-1') }));
 
+// The first test also loads the whole screen: over 5 s on a cold CI machine.
+jest.setTimeout(20_000);
+
 const price = (amount: number, extra: Partial<Price> = {}): Price => ({
   amount_cents: amount, currency: 'PHP', gross_cents: amount, rows: [{ label: 'Parcel', note: '', amount_cents: amount }],
   tier_discount_cents: 0, points_discount_cents: 0, points_spent: 0, ...extra,
