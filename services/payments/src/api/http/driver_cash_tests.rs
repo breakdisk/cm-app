@@ -1025,7 +1025,7 @@ async fn the_bookings_own_flag_decides_whether_a_receipt_is_issued() {
         let (tenant, from_phone) = (Uuid::new_v4(), Uuid::new_v4());
         let mut delivery = delivery_of(&pickup_event(tenant, Uuid::new_v4(), None, None), from_phone);
         delivery["data"]["customer_email"] = json!("recipient@test.invalid");
-        handle_pod_captured(app.cod.clone(), invoices, delivery).await.expect("pod.captured");
+        handle_pod_captured(app.cod.clone(), invoices.clone(), delivery).await.expect("pod.captured");
 
         let sent = app.published_on(topics::INVOICE_GENERATED, tenant);
         let taken = numbers.0.load(std::sync::atomic::Ordering::SeqCst);
@@ -1042,6 +1042,14 @@ async fn the_bookings_own_flag_decides_whether_a_receipt_is_issued() {
             None => {
                 assert_eq!(sent[0]["data"]["customer_id"], json!(from_phone));
                 assert_eq!(sent[0]["data"]["customer_email"], "recipient@test.invalid");
+
+                // A pickup names no customer, so it cannot say whose receipt this
+                // is: tried again later. The driver owes the cash regardless.
+                let (tenant, driver) = (Uuid::new_v4(), Uuid::new_v4());
+                let event = pickup_event(tenant, driver, Some(50_000), Some(50_000));
+                assert!(app.pickup_with(invoices, &event).await.is_err());
+                assert!(app.receipts(tenant).await.is_empty());
+                assert_eq!(app.balance(tenant, driver).await, 50_000);
             }
         }
     }

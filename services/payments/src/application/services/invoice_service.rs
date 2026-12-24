@@ -355,6 +355,13 @@ impl InvoiceService {
             cmd.customer_phone = billing.booker_phone.clone().unwrap_or_default();
             cmd.customer_email = billing.booker_email.clone();
         }
+        // A pickup names nobody itself. Saved under no one, the receipt would
+        // never reach the payer: delivery finds it already issued.
+        if cmd.customer_id.is_nil() {
+            return Err(AppError::ServiceUnavailable(format!(
+                "order-intake does not say who booked shipment {}", cmd.shipment_id
+            )));
+        }
 
         // ── Generate invoice number (RC-{tenant}-{YYYY}-{MM}-{NNNNN}) ─────────
         let billing_period = BillingPeriod::single_day(cmd.delivered_on);
