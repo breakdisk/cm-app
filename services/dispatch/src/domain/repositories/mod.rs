@@ -102,6 +102,12 @@ pub trait DriverAvailabilityRepository: Send + Sync {
     async fn marketplace_driver(&self, _driver_id: &DriverId) -> anyhow::Result<Option<MarketplaceDriverRow>> {
         Ok(None)
     }
+
+    /// The tenant dispatch's own driver profile names, for a driver who has no
+    /// driver_ops row before their first task. None when there is no profile.
+    async fn profile_tenant(&self, _driver_id: &DriverId) -> anyhow::Result<Option<uuid::Uuid>> {
+        Ok(None)
+    }
 }
 
 /// A driver as the marketplace assign sees them.

@@ -125,6 +125,28 @@ impl DriverAssignmentService {
         Self { route_repo, assignment_repo, driver_avail_repo, kafka, compliance_cache, queue_repo }
     }
 
+    /// A driver the caller names must be an active driver of the tenant. Before
+    /// their first task only dispatch's own profile tells whose they are; one
+    /// known to neither is let through, as older drivers have no profile.
+    async fn check_named_driver(&self, tenant_id: &TenantId, driver_id: &DriverId) -> AppResult<()> {
+        let row = self.driver_avail_repo.marketplace_driver(driver_id).await.map_err(AppError::Internal)?;
+        let theirs = match &row {
+            Some(driver) => Some(driver.tenant_id),
+            None => self.driver_avail_repo.profile_tenant(driver_id).await.map_err(AppError::Internal)?,
+        };
+        match theirs {
+            Some(t) if t != tenant_id.inner() => {
+                return Err(AppError::NotFound { resource: "Driver", id: driver_id.inner().to_string() });
+            }
+            Some(_) => {}
+            None => tracing::warn!(%driver_id, %tenant_id, "named driver is unknown here — tenant not checked"),
+        }
+        if row.is_some_and(|driver| !driver.is_active) {
+            return Err(AppError::BusinessRule("Driver is deactivated and cannot be assigned".into()));
+        }
+        Ok(())
+    }
+
     /// Create a new route for a driver. The route starts as Planned and gets stops added.
     /// Caller is responsible for verifying the driver is available before calling.
     pub async fn create_route(
@@ -134,6 +156,7 @@ impl DriverAssignmentService {
     ) -> AppResult<Route> {
         // Validate driver doesn't already have an active route
         let driver_id = DriverId::from_uuid(cmd.driver_id);
+        self.check_named_driver(&tenant_id, &driver_id).await?;
         let existing = self.route_repo
             .find_active_by_driver(&driver_id).await
             .map_err(AppError::Internal)?;
@@ -205,7 +228,9 @@ impl DriverAssignmentService {
 
         let driver_id = if let Some(preferred_id) = cmd.preferred_driver_id {
             // Dispatcher explicitly chose a driver — still validate they're available
-            DriverId::from_uuid(preferred_id)
+            let named = DriverId::from_uuid(preferred_id);
+            self.check_named_driver(&tenant_id, &named).await?;
+            named
         } else {
             // Find nearest available driver automatically
             let candidates = self.driver_avail_repo
@@ -528,7 +553,11 @@ impl DriverAssignmentService {
         // The legs a search was made for; none when the caller named the driver.
         let mut searched_for = None;
         let driver_id = match cmd.preferred_driver_id {
-            Some(id) => DriverId::from_uuid(id),
+            Some(id) => {
+                let named = DriverId::from_uuid(id);
+                self.check_named_driver(&tenant_id, &named).await?;
+                named
+            }
             None => {
                 // Use origin (pickup point) as anchor for driver proximity — the driver
                 // needs to travel to the origin first. Fall back to destination if no origin.
