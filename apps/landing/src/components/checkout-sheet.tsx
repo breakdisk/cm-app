@@ -14,6 +14,7 @@ import { isSignedIn } from "@/lib/customer-session";
 import type { Point } from "@/lib/distance";
 import { money } from "@/lib/money";
 import { placeOrder } from "@/lib/place-order";
+import { rememberStore } from "@/lib/store-memo";
 
 export interface OrderStore {
   vendor_id: string;
@@ -90,6 +91,7 @@ export function CheckoutSheet({
       note,
     });
     if (result.kind === "placed") {
+      rememberStore(store.handle, { tenant_slug: store.tenant_slug, currency });
       // Emptied and closed, so coming back with the browser shows no old basket.
       onCart([]);
       onClose();
