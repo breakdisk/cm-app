@@ -25,6 +25,8 @@ export type KycContentType = 'image/webp' | 'image/jpeg';
 export interface ProcessedImage {
   base64: string;
   contentType: KycContentType;
+  /** The temporary file the encoder wrote. */
+  uri: string;
 }
 
 /**
@@ -51,13 +53,13 @@ export async function processKycImage(uri: string): Promise<ProcessedImage> {
       ...sharedOpts,
       format: ImageManipulator.SaveFormat.WEBP,
     });
-    return { base64: r.base64!, contentType: 'image/webp' };
+    return { base64: r.base64!, contentType: 'image/webp', uri: r.uri };
   } catch {
     // WebP encoder not available on this device / OS version → JPEG
     const r = await ImageManipulator.manipulateAsync(uri, actions, {
       ...sharedOpts,
       format: ImageManipulator.SaveFormat.JPEG,
     });
-    return { base64: r.base64!, contentType: 'image/jpeg' };
+    return { base64: r.base64!, contentType: 'image/jpeg', uri: r.uri };
   }
 }

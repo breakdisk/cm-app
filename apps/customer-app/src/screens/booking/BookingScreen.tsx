@@ -13,14 +13,14 @@
  *   Step 1 — Sender details (name, phone, address, city, zip, country, GPS)
  *   Step 2 — Receiver details (name, phone, address, city, zip, country)
  *   Step 3 — Package details (weight, description, COD; or box dims + declared value + freight if intl)
- *   Step 4 — Passport upload (international only)
+ *   Step 4 — Sender's passport (international only)
  *   Step 5 — Review & Confirm
  */
 import React, { useState } from "react";
 import { useNavigation } from "@react-navigation/native";
 import { FadeInView } from '../../components/FadeInView';
 import {
-  View, Text, StyleSheet, ScrollView, Pressable, Image,
+  View, Text, StyleSheet, ScrollView, Pressable, Image, ActivityIndicator,
   TextInput, Switch, KeyboardAvoidingView, Platform, Alert,
 } from "react-native";
 import { LinearGradient } from "expo-linear-gradient";
@@ -46,6 +46,7 @@ import { getStoredCustomerId, getStoredToken } from "../../services/api/auth";
 import { signOut } from "../../services/signOut";
 import { getMyTenant } from "../../services/api/tenant";
 import { savePendingShipment } from "../../db/sync";
+import { usePassport } from "./usePassport";
 import { COUNTRY_FOR_CURRENCY } from "../../services/api/move";
 import { describeParcel, stillNeededLine, type ParcelPrefill } from "../move/parcelIntent";
 import { hasPostalCodes } from "../move/intakeDetails";
@@ -419,9 +420,6 @@ export function BookingScreen({ route }: { route?: any }) {
   const quoteTimer = React.useRef<ReturnType<typeof setTimeout> | null>(null);
   const bookingIdempotencyKey = React.useRef<string>(makeIdempotencyKey());
 
-  // ── Step 4 — Passport (international only)
-  const [passportUri, setPassportUri] = useState<string | null>(null);
-
   // ── Loyalty
   const [redeemPoints, setRedeemPoints] = useState(false);
   const [redeemAmount,  setRedeemAmount]  = useState(0);
@@ -431,6 +429,9 @@ export function BookingScreen({ route }: { route?: any }) {
   const totalSteps = isIntl ? 5 : 4; // passport step only for international
   const accent   = isIntl ? PURPLE : CYAN;
   const accentAlt = isIntl ? PURPLE : GREEN;
+
+  // ── Step 4 — the sender's passport (international only)
+  const passport = usePassport(isIntl && step === 4, !!isConnected);
 
   // ── GPS ──────────────────────────────────────────────────────────────────
 
@@ -467,14 +468,10 @@ export function BookingScreen({ route }: { route?: any }) {
   // ── Passport ─────────────────────────────────────────────────────────────
 
   async function pickPassport() {
-    if (Platform.OS === "web") {
-      setPassportUri("https://via.placeholder.com/400x260/0A0F1E/A855F7?text=Passport+Bio-data+Page");
-      return;
-    }
     const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
     if (!perm.granted) { Alert.alert("Permission needed", "Allow photo access to upload the passport."); return; }
     const result = await ImagePicker.launchImageLibraryAsync({ mediaTypes: ['images'] as any, quality: 0.85, allowsEditing: true, aspect: [4, 3] });
-    if (!result.canceled && result.assets.length > 0) setPassportUri(result.assets[0].uri);
+    if (!result.canceled && result.assets.length > 0) passport.pick(result.assets[0].uri);
   }
 
   async function takePassportPhoto() {
@@ -482,7 +479,7 @@ export function BookingScreen({ route }: { route?: any }) {
     const perm = await ImagePicker.requestCameraPermissionsAsync();
     if (!perm.granted) { Alert.alert("Permission needed", "Allow camera access to photograph the passport."); return; }
     const result = await ImagePicker.launchCameraAsync({ quality: 0.85, allowsEditing: true, aspect: [4, 3] });
-    if (!result.canceled) setPassportUri(result.assets[0].uri);
+    if (!result.canceled) passport.pick(result.assets[0].uri);
   }
 
   // ── Fee calculation ───────────────────────────────────────────────────────
@@ -610,6 +607,12 @@ export function BookingScreen({ route }: { route?: any }) {
         );
         return;
       }
+      // Online, a box is booked only once the passport is with the server.
+      if (isIntl && !passport.ready) {
+        setStep(4);
+        showToast("Send your passport before booking.", "error");
+        return;
+      }
       const storedCustomerId = await getStoredCustomerId();
 
       const senderCountryLabel = ALL_COUNTRY_LIST.find(c => c.code === senderCountry)?.label ?? senderCountry;
@@ -678,7 +681,8 @@ export function BookingScreen({ route }: { route?: any }) {
           fee: calcTotal(),
           currency: "PHP",
           codAmount: isCOD && !isIntl ? parseInt(codAmount) : undefined,
-        }, request);
+        }, request, isIntl ? passport.queued : undefined);
+        passport.reset();
         const tempAwb = `OFFLINE-${Math.random().toString(36).substring(2, 10).toUpperCase()}`;
         setConfirmedAwb(tempAwb);
         showToast("Saved offline. Will sync when online.", "info");
@@ -758,7 +762,7 @@ export function BookingScreen({ route }: { route?: any }) {
     setReceiverName(""); setReceiverPhone(""); setReceiverAddress(""); setReceiverCity(""); setReceiverZip(""); setReceiverCountry("PH");
     setWeight(""); setDescription(""); setIsCOD(false); setCodAmount(""); setIsFragile(false);
     setPieces([{ weight: "", l: "", w: "", h: "", description: "" }]); setDeclaredValue(""); setFreightMode("sea");
-    setPassportUri(null); setRedeemPoints(false); setRedeemAmount(0);
+    passport.reset(); setRedeemPoints(false); setRedeemAmount(0);
     // payOnlineAvailable is session/tenant-scoped (from GET /v1/tenants/me),
     // not per-booking — leave it as-is so the toggle doesn't flicker away.
     setPayOnline(false); setOnlineQuote(null);
@@ -772,7 +776,6 @@ export function BookingScreen({ route }: { route?: any }) {
   const canStep3 = isIntl
     ? pieces.length > 0 && pieces.every(p => p.weight.trim() !== '') && declaredValueCents(declaredValue) !== null
     : weight.trim() !== '';
-  const canStep4 = !!passportUri; // international passport step
 
   // Step numbers for review
   const reviewStep = isIntl ? 5 : 4;
@@ -1263,48 +1266,103 @@ export function BookingScreen({ route }: { route?: any }) {
           </FadeInView>
         )}
 
-        {/* ── STEP 4 — Passport (international only) ───────────────────── */}
+        {/* ── STEP 4 — the sender's passport (international only) ───────────────────── */}
         {!confirmedAwb && step === passportStep && isIntl && (
           <FadeInView fromY={16} style={s.card}>
-            <Text style={s.cardTitle}>Receiver's Passport</Text>
+            <Text style={s.cardTitle}>Your Passport</Text>
 
             <View style={s.passportInfoBox}>
               <Ionicons name="information-circle-outline" size={15} color={PURPLE} />
               <Text style={s.passportInfoText}>
-                Required for customs clearance in {receiverCountryInfo?.label ?? receiverCountry}. The receiver's passport bio-data page must be valid and clearly photographed.
+                We need your passport, as the sender, for the customs papers of this shipment, and we keep it with your documents as the sender.
               </Text>
             </View>
 
-            <View style={s.reqBox}>
-              {[
-                "Receiver's passport — NOT the sender's",
-                "Bio-data page (photo + personal details)",
-                "Must be valid (not expired)",
-                "All text clearly readable, no glare",
-              ].map((r, i) => (
-                <View key={i} style={s.reqRow}>
-                  <Ionicons name="checkmark-circle-outline" size={13} color={B.intlA(0.6)} />
-                  <Text style={s.reqText}>{r}</Text>
-                </View>
-              ))}
-            </View>
-
-            {passportUri ? (
-              <FadeInView duration={200}>
-                <Image source={{ uri: passportUri }} style={s.passportPreview} resizeMode="cover" />
-                <View style={s.passportPreviewRow}>
-                  <Ionicons name="checkmark-circle" size={16} color={GREEN} />
-                  <Text style={s.passportPreviewText}>Passport uploaded</Text>
-                  <Pressable onPress={() => setPassportUri(null)}>
-                    <Text style={s.retakeText}>Retake</Text>
-                  </Pressable>
-                </View>
-              </FadeInView>
+            {passport.held || passport.accepted ? (
+              <View style={s.passportPreviewRow}>
+                <Ionicons name="checkmark-circle" size={16} color={GREEN} />
+                <Text style={s.passportPreviewText}>
+                  {passport.accepted
+                    ? "Passport uploaded"
+                    : `Passport on file · ${passport.onFile?.status === "approved" ? "approved" : "waiting for review"}`}
+                </Text>
+                <Pressable onPress={passport.replace} hitSlop={8}>
+                  <Text style={s.retakeText}>Use a different passport</Text>
+                </Pressable>
+              </View>
             ) : (
+              <>
+                {(passport.onFile?.status === "rejected" || passport.onFile?.status === "expired") && (
+                  <Text style={s.passportError}>
+                    {`Your last passport photo was not accepted${passport.onFile.reason ? `: ${passport.onFile.reason}` : ""}. Please photograph it again.`}
+                  </Text>
+                )}
+
+                <View style={s.reqBox}>
+                  {[
+                    "Your own passport, as the sender",
+                    "Bio-data page (photo + personal details)",
+                    "Must be valid (not expired)",
+                    "All text clearly readable, no glare",
+                  ].map((r, i) => (
+                    <View key={i} style={s.reqRow}>
+                      <Ionicons name="checkmark-circle-outline" size={13} color={B.intlA(0.6)} />
+                      <Text style={s.reqText}>{r}</Text>
+                    </View>
+                  ))}
+                </View>
+
+                <Text style={s.label}>Passport Number</Text>
+                <View style={s.inputWrap}>
+                  <Ionicons name="card-outline" size={16} color="rgba(255,255,255,0.3)" />
+                  <TextInput
+                    value={passport.number}
+                    onChangeText={passport.setNumber}
+                    editable={passport.upload !== "sending"}
+                    placeholder="e.g. P1234567A"
+                    placeholderTextColor="rgba(255,255,255,0.2)"
+                    autoCapitalize="characters"
+                    autoCorrect={false}
+                    style={s.input}
+                  />
+                </View>
+                {passport.numberInvalid && (
+                  <Text style={s.passportError}>Enter the number as printed: 6 to 12 letters and digits.</Text>
+                )}
+
+                {passport.uri ? (
+                  <FadeInView duration={200}>
+                    <Image source={{ uri: passport.uri }} style={s.passportPreview} resizeMode="cover" />
+                    {passport.upload === "sending" ? (
+                      <View style={s.passportPreviewRow}>
+                        <ActivityIndicator size="small" color={PURPLE} />
+                        <Text style={s.passportPreviewText}>Sending your passport…</Text>
+                      </View>
+                    ) : (
+                      <View style={s.passportPreviewRow}>
+                        {isConnected ? (
+                          <Pressable onPress={passport.send} style={[s.uploadBtn, { borderColor: B.intlA(0.3) }]}>
+                            <Text style={[s.uploadBtnText, { color: PURPLE }]}>
+                              {passport.upload === "failed" ? "Try again" : "Send passport"}
+                            </Text>
+                          </Pressable>
+                        ) : (
+                          <Text style={[s.passportPreviewText, { color: AMBER }]}>
+                            You're offline. It is sent with this booking when you reconnect.
+                          </Text>
+                        )}
+                        <Pressable onPress={() => passport.pick(null)} hitSlop={8}>
+                          <Text style={s.retakeText}>Retake</Text>
+                        </Pressable>
+                      </View>
+                    )}
+                    {!!passport.error && <Text style={s.passportError}>{passport.error}</Text>}
+                  </FadeInView>
+                ) : (
               <View style={s.uploadZone}>
                 <Ionicons name="document-outline" size={30} color={B.intlA(0.3)} />
-                <Text style={s.uploadTitle}>Upload Passport</Text>
-                <Text style={s.uploadSub}>JPG or PNG · Max 10MB</Text>
+                <Text style={s.uploadTitle}>Passport photo</Text>
+                <Text style={s.uploadSub}>One clear photo of the bio-data page</Text>
                 <View style={s.uploadBtns}>
                   <Pressable onPress={takePassportPhoto} style={[s.uploadBtn, { borderColor: B.intlA(0.3) }]}>
                     <Ionicons name="camera-outline" size={15} color={PURPLE} />
@@ -1316,12 +1374,14 @@ export function BookingScreen({ route }: { route?: any }) {
                   </Pressable>
                 </View>
               </View>
+                )}
+              </>
             )}
 
             <View style={{ flexDirection: "row", gap: 10 }}>
               <BackBtn to={3} />
-              <Pressable onPress={() => setStep(reviewStep)} disabled={!canStep4}
-                style={({ pressed }) => [s.btn, { flex: 1, opacity: pressed || !canStep4 ? 0.5 : 1 }]}>
+              <Pressable onPress={() => setStep(reviewStep)} disabled={!passport.ready}
+                style={({ pressed }) => [s.btn, { flex: 1, opacity: pressed || !passport.ready ? 0.5 : 1 }]}>
                 <LinearGradient colors={BOOKING_GRAD.intl} start={{ x: 0, y: 0 }} end={{ x: 1, y: 0 }} style={s.btnGradient}>
                   <Text style={s.btnText}>Review →</Text>
                 </LinearGradient>
@@ -1381,7 +1441,8 @@ export function BookingScreen({ route }: { route?: any }) {
               { label: "Contents",       value: pieces.map(p => p.description).filter(Boolean).join(', ') || "—" },
               { label: "Declared Value", value: `₱${declaredValue}` },
               { label: "Freight Mode",   value: freightMode === "sea" ? `Sea Freight (${SEA_DAYS})` : `Air Freight (${AIR_DAYS})` },
-              { label: "Receiver ID",    value: passportUri ? "✓ Passport uploaded" : "—" },
+              { label: "Sender ID",      value: passport.accepted ? "✓ Passport uploaded"
+                : passport.held ? "✓ Passport on file" : passport.queued ? "Sent when online" : "—" },
             ]).map(r => (
               <View key={r.label} style={s.reviewRow}>
                 <Text style={s.reviewLabel}>{r.label}</Text>
@@ -1604,6 +1665,7 @@ const s = StyleSheet.create({
   reqText:           { flex: 1, fontSize: 12, color: "rgba(255,255,255,0.5)", lineHeight: 18 },
   passportPreview:   { width: "100%", height: 180, borderRadius: 12, backgroundColor: B.intlA(0.1) },
   passportPreviewRow:{ flexDirection: "row", alignItems: "center", gap: 8, paddingTop: 10 },
+  passportError:     { fontSize: 12, color: AMBER, lineHeight: 17 },
   passportPreviewText:{ flex: 1, fontSize: 13, color: GREEN },
   retakeText:        { fontSize: 12, color: PURPLE, textDecorationLine: "underline" },
   uploadZone:        { alignItems: "center", gap: 8, backgroundColor: B.intlA(0.04), borderWidth: 1, borderColor: B.intlA(0.15), borderRadius: 14, borderStyle: "dashed", paddingVertical: 28 },

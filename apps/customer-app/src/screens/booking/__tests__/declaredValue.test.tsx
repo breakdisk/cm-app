@@ -32,6 +32,10 @@ jest.mock('../../../services/api/auth', () => ({
 }));
 jest.mock('../../../services/signOut', () => ({ signOut: jest.fn() }));
 jest.mock('../../../db/sync', () => ({ savePendingShipment: jest.fn() }));
+jest.mock('../../../services/passport', () => ({
+  ...jest.requireActual('../../../services/passport'),
+  passportOnFile: jest.fn(async () => ({ status: 'approved' })),
+}));
 
 const sent = () => (createShipment as jest.Mock).mock.calls[0][0];
 
@@ -56,8 +60,7 @@ async function bookBox(value: string, freight?: string) {
   if (freight) fireEvent.press(ui.getByText(freight));
   typeDeclaredValue(ui, value);
   next(ui);
-  fireEvent.press(ui.getByText('Gallery'));
-  await ui.findByText('Passport uploaded');
+  await ui.findByText('Passport on file · approved');
   fireEvent.press(ui.getByText('Review →'));
   fireEvent.press(ui.getByText('Book Balikbayan Box'));
   await waitFor(() => expect(createShipment).toHaveBeenCalled());
@@ -85,7 +88,7 @@ describe('declared value', () => {
     'refuses %s',
     (value) => {
       const ui = reviewBox(value);
-      expect(ui.queryByText("Receiver's Passport")).toBeNull();
+      expect(ui.queryByText('Your Passport')).toBeNull();
       expect(ui.getByText('Enter the value in pesos, for example 15000.')).toBeTruthy();
     },
   );

@@ -1,6 +1,6 @@
 /**
- * Offline bookings saved by an older app version. Only a summary was kept, so
- * they cannot be sent; the customer is told to book them again.
+ * Offline bookings that can no longer be sent: saved by an older app version,
+ * which kept only a summary, or missing the passport photo deleted at sign-out.
  */
 import React, { useEffect, useState } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
@@ -36,8 +36,8 @@ export function RebookNotice() {
         <View key={r.id} style={s.card}>
           <Text style={s.title}>Not sent. Please book again.</Text>
           <Text style={s.body}>
-            Your offline booking for {r.recipientName} ({r.destination}) was saved by an older version of
-            the app and cannot be sent.
+            Your offline booking for {r.recipientName} ({r.destination}) was not kept completely and
+            cannot be sent.
           </Text>
           <Pressable onPress={() => remove(r.id)} accessibilityRole="button" hitSlop={8}>
             <Text style={s.remove}>Remove</Text>
