@@ -29,6 +29,15 @@ pub trait AssignmentRepository: Send + Sync {
         anyhow::bail!("this repository cannot release claims")
     }
 
+    /// Jobs this courier holds, newest claim first.
+    async fn find_claimed_for_courier(
+        &self,
+        _tenant_id: Uuid,
+        _courier_id: Uuid,
+    ) -> anyhow::Result<Vec<CourierAssignment>> {
+        anyhow::bail!("this repository cannot list claimed jobs")
+    }
+
     /// Atomically claim an offered assignment. Returns `Lost` when another
     /// assignment already holds this courier.
     async fn try_claim(&self, tenant_id: Uuid, assignment_id: Uuid) -> anyhow::Result<ClaimOutcome>;
@@ -243,6 +252,28 @@ impl AssignmentRepository for PgAssignmentRepository {
                AND courier_id = $2
                AND status = 'offered'
              ORDER BY created_at DESC
+            "#,
+        )
+        .bind(tenant_id)
+        .bind(courier_id)
+        .fetch_all(&self.pool)
+        .await?;
+
+        rows.iter().map(map_row).collect()
+    }
+
+    async fn find_claimed_for_courier(
+        &self,
+        tenant_id: Uuid,
+        courier_id: Uuid,
+    ) -> anyhow::Result<Vec<CourierAssignment>> {
+        let rows = sqlx::query(
+            r#"
+            SELECT * FROM field_ops.courier_assignments
+             WHERE tenant_id = $1
+               AND courier_id = $2
+               AND status = 'claimed'
+             ORDER BY claimed_at DESC
             "#,
         )
         .bind(tenant_id)

@@ -186,7 +186,18 @@ data class PositionRequest(
 // ── responses ────────────────────────────────────────────────────────────────
 
 @Serializable
-data class MyOffersDto(val offers: List<OfferDto>)
+data class MyOffersDto(
+    val offers: List<OfferDto>,
+    /** The job this courier already holds. Absent from an older server. */
+    val claimed: ClaimedDto? = null,
+)
+
+@Serializable
+data class ClaimedDto(
+    @SerialName("assignment_id") val assignmentId: String,
+    @SerialName("external_ref") val externalRef: String,
+    val product: String,
+)
 
 /**
  * What a courier sees before claiming.

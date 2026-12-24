@@ -555,6 +555,27 @@ impl DispatchService {
             .await
     }
 
+    /// The job this courier holds, if any. No `is_active` check, unlike offers:
+    /// a courier switched off mid-job still holds the goods.
+    pub async fn claimed_for_user(
+        &self,
+        tenant_id: Uuid,
+        user_id: Uuid,
+    ) -> anyhow::Result<Option<CourierAssignment>> {
+        let Some(courier) = self.couriers.find_by_user(tenant_id, user_id).await? else {
+            return Ok(None);
+        };
+        let held = self
+            .assignments
+            .find_claimed_for_courier(tenant_id, courier.id)
+            .await?;
+        if held.len() > 1 {
+            tracing::warn!(courier_id = %courier.id, count = held.len(),
+                "courier holds more than one claimed job; answering the newest");
+        }
+        Ok(held.into_iter().next())
+    }
+
     /// What a payout run *would* do, without doing it.
     ///
     /// Same source and same rule as `run_payout` — `find_all_open`,

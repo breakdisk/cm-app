@@ -69,7 +69,14 @@ fun ManifestScreen(
     onArrived: () -> Unit = {},
     /** True once an issue has been reported on this job. Drives a banner only. */
     issueReported: Boolean = false,
+    /** The job ended under the courier. Replaces the whole route. */
+    calledOff: Boolean = false,
+    collectedGoods: Boolean = false,
 ) {
+    if (calledOff) {
+        CalledOff(collectedGoods, onFinish)
+        return
+    }
     if (manifest == null) {
         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
             Text("No job right now", color = Tokens.TextMuted, fontSize = 16.sp)
@@ -100,6 +107,37 @@ fun ManifestScreen(
         }
         // Pinned in the bottom third and never moved by a re-sequence.
         AdvanceControl(manifest, advice, onAdvance, onFinish, onIssue, arrivedHere, onArrived, issueReported)
+    }
+}
+
+@Composable
+private fun CalledOff(collectedGoods: Boolean, onBack: () -> Unit) {
+    Column(
+        Modifier.fillMaxSize().padding(16.dp),
+        verticalArrangement = Arrangement.Center,
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Text("This job was called off", color = Tokens.Text, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+        if (collectedGoods) {
+            Spacer(Modifier.height(8.dp))
+            Text(
+                "Contact support about items you already collected",
+                color = Tokens.Amber,
+                fontSize = 13.sp,
+            )
+        }
+        Spacer(Modifier.height(16.dp))
+        Button(
+            onClick = onBack,
+            modifier = Modifier.fillMaxWidth().heightIn(min = Tokens.MinTarget),
+            shape = RoundedCornerShape(12.dp),
+            colors = ButtonDefaults.buttonColors(
+                containerColor = Tokens.Signal,
+                contentColor = Tokens.SignalInk,
+            ),
+        ) {
+            Text("Back to shift", fontSize = 16.sp, fontWeight = FontWeight.Bold)
+        }
     }
 }
 

@@ -11,6 +11,15 @@ import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import net.cargomarket.omnideliv.courier.data.ClaimDto
+import net.cargomarket.omnideliv.courier.data.ClaimedDto
+import net.cargomarket.omnideliv.courier.data.DismissedJobs
+import net.cargomarket.omnideliv.courier.data.OutboundRepository
+import net.cargomarket.omnideliv.courier.domain.MilestoneKind
+import java.io.IOException
+import kotlinx.coroutines.test.TestScope
+import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertNull
+import org.junit.jupiter.api.Assertions.assertTrue
 import net.cargomarket.omnideliv.courier.data.CourierApi
 import net.cargomarket.omnideliv.courier.data.MyOffersDto
 import net.cargomarket.omnideliv.courier.data.OfferDto
@@ -50,11 +59,27 @@ class ShiftViewModelTest {
     //    it. `runTest` drains the scheduler after the body returns, and it
     //    meets the same unbounded loop there.
 
-    @BeforeEach fun setUp() = Dispatchers.setMain(dispatcher)
+    private val outbound = mockk<OutboundRepository>()
+    private val dismissed = DismissedJobs()
+
+    @BeforeEach fun setUp() {
+        Dispatchers.setMain(dispatcher)
+        coEvery { outbound.isWaiting(any(), any()) } returns false
+    }
+
+    /** A view model that has finished asking whether a job is already held. */
+    private fun TestScope.opened(): ShiftViewModel =
+        ShiftViewModel(api, outbound, dismissed).also { runCurrent() }
 
     @AfterEach fun tearDown() = Dispatchers.resetMain()
 
     private fun noOffers() = Response.success(MyOffersDto(offers = emptyList()))
+
+    private fun held(product: String = "omnideliv") = Response.success(
+        MyOffersDto(offers = emptyList(), claimed = ClaimedDto("assignment-1", "order-1", product)),
+    )
+
+    private fun offline() = Response.error<MyOffersDto>(500, "".toResponseBody())
 
     private fun offer() = Response.success(
         MyOffersDto(
@@ -77,7 +102,7 @@ class ShiftViewModelTest {
     fun `going on duty tells the server before listening for offers`() = runTest {
         coEvery { api.setStatus(any()) } returns Response.success(Unit)
         coEvery { api.myOffers() } returns noOffers()
-        val vm = ShiftViewModel(api)
+        val vm = opened()
 
         vm.goOnline()
         runCurrent()
@@ -97,7 +122,7 @@ class ShiftViewModelTest {
     fun `a courier is not shown as on duty when the server refuses`() = runTest {
         coEvery { api.setStatus(any()) } returns Response.error(500, "".toResponseBody())
         coEvery { api.myOffers() } returns noOffers()
-        val vm = ShiftViewModel(api)
+        val vm = opened()
 
         vm.goOnline()
         runCurrent()
@@ -105,14 +130,15 @@ class ShiftViewModelTest {
         val state = vm.state.value
         assertInstanceOf(ShiftState.Offline::class.java, state)
         assertNotNull((state as ShiftState.Offline).notice, "the courier must be told why")
-        coVerify(exactly = 0) { api.myOffers() }
+        // Only the check made when the screen opened; no offer poll.
+        coVerify(exactly = 1) { api.myOffers() }
     }
 
     @Test
     fun `going off duty tells the server`() = runTest {
         coEvery { api.setStatus(any()) } returns Response.success(Unit)
         coEvery { api.myOffers() } returns noOffers()
-        val vm = ShiftViewModel(api)
+        val vm = opened()
         vm.goOnline()
         runCurrent()
 
@@ -121,6 +147,113 @@ class ShiftViewModelTest {
 
         coVerify(exactly = 1) { api.setStatus(SetStatusRequest(available = false)) }
         assertInstanceOf(ShiftState.Offline::class.java, vm.state.value)
+    }
+
+    @Test
+    fun `opening the shift screen reopens a job already held`() = runTest {
+        coEvery { api.myOffers() } returns held()
+        val vm = ShiftViewModel(api, outbound, dismissed)
+        assertEquals(ShiftState.Checking, vm.state.value, "loading, not off duty")
+
+        runCurrent()
+
+        assertEquals(ShiftState.Claimed("order-1", "assignment-1"), vm.state.value)
+    }
+
+    @Test
+    fun `a failed check says so and can be retried`() = runTest {
+        coEvery { api.myOffers() } throws IOException("no signal")
+        val vm = opened()
+        assertTrue((vm.state.value as ShiftState.Offline).checkFailed)
+        assertNotNull((vm.state.value as ShiftState.Offline).notice)
+
+        coEvery { api.myOffers() } returns held()
+        vm.checkForHeldJob()
+        runCurrent()
+
+        assertInstanceOf(ShiftState.Claimed::class.java, vm.state.value)
+    }
+
+    @Test
+    fun `a job found by the offer poll is opened`() = runTest {
+        coEvery { api.setStatus(any()) } returns Response.success(Unit)
+        coEvery { api.myOffers() } returns noOffers()
+        val vm = opened()
+        coEvery { api.myOffers() } returns held()
+
+        vm.goOnline()
+        runCurrent()
+
+        assertInstanceOf(ShiftState.Claimed::class.java, vm.state.value)
+    }
+
+    /** Finished without signal: the server still says claimed. */
+    @Test
+    fun `a job whose delivery is still queued is not reopened`() = runTest {
+        coEvery { api.setStatus(any()) } returns Response.success(Unit)
+        coEvery { api.myOffers() } returns held()
+        coEvery { outbound.isWaiting("assignment-1", MilestoneKind.DELIVERED) } returns true
+        val vm = opened()
+        assertTrue((vm.state.value as ShiftState.Offline).notice!!.contains("still being sent"))
+
+        vm.goOnline()
+        runCurrent()
+
+        val online = vm.state.value as ShiftState.Online
+        assertTrue(online.heldNotice!!.contains("still being sent"))
+        vm.goOffline()
+    }
+
+    @Test
+    fun `a called-off job the courier left is not reopened`() = runTest {
+        coEvery { api.myOffers() } returns held()
+        dismissed.add("assignment-1")
+
+        val vm = opened()
+
+        assertNotNull((vm.state.value as ShiftState.Offline).notice)
+    }
+
+    @Test
+    fun `another product's job is not opened here`() = runTest {
+        coEvery { api.myOffers() } returns held(product = "logistics")
+
+        assertInstanceOf(ShiftState.Offline::class.java, opened().state.value)
+    }
+
+    @Test
+    fun `a claim whose answer was lost is looked up before it is called not taken`() = runTest {
+        coEvery { api.setStatus(any()) } returns Response.success(Unit)
+        coEvery { api.myOffers() } returns offer()
+        coEvery { api.claim(any()) } throws IOException("answer lost")
+        val vm = opened()
+        vm.goOnline()
+        runCurrent()
+        coEvery { api.myOffers() } returns held()
+
+        vm.claim("assignment-1")
+        runCurrent()
+
+        assertInstanceOf(ShiftState.Claimed::class.java, vm.state.value)
+    }
+
+    @Test
+    fun `a claim that failed and is not held says so`() = runTest {
+        coEvery { api.setStatus(any()) } returns Response.success(Unit)
+        coEvery { api.myOffers() } returns offer()
+        coEvery { api.claim(any()) } throws IOException("no signal")
+        val vm = opened()
+        vm.goOnline()
+        runCurrent()
+        coEvery { api.myOffers() } returns offline()
+
+        vm.claim("assignment-1")
+        runCurrent()
+
+        val online = vm.state.value as ShiftState.Online
+        assertEquals("No signal. Could not take that job.", online.notice)
+        assertNull(online.claiming)
+        vm.goOffline()
     }
 
     /**
@@ -135,7 +268,7 @@ class ShiftViewModelTest {
         coEvery { api.setStatus(any()) } returns Response.success(Unit)
         coEvery { api.myOffers() } returns offer()
         coEvery { api.claim(any()) } returns Response.success(ClaimDto(won = true))
-        val vm = ShiftViewModel(api)
+        val vm = opened()
         vm.goOnline()
         runCurrent()
 
