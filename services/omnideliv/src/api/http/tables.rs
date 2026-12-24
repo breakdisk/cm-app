@@ -24,6 +24,7 @@ use logisticos_auth::middleware::AuthClaims;
 use serde::Serialize;
 use uuid::Uuid;
 
+use crate::api::http::scan_limit::client_ip;
 use crate::api::http::AppState;
 use crate::domain::entities::{new_table_token, orderable_now, TableSession, VendorStatus};
 use logisticos_auth::rbac::permissions::VENDORS_MANAGE;
@@ -152,17 +153,11 @@ async fn scan(
     // unbounded caller spend queries. The gateway's limiter cannot cover this
     // one — it keys on tenant and tier, and a scan carries neither.
     //
-    // The client address comes from X-Forwarded-For, which the gateway appends
-    // to. Absent (a direct call, or a misconfigured hop) the token key still
+    // Absent (a direct call, or a misconfigured hop) the token key still
     // applies, so the limit degrades rather than disappearing.
-    let client_ip = headers
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split(',').next())
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+    let client_ip = client_ip(&headers).map(|ip| ip.to_string());
 
-    if !st.scan_limiter.check(&token, client_ip, now) {
+    if !st.scan_limiter.check(&token, client_ip.as_deref(), now) {
         tracing::warn!(?client_ip, "scan rate limit exceeded");
         // 429, not the blanket 404 the other refusals use: a rate limit is a
         // "come back shortly", and telling a real diner's phone to retry is

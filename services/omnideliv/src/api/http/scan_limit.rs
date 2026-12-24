@@ -25,8 +25,10 @@
 //! traffic rather than a handful of venues.
 
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::sync::Mutex;
 
+use axum::http::HeaderMap;
 use chrono::{DateTime, Duration, Utc};
 
 /// A fixed window. Chosen over a sliding log because the memory cost of a
@@ -132,9 +134,71 @@ impl ScanLimiter {
     }
 }
 
+/// The address to count a scan against: the one our proxy recorded.
+///
+/// The header reads caller's text, then the address the proxy saw, then the
+/// internal hops after it. So: the rightmost address that is not internal.
+/// Split on bytes so an unreadable entry cannot hide the rest of its line.
+pub fn client_ip(headers: &HeaderMap) -> Option<IpAddr> {
+    headers
+        .get_all("x-forwarded-for")
+        .iter()
+        .flat_map(|line| line.as_bytes().split(|b| *b == b','))
+        .filter_map(|entry| std::str::from_utf8(entry).ok()?.trim().parse::<IpAddr>().ok())
+        .map(|ip| ip.to_canonical())
+        .rfind(|ip| !is_internal(*ip))
+}
+
+fn is_internal(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private(),
+        // fc00::/7 is the unique local range.
+        IpAddr::V6(v6) => v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn forwarded(lines: &[&[u8]]) -> Option<String> {
+        let mut headers = HeaderMap::new();
+        for line in lines {
+            let value = axum::http::HeaderValue::from_bytes(line).unwrap();
+            headers.append("x-forwarded-for", value);
+        }
+        client_ip(&headers).map(|ip| ip.to_string())
+    }
+
+    #[test]
+    fn an_address_the_caller_wrote_is_not_counted() {
+        assert_eq!(forwarded(&[b"1.1.1.1, 203.0.113.7, 10.0.1.5"]).as_deref(), Some("203.0.113.7"));
+    }
+
+    #[test]
+    fn internal_hops_are_passed_over() {
+        assert_eq!(
+            forwarded(&[b"203.0.113.7, 172.18.0.2, 192.168.0.1, 127.0.0.1, ::1, fd00::2, ::ffff:10.0.0.1"]).as_deref(),
+            Some("203.0.113.7"),
+        );
+        assert_eq!(forwarded(&[b"2001:db8::9, 10.0.0.1"]).as_deref(), Some("2001:db8::9"));
+    }
+
+    #[test]
+    fn every_header_line_is_read() {
+        assert_eq!(forwarded(&[b"1.1.1.1", b"203.0.113.7", b"10.0.1.5"]).as_deref(), Some("203.0.113.7"));
+    }
+
+    #[test]
+    fn an_unreadable_entry_hides_nothing() {
+        assert_eq!(forwarded(&[b"\xff, 203.0.113.7, unknown, "]).as_deref(), Some("203.0.113.7"));
+    }
+
+    #[test]
+    fn no_public_address_means_none() {
+        assert_eq!(forwarded(&[]), None);
+        assert_eq!(forwarded(&[b"10.0.0.1, junk"]), None);
+    }
 
     fn t0() -> DateTime<Utc> {
         DateTime::from_timestamp(1_788_000_000, 0).unwrap()
