@@ -14,20 +14,16 @@
 # build would have failed on a permission error that reads like a bad token.
 #
 # Triggered:
-#   - automatically on push to master that touches the app
-#     (builds the `preview` profile for Android — internal APK)
 #   - manually (workflow_dispatch) with a choice of platform + profile
 #     and an optional production submit step.
 # ============================================================
 
 name: Build OmniDeliv App (EAS)
 
+# Manual only: every push used to start a build here, and all of them failed once
+# the Expo plan's monthly Android builds were used up. A merge now builds on
+# GitHub, in build-omnideliv-apk-github.yml. Use this one for iOS and store builds.
 on:
-  push:
-    branches: [master]
-    paths:
-      - "apps/omnideliv-app/**"
-      - ".github/workflows/build-omnideliv-app-eas.yml"
   workflow_dispatch:
     inputs:
       platform:
