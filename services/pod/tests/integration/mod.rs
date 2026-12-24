@@ -150,6 +150,7 @@ impl ShipmentBillingContextSource for BookingSource {
             declared_value_cents: None,
             customer_phone:       Some(BOOKING_PHONE.into()),
             merchant_id: None,
+            due: None,
         })
     }
 }

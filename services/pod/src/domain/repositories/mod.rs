@@ -89,8 +89,19 @@ pub trait TelemetryRepository: Send + Sync {
 ///
 /// POP reads this at `initiate_pickup` so the billing track and the debited
 /// amount come from the booking record rather than from the driver's handset.
+/// What is to be collected at pickup: the booked price of a box not paid
+/// online, else 0.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PickupDue {
+    pub cents:       i64,
+    pub currency:    String,
+    pub paid_online: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct ShipmentBillingContext {
+    /// `None` against an order-intake that does not say: not known.
+    pub due:                  Option<PickupDue>,
     /// `ServiceType::as_str()` — "standard" | "express" | "same_day" |
     /// "balikbayan" | "international". Payments gates the Track A driver-ledger
     /// debit on exactly "balikbayan".
