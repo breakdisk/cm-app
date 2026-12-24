@@ -398,7 +398,7 @@ export default function TableOrderPage() {
     if (!session || !vendorId) return;
     setMenuLoading(true);
     call<SearchHit[]>(
-      `/v1/omnideliv/catalog/search?vendor_id=${vendorId}&q=&limit=100`,
+      `/v1/omnideliv/catalog/search?vendor_id=${vendorId}&q=&limit=500`,
     )
       .then((hits) =>
         setItems(

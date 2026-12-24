@@ -27,6 +27,14 @@ pub struct SearchQuery {
 
 fn default_limit() -> i64 { 20 }
 
+/// The most one search returns. A menu is read whole, so this is well above any.
+pub(crate) const MAX_SEARCH_LIMIT: i64 = 500;
+
+/// The caller's limit goes to SQL, so it is bounded here.
+fn page_limit(asked: i64) -> i64 {
+    asked.clamp(1, MAX_SEARCH_LIMIT)
+}
+
 #[derive(Debug, Serialize)]
 pub struct SearchHit {
     pub item_id:             Uuid,
@@ -680,7 +688,7 @@ async fn search(
         // tenant_id query parameter would let any authenticated user read any
         // tenant's catalog — the repository signature is this service's only
         // isolation boundary, so what gets bound to it has to be trusted.
-        .search(claims.tenant_id, q.vendor_id, &q.q, &avoid, q.limit)
+        .search(claims.tenant_id, q.vendor_id, &q.q, &avoid, page_limit(q.limit))
         .await
         .map_err(|e| {
             tracing::error!(err = %e, "catalog search failed");
@@ -833,4 +841,16 @@ async fn get_item_photo(
         bytes,
     )
         .into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_search_limit_is_kept_within_bounds() {
+        for (asked, used) in [(-1, 1), (0, 1), (20, 20), (500, 500), (501, 500), (i64::MAX, 500)] {
+            assert_eq!(page_limit(asked), used, "limit={asked}");
+        }
+    }
 }
