@@ -724,6 +724,34 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "403":
           $ref: "#/components/responses/Forbidden"
+  /store-partners/{id}/members/{user_id}:
+    delete:
+      operationId: removeStoreMember
+      tags: [Stores]
+      summary: Remove a user from the store
+      description: |
+        A `store_rider` is first taken out of the store in driver-ops, then the
+        membership is removed in identity, then the record. Safe to repeat until
+        it answers 404.
+      parameters:
+        - $ref: "#/components/parameters/CarrierId"
+        - name: user_id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "204":
+          description: Removed
+        "404":
+          description: No such store in the caller's tenant, or the user is not its member
+        "409":
+          description: "`driver_busy`: the rider still has open deliveries"
+        "503":
+          description: Identity or driver-ops could not be reached
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
 
 components:
   securitySchemes:

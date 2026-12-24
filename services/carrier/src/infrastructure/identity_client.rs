@@ -52,6 +52,25 @@ impl IdentityClient {
         }
     }
 
+    /// Suspend a store member, take their store roles and end their sign-ins.
+    /// Safe to repeat.
+    pub async fn remove_member(&self, tenant_id: Uuid, user_id: Uuid, carrier_id: Uuid) -> AppResult<()> {
+        let url = format!("{}/v1/internal/partner-memberships/{user_id}", self.base_url.trim_end_matches('/'));
+        let resp = self.http
+            .delete(&url)
+            .query(&[("tenant_id", tenant_id), ("carrier_id", carrier_id)])
+            .header(internal::HEADER, &self.secret)
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await
+            .map_err(|e| unavailable(&e.to_string()))?;
+        match resp.status().as_u16() {
+            200..=299 => Ok(()),
+            404 => Err(AppError::NotFound { resource: "StoreMember", id: user_id.to_string() }),
+            other => Err(unavailable(&format!("status {other}"))),
+        }
+    }
+
     /// Idempotent. Returns the membership as identity stores it.
     pub async fn link_partner(&self, tenant_id: Uuid, user_id: Uuid, carrier_id: Uuid) -> AppResult<Value> {
         self.link(tenant_id, user_id, carrier_id, "partner").await

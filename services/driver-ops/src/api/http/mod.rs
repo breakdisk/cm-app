@@ -102,7 +102,7 @@ fn internal_router() -> Router<Arc<AppState>> {
 /// the secret is enforced whatever INTERNAL_AUTH_MODE says.
 fn partner_link_router() -> Router<Arc<AppState>> {
     logisticos_auth::internal::protect_with(
-        Router::new().route("/v1/internal/drivers/:user_id/partner", post(partner_link::internal_link_partner)),
+        Router::new().route("/v1/internal/drivers/:user_id/partner", post(partner_link::internal_link_partner).delete(partner_link::internal_unlink_partner)),
         logisticos_auth::internal::InternalGuard::new(logisticos_auth::internal::secret(), false),
     )
 }

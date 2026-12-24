@@ -1,10 +1,11 @@
 //! `POST /v1/internal/drivers/:user_id/partner` — carrier makes a driver a
-//! store's rider. Mesh-internal; the tenant comes from the calling service.
+//! store's rider; `DELETE` takes them out again. Mesh-internal; the tenant
+//! comes from the calling service.
 
 use std::sync::Arc;
 
 use axum::{
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::StatusCode,
     response::{IntoResponse, Response},
     Json,
@@ -21,6 +22,23 @@ use crate::infrastructure::db::LinkOutcome;
 pub struct PartnerLink {
     pub tenant_id: Uuid,
     pub carrier_id: Uuid,
+}
+
+pub async fn internal_unlink_partner(
+    State(state): State<Arc<AppState>>,
+    Path(user_id): Path<Uuid>,
+    Query(q): Query<PartnerLink>,
+) -> Result<Response, AppError> {
+    let done = state
+        .partner_links
+        .unlink(q.tenant_id, user_id, q.carrier_id)
+        .await
+        .map_err(AppError::Internal)?;
+    if done {
+        return Ok(StatusCode::NO_CONTENT.into_response());
+    }
+    let body = json!({ "error": { "code": "driver_busy", "message": "The driver has open work" } });
+    Ok((StatusCode::CONFLICT, Json(body)).into_response())
 }
 
 pub async fn internal_link_partner(

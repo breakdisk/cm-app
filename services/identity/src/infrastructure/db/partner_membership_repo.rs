@@ -4,7 +4,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::domain::{
-    entities::{NewPartnerMembership, PartnerMembership},
+    entities::{NewPartnerMembership, PartnerMembership, STORE_ROLES},
     repositories::{PartnerBinding, PartnerMembershipRepository, UpsertOutcome},
 };
 
@@ -82,6 +82,46 @@ impl PartnerMembershipRepository for PgPartnerMembershipRepository {
         .fetch_optional(&self.pool)
         .await?;
         Ok(row.map(Into::into))
+    }
+
+    async fn remove_member(&self, tenant_id: Uuid, user_id: Uuid, carrier_id: Uuid) -> anyhow::Result<bool> {
+        let mut tx = self.pool.begin().await?;
+        // The user row first, as a password change takes it.
+        sqlx::query("SELECT 1 FROM identity.users WHERE id = $1 AND tenant_id = $2 FOR UPDATE")
+            .bind(user_id)
+            .bind(tenant_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        let found = sqlx::query(
+            "UPDATE identity.partner_memberships SET status = 'suspended' \
+             WHERE tenant_id = $1 AND user_id = $2 AND carrier_id = $3",
+        )
+        .bind(tenant_id)
+        .bind(user_id)
+        .bind(carrier_id)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if found == 0 {
+            return Ok(false);
+        }
+        // Taken only now that the row is held: see `sessions_valid_from`.
+        sqlx::query(
+            "UPDATE identity.users \
+             SET roles = ARRAY(SELECT r FROM unnest(roles) AS r WHERE r <> ALL($3)), \
+                 sessions_valid_from = $4, updated_at = $4 \
+             WHERE id = $1 AND tenant_id = $2 \
+               AND NOT EXISTS (SELECT 1 FROM identity.partner_memberships m \
+                                WHERE m.tenant_id = $2 AND m.user_id = $1 AND m.status = 'active')",
+        )
+        .bind(user_id)
+        .bind(tenant_id)
+        .bind(STORE_ROLES)
+        .bind(Utc::now())
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(true)
     }
 
     async fn upsert_active(&self, new: &NewPartnerMembership) -> anyhow::Result<UpsertOutcome> {

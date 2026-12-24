@@ -725,6 +725,40 @@ impl StoreService {
         Ok(json!({ "carrier_id": id, "user_id": user, "role": role }))
     }
 
+    /// `link_member` in reverse, each step safe to repeat. The record goes last,
+    /// so asking again finishes a removal that stopped half way. Allowed for an
+    /// offboarded store too.
+    pub async fn remove_member(&self, tenant: Uuid, actor: Uuid, id: Uuid, user: Uuid) -> AppResult<()> {
+        self.get(tenant, id).await?;
+        let roles: Vec<String> = sqlx::query_scalar(
+            "SELECT role FROM carrier.store_partner_members
+              WHERE tenant_id = $1 AND carrier_id = $2 AND user_id = $3",
+        )
+        .bind(tenant)
+        .bind(id)
+        .bind(user)
+        .fetch_all(&self.pool)
+        .await?;
+        if roles.is_empty() {
+            return Err(AppError::NotFound { resource: "StoreMember", id: user.to_string() });
+        }
+        if roles.iter().any(|r| r == "store_rider") {
+            self.driver_ops.clear_partner(tenant, user, id).await?;
+        }
+        self.identity.remove_member(tenant, user, id).await?;
+        sqlx::query(
+            "DELETE FROM carrier.store_partner_members
+              WHERE tenant_id = $1 AND carrier_id = $2 AND user_id = $3",
+        )
+        .bind(tenant)
+        .bind(id)
+        .bind(user)
+        .execute(&self.pool)
+        .await?;
+        tracing::info!(tenant_id = %tenant, carrier_id = %id, actor = %actor, user_id = %user, "store member removed");
+        Ok(())
+    }
+
     /// Publish rates that have taken effect. The row lock and the second look at
     /// `next_rate_at` make it once, across replicas and restarts.
     pub async fn announce_due_rates(&self, tenant: Option<Uuid>) -> AppResult<u32> {

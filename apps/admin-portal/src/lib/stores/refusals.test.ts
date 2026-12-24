@@ -1,7 +1,7 @@
 import { describe, expect, it } from "@jest/globals";
 import ar from "../../../messages/ar.json";
 import en from "../../../messages/en.json";
-import { REFUSAL_KEYS, memberRefusalKey, requestErrorKey, scanRefusalKey } from "./refusals";
+import { REFUSAL_KEYS, memberRefusalKey, removeRefusalKey, requestErrorKey, scanRefusalKey } from "./refusals";
 
 const lookup = (messages: unknown, path: string) =>
   path.split(".").reduce<any>((node, part) => node?.[part], (messages as any).stores);
@@ -41,6 +41,15 @@ describe("memberRefusalKey", () => {
     expect(memberRefusalKey({ code: "CONFLICT", status: 409, message: "Conflict: driver_busy: x" })).toBe("memberError.driver_busy");
     expect(memberRefusalKey({ code: "NOT_FOUND", status: 404, message: "Not found: Driver with id 1" })).toBe("memberError.no_driver");
     expect(memberRefusalKey({ code: "NOT_FOUND", status: 404, message: "Not found: User with id 1" })).toBe("memberError.no_user");
+  });
+});
+
+describe("removeRefusalKey", () => {
+  it("says a busy rider still has deliveries, not that a link failed", () => {
+    const busy = { code: "CONFLICT", status: 409, message: "Conflict: driver_busy: x" };
+    expect(removeRefusalKey(busy)).toBe("memberError.remove_busy");
+    expect(lookup(en, "memberError.remove_busy")).toContain("open deliveries");
+    expect(removeRefusalKey({ code: "NOT_FOUND", status: 404 })).toBe("error.notFound");
   });
 });
 

@@ -1,4 +1,4 @@
-use axum::{extract::{Path, Query, State}, Json};
+use axum::{extract::{Path, Query, State}, http::StatusCode, Json};
 use serde::Deserialize;
 use std::sync::Arc;
 use uuid::Uuid;
@@ -137,6 +137,31 @@ pub async fn get_internal(
         "status": membership.status,
         "user_active": user_active,
     } })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RemoveQuery {
+    pub tenant_id:  Uuid,
+    pub carrier_id: Uuid,
+}
+
+/// `DELETE /v1/internal/partner-memberships/:user_id?tenant_id=&carrier_id=`:
+/// remove a store member. Safe to repeat.
+pub async fn remove_internal(
+    State(state): State<Arc<AppState>>,
+    Path(user_id): Path<Uuid>,
+    Query(q): Query<RemoveQuery>,
+) -> Result<StatusCode, AppError> {
+    let found = state
+        .partner_membership_repo
+        .remove_member(q.tenant_id, user_id, q.carrier_id)
+        .await
+        .map_err(AppError::Internal)?;
+    if !found {
+        return Err(AppError::NotFound { resource: "PartnerMembership", id: user_id.to_string() });
+    }
+    tracing::info!(tenant_id = %q.tenant_id, user_id = %user_id, carrier_id = %q.carrier_id, "partner membership removed");
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// `POST /v1/internal/partner-memberships`: create a membership. Mesh-internal,

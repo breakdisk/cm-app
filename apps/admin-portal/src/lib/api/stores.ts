@@ -193,6 +193,8 @@ export function createStoresApi() {
     members: (id: string) => client.get<ApiResponse<Member[]>>(`${store(id)}/members`).then(data),
     linkMember: (id: string, user_id: string, role: MemberRole) =>
       client.post<ApiResponse<unknown>>(`${store(id)}/members`, { user_id, role }).then(data),
+    removeMember: (id: string, user_id: string) =>
+      client.delete<void>(`${store(id)}/members/${user_id}`).then(() => undefined),
     directory: (params: { q?: string; status?: StoreStatus }) =>
       client.get<ApiResponse<DirectoryEntry[]>>("/v1/store-partners/directory", { params }).then(data),
 

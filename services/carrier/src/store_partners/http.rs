@@ -7,7 +7,7 @@ use axum::{
     extract::{Path, Query, State},
     http::StatusCode,
     response::Json,
-    routing::{get, post},
+    routing::{delete, get, post},
     Router,
 };
 use logisticos_auth::{
@@ -36,6 +36,7 @@ where
         .route("/v1/store-partners/:id/status", post(set_status))
         .route("/v1/store-partners/:id/rates", get(list_rates).post(add_rate))
         .route("/v1/store-partners/:id/members", get(list_members).post(add_member))
+        .route("/v1/store-partners/:id/members/:user_id", delete(remove_member))
         .with_state(service)
 }
 
@@ -171,6 +172,16 @@ async fn list_members(State(svc): Svc, claims: AuthClaims, Path(id): Path<Uuid>)
 struct MemberBody {
     user_id: Uuid,
     role:    String,
+}
+
+async fn remove_member(
+    State(svc): Svc,
+    claims: AuthClaims,
+    Path((id, user_id)): Path<(Uuid, Uuid)>,
+) -> AppResult<StatusCode> {
+    admin(&claims)?;
+    svc.remove_member(claims.0.tenant_id, claims.0.user_id, id, user_id).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn add_member(

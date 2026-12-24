@@ -300,3 +300,57 @@ async fn a_refused_invite_is_audited_without_the_address() {
     .bind(tenant).fetch_all(&pool).await.expect("audit");
     assert_eq!(entries, [(admin, "admin@test.invalid".into(), "user.invite_refused".into(), "email_in_use".into())]);
 }
+
+async fn remove(app: &Router, tenant: Uuid, user: Uuid, carrier: Uuid, secret: Option<&str>) -> StatusCode {
+    let mut req = Request::builder()
+        .method("DELETE")
+        .uri(format!("/v1/internal/partner-memberships/{user}?tenant_id={tenant}&carrier_id={carrier}"));
+    if let Some(s) = secret {
+        req = req.header(internal::HEADER, s);
+    }
+    app.clone().oneshot(req.body(Body::empty()).expect("request")).await.expect("response").status()
+}
+
+/// Roles, and whether earlier sign-ins were ended.
+async fn account(pool: &PgPool, user: Uuid) -> (Vec<String>, bool) {
+    sqlx::query_as("SELECT roles, sessions_valid_from IS NOT NULL FROM identity.users WHERE id = $1")
+        .bind(user).fetch_one(pool).await.expect("account")
+}
+
+#[tokio::test]
+async fn removing_a_member_suspends_takes_the_store_roles_and_ends_sign_ins() {
+    let Some((app, pool)) = world().await else { return };
+    let (tenant, id) = user(&pool, true).await;
+    set_roles(&pool, id, &["store_manager", "driver", "store_clerk"]).await;
+    let store = Uuid::new_v4();
+    membership(&pool, tenant, id, store, "active").await;
+    let before = (rows(&pool, id).await, account(&pool, id).await);
+
+    for secret in [None, Some("wrong")] {
+        assert_eq!(remove(&app, tenant, id, store, secret).await, StatusCode::UNAUTHORIZED);
+    }
+    for (t, c) in [(tenant, Uuid::new_v4()), (Uuid::new_v4(), store)] {
+        assert_eq!(remove(&app, t, id, c, Some(SECRET)).await, StatusCode::NOT_FOUND);
+    }
+    assert_eq!((rows(&pool, id).await, account(&pool, id).await), before, "nothing was touched");
+
+    for _ in 0..2 {
+        assert_eq!(remove(&app, tenant, id, store, Some(SECRET)).await, StatusCode::NO_CONTENT);
+        assert_eq!(rows(&pool, id).await[0].0, "suspended");
+        assert_eq!(account(&pool, id).await, (vec!["driver".to_owned()], true));
+    }
+}
+
+#[tokio::test]
+async fn removing_an_old_membership_leaves_the_current_store_alone() {
+    let Some((app, pool)) = world().await else { return };
+    let (tenant, id) = user(&pool, true).await;
+    let (old, current) = (Uuid::new_v4(), Uuid::new_v4());
+    membership(&pool, tenant, id, old, "suspended").await;
+    membership(&pool, tenant, id, current, "active").await;
+
+    assert_eq!(remove(&app, tenant, id, old, Some(SECRET)).await, StatusCode::NO_CONTENT);
+    assert_eq!(account(&pool, id).await, (vec!["store_manager".to_owned()], false));
+    let (_, body) = get(&app, id, tenant, Some(SECRET)).await;
+    assert_eq!(body["data"]["status"], "active");
+}

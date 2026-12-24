@@ -495,6 +495,35 @@ paths:
           description: Missing or wrong internal secret
         "404":
           description: The user has no membership in that tenant
+    delete:
+      operationId: removePartnerMemberInternal
+      tags: [Partner Memberships]
+      summary: Remove a store member (service to service)
+      description: |
+        Internal. Blocked at the API gateway and guarded by the internal secret.
+        Suspends the membership of exactly this partner. Unless another one is
+        active, also removes the store roles and ends earlier sign-ins. Safe to repeat.
+      security: []
+      parameters:
+        - name: user_id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: tenant_id
+          in: query
+          required: true
+          schema: { type: string, format: uuid }
+        - name: carrier_id
+          in: query
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "204":
+          description: Removed
+        "401":
+          description: Missing or wrong internal secret
+        "404":
+          description: No membership of that partner; nothing changed
 
 components:
   securitySchemes:

@@ -135,6 +135,8 @@
     "hubDropAmount": "Fee per parcel ({currency})",
     "hubDropSave": "Set hub-drop fee",
     "hubDropInvalid": "Enter an amount with at most two decimals, up to 100,000.",
+    "removeAccess": "Remove access",
+    "removeAccessConfirm": "Remove {person}’s access to {store}? They are signed out and can no longer act for this store.",
     "membersTitle": "Members and riders",
     "noMembers": "Nobody is linked to this store yet.",
     "linkedOn": "Linked {date}",
@@ -161,6 +163,7 @@
     "link": "Link",
     "linked": "Linked to the store.",
     "memberError": {
+      "remove_busy": "This person still has open deliveries. Finish or unassign them first.",
       "other_partner": "This driver already rides for another carrier or store. Choose another driver.",
       "driver_busy": "This driver has an open assignment. Try again when it is finished.",
       "no_driver": "This person has no active driver profile. Register them as a driver first, then link them.",

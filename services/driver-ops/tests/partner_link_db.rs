@@ -210,3 +210,69 @@ async fn a_save_read_before_the_link_does_not_undo_it() {
     repo.save(&stale).await.expect("save");
     assert_eq!(env.carrier_of(driver).await, Some(store));
 }
+
+impl Env {
+    async fn unlink(&self, user: Uuid, tenant: Uuid, carrier: Uuid, secret: Option<&str>) -> (u16, Value) {
+        let url = format!("{}/v1/internal/drivers/{user}/partner?tenant_id={tenant}&carrier_id={carrier}", self.url);
+        let mut req = reqwest::Client::new().delete(url);
+        if let Some(s) = secret {
+            req = req.header(logisticos_auth::internal::HEADER, s);
+        }
+        let res = req.send().await.expect("send");
+        let status = res.status().as_u16();
+        (status, res.json().await.unwrap_or(Value::Null))
+    }
+
+    /// The columns of dispatch's table that unlinking reads.
+    async fn assignment(&self, driver: Uuid, status: &str) {
+        for sql in [
+            "CREATE SCHEMA IF NOT EXISTS dispatch",
+            "CREATE TABLE IF NOT EXISTS dispatch.driver_assignments (driver_id UUID NOT NULL, status TEXT NOT NULL)",
+        ] {
+            // Two tests may create it at the same moment; the insert below is the check.
+            let _ = sqlx::query(sql).execute(&self.pool).await;
+        }
+        sqlx::query("INSERT INTO dispatch.driver_assignments (driver_id, status) VALUES ($1, $2)")
+            .bind(driver).bind(status)
+            .execute(&self.pool).await.expect("seed assignment");
+    }
+}
+
+#[tokio::test]
+async fn unlinking_clears_only_this_stores_free_rider() {
+    let Some(env) = env().await else { return };
+    let (tenant, store, other) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+    let driver = env.driver(tenant, Some(store)).await;
+    env.task(driver, "completed").await;
+    env.assignment(driver, "completed").await;
+
+    for secret in [None, Some("wrong")] {
+        assert_eq!(env.unlink(driver, tenant, store, secret).await.0, 401);
+    }
+    // Another store's or another tenant's request changes nothing.
+    assert_eq!(env.unlink(driver, tenant, other, Some(SECRET)).await.0, 204);
+    assert_eq!(env.unlink(driver, Uuid::new_v4(), store, Some(SECRET)).await.0, 204);
+    assert_eq!(env.carrier_of(driver).await, Some(store));
+
+    for _ in 0..2 {
+        assert_eq!(env.unlink(driver, tenant, store, Some(SECRET)).await.0, 204);
+        assert_eq!(env.carrier_of(driver).await, None);
+    }
+}
+
+#[tokio::test]
+async fn a_rider_with_open_work_is_not_unlinked() {
+    let Some(env) = env().await else { return };
+    let (tenant, store) = (Uuid::new_v4(), Uuid::new_v4());
+    for (task, assignment) in [(Some("pending"), None), (Some("in_progress"), None), (None, Some("accepted")), (None, Some("pending"))] {
+        let driver = env.driver(tenant, Some(store)).await;
+        if let Some(s) = task {
+            env.task(driver, s).await;
+        }
+        // A batch just given: its tasks may not have arrived yet.
+        env.assignment(driver, assignment.unwrap_or("completed")).await;
+        let (status, body) = env.unlink(driver, tenant, store, Some(SECRET)).await;
+        assert_eq!((status, body["error"]["code"].as_str()), (409, Some("driver_busy")), "{body}");
+        assert_eq!(env.carrier_of(driver).await, Some(store));
+    }
+}
