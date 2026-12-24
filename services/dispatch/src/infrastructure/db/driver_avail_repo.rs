@@ -85,6 +85,11 @@ impl DriverAvailabilityRepository for PgDriverAvailabilityRepository {
                       $4
                   )
               )
+              -- A store's riders take only their own store's jobs
+              AND NOT EXISTS (
+                  SELECT 1 FROM dispatch.store_projection sp
+                  WHERE sp.carrier_id = d.carrier_id AND sp.tenant_id = d.tenant_id
+              )
               -- Exclude drivers already assigned to an active route
               AND NOT EXISTS (
                   SELECT 1 FROM dispatch.driver_assignments da2
@@ -143,5 +148,12 @@ impl DriverAvailabilityRepository for PgDriverAvailabilityRepository {
         Ok(row.map(|(tenant_id, carrier_id, is_active)| crate::domain::repositories::MarketplaceDriverRow {
             tenant_id, carrier_id, is_active,
         }))
+    }
+
+    async fn profile_tenant(&self, driver_id: &DriverId) -> anyhow::Result<Option<uuid::Uuid>> {
+        Ok(sqlx::query_scalar("SELECT tenant_id FROM dispatch.driver_profiles WHERE id = $1")
+            .bind(driver_id.inner())
+            .fetch_optional(&self.pool)
+            .await?)
     }
 }

@@ -238,7 +238,13 @@ paths:
       operationId: inviteUser
       tags: [Users]
       summary: Invite a new user to the tenant
-      description: Creates a user account and sends an invitation email with a setup link.
+      description: |
+        Creates a user account and sends an invitation email with a setup link.
+
+        A store login (`store_manager`, `store_clerk`) holds store roles only
+        (422 otherwise) and needs an email address no other user of the platform
+        has (409). It owns that address only once the person has signed in. It signs in through the `partner` option and gets no token
+        until it has an active partner membership (403 `store_not_linked`).
       requestBody:
         required: true
         content:
@@ -410,16 +416,23 @@ paths:
       description: |
         Internal. Blocked at the API gateway, reachable only inside the mesh.
         Idempotent on `(tenant_id, user_id, carrier_id)`: repeating the call
-        returns the existing active membership. Never reactivates: a suspended
-        membership answers 409, so a retried approval cannot undo a suspension.
+        returns the existing active membership. Without `reactivate` it never
+        reactivates: a suspended membership answers 409, so a retried approval
+        cannot undo a suspension. With `reactivate: true` a suspended membership
+        of this exact partner becomes active again, and a `store_manager` or
+        `store_clerk` role recorded on it is given back (never `driver`, and
+        not on an email address another account uses). Earlier sign-ins stay
+        ended.
         Also 409 when the user already has an active membership for a different
         carrier. `role` is one of `partner`, `store_manager`, `store_clerk`,
         `store_rider`.
 
         Identity checks that the user exists in `tenant_id` (404 otherwise) and
         holds only the platform roles `partner`, `store_manager`, `store_clerk`
-        and `driver`; an admin, ops or finance user is refused with 409. A
-        membership with role `partner` also requires the `partner` platform role.
+        and `driver`; an admin, ops or finance user is refused with 409. The
+        membership role also requires the matching platform role (`store_rider`
+        requires `driver`). A repeat asking for `store_manager` on an active
+        `store_clerk` membership promotes it; nothing else changes a role.
         Identity cannot read the carrier database, so that `carrier_id` belongs
         to `tenant_id` is **the calling service's responsibility**.
       security: []
@@ -445,6 +458,77 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
+
+  /internal/partner-memberships/{user_id}:
+    get:
+      operationId: getPartnerMembershipInternal
+      tags: [Partner Memberships]
+      summary: A user's partner membership (service to service)
+      description: |
+        Internal. Blocked at the API gateway and guarded by the internal secret.
+        Read only. Returns the active membership, else the newest suspended one,
+        so a suspension is visible rather than hidden.
+      security: []
+      parameters:
+        - name: user_id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: tenant_id
+          in: query
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: The user's membership
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    required: [carrier_id, role, status, user_active]
+                    properties:
+                      carrier_id: { type: string, format: uuid }
+                      role: { type: string, enum: [partner, store_manager, store_clerk, store_rider] }
+                      status: { type: string, enum: [active, suspended] }
+                      user_active:
+                        type: boolean
+                        description: Account active and still holding the role the membership stands for
+        "401":
+          description: Missing or wrong internal secret
+        "404":
+          description: The user has no membership in that tenant
+    delete:
+      operationId: removePartnerMemberInternal
+      tags: [Partner Memberships]
+      summary: Remove a store member (service to service)
+      description: |
+        Internal. Blocked at the API gateway and guarded by the internal secret.
+        Suspends the membership of exactly this partner. Unless another one is
+        active, also removes the store roles and ends earlier sign-ins. Safe to repeat.
+      security: []
+      parameters:
+        - name: user_id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: tenant_id
+          in: query
+          required: true
+          schema: { type: string, format: uuid }
+        - name: carrier_id
+          in: query
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "204":
+          description: Removed
+        "401":
+          description: Missing or wrong internal secret
+        "404":
+          description: No membership of that partner; nothing changed
 
 components:
   securitySchemes:
@@ -696,6 +780,10 @@ components:
         role:
           type: string
           example: store_manager
+        reactivate:
+          type: boolean
+          default: false
+          description: Bring back a removed member of this partner.
       required: [tenant_id, user_id, carrier_id, role]
 
     ErrorResponse:

@@ -228,6 +228,21 @@ async fn a_delivery_is_recorded_even_if_a_newer_event_was_applied_first() {
 }
 
 #[tokio::test]
+async fn a_failure_reported_after_the_return_leaves_it_returned() {
+    let Some(pool) = pool().await else { return };
+    let (tenant, id) = seeded(&pool).await;
+    sqlx::query("UPDATE order_intake.shipments SET status = 'returned' WHERE id = $1")
+        .bind(id)
+        .execute(&pool)
+        .await
+        .expect("returned");
+
+    handle(&pool, topics::DELIVERY_FAILED, &event_at(tenant, id, 0)).await.expect("late failure");
+
+    assert_eq!(status_of(&pool, id).await, "returned");
+}
+
+#[tokio::test]
 async fn an_unreadable_event_is_marked_as_not_worth_retrying() {
     let Some(pool) = pool().await else { return };
     let payload = serde_json::to_vec(&Event::new("t", "status", Uuid::new_v4(), serde_json::json!({}))).expect("payload");

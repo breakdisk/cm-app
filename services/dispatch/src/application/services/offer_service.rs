@@ -343,6 +343,7 @@ impl OfferService {
             ));
         }
 
+        let legs = self.queue_repo.owed_legs(&queue_item).await.map_err(AppError::Internal)?;
         let offer = TaskOfferRow {
             id:                Uuid::new_v4(),
             tenant_id:         tenant_id.inner(),
@@ -357,11 +358,15 @@ impl OfferService {
             weight_grams:      queue_item.weight_grams,
             tracking_number:   queue_item.tracking_number.clone().unwrap_or_default(),
             customer_name:     queue_item.customer_name.clone(),
-            pickup_address:    format!("{}, {}", queue_item.origin_address_line1, queue_item.origin_city),
+            pickup_address:    if legs.pickup {
+                format!("{}, {}", queue_item.origin_address_line1, queue_item.origin_city)
+            } else {
+                String::new()
+            },
             delivery_address:  format!("{}, {}", queue_item.dest_address_line1, queue_item.dest_city),
-            cod_amount_cents:  queue_item.cod_amount_cents,
-            pickup_lat:        queue_item.origin_lat,
-            pickup_lng:        queue_item.origin_lng,
+            cod_amount_cents:  queue_item.cod_amount_cents.filter(|_| legs.delivery),
+            pickup_lat:        queue_item.origin_lat.filter(|_| legs.pickup),
+            pickup_lng:        queue_item.origin_lng.filter(|_| legs.pickup),
             delivery_lat:      queue_item.dest_lat,
             delivery_lng:      queue_item.dest_lng,
         };
@@ -393,7 +398,7 @@ impl OfferService {
         match outcome {
             ClaimOutcome::Won {
                 tenant_id, shipment_id, payout_cents,
-                assignment_id, route_id, all_candidate_ids,
+                assignment_id, route_id, all_candidate_ids, legs,
             } => {
                 // Post-commit: emit the same assignment events as quick_dispatch,
                 // then tell the losers. Fire-and-forget semantics on the loser
@@ -407,7 +412,7 @@ impl OfferService {
                         });
                     if let Err(e) = super::assignment_events::emit_assignment_events(
                         &self.kafka, &queue_item, tenant_id, driver_id.inner(),
-                        assignment_id, route_id, shipment_id, payout_cents, driver_carrier_id,
+                        assignment_id, route_id, shipment_id, payout_cents, driver_carrier_id, legs,
                     ).await {
                         tracing::error!(offer_id = %offer_id, err = %e,
                             "claim won but assignment event emission failed — driver-ops task rows missing until replay");
@@ -555,11 +560,9 @@ impl OfferService {
         wave: i32,
         exclude: &[Uuid],
     ) -> AppResult<Vec<OfferCandidateRow>> {
-        let anchor = match (
-            queue_item.origin_lat.or(queue_item.dest_lat),
-            queue_item.origin_lng.or(queue_item.dest_lng),
-        ) {
-            (Some(lat), Some(lng)) => Coordinates { lat, lng },
+        let legs = self.queue_repo.owed_legs(queue_item).await.map_err(AppError::Internal)?;
+        let anchor = match queue_item.search_from(legs) {
+            Some((lat, lng)) => Coordinates { lat, lng },
             _ => return Err(AppError::BusinessRule(
                 "Shipment has no origin/destination coordinates — cannot broadcast. \
                  Ensure the merchant address is geocoded before booking.".into(),

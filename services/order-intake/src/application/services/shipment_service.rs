@@ -113,6 +113,15 @@ pub struct BookingExtras {
 }
 
 pub trait ShipmentRepository: Send + Sync {
+    /// Whether a neighborhood store has the parcel.
+    fn store_holds<'a>(
+        &'a self,
+        _tenant_id: uuid::Uuid,
+        _shipment_id: uuid::Uuid,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<bool>> + Send + 'a>> {
+        Box::pin(async { Ok(false) })
+    }
+
     /// `save` of a new booking together with its extras and pieces: all of it
     /// is stored, or nothing.
     fn save_booking<'a>(
@@ -459,6 +468,8 @@ pub struct ShipmentService {
     pub home_rates: crate::domain::value_objects::home_move::HomeRates,
     /// The teams each date has, and a move's reserved lead.
     pub home_teams: Arc<crate::infrastructure::http::home_capacity_client::HomeTeamsClient>,
+    /// Mesh-internal dispatch, for stop and return. Unconfigured, it answers 503.
+    pub stop_dispatch: Arc<crate::infrastructure::http::dispatch_stop_client::DispatchStopClient>,
     /// Driving distance for a quote. The straight line until one is set.
     pub router: Arc<dyn crate::infrastructure::external::RoadRouter>,
     /// Offset for the SLA day boundary (`SLA__UTC_OFFSET_HOURS`, default +08:00).
@@ -505,6 +516,7 @@ impl ShipmentService {
             promotions: None,
             home_rates: Default::default(),
             home_teams: Arc::new(crate::infrastructure::http::home_capacity_client::HomeTeamsClient::new(None, None)),
+            stop_dispatch: Arc::new(crate::infrastructure::http::dispatch_stop_client::DispatchStopClient::new(None)),
             router: Arc::new(crate::infrastructure::external::DirectRouter),
             sla_offset: crate::config::SlaConfig::default().offset(),
             discounter: Arc::new(NoDiscount),
@@ -526,6 +538,13 @@ impl ShipmentService {
     #[must_use]
     pub fn with_home_teams(mut self, client: crate::infrastructure::http::home_capacity_client::HomeTeamsClient) -> Self {
         self.home_teams = Arc::new(client);
+        self
+    }
+
+    #[must_use]
+    pub fn with_dispatch_stop(mut self, dispatch_url: Option<String>) -> Self {
+        self.stop_dispatch =
+            Arc::new(crate::infrastructure::http::dispatch_stop_client::DispatchStopClient::new(dispatch_url));
         self
     }
 
@@ -1027,6 +1046,8 @@ impl ShipmentService {
                 destination_postal_code:  shipment.destination.postal_code.clone(),
                 destination_lat:      shipment.destination.coordinates.map(|c| c.lat),
                 destination_lng:      shipment.destination.coordinates.map(|c| c.lng),
+                origin_country:       Some(shipment.origin.country_code.clone()),
+                destination_country:  Some(shipment.destination.country_code.clone()),
                 service_type:         service_type.as_str().into(),
                 cod_amount_cents:     shipment.cod_amount.map(|m| m.amount),
                 tracking_number:      master_awb.as_str().to_string(),
@@ -1415,6 +1436,14 @@ impl ShipmentService {
         if !shipment.can_reschedule() {
             return Err(AppError::BusinessRule(
                 format!("Cannot reschedule shipment in status {:?}", shipment.status),
+            ));
+        }
+
+        // The store's own job retries or returns it; a second request would
+        // send a driver for a parcel the hub does not have.
+        if self.repo.store_holds(shipment.tenant_id.inner(), shipment.id.inner()).await.map_err(AppError::Internal)? {
+            return Err(AppError::BusinessRule(
+                "A neighborhood store has the parcel. It will try the delivery again or return it.".into(),
             ));
         }
 

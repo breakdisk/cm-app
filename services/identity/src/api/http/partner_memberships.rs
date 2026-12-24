@@ -1,4 +1,4 @@
-use axum::{extract::State, Json};
+use axum::{extract::{Path, Query, State}, http::StatusCode, Json};
 use serde::Deserialize;
 use std::sync::Arc;
 use uuid::Uuid;
@@ -9,8 +9,8 @@ use logisticos_errors::AppError;
 use crate::{
     api::http::AppState,
     domain::{
-        entities::{NewPartnerMembership, PartnerMembership, MEMBERSHIP_ROLES},
-        repositories::UpsertOutcome,
+        entities::{platform_role_for, NewPartnerMembership, PartnerMembership, MEMBERSHIP_ROLES},
+        repositories::{Reactivation, UpsertOutcome},
     },
 };
 
@@ -20,6 +20,9 @@ pub struct UpsertPartnerMembershipRequest {
     pub user_id:    Uuid,
     pub carrier_id: Uuid,
     pub role:       String,
+    /// Bring a removed member of this partner back.
+    #[serde(default)]
+    pub reactivate: bool,
 }
 
 fn validate_role(role: &str) -> Result<(), AppError> {
@@ -47,13 +50,37 @@ fn ensure_scopable(roles: &[String]) -> Result<(), AppError> {
     }
 }
 
-/// A `partner` membership is for someone who holds the partner role. The other
-/// labels belong to store staff and riders, who do not.
-fn ensure_partner_role(membership_role: &str, roles: &[String]) -> Result<(), AppError> {
-    if membership_role != "partner" || roles.iter().any(|r| r == "partner") {
+fn holds_role_for(membership_role: &str, roles: &[String]) -> bool {
+    roles.iter().any(|r| r == platform_role_for(membership_role))
+}
+
+fn ensure_membership_role(membership_role: &str, roles: &[String]) -> Result<(), AppError> {
+    if holds_role_for(membership_role, roles) {
         Ok(())
     } else {
-        Err(AppError::Conflict("this user does not hold the partner role and cannot be linked as a partner".into()))
+        Err(lacks_role(membership_role))
+    }
+}
+
+fn lacks_role(membership_role: &str) -> AppError {
+    AppError::Conflict(format!(
+        "this user does not hold the {} role and cannot be linked as {membership_role}",
+        platform_role_for(membership_role)
+    ))
+}
+
+fn reactivated(result: Reactivation, role: &str) -> Result<Option<PartnerMembership>, AppError> {
+    match result {
+        Reactivation::NotSuspended => Ok(None),
+        Reactivation::Active(m) => Ok(Some(m)),
+        Reactivation::ConflictsWith(c) => outcome_to_result(UpsertOutcome::ConflictsWith(c)).map(Some),
+        Reactivation::LacksRole => Err(lacks_role(role)),
+        Reactivation::MixedRoles => Err(AppError::Conflict(
+            "a store role cannot be combined with this user's other roles".into(),
+        )),
+        Reactivation::EmailTaken => Err(AppError::Conflict(
+            "another account uses this user's email address, so a store role cannot be given back".into(),
+        )),
     }
 }
 
@@ -85,37 +112,119 @@ pub async fn get_my(
     Ok(Json(serde_json::json!({ "data": membership })))
 }
 
+#[derive(Debug, Deserialize)]
+pub struct TenantQuery {
+    pub tenant_id: Uuid,
+}
+
+/// `GET /v1/internal/partner-memberships/:user_id?tenant_id=`: the user's
+/// membership as it stands, suspended ones included. Never writes, so asking
+/// cannot give a removed person their access back.
+///
+/// `user_active` is true only if the account is active and still holds the
+/// platform role the membership stands for: a manager whose role was revoked no
+/// longer counts.
+pub async fn get_internal(
+    State(state): State<Arc<AppState>>,
+    Path(user_id): Path<Uuid>,
+    Query(q): Query<TenantQuery>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let membership = state
+        .partner_membership_repo
+        .current(q.tenant_id, user_id)
+        .await
+        .map_err(AppError::Internal)?
+        .ok_or(AppError::NotFound { resource: "PartnerMembership", id: user_id.to_string() })?;
+    let user_active = state
+        .tenant_service
+        .user_repo_ref()
+        .find_by_id(&logisticos_types::UserId::from_uuid(user_id))
+        .await
+        .map_err(AppError::Internal)?
+        .is_some_and(|u| {
+            u.tenant_id.inner() == q.tenant_id && u.is_active && holds_role_for(&membership.role, &u.roles)
+        });
+    Ok(Json(serde_json::json!({ "data": {
+        "carrier_id": membership.carrier_id,
+        "role": membership.role,
+        "status": membership.status,
+        "user_active": user_active,
+    } })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RemoveQuery {
+    pub tenant_id:  Uuid,
+    pub carrier_id: Uuid,
+}
+
+/// `DELETE /v1/internal/partner-memberships/:user_id?tenant_id=&carrier_id=`:
+/// remove a store member. Safe to repeat.
+pub async fn remove_internal(
+    State(state): State<Arc<AppState>>,
+    Path(user_id): Path<Uuid>,
+    Query(q): Query<RemoveQuery>,
+) -> Result<StatusCode, AppError> {
+    let found = state
+        .partner_membership_repo
+        .remove_member(q.tenant_id, user_id, q.carrier_id)
+        .await
+        .map_err(AppError::Internal)?;
+    if !found {
+        return Err(AppError::NotFound { resource: "PartnerMembership", id: user_id.to_string() });
+    }
+    tracing::info!(tenant_id = %q.tenant_id, user_id = %user_id, carrier_id = %q.carrier_id, "partner membership removed");
+    Ok(StatusCode::NO_CONTENT)
+}
+
 /// `POST /v1/internal/partner-memberships`: create a membership. Mesh-internal,
 /// guarded by the internal secret and blocked at the gateway. Idempotent on
 /// `(tenant_id, user_id, carrier_id)`.
 ///
 /// Identity validates the role label and that the user exists in the tenant,
-/// holds only partner-scopable roles and, for a `partner` membership, holds the
-/// partner role. It cannot read the carrier database, so
+/// holds only partner-scopable roles and holds the platform role the label
+/// stands for. It cannot read the carrier database, so
 /// that `carrier_id` belongs to `tenant_id` is the mesh caller's responsibility.
 pub async fn upsert_internal(
     State(state): State<Arc<AppState>>,
     Json(req): Json<UpsertPartnerMembershipRequest>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     validate_role(&req.role)?;
-    let roles = state
-        .auth_service
-        .roles_in_tenant(req.tenant_id, req.user_id)
-        .await?
-        .ok_or(AppError::NotFound { resource: "User", id: req.user_id.to_string() })?;
-    ensure_scopable(&roles)?;
-    ensure_partner_role(&req.role, &roles)?;
-    let outcome = state
-        .partner_membership_repo
-        .upsert_active(&NewPartnerMembership {
-            tenant_id: req.tenant_id,
-            user_id: req.user_id,
-            carrier_id: req.carrier_id,
-            role: req.role,
-        })
-        .await
-        .map_err(AppError::Internal)?;
-    let membership = outcome_to_result(outcome)?;
+    let roles_now = || async {
+        let roles = state
+            .auth_service
+            .roles_in_tenant(req.tenant_id, req.user_id)
+            .await?
+            .ok_or(AppError::NotFound { resource: "User", id: req.user_id.to_string() })?;
+        ensure_scopable(&roles)?;
+        Ok::<_, AppError>(roles)
+    };
+    let new = NewPartnerMembership {
+        tenant_id: req.tenant_id,
+        user_id: req.user_id,
+        carrier_id: req.carrier_id,
+        role: req.role.clone(),
+    };
+    let mut roles = roles_now().await?;
+    let mut back = None;
+    if req.reactivate {
+        let found = state.partner_membership_repo.reactivate(&new).await.map_err(AppError::Internal)?;
+        back = reactivated(found, &new.role)?;
+        // Another request may have just given the role back.
+        roles = roles_now().await?;
+    }
+    let membership = match back {
+        Some(m) => m,
+        None => {
+            ensure_membership_role(&new.role, &roles)?;
+            let outcome = state
+                .partner_membership_repo
+                .upsert_active(&new)
+                .await
+                .map_err(AppError::Internal)?;
+            outcome_to_result(outcome)?
+        }
+    };
     tracing::info!(
         tenant_id = %membership.tenant_id, user_id = %membership.user_id,
         carrier_id = %membership.carrier_id, "partner membership active"

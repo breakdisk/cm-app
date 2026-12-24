@@ -2,6 +2,18 @@ use chrono::{DateTime, Utc};
 use logisticos_types::{UserId, TenantId};
 use serde::{Deserialize, Serialize};
 
+/// A neighborhood store's staff roles. A user holding one holds only these, on
+/// an email address nobody else on the platform has.
+pub const STORE_ROLES: &[&str] = &["store_manager", "store_clerk"];
+
+pub fn is_store_user(roles: &[String]) -> bool {
+    roles.iter().any(|r| STORE_ROLES.contains(&r.as_str()))
+}
+
+pub fn mixes_store_and_other_roles(roles: &[String]) -> bool {
+    is_store_user(roles) && roles.iter().any(|r| !STORE_ROLES.contains(&r.as_str()))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct User {
     pub id: UserId,

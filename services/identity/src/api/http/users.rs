@@ -5,7 +5,7 @@ use uuid::Uuid;
 use logisticos_auth::middleware::AuthClaims;
 use logisticos_auth::require_permission;
 use logisticos_errors::AppError;
-use crate::{api::http::AppState, application::commands::{InviteUserCommand, UpdateUserSelfCommand}};
+use crate::{api::http::AppState, application::commands::{InviteUserCommand, UpdateUserSelfCommand}, infrastructure::db::NewAuditEntry};
 
 pub async fn get_me(
     AuthClaims(claims): AuthClaims,
@@ -46,7 +46,26 @@ pub async fn invite_user(
 ) -> Result<Json<serde_json::Value>, AppError> {
     require_permission!(claims, logisticos_auth::rbac::permissions::USERS_INVITE);
     let tenant_id = logisticos_types::TenantId::from_uuid(claims.tenant_id);
-    let user = state.tenant_service.invite_user(&tenant_id, cmd).await?;
+    let user = match state.tenant_service.invite_user(&tenant_id, cmd).await {
+        Ok(user) => user,
+        Err(e) => {
+            // A refused address is worth seeing; the address itself is not kept.
+            if matches!(e, AppError::Conflict(_)) {
+                tracing::warn!(tenant_id = %claims.tenant_id, actor_id = %claims.user_id, "invite refused: email in use");
+                let entry = NewAuditEntry {
+                    tenant_id:   claims.tenant_id,
+                    actor_id:    claims.user_id,
+                    actor_email: claims.email.clone(),
+                    action:      "user.invite_refused".into(),
+                    resource:    "email_in_use".into(),
+                };
+                if let Err(err) = state.audit_log.append(&entry).await {
+                    tracing::warn!(err = %err, "could not write the audit entry");
+                }
+            }
+            return Err(e);
+        }
+    };
     // No credential is ever returned: invitees sign in via Firebase exchange
     // (admin/partner) or phone OTP (drivers).
     Ok(Json(serde_json::json!({ "data": { "user_id": user.id, "email": user.email } })))
@@ -136,41 +155,15 @@ pub async fn patch_user_roles(
 ) -> Result<Json<serde_json::Value>, AppError> {
     require_permission!(claims, logisticos_auth::rbac::permissions::USERS_MANAGE);
 
-    let user_id = logisticos_types::UserId::from_uuid(id);
-    let repo    = state.tenant_service.user_repo_ref();
-
-    let mut user = repo.find_by_id(&user_id)
-        .await
-        .map_err(AppError::Internal)?
-        .ok_or(AppError::NotFound { resource: "User", id: id.to_string() })?;
-
-    // Tenant isolation
-    if user.tenant_id.inner() != claims.tenant_id {
-        return Err(AppError::NotFound { resource: "User", id: id.to_string() });
-    }
-
-    // Only roles in this allowlist may be assigned or revoked through this endpoint.
-    // Prevents privilege escalation via a compromised admin account.
-    const ASSIGNABLE_ROLES: &[&str] = &[
-        "hub_scanner", "driver", "readonly", "dispatcher", "store_manager", "store_clerk",
-    ];
-    if !ASSIGNABLE_ROLES.contains(&body.role.as_str()) {
-        return Err(AppError::Validation(
-            format!("Role '{}' cannot be managed via this endpoint", body.role)
-        ));
-    }
-
-    match body.action.as_str() {
-        "assign" => user.assign_role(&body.role),
-        "revoke" => user.revoke_role(&body.role),
+    let assign = match body.action.as_str() {
+        "assign" => true,
+        "revoke" => false,
         other    => return Err(AppError::Validation(
             format!("Unknown action '{}'; expected 'assign' or 'revoke'", other)
         )),
-    }
-
-    repo.save(&user)
-        .await
-        .map_err(AppError::Internal)?;
+    };
+    let tenant_id = logisticos_types::TenantId::from_uuid(claims.tenant_id);
+    let user = state.tenant_service.change_user_role(&tenant_id, id, &body.role, assign).await?;
 
     Ok(Json(serde_json::json!({ "data": user })))
 }

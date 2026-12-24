@@ -9,6 +9,9 @@
 //! and the own-driver assignment cannot be fulfilled, we escalate by publishing
 //! `hub.shipment.carrier_booking_requested` so the carrier service books a 3PL.
 //!
+//! Carrier routing: hub-ops publishes that event itself. It is consumed here too,
+//! so that no driver of ours is given a shipment a carrier was asked to take.
+//!
 //! NOTE: the fallback currently fires on immediate assignment failure rather than
 //! after a wall-clock timer. A delayed re-check (waiting the full window before
 //! escalating) is a future enhancement; escalating on immediate failure preserves
@@ -30,9 +33,10 @@ use tokio::sync::watch;
 use uuid::Uuid;
 
 use crate::application::commands::QuickDispatchCommand;
+use crate::application::services::assignment_events::announce_job_dropped;
 use crate::application::services::DriverAssignmentService;
 use crate::infrastructure::db::dispatch_queue_repo::{
-    DispatchQueueRepository, DispatchQueueRow, PgDispatchQueueRepository,
+    DispatchQueueRepository, HubArrival, PgDispatchQueueRepository,
 };
 
 /// Whether a failed own-driver dispatch should escalate to a carrier booking.
@@ -66,18 +70,30 @@ pub async fn start_hub_dispatch_consumer(
     kafka: Arc<KafkaProducer>,
     shutdown: watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
-    let consumer = KafkaConsumer::new(brokers, &format!("{group_id}-hub-dispatch"), &[HUB_DISPATCH_REQUESTED])?
+    let consumer = KafkaConsumer::new(brokers, &format!("{group_id}-hub-dispatch"), &[HUB_DISPATCH_REQUESTED, HUB_CARRIER_BOOKING_REQUESTED])?
         // Safe to run again: an answered request is recorded, a shipment
         // somebody holds is left alone, and a half-made assignment is not
         // made a second time.
         .with_retry(RetryPolicy::idempotent());
     let repo = Arc::new(PgDispatchQueueRepository::new(pool));
 
-    super::until_shutdown(shutdown, consumer.run(move |_topic, json| {
+    super::until_shutdown(shutdown, consumer.run(move |topic, json| {
         let (repo, dispatch, kafka) = (Arc::clone(&repo), Arc::clone(&dispatch_service), Arc::clone(&kafka));
-        async move { handle_hub_dispatch(json, &repo, &dispatch, &kafka).await }
+        async move {
+            if topic == HUB_CARRIER_BOOKING_REQUESTED {
+                return handle_carrier_asked(json, &repo).await;
+            }
+            handle_hub_dispatch(json, &repo, &dispatch, &kafka).await
+        }
     }))
     .await
+}
+
+/// A carrier was asked, by hub-ops or by this service, to take the last mile.
+pub async fn handle_carrier_asked(json: serde_json::Value, repo: &PgDispatchQueueRepository) -> anyhow::Result<()> {
+    let event: Event<HubCarrierBookingRequested> =
+        serde_json::from_value(json).map_err(|e| Permanent(e.into()))?;
+    repo.mark_carrier_asked(event.data.tenant_id, event.data.shipment_id, event.time).await
 }
 
 pub async fn handle_hub_dispatch(
@@ -97,6 +113,38 @@ pub async fn handle_hub_dispatch(
         tracing::info!(shipment_id = %d.shipment_id, "hub dispatch request already answered or cancelled");
         return Ok(());
     }
+    // The parcel is at the hub: an earlier leg that is over frees the row.
+    let reopened = match repo.arrive_at_hub(d.tenant_id, d.shipment_id, event.time).await? {
+        HubArrival::Unchanged => false,
+        HubArrival::Delivered => {
+            tracing::info!(shipment_id = %d.shipment_id, "hub dispatch: delivered already — no driver or carrier booked");
+            return Ok(());
+        }
+        HubArrival::Busy => {
+            // A dispatch that half happened still needs a person.
+            let pending = repo
+                .find_by_shipment(d.shipment_id)
+                .await?
+                .is_some_and(|r| r.status == "pending");
+            if pending && repo.holders(d.shipment_id).await?.live_assignment {
+                return Err(Permanent(anyhow::anyhow!(
+                    "shipment {} is pending but has a live assignment",
+                    d.shipment_id
+                ))
+                .into());
+            }
+            tracing::warn!(shipment_id = %d.shipment_id,
+                "hub dispatch: work on the shipment is not over — no driver or carrier booked");
+            return Ok(());
+        }
+        HubArrival::Arrived { reopened, released } => {
+            // Takes the earlier driver off the tracking page, as an ops release does.
+            for gone in released {
+                announce_job_dropped(kafka, d.tenant_id, gone.driver_id, gone.route_id, vec![d.shipment_id], "at_hub").await;
+            }
+            reopened
+        }
+    };
     let row = repo
         .find_by_shipment(d.shipment_id)
         .await?
@@ -105,7 +153,7 @@ pub async fn handle_hub_dispatch(
         let holders = repo.holders(d.shipment_id).await?;
         match row.status.as_str() {
             // No driver can be assigned, so Auto routing books a carrier.
-            _ if earlier_leg(row, event.time) => {}
+            _ if row.earlier_leg(event.time) => {}
             // The revert after a failed assignment failed too.
             "dispatched" if !holders.anyone && row.marketplace_booking_id.is_none() => {
                 return Err(Permanent(anyhow::anyhow!(
@@ -116,7 +164,7 @@ pub async fn handle_hub_dispatch(
             }
             // The assignment was saved and the rest of the dispatch failed.
             // Running it again would hand the job to a second driver.
-            "pending" if holders.live_assignment => {
+            "pending" if holders.live_assignment && !reopened => {
                 return Err(Permanent(anyhow::anyhow!(
                     "shipment {} is pending but has a live assignment",
                     d.shipment_id
@@ -145,7 +193,7 @@ pub async fn handle_hub_dispatch(
                 zone        = %d.destination_zone,
                 "Hub last-mile dispatched to own driver"
             );
-            record(repo, event.id, &d, "driver").await;
+            record(event.id, &d, "driver", repo.pool()).await;
             return Ok(());
         }
         // No driver can be had. Anything else is a fault worth another try.
@@ -154,9 +202,7 @@ pub async fn handle_hub_dispatch(
     };
 
     // Taken between the read above and the claim.
-    if repo.find_by_shipment(d.shipment_id).await?.is_some_and(|r| {
-        r.tenant_id == d.tenant_id && r.status != "pending" && !earlier_leg(&r, event.time)
-    }) {
+    if taken(repo, &d, event.time).await? {
         return Ok(());
     }
 
@@ -182,28 +228,47 @@ pub async fn handle_hub_dispatch(
         err         = %refusal,
         "Own-driver dispatch failed under Auto routing — escalating to carrier"
     );
+    // Takes turns with a store reservation of the same shipment.
+    let Some(mut tx) = repo.lock_for_carrier_booking(d.tenant_id, d.shipment_id).await? else {
+        tracing::info!(shipment_id = %d.shipment_id, "hub dispatch: a store has the shipment — no carrier booked");
+        return Ok(());
+    };
+    // Under the lock no driver can claim it any more, but one may have just now.
+    if taken(repo, &d, event.time).await? {
+        return Ok(());
+    }
     // The same id on every publish of this request's booking.
     let id = Uuid::from_u128(event.id.as_u128() ^ CARRIER_BOOKING_ID_SALT);
     let fallback = Event::with_id(id, "dispatch", HUB_CARRIER_BOOKING_REQUESTED, d.tenant_id, payload);
     kafka.publish_event(HUB_CARRIER_BOOKING_REQUESTED, &fallback).await?;
-    record(repo, event.id, &d, "carrier").await;
+    // Recorded before the lock is let go, so a reservation sees it.
+    record(event.id, &d, "carrier", &mut *tx).await;
+    if let Err(e) = tx.commit().await {
+        tracing::error!(shipment_id = %d.shipment_id, err = %e,
+            "hub dispatch answered but not recorded — do not replay this event");
+    }
     Ok(())
 }
 
-/// Dispatched before the hub asked: that driver brought the parcel in, and the
-/// last mile still needs somebody.
-fn earlier_leg(row: &DispatchQueueRow, asked_at: chrono::DateTime<chrono::Utc>) -> bool {
-    row.status == "dispatched"
-        && row.marketplace_booking_id.is_none()
-        && row.dispatched_at.is_some_and(|t| t < asked_at)
+/// Somebody holds the shipment for the last mile.
+async fn taken(
+    repo: &PgDispatchQueueRepository,
+    d: &HubDispatchRequested,
+    asked_at: chrono::DateTime<chrono::Utc>,
+) -> anyhow::Result<bool> {
+    Ok(repo.find_by_shipment(d.shipment_id).await?.is_some_and(|r| {
+        r.tenant_id == d.tenant_id && r.status != "pending" && !r.earlier_leg(asked_at)
+    }))
 }
 
 const CARRIER_BOOKING_ID_SALT: u128 = 0x6875_625f_6361_7272_6965_725f_626f_6f6b;
 
 /// Never fails the event: the driver or the carrier has been asked, and a
 /// retry would ask again.
-async fn record(repo: &PgDispatchQueueRepository, event_id: Uuid, d: &HubDispatchRequested, answer: &str) {
-    if let Err(e) = repo.record_hub_dispatch(event_id, d.tenant_id, d.shipment_id, answer).await {
+async fn record(event_id: Uuid, d: &HubDispatchRequested, answer: &str, executor: impl sqlx::PgExecutor<'_>) {
+    let written =
+        PgDispatchQueueRepository::record_hub_dispatch(event_id, d.tenant_id, d.shipment_id, answer, executor).await;
+    if let Err(e) = written {
         tracing::error!(shipment_id = %d.shipment_id, answer, err = %e,
             "hub dispatch answered but not recorded — do not replay this event");
     }

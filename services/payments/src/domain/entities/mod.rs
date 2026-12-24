@@ -7,6 +7,7 @@ pub mod withdrawal_request;
 pub mod driver_ledger;
 pub mod payment_intent;
 pub mod subscription;
+pub mod partner_ledger;
 
 pub use invoice::{
     Invoice, InvoiceLineItem, InvoiceAdjustment, InvoiceStatus,

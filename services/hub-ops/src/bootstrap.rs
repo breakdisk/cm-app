@@ -21,7 +21,7 @@ use logisticos_events::producer::KafkaProducer;
 use crate::{
     api::http::driver_scope,
     application::services::{
-        CreateHubCommand, HubRepository, HubService, InductParcelCommand,
+        CreateHubCommand, DispatchClaim, HubRepository, HubService, InductParcelCommand,
         InductionRepository, SortParcelCommand,
         ConsolidationService,
         consolidation_service::{
@@ -52,6 +52,7 @@ use crate::{
         },
     },
     config::Config,
+    store_parcels::{self, ReservationClient, StoreParcels},
 };
 
 // ---------------------------------------------------------------------------
@@ -165,6 +166,30 @@ impl HubRepository for PgHubRepository {
 
 #[async_trait::async_trait]
 impl InductionRepository for PgInductionRepository {
+    async fn claim_dispatch(
+        &self,
+        id: &crate::domain::entities::InductionId,
+        tenant_id: &logisticos_types::TenantId,
+    ) -> anyhow::Result<DispatchClaim> {
+        crate::infrastructure::db::claim_dispatch(&self.pool, id, tenant_id).await
+    }
+
+    async fn insert_new(
+        &self,
+        induction: &crate::domain::entities::ParcelInduction,
+    ) -> anyhow::Result<Option<crate::domain::entities::ParcelInduction>> {
+        crate::infrastructure::db::insert_induction(&self.pool, induction).await
+    }
+
+    async fn sort(
+        &self,
+        id: &crate::domain::entities::InductionId,
+        tenant_id: &logisticos_types::TenantId,
+        zone: &str,
+        bay: &str,
+    ) -> anyhow::Result<Option<crate::domain::entities::ParcelInduction>> {
+        crate::infrastructure::db::sort_induction(&self.pool, id, tenant_id, zone, bay).await
+    }
     async fn find_by_id(
         &self,
         id: &crate::domain::entities::InductionId,
@@ -998,6 +1023,7 @@ struct AppState {
     payments_url:      String,
     pod_url:           String,
     order_intake_url:  String,
+    store_parcels:     Arc<StoreParcels>,
     /// Raw pool kept for ad-hoc analytical queries (e.g. throughput buckets)
     /// that don't fit neatly behind a domain repository trait.
     pool:              sqlx::PgPool,
@@ -1435,6 +1461,7 @@ async fn induct(State(s): State<AppState>, claims: AuthClaims, Json(mut cmd): Js
     cmd.inducted_by = Some(claims.user_id);
     let tenant_id = logisticos_types::TenantId::from_uuid(claims.tenant_id);
     let induction = s.svc.induct_parcel(&tenant_id, cmd).await?;
+    s.store_parcels.publish_inbound_scan(claims.tenant_id, induction.id.inner()).await;
     Ok::<_, AppError>((StatusCode::CREATED, Json(induction)))
 }
 
@@ -1450,8 +1477,18 @@ async fn dispatch(State(s): State<AppState>, claims: AuthClaims, Path(id): Path<
     claims.require_permission(permissions::SHIPMENT_UPDATE)?;
     logisticos_auth::partner::require_unscoped(&claims, "hub operations")?;
     let tenant_id = logisticos_types::TenantId::from_uuid(claims.tenant_id);
-    let induction = s.svc.dispatch_parcel(&tenant_id, id).await?;
-    Ok::<_, AppError>((StatusCode::OK, Json(induction)))
+    // A parcel given to a store leaves on the store scan, not from here.
+    let Some(induction) = s.svc.dispatch_parcel(&tenant_id, id).await? else {
+        return Ok((
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({"error": {
+                "code": "parcel_with_store",
+                "message": "This parcel belongs to a store",
+            }})),
+        )
+            .into_response());
+    };
+    Ok::<_, AppError>((StatusCode::OK, Json(induction)).into_response())
 }
 
 async fn manifest(State(s): State<AppState>, claims: AuthClaims, Path(hub_id): Path<Uuid>) -> impl IntoResponse {
@@ -2191,6 +2228,8 @@ fn build_router(state: AppState, jwt: Arc<JwtService>) -> Router {
         .route("/v1/consolidation/plans/:id/scan",              post(scan_consolidation_piece_handler))
         .route("/v1/consolidation/plans/:id/placements",        axum::routing::put(update_placements_handler))
         .route("/v1/hubs/:hub_id/consolidation/plans",          get(list_hub_plans))
+        // Parcels handed to neighborhood stores
+        .merge(store_parcels::http::routes(state.store_parcels.clone()).with_state(()))
         .layer(axum::middleware::from_fn_with_state(jwt, logisticos_auth::middleware::require_auth));
 
     // WebSocket — JWT validated manually inside the handler from ?token= query param.
@@ -2253,6 +2292,12 @@ pub async fn run() -> anyhow::Result<()> {
     let pallet_repo: Arc<dyn crate::application::services::pallet_service::PalletRepository> =
         Arc::new(PgPalletRepository::new(pool.clone()));
     let pallet_ctr_repo = Arc::new(PgPalletContainerRepository::new(pool.clone()));
+    let store_parcels = Arc::new(StoreParcels::new(
+        pool.clone(),
+        ReservationClient::new(cfg.services.dispatch_url.clone(), logisticos_auth::internal::secret())?,
+        kafka.clone(),
+    ));
+    store_parcels::consumers::spawn(&cfg.kafka.brokers, &cfg.kafka.group_id, &store_parcels)?;
     let pallet_svc     = Arc::new(PalletService::new(pallet_repo.clone(), pallet_ctr_repo.clone(), kafka.clone()));
 
     // Cross-border hub transfer service — reuses the typed container repo + kafka.
@@ -2266,6 +2311,7 @@ pub async fn run() -> anyhow::Result<()> {
         Arc::new(PgHubTransferManifestRepository::new(pool.clone())),
         Arc::new(PgHubRoutingConfigRepository::new(pool.clone())),
         kafka.clone(),
+        store_parcels.clone(),
     ));
 
     let payments_url      = cfg.payments.url.clone();
@@ -2278,6 +2324,7 @@ pub async fn run() -> anyhow::Result<()> {
         hub_broadcaster,
         kafka,
         payments_url, pod_url, order_intake_url,
+        store_parcels,
         pool: pool.clone(),
     };
 
@@ -2909,3 +2956,7 @@ mod partner_scope_source_tests {
 #[cfg(test)]
 #[path = "bootstrap_tenant_tests.rs"]
 mod tenant_http_tests;
+
+#[cfg(test)]
+#[path = "bootstrap_store_tests.rs"]
+mod store_http_tests;

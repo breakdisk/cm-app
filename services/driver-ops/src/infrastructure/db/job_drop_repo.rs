@@ -143,19 +143,26 @@ impl JobDropRepository for PgJobDropRepository {
     async fn list_adjustments(&self, driver_id: Uuid, from: DateTime<Utc>, to: DateTime<Utc>) -> anyhow::Result<Vec<EarningAdjustment>> {
         let rows = sqlx::query(
             r#"SELECT 'waiting_fee' AS kind, t.id AS reference_id, t.tracking_number,
-                      t.waiting_fee_cents AS amount_cents, t.completed_at AS at
+                      t.waiting_fee_cents AS amount_cents, t.completed_at AS at, NULL::text AS currency
                FROM driver_ops.tasks t
                WHERE t.driver_id = $1
                  AND t.waiting_fee_cents > 0
                  AND t.completed_at >= $2 AND t.completed_at < $3
                UNION ALL
-               SELECT 'drop_fee', jd.id, jd.tracking_number, -jd.fee_cents, jd.dropped_at
+               SELECT 'hub_drop_fee', t.id, t.tracking_number, t.hub_drop_fee_cents, t.completed_at,
+                      t.hub_drop_fee_currency
+               FROM driver_ops.tasks t
+               WHERE t.driver_id = $1
+                 AND t.hub_drop_fee_cents > 0
+                 AND t.completed_at >= $2 AND t.completed_at < $3
+               UNION ALL
+               SELECT 'drop_fee', jd.id, jd.tracking_number, -jd.fee_cents, jd.dropped_at, NULL
                FROM driver_ops.job_drops jd
                WHERE jd.driver_id = $1
                  AND jd.fee_cents > 0
                  AND jd.dropped_at >= $2 AND jd.dropped_at < $3
                UNION ALL
-               SELECT ec.kind, ec.reference_id, ec.tracking_number, ec.amount_cents, ec.credited_at
+               SELECT ec.kind, ec.reference_id, ec.tracking_number, ec.amount_cents, ec.credited_at, NULL
                FROM driver_ops.earning_credits ec
                WHERE ec.driver_id = $1
                  AND ec.credited_at >= $2 AND ec.credited_at < $3
@@ -174,6 +181,7 @@ impl JobDropRepository for PgJobDropRepository {
             tracking_number: r.get("tracking_number"),
             amount_cents:    r.get("amount_cents"),
             at:              r.get("at"),
+            currency:        r.get("currency"),
         }).collect())
     }
 }

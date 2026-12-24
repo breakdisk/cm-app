@@ -64,6 +64,12 @@ pub struct TaskFailed {
     /// charged — nothing charges it yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waiting_fee_cents: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gps_lat: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gps_lng: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_timestamp: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -1,5 +1,6 @@
 pub mod provider;
 pub mod leave_policy;
+pub mod failure_position;
 
 /// Geofence radius around a delivery address — driver must be within this to mark arrival.
 pub const ARRIVAL_GEOFENCE_METERS: f64 = 200.0;

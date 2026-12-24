@@ -19,6 +19,9 @@ import {
 } from "lucide-react";
 import { authFetch } from "@/lib/auth/auth-fetch";
 import { CourierPayouts } from "@/components/finance/courier-payouts";
+import { StoreSettlements } from "@/components/stores/StoreSettlements";
+import { usePermissions } from "@/hooks/usePermissions";
+import { storeAccess } from "@/lib/stores/access";
 
 // Route through the api-gateway — same pattern as every other admin-portal
 // data page. `NEXT_PUBLIC_API_URL` is the only backend URL baked into the
@@ -86,6 +89,7 @@ const FILTER_TABS: Array<{ key: StatusKey; label: string }> = [
 ];
 
 export default function FinancePage() {
+  const { hasPermission } = usePermissions();
   const [invoices,  setInvoices]  = useState<InvoiceSummary[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -324,6 +328,12 @@ export default function FinancePage() {
       <motion.div variants={variants.fadeInUp}>
         <CourierPayouts />
       </motion.div>
+
+      {storeAccess(hasPermission).settlements && (
+        <motion.div variants={variants.fadeInUp}>
+          <StoreSettlements />
+        </motion.div>
+      )}
     </motion.div>
   );
 }

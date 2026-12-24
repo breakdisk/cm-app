@@ -5,6 +5,7 @@ pub mod booking_task_consumer;
 pub mod cache;
 pub mod db;
 pub mod dispatch_client;
+pub mod driver_ops_client;
 pub mod external;
 pub mod hub_carrier_consumer;
 pub mod messaging;

@@ -46,7 +46,7 @@ class DeliveryCashRepositoryTest {
     private val repo = DeliveryRepository(
         context, mockk<TaskDao>(relaxed = true), podDao, mockk<ShiftDao>(relaxed = true),
         queue, session, driverOpsApi, podApi,
-        mockk<OkHttpClient>(),
+        mockk<OkHttpClient>(), mockk(relaxed = true),
     )
 
     @BeforeEach fun setUp() {

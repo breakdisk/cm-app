@@ -105,43 +105,6 @@ impl ExceptionRepository for NoExceptions {
         -> anyhow::Result<Option<ReportedException>> { Ok(None) }
 }
 
-#[cfg(test)]
-mod payout_disposition_tests {
-    use super::{payout_disposition, PayoutDisposition};
-
-    #[test]
-    fn a_courier_owed_money_and_holding_none_is_paid() {
-        assert_eq!(payout_disposition(3_500, 0), PayoutDisposition::Pay(3_500));
-    }
-
-    /// The rule the whole payout rail is built around: never hand money to
-    /// someone who is still holding the platform's.
-    #[test]
-    fn holding_cash_blocks_a_payout_however_much_is_owed() {
-        assert_eq!(
-            payout_disposition(50_000, 100),
-            PayoutDisposition::HoldingCash(100),
-        );
-    }
-
-    #[test]
-    fn nothing_owed_is_not_a_payout() {
-        assert_eq!(payout_disposition(0, 0), PayoutDisposition::NothingOwed);
-        assert_eq!(payout_disposition(-2_500, 0), PayoutDisposition::NothingOwed);
-    }
-
-    /// A courier in debt *and* holding cash is reported as holding cash: it is
-    /// the actionable half. "Remit, then we will settle" is a thing ops can say;
-    /// "your balance is negative" is not.
-    #[test]
-    fn holding_cash_is_reported_ahead_of_a_negative_balance() {
-        assert_eq!(
-            payout_disposition(-1_000, 4_000),
-            PayoutDisposition::HoldingCash(4_000),
-        );
-    }
-}
-
 #[derive(Debug, Default, Clone)]
 /// The outcome of one payout run, in enough detail to reconcile.
 pub struct PayoutRun {
@@ -4815,6 +4778,43 @@ mod courier_admin {
         assert!(
             couriers.0.lock().unwrap().iter().find(|c| c.id == theirs).unwrap().is_active,
             "the other tenant's courier must be untouched",
+        );
+    }
+}
+
+#[cfg(test)]
+mod payout_disposition_tests {
+    use super::{payout_disposition, PayoutDisposition};
+
+    #[test]
+    fn a_courier_owed_money_and_holding_none_is_paid() {
+        assert_eq!(payout_disposition(3_500, 0), PayoutDisposition::Pay(3_500));
+    }
+
+    /// The rule the whole payout rail is built around: never hand money to
+    /// someone who is still holding the platform's.
+    #[test]
+    fn holding_cash_blocks_a_payout_however_much_is_owed() {
+        assert_eq!(
+            payout_disposition(50_000, 100),
+            PayoutDisposition::HoldingCash(100),
+        );
+    }
+
+    #[test]
+    fn nothing_owed_is_not_a_payout() {
+        assert_eq!(payout_disposition(0, 0), PayoutDisposition::NothingOwed);
+        assert_eq!(payout_disposition(-2_500, 0), PayoutDisposition::NothingOwed);
+    }
+
+    /// A courier in debt *and* holding cash is reported as holding cash: it is
+    /// the actionable half. "Remit, then we will settle" is a thing ops can say;
+    /// "your balance is negative" is not.
+    #[test]
+    fn holding_cash_is_reported_ahead_of_a_negative_balance() {
+        assert_eq!(
+            payout_disposition(-1_000, 4_000),
+            PayoutDisposition::HoldingCash(4_000),
         );
     }
 }

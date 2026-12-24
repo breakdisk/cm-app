@@ -72,6 +72,8 @@ export interface UserIdentity {
   roles:       string[];
   permissions: string[];
   tenant_id:  string | null;
+  /** The tenant's billing currency, when the token carries one. */
+  currency?:  string | null;
 }
 
 export interface PermissionsHook {

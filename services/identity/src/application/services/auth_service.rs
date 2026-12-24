@@ -10,8 +10,8 @@ use crate::{
         ExchangeFirebaseCommand, ExchangeFirebaseResult, ExchangedUser,
     },
     domain::{
-        entities::{AuthIdentity, AuthProvider, Tenant},
-        repositories::{TenantRepository, UserRepository, AuthIdentityRepository, PricingFeatureRepository, PartnerMembershipRepository},
+        entities::{is_store_user, AuthIdentity, AuthProvider, Tenant, User},
+        repositories::{TenantRepository, UserRepository, AuthIdentityRepository, PricingFeatureRepository, PartnerBinding, PartnerMembershipRepository},
     },
     infrastructure::db::user_repo::{PgPasswordResetTokenRepository, PgEmailVerificationTokenRepository},
     infrastructure::db::push_token_repo::PgPushTokenRepository,
@@ -147,12 +147,18 @@ impl AuthService {
     ///
     /// A lookup failure fails the login rather than minting a token with no
     /// partner binding, for the same reason.
-    async fn partner_id_for(&self, tenant_id: uuid::Uuid, user_id: uuid::Uuid) -> AppResult<Option<uuid::Uuid>> {
+    ///
+    /// A store user gets a token only with an active membership, whatever the
+    /// reason there is none.
+    async fn partner_id_for(&self, tenant_id: uuid::Uuid, user: &User) -> AppResult<Option<uuid::Uuid>> {
         let binding = self
             .partner_membership_repo
-            .binding(tenant_id, user_id)
+            .binding(tenant_id, user.id.inner())
             .await
             .map_err(AppError::Internal)?;
+        if is_store_user(&user.roles) && !matches!(binding, PartnerBinding::Active(_)) {
+            return Err(AppError::Forbidden { resource: "store_not_linked".into() });
+        }
         pid_from_binding(binding)
     }
 
@@ -229,7 +235,7 @@ impl AuthService {
 
         let tier_str = format!("{:?}", tenant.subscription_tier).to_lowercase();
         let enabled_features = self.features_for_tier(&tier_str).await;
-        let pid = self.partner_id_for(tenant.id.inner(), user.id.inner()).await?;
+        let pid = self.partner_id_for(tenant.id.inner(), &user).await?;
         let claims = Claims::new(
             user.id.inner(), tenant.id.inner(),
             tenant.slug.clone(),
@@ -307,7 +313,7 @@ impl AuthService {
         } else {
             self.features_for_tier(&tier_str).await
         };
-        let pid = self.partner_id_for(tenant.id.inner(), user.id.inner()).await?;
+        let pid = self.partner_id_for(tenant.id.inner(), &user).await?;
         let claims = Claims::new(user.id.inner(), tenant.id.inner(), tenant.slug.clone(),
             tier_str,
             user.email.clone(), user.roles.clone(), permissions, self.jwt.access_expiry_seconds())
@@ -803,7 +809,7 @@ impl AuthService {
 
         let tier_str = format!("{:?}", tenant.subscription_tier).to_lowercase();
         let enabled_features = self.features_for_tier(&tier_str).await;
-        let pid = self.partner_id_for(tenant.id.inner(), user.id.inner()).await?;
+        let pid = self.partner_id_for(tenant.id.inner(), &user).await?;
         let claims = Claims::new(
             user.id.inner(), tenant.id.inner(),
             tenant.slug.clone(),
@@ -858,10 +864,20 @@ impl AuthService {
             .await
             .map_err(AppError::Internal)?
         {
-            return self.mint_for_existing_user(identity.user_id).await;
+            return self.mint_for_existing_user(identity.user_id, &cmd.role).await;
         }
 
-        // 2. No identity yet → lazy onboarding by role.
+        // 2. A store login that has signed in owns its address: nothing else is
+        //    linked or provisioned on it. A pending invite changes nothing here.
+        if cmd.role != "partner" {
+            if let Some(store) = self.user_repo.find_store_user_by_email(&cmd.email).await.map_err(AppError::Internal)? {
+                if self.has_signed_in(&store).await? {
+                    return Err(AppError::Forbidden { resource: "role_mismatch".into() });
+                }
+            }
+        }
+
+        // 3. No identity yet → lazy onboarding by role.
         match cmd.role.as_str() {
             "merchant" => self.provision_draft_merchant(&cmd).await,
             "customer" => self.provision_partner_customer(&cmd).await,
@@ -874,16 +890,33 @@ impl AuthService {
         }
     }
 
+    async fn has_signed_in(&self, user: &User) -> AppResult<bool> {
+        let identities = self.auth_identity_repo.list_for_user(&user.id).await.map_err(AppError::Internal)?;
+        Ok(!identities.is_empty())
+    }
+
     async fn link_invited_user(
         &self,
         cmd: &ExchangeFirebaseCommand,
     ) -> AppResult<ExchangeFirebaseResult> {
-        let user = self
-            .user_repo
-            .find_by_email_global(&cmd.email)
-            .await
-            .map_err(AppError::Internal)?
-            .ok_or_else(|| AppError::Forbidden { resource: "user_not_invited".into() })?;
+        // A store login that has signed in keeps its address whatever is added
+        // later. A pending one is used only through the partner option, and
+        // only when no other account is on the address.
+        let store = self.user_repo.find_store_user_by_email(&cmd.email).await.map_err(AppError::Internal)?;
+        let claimed = match &store {
+            Some(s) => self.has_signed_in(s).await?,
+            None => false,
+        };
+        let user = match store {
+            Some(s) if claimed => Some(s),
+            pending => self
+                .user_repo
+                .find_non_store_user_by_email(&cmd.email)
+                .await
+                .map_err(AppError::Internal)?
+                .or_else(|| pending.filter(|_| cmd.role == "partner")),
+        }
+        .ok_or_else(|| AppError::Forbidden { resource: "user_not_invited".into() })?;
 
         if !user.is_active {
             return Err(AppError::Unauthorized("Account inactive".into()));
@@ -892,6 +925,7 @@ impl AuthService {
         // Ensure the user actually holds the role the portal is requesting.
         let requested_role = &cmd.role;
         let allowed = match requested_role.as_str() {
+            other if is_store_user(&user.roles) => other == "partner",
             "admin" => user.roles.iter().any(|r| r == "admin" || r == "tenant_admin"),
             other   => user.roles.iter().any(|r| r == other),
         };
@@ -906,13 +940,23 @@ impl AuthService {
             .map_err(AppError::Internal)?
             .ok_or_else(|| AppError::Internal(anyhow::anyhow!("invited user points to missing tenant")))?;
 
+        if !tenant.is_active {
+            return Err(AppError::BusinessRule("Tenant account is suspended".into()));
+        }
+
         let identity = AuthIdentity::new(
             user.id.clone(),
             AuthProvider::Firebase,
             cmd.firebase_uid.clone(),
             cmd.email.clone(),
         );
-        self.auth_identity_repo.insert(&identity).await.map_err(AppError::Internal)?;
+        if is_store_user(&user.roles) && !claimed {
+            if !self.auth_identity_repo.insert_claiming_address(&identity, &cmd.email).await.map_err(AppError::Internal)? {
+                return Err(AppError::BusinessRule("Please try signing in again.".into()));
+            }
+        } else {
+            self.auth_identity_repo.insert(&identity).await.map_err(AppError::Internal)?;
+        }
 
         tracing::info!(
             user_id = %user.id,
@@ -940,6 +984,7 @@ impl AuthService {
     async fn mint_for_existing_user(
         &self,
         user_id: logisticos_types::UserId,
+        requested_role: &str,
     ) -> AppResult<ExchangeFirebaseResult> {
         let user = self
             .user_repo
@@ -950,6 +995,10 @@ impl AuthService {
 
         if !user.is_active {
             return Err(AppError::Unauthorized("Account inactive".into()));
+        }
+
+        if is_store_user(&user.roles) && requested_role != "partner" {
+            return Err(AppError::Forbidden { resource: "role_mismatch".into() });
         }
 
         let tenant = self
@@ -1062,6 +1111,10 @@ impl AuthService {
             .await
             .map_err(AppError::Internal)?
         {
+            // This company's own pending store invite: never made a customer.
+            Some(u) if is_store_user(&u.roles) => {
+                return Err(AppError::Forbidden { resource: "role_mismatch".into() });
+            }
             Some(u) => u,
             None => {
                 let (first_name, last_name) = split_display_name(cmd.display_name.as_deref(), &cmd.email);
@@ -1117,7 +1170,7 @@ impl AuthService {
         } else {
             self.features_for_tier(&tier_str).await
         };
-        let pid = self.partner_id_for(tenant.id.inner(), user.id.inner()).await?;
+        let pid = self.partner_id_for(tenant.id.inner(), user).await?;
         let claims = Claims::new(
             user.id.inner(),
             tenant.id.inner(),
@@ -1162,8 +1215,7 @@ impl AuthService {
 }
 
 /// Turn a membership state into the `pid` a token carries, or refuse.
-fn pid_from_binding(binding: crate::domain::repositories::PartnerBinding) -> AppResult<Option<uuid::Uuid>> {
-    use crate::domain::repositories::PartnerBinding;
+fn pid_from_binding(binding: PartnerBinding) -> AppResult<Option<uuid::Uuid>> {
     match binding {
         PartnerBinding::Active(carrier_id) => Ok(Some(carrier_id)),
         PartnerBinding::Unbound => Ok(None),

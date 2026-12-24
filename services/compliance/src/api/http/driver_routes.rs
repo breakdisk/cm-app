@@ -36,49 +36,6 @@ pub fn entity_kind_for(roles: &[String]) -> &'static str {
     }
 }
 
-#[cfg(test)]
-mod entity_kind_tests {
-    use super::entity_kind_for;
-
-    fn roles(list: &[&str]) -> Vec<String> {
-        list.iter().map(|s| (*s).to_string()).collect()
-    }
-
-    #[test]
-    fn a_driver_is_a_driver() {
-        assert_eq!(entity_kind_for(&roles(&["driver"])), "driver");
-    }
-
-    /// OmniDeliv calls them couriers and field-ops calls the table `couriers`,
-    /// but compliance has one entity type for people who carry things.
-    #[test]
-    fn a_courier_is_also_a_driver_to_compliance() {
-        assert_eq!(entity_kind_for(&roles(&["courier"])), "driver");
-    }
-
-    #[test]
-    fn a_customer_doing_kyc_is_a_customer() {
-        assert_eq!(entity_kind_for(&roles(&["customer"])), "customer");
-        assert_eq!(entity_kind_for(&[]), "customer");
-    }
-
-    /// One person can hold both roles. Being a driver is the stronger claim:
-    /// their documents are what gate them from working.
-    #[test]
-    fn holding_both_roles_resolves_to_driver() {
-        assert_eq!(entity_kind_for(&roles(&["customer", "driver"])), "driver");
-    }
-
-    /// The bug, stated so it cannot come back: whatever this returns, the
-    /// lookup and the create must be given the *same* answer.
-    #[test]
-    fn the_answer_is_stable_for_the_same_roles() {
-        let r = roles(&["driver"]);
-        assert_eq!(entity_kind_for(&r), entity_kind_for(&r));
-    }
-}
-
-
 async fn resolve_profile(
     state: &AppState,
     tenant_id: Uuid,
@@ -119,45 +76,6 @@ fn with_type_codes(documents: Vec<DriverDocument>, types: &[DocumentType]) -> Ve
             document,
         })
         .collect()
-}
-
-#[cfg(test)]
-mod listed_document_tests {
-    use super::with_type_codes;
-    use crate::domain::entities::{DocumentStatus, DocumentType, DriverDocument};
-    use uuid::Uuid;
-
-    fn document(type_id: Uuid) -> DriverDocument {
-        DriverDocument {
-            id: Uuid::new_v4(), compliance_profile_id: Uuid::new_v4(), document_type_id: type_id,
-            document_number: "P1234567A".into(), issue_date: None, expiry_date: None,
-            file_url: "s3://b/k".into(), status: DocumentStatus::Submitted, rejection_reason: None,
-            reviewed_by: None, reviewed_at: None, submitted_at: chrono::Utc::now(),
-            updated_at: chrono::Utc::now(),
-        }
-    }
-
-    #[test]
-    fn each_document_names_its_type_and_keeps_its_fields() {
-        let passport = DocumentType {
-            id: Uuid::new_v4(), code: "passport".into(), jurisdiction: "PH".into(),
-            applicable_to: vec!["customer".into()], name: "Passport".into(), description: None,
-            is_required: true, has_expiry: false, warn_days_before: 0, grace_period_days: 0,
-            vehicle_classes: None,
-        };
-        let known = document(passport.id);
-        let unknown = document(Uuid::new_v4());
-        let before = serde_json::to_value(&known).expect("serialize");
-
-        let listed = serde_json::to_value(with_type_codes(vec![known, unknown], &[passport]))
-            .expect("serialize");
-
-        assert_eq!(listed[0]["document_type_code"], "passport");
-        assert_eq!(listed[1]["document_type_code"], serde_json::Value::Null);
-        for (key, value) in before.as_object().expect("object") {
-            assert_eq!(&listed[0][key], value, "{key}");
-        }
-    }
 }
 
 // ── Handlers ───────────────────────────────────────────────────────────────
@@ -455,4 +373,85 @@ pub async fn get_document_url(
     }
     let url = state.storage.presign_url(&doc.file_url).await?;
     Ok(Json(serde_json::json!({ "data": { "url": url, "expires_in": 900 } })))
+}
+
+#[cfg(test)]
+mod entity_kind_tests {
+    use super::entity_kind_for;
+
+    fn roles(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn a_driver_is_a_driver() {
+        assert_eq!(entity_kind_for(&roles(&["driver"])), "driver");
+    }
+
+    /// OmniDeliv calls them couriers and field-ops calls the table `couriers`,
+    /// but compliance has one entity type for people who carry things.
+    #[test]
+    fn a_courier_is_also_a_driver_to_compliance() {
+        assert_eq!(entity_kind_for(&roles(&["courier"])), "driver");
+    }
+
+    #[test]
+    fn a_customer_doing_kyc_is_a_customer() {
+        assert_eq!(entity_kind_for(&roles(&["customer"])), "customer");
+        assert_eq!(entity_kind_for(&[]), "customer");
+    }
+
+    /// One person can hold both roles. Being a driver is the stronger claim:
+    /// their documents are what gate them from working.
+    #[test]
+    fn holding_both_roles_resolves_to_driver() {
+        assert_eq!(entity_kind_for(&roles(&["customer", "driver"])), "driver");
+    }
+
+    /// The bug, stated so it cannot come back: whatever this returns, the
+    /// lookup and the create must be given the *same* answer.
+    #[test]
+    fn the_answer_is_stable_for_the_same_roles() {
+        let r = roles(&["driver"]);
+        assert_eq!(entity_kind_for(&r), entity_kind_for(&r));
+    }
+}
+
+#[cfg(test)]
+mod listed_document_tests {
+    use super::with_type_codes;
+    use crate::domain::entities::{DocumentStatus, DocumentType, DriverDocument};
+    use uuid::Uuid;
+
+    fn document(type_id: Uuid) -> DriverDocument {
+        DriverDocument {
+            id: Uuid::new_v4(), compliance_profile_id: Uuid::new_v4(), document_type_id: type_id,
+            document_number: "P1234567A".into(), issue_date: None, expiry_date: None,
+            file_url: "s3://b/k".into(), status: DocumentStatus::Submitted, rejection_reason: None,
+            reviewed_by: None, reviewed_at: None, submitted_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+        }
+    }
+
+    #[test]
+    fn each_document_names_its_type_and_keeps_its_fields() {
+        let passport = DocumentType {
+            id: Uuid::new_v4(), code: "passport".into(), jurisdiction: "PH".into(),
+            applicable_to: vec!["customer".into()], name: "Passport".into(), description: None,
+            is_required: true, has_expiry: false, warn_days_before: 0, grace_period_days: 0,
+            vehicle_classes: None,
+        };
+        let known = document(passport.id);
+        let unknown = document(Uuid::new_v4());
+        let before = serde_json::to_value(&known).expect("serialize");
+
+        let listed = serde_json::to_value(with_type_codes(vec![known, unknown], &[passport]))
+            .expect("serialize");
+
+        assert_eq!(listed[0]["document_type_code"], "passport");
+        assert_eq!(listed[1]["document_type_code"], serde_json::Value::Null);
+        for (key, value) in before.as_object().expect("object") {
+            assert_eq!(&listed[0][key], value, "{key}");
+        }
+    }
 }

@@ -301,27 +301,6 @@ pub struct Pagination {
     pub per_page: u64,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn container_status_has_deconsolidated_terminal_variant() {
-        let s = ContainerStatus::Deconsolidated;
-        let json = serde_json::to_string(&s).unwrap();
-        assert_eq!(json, "\"Deconsolidated\"");
-        let back: ContainerStatus = serde_json::from_str(&json).unwrap();
-        assert_eq!(back, ContainerStatus::Deconsolidated);
-    }
-
-    #[test]
-    fn container_status_delivered_retained_for_backward_compat() {
-        // Deprecated but must still deserialize for existing rows.
-        let back: ContainerStatus = serde_json::from_str("\"Delivered\"").unwrap();
-        assert_eq!(back, ContainerStatus::Delivered);
-    }
-}
-
 impl Default for Pagination {
     fn default() -> Self {
         Self { page: 1, per_page: 20 }
@@ -350,5 +329,26 @@ impl<T> PaginatedResponse<T> {
     pub fn new(data: Vec<T>, total: u64, pagination: &Pagination) -> Self {
         let total_pages = total.div_ceil(pagination.per_page);
         Self { data, total, page: pagination.page, per_page: pagination.per_page, total_pages }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn container_status_has_deconsolidated_terminal_variant() {
+        let s = ContainerStatus::Deconsolidated;
+        let json = serde_json::to_string(&s).unwrap();
+        assert_eq!(json, "\"Deconsolidated\"");
+        let back: ContainerStatus = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, ContainerStatus::Deconsolidated);
+    }
+
+    #[test]
+    fn container_status_delivered_retained_for_backward_compat() {
+        // Deprecated but must still deserialize for existing rows.
+        let back: ContainerStatus = serde_json::from_str("\"Delivered\"").unwrap();
+        assert_eq!(back, ContainerStatus::Delivered);
     }
 }

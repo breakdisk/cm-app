@@ -84,6 +84,33 @@ impl LocationRepository for PgLocationRepository {
         Ok(row.map(DriverLocation::from))
     }
 
+    async fn nearest(
+        &self,
+        tenant_id: uuid::Uuid,
+        driver_id: &DriverId,
+        at: chrono::DateTime<chrono::Utc>,
+        window: chrono::Duration,
+    ) -> anyhow::Result<Option<DriverLocation>> {
+        // The range is served by the (driver_id, recorded_at) index.
+        let row = sqlx::query_as::<_, LocationRow>(
+            r#"SELECT driver_id, tenant_id, lat, lng, accuracy_m, speed_kmh, heading,
+                      battery_pct, recorded_at, received_at
+               FROM driver_ops.driver_locations
+               WHERE driver_id = $1 AND tenant_id = $2
+                 AND recorded_at BETWEEN $3 AND $4
+               ORDER BY ABS(EXTRACT(EPOCH FROM (recorded_at - $5)))
+               LIMIT 1"#
+        )
+        .bind(driver_id.inner())
+        .bind(tenant_id)
+        .bind(at - window)
+        .bind(at + window)
+        .bind(at)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(DriverLocation::from))
+    }
+
     async fn history(
         &self,
         driver_id: &DriverId,

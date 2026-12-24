@@ -6,10 +6,12 @@ pub mod dispatch_ops;
 pub mod driver_scope;
 pub mod offers;
 pub mod marketplace_internal;
+pub mod partner_delivery;
+pub mod shipment_stop;
 
 use axum::{Router, routing::{get, post, put}};
 use std::sync::Arc;
-use crate::application::services::{DriverAssignmentService, OfferService};
+use crate::application::services::{DriverAssignmentService, OfferService, PartnerDelivery};
 use crate::infrastructure::db::{DispatchQueueRepository, DriverProfilesRepository};
 
 pub struct AppState {
@@ -20,6 +22,8 @@ pub struct AppState {
     pub drivers_repo:     Arc<dyn DriverProfilesRepository>,
     /// Whole-home moves: requirements and lead reservations.
     pub home:             Option<Arc<crate::infrastructure::db::HomeRepo>>,
+    /// Neighborhood store delivery jobs.
+    pub partner:          Option<Arc<PartnerDelivery>>,
 }
 
 pub fn router(state: Arc<AppState>) -> Router {
@@ -40,10 +44,25 @@ fn internal_router() -> Router<Arc<AppState>> {
         .route("/v1/internal/home-reservations/:shipment_id", get(dispatch_ops::internal_home_reservation))
         .route("/v1/internal/home-moves/:shipment_id/slots",  post(dispatch_ops::internal_side_slots))
         )
-        .merge(marketplace_router(logisticos_auth::internal::InternalGuard::new(
-            logisticos_auth::internal::secret(),
-            false,
-        )))
+        .merge(marketplace_router(enforced_guard()))
+        .merge(partner_internal_router(enforced_guard()))
+}
+
+/// The shared secret, enforced whatever INTERNAL_AUTH_MODE says.
+fn enforced_guard() -> logisticos_auth::internal::InternalGuard {
+    logisticos_auth::internal::InternalGuard::new(logisticos_auth::internal::secret(), false)
+}
+
+/// The hub's reservation and order-intake's stop trust the tenant in the body:
+/// always enforced.
+pub fn partner_internal_router(guard: logisticos_auth::internal::InternalGuard) -> Router<Arc<AppState>> {
+    logisticos_auth::internal::protect_with(
+        Router::new()
+            .route("/v1/internal/partner-jobs/reserve", post(partner_delivery::reserve))
+            .route("/v1/internal/partner-jobs/:job_id/release", post(partner_delivery::release))
+            .route("/v1/internal/shipments/:shipment_id/stop", post(shipment_stop::stop)),
+        guard,
+    )
 }
 
 /// Marketplace hold/assign routes trust the tenant and booking ids in the body,
@@ -94,5 +113,9 @@ fn protected_router(state: Arc<AppState>) -> Router<Arc<AppState>> {
         .route("/queue/:shipment_id/cancel-dispatch", post(dispatch_ops::cancel_queue_dispatch))
         // Admin: cancel a driver's stale active assignment (re-enters them into auto-dispatch pool)
         .route("/drivers/:id/cancel-assignment",      post(dispatch_ops::cancel_driver_assignment))
+        // Neighborhood stores: always the token's own store
+        .route("/partner-delivery/jobs",              get(partner_delivery::list_jobs))
+        .route("/partner-delivery/batches",           post(partner_delivery::create_batch))
+        .route("/partner-delivery/jobs/:id/unassign", post(partner_delivery::unassign))
         .layer(auth_layer)
 }

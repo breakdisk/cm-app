@@ -77,6 +77,17 @@ pub const HUB_LOAD_CHANGED:           &str = "logisticos.hub.load.changed";
 /// A shipment missed an SLA. Payload: `payloads::ShipmentSlaBreached`.
 pub const SHIPMENT_SLA_BREACHED:      &str = "logisticos.order.shipment.sla_breached";
 
+// Neighborhood stores
+/// A store's profile, status or rate changed. Keyed by carrier id.
+/// Payload: `payloads::PartnerStoreUpdated`.
+pub const PARTNER_STORE_UPDATED:      &str = "logisticos.partner.store.updated";
+/// A store delivery job changed state. Keyed by shipment id.
+/// Payload: `payloads::PartnerJobChanged`.
+pub const PARTNER_JOB_CHANGED:        &str = "logisticos.partner.job.changed";
+/// A store parcel changed hands. Keyed by shipment id.
+/// Payload: `payloads::StoreParcelChanged`.
+pub const STORE_PARCEL_CHANGED:       &str = "logisticos.hub.store_parcel.changed";
+
 // Dispatch
 pub const ROUTE_CREATED:             &str = "logisticos.dispatch.route.created";
 pub const DRIVER_ASSIGNED:           &str = "logisticos.dispatch.driver.assigned";

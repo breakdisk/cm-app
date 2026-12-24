@@ -28,7 +28,7 @@ use logisticos_auth::{claims::Claims, jwt::JwtService};
 use logisticos_hub_ops::{
     api::http::{AppState, router},
     application::services::{
-        HubRepository, HubService, InductionRepository,
+        DispatchClaim, HubRepository, HubService, InductionRepository,
     },
     domain::entities::{Hub, HubId, InductionId, InductionStatus, ParcelInduction},
 };
@@ -87,6 +87,25 @@ impl MockInductionRepository {
 
 #[async_trait::async_trait]
 impl InductionRepository for MockInductionRepository {
+    async fn insert_new(&self, induction: &ParcelInduction) -> anyhow::Result<Option<ParcelInduction>> {
+        self.save(induction).await?;
+        Ok(None)
+    }
+
+    async fn sort(&self, id: &InductionId, tenant_id: &TenantId, zone: &str, bay: &str) -> anyhow::Result<Option<ParcelInduction>> {
+        let Some(mut p) = self.find_by_id(id, tenant_id).await? else { return Ok(None) };
+        p.sort_to(zone.to_owned(), bay.to_owned());
+        self.save(&p).await?;
+        Ok(Some(p))
+    }
+
+    async fn claim_dispatch(&self, id: &InductionId, tenant_id: &TenantId) -> anyhow::Result<DispatchClaim> {
+        let Some(mut p) = self.find_by_id(id, tenant_id).await? else { return Ok(DispatchClaim::NotFound) };
+        p.dispatch();
+        self.save(&p).await?;
+        Ok(DispatchClaim::Dispatched(p))
+    }
+
     async fn find_by_id(&self, id: &InductionId, tenant_id: &TenantId) -> anyhow::Result<Option<ParcelInduction>> {
         let store = self.store.lock().unwrap();
         Ok(store

@@ -255,6 +255,8 @@ impl HomeRepo {
                       WHERE r.driver_id = p.driver_id AND r.move_date = $7 AND r.released_at IS NULL)
                     < p.max_daily_jobs
                 AND NOT (p.driver_id = ANY($8))
+                AND NOT EXISTS (SELECT 1 FROM dispatch.store_projection sp
+                                 WHERE sp.carrier_id = d.carrier_id AND sp.tenant_id = d.tenant_id)
                 AND (NOT $9 OR NOT EXISTS (SELECT 1 FROM dispatch.driver_assignments a
                                             WHERE a.driver_id = p.driver_id AND a.status IN ('pending', 'accepted')))",
         )
@@ -415,7 +417,8 @@ impl HomeRepo {
         // the activation sweep turns into the assignment. A side slot never
         // touches the queue — the primary owns it.
         if slot == SLOT_PRIMARY {
-            sqlx::query("UPDATE dispatch.dispatch_queue SET status = 'pending' WHERE shipment_id = $1")
+            sqlx::query("UPDATE dispatch.dispatch_queue SET status = 'pending'
+                  WHERE shipment_id = $1 AND status <> 'partner_fulfilment'")
                 .bind(shipment_id)
                 .execute(&mut *tx)
                 .await?;

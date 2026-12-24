@@ -71,6 +71,20 @@ pub struct CarrierQuote {
     pub ineligibility_reason: Option<String>,
 }
 
+/// The database refuses an address a store holds, which the lookup before the
+/// write can miss when both are created at once.
+fn save_error(e: anyhow::Error) -> AppError {
+    let constraint = e
+        .downcast_ref::<sqlx::Error>()
+        .and_then(sqlx::Error::as_database_error)
+        .and_then(|d| d.constraint());
+    if constraint == Some("carrier_contact_email_store") {
+        AppError::Conflict("contact email is already used by another carrier".into())
+    } else {
+        AppError::internal(e)
+    }
+}
+
 pub struct CarrierService {
     repo:            Arc<dyn CarrierRepository>,
     sla_repo:        Arc<dyn SlaRecordRepository>,
@@ -100,7 +114,7 @@ impl CarrierService {
             penalty_per_breach: 0,
         };
         let carrier = Carrier::new(tenant_id.clone(), cmd.name.clone(), cmd.code.clone(), cmd.contact_email.clone(), sla);
-        self.repo.save(&carrier).await.map_err(AppError::internal)?;
+        self.repo.save(&carrier).await.map_err(save_error)?;
 
         if let Err(e) = self.publisher.carrier_onboarded(
             carrier.id.inner(),
@@ -180,7 +194,7 @@ impl CarrierService {
         if let Some(v) = cmd.rate_cards        { carrier.rate_cards = v; }
         if let Some(v) = cmd.compliance_status { carrier.compliance_status = v; }
         carrier.updated_at = chrono::Utc::now();
-        self.repo.save(&carrier).await.map_err(AppError::internal)?;
+        self.repo.save(&carrier).await.map_err(save_error)?;
         Ok(carrier)
     }
 

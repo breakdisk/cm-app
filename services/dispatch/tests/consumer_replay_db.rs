@@ -364,8 +364,8 @@ async fn hub_dispatch_books_nothing_for_a_shipment_that_is_taken() {
 #[tokio::test]
 async fn a_parcel_its_first_driver_brought_to_the_hub_gets_a_carrier_once() {
     let s = db!();
+    // No driver for the last mile: one who could take it gets it instead.
     let e = env(&s.pool);
-    e.driver().await;
     let shipment = Uuid::new_v4();
     e.pending_row(shipment).await;
     e.assignment(shipment, "completed").await;

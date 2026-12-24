@@ -1,6 +1,8 @@
 pub mod credits;
 pub mod drivers;
+pub mod hub_drop;
 pub mod idle;
+pub mod partner_link;
 pub mod provider;
 pub mod tasks;
 pub mod location;
@@ -28,6 +30,10 @@ pub struct AppState {
     pub credits: Arc<dyn crate::infrastructure::db::CreditStore>,
     /// Drivers who crossed an idle threshold - read by business-logic poller.
     pub idle: Arc<dyn crate::infrastructure::db::IdleDriverStore>,
+    /// The pickup fee for a hub drop.
+    pub hub_drops: crate::infrastructure::db::PgHubDropStore,
+    /// Which partner's rider a driver is.
+    pub partner_links: crate::infrastructure::db::PgPartnerLinks,
 }
 
 /// Events fanned out to WebSocket subscribers. Tenant-scoped on the server side —
@@ -78,6 +84,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         // WebSocket for live driver tracking — no auth middleware (uses token query param)
         .route("/ws/locations", get(ws::handle_ws_upgrade))
         .merge(internal_router())
+        .merge(partner_link_router())
         .nest("/v1", protected_router(state.clone()))
         .with_state(state)
 }
@@ -91,6 +98,15 @@ fn internal_router() -> Router<Arc<AppState>> {
         .route("/v1/internal/drivers/idle", get(idle::internal_idle_drivers)))
 }
 
+/// Trusts the tenant in the body and decides who gets a store's parcels, so
+/// the secret is enforced whatever INTERNAL_AUTH_MODE says.
+fn partner_link_router() -> Router<Arc<AppState>> {
+    logisticos_auth::internal::protect_with(
+        Router::new().route("/v1/internal/drivers/:user_id/partner", post(partner_link::internal_link_partner).delete(partner_link::internal_unlink_partner)),
+        logisticos_auth::internal::InternalGuard::new(logisticos_auth::internal::secret(), false),
+    )
+}
+
 fn protected_router(state: Arc<AppState>) -> Router<Arc<AppState>> {
     let auth_layer = axum::middleware::from_fn_with_state(
         Arc::clone(&state.jwt),
@@ -102,6 +118,7 @@ fn protected_router(state: Arc<AppState>) -> Router<Arc<AppState>> {
         .route("/drivers",              get(drivers::list_drivers).post(drivers::register_driver))
         .route("/drivers/summary",      get(drivers::get_summary))
         .route("/drivers/me",           get(drivers::get_me_driver))
+        .route("/drivers/hub-drop-fee", get(hub_drop::get_fee).post(hub_drop::add_fee))
         .route("/drivers/me/provider",     get(provider::get_my_provider))
         .route("/drivers/me/availability", put(provider::put_my_availability))
         // Static sub-path before /drivers/:id — same matchit ordering rule.

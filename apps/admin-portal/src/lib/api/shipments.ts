@@ -82,6 +82,24 @@ export const cancelShipment = (id: string, reason: string) =>
     .post<void>(`/v1/shipments/${id}/cancel`, { reason })
     .then(() => undefined);
 
+export type HeldBy = "hub" | "store";
+
+/** Staff stop of a parcel at a hub or store. Anything but a 200 that names the holder is unconfirmed. */
+export const stopAndReturnShipment = (id: string, req: { reason_code: string; note?: string }) =>
+  createApiClient()
+    .post<{ data?: { held_by?: HeldBy; status?: string } }>(`/v1/shipments/${id}/stop-and-return`, req)
+    .then((r) => {
+      const heldBy = r.data?.data?.held_by;
+      if (r.status !== 200 || (heldBy !== "hub" && heldBy !== "store")) {
+        return Promise.reject({ code: "UNCONFIRMED" });
+      }
+      return heldBy;
+    });
+
+/** The server's refusal in its own words; the api client rejects with a plain object, not an Error. */
+export const failureMessage = (err: unknown, fallback: string): string =>
+  (err as { message?: string } | null | undefined)?.message || fallback;
+
 /** Reschedule a failed/attempted delivery. */
 export const rescheduleShipment = (id: string, req: RescheduleRequest) =>
   createApiClient()

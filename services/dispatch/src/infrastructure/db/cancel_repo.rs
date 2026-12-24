@@ -5,7 +5,7 @@
 //! holding the job while a second one can be sent. Refused once the driver has
 //! the parcel.
 
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
 /// `rejection_reason` of the assignment. The `: released` suffix is what
@@ -54,6 +54,39 @@ fn has_parcel(tasks: &[Task], route: Uuid) -> bool {
     on_route("delivery").any(|(_, _, s)| s == "in_progress")
         || (on_route("pickup").any(|(_, _, s)| s == "completed")
             && on_route("delivery").all(|(_, _, s)| is_open(s)))
+}
+
+/// The assignment and its route end only when nothing else is on them.
+pub(super) async fn close_idle(
+    conn: &mut PgConnection,
+    tenant_id: Uuid,
+    assignment_ids: &[Uuid],
+    routes: &[Uuid],
+    reason: &str,
+) -> anyhow::Result<()> {
+    sqlx::query(
+        "UPDATE dispatch.driver_assignments a SET status = 'cancelled', rejection_reason = $2
+          WHERE a.id = ANY($1)
+            AND NOT EXISTS (SELECT 1 FROM dispatch.route_stops s WHERE s.route_id = a.route_id)
+            AND NOT EXISTS (SELECT 1 FROM driver_ops.tasks t
+                             WHERE t.route_id = a.route_id AND t.status IN ('pending', 'in_progress'))",
+    )
+    .bind(assignment_ids)
+    .bind(reason)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query(
+        "UPDATE dispatch.routes r SET status = 'cancelled'
+          WHERE r.id = ANY($1) AND r.tenant_id = $2 AND r.status IN ('planned', 'in_progress')
+            AND NOT EXISTS (SELECT 1 FROM dispatch.route_stops s WHERE s.route_id = r.id)
+            AND NOT EXISTS (SELECT 1 FROM driver_ops.tasks t
+                             WHERE t.route_id = r.id AND t.status IN ('pending', 'in_progress'))",
+    )
+    .bind(routes)
+    .bind(tenant_id)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
 }
 
 /// Locks the queue row, then the assignments, then the tasks, always in that
@@ -142,30 +175,8 @@ pub async fn release_dispatch(
         .execute(&mut *tx)
         .await?;
 
-    // The assignment and its route end only when nothing else is on them.
     let assignment_ids: Vec<Uuid> = assignments.iter().map(|(id, _, _)| *id).collect();
-    sqlx::query(
-        "UPDATE dispatch.driver_assignments a SET status = 'cancelled', rejection_reason = $2
-          WHERE a.id = ANY($1)
-            AND NOT EXISTS (SELECT 1 FROM dispatch.route_stops s WHERE s.route_id = a.route_id)
-            AND NOT EXISTS (SELECT 1 FROM driver_ops.tasks t
-                             WHERE t.route_id = a.route_id AND t.status IN ('pending', 'in_progress'))",
-    )
-    .bind(&assignment_ids)
-    .bind(reason)
-    .execute(&mut *tx)
-    .await?;
-    sqlx::query(
-        "UPDATE dispatch.routes r SET status = 'cancelled'
-          WHERE r.id = ANY($1) AND r.tenant_id = $2 AND r.status IN ('planned', 'in_progress')
-            AND NOT EXISTS (SELECT 1 FROM dispatch.route_stops s WHERE s.route_id = r.id)
-            AND NOT EXISTS (SELECT 1 FROM driver_ops.tasks t
-                             WHERE t.route_id = r.id AND t.status IN ('pending', 'in_progress'))",
-    )
-    .bind(&routes)
-    .bind(tenant_id)
-    .execute(&mut *tx)
-    .await?;
+    close_idle(&mut tx, tenant_id, &assignment_ids, &routes, reason).await?;
 
     let mut taken_off: Vec<ReleasedDriver> = assignments
         .iter()
