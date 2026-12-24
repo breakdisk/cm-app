@@ -37,7 +37,8 @@ import {
 
 import { API_BASE } from "@/lib/api-base";
 import { ChoiceSheet } from "@/components/choice-sheet";
-import { MenuList, money, type MenuItem } from "@/components/menu-list";
+import { MenuList, type MenuItem } from "@/components/menu-list";
+import { DEFAULT_CURRENCY, money } from "@/lib/money";
 import {
   SESSION_ENDED_COPY,
   billCents,
@@ -97,6 +98,8 @@ interface ScanResponse {
   table_label: string;
   /** False when this deployment has no working payment gateway. */
   online_payment: boolean;
+  /** Absent from an older server, and from a session cached before it was sent. */
+  currency?: string;
   vendors: VendorBrief[];
 }
 
@@ -526,6 +529,8 @@ export default function TableOrderPage() {
   };
 
   // --- Render -------------------------------------------------------------
+  const currency = session?.currency ?? DEFAULT_CURRENCY;
+
   if (scanning) {
     return (
       <Shell>
@@ -620,7 +625,7 @@ export default function TableOrderPage() {
               {t && t.payment_method === "cod" && (
                 <div className="space-y-1 border-t border-white/10 pt-3">
                   <p className="text-lg font-semibold text-white">
-                    {billCents(t) > 0 ? `Pay staff ${money(billCents(t))}` : "Nothing to pay"}
+                    {billCents(t) > 0 ? `Pay staff ${money(billCents(t), currency)}` : "Nothing to pay"}
                   </p>
                   {notes.map((n, j) => (
                     <p key={j} className="break-words text-xs text-white/50">
@@ -716,7 +721,7 @@ export default function TableOrderPage() {
             <div className="pb-40">
               {/* The sheet covers the menu, and a disabled opener could not
                   take focus back when the sheet closes. */}
-              <MenuList items={items} onAdd={tapAdd} busyItemId={choosing ? null : busyItem} />
+              <MenuList items={items} currency={currency} onAdd={tapAdd} busyItemId={choosing ? null : busyItem} />
             </div>
           )}
         </>
@@ -742,7 +747,7 @@ export default function TableOrderPage() {
                       </span>
                     )}
                   </span>
-                  <span>{money(l.subtotal_cents)}</span>
+                  <span>{money(l.subtotal_cents, currency)}</span>
                   <button
                     onClick={() => removeLine(l)}
                     disabled={busyItem === l.item_id}
@@ -791,7 +796,7 @@ export default function TableOrderPage() {
                 <ShoppingBag className="h-5 w-5" />
               )}
               Order {lineCount} {lineCount === 1 ? "item" : "items"} ·{" "}
-              {money(basket.goods_total_cents)}
+              {money(basket.goods_total_cents, currency)}
             </button>
             <p className="text-center text-xs text-white/30">
               {payHow === "online"
@@ -807,6 +812,7 @@ export default function TableOrderPage() {
         <ChoiceSheet
           key={choosing.item_id}
           item={choosing}
+          currency={currency}
           vendorId={vendorId}
           lines={basket?.lines ?? []}
           busy={busyItem === choosing.item_id}

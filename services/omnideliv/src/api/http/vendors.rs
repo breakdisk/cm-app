@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use axum::{extract::{Path, Query, State}, http::StatusCode, routing::{get, post}, Json, Router};
+use axum::{extract::{Path, Query, State}, http::StatusCode, routing::{get, post, put}, Json, Router};
 use logisticos_auth::middleware::AuthClaims;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -28,6 +28,7 @@ pub struct VendorAdminRow {
     /// What the operator rings before marking it verified.
     pub contact_phone: Option<String>,
     pub contact_phone_verified: bool,
+    pub web_ordering_enabled: bool,
     pub created_at: String,
 }
 
@@ -127,6 +128,74 @@ pub fn routes() -> Router<Arc<AppState>> {
             "/v1/omnideliv/admin/vendors/:id/contact-phone/verify",
             post(verify_contact_phone),
         )
+        .route("/v1/omnideliv/admin/vendors/:id/web-ordering", put(set_web_ordering))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct WebOrderingSwitch {
+    pub enabled: bool,
+}
+
+/// Why this store cannot be switched on, or `None`. Switching off is never refused.
+fn web_ordering_blocker(v: &Vendor, tenant_slug: &str) -> Option<&'static str> {
+    if !v.has_location() {
+        Some("this store has no map position yet -- set it before switching web ordering on")
+    } else if !v.public_enabled {
+        Some("this store's public storefront is not published")
+    } else if tenant_slug.trim().is_empty() {
+        Some("your sign-in carries no company name -- sign in again")
+    } else {
+        None
+    }
+}
+
+/// `PUT /v1/omnideliv/admin/vendors/:id/web-ordering`
+///
+/// 204 on success; 403 without `vendors:manage`; 404 when the vendor is not this
+/// tenant's; 409 when the store is not ready to be switched on.
+async fn set_web_ordering(
+    State(st): State<Arc<AppState>>,
+    claims: AuthClaims,
+    Path(id): Path<Uuid>,
+    Json(req): Json<WebOrderingSwitch>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    if !claims.has_permission(VENDORS_MANAGE) {
+        return Err((StatusCode::FORBIDDEN, "vendors:manage is required".into()));
+    }
+    let store_error = |e: anyhow::Error| {
+        tracing::error!(err = %e, vendor_id = %id, "web ordering switch failed");
+        (StatusCode::INTERNAL_SERVER_ERROR, "could not save".to_string())
+    };
+    let no_vendor = || (StatusCode::NOT_FOUND, "no such vendor".to_string());
+
+    let vendor = st
+        .vendors
+        .find_by_id(claims.tenant_id, id)
+        .await
+        .map_err(store_error)?
+        .ok_or_else(no_vendor)?;
+
+    let tenant_slug = if req.enabled {
+        if let Some(why) = web_ordering_blocker(&vendor, &claims.tenant_slug) {
+            return Err((StatusCode::CONFLICT, why.to_string()));
+        }
+        Some(claims.tenant_slug.as_str())
+    } else {
+        None
+    };
+
+    let saved = st
+        .vendors
+        .set_web_ordering(claims.tenant_id, id, tenant_slug)
+        .await
+        .map_err(store_error)?;
+    if !saved {
+        return Err(no_vendor());
+    }
+
+    tracing::info!(vendor_id = %id, tenant_id = %claims.tenant_id, actor = %claims.user_id,
+        enabled = req.enabled, "vendor web ordering switched");
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn list_near(
@@ -247,6 +316,7 @@ async fn list_all(
         // land this way, so the operator needs to see it.
         has_owner: v.user_id.is_some(),
         contact_phone: v.contact_phone,
+        web_ordering_enabled: v.web_ordering_enabled,
         created_at: v.created_at.to_rfc3339(),
     }).collect()))
 }
@@ -831,5 +901,36 @@ mod contact_phone_tests {
     fn a_patch_without_the_field_leaves_the_phone_alone() {
         let p: ProfilePatch = serde_json::from_str(r#"{"prep_time_minutes": 20}"#).unwrap();
         assert!(p.contact_phone.is_none());
+    }
+}
+
+#[cfg(test)]
+mod web_ordering_switch_tests {
+    use super::*;
+
+    fn a_ready_vendor() -> Vendor {
+        let mut v = Vendor::new(
+            Uuid::new_v4(), Vertical::Restaurant, "Kanto".into(), "1 Rizal St".into(), 14.5, 121.0,
+        );
+        v.public_enabled = true;
+        v
+    }
+
+    #[test]
+    fn a_published_store_with_a_position_may_be_switched_on() {
+        assert_eq!(web_ordering_blocker(&a_ready_vendor(), "acme"), None);
+    }
+
+    #[test]
+    fn a_store_that_is_not_ready_may_not() {
+        let mut nowhere = a_ready_vendor();
+        (nowhere.lat, nowhere.lng) = (0.0, 0.0);
+        assert!(web_ordering_blocker(&nowhere, "acme").is_some());
+
+        let mut unpublished = a_ready_vendor();
+        unpublished.public_enabled = false;
+        assert!(web_ordering_blocker(&unpublished, "acme").is_some());
+
+        assert!(web_ordering_blocker(&a_ready_vendor(), "").is_some());
     }
 }

@@ -1,5 +1,7 @@
 use serde::Deserialize;
 
+use crate::domain::entities::Tariff;
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct AppConfig {
     pub env:  String,
@@ -179,6 +181,23 @@ pub struct Config {
     #[serde(default = "default_mesh_deadline_secs")]
     pub mesh_deadline_secs: u64,
 
+    /// What the customer pays for delivery, and per extra store. Read by both
+    /// the storefront answer and checkout, so the two cannot differ.
+    #[serde(default = "default_delivery_fee_cents")]
+    pub delivery_fee_cents: i64,
+    #[serde(default = "default_delivery_fee_extra_stop_cents")]
+    pub delivery_fee_extra_stop_cents: i64,
+
+    /// What the courier earns for the trip, and per extra store.
+    #[serde(default = "default_courier_trip_cents")]
+    pub courier_trip_cents: i64,
+    #[serde(default = "default_courier_trip_extra_stop_cents")]
+    pub courier_trip_extra_stop_cents: i64,
+
+    /// How far from a store a delivery may go, straight line.
+    #[serde(default = "default_max_delivery_km")]
+    pub max_delivery_km: f64,
+
     pub claude_api_key: String,
     #[serde(default = "default_claude_model")]
     pub claude_model: String,
@@ -189,6 +208,14 @@ pub struct Config {
     #[serde(default = "default_claude_max_tokens")]
     pub claude_max_tokens: u32,
 }
+
+fn default_delivery_fee_cents() -> i64 { Tariff::default().fee_cents }
+fn default_delivery_fee_extra_stop_cents() -> i64 { Tariff::default().fee_extra_stop_cents }
+fn default_courier_trip_cents() -> i64 { Tariff::default().courier_cents }
+fn default_courier_trip_extra_stop_cents() -> i64 { Tariff::default().courier_extra_stop_cents }
+fn default_max_delivery_km() -> f64 { DEFAULT_MAX_DELIVERY_KM }
+
+pub const DEFAULT_MAX_DELIVERY_KM: f64 = 10.0;
 
 fn default_field_ops_url() -> String { "http://field-ops:8090".to_string() }
 fn default_payments_url() -> String { "http://payments:8012".to_string() }
@@ -234,6 +261,15 @@ impl Config {
         Ok(cfg)
     }
 
+    pub fn tariff(&self) -> Tariff {
+        Tariff {
+            fee_cents:                self.delivery_fee_cents,
+            fee_extra_stop_cents:     self.delivery_fee_extra_stop_cents,
+            courier_cents:            self.courier_trip_cents,
+            courier_extra_stop_cents: self.courier_trip_extra_stop_cents,
+        }
+    }
+
     /// Refuses values that would misbehave with money rather than discovering
     /// it on the first failed delivery.
     pub fn validate(&self) -> anyhow::Result<()> {
@@ -246,6 +282,19 @@ impl Config {
         crate::application::services::order_refunds::RefundPolicy::parse(
             &self.failed_delivery_refund_policy,
         )?;
+        for (name, cents) in [
+            ("DELIVERY_FEE_CENTS", self.delivery_fee_cents),
+            ("DELIVERY_FEE_EXTRA_STOP_CENTS", self.delivery_fee_extra_stop_cents),
+            ("COURIER_TRIP_CENTS", self.courier_trip_cents),
+            ("COURIER_TRIP_EXTRA_STOP_CENTS", self.courier_trip_extra_stop_cents),
+        ] {
+            if cents < 0 {
+                anyhow::bail!("{name} cannot be negative, got {cents}");
+            }
+        }
+        if !self.max_delivery_km.is_finite() || self.max_delivery_km <= 0.0 {
+            anyhow::bail!("MAX_DELIVERY_KM must be above 0, got {}", self.max_delivery_km);
+        }
         Ok(())
     }
 }
@@ -276,6 +325,23 @@ mod tests {
         assert_eq!(c.failed_attempt_fee_bps, 5_000);
         assert_eq!(c.failed_delivery_refund_policy, "full");
         c.validate().unwrap();
+    }
+
+    #[test]
+    fn the_tariff_defaults_and_refuses_nonsense() {
+        let c = cfg(5_000, "full");
+        assert_eq!(c.tariff(), Tariff::default());
+        assert_eq!(c.max_delivery_km, 10.0);
+
+        let mut negative = c.clone();
+        negative.courier_trip_extra_stop_cents = -1;
+        assert!(negative.validate().is_err());
+
+        for km in [0.0, -1.0, f64::NAN] {
+            let mut bad = c.clone();
+            bad.max_delivery_km = km;
+            assert!(bad.validate().is_err(), "{km} is not a limit");
+        }
     }
 
     #[test]

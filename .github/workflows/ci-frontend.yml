@@ -36,8 +36,8 @@ jobs:
   # JOB 1: lint-and-type-check
   # Runs ESLint + TypeScript compiler (noEmit) per web app.
   #
-  # `landing` is in THIS matrix only. It has no `test` script, and its image is
-  # already built by build-images.yml, so it does not belong in the test, build
+  # `landing` is in THIS matrix only. Its few tests use plain Node, not Jest, and
+  # run here; its image is already built by build-images.yml, so it does not belong in the test, build
   # or e2e matrices. But it was in none of them -- and it is the most public app
   # on the platform (login, password reset, /track, and the /t/:token table-QR
   # diner flow). Its only gate was `next build` inside build-images.yml, which
@@ -106,6 +106,10 @@ jobs:
         run: npx tsc --noEmit
         env:
           NEXT_TELEMETRY_DISABLED: "1"
+
+      - name: Run landing's tests
+        if: matrix.app == 'landing'
+        run: npm test
 
       - name: Check for console.log in production code
         run: |

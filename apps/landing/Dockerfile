@@ -11,6 +11,10 @@ ENV NEXT_TELEMETRY_DISABLED=1
 # /track, pointing every visitor's browser at their own machine.
 ARG NEXT_PUBLIC_API_URL=https://os-api.cargomarket.net
 ENV NEXT_PUBLIC_API_URL=$NEXT_PUBLIC_API_URL
+# The public map key for the delivery pin. Without it the page offers
+# "Use my location" only.
+ARG NEXT_PUBLIC_MAPBOX_TOKEN=""
+ENV NEXT_PUBLIC_MAPBOX_TOKEN=$NEXT_PUBLIC_MAPBOX_TOKEN
 RUN npm run build
 
 FROM node:22-alpine AS runtime

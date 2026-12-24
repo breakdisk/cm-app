@@ -20,19 +20,7 @@ import {
   HoursEditor,
   type DayRow,
 } from "@/components/venues/hours-editor";
-
-/**
- * Common offsets, spelled out. Both live markets are DST-free, which is what
- * makes a fixed offset safe here — a venue in a DST country needs an IANA zone
- * on the column first.
- */
-const OFFSETS = [
-  { label: "UTC+08:00 — Philippines", minutes: 480 },
-  { label: "UTC+04:00 — UAE", minutes: 240 },
-  { label: "UTC+07:00 — Thailand, Vietnam", minutes: 420 },
-  { label: "UTC+09:00 — Japan, Korea", minutes: 540 },
-  { label: "UTC+00:00", minutes: 0 },
-];
+import { defaultOffset, OFFSETS } from "@/lib/venues/timezone";
 
 const FIELD =
   "w-full rounded-lg border border-white/10 bg-white/5 px-3 py-2 text-sm text-white placeholder:text-white/30 outline-none transition focus:border-cyan-neon/50 focus:bg-white/10";
@@ -46,7 +34,7 @@ export function VenueForm({
 }) {
   const [name, setName] = useState("");
   const [kind, setKind] = useState<VenueKind>("standalone");
-  const [offset, setOffset] = useState(480);
+  const [offset, setOffset] = useState(() => defaultOffset(new Date().getTimezoneOffset()));
   const [days, setDays] = useState<DayRow[]>(defaultDays);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -158,6 +146,11 @@ export function VenueForm({
           {error}
         </p>
       )}
+
+      <p className="text-xs text-white/50">
+        Next you choose which store sells here and add the tables. Until a store is
+        added, diners see an empty menu.
+      </p>
 
       <div className="flex flex-wrap gap-2">
         <button

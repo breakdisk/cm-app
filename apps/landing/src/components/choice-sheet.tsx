@@ -7,7 +7,8 @@
 import { useLayoutEffect, useRef, useState } from "react";
 import { Loader2, Minus, Plus, X } from "lucide-react";
 
-import { money, type MenuItem } from "@/components/menu-list";
+import type { MenuItem } from "@/components/menu-list";
+import { money } from "@/lib/money";
 import {
   chosenIn,
   clashingLine,
@@ -18,13 +19,15 @@ import {
   type SelectedModifier,
 } from "@/lib/modifiers";
 
-const signed = (cents: number) => `${cents > 0 ? "+" : "−"}${money(Math.abs(cents))}`;
+const signed = (cents: number, currency: string) =>
+  `${cents > 0 ? "+" : "−"}${money(Math.abs(cents), currency)}`;
 
 const STEP =
   "flex h-11 w-11 items-center justify-center rounded-lg border border-white/15 bg-white/5 text-white disabled:opacity-30";
 
 export function ChoiceSheet({
   item,
+  currency,
   lines,
   vendorId,
   busy,
@@ -33,6 +36,7 @@ export function ChoiceSheet({
   onClose,
 }: {
   item: MenuItem;
+  currency: string;
   /** What the basket holds, to catch a clash before it is sent. */
   lines: { item_id: string; vendor_id: string; modifiers: SelectedModifier[] }[];
   vendorId: string;
@@ -80,7 +84,7 @@ export function ChoiceSheet({
             <h2 id="choice-title" className="break-words font-heading text-lg font-semibold">
               {item.name}
             </h2>
-            <p className="text-sm text-white/60">{money(item.price_cents)}</p>
+            <p className="text-sm text-white/60">{money(item.price_cents, currency)}</p>
           </div>
           <button type="button" onClick={onClose} aria-label="Close" className={STEP}>
             <X className="h-5 w-5" aria-hidden />
@@ -116,7 +120,7 @@ export function ChoiceSheet({
                       />
                       <span className="min-w-0 flex-1 break-words">{o.name}</span>
                       {o.price_delta_cents !== 0 && (
-                        <span className="shrink-0 text-white/60">{signed(o.price_delta_cents)}</span>
+                        <span className="shrink-0 text-white/60">{signed(o.price_delta_cents, currency)}</span>
                       )}
                     </label>
                   );
@@ -168,7 +172,7 @@ export function ChoiceSheet({
               className="flex min-h-11 min-w-0 flex-1 items-center justify-center gap-2 rounded-xl bg-cyan-400 px-3 font-semibold text-[#050810] disabled:opacity-40"
             >
               {busy && <Loader2 className="h-4 w-4 animate-spin" aria-hidden />}
-              Add · {money(unitCents(item, chosen) * qty)}
+              Add · {money(unitCents(item, chosen) * qty, currency)}
             </button>
           </div>
         </footer>

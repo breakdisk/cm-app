@@ -2,7 +2,7 @@ use async_trait::async_trait;
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
-use crate::domain::entities::{Fulfilment, LegStatus, Order, OrderStatus, PaymentMethod, PaymentStatus, VendorLeg};
+use crate::domain::entities::{Fulfilment, LegStatus, Order, OrderSource, OrderStatus, PaymentMethod, PaymentStatus, VendorLeg};
 use crate::domain::repositories::OrderRepository;
 
 pub struct PgOrderRepository { pool: PgPool }
@@ -53,6 +53,16 @@ fn fulfilment_of(r: &sqlx::postgres::PgRow) -> anyhow::Result<Fulfilment> {
     Fulfilment::from_wire(&raw).ok_or_else(|| anyhow::anyhow!("unknown order fulfilment: {raw}"))
 }
 
+/// `app` for a row read before migration 0039.
+fn source_of(r: &sqlx::postgres::PgRow) -> anyhow::Result<OrderSource> {
+    let raw: String = r.try_get("source").unwrap_or_else(|_| "app".into());
+    match raw.as_str() {
+        "app" => Ok(OrderSource::App),
+        "web" => Ok(OrderSource::Web),
+        other => anyhow::bail!("unknown order source in database: {other}"),
+    }
+}
+
 fn leg_status(s: &str) -> anyhow::Result<LegStatus> {
     LegStatus::from_wire(s).ok_or_else(|| anyhow::anyhow!("unknown leg status: {s}"))
 }
@@ -74,9 +84,10 @@ impl OrderRepository for PgOrderRepository {
                 delivery_note, payment_method, payment_status, payment_intent_id,
                 prepaid_amount_cents, payment_authorized_at, pending_offer_card,
                 payment_checkout_url, fulfilment,
-                exception_open_at, refunded_cents, failure_reason, exception_open_id
+                exception_open_at, refunded_cents, failure_reason, exception_open_id,
+                source
             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,
-                      $21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32)
+                      $21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33)
             ON CONFLICT (id) DO UPDATE SET
                 -- An ended order stays ended: a writer that read it earlier must
                 -- not reopen it. The payment columns below still move, so money
@@ -104,9 +115,9 @@ impl OrderRepository for PgOrderRepository {
                 -- Mutable after creation — the payment.intent.authorized
                 -- consumer, the courier-milestone capture, and the recovery
                 -- sweep's void all advance these on an already-persisted order.
-                -- `payment_method` and `prepaid_amount_cents` are deliberately
-                -- absent from this list: both are fixed at checkout and never
-                -- change again, exactly like `goods_total_cents` above them.
+                -- `payment_method`, `prepaid_amount_cents` and `source` are
+                -- deliberately absent from this list: they are fixed at checkout
+                -- and never change again, like `goods_total_cents` above them.
                 payment_status         = EXCLUDED.payment_status,
                 payment_intent_id      = EXCLUDED.payment_intent_id,
                 payment_authorized_at  = EXCLUDED.payment_authorized_at,
@@ -135,6 +146,7 @@ impl OrderRepository for PgOrderRepository {
         .bind(o.fulfilment.as_str())
         .bind(o.exception_open_at).bind(o.refunded_cents).bind(&o.failure_reason)
         .bind(o.exception_open_id)
+        .bind(o.source.as_str())
         .execute(&mut *tx).await?;
 
         for l in &o.legs {
@@ -489,6 +501,7 @@ impl OrderRepository for PgOrderRepository {
         let rows = sqlx::query(
             r#"
             SELECT o.id                AS id,
+                   o.basket_id         AS basket_id,
                    o.status            AS status,
                    o.goods_total_cents  AS goods_total_cents,
                    o.delivery_fee_cents AS delivery_fee_cents,
@@ -524,6 +537,7 @@ impl OrderRepository for PgOrderRepository {
             .iter()
             .map(|r| crate::domain::repositories::OrderSummary {
                 id:                r.get("id"),
+                basket_id:         r.get("basket_id"),
                 status:            r.get("status"),
                 goods_total_cents:  r.get("goods_total_cents"),
                 delivery_fee_cents: r.get("delivery_fee_cents"),
@@ -539,6 +553,20 @@ impl OrderRepository for PgOrderRepository {
                 delivered_at:      r.get("delivered_at"),
             })
             .collect())
+    }
+
+    async fn count_open_cash(&self, tenant_id: Uuid, customer_id: Uuid) -> anyhow::Result<i64> {
+        let n = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM omnideliv.orders
+              WHERE tenant_id = $1 AND customer_id = $2
+                AND payment_method = 'cod' AND fulfilment = 'delivery'
+                AND status NOT IN ('delivered', 'cancelled', 'failed')",
+        )
+        .bind(tenant_id)
+        .bind(customer_id)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(n)
     }
 
     async fn mark_escalated(&self, tenant_id: Uuid, id: Uuid) -> anyhow::Result<bool> {
@@ -734,6 +762,7 @@ fn order_from_row(r: &sqlx::postgres::PgRow, legs: Vec<VendorLeg>) -> anyhow::Re
         plan_id:            r.get("plan_id"),
         status:             order_status(&status)?,
         fulfilment:         fulfilment_of(r)?,
+        source:             source_of(r)?,
         delivery_lat:       r.get("delivery_lat"),
         delivery_lng:       r.get("delivery_lng"),
         courier_user_id:    r.get("courier_user_id"),

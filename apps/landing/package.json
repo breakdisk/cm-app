@@ -7,7 +7,7 @@
     "build": "next build",
     "start": "next start -p 3004",
     "lint": "next lint",
-    "test": "node -r ./test/register.js --test test/choices.test.ts"
+    "test": "node -r ./test/register.js --test test/choices.test.ts test/money.test.ts test/cart.test.ts test/customer-session.test.ts test/place-order.test.ts test/storefront-order.test.tsx test/delivery-tracking.test.ts && node -r ./test/register-server.js --test test/storefront.test.tsx"
   },
   "dependencies": {
     "clsx": "^2.1.0",
@@ -16,6 +16,7 @@
     "framer-motion": "^11.2.0",
     "gsap": "^3.12.0",
     "lucide-react": "^0.379.0",
+    "mapbox-gl": "^3.4.0",
     "next": "^14.2.0",
     "next-intl": "^3.26.5",
     "react": "^18.3.0",
