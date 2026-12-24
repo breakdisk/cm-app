@@ -2,7 +2,7 @@ use std::{net::SocketAddr, sync::Arc};
 use anyhow::Context;
 use sqlx::postgres::PgPoolOptions;
 use axum::{
-    extract::{Path, Query, State, ws::{Message, WebSocket, WebSocketUpgrade}},
+    extract::{Extension, Path, Query, State, ws::{Message, WebSocket, WebSocketUpgrade}},
     http::StatusCode,
     response::{IntoResponse, Json, Response},
     routing::{get, post},
@@ -2138,11 +2138,10 @@ async fn ws_hub_events(
     State(s): State<AppState>,
     Path(hub_id): Path<Uuid>,
     Query(q): Query<WsQuery>,
+    Extension(jwt): Extension<Arc<JwtService>>,
     ws: WebSocketUpgrade,
 ) -> Response {
     // Manual JWT validation — WS upgrade cannot carry an Authorization header.
-    let jwt_secret = std::env::var("AUTH__JWT_SECRET").unwrap_or_default();
-    let jwt = JwtService::new(&jwt_secret, 3600, 86400);
     if let Err(resp) = authorize_hub_ws(&s, &jwt, hub_id, &q.token).await {
         return *resp;
     }
@@ -2230,11 +2229,12 @@ fn build_router(state: AppState, jwt: Arc<JwtService>) -> Router {
         .route("/v1/hubs/:hub_id/consolidation/plans",          get(list_hub_plans))
         // Parcels handed to neighborhood stores
         .merge(store_parcels::http::routes(state.store_parcels.clone()).with_state(()))
-        .layer(axum::middleware::from_fn_with_state(jwt, logisticos_auth::middleware::require_auth));
+        .layer(axum::middleware::from_fn_with_state(jwt.clone(), logisticos_auth::middleware::require_auth));
 
     // WebSocket — JWT validated manually inside the handler from ?token= query param.
     let ws_router = Router::new()
         .route("/v1/hubs/:id/ws", get(ws_hub_events))
+        .layer(Extension(jwt))
         .with_state(state.clone());
 
     // Observability endpoints — no auth required (scraped by infra, not user-facing).
@@ -2329,7 +2329,9 @@ pub async fn run() -> anyhow::Result<()> {
     };
 
     let jwt_secret = std::env::var("AUTH__JWT_SECRET")
-        .context("AUTH__JWT_SECRET env var not set")?;
+        .ok()
+        .filter(|secret| !secret.trim().is_empty())
+        .context("AUTH__JWT_SECRET env var not set or empty")?;
     let jwt = Arc::new(JwtService::new(&jwt_secret, 3600, 86400));
 
     let app = build_router(state, jwt);

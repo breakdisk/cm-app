@@ -18,7 +18,7 @@ use crate::{
     application::services::{
         process_event,ActionExecutor, RuleRepository, SegmentChecker,
     },
-    config::{Config, ServiceUrls},
+    config::{jwt_secret, Config, ServiceUrls},
     domain::entities::rule::{failed_delivery_rule, WEBHOOK_METHODS},
     infrastructure::db::{PgAttemptStore, PgRuleRepository, PgSpellStore},
 };
@@ -323,7 +323,7 @@ pub async fn run() -> anyhow::Result<()> {
     }
     let rule_repo = Arc::new(RuleRepository::new(initial_rules));
 
-    let jwt_secret = std::env::var("JWT_SECRET").unwrap_or_else(|_| "change-me-in-production".into());
+    let jwt_secret = jwt_secret(|name| std::env::var(name).ok())?;
     let jwt = Arc::new(logisticos_auth::jwt::JwtService::new(
         &jwt_secret,
         3600,

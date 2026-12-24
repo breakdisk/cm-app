@@ -447,6 +447,23 @@ async fn hub_staff_and_readonly_logins_are_not_refused() {
     }
 }
 
+/// The socket checks its token with the key the router was built with. A request
+/// that cannot be upgraded stops at the upgrade, past everything before it.
+#[tokio::test]
+async fn the_hub_socket_is_handed_the_sign_in_key() {
+    let w = world();
+    let req = Request::builder()
+        .uri(format!("/v1/hubs/{}/ws?token=x", w.hub))
+        .header(header::CONNECTION, "upgrade")
+        .header(header::UPGRADE, "websocket")
+        .header(header::SEC_WEBSOCKET_VERSION, "13")
+        .header(header::SEC_WEBSOCKET_KEY, "dGhlIHNhbXBsZSBub25jZQ==")
+        .body(Body::empty())
+        .expect("request");
+    let status = w.router.clone().oneshot(req).await.expect("response").status();
+    assert_eq!(status, StatusCode::UPGRADE_REQUIRED);
+}
+
 // ── cross-tenant writes: 404 and nothing written ─────────────────────────────
 
 /// Every mutating hub-ops route with a body that deserialises, so the request

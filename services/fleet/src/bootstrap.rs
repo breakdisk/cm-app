@@ -1,4 +1,5 @@
 use std::{net::SocketAddr, sync::Arc};
+use anyhow::Context as _;
 use sqlx::postgres::PgPoolOptions;
 
 use crate::{api::http, application::services::FleetService, config::Config, infrastructure::db::PgVehicleRepository, AppState};
@@ -40,7 +41,10 @@ pub async fn run() -> anyhow::Result<()> {
     // Nineteen of the twenty-one services mount this. fleet and
     // delivery-experience did not, and nothing caught it because fleet's test
     // suite has never compiled — see the [[test]] stanzas in Cargo.toml.
-    let jwt_secret = std::env::var("AUTH__JWT_SECRET").unwrap_or_default();
+    let jwt_secret = std::env::var("AUTH__JWT_SECRET")
+        .ok()
+        .filter(|secret| !secret.trim().is_empty())
+        .context("AUTH__JWT_SECRET env var not set or empty")?;
     let jwt: logisticos_auth::middleware::AuthState =
         Arc::new(logisticos_auth::jwt::JwtService::new(&jwt_secret, 3600, 86_400));
 
