@@ -78,4 +78,10 @@ interface TaskDao {
 
     @Query("UPDATE tasks SET pop_id = :popId, completedAt = :completedAt WHERE id = :taskId")
     suspend fun setPopId(taskId: String, popId: String, completedAt: Long)
+
+    @Query("UPDATE tasks SET pickup_due_cents = :dueCents, pickup_currency = :currency, pickup_paid_online = :paidOnline WHERE id = :taskId")
+    suspend fun setPickupPayment(taskId: String, dueCents: Long, currency: String?, paidOnline: Boolean)
+
+    @Query("UPDATE tasks SET pickup_refusal = :reason WHERE id = :taskId")
+    suspend fun setPickupRefusal(taskId: String, reason: String?)
 }

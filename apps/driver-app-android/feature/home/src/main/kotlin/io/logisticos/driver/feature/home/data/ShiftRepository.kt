@@ -1,5 +1,6 @@
 package io.logisticos.driver.feature.home.data
 
+import io.logisticos.driver.core.database.PickupPaymentSync
 import io.logisticos.driver.core.database.dao.ShiftDao
 import io.logisticos.driver.core.database.dao.TaskDao
 import io.logisticos.driver.core.database.entity.ShiftEntity
@@ -16,6 +17,7 @@ class ShiftRepository @Inject constructor(
     private val shiftDao: ShiftDao,
     private val taskDao: TaskDao,
     private val sessionManager: SessionManager,
+    private val paymentSync: PickupPaymentSync,
 ) {
     fun observeActiveShift(): Flow<ShiftEntity?> = shiftDao.getActiveShift()
 
@@ -98,6 +100,8 @@ class ShiftRepository @Inject constructor(
 
         val entities = tasks.map { t ->
             val existing = existingStatusMap[t.taskId]
+            // Also found under an earlier day's shift: the payment answer must survive midnight.
+            val stored = existing ?: taskDao.getById(t.taskId)
             TaskEntity(
                 id = t.taskId,
                 shiftId = syntheticShiftId,
@@ -126,6 +130,10 @@ class ShiftRepository @Inject constructor(
                 isCod = (t.codAmountCents ?: 0L) > 0L,
                 codAmount = (t.codAmountCents ?: 0L) / 100.0,
                 notes = t.notes,
+                pickupDueCents = stored?.pickupDueCents,
+                pickupCurrency = stored?.pickupCurrency,
+                pickupPaidOnline = stored?.pickupPaidOnline ?: false,
+                pickupRefusal = stored?.pickupRefusal,
                 syncedAt = System.currentTimeMillis()
             )
         }
@@ -165,5 +173,9 @@ class ShiftRepository @Inject constructor(
                 )
             )
         }
+
+        // While there is signal, so the pickup screen has the amount without it.
+        entities.filter { it.taskType == TaskType.PICKUP && it.status != TaskStatus.COMPLETED }
+            .forEach { paymentSync.refresh(it.id, it.shipmentId) }
     }
 }

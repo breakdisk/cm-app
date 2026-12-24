@@ -5,12 +5,16 @@ import dagger.hilt.android.qualifiers.ApplicationContext
 import io.logisticos.driver.core.common.AwbServiceCode
 import io.logisticos.driver.core.common.ImageCompressor
 import io.logisticos.driver.core.common.TaskSyncBus
+import io.logisticos.driver.core.database.PickupPaymentSync
 import io.logisticos.driver.core.database.dao.SyncQueueDao
 import io.logisticos.driver.core.database.dao.TaskDao
 import io.logisticos.driver.core.database.entity.SyncAction
 import io.logisticos.driver.core.database.entity.SyncQueueEntity
 import io.logisticos.driver.core.database.entity.TaskEntity
 import io.logisticos.driver.core.database.entity.TaskStatus
+import io.logisticos.driver.core.database.entity.TaskType
+import io.logisticos.driver.core.database.worker.PickupRejection
+import io.logisticos.driver.core.database.worker.reopenRefusedPickup
 import io.logisticos.driver.core.database.worker.OutboundSyncWorker
 import io.logisticos.driver.core.network.service.CompleteTaskRequest
 import io.logisticos.driver.core.network.service.DriverOpsApiService
@@ -29,8 +33,12 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import retrofit2.HttpException
 import javax.inject.Inject
 import javax.inject.Named
+
+/** The pickup cannot be completed as it stands; the message is for the driver. */
+class PickupBlockedException(message: String) : Exception(message)
 
 class PickupRepository @Inject constructor(
     @ApplicationContext private val context: Context,
@@ -40,7 +48,29 @@ class PickupRepository @Inject constructor(
     private val podApi: PodApiService,
     /** Dedicated client for R2 presigned PUT uploads — longer timeouts, no API interceptors. */
     @Named("r2_upload") private val r2HttpClient: OkHttpClient,
+    private val paymentSync: PickupPaymentSync,
 ) {
+    /** False when the server could not be asked what is due. */
+    suspend fun refreshPickupPayment(taskId: String): Boolean {
+        val task = taskDao.getById(taskId) ?: return false
+        if (task.taskType != TaskType.PICKUP) return true
+        return paymentSync.refresh(taskId, task.shipmentId)
+    }
+
+    /** Why this pickup may not be completed with [cashCents] confirmed; null if it may. */
+    private fun cashBlock(task: TaskEntity, cashCents: Long?): String? {
+        val pickup = task.taskType == TaskType.PICKUP
+        val due = task.pickupDueCents
+        if (pickup && due == null &&
+            AwbServiceCode.fromAwb(task.awb) == AwbServiceCode.BALIKBAYAN
+        ) {
+            return "Can't check whether this box is paid. Retry when you have signal."
+        }
+        val required = if (pickup && due != null && due > 0) due else null
+        return if (cashCents == required) null
+        else "Check the amount and confirm the cash before completing this pickup."
+    }
+
     fun observeTask(taskId: String): Flow<TaskEntity?> = taskDao.getByIdAsFlow(taskId)
 
     /** Enqueue an item AND immediately kick a one-time worker so it ships
@@ -80,12 +110,10 @@ class PickupRepository @Inject constructor(
      * 1. Marks task COMPLETED locally.
      * 2. Submits Proof of Pickup to the backend (POST /v1/pops → PUT /v1/pops/:id/submit).
      *    On failure, enqueues POP_SUBMIT so the worker retries on reconnect.
-     * 3. Calls completeTask on the backend.
-     *    On failure, enqueues TASK_STATUS_UPDATE so the task flips server-side
-     *    as soon as connectivity returns.
+     * 3. Calls completeTask on the backend, once pod has accepted the proof.
      *
-     * POP and task completion are separate queue items — POP failure does not
-     * block the task from completing, and vice versa.
+     * Throws [PickupBlockedException] when cash is due and not confirmed, or
+     * when pod refuses the proof.
      *
      * @param scannedAwb   The barcode value actually scanned; if empty (auto-confirmed
      *                     UUID AWB), pass the task AWB string as the record value.
@@ -120,9 +148,13 @@ class PickupRepository @Inject constructor(
         volumetricWeightKg: Double? = null,
         boxQuantity: Int? = null,
         dimensionIntegrity: String? = null,
+        /** Cash the driver ticked as received, at the moment of confirming. */
+        cashCollectedCents: Long? = null,
     ) {
         val task = taskDao.getById(taskId) ?: return
         if (!TaskStateMachine.canTransition(task.status, TaskStatus.COMPLETED)) return
+        cashBlock(task, cashCollectedCents)?.let { throw PickupBlockedException(it) }
+        if (task.pickupRefusal != null) taskDao.setPickupRefusal(taskId, null)
         taskDao.updateStatus(taskId, TaskStatus.COMPLETED)
         // Optimistic hide: drop the task card immediately on the home screen.
         // HomeViewModel filters out IDs in TaskSyncBus.locallyCompletedIds so
@@ -155,6 +187,7 @@ class PickupRepository @Inject constructor(
         // initiatePop returns the same pop_id on replay, so this is the
         // canonical chain-of-custody reference for this task completion.
         var capturedPopId: String? = null
+        var popSubmitted = false
         try {
             val popResp = podApi.initiatePop(
                 InitiatePopRequest(
@@ -218,8 +251,10 @@ class PickupRepository @Inject constructor(
                     volumetricWeightKg = volumetricWeightKg,
                     boxQuantity        = boxQuantity,
                     dimensionIntegrity = dimensionIntegrity,
+                    cashCollectedCents = cashCollectedCents,
                 )
             )
+            popSubmitted = true
             android.util.Log.d(
                 "PickupRepository",
                 "POP submitted inline: pop_id=$popId " +
@@ -228,6 +263,13 @@ class PickupRepository @Inject constructor(
                 "has_photo=${photoS3Key != null}"
             )
         } catch (e: Exception) {
+            when (val rejection = (e as? HttpException)?.let { PickupRejection.of(it) }) {
+                is PickupRejection.Refused -> {
+                    taskDao.reopenRefusedPickup(taskId, rejection.reason)
+                    throw PickupBlockedException(rejection.reason)
+                }
+                PickupRejection.AlreadySubmitted -> popSubmitted = true
+                null -> {
             android.util.Log.w("PickupRepository", "POP inline failed — queuing: ${e.message}")
             enqueueAndKick(
                 SyncQueueEntity(
@@ -254,22 +296,26 @@ class PickupRepository @Inject constructor(
                             "volumetricWeightKg" to (volumetricWeightKg?.toString() ?: ""),
                             "boxQuantity"        to (boxQuantity?.toString() ?: ""),
                             "dimensionIntegrity" to (dimensionIntegrity ?: ""),
+                            // The amount confirmed now, not whatever is due at sync time.
+                            "cashCollectedCents" to (cashCollectedCents?.toString() ?: ""),
                         )
                     ),
                     createdAt = System.currentTimeMillis(),
                 )
             )
+                }
+            }
         }
 
         // ── 2. Task completion ──────────────────────────────────────────────
-        // Attempt inline when capturedPopId is known (initiatePop succeeded even if
-        // submitPop was queued). Skip when capturedPopId is null — the POP_SUBMIT
-        // queue item will call completeTask with the resolved pop_id after submitPop
-        // succeeds (POP_SUBMIT → TASK_COMPLETE chain). A separate TASK_STATUS_UPDATE
-        // is intentionally not enqueued to avoid a double-complete race.
-        if (capturedPopId != null) {
+        // Only once pod has accepted the proof: it may still refuse a queued one
+        // (an unpaid box), so otherwise the POP_SUBMIT item completes the task
+        // after its own submit succeeds. A separate TASK_STATUS_UPDATE is not
+        // enqueued, to avoid a double-complete race.
+        val popId = capturedPopId
+        if (popSubmitted && popId != null) {
             try {
-                driverOpsApi.completeTask(taskId, CompleteTaskRequest(popId = capturedPopId))
+                driverOpsApi.completeTask(taskId, CompleteTaskRequest(popId = popId))
                 // Backend marked the pickup task complete — refresh Home's task
                 // list so the card drops immediately instead of after the 30s poll.
                 TaskSyncBus.requestSync()
@@ -279,15 +325,12 @@ class PickupRepository @Inject constructor(
                     SyncQueueEntity(
                         action = SyncAction.TASK_COMPLETE,
                         payloadJson = Json.encodeToString(
-                            mapOf("taskId" to taskId, "popId" to capturedPopId)
+                            mapOf("taskId" to taskId, "popId" to popId)
                         ),
                         createdAt = System.currentTimeMillis(),
                     )
                 )
             }
         }
-        // When capturedPopId is null (total network failure — even initiatePop failed),
-        // POP_SUBMIT in the queue will initiate + submit POP then call completeTask.
-        // No additional queue item needed here.
     }
 }

@@ -72,4 +72,11 @@ data class TaskEntity(
      * that re-enqueues the sync item.
      */
     @ColumnInfo(name = "sync_failed") val syncFailed: Boolean = false,
+    /** Cash to collect at pickup, in cents: the server's last answer, kept for
+     *  offline use. Null until it has answered; 0 = nothing to collect. */
+    @ColumnInfo(name = "pickup_due_cents") val pickupDueCents: Long? = null,
+    @ColumnInfo(name = "pickup_currency") val pickupCurrency: String? = null,
+    @ColumnInfo(name = "pickup_paid_online") val pickupPaidOnline: Boolean = false,
+    /** Why the server refused a queued pickup. Cleared on the next confirm. */
+    @ColumnInfo(name = "pickup_refusal") val pickupRefusal: String? = null,
 )

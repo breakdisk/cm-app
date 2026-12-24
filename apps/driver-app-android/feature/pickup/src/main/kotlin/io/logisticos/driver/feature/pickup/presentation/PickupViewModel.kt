@@ -3,14 +3,16 @@ package io.logisticos.driver.feature.pickup.presentation
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import dagger.hilt.android.lifecycle.HiltViewModel
+import io.logisticos.driver.core.common.AwbServiceCode
 import io.logisticos.driver.core.database.entity.TaskEntity
+import io.logisticos.driver.core.database.entity.TaskType
 import io.logisticos.driver.core.location.LocationRepository
 import io.logisticos.driver.feature.pickup.data.PickupRepository
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.filterNotNull
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import java.time.Instant
@@ -46,6 +48,15 @@ data class BoxAuditDims(
     }
 }
 
+/** What this pickup asks of the driver in money. */
+sealed interface PickupPayment {
+    data object None : PickupPayment
+    data class Collect(val cents: Long, val currency: String) : PickupPayment
+    data object PaidOnline : PickupPayment
+    /** A balikbayan box the server has not answered for. */
+    data object Unknown : PickupPayment
+}
+
 data class PickupUiState(
     val task: TaskEntity? = null,
     val awbScanned: Boolean = false,
@@ -60,8 +71,25 @@ data class PickupUiState(
      * hard stop. Pickup can't be confirmed until they approve or decline it.
      */
     val addendumHold: io.logisticos.driver.core.network.service.AddendumDto? = null,
+    val paymentChecking: Boolean = false,
+    /** The amount the driver ticked as received; only counts while it is still due. */
+    val tickedPayment: PickupPayment.Collect? = null,
 ) {
-    val canConfirm: Boolean get() = awbScanned && !awbMismatch && addendumHold == null
+    val payment: PickupPayment get() {
+        val t = task?.takeIf { it.taskType == TaskType.PICKUP } ?: return PickupPayment.None
+        val due = t.pickupDueCents
+        return when {
+            due == null ->
+                if (AwbServiceCode.fromAwb(t.awb) == AwbServiceCode.BALIKBAYAN) PickupPayment.Unknown
+                else PickupPayment.None
+            due > 0 -> PickupPayment.Collect(due, t.pickupCurrency ?: "PHP")
+            t.pickupPaidOnline -> PickupPayment.PaidOnline
+            else -> PickupPayment.None
+        }
+    }
+    val cashReceived: Boolean get() = tickedPayment != null && tickedPayment == payment
+    val canConfirm: Boolean get() = awbScanned && !awbMismatch && addendumHold == null &&
+        payment != PickupPayment.Unknown && (payment !is PickupPayment.Collect || cashReceived)
 }
 
 @HiltViewModel
@@ -74,19 +102,58 @@ class PickupViewModel @Inject constructor(
     private val _uiState = MutableStateFlow(PickupUiState())
     val uiState: StateFlow<PickupUiState> = _uiState.asStateFlow()
 
+    private var taskJob: Job? = null
+
     fun load(taskId: String) {
+        taskJob?.cancel()
+        taskJob = viewModelScope.launch {
+            var opened = false
+            // Followed, not read once: the amount due can change while open.
+            repo.observeTask(taskId).filterNotNull().collect { task ->
+                if (!opened) {
+                    opened = true
+                    onOpened(taskId, task)
+                } else {
+                    _uiState.update {
+                        val next = it.copy(task = task)
+                        // A changed amount clears the tick for good.
+                        if (next.cashReceived) next else next.copy(tickedPayment = null)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun onOpened(taskId: String, task: TaskEntity) {
+        // Auto-confirm AWB when there's no scannable tracking number.
+        // task.awb falls back to shipmentId (a UUID) when no real AWB was
+        // assigned — drivers can't scan a UUID. Treat blank or UUID-format
+        // AWBs as "no scan required" so the Confirm button is immediately
+        // active. Real carrier AWBs (e.g. CM-PHL-S0012345) still require
+        // the driver to scan or type them.
+        val awbIsReal = task.awb.isNotBlank() && !isUuidFormat(task.awb)
+        _uiState.update { it.copy(task = task, awbScanned = !awbIsReal, awbMismatch = false) }
         viewModelScope.launch {
-            val task = repo.observeTask(taskId).filterNotNull().first()
-            // Auto-confirm AWB when there's no scannable tracking number.
-            // task.awb falls back to shipmentId (a UUID) when no real AWB was
-            // assigned — drivers can't scan a UUID. Treat blank or UUID-format
-            // AWBs as "no scan required" so the Confirm button is immediately
-            // active. Real carrier AWBs (e.g. CM-PHL-S0012345) still require
-            // the driver to scan or type them.
-            val awbIsReal = task.awb.isNotBlank() && !isUuidFormat(task.awb)
-            _uiState.update { it.copy(task = task, awbScanned = !awbIsReal, awbMismatch = false) }
             repo.transitionToInProgress(taskId)
             checkAddendum()
+        }
+        refreshPayment()
+    }
+
+    /** Ask the server again what is due at this pickup. */
+    fun refreshPayment() {
+        val taskId = _uiState.value.task?.id ?: return
+        viewModelScope.launch {
+            _uiState.update { it.copy(paymentChecking = true) }
+            runCatching { repo.refreshPickupPayment(taskId) }
+            _uiState.update { it.copy(paymentChecking = false) }
+        }
+    }
+
+    /** "I received this amount in cash." */
+    fun onCashReceived(received: Boolean) {
+        _uiState.update {
+            it.copy(tickedPayment = (it.payment as? PickupPayment.Collect).takeIf { received })
         }
     }
 
@@ -146,7 +213,9 @@ class PickupViewModel @Inject constructor(
     fun confirmPickup(taskId: String, auditDims: BoxAuditDims? = null) {
         val state = _uiState.value
         val task  = state.task ?: return
-        if (!state.canConfirm) return
+        if (!state.canConfirm || state.isConfirming || state.isCompleted) return
+        // Fixed here, with the tap: the queued submit carries this figure.
+        val cashCents = (state.payment as? PickupPayment.Collect)?.cents
 
         // Capture ISO-8601 device timestamp at the moment the driver taps Confirm.
         // This is the canonical chain-of-custody event time forwarded to the POP
@@ -154,7 +223,7 @@ class PickupViewModel @Inject constructor(
         val deviceTimestamp = DateTimeFormatter.ISO_INSTANT.format(Instant.now())
 
         viewModelScope.launch {
-            _uiState.update { it.copy(isConfirming = true) }
+            _uiState.update { it.copy(isConfirming = true, error = null) }
             // Use real GPS when available; fall back to task coordinates when device
             // has no fix (cold start, GPS blocked indoors). The backend geofence gate
             // is the authoritative accuracy check — we just provide the best fix we have.
@@ -184,6 +253,7 @@ class PickupViewModel @Inject constructor(
                     volumetricWeightKg = auditDims?.volumetricWeightKg,
                     boxQuantity        = auditDims?.quantity,
                     dimensionIntegrity = auditDims?.integrity,
+                    cashCollectedCents = cashCents,
                 )
             }.onSuccess {
                 // Set isCompleted=true and let the UI drive navigation via the
@@ -192,7 +262,7 @@ class PickupViewModel @Inject constructor(
                 // "Pickup Confirmed" screen never renders (race condition).
                 _uiState.update { it.copy(isConfirming = false, isCompleted = true) }
             }.onFailure { e ->
-                _uiState.update { it.copy(isConfirming = false, error = e.message) }
+                _uiState.update { it.copy(isConfirming = false, error = e.message, tickedPayment = null) }
             }
         }
     }

@@ -47,6 +47,7 @@ class PickupHardStopTest {
         Dispatchers.setMain(UnconfinedTestDispatcher())
         every { repo.observeTask("t1") } returns flowOf(task)
         coEvery { repo.transitionToInProgress("t1") } just runs
+        coEvery { repo.refreshPickupPayment("t1") } returns true
     }
 
     @AfterEach fun tearDown() { Dispatchers.resetMain() }

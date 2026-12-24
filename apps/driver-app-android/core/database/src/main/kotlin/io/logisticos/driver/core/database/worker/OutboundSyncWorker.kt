@@ -407,18 +407,28 @@ class OutboundSyncWorker @AssistedInject constructor(
                 val boxQuantity        = payload["boxQuantity"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }?.toIntOrNull()
                 val dimensionIntegrity = payload["dimensionIntegrity"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
 
-                val popResp = podApi.initiatePop(
-                    InitiatePopRequest(
-                        shipmentId      = shipmentId,
-                        taskId          = taskId,
-                        captureLat      = captureLat,
-                        captureLng      = captureLng,
-                        pickupLat       = pickupLat,
-                        pickupLng       = pickupLng,
-                        deviceTimestamp = deviceTs,
-                        serviceCode     = serviceCode,
+                // As confirmed by the driver then; absent on items from older builds.
+                val cashCents = payload["cashCollectedCents"]?.jsonPrimitive?.contentOrNull?.toLongOrNull()
+
+                val popResp = try {
+                    podApi.initiatePop(
+                        InitiatePopRequest(
+                            shipmentId      = shipmentId,
+                            taskId          = taskId,
+                            captureLat      = captureLat,
+                            captureLng      = captureLng,
+                            pickupLat       = pickupLat,
+                            pickupLng       = pickupLng,
+                            deviceTimestamp = deviceTs,
+                            serviceCode     = serviceCode,
+                        )
                     )
-                )
+                } catch (e: retrofit2.HttpException) {
+                    val refused = PickupRejection.of(e) as? PickupRejection.Refused ?: throw e
+                    taskDao.reopenRefusedPickup(taskId, refused.reason)
+                    syncQueueDao.remove(item.id)
+                    return
+                }
                 val popId = popResp.data.popId
 
                 // Upload pickup photo to R2 if one was captured offline.
@@ -461,9 +471,11 @@ class OutboundSyncWorker @AssistedInject constructor(
                     }
                 }
 
-                podApi.submitPop(
+                try {
+                    podApi.submitPop(
                     popId,
                     SubmitPopRequest(
+                        cashCollectedCents = cashCents,
                         scannedBarcode     = scannedBarcode,
                         deviceTimestamp    = deviceTs,
                         photoS3Key         = photoS3Key,
@@ -476,7 +488,18 @@ class OutboundSyncWorker @AssistedInject constructor(
                         boxQuantity        = boxQuantity,
                         dimensionIntegrity = dimensionIntegrity,
                     )
-                )
+                    )
+                } catch (e: retrofit2.HttpException) {
+                    when (val rejection = PickupRejection.of(e)) {
+                        null -> throw e
+                        PickupRejection.AlreadySubmitted -> Unit // carry on to completion
+                        is PickupRejection.Refused -> {
+                            taskDao.reopenRefusedPickup(taskId, rejection.reason)
+                            syncQueueDao.remove(item.id)
+                            return
+                        }
+                    }
+                }
                 android.util.Log.d(
                     "OutboundSyncWorker",
                     "POP submitted: pop_id=$popId task=$taskId has_photo=${photoS3Key != null}"
