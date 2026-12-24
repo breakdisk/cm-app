@@ -83,6 +83,31 @@ test("a lost answer leads to the first order, not a second one", async () => {
   assert.deepEqual(paths(calls), [`GET ${B}/b1`, "GET /v1/omnideliv/orders"]);
 });
 
+test("changing the basket after a lost answer still leads to the first order", async () => {
+  shop(3200, (c) => (c.path === CHECKOUT ? new TypeError("offline") : undefined));
+  await placeOrder(order());
+
+  const calls = shop(6400, (c) => {
+    if (c.method === "GET" && c.path === `${B}/b1`) {
+      return json({ id: "b1", status: "confirmed", goods_total_cents: 3200 });
+    }
+    if (c.path === "/v1/omnideliv/orders") return json([{ order_id: "o9", basket_id: "b1" }]);
+  });
+  const changed = order({ cart: [line("rice", "Rice bowl", 2)], shownTotalCents: 11300 });
+  assert.deepEqual(await placeOrder(changed), { kind: "placed", orderId: "o9" });
+  assert.equal(calls.filter((c) => c.method === "POST").length, 0);
+});
+
+test("a changed basket that was never ordered is sent as a new one", async () => {
+  shop(3200, (c) => (c.path === CHECKOUT ? text("no courier", 503) : undefined));
+  assert.deepEqual(await placeOrder(order()), { kind: "no_courier" });
+
+  const calls = shop(6400);
+  const changed = order({ cart: [line("rice", "Rice bowl", 2)], shownTotalCents: 11300 });
+  assert.deepEqual(await placeOrder(changed), { kind: "placed", orderId: "o1" });
+  assert.deepEqual(paths(calls).slice(0, 2), [`GET ${B}/b1`, `POST ${B}`]);
+});
+
 test("'already ordered' from checkout shows that order", async () => {
   shop(3200, (c) => {
     if (c.path === CHECKOUT) return text("this basket has already been ordered", 409);
@@ -162,7 +187,7 @@ test("a changed basket in the browser gets a new one on the server", async () =>
   await placeOrder(order());
   const calls = shop(6400);
   await placeOrder(order({ cart: [line("rice", "Rice bowl", 2)], shownTotalCents: 11300 }));
-  assert.equal(paths(calls)[0], `POST ${B}`);
+  assert.deepEqual(paths(calls).slice(0, 2), [`GET ${B}/b1`, `POST ${B}`]);
 });
 
 test("a dish the server refuses is named", async () => {
