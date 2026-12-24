@@ -63,3 +63,8 @@ test("a dish with a photo is served, with its name in the page for crawlers", as
   assert.match(out, /Chicken Adobo/);
   assert.match(out, /https:\/\/example\.test\/adobo\.jpg/);
 });
+
+// An event handler passed from the page into a client component fails only here.
+test("an orderable storefront is served too", async () => {
+  await page({ tenant_slug: "acme", ordering: { enabled: true, reason: null }, delivery_fee_cents: 4900 });
+});

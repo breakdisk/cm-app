@@ -7,9 +7,8 @@
  * once there, but the menu itself is one thing and should look like one thing.
  *
  * `onAdd` is what separates them. With it, this is an ordering surface; without
- * it, a read-only menu. The public storefront passes nothing, because ordering
- * there needs a customer principal that does not exist yet — see the note in
- * `app/s/[slug]/page.tsx`.
+ * it, a read-only menu. The public storefront passes it only where the store
+ * takes web orders, through `storefront-order.tsx`.
  *
  * Deliberately not a client component. It renders from props, holds no state
  * and handles no browser event of its own (that fails the public page, see
