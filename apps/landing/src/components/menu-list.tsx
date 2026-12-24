@@ -11,13 +11,15 @@
  * there needs a customer principal that does not exist yet — see the note in
  * `app/s/[slug]/page.tsx`.
  *
- * Deliberately not a client component. It renders from props and holds no
- * state, so the public storefront can render it on the server (which is what
- * lets a social crawler see the menu) while the diner page uses the identical
- * markup inside its own client tree.
+ * Deliberately not a client component. It renders from props, holds no state
+ * and handles no browser event of its own (that fails the public page, see
+ * `menu-photo.tsx`), so the public storefront can render it on the server
+ * (which is what lets a social crawler see the menu) while the diner page uses
+ * the identical markup inside its own client tree.
  */
 import { Plus } from "lucide-react";
 
+import { MenuPhoto } from "@/components/menu-photo";
 import type { ModifierGroup } from "@/lib/modifiers";
 
 /** The subset both callers actually have. */
@@ -93,23 +95,7 @@ export function MenuList({
                 key={item.item_id}
                 className="flex items-center gap-3 rounded-xl border border-white/10 bg-white/[0.03] p-3"
               >
-                {item.photo_url && (
-                  /* The photo route streams bytes from object storage on a
-                     different origin, which next/image cannot optimise without
-                     a remotePatterns entry per tenant. */
-                  // eslint-disable-next-line @next/next/no-img-element
-                  <img
-                    src={item.photo_url}
-                    alt=""
-                    loading="lazy"
-                    className="h-14 w-14 shrink-0 rounded-lg object-cover"
-                    // A broken photo must not leave a torn icon on a menu. If
-                    // the object is missing, the row simply reads as text.
-                    onError={(e) => {
-                      e.currentTarget.style.display = "none";
-                    }}
-                  />
-                )}
+                {item.photo_url && <MenuPhoto src={item.photo_url} />}
                 <div className="min-w-0 flex-1">
                   <p className="truncate text-sm font-medium text-white">{item.name}</p>
                   <p className="text-sm text-white/50">{money(item.price_cents)}</p>
