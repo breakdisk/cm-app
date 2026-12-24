@@ -8,6 +8,7 @@
  */
 import { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import { AlertTriangle, ChevronRight, Loader2, Plus, Store, Utensils } from "lucide-react";
 
 import { VenueForm } from "@/components/venues/venue-form";
@@ -45,11 +46,29 @@ export default function VenuesPage() {
   const [loaded, setLoaded] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
+  /** Venues known to have no store. One that could not be checked is not in it. */
+  const [storeless, setStoreless] = useState<ReadonlySet<string>>(new Set());
+  const router = useRouter();
 
   const refresh = useCallback(async () => {
     try {
-      setVenues(await venuesApi.list());
+      const list = await venuesApi.list();
+      setVenues(list);
       setError(null);
+      // The list does not say who sells where, so each venue is asked. Best
+      // effort: a check that fails shows no warning rather than a false one.
+      void Promise.allSettled(list.map((v) => venuesApi.vendors(v.venue_id))).then((rs) =>
+        setStoreless(
+          new Set(
+            list
+              .filter((_, i) => {
+                const r = rs[i];
+                return r.status === "fulfilled" && r.value.length === 0;
+              })
+              .map((v) => v.venue_id),
+          ),
+        ),
+      );
     } catch (e) {
       setError(e instanceof Error ? e.message : "Could not load venues");
     } finally {
@@ -84,10 +103,9 @@ export default function VenuesPage() {
       {creating && (
         <VenueForm
           onCancel={() => setCreating(false)}
-          onCreated={(v) => {
-            setCreating(false);
-            setVenues((vs) => [v, ...vs]);
-          }}
+          // Straight to the venue: it has no store and no tables yet, and both
+          // are added there. Returning to this list looked finished.
+          onCreated={(v) => router.push(`/venues/${v.venue_id}`)}
         />
       )}
 
@@ -113,7 +131,12 @@ export default function VenuesPage() {
       ) : (
         <ul className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
           {venues.map((v) => {
-            const warning = notOrderableReason(v);
+            const warnings = [
+              storeless.has(v.venue_id)
+                ? "No store added — diners who scan see an empty menu."
+                : null,
+              notOrderableReason(v),
+            ].filter((w): w is string => w !== null);
             return (
               <li key={v.venue_id}>
                 <Link
@@ -143,15 +166,18 @@ export default function VenuesPage() {
 
                   <p className="text-xs text-white/50">{hoursSummary(v)}</p>
 
-                  {warning && (
+                  {warnings.map((warning, i) => (
                     // Operator-only. A diner gets one indistinguishable 404 for
-                    // every one of these — this is the other half of that
+                    // every refused scan — this is the other half of that
                     // decision, so the person who can fix it is told.
-                    <p className="mt-auto flex items-start gap-1.5 rounded-lg border border-amber-signal/25 bg-amber-signal/10 px-2.5 py-1.5 text-[11px] leading-snug text-amber-signal">
+                    <p
+                      key={warning}
+                      className={`${i === 0 ? "mt-auto " : ""}flex items-start gap-1.5 rounded-lg border border-amber-signal/25 bg-amber-signal/10 px-2.5 py-1.5 text-[11px] leading-snug text-amber-signal`}
+                    >
                       <AlertTriangle className="mt-px h-3.5 w-3.5 shrink-0" />
                       {warning}
                     </p>
-                  )}
+                  ))}
                 </Link>
               </li>
             );
