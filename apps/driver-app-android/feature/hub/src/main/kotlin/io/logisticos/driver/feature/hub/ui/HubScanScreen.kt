@@ -1,7 +1,16 @@
 package io.logisticos.driver.feature.hub.ui
 
 import android.Manifest
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.SystemClock
+import android.provider.Settings
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.lifecycle.ProcessCameraProvider
@@ -28,12 +37,16 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.hilt.navigation.compose.hiltViewModel
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import com.google.mlkit.vision.barcode.BarcodeScanning
 import com.google.mlkit.vision.common.InputImage
 import io.logisticos.driver.core.designsystem.*
 import io.logisticos.driver.feature.hub.domain.HubScanType
+import io.logisticos.driver.feature.hub.domain.RepeatedCodeFilter
 import io.logisticos.driver.feature.hub.presentation.HubScanViewModel
 import io.logisticos.driver.feature.scanner.domain.ScanResult
 
@@ -253,10 +266,23 @@ private fun CameraSection(
     val c = LocalMoveColors.current
     val context       = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
-    val hasCameraPermission = remember(context) {
-        ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
-                PackageManager.PERMISSION_GRANTED
+    var hasCameraPermission by remember { mutableStateOf(context.hasCameraPermission()) }
+    val permissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted -> hasCameraPermission = granted }
+
+    LaunchedEffect(Unit) {
+        if (!hasCameraPermission) permissionLauncher.launch(Manifest.permission.CAMERA)
     }
+    // It may have been turned on in Settings meanwhile.
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) hasCameraPermission = context.hasCameraPermission()
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+    val repeatedCodes = remember { RepeatedCodeFilter() }
 
     if (hasCameraPermission) {
         AndroidView(
@@ -278,7 +304,9 @@ private fun CameraSection(
                         scanner.process(image)
                             .addOnSuccessListener { codes ->
                                 codes.firstOrNull()?.rawValue?.let { raw ->
-                                    onScanResult(ScanResult(raw, "qr"))
+                                    if (repeatedCodes.isNew(raw, SystemClock.elapsedRealtime())) {
+                                        onScanResult(ScanResult(raw, "qr"))
+                                    }
                                 }
                             }
                             .addOnCompleteListener { imageProxy.close() }
@@ -294,8 +322,41 @@ private fun CameraSection(
             }
         )
     } else {
-        Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
-            Text("Camera permission is off — type the AWB below.", color = c.muted, fontSize = 14.sp)
+        Column(
+            modifier = Modifier.fillMaxSize().padding(24.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(14.dp, Alignment.CenterVertically),
+        ) {
+            Text("The camera is off. Turn it on to scan, or type the AWB below.", color = c.muted, fontSize = 14.sp)
+            MoveBigButton(
+                label = "TURN ON CAMERA",
+                onClick = {
+                    // Android stops asking after a second refusal; then only Settings can turn it on.
+                    val activity = context.findActivity()
+                    if (activity != null &&
+                        ActivityCompat.shouldShowRequestPermissionRationale(activity, Manifest.permission.CAMERA)
+                    ) {
+                        permissionLauncher.launch(Manifest.permission.CAMERA)
+                    } else {
+                        context.startActivity(
+                            Intent(
+                                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                Uri.fromParts("package", context.packageName, null),
+                            )
+                        )
+                    }
+                },
+                height = 52.dp,
+            )
         }
     }
+}
+
+private fun Context.hasCameraPermission() =
+    ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+
+private tailrec fun Context.findActivity(): Activity? = when (this) {
+    is Activity       -> this
+    is ContextWrapper -> baseContext.findActivity()
+    else              -> null
 }
