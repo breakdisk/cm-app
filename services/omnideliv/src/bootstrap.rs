@@ -134,6 +134,8 @@ pub async fn run() -> anyhow::Result<()> {
     // startup.
     let payments: Arc<dyn OrderPayments> = Arc::new(OmniPaymentsClient::new(cfg.payments_url.clone()));
 
+    let orders: Arc<dyn OrderRepository> = Arc::new(PgOrderRepository::new(pool.clone()));
+
     let checkout = Arc::new(CheckoutService::new(
         Arc::new(PgBasketRepository::new(pool.clone())),
         Arc::new(PgVendorRepository::new(pool.clone())),
@@ -142,10 +144,12 @@ pub async fn run() -> anyhow::Result<()> {
         // call with the caller's tenant. See field_ops_dispatch.rs.
         field_ops.clone(),
         payments.clone(),
+        orders.clone(),
         cfg.payment_currency.clone(),
         cfg.payment_return_url_base.clone(),
-    ).with_tariff(cfg.tariff()));
-    let orders: Arc<dyn OrderRepository> = Arc::new(PgOrderRepository::new(pool.clone()));
+    )
+    .with_tariff(cfg.tariff())
+    .with_max_delivery_km(cfg.max_delivery_km));
     let telemetry: Arc<dyn TelemetryRepository> = Arc::new(PgTelemetryRepository::new(pool.clone()));
 
     // One vendor repository Arc held directly on AppState, for the tracking

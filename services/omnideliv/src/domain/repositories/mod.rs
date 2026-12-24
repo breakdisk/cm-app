@@ -290,6 +290,8 @@ pub trait CatalogRepository: Send + Sync {
 #[derive(Debug, Clone)]
 pub struct OrderSummary {
     pub id:                Uuid,
+    /// Lets a client that lost the checkout answer find the order it made.
+    pub basket_id:         Uuid,
     pub status:            String,
     /// The breakdown a receipt needs. Already columns on `omnideliv.orders` —
     /// the list simply never selected them, so a customer could see what they
@@ -386,6 +388,11 @@ pub trait OrderRepository: Send + Sync {
     /// concern, not a customer request, and scoping it per tenant would mean
     /// the sweep only runs for tenants someone remembered to enumerate.
     async fn find_awaiting_courier(&self) -> anyhow::Result<Vec<Order>>;
+
+    /// This customer's cash deliveries that have not ended.
+    async fn count_open_cash(&self, _tenant_id: Uuid, _customer_id: Uuid) -> anyhow::Result<i64> {
+        Ok(0)
+    }
 
     /// Failed (or cancelled) orders whose money has not yet been confirmed back
     /// to the customer: `payment_status` is `authorized` on an online order (the

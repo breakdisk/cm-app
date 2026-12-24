@@ -9,11 +9,13 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 use crate::application::services::order_payments::OrderPayments;
-use crate::domain::entities::{Fulfilment, 
-    Basket, BasketStatus, ConsolidationPlan, Order, PaymentMethod, PendingStop, Tariff,
-    TemperatureClass, VendorLeg,
+use crate::config::DEFAULT_MAX_DELIVERY_KM;
+use crate::domain::entities::eta::{haversine_km, LatLng};
+use crate::domain::entities::{
+    Basket, BasketStatus, ConsolidationPlan, Fulfilment, Order, OrderSource, PaymentMethod,
+    PendingStop, Tariff, TemperatureClass, VendorLeg,
 };
-use crate::domain::repositories::{BasketRepository, VendorRepository};
+use crate::domain::repositories::{BasketRepository, OrderRepository, VendorRepository};
 
 #[derive(Debug, thiserror::Error)]
 pub enum CheckoutError {
@@ -35,9 +37,20 @@ pub enum CheckoutError {
     /// placed; the customer should look at the basket again and retry.
     #[error("your basket changed while checking out — review it and try again")]
     BasketChanged,
+    #[error("This store is not taking orders online yet.")]
+    OrderingOff,
+    #[error("That address is too far from the store. It delivers within {limit_km} km.")]
+    TooFar { limit_km: f64 },
+    #[error(
+        "You already have {MAX_OPEN_CASH_ORDERS} orders on the way. You can order again once one arrives."
+    )]
+    TooManyOpenOrders,
     #[error(transparent)]
     Other(#[from] anyhow::Error),
 }
+
+/// Unfinished cash orders one customer may have before a web order is refused.
+pub const MAX_OPEN_CASH_ORDERS: i64 = 2;
 
 /// How far the first offer reaches. The recovery sweep widens from here.
 pub const FIRST_OFFER_RADIUS_KM: f64 = 5.0;
@@ -175,6 +188,8 @@ pub struct CheckoutService {
     vendors:  Arc<dyn VendorRepository>,
     dispatch: Arc<dyn CourierDispatch>,
     payments: Arc<dyn OrderPayments>,
+    /// Read only, for the open-order limit.
+    orders:   Arc<dyn OrderRepository>,
     /// The currency every `authorize` call is opened in. One value for the
     /// whole service rather than per-request: OmniDeliv has no multi-currency
     /// concept anywhere else in this crate (baskets, prices and fees are all
@@ -187,6 +202,7 @@ pub struct CheckoutService {
     /// landing page can look the order back up.
     payment_return_url_base: String,
     tariff: Tariff,
+    max_delivery_km: f64,
 }
 
 impl CheckoutService {
@@ -195,17 +211,24 @@ impl CheckoutService {
         vendors: Arc<dyn VendorRepository>,
         dispatch: Arc<dyn CourierDispatch>,
         payments: Arc<dyn OrderPayments>,
+        orders: Arc<dyn OrderRepository>,
         currency: String,
         payment_return_url_base: String,
     ) -> Self {
         Self {
-            baskets, vendors, dispatch, payments, currency, payment_return_url_base,
+            baskets, vendors, dispatch, payments, orders, currency, payment_return_url_base,
             tariff: Tariff::default(),
+            max_delivery_km: DEFAULT_MAX_DELIVERY_KM,
         }
     }
 
     pub fn with_tariff(mut self, tariff: Tariff) -> Self {
         self.tariff = tariff;
+        self
+    }
+
+    pub fn with_max_delivery_km(mut self, km: f64) -> Self {
+        self.max_delivery_km = km;
         self
     }
 
@@ -250,13 +273,14 @@ impl CheckoutService {
         delivery_note: Option<&str>,
         payment_method: PaymentMethod,
         fulfilment: Fulfilment,
+        source: OrderSource,
     ) -> Result<PlaceOutcome, CheckoutError> {
         let mut claimed = false;
         let result = self
             .place_claimed(
                 &mut claimed, tenant_id, customer_id, basket_id, tip_cents, delivery_lat,
                 delivery_lng, customer_login, customer_phone_claim, delivery_note,
-                payment_method, fulfilment,
+                payment_method, fulfilment, source,
             )
             .await;
         // Handed back ONLY when nothing left this service. `NoCourier` is an
@@ -289,6 +313,7 @@ impl CheckoutService {
         delivery_note: Option<&str>,
         payment_method: PaymentMethod,
         fulfilment: Fulfilment,
+        source: OrderSource,
     ) -> Result<PlaceOutcome, CheckoutError> {
         let basket: Basket = self
             .baskets
@@ -341,6 +366,23 @@ impl CheckoutService {
                 return Err(CheckoutError::VendorUnavailable(*vendor_id));
             }
 
+            // A diner is already in the room: neither rule below is about them.
+            if fulfilment.needs_a_courier() {
+                if source == OrderSource::Web && !vendor.takes_web_orders() {
+                    return Err(CheckoutError::OrderingOff);
+                }
+                // A store never placed on the map is left unlimited for the app,
+                // which took its orders before there was a limit.
+                if (vendor.has_location() || source == OrderSource::Web)
+                    && haversine_km(
+                        LatLng { lat: vendor.lat, lng: vendor.lng },
+                        LatLng { lat: delivery_lat, lng: delivery_lng },
+                    ) > self.max_delivery_km
+                {
+                    return Err(CheckoutError::TooFar { limit_km: self.max_delivery_km });
+                }
+            }
+
             legs.push(VendorLeg::settle(tenant_id, vendor.id, *subtotal, vendor.commission_bps));
             let temp = temperature_for(&vendor);
             card_stops.push(CardStop {
@@ -353,6 +395,21 @@ impl CheckoutService {
                 prep_time_minutes: vendor.prep_time_minutes,
                 temperature_class: temp,
             });
+        }
+
+        // Here rather than in the handler so that a basket already ordered still
+        // answers `AlreadyPlaced`: a retry after a lost answer must find its order.
+        if source == OrderSource::Web
+            && payment_method == PaymentMethod::Cod
+            && fulfilment.needs_a_courier()
+            && self
+                .orders
+                .count_open_cash(tenant_id, customer_id)
+                .await
+                .map_err(CheckoutError::Other)?
+                >= MAX_OPEN_CASH_ORDERS
+        {
+            return Err(CheckoutError::TooManyOpenOrders);
         }
 
         // `flat` means flat per order, not identical across baskets: both rise
@@ -379,6 +436,7 @@ impl CheckoutService {
         // No display name on the OTP path — identity has none to give, and a
         // fabricated one would be worse than an honest blank.
         .with_customer_contact(None, customer_phone)
+        .with_source(source)
         // The one field the customer types. Cleaned and bounded here rather
         // than trusted: it reaches a courier's screen verbatim.
         .with_delivery_note(crate::domain::entities::order::clean_delivery_note(delivery_note));
@@ -775,6 +833,27 @@ mod place_tests {
         }
     }
 
+    /// Answers only the open-order count.
+    struct FakeOrders(i64);
+    #[async_trait::async_trait]
+    impl OrderRepository for FakeOrders {
+        async fn save(&self, _o: &Order) -> anyhow::Result<()> { unreachable!() }
+        async fn find_by_id(&self, _t: Uuid, _id: Uuid) -> anyhow::Result<Option<Order>> {
+            unreachable!()
+        }
+        async fn find_awaiting_courier(&self) -> anyhow::Result<Vec<Order>> { unreachable!() }
+        async fn count_open_cash(&self, _t: Uuid, _c: Uuid) -> anyhow::Result<i64> { Ok(self.0) }
+        async fn mark_escalated(&self, _t: Uuid, _id: Uuid) -> anyhow::Result<bool> {
+            unreachable!()
+        }
+        async fn list_escalated(
+            &self, _t: Uuid,
+        ) -> anyhow::Result<Vec<crate::domain::repositories::EscalatedOrder>> { unreachable!() }
+        async fn list_summaries_for_customer(
+            &self, _t: Uuid, _c: Uuid, _l: i64,
+        ) -> anyhow::Result<Vec<crate::domain::repositories::OrderSummary>> { unreachable!() }
+    }
+
     fn service(
         dispatch: Arc<FakeDispatch>, payments: Arc<FakePayments>, vendor: Vendor, basket: Basket,
     ) -> CheckoutService {
@@ -790,6 +869,7 @@ mod place_tests {
             Arc::new(FakeVendors(vendor)),
             dispatch,
             payments,
+            Arc::new(FakeOrders(0)),
             "AED".to_string(),
             "https://app.omnideliv.test/payment/return".to_string(),
         )
@@ -809,7 +889,7 @@ mod place_tests {
 
         let outcome = svc
             .place(tenant_id, b.customer_id, b.id, 4_000, 14.5995, 120.9842, "customer@demo.com", None, None,
-                   PaymentMethod::Cod, Fulfilment::Delivery)
+                   PaymentMethod::Cod, Fulfilment::Delivery, OrderSource::App)
             .await
             .expect("cod checkout succeeds");
 
@@ -851,7 +931,7 @@ mod place_tests {
 
         let outcome = svc
             .place(tenant_id, b.customer_id, b.id, 0, 0.0, 0.0, "diner@table", None, None,
-                   PaymentMethod::Online, Fulfilment::DineIn)
+                   PaymentMethod::Online, Fulfilment::DineIn, OrderSource::App)
             .await
             .expect("a diner may pay online");
 
@@ -886,7 +966,7 @@ mod place_tests {
 
         let outcome = svc
             .place(tenant_id, b.customer_id, b.id, 0, 0.0, 0.0, "diner@table", None, None,
-                   PaymentMethod::Cod, Fulfilment::DineIn)
+                   PaymentMethod::Cod, Fulfilment::DineIn, OrderSource::App)
             .await
             .expect("paying at the table succeeds");
 
@@ -910,7 +990,7 @@ mod place_tests {
 
         let outcome = svc
             .place(tenant_id, b.customer_id, b.id, 4_000, 14.5995, 120.9842, "customer@demo.com", None, None,
-                   PaymentMethod::Online, Fulfilment::Delivery)
+                   PaymentMethod::Online, Fulfilment::Delivery, OrderSource::App)
             .await
             .expect("online checkout succeeds");
 
@@ -944,7 +1024,7 @@ mod place_tests {
 
         let Err(err) = svc
             .place(tenant_id, Uuid::new_v4(), b.id, 0, 0.0, 0.0, "diner@table", None, None,
-                   PaymentMethod::Cod, Fulfilment::DineIn)
+                   PaymentMethod::Cod, Fulfilment::DineIn, OrderSource::App)
             .await else { panic!("a stranger cannot check out this basket") };
         assert!(matches!(err, CheckoutError::BasketNotFound(_)), "got {err:?}");
         assert!(baskets.claimed.lock().unwrap().is_empty(), "nothing is claimed for a stranger");
@@ -961,7 +1041,7 @@ mod place_tests {
 
         let Err(err) = svc
             .place(tenant_id, b.customer_id, b.id, 0, 14.5995, 120.9842, "c@d", None, None,
-                   PaymentMethod::Cod, Fulfilment::Delivery)
+                   PaymentMethod::Cod, Fulfilment::Delivery, OrderSource::App)
             .await else { panic!("a second order from one basket is refused") };
         assert!(matches!(err, CheckoutError::AlreadyPlaced), "got {err:?}");
         assert!(dispatch.cod_offered.lock().unwrap().is_empty(), "no second courier offer");
@@ -979,7 +1059,7 @@ mod place_tests {
 
         let Err(err) = svc
             .place(tenant_id, b.customer_id, b.id, 0, 0.0, 0.0, "c@d", None, None,
-                   PaymentMethod::Online, Fulfilment::DineIn)
+                   PaymentMethod::Online, Fulfilment::DineIn, OrderSource::App)
             .await else { panic!("the other checkout holds the basket") };
         assert!(matches!(err, CheckoutError::AlreadyPlaced), "got {err:?}");
         assert_eq!(*payments.authorize_calls.lock().unwrap(), 0, "no second hold");
@@ -1000,7 +1080,7 @@ mod place_tests {
 
         let Err(err) = svc
             .place(tenant_id, b.customer_id, b.id, 0, 14.5995, 120.9842, "c@d", None, None,
-                   PaymentMethod::Cod, Fulfilment::Delivery)
+                   PaymentMethod::Cod, Fulfilment::Delivery, OrderSource::App)
             .await else { panic!("the priced basket is stale") };
         assert!(matches!(err, CheckoutError::BasketChanged), "got {err:?}");
         assert!(dispatch.cod_offered.lock().unwrap().is_empty(), "nothing offered");
@@ -1018,7 +1098,7 @@ mod place_tests {
 
         let Err(err) = svc
             .place(tenant_id, b.customer_id, b.id, 0, 14.5995, 120.9842, "c@d", None, None,
-                   PaymentMethod::Cod, Fulfilment::Delivery)
+                   PaymentMethod::Cod, Fulfilment::Delivery, OrderSource::App)
             .await else { panic!("dispatch failed") };
         assert!(matches!(err, CheckoutError::Other(_)), "got {err:?}");
         assert_eq!(*baskets.released.lock().unwrap(), 0,
@@ -1036,7 +1116,7 @@ mod place_tests {
 
         let Err(err) = svc
             .place(tenant_id, b.customer_id, b.id, 0, 14.5995, 120.9842, "c@d", None, None,
-                   PaymentMethod::Cod, Fulfilment::Delivery)
+                   PaymentMethod::Cod, Fulfilment::Delivery, OrderSource::App)
             .await else { panic!("no courier") };
         assert!(matches!(err, CheckoutError::NoCourier), "got {err:?}");
         assert_eq!(baskets.claimed.lock().unwrap().as_slice(), &[b.version], "claimed at the priced version");
@@ -1054,10 +1134,159 @@ mod place_tests {
                                v, baskets.clone());
 
         svc.place(tenant_id, b.customer_id, b.id, 0, 0.0, 0.0, "diner@table", None, None,
-                  PaymentMethod::Cod, Fulfilment::DineIn)
+                  PaymentMethod::Cod, Fulfilment::DineIn, OrderSource::App)
             .await
             .expect("placed");
         assert_eq!(baskets.claimed.lock().unwrap().as_slice(), &[b.version], "claimed at the priced version");
         assert_eq!(*baskets.released.lock().unwrap(), 0);
+    }
+
+
+    // ---- Web ordering rules ----
+
+    /// About 111.2 km of latitude to the degree.
+    fn north_of(v: &Vendor, km: f64) -> f64 {
+        v.lat + km / 111.195
+    }
+
+    fn web_on(mut v: Vendor) -> Vendor {
+        v.public_enabled = true;
+        v.web_ordering_enabled = true;
+        v.web_ordering_tenant_slug = Some("acme".into());
+        v
+    }
+
+    struct Attempt {
+        result:  Result<PlaceOutcome, CheckoutError>,
+        baskets: Arc<FakeBaskets>,
+        offers:  usize,
+    }
+
+    impl Attempt {
+        /// Refused with the basket still a draft and no courier asked.
+        fn refused(self) -> CheckoutError {
+            assert!(self.baskets.claimed.lock().unwrap().is_empty(), "the basket was claimed");
+            assert_eq!(self.offers, 0, "a courier was offered");
+            match self.result {
+                Err(e) => e,
+                Ok(_) => panic!("expected a refusal"),
+            }
+        }
+    }
+
+    async fn attempt(
+        vendor: Vendor, lat: f64, open: i64, source: OrderSource, fulfilment: Fulfilment,
+    ) -> Attempt {
+        let b = a_basket(tenant(), &vendor);
+        let baskets = Arc::new(FakeBaskets::of(b.clone()));
+        let dispatch = Arc::new(FakeDispatch::default());
+        let lng = vendor.lng;
+        let svc = CheckoutService::new(
+            baskets.clone(),
+            Arc::new(FakeVendors(vendor)),
+            dispatch.clone(),
+            Arc::new(FakePayments::default()),
+            Arc::new(FakeOrders(open)),
+            "AED".to_string(),
+            "https://app.omnideliv.test/payment/return".to_string(),
+        );
+        let result = svc
+            .place(tenant(), b.customer_id, b.id, 0, lat, lng, "c@d", None, None,
+                   PaymentMethod::Cod, fulfilment, source)
+            .await;
+        let offers = dispatch.cod_offered.lock().unwrap().len();
+        Attempt { result, baskets, offers }
+    }
+
+    #[tokio::test]
+    async fn a_web_order_needs_the_store_switched_on_and_an_app_order_does_not() {
+        let v = a_vendor(tenant());
+        let lat = v.lat;
+        let e = attempt(v.clone(), lat, 0, OrderSource::Web, Fulfilment::Delivery).await.refused();
+        assert!(matches!(e, CheckoutError::OrderingOff), "got {e:?}");
+
+        let app = attempt(v.clone(), lat, 0, OrderSource::App, Fulfilment::Delivery).await;
+        assert_eq!(app.result.expect("app order").order.source, OrderSource::App);
+
+        let web = attempt(web_on(v), lat, 0, OrderSource::Web, Fulfilment::Delivery).await;
+        assert_eq!(web.result.expect("web order").order.source, OrderSource::Web);
+    }
+
+    #[tokio::test]
+    async fn an_address_beyond_the_limit_is_refused_from_either_source() {
+        let v = web_on(a_vendor(tenant()));
+        for source in [OrderSource::App, OrderSource::Web] {
+            let e = attempt(v.clone(), north_of(&v, 10.5), 0, source, Fulfilment::Delivery)
+                .await
+                .refused();
+            assert!(matches!(e, CheckoutError::TooFar { .. }), "got {e:?}");
+            assert_eq!(
+                e.to_string(),
+                "That address is too far from the store. It delivers within 10 km.",
+            );
+            attempt(v.clone(), north_of(&v, 9.5), 0, source, Fulfilment::Delivery)
+                .await
+                .result
+                .expect("within the limit");
+        }
+    }
+
+    #[tokio::test]
+    async fn distance_does_not_apply_to_a_diner_or_an_unplaced_store_on_the_app() {
+        let v = a_vendor(tenant());
+        attempt(v.clone(), 0.0, 9, OrderSource::Web, Fulfilment::DineIn)
+            .await
+            .result
+            .expect("a diner is at the table");
+
+        let mut nowhere = web_on(v);
+        (nowhere.lat, nowhere.lng) = (0.0, 0.0);
+        attempt(nowhere.clone(), 45.0, 0, OrderSource::App, Fulfilment::Delivery)
+            .await
+            .result
+            .expect("no position, no limit for the app");
+        let e = attempt(nowhere, 45.0, 0, OrderSource::Web, Fulfilment::Delivery).await.refused();
+        assert!(matches!(e, CheckoutError::TooFar { .. }), "got {e:?}");
+    }
+
+    #[tokio::test]
+    async fn a_third_open_cash_order_is_refused_on_the_web_only() {
+        let v = web_on(a_vendor(tenant()));
+        let lat = v.lat;
+        let e = attempt(v.clone(), lat, 2, OrderSource::Web, Fulfilment::Delivery).await.refused();
+        assert!(matches!(e, CheckoutError::TooManyOpenOrders), "got {e:?}");
+        assert_eq!(
+            e.to_string(),
+            "You already have 2 orders on the way. You can order again once one arrives.",
+        );
+        for (open, source) in [(1, OrderSource::Web), (2, OrderSource::App)] {
+            attempt(v.clone(), lat, open, source, Fulfilment::Delivery)
+                .await
+                .result
+                .expect("allowed");
+        }
+    }
+
+    /// A retry after a lost answer finds the basket ordered, even when that
+    /// order is the one that reached the limit.
+    #[tokio::test]
+    async fn an_ordered_basket_answers_already_placed_before_the_limit() {
+        let v = web_on(a_vendor(tenant()));
+        let mut b = a_basket(tenant(), &v);
+        b.status = BasketStatus::Confirmed;
+        let svc = CheckoutService::new(
+            Arc::new(FakeBaskets::of(b.clone())),
+            Arc::new(FakeVendors(v.clone())),
+            Arc::new(FakeDispatch::default()),
+            Arc::new(FakePayments::default()),
+            Arc::new(FakeOrders(2)),
+            "AED".to_string(),
+            "https://app.omnideliv.test/payment/return".to_string(),
+        );
+        let result = svc
+            .place(tenant(), b.customer_id, b.id, 0, v.lat, v.lng, "c@d", None, None,
+                   PaymentMethod::Cod, Fulfilment::Delivery, OrderSource::Web)
+            .await;
+        assert!(matches!(result, Err(CheckoutError::AlreadyPlaced)));
     }
 }

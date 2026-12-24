@@ -5,9 +5,16 @@
 
 use uuid::Uuid;
 
-use logisticos_omnideliv::domain::entities::{Vendor, Vertical};
-use logisticos_omnideliv::domain::repositories::VendorRepository;
-use logisticos_omnideliv::infrastructure::db::PgVendorRepository;
+use logisticos_omnideliv::domain::entities::{
+    Basket, Fulfilment, Order, OrderSource, OrderStatus, PaymentMethod, Vendor, VendorLeg,
+    Vertical,
+};
+use logisticos_omnideliv::domain::repositories::{
+    BasketRepository, OrderRepository, VendorRepository,
+};
+use logisticos_omnideliv::infrastructure::db::{
+    PgBasketRepository, PgOrderRepository, PgVendorRepository,
+};
 
 async fn pool() -> Option<sqlx::PgPool> {
     let Ok(url) = std::env::var("DATABASE_URL") else {
@@ -82,4 +89,65 @@ async fn other_vendor_saves_leave_the_switch_alone() {
     assert!(repo.set_public_handle(v.tenant_id, &v).await.unwrap());
 
     assert_eq!(switch_of(&repo, &v).await, (true, Some("acme".into())));
+}
+
+async fn an_order(pool: &sqlx::PgPool, tenant: Uuid, customer: Uuid, vendor: Uuid) -> Order {
+    let basket = Basket::new(tenant, customer);
+    PgBasketRepository::new(pool.clone()).save(&basket).await.expect("save basket");
+    Order::place(
+        tenant, customer, basket.id, Uuid::new_v4(),
+        vec![VendorLeg::settle(tenant, vendor, 10_000, 1_500)], 4_900, 0, 3_500, 14.5, 121.0,
+    )
+}
+
+#[tokio::test]
+async fn only_unfinished_cash_deliveries_of_this_customer_are_open() {
+    let Some(pool) = pool().await else { return };
+    let vendors = PgVendorRepository::new(pool.clone());
+    let orders = PgOrderRepository::new(pool.clone());
+    let (tenant, customer) = (Uuid::new_v4(), Uuid::new_v4());
+    let vendor = a_vendor(&vendors, tenant).await.id;
+
+    let changes: [fn(&mut Order); 7] = [
+        |_| {},
+        |o| o.status = OrderStatus::Delivering,
+        |o| o.status = OrderStatus::Delivered,
+        |o| o.status = OrderStatus::Cancelled,
+        |o| o.status = OrderStatus::Failed,
+        |o| o.fulfilment = Fulfilment::DineIn,
+        |o| o.payment_method = PaymentMethod::Online,
+    ];
+    for change in changes {
+        let mut o = an_order(&pool, tenant, customer, vendor).await;
+        change(&mut o);
+        if o.fulfilment == Fulfilment::DineIn {
+            o = o.for_dine_in();
+        }
+        orders.save(&o).await.expect("save order");
+    }
+    let someone_else = an_order(&pool, tenant, Uuid::new_v4(), vendor).await;
+    orders.save(&someone_else).await.expect("save order");
+
+    assert_eq!(orders.count_open_cash(tenant, customer).await.unwrap(), 2);
+    assert_eq!(orders.count_open_cash(Uuid::new_v4(), customer).await.unwrap(), 0);
+}
+
+/// The source is fixed at checkout: a later save must not rewrite it.
+#[tokio::test]
+async fn an_order_keeps_where_it_came_from() {
+    let Some(pool) = pool().await else { return };
+    let vendors = PgVendorRepository::new(pool.clone());
+    let orders = PgOrderRepository::new(pool.clone());
+    let (tenant, customer) = (Uuid::new_v4(), Uuid::new_v4());
+    let vendor = a_vendor(&vendors, tenant).await.id;
+
+    let mut order = an_order(&pool, tenant, customer, vendor).await.with_source(OrderSource::Web);
+    orders.save(&order).await.unwrap();
+    order.source = OrderSource::App;
+    orders.save(&order).await.unwrap();
+
+    let got = orders.find_by_id(tenant, order.id).await.unwrap().expect("exists");
+    assert_eq!(got.source, OrderSource::Web);
+    let list = orders.list_summaries_for_customer(tenant, customer, 10).await.unwrap();
+    assert_eq!(list[0].basket_id, order.basket_id);
 }

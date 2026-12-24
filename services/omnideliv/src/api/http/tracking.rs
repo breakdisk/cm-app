@@ -352,6 +352,7 @@ async fn track(
 #[derive(Debug, serde::Serialize)]
 pub struct OrderListItem {
     pub order_id:          uuid::Uuid,
+    pub basket_id:         uuid::Uuid,
     pub status:            String,
     /// The breakdown a receipt needs. Already columns on `omnideliv.orders` —
     /// the list simply never selected them, so a customer could see what they
@@ -399,6 +400,7 @@ async fn my_orders(
             .into_iter()
             .map(|s| OrderListItem {
                 order_id:          s.id,
+                basket_id:         s.basket_id,
                 status:            s.status,
                 goods_total_cents:  s.goods_total_cents,
                 delivery_fee_cents: s.delivery_fee_cents,

@@ -7,7 +7,7 @@ use uuid::Uuid;
 
 use crate::api::http::AppState;
 use crate::application::services::{CheckoutError, PlaceOutcome};
-use crate::domain::entities::PaymentMethod;
+use crate::domain::entities::{OrderSource, PaymentMethod};
 
 #[derive(Debug, Deserialize)]
 pub struct CheckoutRequest {
@@ -40,6 +40,9 @@ pub struct CheckoutRequest {
     /// changes on its end.
     #[serde(default)]
     pub payment_method: PaymentMethod,
+    /// `"web"` from the public storefront. Absent means the app.
+    #[serde(default)]
+    pub source: OrderSource,
 }
 
 #[derive(Debug, Serialize)]
@@ -131,7 +134,8 @@ async fn checkout(
                    crate::domain::entities::Fulfilment::DineIn
                } else {
                    crate::domain::entities::Fulfilment::Delivery
-               })
+               },
+               req.source)
         .await
         .map_err(|e| match e {
             // A basket awaiting review is the client's cue to show Screen C,
@@ -146,6 +150,9 @@ async fn checkout(
             // No courier means no charge — 503 tells the client to retry rather
             // than to treat the basket as spent.
             CheckoutError::NoCourier => (StatusCode::SERVICE_UNAVAILABLE, e.to_string()),
+            CheckoutError::OrderingOff => (StatusCode::FORBIDDEN, e.to_string()),
+            CheckoutError::TooFar { .. } => (StatusCode::UNPROCESSABLE_ENTITY, e.to_string()),
+            CheckoutError::TooManyOpenOrders => (StatusCode::TOO_MANY_REQUESTS, e.to_string()),
             CheckoutError::Other(inner) => {
                 tracing::error!(err = %inner, "checkout failed");
                 (StatusCode::INTERNAL_SERVER_ERROR, "checkout failed".into())
@@ -205,4 +212,20 @@ async fn checkout(
         stops:             order.legs.len(),
         checkout_url,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_request_without_a_source_is_from_the_app() {
+        let body = |extra: &str| {
+            format!(r#"{{"basket_id":"00000000-0000-0000-0000-000000000001"{extra}}}"#)
+        };
+        let read = |extra: &str| serde_json::from_str::<CheckoutRequest>(&body(extra));
+        assert_eq!(read("").unwrap().source, OrderSource::App);
+        assert_eq!(read(r#","source":"web""#).unwrap().source, OrderSource::Web);
+        assert!(read(r#","source":"other""#).is_err());
+    }
 }
