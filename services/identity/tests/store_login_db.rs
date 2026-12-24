@@ -241,7 +241,8 @@ async fn a_pending_store_invite_does_not_change_another_portals_onboarding() {
     let e = email();
     w.invite(t, &e, &["store_clerk"]).await.expect("store");
     let c = w.exchange(&uid(), &e, "merchant").await.expect("merchant onboarding");
-    assert_eq!(c.roles, roles(&["merchant"]));
+    // Alone in a new tenant, so also its owner.
+    assert_eq!(c.roles, roles(&["merchant", "merchant_owner"]));
     assert_ne!(c.tenant_id, t);
 
     let e = email();
