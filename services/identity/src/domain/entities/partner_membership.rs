@@ -27,3 +27,12 @@ pub struct NewPartnerMembership {
 /// Roles a membership may carry. A label for what the person does for the
 /// partner; the permissions come from the user's platform roles.
 pub const MEMBERSHIP_ROLES: &[&str] = &["partner", "store_manager", "store_clerk", "store_rider"];
+
+/// The platform role a membership label stands for. A rider is a driver; the
+/// others are named alike.
+pub fn platform_role_for(membership_role: &str) -> &str {
+    match membership_role {
+        "store_rider" => "driver",
+        other => other,
+    }
+}

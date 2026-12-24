@@ -416,8 +416,13 @@ paths:
       description: |
         Internal. Blocked at the API gateway, reachable only inside the mesh.
         Idempotent on `(tenant_id, user_id, carrier_id)`: repeating the call
-        returns the existing active membership. Never reactivates: a suspended
-        membership answers 409, so a retried approval cannot undo a suspension.
+        returns the existing active membership. Without `reactivate` it never
+        reactivates: a suspended membership answers 409, so a retried approval
+        cannot undo a suspension. With `reactivate: true` a suspended membership
+        of this exact partner becomes active again, and a `store_manager` or
+        `store_clerk` role recorded on it is given back (never `driver`, and
+        not on an email address another account uses). Earlier sign-ins stay
+        ended.
         Also 409 when the user already has an active membership for a different
         carrier. `role` is one of `partner`, `store_manager`, `store_clerk`,
         `store_rider`.
@@ -775,6 +780,10 @@ components:
         role:
           type: string
           example: store_manager
+        reactivate:
+          type: boolean
+          default: false
+          description: Bring back a removed member of this partner.
       required: [tenant_id, user_id, carrier_id, role]
 
     ErrorResponse:

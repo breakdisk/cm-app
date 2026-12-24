@@ -108,10 +108,18 @@ async fn peer_server(peers: Peers) -> String {
                     return (StatusCode::CONFLICT, Json(json!({ "error": { "message": "suspended" } })));
                 }
                 let user = body["user_id"].as_str().expect("user").to_owned();
-                link.members.lock().expect("lock").entry(user).or_insert_with(|| {
+                let mut members = link.members.lock().expect("lock");
+                let m = members.entry(user).or_insert_with(|| {
                     json!({ "carrier_id": body["carrier_id"], "role": body["role"],
                             "status": "active", "user_active": true })
                 });
+                // As identity does: a suspended row comes back only when asked to.
+                if m["status"] == "suspended" {
+                    if body["reactivate"] != true {
+                        return (StatusCode::CONFLICT, Json(json!({ "error": { "message": "suspended" } })));
+                    }
+                    m["status"] = json!("active");
+                }
                 (StatusCode::OK, Json(json!({ "data": body })))
             }),
         )
@@ -613,6 +621,24 @@ async fn removing_a_member_frees_the_rider_then_the_membership_then_the_record()
     assert_eq!(w.peers.writes()[at..], ["identity-remove"], "only riders touch driver-ops");
     assert!(w.svc.members(w.tenant, store).await.expect("members").is_empty());
     assert!(matches!(remove(w.tenant, store, clerk).await, Err(AppError::NotFound { .. })), "a repeat");
+}
+
+#[tokio::test]
+async fn a_removed_or_half_removed_member_can_be_linked_again() {
+    let Some(w) = world().await else { return };
+    let store = w.store().await;
+    let clerk = w.link(store, "store_clerk").await;
+    let link = || w.svc.link_member(w.tenant, w.admin, store, clerk, "store_clerk");
+
+    w.svc.remove_member(w.tenant, w.admin, store, clerk).await.expect("remove");
+    link().await.expect("link again");
+    assert_eq!(w.svc.members(w.tenant, store).await.expect("members").len(), 1);
+
+    // Removed in identity, the record here left behind.
+    IdentityClient::new(w.url.clone(), "test-internal")
+        .remove_member(w.tenant, clerk, store).await.expect("identity only");
+    link().await.expect("link over the old record");
+    assert_eq!(w.svc.members(w.tenant, store).await.expect("members").len(), 1);
 }
 
 #[tokio::test]

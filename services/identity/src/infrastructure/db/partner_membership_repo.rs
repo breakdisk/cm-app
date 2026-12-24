@@ -3,9 +3,12 @@ use chrono::{DateTime, Utc};
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use super::user_repo::{holders_of, lock_email};
 use crate::domain::{
-    entities::{NewPartnerMembership, PartnerMembership, STORE_ROLES},
-    repositories::{PartnerBinding, PartnerMembershipRepository, UpsertOutcome},
+    entities::{platform_role_for, NewPartnerMembership, PartnerMembership, STORE_ROLES},
+    repositories::{
+        apply_role_change, PartnerBinding, PartnerMembershipRepository, Reactivation, RoleChange, UpsertOutcome,
+    },
 };
 
 /// The partial unique index that allows one active membership per user.
@@ -122,6 +125,86 @@ impl PartnerMembershipRepository for PgPartnerMembershipRepository {
         .await?;
         tx.commit().await?;
         Ok(true)
+    }
+
+    async fn reactivate(&self, new: &NewPartnerMembership) -> anyhow::Result<Reactivation> {
+        let mut tx = self.pool.begin().await?;
+        // The user row first, as `remove_member` takes it.
+        let user: Option<(String, Vec<String>)> = sqlx::query_as(
+            "SELECT email, roles FROM identity.users WHERE id = $1 AND tenant_id = $2 FOR UPDATE",
+        )
+        .bind(new.user_id)
+        .bind(new.tenant_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((email, roles)) = user else { return Ok(Reactivation::NotSuspended) };
+        let recorded: Option<String> = sqlx::query_scalar(
+            "SELECT role FROM identity.partner_memberships \
+             WHERE tenant_id = $1 AND user_id = $2 AND carrier_id = $3 AND status = 'suspended' FOR UPDATE",
+        )
+        .bind(new.tenant_id)
+        .bind(new.user_id)
+        .bind(new.carrier_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(recorded) = recorded else { return Ok(Reactivation::NotSuspended) };
+        let elsewhere: Option<Uuid> = sqlx::query_scalar(
+            "SELECT carrier_id FROM identity.partner_memberships \
+             WHERE tenant_id = $1 AND user_id = $2 AND status = 'active'",
+        )
+        .bind(new.tenant_id)
+        .bind(new.user_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some(carrier) = elsewhere {
+            return Ok(Reactivation::ConflictsWith(carrier));
+        }
+
+        if !roles.iter().any(|r| r == platform_role_for(&new.role)) {
+            if new.role != recorded || !STORE_ROLES.contains(&recorded.as_str()) {
+                return Ok(Reactivation::LacksRole);
+            }
+            lock_email(&mut tx, &email).await?;
+            let holders = holders_of(&mut tx, &email).await?;
+            let shared = holders.iter().any(|h| h.id.inner() != new.user_id);
+            let Some(me) = holders.into_iter().find(|h| h.id.inner() == new.user_id) else {
+                return Ok(Reactivation::NotSuspended);
+            };
+            let changed = match apply_role_change(me, &recorded, true, shared) {
+                RoleChange::Changed(u) => u,
+                RoleChange::EmailTaken => return Ok(Reactivation::EmailTaken),
+                _ => return Ok(Reactivation::MixedRoles),
+            };
+            sqlx::query("UPDATE identity.users SET roles = $2, updated_at = now() WHERE id = $1")
+                .bind(new.user_id)
+                .bind(&changed.roles)
+                .execute(&mut *tx)
+                .await?;
+        }
+
+        let updated = sqlx::query_as::<_, Row>(&format!(
+            "UPDATE identity.partner_memberships SET status = 'active', role = $4 \
+             WHERE tenant_id = $1 AND user_id = $2 AND carrier_id = $3 RETURNING {COLUMNS}"
+        ))
+        .bind(new.tenant_id)
+        .bind(new.user_id)
+        .bind(new.carrier_id)
+        .bind(&new.role)
+        .fetch_one(&mut *tx)
+        .await;
+        // A first link elsewhere does not take the user row, so the index decides.
+        if let Err(sqlx::Error::Database(e)) = &updated {
+            if e.constraint() == Some(ONE_ACTIVE_INDEX) {
+                drop(tx);
+                return match self.find_active(new.tenant_id, new.user_id).await? {
+                    Some(m) => Ok(Reactivation::ConflictsWith(m.carrier_id)),
+                    None => Err(anyhow::anyhow!("active membership vanished during reactivation; retry")),
+                };
+            }
+        }
+        let row = updated?;
+        tx.commit().await?;
+        Ok(Reactivation::Active(row.into()))
     }
 
     async fn upsert_active(&self, new: &NewPartnerMembership) -> anyhow::Result<UpsertOutcome> {

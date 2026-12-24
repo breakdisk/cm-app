@@ -73,20 +73,36 @@ impl IdentityClient {
 
     /// Idempotent. Returns the membership as identity stores it.
     pub async fn link_partner(&self, tenant_id: Uuid, user_id: Uuid, carrier_id: Uuid) -> AppResult<Value> {
-        self.link(tenant_id, user_id, carrier_id, "partner").await
+        self.post_membership(tenant_id, user_id, carrier_id, "partner", false).await
     }
 
-    /// [`Self::link_partner`] with the membership role given.
+    /// [`Self::link_partner`] with the membership role given, and bringing back
+    /// a removed member.
     pub async fn link(&self, tenant_id: Uuid, user_id: Uuid, carrier_id: Uuid, role: &str) -> AppResult<Value> {
+        self.post_membership(tenant_id, user_id, carrier_id, role, true).await
+    }
+
+    async fn post_membership(
+        &self,
+        tenant_id: Uuid,
+        user_id: Uuid,
+        carrier_id: Uuid,
+        role: &str,
+        reactivate: bool,
+    ) -> AppResult<Value> {
         let url = format!("{}/v1/internal/partner-memberships", self.base_url.trim_end_matches('/'));
+        let mut membership = json!({
+            "tenant_id": tenant_id, "user_id": user_id,
+            "carrier_id": carrier_id, "role": role,
+        });
+        if reactivate {
+            membership["reactivate"] = json!(true);
+        }
         let resp = self.http
             .post(&url)
             .header(internal::HEADER, &self.secret)
             .timeout(Duration::from_secs(10))
-            .json(&json!({
-                "tenant_id": tenant_id, "user_id": user_id,
-                "carrier_id": carrier_id, "role": role,
-            }))
+            .json(&membership)
             .send()
             .await
             .map_err(|e| unavailable(&e.to_string()))?;
