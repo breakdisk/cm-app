@@ -1,3 +1,4 @@
+use anyhow::Context;
 use serde::Deserialize;
 
 #[derive(Debug, Deserialize, Clone)]
@@ -43,6 +44,14 @@ impl Config {
     }
 }
 
+/// The key sign-in tokens are checked with, under the name every service reads
+/// it by. There is no default: without it the service does not start.
+pub fn jwt_secret(get: impl Fn(&str) -> Option<String>) -> anyhow::Result<String> {
+    get("AUTH__JWT_SECRET")
+        .filter(|secret| !secret.trim().is_empty())
+        .context("AUTH__JWT_SECRET env var not set or empty")
+}
+
 /// Where the services this one calls listen: `SERVICES__<NAME>_URL`, as every
 /// service in the stack names them, else the address the service has in
 /// `docker-compose.yml`.
@@ -79,7 +88,7 @@ impl ServiceUrls {
 mod tests {
     use std::collections::HashMap;
 
-    use super::ServiceUrls;
+    use super::{jwt_secret, ServiceUrls};
 
     const COMPOSE: &str = include_str!("../../../docker-compose.yml");
 
@@ -128,6 +137,20 @@ mod tests {
             (name == "SERVICES__MARKETING_URL").then(|| "http://elsewhere:1".to_owned())
         });
         assert_eq!(urls.marketing, "http://elsewhere:1");
+    }
+
+    #[test]
+    fn composes_settings_give_the_sign_in_key() {
+        let env = environment("business-logic");
+        let secret = jwt_secret(|name| env.get(name).map(|v| (*v).to_owned())).expect("sign-in key");
+        assert_eq!(secret, env["AUTH__JWT_SECRET"]);
+    }
+
+    #[test]
+    fn a_missing_or_blank_sign_in_key_is_an_error() {
+        for value in [None, Some(""), Some("   ")] {
+            assert!(jwt_secret(|_| value.map(str::to_owned)).is_err(), "{value:?}");
+        }
     }
 
     /// Calls to `/v1/internal` are refused unless both ends hold the secret.
