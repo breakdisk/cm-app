@@ -4,7 +4,7 @@ import { fireEvent, render, waitFor } from '@testing-library/react-native';
 import { BookingScreen } from '../BookingScreen';
 import { createShipment } from '../../../services/api/shipments';
 import { savePendingShipment } from '../../../db/sync';
-import { PARCEL_PREFILL, next } from './flow';
+import { PARCEL_PREFILL, next, pressBook } from './flow';
 
 let mockConnected = true;
 jest.mock('@react-navigation/native', () => ({ useNavigation: () => ({ navigate: jest.fn(), goBack: jest.fn() }) }));
@@ -18,6 +18,7 @@ jest.mock('../../../services/api/shipments', () => ({
   createShipment: jest.fn(async () => ({ id: 's1', awb: 'LS-1' })),
   getShipmentQuote: jest.fn(),
 }));
+jest.mock('../../../services/api/price', () => require('./flow').mockPriceApi());
 jest.mock('../../../services/api/addresses', () => ({ lookupByCity: jest.fn(), lookupByPostalCode: jest.fn() }));
 jest.mock('../../../services/api/tenant', () => ({ getMyTenant: jest.fn(async () => ({ currency: null })) }));
 jest.mock('../../../services/api/auth', () => ({
@@ -32,7 +33,7 @@ async function book() {
   next(ui);
   next(ui);
   fireEvent.press(ui.getByText('Review →'));
-  fireEvent.press(ui.getByText('Confirm Booking'));
+  await pressBook(ui, 'Confirm Booking');
 }
 
 test('the offline queue holds the same request as an online booking', async () => {

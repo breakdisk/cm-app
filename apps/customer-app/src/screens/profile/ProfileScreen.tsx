@@ -19,7 +19,8 @@ import { signOut } from "../../services/signOut";
 import { complianceApi, backendStatusToKyc } from "../../services/api/compliance";
 import { T } from "../shared/screenTheme";
 import { MoveBack } from "../shared/MoveBack";
-import { getTier, getNextTier, ptsToNextTier, tierProgress, ptsToPhp, REDEMPTION_MIN } from "../../utils/loyalty";
+import { usePoints } from "../../hooks/usePoints";
+import { tierLook, tierProgress } from "../../utils/tierLook";
 
 const CANVAS  = T.canvas;
 const CYAN    = T.accent;
@@ -66,7 +67,7 @@ const TERMS_SECTIONS = [
   },
   {
     title: "6. Loyalty Program",
-    body: "Loyalty points are earned per completed booking and have no cash value. Points may be redeemed for shipping discounts per the current reward schedule. LogisticOS reserves the right to modify the loyalty program with 30 days' notice.",
+    body: "Loyalty points are earned when a shipment is delivered and have no cash value. Points may be redeemed for shipping discounts per the current reward schedule. LogisticOS reserves the right to modify the loyalty program with 30 days' notice.",
   },
   {
     title: "7. Privacy & Data Collection",
@@ -195,7 +196,7 @@ export function ProfileScreen() {
   const dispatch   = useDispatch<AppDispatch>();
   const navigation = useNavigation<any>();
 
-  const { name, phone, email, customerId, loyaltyPts, isGuest, kycStatus, verificationTier } =
+  const { name, phone, email, customerId, isGuest, kycStatus, verificationTier } =
     useSelector((s: RootState) => s.auth);
   const { notifDelivery, notifPromos } = useSelector((s: RootState) => s.prefs);
   const shipments     = useSelector((s: RootState) => s.shipments.list);
@@ -204,10 +205,9 @@ export function ProfileScreen() {
   const [showPersonalInfo, setShowPersonalInfo] = useState(false);
   const [showTerms,        setShowTerms]        = useState(false);
 
-  const tier     = getTier(loyaltyPts);
-  const nextTier = getNextTier(loyaltyPts);
-  const progress = Math.round(tierProgress(loyaltyPts) * 100);
-  const toNext   = ptsToNextTier(loyaltyPts);
+  const { points, failed: pointsFailed } = usePoints(navigation);
+  const tier     = tierLook(points?.tier);
+  const nextTier = points?.next_tier;
 
   const activeShipments = shipments.filter(
     s => !["delivered", "returned", "cancelled"].includes(s.status)
@@ -278,21 +278,21 @@ export function ProfileScreen() {
       </LinearGradient>
 
       {/* Loyalty card */}
-      {!isGuest && (
+      {!isGuest && pointsFailed && (
+        <Text style={s.progressLabel}>Your points can't be loaded right now.</Text>
+      )}
+      {!isGuest && points?.enabled && (
         <FadeInView delay={80} fromY={16} style={s.loyaltyCard}>
           <LinearGradient colors={[PURPLE + "20", tier.color + "15"]} style={s.loyaltyGrad}>
             {/* Header row */}
             <View style={s.loyaltyRow}>
               <View>
                 <Text style={s.loyaltyLabel}>Loyalty Points</Text>
-                <Text style={s.loyaltyPts}>{loyaltyPts.toLocaleString()} pts</Text>
-                <Text style={[s.loyaltyPhpValue, { color: tier.color + "99" }]}>
-                  ≈ {ptsToPhp(loyaltyPts)} redeemable value
-                </Text>
+                <Text style={s.loyaltyPts}>{points.balance.toLocaleString()} pts</Text>
               </View>
               <View style={[s.tierBadge, { backgroundColor: tier.color + "25" }]}>
                 <Ionicons name={tier.icon as any} size={13} color={tier.color} />
-                <Text style={[s.tierText, { color: tier.color }]}>{tier.label}</Text>
+                <Text style={[s.tierText, { color: tier.color }]}>{points.tier}</Text>
               </View>
             </View>
 
@@ -300,34 +300,31 @@ export function ProfileScreen() {
             {nextTier && (
               <>
                 <View style={s.progressBar}>
-                  <View style={[s.progressFill, { width: `${progress}%` as any, backgroundColor: tier.color }]} />
+                  <View style={[s.progressFill, { width: `${tierProgress(points)}%` as any, backgroundColor: tier.color }]} />
                 </View>
                 <Text style={s.progressLabel}>
-                  {toNext} pts to {nextTier.label} · {nextTier.discount}% discount
+                  {nextTier.points_to_go} pts to {nextTier.name} · {nextTier.percent}% discount
                 </Text>
               </>
             )}
             {!nextTier && (
-              <Text style={[s.progressLabel, { color: CYAN }]}>Maximum tier reached · All perks unlocked</Text>
+              <Text style={[s.progressLabel, { color: CYAN }]}>Maximum tier reached</Text>
             )}
 
-            {/* Tier perks */}
-            <View style={s.perksRow}>
-              {tier.perks.slice(0, 3).map((perk) => (
-                <View key={perk} style={s.perkPill}>
+            {points.percent > 0 && (
+              <View style={s.perksRow}>
+                <View style={s.perkPill}>
                   <Ionicons name="checkmark-circle-outline" size={10} color={tier.color} />
-                  <Text style={[s.perkText, { color: tier.color + "CC" }]}>{perk}</Text>
+                  <Text style={[s.perkText, { color: tier.color + "CC" }]}>{points.percent}% off your bookings</Text>
                 </View>
-              ))}
-            </View>
+              </View>
+            )}
 
             {/* Redemption availability */}
-            {loyaltyPts >= REDEMPTION_MIN && (
+            {points.balance >= 100 && (
               <View style={s.redeemNote}>
                 <Ionicons name="gift-outline" size={12} color={GREEN} />
-                <Text style={s.redeemNoteText}>
-                  Points available to redeem · Use at checkout for {ptsToPhp(loyaltyPts)} off
-                </Text>
+                <Text style={s.redeemNoteText}>Points can be used at checkout</Text>
               </View>
             )}
           </LinearGradient>
@@ -513,7 +510,6 @@ const s = StyleSheet.create({
   loyaltyRow:     { flexDirection: "row", justifyContent: "space-between", alignItems: "flex-start" },
   loyaltyLabel:   { fontSize: 10, color: "rgba(255,255,255,0.4)", ...T.mono, textTransform: "uppercase", letterSpacing: 1, marginBottom: 2, ...T.kicker },
   loyaltyPts:     { fontSize: 26, fontWeight: "700", color: T.ink, ...T.heading },
-  loyaltyPhpValue:{ fontSize: 10, ...T.mono, marginTop: 2 },
   tierBadge:      { flexDirection: "row", alignItems: "center", gap: 5, paddingHorizontal: 10, paddingVertical: 5, borderRadius: 20 },
   tierText:       { fontSize: 12, fontWeight: "600" },
   progressBar:    { height: 4, borderRadius: 2, backgroundColor: "rgba(255,255,255,0.08)" },

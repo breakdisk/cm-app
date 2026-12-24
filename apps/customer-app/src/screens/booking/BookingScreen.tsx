@@ -7,7 +7,7 @@
  *   - Sender has "Use My Location" → GPS → reverse geocode → fills Address, City, ZIP, Country
  *   - isIntl = senderCountry !== receiverCountry (auto-detected)
  *   - If isIntl → show freight mode (Sea/Air), box dimensions, declared value, passport step
- *   - Fee recalculates whenever either country changes
+ *   - The price is the server's (usePrice), asked again when the form changes
  *
  * Steps:
  *   Step 1 — Sender details (name, phone, address, city, zip, country, GPS)
@@ -27,14 +27,15 @@ import { LinearGradient } from "expo-linear-gradient";
 import { Ionicons } from "@expo/vector-icons";
 import * as ImagePicker from "expo-image-picker";
 import * as Location from "expo-location";
-import {
-  getTier, calcEarnedPoints, maxRedemptionValue,
-  ptsForDiscount, applyTierDiscount, ptsToPhp, REDEMPTION_MIN,
-} from "../../utils/loyalty";
+import * as priceService from "../../services/api/price";
+import { usePrice } from "./usePrice";
+import { PriceSummary } from "./PriceSummary";
+import { usePoints } from "../../hooks/usePoints";
+import { makeIdempotencyKey } from "../../utils/idempotency";
 import { declaredValueCents } from "../../utils/validation";
 import { useDispatch, useSelector } from "react-redux";
 import { useNetInfo } from "@react-native-community/netinfo";
-import { shipmentsActions, authActions } from "../../store";
+import { shipmentsActions } from "../../store";
 import type { AppDispatch, RootState } from "../../store";
 import { AwbQRCode } from "../../components/AwbQRCode";
 import { DeliveryPinCard } from "../../components/DeliveryPinCard";
@@ -68,8 +69,6 @@ interface PieceEntry { weight: string; l: string; w: string; h: string; descript
 
 const SEA_DAYS = "30–45 days";
 const AIR_DAYS = "5–10 days";
-
-const BASE_RATE = { local: 85, international: 500 };
 
 interface Country { code: string; label: string; flag: string; }
 
@@ -208,26 +207,12 @@ function CountryPickerRN({ value, onChange, accent = CYAN }: {
   );
 }
 
-/**
- * Idempotency key for `POST /v1/shipments`, one per booking attempt.
- * No UUID source exists in this app today — `uuid` and `expo-crypto` are not
- * dependencies (checked package.json + node_modules) and nothing else in the
- * codebase generates client-side ids. A key only needs to be unique per
- * booking attempt per tenant, not cryptographically random, so a
- * timestamp + random-suffix string is sufficient here.
- */
-function makeIdempotencyKey(): string {
-  return `bk_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
-}
-
 // ── Main screen ─────────────────────────────────────────────────────────────
 
 export function BookingScreen({ route }: { route?: any }) {
   const dispatch      = useDispatch<AppDispatch>();
   const navigation    = useNavigation<any>();
-  const loyaltyPoints = useSelector((s: RootState) => s.auth.loyaltyPoints);
   const authEmail     = useSelector((s: RootState) => s.auth.email);
-  const shipmentCount = useSelector((s: RootState) => s.shipments.list.length);
   const { isConnected } = useNetInfo();
   const keyboard      = useKeyboardHeight();
 
@@ -411,18 +396,26 @@ export function BookingScreen({ route }: { route?: any }) {
   // Eligibility is read from the tenant's actual billing currency
   // (GET /v1/tenants/me, fetched once per session — see the effect below),
   // not probed by firing a quote and inspecting whether it 422s.
-  // `payOnlineAvailable` reflects the tenant's currency; `onlineQuote` is the
+  // `tenantCurrency` (undefined until read) decides it; `onlineQuote` is the
   // live-priced amount for whatever's currently in the form.
   const [payOnline,          setPayOnline]          = useState(false);
   const [onlineQuote,        setOnlineQuote]         = useState<{ amountCents: number; token: string } | null>(null);
   const [quoteLoading,       setQuoteLoading]        = useState(false);
-  const [payOnlineAvailable, setPayOnlineAvailable]  = useState(false);
+  const [tenantCurrency,     setTenantCurrency]      = useState<string | null | undefined>(undefined);
+  const payOnlineAvailable = tenantCurrency === 'AED';
   const quoteTimer = React.useRef<ReturnType<typeof setTimeout> | null>(null);
   const bookingIdempotencyKey = React.useRef<string>(makeIdempotencyKey());
 
+  // What was last sent, to tell a retry from an edited booking.
+  const sentBody = React.useRef<string | null>(null);
+  // The price the confirmation screen shows: the one the server booked at.
+  const [bookedFee, setBookedFee] = useState<string | null>(null);
+  // A refused booking: the price asked for is higher than the one shown.
+  const [priceChange, setPriceChange] = useState<{ was: number; now: priceService.Price; key: string | null } | null>(null);
+
   // ── Loyalty
   const [redeemPoints, setRedeemPoints] = useState(false);
-  const [redeemAmount,  setRedeemAmount]  = useState(0);
+  const { points, reload: reloadPoints } = usePoints(navigation);
 
   // Auto-detect shipment type
   const isIntl   = senderCountry !== receiverCountry;
@@ -482,36 +475,52 @@ export function BookingScreen({ route }: { route?: any }) {
     if (!result.canceled) passport.pick(result.assets[0].uri);
   }
 
-  // ── Fee calculation ───────────────────────────────────────────────────────
-
-  function calcBaseTotal(): number {
-    if (isIntl) {
-      const perPiece = pieces.reduce((sum, p) => {
-        const kg = parseFloat(p.weight || "0");
-        const surcharge = kg > 25 ? Math.ceil((kg - 25) / 0.5) * 10 : 0;
-        return sum + 500 + surcharge;
-      }, 0);
-      return perPiece + (freightMode === "air" ? 800 : 0);
-    }
-    const w = parseFloat(weight || "0");
-    const weightSurcharge = w > 1 ? Math.ceil((w - 1) / 0.5) * 10 : 0;
-    return 85 + weightSurcharge + (isFragile ? 30 : 0);
+  // ── The price ─────────────────────────────────────────────────────────────
+  // One set of inputs for the price and the booking, so they cannot differ.
+  function parcelInputs() {
+    const intlTotalGrams = Math.round(pieces.reduce((s, p) => s + parseFloat(p.weight || '0') * 1000, 0)) || 1000;
+    return {
+      service_type:  (isIntl ? (freightMode === 'sea' ? 'balikbayan' : 'express') : 'standard') as priceService.PriceRequest['service_type'],
+      weight_grams:  isIntl ? intlTotalGrams : Math.round((parseFloat(weight) || 1) * 1000),
+      pieces:        isIntl ? pieces.map(p => ({
+        weight_grams: Math.round(parseFloat(p.weight || '0') * 1000),
+        length_cm:    p.l ? Math.round(parseFloat(p.l)) : undefined,
+        width_cm:     p.w ? Math.round(parseFloat(p.w)) : undefined,
+        height_cm:    p.h ? Math.round(parseFloat(p.h)) : undefined,
+        description:  p.description || undefined,
+      })) : undefined,
+      freight_mode:  isIntl ? freightMode : undefined,
+      fragile:       !isIntl && isFragile,
+    };
   }
 
-  function calcTotal(): number {
-    const base = calcBaseTotal();
-    const afterTier = applyTierDiscount(base, loyaltyPoints);
-    return Math.max(0, afterTier - (redeemPoints ? redeemAmount : 0));
+  function priceRequest(): priceService.PriceRequest | null {
+    const complete = isIntl ? pieces.every(p => p.weight.trim() !== '') : weight.trim() !== '';
+    if (!complete) return null;
+    const { pieces: boxes, ...inputs } = parcelInputs();
+    return {
+      ...inputs,
+      pieces:        boxes?.map(p => ({ weight_grams: p.weight_grams })),
+      origin:        { country_code: senderCountry || 'PH' },
+      destination:   { country_code: receiverCountry || 'PH' },
+      // A card quote is priced on its own and spends no points.
+      redeem_points: redeemPoints && !payOnline && !!isConnected,
+    };
   }
 
-  function calcPointsToEarn(): number {
-    return calcEarnedPoints({
-      type: isIntl ? "international" : "local",
-      isCOD: isCOD && !isIntl,
-      isFirstBooking: shipmentCount === 0,
-      currentPts: loyaltyPoints,
-    });
-  }
+  const quoted = priceRequest();
+  const server = usePrice(!confirmedAwb && step >= 3 && isConnected !== false ? quoted : null);
+  const offlineCents = !isConnected && quoted
+    ? priceService.offlineFullPriceCents(quoted, tenantCurrency)
+    : null;
+  const card = payOnline ? onlineQuote : null;
+  // What the customer is looking at, sent as `expected_fee_cents`.
+  const shownCents = offlineCents ?? (payOnline ? card?.amountCents : server.price?.amount_cents);
+  const currency = payOnline ? 'AED' : server.price?.currency ?? (tenantCurrency || 'PHP');
+  const change = priceChange && priceChange.key === server.key ? priceChange : null;
+  const noPrice = payOnline ? quoteLoading || !onlineQuote : !!isConnected && !isDemo && !server.price;
+  const canRedeem = !!isConnected && !payOnline && !!points?.enabled && points.balance >= 100
+    && currency === 'PHP';
 
   // ── Pay Online eligibility (AE-region tenants only) ───────────────────────
   // Fetched once per app session from GET /v1/tenants/me (cached at the API
@@ -520,8 +529,8 @@ export function BookingScreen({ route }: { route?: any }) {
   React.useEffect(() => {
     let cancelled = false;
     getMyTenant()
-      .then(tenant => { if (!cancelled) setPayOnlineAvailable(tenant.currency === 'AED'); })
-      .catch(() => { if (!cancelled) setPayOnlineAvailable(false); });
+      .then(tenant => { if (!cancelled) setTenantCurrency(tenant.currency ?? null); })
+      .catch(() => {});
     return () => { cancelled = true; };
   }, []);
 
@@ -592,7 +601,11 @@ export function BookingScreen({ route }: { route?: any }) {
 
   // ── Booking submission ────────────────────────────────────────────────────
 
-  async function handleBook() {
+  /** `accepted`: the higher price the customer has just confirmed. */
+  async function handleBook(accepted?: priceService.Price) {
+    const expected = accepted?.amount_cents ?? shownCents;
+    if (noPrice && !accepted) return;
+    setPriceChange(null);
     setIsLoading(true);
     try {
       const token = await getStoredToken();
@@ -621,9 +634,6 @@ export function BookingScreen({ route }: { route?: any }) {
       const origin = `${senderAddress}, ${senderCity} ${senderZip}, ${senderCountryLabel}${pickupCoords ? ` [GPS:${pickupCoords.lat.toFixed(6)},${pickupCoords.lng.toFixed(6)}]` : ""}`;
       const destination = `${receiverAddress}, ${receiverCity} ${receiverZip}, ${receiverCountryLabel}`;
 
-      const intlTotalGrams = isIntl
-        ? Math.round(pieces.reduce((s, p) => s + parseFloat(p.weight || '0') * 1000, 0)) || 1000
-        : 0;
       const intlDesc = pieces.map(p => p.description).filter(Boolean).join(', ') || 'Balikbayan Box';
 
       // One request for both paths: offline it is stored and replayed as it is.
@@ -645,23 +655,26 @@ export function BookingScreen({ route }: { route?: any }) {
           postal_code:  receiverZip || '0000',
           country_code: receiverCountry || 'PH',
         },
-        service_type:  isIntl ? (freightMode === 'sea' ? 'balikbayan' : 'express') : 'standard',
-        weight_grams:  isIntl ? intlTotalGrams : Math.round((parseFloat(weight) || 1) * 1000),
-        pieces:        isIntl ? pieces.map(p => ({
-          weight_grams: Math.round(parseFloat(p.weight || '0') * 1000),
-          length_cm:    p.l ? Math.round(parseFloat(p.l)) : undefined,
-          width_cm:     p.w ? Math.round(parseFloat(p.w)) : undefined,
-          height_cm:    p.h ? Math.round(parseFloat(p.h)) : undefined,
-          description:  p.description || undefined,
-        })) : undefined,
+        ...parcelInputs(),
+        redeem_points: quoted?.redeem_points ?? false,
         description:   isIntl ? intlDesc : (description || 'Parcel'),
         cod_amount_cents:     isCOD && !isIntl ? Math.round(parseInt(codAmount || '0') * 100) : undefined,
         // Only a box declares one, and it is the sender's figure, never the fee:
         // the server insures it and caps cash on delivery with it.
         declared_value_cents: isIntl ? declaredValueCents(declaredValue) ?? undefined : undefined,
         quote_token: payOnline && onlineQuote ? onlineQuote.token : undefined,
-        idempotency_key: bookingIdempotencyKey.current,
       };
+
+      // The same booking again (answer lost) keeps its key, so the server
+      // answers with the first one. An edited booking, or a confirmed new
+      // price, is a new attempt. The price and card token are not the booking.
+      const body = JSON.stringify({ ...request, quote_token: !!request.quote_token });
+      if (accepted || (sentBody.current !== null && sentBody.current !== body)) {
+        bookingIdempotencyKey.current = makeIdempotencyKey();
+      }
+      sentBody.current = body;
+      request.idempotency_key = bookingIdempotencyKey.current;
+      request.expected_fee_cents = expected;
 
       if (!isConnected) {
         // A card checkout cannot be queued: its price token expires, and there
@@ -678,8 +691,8 @@ export function BookingScreen({ route }: { route?: any }) {
             ? pieces.reduce((s, p) => s + (parseFloat(p.weight || '0') || 0), 0) || 1
             : parseFloat(weight) || 1,
           type: isIntl ? "international" : "local",
-          fee: calcTotal(),
-          currency: "PHP",
+          fee: (expected ?? 0) / 100,
+          currency,
           codAmount: isCOD && !isIntl ? parseInt(codAmount) : undefined,
         }, request, isIntl ? passport.queued : undefined);
         passport.reset();
@@ -698,6 +711,10 @@ export function BookingScreen({ route }: { route?: any }) {
         });
         return; // the pending screen owns the flow from here
       }
+
+      const feeCents = response.fee_cents ?? expected;
+      const feeCurrency = response.fee_currency ?? currency;
+      setBookedFee(feeCents === undefined ? null : priceService.money(feeCents, feeCurrency));
 
       const now = new Date();
       const bookedAt = now.toLocaleDateString("en-PH", { month: "short", day: "numeric", year: "numeric", hour: "2-digit", minute: "2-digit" });
@@ -724,19 +741,20 @@ export function BookingScreen({ route }: { route?: any }) {
         codAmount: isCOD && !isIntl ? codAmount : undefined,
         freightMode: isIntl ? freightMode : undefined,
         bookedAt, estimatedDelivery: eta,
-        totalFee: calcTotal(),
+        totalFee: (feeCents ?? 0) / 100,
       }));
-
-      const earned = calcPointsToEarn();
-      dispatch(authActions.addLoyaltyPts(earned));
-      if (redeemPoints && redeemAmount > 0) {
-        dispatch(authActions.addLoyaltyPts(-ptsForDiscount(redeemAmount)));
-      }
+      reloadPoints();
 
       setConfirmedAwb(response.awb);
       setConfirmedShipmentId(response.id);
-      showToast(`Booked! +${earned} loyalty points earned 🎉`, "success");
+      showToast(response.discounts_unavailable ? "Booked. Discounts are not available right now." : "Booked!", "success");
     } catch (error: any) {
+      const price = priceService.changedPrice(error);
+      if (price) {
+        setPriceChange({ was: expected ?? 0, now: price, key: server.key });
+        server.accept(price);
+        return;
+      }
       const status = error?.status ?? error?.response?.status;
       const apiMsg = error?.data?.error?.message
         ?? error?.data?.message
@@ -762,7 +780,8 @@ export function BookingScreen({ route }: { route?: any }) {
     setReceiverName(""); setReceiverPhone(""); setReceiverAddress(""); setReceiverCity(""); setReceiverZip(""); setReceiverCountry("PH");
     setWeight(""); setDescription(""); setIsCOD(false); setCodAmount(""); setIsFragile(false);
     setPieces([{ weight: "", l: "", w: "", h: "", description: "" }]); setDeclaredValue(""); setFreightMode("sea");
-    passport.reset(); setRedeemPoints(false); setRedeemAmount(0);
+    passport.reset(); setRedeemPoints(false); setPriceChange(null); setBookedFee(null);
+    sentBody.current = null;
     // payOnlineAvailable is session/tenant-scoped (from GET /v1/tenants/me),
     // not per-booking — leave it as-is so the toggle doesn't flicker away.
     setPayOnline(false); setOnlineQuote(null);
@@ -1079,7 +1098,7 @@ export function BookingScreen({ route }: { route?: any }) {
             <View style={s.toggleRow}>
               <View style={{ flex: 1 }}>
                 <Text style={s.toggleLabel}>Fragile Item</Text>
-                <Text style={s.toggleSub}>Handle with care (+₱30)</Text>
+                <Text style={s.toggleSub}>Handle with care (extra charge)</Text>
               </View>
               <Switch value={isFragile} onValueChange={setIsFragile}
                 trackColor={{ false: BORDER, true: CYAN + "60" }} thumbColor={isFragile ? CYAN : "rgba(255,255,255,0.3)"} />
@@ -1124,8 +1143,10 @@ export function BookingScreen({ route }: { route?: any }) {
             <View style={s.feeSummaryRow}>
               <Ionicons name="calculator-outline" size={14} color={PURPLE} />
               <Text style={s.feeSummaryText}>
-                {pieces.length} box{pieces.length > 1 ? 'es' : ''} · Est. ₱{calcBaseTotal().toFixed(0)}
-                {freightMode === 'air' ? ' (incl. air premium)' : ''}
+                {pieces.length} box{pieces.length > 1 ? 'es' : ''}
+                {shownCents !== undefined && offlineCents === null
+                  ? ` · ${priceService.money(shownCents, currency)}`
+                  : server.loading ? ' · checking price…' : ''}
               </Text>
             </View>
 
@@ -1224,7 +1245,7 @@ export function BookingScreen({ route }: { route?: any }) {
             <View style={{ flexDirection: "row", gap: 10 }}>
               {([
                 { val: "sea" as FreightMode, icon: "boat-outline",    label: "Sea Freight", sub: SEA_DAYS, color: CYAN,  note: "Most economical" },
-                { val: "air" as FreightMode, icon: "airplane-outline", label: "Air Freight", sub: AIR_DAYS, color: AMBER, note: "+₱800 premium" },
+                { val: "air" as FreightMode, icon: "airplane-outline", label: "Air Freight", sub: AIR_DAYS, color: AMBER, note: "Priced extra" },
               ] as const).map(opt => (
                 <Pressable key={opt.val} onPress={() => setFreightMode(opt.val)}
                   style={[s.freightOption, freightMode === opt.val && { borderColor: opt.color + "60", backgroundColor: opt.color + "0F" }]}>
@@ -1427,7 +1448,7 @@ export function BookingScreen({ route }: { route?: any }) {
               { label: "Weight",      value: `${weight} kg` },
               { label: "Description", value: description || "—" },
               { label: "COD",         value: isCOD ? `₱${codAmount || "0"}` : "No" },
-              { label: "Fragile",     value: isFragile ? "Yes (+₱30)" : "No" },
+              { label: "Fragile",     value: isFragile ? "Yes" : "No" },
             ]).map(r => (
               <View key={r.label} style={s.reviewRow}>
                 <Text style={s.reviewLabel}>{r.label}</Text>
@@ -1450,50 +1471,40 @@ export function BookingScreen({ route }: { route?: any }) {
               </View>
             ))}
 
-            {/* Tier discount */}
-            {getTier(loyaltyPoints).discount > 0 && (
-              <View style={s.reviewRow}>
-                <Text style={s.reviewLabel}>{getTier(loyaltyPoints).label} Discount</Text>
-                <Text style={[s.reviewValue, { color: GREEN }]}>
-                  −{getTier(loyaltyPoints).discount}% (−₱{(calcBaseTotal() - applyTierDiscount(calcBaseTotal(), loyaltyPoints)).toFixed(2)})
-                </Text>
-              </View>
-            )}
-
-            {/* Loyalty redemption */}
-            {loyaltyPoints >= REDEMPTION_MIN && (
+            {canRedeem && (
               <View style={s.loyaltyRedeemRow}>
                 <View style={{ flex: 1 }}>
                   <Text style={s.loyaltyRedeemTitle}>Use Loyalty Points</Text>
-                  <Text style={s.loyaltyRedeemSub}>{loyaltyPoints} pts available · worth {ptsToPhp(loyaltyPoints)}</Text>
+                  <Text style={s.loyaltyRedeemSub}>{points!.balance} pts available</Text>
                 </View>
-                <Switch value={redeemPoints} onValueChange={v => {
-                  setRedeemPoints(v);
-                  if (v) setRedeemAmount(Math.floor(maxRedemptionValue(loyaltyPoints, calcBaseTotal()) * 10) / 10);
-                  else setRedeemAmount(0);
-                }} thumbColor={redeemPoints ? GREEN : "rgba(255,255,255,0.3)"}
+                <Switch value={redeemPoints} onValueChange={setRedeemPoints}
+                  accessibilityLabel="Use loyalty points"
+                  thumbColor={redeemPoints ? GREEN : "rgba(255,255,255,0.3)"}
                   trackColor={{ false: BORDER, true: B.localA(0.3) }} />
               </View>
             )}
 
-            {redeemPoints && redeemAmount > 0 && (
-              <View style={s.reviewRow}>
-                <Text style={s.reviewLabel}>Points Redeemed</Text>
-                <Text style={[s.reviewValue, { color: GREEN }]}>−₱{redeemAmount.toFixed(2)} ({ptsForDiscount(redeemAmount)} pts)</Text>
+            {card ? (
+              <View style={[s.reviewRow, s.totalRow]}>
+                <Text style={s.totalLabel}>Total</Text>
+                <Text style={[s.totalValue, { color: isIntl ? PURPLE : GREEN }]}>{priceService.money(card.amountCents, 'AED')}</Text>
               </View>
+            ) : (
+              <PriceSummary price={payOnline ? null : server.price}
+                loading={payOnline ? quoteLoading : server.loading} failed={server.failed}
+                onRetry={server.retry} offlineCents={offlineCents} currency={currency}
+                accent={isIntl ? PURPLE : GREEN} />
             )}
 
-            <View style={[s.reviewRow, s.totalRow]}>
-              <Text style={s.totalLabel}>Estimated Total</Text>
-              <Text style={[s.totalValue, { color: isIntl ? PURPLE : GREEN }]}>₱{calcTotal().toFixed(2)}</Text>
-            </View>
-
-            <View style={s.earnPtsRow}>
-              <Ionicons name="star-outline" size={13} color={accentAlt} />
-              <Text style={[s.earnPtsText, { color: accentAlt + "99" }]}>
-                You'll earn +{calcPointsToEarn()} loyalty points for this booking
-              </Text>
-            </View>
+            {/* The server does not say how many: no number is shown. */}
+            {points?.enabled && (
+              <View style={s.earnPtsRow}>
+                <Ionicons name="star-outline" size={13} color={accentAlt} />
+                <Text style={[s.earnPtsText, { color: accentAlt + "99" }]}>
+                  You earn loyalty points when this is delivered
+                </Text>
+              </View>
+            )}
 
             {isIntl && (
               <View style={s.transitNote}>
@@ -1504,13 +1515,25 @@ export function BookingScreen({ route }: { route?: any }) {
               </View>
             )}
 
+            {change && (
+              <Text style={s.priceChanged} accessibilityLiveRegion="polite">
+                {change.was
+                  ? `The price changed from ${priceService.money(change.was, change.now.currency)} to ${priceService.money(change.now.amount_cents, change.now.currency)}. Nothing is booked yet.`
+                  : `The price is ${priceService.money(change.now.amount_cents, change.now.currency)}. Nothing is booked yet.`}
+              </Text>
+            )}
+
             <View style={{ flexDirection: "row", gap: 10, marginTop: 4 }}>
               <BackBtn to={isIntl ? passportStep : 3} />
-              <Pressable onPress={handleBook} disabled={isLoading || (payOnline && (quoteLoading || !onlineQuote))}
-                style={({ pressed }) => [s.btn, { flex: 1, opacity: pressed || isLoading || (payOnline && (quoteLoading || !onlineQuote)) ? 0.5 : 1 }]}>
+              <Pressable onPress={() => handleBook(change?.now)} disabled={isLoading || (noPrice && !change)}
+                style={({ pressed }) => [s.btn, { flex: 1, opacity: pressed || isLoading || (noPrice && !change) ? 0.5 : 1 }]}>
                 <LinearGradient colors={isIntl ? BOOKING_GRAD.intl : BOOKING_GRAD.local}
                   start={{ x: 0, y: 0 }} end={{ x: 1, y: 0 }} style={s.btnGradient}>
-                  <Text style={s.btnText}>{isLoading ? "Booking..." : isIntl ? "Book Balikbayan Box" : "Confirm Booking"}</Text>
+                  <Text style={s.btnText}>
+                    {isLoading ? "Booking..."
+                      : change ? `Book for ${priceService.money(change.now.amount_cents, change.now.currency)}`
+                      : isIntl ? "Book Balikbayan Box" : "Confirm Booking"}
+                  </Text>
                 </LinearGradient>
               </Pressable>
             </View>
@@ -1547,7 +1570,7 @@ export function BookingScreen({ route }: { route?: any }) {
               <View style={s.successRows}>
                 {[
                   { icon: "time-outline",     label: "Status",        value: "Confirmed" },
-                  { icon: "star-outline",     label: "Points Earned", value: `+${calcPointsToEarn()} pts` },
+                  ...(bookedFee ? [{ icon: "cash-outline", label: "Total", value: bookedFee }] : []),
                   { icon: "navigate-outline", label: "From",          value: `${senderName} · ${senderCity}` },
                   { icon: "call-outline",     label: "Sender Phone",  value: senderPhone },
                   { icon: "location-outline", label: "To",            value: `${receiverName} · ${receiverCity} (${receiverCountryInfo?.flag} ${receiverCountryInfo?.label ?? receiverCountry})` },
@@ -1556,7 +1579,7 @@ export function BookingScreen({ route }: { route?: any }) {
                   <View key={r.label} style={s.successRow}>
                     <Ionicons name={r.icon as any} size={13} color="rgba(255,255,255,0.3)" />
                     <Text style={s.successRowLabel}>{r.label}</Text>
-                    <Text style={[s.successRowValue, r.label === "Points Earned" && { color: accentAlt }]}>{r.value}</Text>
+                    <Text style={s.successRowValue}>{r.value}</Text>
                   </View>
                 ))}
               </View>
@@ -1691,6 +1714,7 @@ const s = StyleSheet.create({
   totalLabel:        { fontSize: 15, fontWeight: "700", color: B.ink },
   totalValue:        { fontSize: 20, fontWeight: "700" },
 
+  priceChanged:      { fontSize: 12, lineHeight: 17, color: AMBER, paddingVertical: 4 },
   loyaltyRedeemRow:  { flexDirection: "row", alignItems: "center", backgroundColor: B.localA(0.04), borderWidth: 1, borderColor: B.localA(0.15), borderRadius: 10, padding: 12, gap: 12 },
   loyaltyRedeemTitle:{ fontSize: 13, fontWeight: "600", color: B.ink },
   loyaltyRedeemSub:  { fontSize: 11, color: "rgba(255,255,255,0.35)", marginTop: 2 },
