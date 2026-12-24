@@ -11,6 +11,7 @@ use std::sync::Arc;
 use uuid::Uuid;
 use serde::Deserialize;
 
+use logisticos_auth::require_permission;
 use logisticos_auth::middleware::AuthClaims;
 use logisticos_errors::AppError;
 use logisticos_types::TenantId;

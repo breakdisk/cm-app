@@ -51,7 +51,6 @@ fn app(pool: PgPool) -> App {
         cod_remittance_service: Arc::new(CodRemittanceService::new(
             cod,
             Arc::new(PgCodRemittanceBatchRepository::new(pool.clone())),
-            wallets.clone(),
             kafka.clone(),
             accounts.clone(),
         )),
@@ -72,6 +71,7 @@ fn app(pool: PgPool) -> App {
         )),
         pdf_renderer: None,
         driver_ledger_repo: Arc::new(PgDriverLedgerRepository::new(pool.clone())),
+        driver_cash: Arc::new(PgDriverCashRepository::new(pool.clone())),
         payment_intent_service: None,
         subscription_service: Arc::new(SubscriptionService::new(
             Arc::new(PgSubscriptionRepository::new(pool.clone())),
