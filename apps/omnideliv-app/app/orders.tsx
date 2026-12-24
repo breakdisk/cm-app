@@ -14,6 +14,7 @@ import { SafeAreaView } from "react-native-safe-area-context";
 import { router } from "expo-router";
 
 import { isAwaitingPayment, listMyOrders, type OrderListItem } from "@/api/orders";
+import { money } from "@/money";
 import { theme } from "@/theme";
 
 /** What each status means to someone waiting, not to the state machine. */
@@ -25,8 +26,6 @@ const LABEL: Record<string, { text: string; tone: string }> = {
   delivered:        { text: "Delivered",      tone: theme.green },
   cancelled:        { text: "Cancelled",      tone: theme.red },
 };
-
-const peso = (cents: number) => `₱${(cents / 100).toFixed(2)}`;
 
 /** "20m ago" — relative, because nobody reads a timestamp to find an order. */
 function since(iso: string): string {
@@ -122,7 +121,7 @@ export default function Orders() {
                 </View>
 
                 <Text style={{ color: theme.muted, fontSize: 12 }}>
-                  {peso(o.grand_total_cents)} · {o.stops_total} {o.stops_total === 1 ? "stop" : "stops"} ·{" "}
+                  {money(o.grand_total_cents)} · {o.stops_total} {o.stops_total === 1 ? "stop" : "stops"} ·{" "}
                   {since(o.placed_at)}
                 </Text>
               </Pressable>

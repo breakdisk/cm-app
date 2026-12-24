@@ -14,6 +14,7 @@ import { Stack, useRouter, useSegments } from "expo-router";
 import { isSignedIn, loadSession } from "@/api/auth";
 import { registerForPush } from "@/api/push";
 import { hasDeliveryPoint, loadDeliveryPoint } from "@/deliveryPoint";
+import { loadCurrency } from "@/money";
 import { theme } from "@/theme";
 
 export default function RootLayout() {
@@ -25,6 +26,7 @@ export default function RootLayout() {
     void (async () => {
       await loadSession();
       await loadDeliveryPoint();
+      await loadCurrency();
       setReady(true);
 
       // After sign-in, not before: the token is stored against a user.
