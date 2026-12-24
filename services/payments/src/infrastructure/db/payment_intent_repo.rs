@@ -148,6 +148,25 @@ impl PaymentIntentRepository for PgPaymentIntentRepository {
         Ok(())
     }
 
+    async fn save_transition(&self, intent: &PaymentIntent, from: PaymentIntentStatus) -> anyhow::Result<bool> {
+        let result = sqlx::query(
+            "UPDATE payments.payment_intents \
+             SET status = $3, gateway_payment_ref = $4, updated_at = $5, \
+                 refund_requested_at = $6, refund_requested_cents = $7 \
+             WHERE id = $1 AND status = $2",
+        )
+        .bind(intent.id)
+        .bind(from.as_str())
+        .bind(intent.status.as_str())
+        .bind(intent.gateway_payment_ref.as_deref())
+        .bind(intent.updated_at)
+        .bind(intent.refund_requested_at)
+        .bind(intent.refund_requested_cents)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
     async fn list_expired(&self, before: DateTime<Utc>) -> anyhow::Result<Vec<PaymentIntent>> {
         let query = format!(
             "SELECT {INTENT_COLS} FROM payments.payment_intents \
@@ -319,5 +338,68 @@ impl PaymentIntentRepository for PgPaymentIntentRepository {
         .execute(&self.pool)
         .await?;
         Ok(result.rows_affected() > 0)
+    }
+}
+
+#[cfg(test)]
+mod db_tests {
+    //! Needs Postgres with the payments migrations applied. Skipped locally when
+    //! DATABASE_URL is unset; fatal in CI.
+    use super::*;
+
+    async fn repo() -> Option<PgPaymentIntentRepository> {
+        let Ok(url) = std::env::var("DATABASE_URL") else {
+            assert!(
+                std::env::var("CI").is_err(),
+                "DATABASE_URL is unset while CI is set; these tests must not be skipped here."
+            );
+            eprintln!("skipping: DATABASE_URL not set (this is fatal when CI is set)");
+            return None;
+        };
+        Some(PgPaymentIntentRepository::new(PgPool::connect(&url).await.expect("connect")))
+    }
+
+    async fn expired_intent(repo: &PgPaymentIntentRepository) -> PaymentIntent {
+        let mut intent = PaymentIntent::new(
+            Uuid::new_v4(), "shipping_fee", "shipment", Uuid::new_v4(), 5_000, "AED",
+            "network_international", chrono::Duration::minutes(30),
+        )
+        .with_gateway_order_ref(Uuid::new_v4().to_string());
+        intent.expire().expect("pending");
+        repo.save(&intent).await.expect("save");
+        intent
+    }
+
+    #[tokio::test]
+    async fn a_transition_is_written_only_from_the_status_it_read() {
+        let Some(repo) = repo().await else { return };
+        let stored = expired_intent(&repo).await;
+        let mut late = stored.clone();
+        late.capture_after_close(format!("pay-{}", stored.id)).expect("closed");
+
+        let stale = repo.save_transition(&late, PaymentIntentStatus::Pending).await.expect("query");
+        assert!(!stale);
+        let row = repo.find_by_id(stored.id).await.expect("find").expect("row");
+        assert_eq!(row.status, PaymentIntentStatus::Expired);
+        assert_eq!(row.gateway_payment_ref, None);
+
+        let (a, b) = tokio::join!(
+            repo.save_transition(&late, PaymentIntentStatus::Expired),
+            repo.save_transition(&late, PaymentIntentStatus::Expired),
+        );
+        assert!(a.expect("query") != b.expect("query"), "exactly one of two writers wins");
+    }
+
+    #[tokio::test]
+    async fn a_late_capture_is_picked_up_by_the_pending_refund_sweep() {
+        let Some(repo) = repo().await else { return };
+        let mut intent = expired_intent(&repo).await;
+        intent.capture_after_close(format!("pay-{}", intent.id)).expect("closed");
+        assert!(repo.save_transition(&intent, PaymentIntentStatus::Expired).await.expect("write"));
+
+        let pending = repo.list_pending_refunds().await.expect("list");
+        let found = pending.iter().find(|p| p.id == intent.id).expect("owed back");
+        assert_eq!(found.gateway_payment_ref, intent.gateway_payment_ref);
+        assert!(repo.claim_for_refund(intent.id).await.expect("claim"));
     }
 }

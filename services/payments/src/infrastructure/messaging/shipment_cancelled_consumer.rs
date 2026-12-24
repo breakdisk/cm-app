@@ -202,6 +202,17 @@ mod tests {
 
     #[async_trait]
     impl PaymentIntentRepository for FakeRepo {
+        async fn save_transition(&self, intent: &PaymentIntent, from: crate::domain::entities::PaymentIntentStatus) -> anyhow::Result<bool> {
+            let mut intents = self.intents.lock().unwrap();
+            match intents.get_mut(&intent.id) {
+                Some(stored) if stored.status == from => {
+                    *stored = intent.clone();
+                    Ok(true)
+                }
+                _ => Ok(false),
+            }
+        }
+
         async fn find_by_id(&self, id: Uuid) -> anyhow::Result<Option<PaymentIntent>> {
             Ok(self.intents.lock().unwrap().get(&id).cloned())
         }
@@ -320,6 +331,10 @@ mod tests {
 
     #[async_trait]
     impl PaymentGateway for FakeGateway {
+        async fn order_outcome(&self, _gateway_order_ref: &str) -> anyhow::Result<crate::domain::repositories::payment_gateway::OrderOutcome> {
+            unreachable!("not exercised by these tests")
+        }
+
         async fn create_session(&self, _req: CreateSessionRequest<'_>) -> anyhow::Result<GatewaySession> {
             unreachable!("not exercised by these tests")
         }
@@ -328,7 +343,7 @@ mod tests {
             unreachable!("not exercised by these tests")
         }
 
-        async fn refund(&self, gateway_payment_ref: &str, amount_cents: i64) -> anyhow::Result<()> {
+        async fn refund(&self, _order_ref: &str, gateway_payment_ref: &str, amount_cents: i64, _currency: &str) -> anyhow::Result<()> {
             self.refund_calls.lock().unwrap().push((gateway_payment_ref.to_string(), amount_cents));
             if self.refund_should_fail {
                 anyhow::bail!("gateway refund failed");
@@ -336,7 +351,7 @@ mod tests {
             Ok(())
         }
 
-        async fn capture(&self, _gateway_order_ref: &str, _gateway_payment_ref: &str, _amount_cents: i64) -> anyhow::Result<String> {
+        async fn capture(&self, _gateway_order_ref: &str, _gateway_payment_ref: &str, _amount_cents: i64, _currency: &str) -> anyhow::Result<String> {
             unreachable!("not exercised by these tests")
         }
 
@@ -359,6 +374,7 @@ mod tests {
             INTENT_TTL,
         );
         intent.capture(format!("ni-txn-{}", intent.id)).unwrap();
+        intent.gateway_order_ref = Some(format!("order-{}", intent.id));
         intent
     }
 

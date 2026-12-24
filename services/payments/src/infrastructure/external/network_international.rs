@@ -1,129 +1,215 @@
-//! Network International (NI) hosted-checkout adapter.
+//! Network International (N-Genius) hosted-checkout adapter.
 //!
-//! LogisticOS never collects card data directly — the customer is redirected
-//! to NI's own hosted payment page. This keeps `services/payments` at PCI
-//! SAQ-A instead of pulling it into full PCI scope.
+//! LogisticOS never collects card data — the customer is redirected to NI's
+//! own payment page, which keeps `services/payments` at PCI SAQ-A.
 //!
-//! NOTE: the exact request/response JSON shapes below follow NI's (N-Genius)
-//! publicly documented hosted-order pattern as of this writing. Confirm
-//! field names against NI's live API/sandbox docs during integration testing
-//! before going live — this is a deliberate, stated boundary: it fixes the
-//! contract our own services expose, not NI's wire format, which needs
-//! verification against a real sandbox this plan cannot obtain.
+//! Every order and payment call carries a short-lived Bearer token obtained
+//! with the API key. References are the only thing taken from a response to
+//! build a later request, and only when they are plain tokens.
 //!
-//! ## Webhook verification has two independent modes
-//!
-//! `verify_webhook` was originally written against a single assumed model:
-//! NI signs the raw body with a shared secret and sends the signature as
-//! `x-ni-signature: base64(HMAC-SHA256(webhook_secret, raw_body))`. But NI's
-//! own webhook configuration UI actually asks the merchant for a "Header
-//! Key", a "Header Value", and an "Encryption Key" — and N-Genius's docs
-//! describe the Header Key/Value pair as *"identifiers generally
-//! corresponding to an account name or number, and the account password,
-//! API Key or similar"*, i.e. a static header NI echoes back on every call,
-//! not a body signature. If NI only ever sends that static header, the
-//! HMAC-only implementation rejected every single webhook while customers
-//! were still being charged.
-//!
-//! Since it isn't yet known which mode a given NI portal configuration uses
-//! (and the separate "Encryption Key" field suggests HMAC signing may also
-//! be a real option), `verify_webhook` supports both, selected by which
-//! fields are present on `NetworkInternationalConfig`:
-//!   - `webhook_header_key` + `webhook_header_value` set -> static-header
-//!     mode (constant-time compare of the header value).
-//!   - `webhook_secret` set -> the original HMAC-SHA256 mode, unchanged.
-//!   - Neither set is refused at boot by `Config::load` (see
-//!     `NetworkInternationalConfig::has_webhook_verification_mode`) rather
-//!     than silently accepting unverified webhooks here.
-//!
-//! ## Webhook payload shape and encryption (confirmed against NI's published docs)
-//!
-//! Two further mismatches, found by reading
-//! <https://docs.ngenius-payments.com/reference/consuming-web-hooks> and
-//! <https://docs.ngenius-payments.com/reference/webhook-encryption-decryption-guide>
-//! rather than by running against a live sandbox:
-//!
-//! 1. **Shape.** NI sends a *nested* body (`order.reference`,
-//!    `order._embedded.payment[0].state`, ...), not the flat
-//!    `{status, orderReference, transactionReference}` shape originally
-//!    assumed. The exact field carrying the payment/transaction reference
-//!    isn't confirmed, so parsing is tolerant: deserialize to
-//!    `serde_json::Value` and try several field paths with fallbacks (see
-//!    `parse_webhook_body`), rather than a single rigid `struct`. The old
-//!    flat shape is kept as a fallback at every extraction point so the
-//!    pre-existing tests stay meaningful.
-//! 2. **Encryption.** If the merchant sets an "Encryption Key" in NI's
-//!    portal, the body is AES-256-CBC encrypted (PKCS7 padding, base64,
-//!    16-byte IV prepended to the ciphertext) — decrypted here, after
-//!    header/HMAC verification and before JSON parsing, when
-//!    `NetworkInternationalConfig::webhook_encryption_key` is set.
-//!
-//! Every webhook logs its top-level JSON keys at INFO (keys only, never
-//! values) so the first real call — sandbox or production — confirms the
-//! true shape from our own logs instead of needing another round of
-//! doc-reading.
-//!
-//! ## Authorize-then-capture, with void
-//!
-//! `create_session` can now place an `AUTH` hold instead of an immediate
-//! `SALE` (`PaymentAction`), and this adapter gained `capture` (confirmed
-//! against NI's docs) and `void` (**not** confirmed — see that method's own
-//! doc comment). The `CAPTURED`/`AUTHORISED` webhook states used to be
-//! conflated into one `WebhookEvent::Captured` outcome — correct only while
-//! this integration was SALE-only. They are now parsed as two distinct
-//! `WebhookEvent` variants; see `parse_webhook_body`.
+//! Confirmations are not body-signed: NI attaches the secret header configured
+//! in its portal, and optionally encrypts the body (AES-256-CBC, base64, IV
+//! prepended). See `parse_webhook_body` for how an event is read.
+
+use std::time::{Duration, Instant};
 
 use aes::Aes256;
 use async_trait::async_trait;
 use base64::Engine as _;
 use cbc::cipher::{block_padding::Pkcs7, BlockDecryptMut, KeyIvInit};
-use hmac::{Hmac, Mac};
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
-use sha2::Sha256;
+use reqwest::header::{HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE};
+use reqwest::{Method, Response, StatusCode};
+use serde::Deserialize;
+use serde_json::{json, Value};
 use subtle::ConstantTimeEq;
+use tokio::sync::Mutex;
 
 use crate::config::NetworkInternationalConfig;
 use crate::domain::repositories::payment_gateway::{
-    CreateSessionRequest, GatewayError, GatewaySession, PaymentAction, PaymentGateway, WebhookEvent,
+    CreateSessionRequest, GatewayError, GatewaySession, OrderOutcome, PaymentAction, PaymentGateway,
+    WebhookEvent,
 };
 
-type HmacSha256 = Hmac<Sha256>;
+const IDENTITY_MEDIA: &str = "application/vnd.ni-identity.v1+json";
+const PAYMENT_MEDIA: &str = "application/vnd.ni-payment.v2+json";
+/// A token this close to its end is replaced rather than used.
+const TOKEN_MARGIN: Duration = Duration::from_secs(60);
+
+struct Token {
+    value: String,
+    renew_at: Instant,
+}
+
+#[derive(Deserialize)]
+struct TokenResponse {
+    access_token: String,
+    expires_in: u64,
+}
 
 pub struct NetworkInternationalGateway {
     cfg: NetworkInternationalConfig,
     http: reqwest::Client,
+    token: Mutex<Option<Token>>,
 }
 
 impl NetworkInternationalGateway {
     pub fn new(cfg: NetworkInternationalConfig) -> Self {
+        // No redirects: a payment request is never re-sent somewhere else.
         let http = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(30))
+            .timeout(Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("NI HTTP client");
-        Self { cfg, http }
+        Self { cfg, http, token: Mutex::new(None) }
+    }
+
+    fn base_url(&self) -> &str {
+        self.cfg.base_url.trim_end_matches('/')
+    }
+
+    fn orders_url(&self) -> String {
+        format!("{}/transactions/outlets/{}/orders", self.base_url(), self.cfg.outlet_ref)
+    }
+
+    fn payment_url(&self, order_ref: &str, payment_ref: &str) -> Result<String, GatewayError> {
+        Ok(format!(
+            "{}/{}/payments/{}",
+            self.orders_url(),
+            path_ref(order_ref, "urn:order:")?,
+            path_ref(payment_ref, "urn:payment:")?,
+        ))
+    }
+
+    /// The cached token, or a new one. The lock is held while fetching, so
+    /// callers arriving together share one sign-in.
+    async fn access_token(&self) -> anyhow::Result<String> {
+        let mut cached = self.token.lock().await;
+        if let Some(t) = cached.as_ref().filter(|t| Instant::now() < t.renew_at) {
+            return Ok(t.value.clone());
+        }
+        let token = self.sign_in().await?;
+        let renew_at = Instant::now() + Duration::from_secs(token.expires_in).saturating_sub(TOKEN_MARGIN);
+        let value = token.access_token.clone();
+        *cached = Some(Token { value: token.access_token, renew_at });
+        Ok(value)
+    }
+
+    /// Errors carry the status only: nothing from the request or the reply.
+    async fn sign_in(&self) -> anyhow::Result<TokenResponse> {
+        let failed = |why: String| GatewayError::Rejected(format!("NI sign-in failed: {why}"));
+        let mut key = HeaderValue::from_str(&format!("Basic {}", self.cfg.api_key.trim()))
+            .map_err(|_| failed("the API key is not a valid header value".into()))?;
+        key.set_sensitive(true);
+        let resp = self
+            .http
+            .post(format!("{}/identity/auth/access-token", self.base_url()))
+            .header(AUTHORIZATION, key)
+            .header(CONTENT_TYPE, IDENTITY_MEDIA)
+            .header(CONTENT_LENGTH, 0)
+            .send()
+            .await
+            .map_err(|e| failed(e.to_string()))?;
+        if !resp.status().is_success() {
+            return Err(failed(format!("status {}", resp.status())).into());
+        }
+        resp.json::<TokenResponse>()
+            .await
+            .map_err(|_| failed("unreadable reply".into()).into())
+    }
+
+    /// Sends one order or payment call. A 401 means NI did not act, so it signs
+    /// in again and repeats once; nothing else is ever repeated.
+    ///
+    /// A sign-in failure is `Rejected` (nothing was sent), a transport failure
+    /// `Ambiguous`.
+    async fn send(&self, method: Method, url: &str, body: Option<&Value>) -> anyhow::Result<Response> {
+        let body = body.map(serde_json::to_vec).transpose()?;
+        let mut retried = false;
+        loop {
+            let token = self.access_token().await?;
+            let mut request = self
+                .http
+                .request(method.clone(), url)
+                .bearer_auth(&token)
+                .header(ACCEPT, PAYMENT_MEDIA)
+                .header(CONTENT_TYPE, PAYMENT_MEDIA);
+            match &body {
+                Some(bytes) => request = request.body(bytes.clone()),
+                None if method != Method::GET => request = request.header(CONTENT_LENGTH, 0),
+                None => {}
+            }
+            let resp = request
+                .send()
+                .await
+                .map_err(|e| GatewayError::Ambiguous(format!("NI transport error: {e}")))?;
+            if resp.status() != StatusCode::UNAUTHORIZED || retried {
+                return Ok(resp);
+            }
+            retried = true;
+            let mut cached = self.token.lock().await;
+            // Another caller may already have replaced it.
+            if cached.as_ref().is_some_and(|t| t.value == token) {
+                *cached = None;
+            }
+        }
+    }
+
+    /// The reply body of a failed call, with our credentials removed in case
+    /// NI quotes them back.
+    async fn error_body(&self, resp: Response) -> String {
+        let mut text = resp.text().await.unwrap_or_default();
+        let key = self.cfg.api_key.trim();
+        if !key.is_empty() {
+            text = text.replace(key, "[redacted]");
+        }
+        if let Some(t) = self.token.lock().await.as_ref() {
+            text = text.replace(&t.value, "[redacted]");
+        }
+        text
+    }
+
+    /// Turns a non-2xx reply to `op` into a classified error.
+    async fn succeeded(&self, op: &str, resp: Response) -> anyhow::Result<Response> {
+        let status = resp.status();
+        if status.is_success() {
+            return Ok(resp);
+        }
+        let body = self.error_body(resp).await;
+        Err(classify_failure(op, status.as_u16(), &format!("status {status}"), &body).into())
+    }
+
+    /// The order as NI holds it, or `None` when it knows no such order.
+    async fn order(&self, order_ref: &str) -> anyhow::Result<Option<Value>> {
+        let url = format!("{}/{}", self.orders_url(), path_ref(order_ref, "urn:order:")?);
+        let resp = self.send(Method::GET, &url, None).await?;
+        if resp.status() == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        let resp = self.succeeded("NI order lookup", resp).await?;
+        Ok(Some(resp.json::<Value>().await?))
     }
 }
 
-#[derive(Serialize)]
-struct CreateOrderRequest<'a> {
-    action: &'a str,
-    amount: OrderAmount<'a>,
-    merchant_order_reference: String,
-    merchant_attributes: MerchantAttributes<'a>,
+fn is_plain_ref(value: &str) -> bool {
+    !value.is_empty() && value.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
-#[derive(Serialize)]
-struct OrderAmount<'a> {
-    #[serde(rename = "currencyCode")]
-    currency_code: &'a str,
-    value: i64,
+/// A reference fit to put in a URL path. Refused before anything is sent.
+fn path_ref<'a>(value: &'a str, urn: &str) -> Result<&'a str, GatewayError> {
+    let bare = value.strip_prefix(urn).unwrap_or(value);
+    if is_plain_ref(bare) {
+        Ok(bare)
+    } else {
+        Err(GatewayError::Rejected("NI reference is not a plain token; nothing was sent".into()))
+    }
 }
 
-#[derive(Serialize)]
-struct MerchantAttributes<'a> {
-    #[serde(rename = "redirectUrl")]
-    redirect_url: &'a str,
+/// The reference of a payment's latest capture: the last path segment of its
+/// link. The link itself is never called.
+fn capture_reference(payment: &Value) -> Option<&str> {
+    let capture = payment.get("_embedded")?.get("cnp:capture")?.as_array()?.last()?;
+    let href = capture.get("_links")?.get("self")?.get("href")?.as_str()?;
+    href.rsplit('/').next().filter(|r| is_plain_ref(r))
 }
 
 #[derive(Deserialize)]
@@ -146,30 +232,20 @@ struct LinkHref {
 #[async_trait]
 impl PaymentGateway for NetworkInternationalGateway {
     async fn create_session(&self, req: CreateSessionRequest<'_>) -> anyhow::Result<GatewaySession> {
-        let url = format!(
-            "{}/transactions/outlets/{}/orders",
-            self.cfg.base_url.trim_end_matches('/'),
-            self.cfg.outlet_ref,
-        );
-        // "AUTH" places a hold without taking the money; "SALE" (the
-        // original, still-default behavior) captures immediately. Confirmed
-        // against NI's docs — this is the same order-creation endpoint
-        // `create_session` always used, just with a different `action`.
+        // "AUTH" places a hold without taking the money; "SALE" captures
+        // immediately.
         let action = match req.action {
             PaymentAction::Sale => "SALE",
             PaymentAction::Authorize => "AUTH",
         };
-        let body = CreateOrderRequest {
-            action,
-            amount: OrderAmount { currency_code: req.currency, value: req.amount_cents },
-            merchant_order_reference: req.intent_id.to_string(),
-            merchant_attributes: MerchantAttributes { redirect_url: req.return_url },
-        };
-        let resp = self.http.post(&url).bearer_auth(&self.cfg.api_key).json(&body).send().await?;
-        if let Err(e) = resp.error_for_status_ref() {
-            let body_text = resp.text().await.unwrap_or_default();
-            anyhow::bail!("NI create_session failed: {e} — body: {body_text}");
-        }
+        let body = json!({
+            "action": action,
+            "amount": { "currencyCode": req.currency, "value": req.amount_cents },
+            "merchantOrderReference": req.intent_id.to_string(),
+            "merchantAttributes": { "redirectUrl": req.return_url },
+        });
+        let resp = self.send(Method::POST, &self.orders_url(), Some(&body)).await?;
+        let resp = self.succeeded("NI create_session", resp).await?;
         let resp = resp.json::<CreateOrderResponse>().await?;
 
         Ok(GatewaySession {
@@ -179,75 +255,20 @@ impl PaymentGateway for NetworkInternationalGateway {
     }
 
     fn verify_webhook(&self, headers: &reqwest::header::HeaderMap, raw_body: &[u8]) -> anyhow::Result<WebhookEvent> {
-        if let Some((header_key, expected_value)) = self.cfg.webhook_header_pair() {
-            // Static-header mode. `HeaderMap::get` takes the key through
-            // `http::HeaderName` parsing, which case-folds to lowercase
-            // before lookup/storage (confirmed by reading
-            // `http::header::name::HEADER_CHARS` — every ASCII letter, upper
-            // or lower, maps to its lowercase byte), so this matches
-            // regardless of the case NI sends the header name in, or the
-            // case configured here.
-            let actual_value = headers
-                .get(header_key)
-                .and_then(|v| v.to_str().ok())
-                .ok_or_else(|| anyhow::anyhow!("missing webhook header {header_key:?}"))?;
-
-            if actual_value
-                .as_bytes()
-                .ct_eq(expected_value.as_bytes())
-                .unwrap_u8()
-                != 1
-            {
-                anyhow::bail!("webhook header value mismatch for {header_key:?}");
-            }
-
-            tracing::info!(
-                header = %header_key,
-                "verify_webhook: verified via static-header mode (NETWORK_INTERNATIONAL__WEBHOOK_HEADER_KEY/VALUE)",
-            );
-        } else if let Some(webhook_secret) = self.cfg.webhook_secret() {
-            let signature_b64 = headers
-                .get("x-ni-signature")
-                .and_then(|v| v.to_str().ok())
-                .ok_or_else(|| anyhow::anyhow!("missing webhook signature header"))?;
-
-            let expected = base64::engine::general_purpose::STANDARD
-                .decode(signature_b64)
-                .map_err(|_| anyhow::anyhow!("malformed webhook signature"))?;
-
-            let mut mac = HmacSha256::new_from_slice(webhook_secret.as_bytes())
-                .map_err(|_| anyhow::anyhow!("invalid webhook secret length"))?;
-            mac.update(raw_body);
-            let computed = mac.finalize().into_bytes();
-
-            if computed.as_slice().ct_eq(&expected).unwrap_u8() != 1 {
-                anyhow::bail!("webhook signature verification failed");
-            }
-
-            tracing::info!(
-                "verify_webhook: verified via HMAC-signature mode (NETWORK_INTERNATIONAL__WEBHOOK_SECRET, x-ni-signature header)",
-            );
-        } else {
-            // Unreachable in a real deployment: `Config::load` refuses to
-            // boot a `network_international` config with neither mode set
-            // (`NetworkInternationalConfig::has_webhook_verification_mode`).
-            // Kept as an explicit error rather than falling through to
-            // accepting the webhook unverified, in case this type is ever
-            // constructed another way (e.g. directly in a test) that
-            // bypasses that startup check.
-            anyhow::bail!(
-                "Network International webhook verification is not configured (neither \
-                 webhook_header_key/webhook_header_value nor webhook_secret is set)"
-            );
+        let Some((name, expected)) = self.cfg.webhook_header() else {
+            anyhow::bail!("Network International webhook verification is not configured");
+        };
+        let actual = headers
+            .get(name)
+            .ok_or_else(|| anyhow::anyhow!("missing webhook header {name:?}"))?;
+        if actual.as_bytes().ct_eq(expected.as_bytes()).unwrap_u8() != 1 {
+            anyhow::bail!("webhook header value mismatch for {name:?}");
         }
 
-        // Decryption (if configured) happens after verification and before
-        // parsing — verification covers the wire body exactly as NI sent
-        // it (encrypted or not), and JSON parsing must never see ciphertext.
         let decrypted;
         let body_for_parsing: &[u8] = match self.cfg.webhook_encryption_key() {
             Some(key) => {
-                decrypted = decrypt_webhook_body(key, raw_body)?;
+                decrypted = decrypt_webhook_body(key, raw_body.trim_ascii())?;
                 &decrypted
             }
             None => raw_body,
@@ -256,126 +277,84 @@ impl PaymentGateway for NetworkInternationalGateway {
         parse_webhook_body(body_for_parsing)
     }
 
-    async fn refund(&self, gateway_payment_ref: &str, amount_cents: i64) -> anyhow::Result<()> {
-        let url = format!(
-            "{}/transactions/{}/refund",
-            self.cfg.base_url.trim_end_matches('/'),
-            gateway_payment_ref,
-        );
-        let resp = self.http
-            .post(&url)
-            .bearer_auth(&self.cfg.api_key)
-            .json(&serde_json::json!({ "amount": { "value": amount_cents } }))
-            .send()
+    /// `POST .../payments/{pay}/captures/{cap}/refund`, the capture reference
+    /// being read from the order first.
+    async fn refund(
+        &self,
+        gateway_order_ref: &str,
+        gateway_payment_ref: &str,
+        amount_cents: i64,
+        currency: &str,
+    ) -> anyhow::Result<()> {
+        let url = self.payment_url(gateway_order_ref, gateway_payment_ref)?;
+        let wanted = path_ref(gateway_payment_ref, "urn:payment:")?;
+        let order = self
+            .order(gateway_order_ref)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("NI knows no order for this refund; nothing was sent"))?;
+        let capture = payments(&order)
+            .iter()
+            .find(|p| payment_reference(p).as_deref() == Some(wanted))
+            .and_then(capture_reference)
+            .ok_or_else(|| anyhow::anyhow!("NI shows no capture for this payment; nothing was sent"))?;
+        let body = json!({ "amount": { "currencyCode": currency, "value": amount_cents } });
+        let resp = self
+            .send(Method::POST, &format!("{url}/captures/{capture}/refund"), Some(&body))
             .await?;
-        if let Err(e) = resp.error_for_status_ref() {
-            let body_text = resp.text().await.unwrap_or_default();
-            anyhow::bail!("NI refund failed: {e} — body: {body_text}");
-        }
+        self.succeeded("NI refund", resp).await?;
         Ok(())
     }
 
-    /// Confirmed against NI's docs:
-    /// `POST {base}/transactions/outlets/{outletRef}/orders/{orderRef}/payments/{paymentRef}/captures`.
-    /// The capture response's own shape (what field carries the capture
-    /// reference) is NOT confirmed against a live sandbox — tried the same
-    /// way `extract_payment_reference` tries several field names for the
-    /// webhook body, falling back to the payment reference itself (already
-    /// known to be correct and stable) rather than failing the whole
-    /// capture over a reference this caller doesn't strictly need: nothing
-    /// in this codebase persists a separate "capture reference" column (see
-    /// `PaymentGateway::capture`'s doc comment) — it's returned for logging only.
+    async fn order_outcome(&self, gateway_order_ref: &str) -> anyhow::Result<OrderOutcome> {
+        let Some(order) = self.order(gateway_order_ref).await? else {
+            return Ok(OrderOutcome::NotPaid);
+        };
+        let attempts = payments(&order);
+        let identified = |payment: &Value| {
+            payment_reference(payment)
+                .ok_or_else(|| anyhow::anyhow!("NI shows a successful payment with no reference"))
+        };
+        if let Some(paid) = attempts.iter().find(|p| in_state(p, CAPTURED_STATES)) {
+            return Ok(OrderOutcome::Captured { payment_ref: identified(paid)? });
+        }
+        if holds_are_final(&order) {
+            if let Some(held) = attempts.iter().find(|p| in_state(p, AUTHORISED_STATES)) {
+                return Ok(OrderOutcome::Authorized { payment_ref: identified(held)? });
+            }
+        }
+        Ok(OrderOutcome::NotPaid)
+    }
+
+    /// `POST .../payments/{pay}/captures`.
     async fn capture(
         &self,
         gateway_order_ref: &str,
         gateway_payment_ref: &str,
         amount_cents: i64,
+        currency: &str,
     ) -> anyhow::Result<String> {
-        let url = format!(
-            "{}/transactions/outlets/{}/orders/{}/payments/{}/captures",
-            self.cfg.base_url.trim_end_matches('/'),
-            self.cfg.outlet_ref,
-            gateway_order_ref,
-            gateway_payment_ref,
-        );
-        let resp = self.http
-            .post(&url)
-            .bearer_auth(&self.cfg.api_key)
-            .json(&serde_json::json!({ "amount": { "value": amount_cents } }))
-            .send()
-            .await
-            // Transport error / timeout: we cannot know whether NI acted.
-            .map_err(|e| GatewayError::Ambiguous(format!("NI capture transport error: {e}")))?;
-        if let Err(e) = resp.error_for_status_ref() {
-            let status = resp.status().as_u16();
-            let body_text = resp.text().await.unwrap_or_default();
-            return Err(classify_failure("NI capture", status, &e.to_string(), &body_text).into());
-        }
-        let body_text = resp.text().await.unwrap_or_default();
-        let capture_ref = serde_json::from_str::<Value>(&body_text)
-            .ok()
-            .and_then(|v| {
-                v.get("reference")
-                    .and_then(Value::as_str)
-                    .or_else(|| v.get("_id").and_then(Value::as_str))
-                    .map(str::to_string)
-            })
-            .unwrap_or_else(|| gateway_payment_ref.to_string());
-        Ok(capture_ref)
+        let url = format!("{}/captures", self.payment_url(gateway_order_ref, gateway_payment_ref)?);
+        let body = json!({ "amount": { "currencyCode": currency, "value": amount_cents } });
+        let resp = self.send(Method::POST, &url, Some(&body)).await?;
+        let resp = self.succeeded("NI capture", resp).await?;
+        let reply = resp.json::<Value>().await.unwrap_or_default();
+        Ok(match capture_reference(&reply) {
+            Some(capture) => capture.to_string(),
+            None => {
+                // The money has moved; refunds look the capture up again.
+                tracing::warn!("NI capture reply had no capture link; recording the payment reference");
+                path_ref(gateway_payment_ref, "urn:payment:")?.to_string()
+            }
+        })
     }
 
-    /// Releases an authorization hold that was NEVER captured — the
-    /// no-courier path in OmniDeliv's prepaid checkout.
-    ///
-    /// **This endpoint is unverified.** NI's docs confirm a "void a
-    /// capture" operation:
-    /// `DELETE {base}/transactions/outlets/{outletRef}/orders/{orderRef}/payments/{paymentRef}/captures/{captureRef}`
-    /// — but that requires a `captureRef`, which only exists once a capture
-    /// has actually happened. It cannot be the right call for releasing a
-    /// hold that was never captured in the first place (there is no
-    /// `captureRef` to put in the URL), and no separate "reverse an
-    /// authorization" endpoint could be confirmed against NI's published
-    /// docs during this pass.
-    ///
-    /// Best reading implemented here: `DELETE` against the *payment*
-    /// resource itself (one path segment shorter than the confirmed
-    /// void-a-capture URL — no `/captures/{captureRef}` suffix, since no
-    /// capture exists), extrapolating from the confirmed pattern that
-    /// `DELETE` on a resource in this API family means "cancel/release it".
-    /// This is a guess, not a confirmed contract, and MUST be verified
-    /// against a live NI sandbox (`scripts/ni-sandbox-verify.py` per the
-    /// project's standing note on this integration) before this path is
-    /// ever exercised with real money. If the endpoint is wrong, this call
-    /// fails loudly (404 or similar, captured in the error body below) —
-    /// it does not fail silently — and the caller
-    /// (`PaymentIntentService::void_intent`) treats any failure here as
-    /// requiring investigation, not routine background noise: an auth we
-    /// failed to release is money still ring-fenced on a customer's card.
-    /// Separately, per NI's docs, a void/cancel is only guaranteed to be
-    /// possible on the SAME DAY as the original transaction — after that,
-    /// only the issuing bank's own (unspecified) hold-expiry window
-    /// releases it.
+    /// Releases a hold that was never captured:
+    /// `PUT .../payments/{pay}/cancel`. A reversal cannot be undone, and may
+    /// only be possible on the day of the authorisation.
     async fn void(&self, gateway_order_ref: &str, gateway_payment_ref: &str) -> anyhow::Result<()> {
-        let url = format!(
-            "{}/transactions/outlets/{}/orders/{}/payments/{}",
-            self.cfg.base_url.trim_end_matches('/'),
-            self.cfg.outlet_ref,
-            gateway_order_ref,
-            gateway_payment_ref,
-        );
-        let resp = self.http.delete(&url).bearer_auth(&self.cfg.api_key).send().await
-            .map_err(|e| GatewayError::Ambiguous(format!("NI void transport error: {e}")))?;
-        if let Err(e) = resp.error_for_status_ref() {
-            let status = resp.status().as_u16();
-            let body_text = resp.text().await.unwrap_or_default();
-            return Err(classify_failure(
-                "NI void (authorization reversal — UNVERIFIED endpoint, see \
-                 NetworkInternationalGateway::void's doc comment)",
-                status,
-                &e.to_string(),
-                &body_text,
-            ).into());
-        }
+        let url = format!("{}/cancel", self.payment_url(gateway_order_ref, gateway_payment_ref)?);
+        let resp = self.send(Method::PUT, &url, None).await?;
+        self.succeeded("NI void", resp).await?;
         Ok(())
     }
 }
@@ -446,110 +425,160 @@ fn decrypt_webhook_body(key: &str, raw_body: &[u8]) -> anyhow::Result<Vec<u8>> {
     })
 }
 
-/// Parses a (decrypted, if applicable) webhook body into a `WebhookEvent`.
-///
-/// NI's real payload is nested (`order.reference`,
-/// `order._embedded.payment[0].state`, ...) per
-/// <https://docs.ngenius-payments.com/reference/consuming-web-hooks>, not
-/// the flat `{status, orderReference, transactionReference}` shape
-/// originally assumed. The exact field carrying the payment/transaction
-/// reference isn't confirmed against a live sandbox, so this parses
-/// tolerantly — `serde_json::Value` plus fallback field paths — instead of
-/// a single rigid `struct` that would fail outright on a shape mismatch.
-/// The old flat shape is kept as the last fallback at every extraction
-/// point, so the pre-existing tests (and any NI account still on that
-/// shape) keep working.
+const CAPTURED_STATES: &[&str] = &["CAPTURED", "PURCHASED"];
+const AUTHORISED_STATES: &[&str] = &["AUTHORISED"];
+const DECLINED_STATES: &[&str] = &["FAILED", "DECLINED"];
+const FAILED_EVENTS: &[&str] = &[
+    "DECLINED",
+    "AUTHORISATION_FAILED",
+    "PURCHASE_DECLINED",
+    "PURCHASE_FAILED",
+    "GATEWAY_RISK_PRE_AUTH_REJECTED",
+    "PRE_AUTH_FRAUD_CHECK_REJECTED",
+];
+
+/// Every payment attempt on an order, given the order itself.
+fn payments(order: &Value) -> &[Value] {
+    order
+        .get("_embedded")
+        .and_then(|e| e.get("payment"))
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+}
+
+fn payment_reference(payment: &Value) -> Option<String> {
+    payment
+        .get("reference")
+        .or_else(|| payment.get("_id"))
+        .and_then(Value::as_str)
+        .map(|r| r.strip_prefix("urn:payment:").unwrap_or(r).to_string())
+}
+
+fn state_of(payment: &Value) -> Option<String> {
+    payment.get("state").and_then(Value::as_str).map(str::to_ascii_uppercase)
+}
+
+fn in_state(payment: &Value, states: &[&str]) -> bool {
+    state_of(payment).is_some_and(|s| states.contains(&s.as_str()))
+}
+
+/// A hold is the outcome only of an `AUTH` order (or one that does not say).
+/// For a sale or purchase the capture follows on its own.
+fn holds_are_final(order: &Value) -> bool {
+    order
+        .get("action")
+        .and_then(Value::as_str)
+        .is_none_or(|a| a.eq_ignore_ascii_case("AUTH"))
+}
+
+/// The attempt an event is about: one in an expected state, else one that
+/// states nothing. `Err` when every attempt says something else.
+fn matching_payment<'a>(attempts: &'a [Value], states: &[&str]) -> anyhow::Result<Option<&'a Value>> {
+    let found = attempts
+        .iter()
+        .find(|p| in_state(p, states))
+        .or_else(|| attempts.iter().find(|p| state_of(p).is_none()));
+    if found.is_none() && !attempts.is_empty() {
+        anyhow::bail!("webhook event name and payment state disagree");
+    }
+    Ok(found)
+}
+
+/// Reads a (decrypted) confirmation. `eventName` decides and the payment state
+/// must not contradict it; without one, the states decide. Anything not
+/// understood is ignored, never read as a failure.
 fn parse_webhook_body(body: &[u8]) -> anyhow::Result<WebhookEvent> {
     let value: Value = serde_json::from_slice(body)
         .map_err(|e| anyhow::anyhow!("failed to parse webhook body as JSON: {e}"))?;
 
-    // Keys only, never values — the body carries payment data.
-    if let Some(keys) = value.as_object().map(|o| o.keys().cloned().collect::<Vec<_>>()) {
-        tracing::info!(?keys, "verify_webhook: received payload top-level keys");
+    let empty = Value::Null;
+    let order = value.get("order").unwrap_or(&empty);
+    let mut attempts = payments(order);
+    // The flat shape: one payment described by top-level fields.
+    let flat;
+    if attempts.is_empty() {
+        if let Some(status) = value.get("status") {
+            flat = [json!({ "state": status, "reference": value.get("transactionReference") })];
+            attempts = &flat;
+        }
     }
+    let event_name = value.get("eventName").and_then(Value::as_str).map(str::to_ascii_uppercase);
+    let any_in = |states: &[&str]| attempts.iter().any(|p| in_state(p, states));
+    let ignored = |reason: &str| Ok(WebhookEvent::Ignored { reason: reason.to_string() });
 
-    let order_reference = extract_order_reference(&value).ok_or_else(|| {
-        anyhow::anyhow!(
-            "webhook payload has no resolvable order reference (checked order.reference, \
-             top-level orderReference, top-level reference)"
-        )
-    })?;
+    let (states, captured) = match event_name.as_deref() {
+        Some("CAPTURED" | "PURCHASED") => (CAPTURED_STATES, true),
+        Some("AUTHORISED") if holds_are_final(order) => (AUTHORISED_STATES, false),
+        Some(name) if FAILED_EVENTS.contains(&name) => {
+            if any_in(CAPTURED_STATES) || any_in(AUTHORISED_STATES) {
+                anyhow::bail!("webhook event name and payment state disagree");
+            }
+            return failed(&value);
+        }
+        Some(name) => return ignored(name),
+        None if any_in(CAPTURED_STATES) => (CAPTURED_STATES, true),
+        None if any_in(AUTHORISED_STATES) && holds_are_final(order) => (AUTHORISED_STATES, false),
+        None if any_in(AUTHORISED_STATES) => return ignored("AUTHORISED on a sale order"),
+        None if any_in(DECLINED_STATES) => return failed(&value),
+        None => return ignored("no event name and no final state"),
+    };
 
-    let state = extract_state(&value).unwrap_or_default();
-    // Previously `matches!(state, "CAPTURED" | "AUTHORISED") -> WebhookEvent::Captured`
-    // for BOTH states — correct back when this integration was SALE-only
-    // (`AUTHORISED` was, at the time, just an intermediate state NI's docs
-    // mention en route to `CAPTURED`, treated as "close enough to captured").
-    // Now that `PaymentAction::Authorize` is a real, intentional outcome
-    // (NI genuinely stops at `AUTHORISED` until a separate `capture` call is
-    // made), that conflation is wrong: recording an authorization-only hold
-    // as `Captured` would tell the rest of the system money was taken when
-    // it was only ring-fenced — the opposite of what `authorize`/`capture`/
-    // `void` exist to make possible. `CAPTURED` and `AUTHORISED` are now
-    // kept as two distinct outcomes.
-    let is_captured = state.eq_ignore_ascii_case("CAPTURED");
-    let is_authorized = state.eq_ignore_ascii_case("AUTHORISED");
+    let gateway_order_ref = order_reference(&value)?;
+    // Without it the payment could never be captured, voided or refunded.
+    let gateway_payment_ref = matching_payment(attempts, states)?
+        .and_then(payment_reference)
+        .or_else(|| {
+            value.get("transactionReference").and_then(Value::as_str).map(str::to_string)
+        })
+        .ok_or_else(|| anyhow::anyhow!("webhook carries no payment reference"))?;
 
-    if !is_captured && !is_authorized {
-        return Ok(WebhookEvent::Failed { gateway_order_ref: order_reference });
-    }
-
-    // A resolvable payment/transaction reference is not optional for a
-    // Captured OR Authorized event: it's what `refund`/`capture`/`void`
-    // (above) key on, so recording either outcome for a payment we could
-    // never look back up to act on would be strictly worse than rejecting
-    // the webhook and letting NI retry (or ops investigate) once the true
-    // field name is confirmed.
-    let payment_reference = extract_payment_reference(&value).ok_or_else(|| {
-        anyhow::anyhow!(
-            "webhook payload state {state:?} looks like a successful capture or \
-             authorization but no transaction/payment reference could be resolved (checked \
-             order._embedded.payment[0].reference, ...[0]._id, top-level \
-             transactionReference) — refusing to record a payment that could never be \
-             captured, voided, or refunded"
-        )
-    })?;
-
-    if is_captured {
-        Ok(WebhookEvent::Captured { gateway_order_ref: order_reference, gateway_payment_ref: payment_reference })
+    Ok(if captured {
+        WebhookEvent::Captured { gateway_order_ref, gateway_payment_ref }
     } else {
-        Ok(WebhookEvent::Authorized { gateway_order_ref: order_reference, gateway_payment_ref: payment_reference })
-    }
+        WebhookEvent::Authorized { gateway_order_ref, gateway_payment_ref }
+    })
 }
 
-/// First element of `order._embedded.payment[]`, if present.
-fn first_payment(value: &Value) -> Option<&Value> {
-    value.get("order")?.get("_embedded")?.get("payment")?.as_array()?.first()
+fn failed(value: &Value) -> anyhow::Result<WebhookEvent> {
+    Ok(WebhookEvent::Failed { gateway_order_ref: order_reference(value)? })
 }
 
-fn extract_order_reference(value: &Value) -> Option<String> {
+fn order_reference(value: &Value) -> anyhow::Result<String> {
     value
         .get("order")
         .and_then(|o| o.get("reference"))
+        .or_else(|| value.get("orderReference"))
+        .or_else(|| value.get("reference"))
         .and_then(Value::as_str)
-        .or_else(|| value.get("orderReference").and_then(Value::as_str))
-        .or_else(|| value.get("reference").and_then(Value::as_str))
         .map(str::to_string)
-}
-
-fn extract_payment_reference(value: &Value) -> Option<String> {
-    first_payment(value)
-        .and_then(|p| p.get("reference").and_then(Value::as_str).or_else(|| p.get("_id").and_then(Value::as_str)))
-        .or_else(|| value.get("transactionReference").and_then(Value::as_str))
-        .map(str::to_string)
-}
-
-fn extract_state(value: &Value) -> Option<String> {
-    first_payment(value)
-        .and_then(|p| p.get("state"))
-        .and_then(Value::as_str)
-        .or_else(|| value.get("status").and_then(Value::as_str))
-        .map(str::to_string)
+        .ok_or_else(|| anyhow::anyhow!("webhook payload has no order reference"))
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use axum::http::{HeaderMap, Method, StatusCode, Uri};
+    use serde_json::json;
+
     use super::*;
+
+    const API_KEY: &str = "fake-api-key-for-tests";
+
+    fn config(base_url: &str) -> NetworkInternationalConfig {
+        NetworkInternationalConfig {
+            base_url: base_url.into(),
+            api_key: API_KEY.into(),
+            webhook_secret: None,
+            outlet_ref: "outlet-1".into(),
+            webhook_header_key: None,
+            webhook_header_value: Some("fake-header-value".into()),
+            webhook_encryption_key: None,
+        }
+    }
 
     #[test]
     fn failure_classification_is_conservative() {
@@ -565,67 +594,535 @@ mod tests {
         }
     }
 
-    /// HMAC-signature verification mode — matches the 4 pre-existing tests
-    /// below unchanged.
-    fn test_gateway() -> NetworkInternationalGateway {
-        NetworkInternationalGateway::new(NetworkInternationalConfig {
-            base_url: "https://example.invalid".into(),
-            api_key: "test-key".into(),
-            webhook_secret: Some("test-secret".into()),
-            outlet_ref: "outlet-1".into(),
-            webhook_header_key: None,
-            webhook_header_value: None,
-            webhook_encryption_key: None,
-        })
+    // ── A stand-in provider on 127.0.0.1 ──────────────────────────────────
+
+    #[derive(Debug, Clone)]
+    struct Seen {
+        method: String,
+        path: String,
+        headers: HeaderMap,
+        body: Vec<u8>,
     }
 
-    /// Static-header verification mode. Deliberately also carries a
-    /// `webhook_secret` — the same value `sign()` below would produce a
-    /// correct HMAC for — so header-mode tests can prove header mode does
-    /// not silently fall through to a correct HMAC when the static header
-    /// is absent or wrong (header mode is checked first and is exclusive
-    /// once both header key/value are configured).
-    fn test_gateway_header_mode() -> NetworkInternationalGateway {
-        NetworkInternationalGateway::new(NetworkInternationalConfig {
-            base_url: "https://example.invalid".into(),
-            api_key: "test-key".into(),
-            webhook_secret: Some("test-secret".into()),
-            outlet_ref: "outlet-1".into(),
+    impl Seen {
+        fn header(&self, name: &str) -> &str {
+            self.headers.get(name).and_then(|v| v.to_str().ok()).unwrap_or("")
+        }
+        fn json(&self) -> Value {
+            serde_json::from_slice(&self.body).expect("JSON body")
+        }
+    }
+
+    struct Provider {
+        seen: Mutex<Vec<Seen>>,
+        replies: Mutex<VecDeque<(u16, String)>>,
+        tokens: AtomicU32,
+        token_status: u16,
+        expires_in: u64,
+    }
+
+    impl Provider {
+        fn new() -> Self {
+            Self {
+                seen: Mutex::default(),
+                replies: Mutex::default(),
+                tokens: AtomicU32::new(0),
+                token_status: 200,
+                expires_in: 300,
+            }
+        }
+
+        fn reply(self, status: u16, body: Value) -> Self {
+            self.replies.lock().unwrap().push_back((status, body.to_string()));
+            self
+        }
+
+        /// Starts serving and returns a gateway pointed at it.
+        async fn start(self) -> (Arc<Provider>, NetworkInternationalGateway) {
+            let provider = Arc::new(self);
+            let state = provider.clone();
+            let app = axum::Router::new().fallback(move |method: Method, uri: Uri, headers: HeaderMap, body: axum::body::Bytes| {
+                let p = state.clone();
+                async move {
+                    let path = uri.path().to_string();
+                    p.seen.lock().unwrap().push(Seen {
+                        method: method.to_string(),
+                        path: path.clone(),
+                        headers,
+                        body: body.to_vec(),
+                    });
+                    let (status, body) = if path == "/identity/auth/access-token" {
+                        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+                        let n = p.tokens.fetch_add(1, Ordering::SeqCst) + 1;
+                        let body = json!({ "access_token": format!("fake-token-{n}"), "expires_in": p.expires_in });
+                        (p.token_status, body.to_string())
+                    } else {
+                        p.replies.lock().unwrap().pop_front().unwrap_or((200, "{}".into()))
+                    };
+                    (StatusCode::from_u16(status).unwrap(), body)
+                }
+            });
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            (provider, NetworkInternationalGateway::new(config(&url)))
+        }
+
+        fn seen(&self) -> Vec<Seen> {
+            self.seen.lock().unwrap().clone()
+        }
+
+        /// Every request except the sign-ins, as `METHOD path`.
+        fn calls(&self) -> Vec<String> {
+            self.seen()
+                .iter()
+                .filter(|s| s.path != "/identity/auth/access-token")
+                .map(|s| format!("{} {}", s.method, s.path))
+                .collect()
+        }
+
+        fn sign_ins(&self) -> u32 {
+            self.tokens.load(Ordering::SeqCst)
+        }
+    }
+
+    const PAYMENT: &str = "/transactions/outlets/outlet-1/orders/ord-1/payments/pay-1";
+
+    async fn void(gw: &NetworkInternationalGateway) -> anyhow::Result<()> {
+        gw.void("ord-1", "pay-1").await
+    }
+
+    fn captured_order(capture_href: &str) -> Value {
+        json!({ "action": "SALE", "_embedded": { "payment": [
+            { "_id": "urn:payment:pay-0", "state": "FAILED" },
+            { "_id": "urn:payment:pay-1", "reference": "pay-1", "state": "CAPTURED",
+              "_embedded": { "cnp:capture": [ { "_links": { "self": { "href": capture_href } } } ] } }
+        ] } })
+    }
+
+    // ── Sign-in ───────────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn sign_in_sends_the_key_as_given_with_an_empty_body() {
+        let (p, gw) = Provider::new().start().await;
+        void(&gw).await.unwrap();
+
+        let sign_in = &p.seen()[0];
+        assert_eq!(sign_in.method, "POST");
+        assert_eq!(sign_in.path, "/identity/auth/access-token");
+        assert_eq!(sign_in.header("authorization"), format!("Basic {API_KEY}"));
+        assert_eq!(sign_in.header("content-type"), "application/vnd.ni-identity.v1+json");
+        assert_eq!(sign_in.header("content-length"), "0");
+        assert!(sign_in.body.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_token_is_reused_while_it_has_time_left() {
+        let (p, gw) = Provider::new().start().await;
+        void(&gw).await.unwrap();
+        void(&gw).await.unwrap();
+        assert_eq!(p.sign_ins(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_token_within_a_minute_of_its_end_is_renewed() {
+        let (p, gw) = Provider { expires_in: 59, ..Provider::new() }.start().await;
+        void(&gw).await.unwrap();
+        void(&gw).await.unwrap();
+        assert_eq!(p.sign_ins(), 2);
+    }
+
+    #[tokio::test]
+    async fn parallel_calls_share_one_sign_in() {
+        let (p, gw) = Provider::new().start().await;
+        let results = futures::future::join_all((0..8).map(|_| void(&gw))).await;
+        assert!(results.iter().all(Result::is_ok));
+        assert_eq!(p.sign_ins(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_401_signs_in_again_and_repeats_once() {
+        let (p, gw) = Provider::new().reply(401, json!({})).start().await;
+        void(&gw).await.unwrap();
+        assert_eq!(p.sign_ins(), 2);
+        assert_eq!(p.calls().len(), 2);
+        assert_eq!(p.seen().last().unwrap().header("authorization"), "Bearer fake-token-2");
+
+        let (p, gw) = Provider::new().reply(401, json!({})).reply(401, json!({})).start().await;
+        assert!(void(&gw).await.is_err());
+        assert_eq!(p.calls().len(), 2, "no third attempt");
+    }
+
+    #[tokio::test]
+    async fn nothing_else_is_repeated() {
+        let (p, gw) = Provider::new().reply(500, json!({})).start().await;
+        assert!(void(&gw).await.is_err());
+        assert_eq!(p.calls().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_failed_sign_in_means_nothing_was_sent() {
+        let (p, gw) = Provider { token_status: 500, ..Provider::new() }.start().await;
+        let capture = gw.capture("ord-1", "pay-1", 100, "AED").await.unwrap_err();
+        let voided = void(&gw).await.unwrap_err();
+        assert!(GatewayError::is_rejected(&capture));
+        assert!(GatewayError::is_rejected(&voided));
+        assert!(p.calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn errors_never_carry_the_key_or_a_token() {
+        let echo = json!({ "message": format!("got Bearer fake-token-1 and Basic {API_KEY}") });
+        let (_p, gw) = Provider::new().reply(400, echo.clone()).reply(500, echo).start().await;
+        let first = format!("{:?}", void(&gw).await.unwrap_err());
+        let second = format!("{:#}", gw.capture("ord-1", "pay-1", 1, "AED").await.unwrap_err());
+        let (_p, gw) = Provider { token_status: 401, ..Provider::new() }.start().await;
+        let third = format!("{:?}", void(&gw).await.unwrap_err());
+        for text in [first, second, third, format!("{:?}", config("http://x"))] {
+            assert!(!text.contains(API_KEY), "{text}");
+            assert!(!text.contains("fake-token"), "{text}");
+            assert!(!text.contains("fake-header-value"), "{text}");
+        }
+    }
+
+    // ── The five calls ────────────────────────────────────────────────────
+
+    fn assert_payment_headers(seen: &Seen) {
+        assert_eq!(seen.header("authorization"), "Bearer fake-token-1");
+        assert_eq!(seen.header("accept"), "application/vnd.ni-payment.v2+json");
+        assert_eq!(seen.header("content-type"), "application/vnd.ni-payment.v2+json");
+    }
+
+    #[tokio::test]
+    async fn create_session_sends_the_documented_order() {
+        let (p, gw) = Provider::new()
+            .reply(201, json!({ "reference": "ord-9", "_links": { "payment": { "href": "https://paypage.example/?code=x" } } }))
+            .start()
+            .await;
+        let id = uuid::Uuid::new_v4();
+        let session = gw
+            .create_session(CreateSessionRequest {
+                amount_cents: 2200,
+                currency: "AED",
+                intent_id: id,
+                return_url: "https://shop.example/done",
+                action: PaymentAction::Authorize,
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(session.gateway_order_ref, "ord-9");
+        assert_eq!(session.checkout_url, "https://paypage.example/?code=x");
+        assert_eq!(p.calls(), ["POST /transactions/outlets/outlet-1/orders"]);
+        let sent = &p.seen()[1];
+        assert_payment_headers(sent);
+        assert_eq!(
+            sent.json(),
+            json!({
+                "action": "AUTH",
+                "amount": { "currencyCode": "AED", "value": 2200 },
+                "merchantOrderReference": id.to_string(),
+                "merchantAttributes": { "redirectUrl": "https://shop.example/done" }
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn capture_posts_the_amount_and_returns_the_capture_reference() {
+        let reply = json!({ "reference": "pay-1", "_embedded": { "cnp:capture": [
+            { "_links": { "self": { "href": "https://x.example/payments/pay-1/captures/cap-old" } } },
+            { "_links": { "self": { "href": "https://x.example/payments/pay-1/captures/cap-7" } } }
+        ] } });
+        let (p, gw) = Provider::new().reply(201, reply).start().await;
+        let capture_ref = gw.capture("ord-1", "urn:payment:pay-1", 750, "AED").await.unwrap();
+
+        assert_eq!(capture_ref, "cap-7");
+        assert_eq!(p.calls(), [format!("POST {PAYMENT}/captures")]);
+        let sent = &p.seen()[1];
+        assert_payment_headers(sent);
+        assert_eq!(sent.json(), json!({ "amount": { "currencyCode": "AED", "value": 750 } }));
+    }
+
+    #[tokio::test]
+    async fn a_capture_reply_without_a_capture_link_falls_back_to_the_payment_reference() {
+        for reply in [
+            json!({ "reference": "some-other-thing" }),
+            json!({ "_embedded": { "cnp:capture": [ { "_links": { "self": { "href": "https://x.example/a.b" } } } ] } }),
+        ] {
+            let (_p, gw) = Provider::new().reply(201, reply).start().await;
+            assert_eq!(gw.capture("ord-1", "pay-1", 1, "AED").await.unwrap(), "pay-1");
+        }
+    }
+
+    #[tokio::test]
+    async fn void_puts_cancel_with_no_body() {
+        let (p, gw) = Provider::new().start().await;
+        gw.void("ord-1", "urn:payment:pay-1").await.unwrap();
+        assert_eq!(p.calls(), [format!("PUT {PAYMENT}/cancel")]);
+        let sent = &p.seen()[1];
+        assert_payment_headers(sent);
+        assert!(sent.body.is_empty());
+        assert_eq!(sent.header("content-length"), "0");
+    }
+
+    #[tokio::test]
+    async fn refund_looks_up_the_capture_then_refunds_it() {
+        // The host in the link is never called: only the reference is used.
+        let order = captured_order("https://elsewhere.invalid/whatever/captures/cap-7");
+        let (p, gw) = Provider::new().reply(200, order).start().await;
+        gw.refund("ord-1", "urn:payment:pay-1", 500, "AED").await.unwrap();
+
+        assert_eq!(
+            p.calls(),
+            [
+                "GET /transactions/outlets/outlet-1/orders/ord-1".to_string(),
+                format!("POST {PAYMENT}/captures/cap-7/refund"),
+            ]
+        );
+        let seen = p.seen();
+        assert_payment_headers(&seen[1]);
+        assert_payment_headers(&seen[2]);
+        assert_eq!(seen[2].json(), json!({ "amount": { "currencyCode": "AED", "value": 500 } }));
+    }
+
+    #[tokio::test]
+    async fn refund_with_no_usable_capture_sends_nothing() {
+        for order in [
+            json!({ "_embedded": { "payment": [ { "reference": "pay-1", "state": "CAPTURED" } ] } }),
+            captured_order("https://x.example/captures/cap%2E%2E"),
+            captured_order("https://x.example/captures/"),
+            json!({}),
+        ] {
+            let (p, gw) = Provider::new().reply(200, order).start().await;
+            assert!(gw.refund("ord-1", "pay-1", 500, "AED").await.is_err());
+            assert_eq!(p.calls(), ["GET /transactions/outlets/outlet-1/orders/ord-1"]);
+        }
+        // The capture of a different payment does not count.
+        let (p, gw) = Provider::new().reply(200, captured_order("https://x.example/captures/cap-7")).start().await;
+        assert!(gw.refund("ord-1", "pay-2", 500, "AED").await.is_err());
+        assert_eq!(p.calls().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_reference_that_is_not_a_plain_token_is_never_put_in_a_path() {
+        let (p, gw) = Provider::new().start().await;
+        for bad in ["", "a/b", "..", "a?b=1", "urn:order:x:y"] {
+            assert!(GatewayError::is_rejected(&gw.void("ord-1", bad).await.unwrap_err()), "{bad}");
+            assert!(gw.void(bad, "pay-1").await.is_err(), "{bad}");
+            assert!(gw.order_outcome(bad).await.is_err(), "{bad}");
+        }
+        assert!(p.seen().is_empty());
+    }
+
+    #[tokio::test]
+    async fn order_outcome_reads_every_attempt_and_a_paid_one_wins() {
+        let order = |action: &str, states: &[&str]| {
+            let payments: Vec<Value> = states
+                .iter()
+                .enumerate()
+                .map(|(i, s)| json!({ "_id": format!("urn:payment:pay-{i}"), "state": s }))
+                .collect();
+            json!({ "action": action, "_embedded": { "payment": payments } })
+        };
+        let captured = |r: &str| OrderOutcome::Captured { payment_ref: r.into() };
+        let held = OrderOutcome::Authorized { payment_ref: "pay-0".into() };
+        for (status, reply, expected) in [
+            (200, order("SALE", &["FAILED", "CAPTURED"]), captured("pay-1")),
+            (200, order("PURCHASE", &["PURCHASED"]), captured("pay-0")),
+            (200, order("AUTH", &["AUTHORISED", "CAPTURED"]), captured("pay-1")),
+            (200, order("AUTH", &["AUTHORISED"]), held),
+            (200, order("SALE", &["AUTHORISED"]), OrderOutcome::NotPaid),
+            (200, order("SALE", &["FAILED", "STARTED"]), OrderOutcome::NotPaid),
+            (200, json!({}), OrderOutcome::NotPaid),
+            (404, json!({ "message": "unknown" }), OrderOutcome::NotPaid),
+        ] {
+            let (p, gw) = Provider::new().reply(status, reply.clone()).start().await;
+            assert_eq!(gw.order_outcome("ord-1").await.unwrap(), expected, "{reply}");
+            assert_eq!(p.calls(), ["GET /transactions/outlets/outlet-1/orders/ord-1"]);
+            assert_payment_headers(&p.seen()[1]);
+        }
+        for (status, reply) in [(500, json!({})), (200, order("SALE", &[""]))] {
+            let (_p, gw) = Provider::new().reply(status, reply).start().await;
+            let result = gw.order_outcome("ord-1").await;
+            if status == 500 {
+                assert!(result.is_err());
+            } else {
+                assert_eq!(result.unwrap(), OrderOutcome::NotPaid);
+            }
+        }
+        // Paid but unidentifiable is not "not paid".
+        let (_p, gw) = Provider::new()
+            .reply(200, json!({ "_embedded": { "payment": [ { "state": "CAPTURED" } ] } }))
+            .start()
+            .await;
+        assert!(gw.order_outcome("ord-1").await.is_err());
+    }
+
+    // ── Confirmations ─────────────────────────────────────────────────────
+
+    fn gateway() -> NetworkInternationalGateway {
+        NetworkInternationalGateway::new(config("https://example.invalid"))
+    }
+
+    fn headers(name: &'static str, value: &str) -> reqwest::header::HeaderMap {
+        let mut h = reqwest::header::HeaderMap::new();
+        h.insert(name, value.parse().unwrap());
+        h
+    }
+
+    fn verify(body: &Value) -> anyhow::Result<WebhookEvent> {
+        gateway().verify_webhook(&headers("x-webhook-secret", "fake-header-value"), body.to_string().as_bytes())
+    }
+
+    fn event(name: Option<&str>, action: Option<&str>, states: &[Option<&str>]) -> Value {
+        let payments: Vec<Value> = states
+            .iter()
+            .enumerate()
+            .map(|(i, s)| match s {
+                Some(s) => json!({ "_id": format!("urn:payment:pay-{i}"), "state": s }),
+                None => json!({ "_id": format!("urn:payment:pay-{i}") }),
+            })
+            .collect();
+        let mut v = json!({ "order": { "reference": "ord-1", "_embedded": { "payment": payments } } });
+        if let Some(name) = name {
+            v["eventName"] = json!(name);
+        }
+        if let Some(action) = action {
+            v["order"]["action"] = json!(action);
+        }
+        v
+    }
+
+    fn kind(result: anyhow::Result<WebhookEvent>) -> String {
+        match result {
+            Ok(WebhookEvent::Captured { gateway_order_ref, gateway_payment_ref }) => {
+                assert_eq!(gateway_order_ref, "ord-1");
+                format!("captured {gateway_payment_ref}")
+            }
+            Ok(WebhookEvent::Authorized { gateway_payment_ref, .. }) => format!("authorized {gateway_payment_ref}"),
+            Ok(WebhookEvent::Failed { .. }) => "failed".into(),
+            Ok(WebhookEvent::Ignored { .. }) => "ignored".into(),
+            Err(_) => "refused".into(),
+        }
+    }
+
+    /// `(eventName, order.action, payment states, outcome)`
+    type Case<'a> = (Option<&'a str>, Option<&'a str>, &'a [Option<&'a str>], &'a str);
+
+    #[test]
+    fn the_event_name_decides() {
+        let cases: &[Case] = &[
+            (Some("CAPTURED"), Some("SALE"), &[Some("CAPTURED")], "captured pay-0"),
+            (Some("CAPTURED"), Some("AUTH"), &[None], "captured pay-0"),
+            (Some("PURCHASED"), Some("PURCHASE"), &[Some("PURCHASED")], "captured pay-0"),
+            (Some("CAPTURED"), None, &[Some("FAILED"), Some("CAPTURED")], "captured pay-1"),
+            (Some("CAPTURED"), None, &[Some("FAILED")], "refused"),
+            (Some("PURCHASED"), None, &[Some("AUTHORISED")], "refused"),
+            (Some("AUTHORISED"), Some("AUTH"), &[Some("AUTHORISED")], "authorized pay-0"),
+            (Some("AUTHORISED"), None, &[None], "authorized pay-0"),
+            (Some("AUTHORISED"), Some("SALE"), &[Some("AUTHORISED")], "ignored"),
+            (Some("AUTHORISED"), Some("PURCHASE"), &[Some("AUTHORISED")], "ignored"),
+            (Some("AUTHORISED"), Some("AUTH"), &[Some("FAILED")], "refused"),
+            (Some("DECLINED"), None, &[Some("FAILED")], "failed"),
+            (Some("AUTHORISATION_FAILED"), None, &[Some("FAILED")], "failed"),
+            (Some("PURCHASE_DECLINED"), None, &[None], "failed"),
+            (Some("PURCHASE_FAILED"), None, &[Some("FAILED")], "failed"),
+            (Some("GATEWAY_RISK_PRE_AUTH_REJECTED"), None, &[], "failed"),
+            (Some("PRE_AUTH_FRAUD_CHECK_REJECTED"), None, &[], "failed"),
+            (Some("DECLINED"), None, &[Some("FAILED"), Some("CAPTURED")], "refused"),
+            (Some("REFUNDED"), None, &[Some("CAPTURED")], "ignored"),
+            (Some("ORDER_CLOSED"), None, &[Some("CAPTURED")], "ignored"),
+            (Some("FULL_AUTH_REVERSED"), None, &[Some("REVERSED")], "ignored"),
+            (Some("CAPTURE_FAILED"), None, &[Some("AUTHORISED")], "ignored"),
+            (Some("PARTIALLY_CAPTURED"), None, &[Some("CAPTURED")], "ignored"),
+            (Some("SOMETHING_NEW"), None, &[Some("FAILED")], "ignored"),
+            (None, None, &[Some("CAPTURED")], "captured pay-0"),
+            (None, None, &[Some("FAILED"), Some("PURCHASED")], "captured pay-1"),
+            (None, Some("AUTH"), &[Some("AUTHORISED")], "authorized pay-0"),
+            (None, Some("SALE"), &[Some("AUTHORISED")], "ignored"),
+            (None, None, &[Some("FAILED")], "failed"),
+            (None, None, &[Some("DECLINED")], "failed"),
+            (None, None, &[Some("AWAIT_3DS")], "ignored"),
+            (None, None, &[], "ignored"),
+        ];
+        for (name, action, states, expected) in cases {
+            let body = event(*name, *action, states);
+            assert_eq!(kind(verify(&body)), *expected, "{body}");
+        }
+    }
+
+    #[test]
+    fn the_nested_payload_reference_may_come_without_the_urn_prefix() {
+        let body = json!({ "eventName": "CAPTURED", "order": { "reference": "ord-1",
+            "_embedded": { "payment": [ { "state": "CAPTURED", "reference": "pay-nested" } ] } } });
+        assert_eq!(kind(verify(&body)), "captured pay-nested");
+    }
+
+    #[test]
+    fn a_payment_with_no_reference_is_refused() {
+        let body = json!({ "eventName": "CAPTURED", "order": { "reference": "ord-1",
+            "_embedded": { "payment": [ { "state": "CAPTURED" } ] } } });
+        let err = verify(&body).expect_err("nothing to refund against");
+        assert!(err.to_string().contains("payment reference"), "{err}");
+    }
+
+    const CAPTURED_BODY: &[u8] =
+        br#"{"status":"CAPTURED","orderReference":"ord-1","transactionReference":"txn-1"}"#;
+
+    #[test]
+    fn the_secret_header_is_required_and_compared() {
+        let gw = gateway();
+        assert!(gw.verify_webhook(&headers("x-webhook-secret", "fake-header-value"), CAPTURED_BODY).is_ok());
+        for wrong in [
+            headers("x-webhook-secret", "wrong"),
+            headers("x-webhook-secret", "fake-header-valu"),
+            headers("x-ni-signature", "fake-header-value"),
+            reqwest::header::HeaderMap::new(),
+        ] {
+            assert!(gw.verify_webhook(&wrong, CAPTURED_BODY).is_err(), "{wrong:?}");
+        }
+    }
+
+    #[test]
+    fn a_configured_header_name_replaces_the_default() {
+        let gw = NetworkInternationalGateway::new(NetworkInternationalConfig {
             webhook_header_key: Some("X-Merchant-Secret".into()),
-            webhook_header_value: Some("correct-horse-battery-staple".into()),
-            webhook_encryption_key: None,
-        })
+            ..config("https://example.invalid")
+        });
+        assert!(gw.verify_webhook(&headers("x-merchant-secret", "fake-header-value"), CAPTURED_BODY).is_ok());
+        assert!(gw.verify_webhook(&headers("x-webhook-secret", "fake-header-value"), CAPTURED_BODY).is_err());
     }
 
-    /// HMAC-signature verification mode + AES-256-CBC body encryption, both
-    /// configured — exercises the decrypt-after-verify path in
-    /// `verify_webhook`. Key is NI's own 32-character example from
-    /// webhook-encryption-decryption-guide.
+    #[test]
+    fn the_webhook_secret_serves_as_the_header_value() {
+        let gw = NetworkInternationalGateway::new(NetworkInternationalConfig {
+            webhook_header_value: Some(String::new()),
+            webhook_secret: Some("fake-secret".into()),
+            ..config("https://example.invalid")
+        });
+        assert!(gw.verify_webhook(&headers("x-webhook-secret", "fake-secret"), CAPTURED_BODY).is_ok());
+        assert!(gw.verify_webhook(&headers("x-webhook-secret", ""), CAPTURED_BODY).is_err());
+
+        let none = NetworkInternationalGateway::new(NetworkInternationalConfig {
+            webhook_header_value: None,
+            ..config("https://example.invalid")
+        });
+        assert!(none.verify_webhook(&headers("x-webhook-secret", ""), CAPTURED_BODY).is_err());
+    }
+
+    // ── Body encryption ───────────────────────────────────────────────────
+
+    /// NI's own 32-character example from webhook-encryption-decryption-guide.
     const TEST_ENCRYPTION_KEY: &str = "f9K@82nNc%P!r4QwLxTzA#10UvM&b6Xe";
 
-    fn test_gateway_with_encryption() -> NetworkInternationalGateway {
+    fn encrypting_gateway() -> NetworkInternationalGateway {
         NetworkInternationalGateway::new(NetworkInternationalConfig {
-            base_url: "https://example.invalid".into(),
-            api_key: "test-key".into(),
-            webhook_secret: Some("test-secret".into()),
-            outlet_ref: "outlet-1".into(),
-            webhook_header_key: None,
-            webhook_header_value: None,
             webhook_encryption_key: Some(TEST_ENCRYPTION_KEY.into()),
+            ..config("https://example.invalid")
         })
     }
 
-    fn sign(secret: &str, body: &[u8]) -> String {
-        let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).unwrap();
-        mac.update(body);
-        base64::engine::general_purpose::STANDARD.encode(mac.finalize().into_bytes())
-    }
-
-    /// Encrypts `plaintext` exactly as NI's webhook-encryption-decryption-guide
-    /// describes: AES-256-CBC (PKCS7 padding), 16-byte IV prepended to the
-    /// ciphertext, whole thing base64-encoded — the inverse of
-    /// `decrypt_webhook_body`. `iv` is caller-supplied (not random) so tests
-    /// are deterministic.
+    /// The inverse of `decrypt_webhook_body`.
     fn encrypt_for_test(key: &str, iv: [u8; 16], plaintext: &[u8]) -> Vec<u8> {
         use cbc::cipher::BlockEncryptMut;
         type Aes256CbcEnc = cbc::Encryptor<Aes256>;
@@ -640,339 +1137,20 @@ mod tests {
     }
 
     #[test]
-    fn verify_webhook_accepts_a_correctly_signed_captured_payload() {
-        let gateway = test_gateway();
-        let body = br#"{"status":"CAPTURED","orderReference":"ord-1","transactionReference":"txn-1"}"#;
-        let sig = sign("test-secret", body);
-        let mut headers = reqwest::header::HeaderMap::new();
-        headers.insert("x-ni-signature", sig.parse().unwrap());
-
-        let event = gateway.verify_webhook(&headers, body).expect("must verify");
-        match event {
-            WebhookEvent::Captured { gateway_order_ref, gateway_payment_ref } => {
-                assert_eq!(gateway_order_ref, "ord-1");
-                assert_eq!(gateway_payment_ref, "txn-1");
-            }
-            _ => panic!("expected Captured"),
-        }
+    fn an_encrypted_body_is_trimmed_and_decrypted() {
+        let mut wire = encrypt_for_test(TEST_ENCRYPTION_KEY, [7u8; 16], CAPTURED_BODY);
+        wire.extend_from_slice(b"\r\n");
+        wire.insert(0, b' ');
+        let event = encrypting_gateway()
+            .verify_webhook(&headers("x-webhook-secret", "fake-header-value"), &wire);
+        assert_eq!(kind(event), "captured txn-1");
     }
 
     #[test]
-    fn verify_webhook_rejects_a_tampered_body() {
-        let gateway = test_gateway();
-        let signed_body = br#"{"status":"CAPTURED","orderReference":"ord-1","transactionReference":"txn-1"}"#;
-        let sig = sign("test-secret", signed_body);
-        let mut headers = reqwest::header::HeaderMap::new();
-        headers.insert("x-ni-signature", sig.parse().unwrap());
-
-        let tampered = br#"{"status":"CAPTURED","orderReference":"ord-1","transactionReference":"txn-EVIL"}"#;
-        assert!(gateway.verify_webhook(&headers, tampered).is_err());
-    }
-
-    #[test]
-    fn verify_webhook_rejects_a_missing_signature_header() {
-        let gateway = test_gateway();
-        let headers = reqwest::header::HeaderMap::new();
-        let body = br#"{"status":"CAPTURED","orderReference":"ord-1","transactionReference":"txn-1"}"#;
-        assert!(gateway.verify_webhook(&headers, body).is_err());
-    }
-
-    #[test]
-    fn verify_webhook_maps_a_non_captured_status_to_failed() {
-        let gateway = test_gateway();
-        let body = br#"{"status":"DECLINED","orderReference":"ord-2","transactionReference":"txn-2"}"#;
-        let sig = sign("test-secret", body);
-        let mut headers = reqwest::header::HeaderMap::new();
-        headers.insert("x-ni-signature", sig.parse().unwrap());
-
-        match gateway.verify_webhook(&headers, body).expect("must verify") {
-            WebhookEvent::Failed { gateway_order_ref } => assert_eq!(gateway_order_ref, "ord-2"),
-            _ => panic!("expected Failed"),
-        }
-    }
-
-    #[test]
-    fn verify_webhook_header_mode_accepts_the_configured_header_value() {
-        let gateway = test_gateway_header_mode();
-        let body = br#"{"status":"CAPTURED","orderReference":"ord-1","transactionReference":"txn-1"}"#;
-        let mut headers = reqwest::header::HeaderMap::new();
-        // Sent in a different case than configured ("X-Merchant-Secret") to
-        // also exercise header-name case-insensitivity.
-        headers.insert("x-merchant-secret", "correct-horse-battery-staple".parse().unwrap());
-
-        let event = gateway.verify_webhook(&headers, body).expect("must verify");
-        match event {
-            WebhookEvent::Captured { gateway_order_ref, gateway_payment_ref } => {
-                assert_eq!(gateway_order_ref, "ord-1");
-                assert_eq!(gateway_payment_ref, "txn-1");
-            }
-            _ => panic!("expected Captured"),
-        }
-    }
-
-    #[test]
-    fn verify_webhook_header_mode_rejects_the_wrong_header_value() {
-        let gateway = test_gateway_header_mode();
-        let body = br#"{"status":"CAPTURED","orderReference":"ord-1","transactionReference":"txn-1"}"#;
-        let mut headers = reqwest::header::HeaderMap::new();
-        headers.insert("x-merchant-secret", "wrong-value".parse().unwrap());
-
-        assert!(gateway.verify_webhook(&headers, body).is_err());
-    }
-
-    #[test]
-    fn verify_webhook_header_mode_rejects_a_missing_header() {
-        let gateway = test_gateway_header_mode();
-        let body = br#"{"status":"CAPTURED","orderReference":"ord-1","transactionReference":"txn-1"}"#;
-        let headers = reqwest::header::HeaderMap::new();
-
-        assert!(gateway.verify_webhook(&headers, body).is_err());
-    }
-
-    /// Proves the two modes don't silently fall through to each other: a
-    /// gateway configured for header mode must reject a request carrying a
-    /// *correct* HMAC signature but no static header at all, rather than
-    /// falling back to accepting the HMAC as an alternative proof.
-    #[test]
-    fn verify_webhook_header_mode_rejects_a_correct_hmac_signature_with_no_static_header() {
-        let gateway = test_gateway_header_mode();
-        let body = br#"{"status":"CAPTURED","orderReference":"ord-1","transactionReference":"txn-1"}"#;
-        // Correctly signed against the same "test-secret" the HMAC path
-        // would use — but this gateway is in header mode, so x-ni-signature
-        // must be irrelevant.
-        let sig = sign("test-secret", body);
-        let mut headers = reqwest::header::HeaderMap::new();
-        headers.insert("x-ni-signature", sig.parse().unwrap());
-
-        assert!(
-            gateway.verify_webhook(&headers, body).is_err(),
-            "a correct HMAC signature must not verify a header-mode-configured gateway \
-             when the static header is absent"
-        );
-    }
-
-    // --- Payload shape (mismatch A) ---------------------------------------
-    //
-    // "Old flat shape still parses" (back-compat) is covered by the four
-    // pre-existing tests above, unchanged: `extract_order_reference` /
-    // `extract_payment_reference` / `extract_state` all fall back to the
-    // old flat field names (`orderReference`, `transactionReference`,
-    // `status`) when the nested `order.*` shape isn't present, so those
-    // tests still pass exactly as written.
-
-    /// NI's actual documented nested shape (consuming-web-hooks):
-    /// `order.reference`, `order._embedded.payment[0].state`/`.reference`.
-    /// No flat fields present at all.
-    #[test]
-    fn verify_webhook_parses_ni_s_real_nested_payload_shape() {
-        let gateway = test_gateway();
-        let body = br#"{
-            "eventId": "evt-1",
-            "eventName": "transaction.captured",
-            "outletId": "outlet-1",
-            "order": {
-                "action": "SALE",
-                "reference": "ord-nested-1",
-                "amount": { "currencyCode": "AED", "value": 2200 },
-                "_embedded": {
-                    "payment": [
-                        { "state": "CAPTURED", "reference": "pay-nested-1" }
-                    ]
-                }
-            }
-        }"#;
-        let sig = sign("test-secret", body);
-        let mut headers = reqwest::header::HeaderMap::new();
-        headers.insert("x-ni-signature", sig.parse().unwrap());
-
-        let event = gateway.verify_webhook(&headers, body).expect("must verify and parse");
-        match event {
-            WebhookEvent::Captured { gateway_order_ref, gateway_payment_ref } => {
-                assert_eq!(gateway_order_ref, "ord-nested-1");
-                assert_eq!(gateway_payment_ref, "pay-nested-1");
-            }
-            _ => panic!("expected Captured"),
-        }
-    }
-
-    /// Same nested shape, but the payment reference is only present as
-    /// `_id` — the other field name the docs suggest is plausible.
-    #[test]
-    fn verify_webhook_parses_nested_payload_payment_id_fallback() {
-        let gateway = test_gateway();
-        let body = br#"{
-            "order": {
-                "reference": "ord-nested-2",
-                "_embedded": { "payment": [ { "state": "CAPTURED", "_id": "pay-nested-2" } ] }
-            }
-        }"#;
-        let sig = sign("test-secret", body);
-        let mut headers = reqwest::header::HeaderMap::new();
-        headers.insert("x-ni-signature", sig.parse().unwrap());
-
-        let event = gateway.verify_webhook(&headers, body).expect("must verify and parse");
-        match event {
-            WebhookEvent::Captured { gateway_order_ref, gateway_payment_ref } => {
-                assert_eq!(gateway_order_ref, "ord-nested-2");
-                assert_eq!(gateway_payment_ref, "pay-nested-2");
-            }
-            _ => panic!("expected Captured"),
-        }
-    }
-
-    // --- CAPTURED vs AUTHORISED (highest-risk fix: the old code conflated
-    // these into the same WebhookEvent::Captured variant) ------------------
-
-    /// THE regression test for the split: `AUTHORISED` must map to its own
-    /// distinct `WebhookEvent::Authorized`, never to `Captured`. Before this
-    /// fix, an `Authorize`-action order that only ever reached `AUTHORISED`
-    /// (funds merely ring-fenced, never taken) would have been recorded as
-    /// a full capture — the exact opposite of what `PaymentAction::Authorize`
-    /// exists to make possible.
-    #[test]
-    fn verify_webhook_maps_authorised_state_to_a_distinct_authorized_event_not_captured() {
-        let gateway = test_gateway();
-        let body = br#"{
-            "order": {
-                "reference": "ord-auth-1",
-                "_embedded": { "payment": [ { "state": "AUTHORISED", "reference": "pay-auth-1" } ] }
-            }
-        }"#;
-        let sig = sign("test-secret", body);
-        let mut headers = reqwest::header::HeaderMap::new();
-        headers.insert("x-ni-signature", sig.parse().unwrap());
-
-        let event = gateway.verify_webhook(&headers, body).expect("must verify and parse");
-        match event {
-            WebhookEvent::Authorized { gateway_order_ref, gateway_payment_ref } => {
-                assert_eq!(gateway_order_ref, "ord-auth-1");
-                assert_eq!(gateway_payment_ref, "pay-auth-1");
-            }
-            other => panic!("expected Authorized, not {other:?} — AUTHORISED must never be recorded as a capture"),
-        }
-    }
-
-    /// The flat (pre-nested-shape) `AUTHORISED` payload must resolve the
-    /// same way — the split applies regardless of which payload shape.
-    #[test]
-    fn verify_webhook_maps_flat_authorised_status_to_authorized() {
-        let gateway = test_gateway();
-        let body = br#"{"status":"AUTHORISED","orderReference":"ord-auth-2","transactionReference":"txn-auth-2"}"#;
-        let sig = sign("test-secret", body);
-        let mut headers = reqwest::header::HeaderMap::new();
-        headers.insert("x-ni-signature", sig.parse().unwrap());
-
-        match gateway.verify_webhook(&headers, body).expect("must verify") {
-            WebhookEvent::Authorized { gateway_order_ref, gateway_payment_ref } => {
-                assert_eq!(gateway_order_ref, "ord-auth-2");
-                assert_eq!(gateway_payment_ref, "txn-auth-2");
-            }
-            other => panic!("expected Authorized, got {other:?}"),
-        }
-    }
-
-    /// A nested payload whose payment state is a decline/unknown value ->
-    /// Failed, never Captured — and this must succeed (not error) even
-    /// though no payment reference is present at all, since
-    /// `WebhookEvent::Failed` doesn't carry one.
-    #[test]
-    fn verify_webhook_maps_nested_declined_state_to_failed() {
-        let gateway = test_gateway();
-        let body = br#"{
-            "order": {
-                "reference": "ord-nested-3",
-                "_embedded": { "payment": [ { "state": "DECLINED" } ] }
-            }
-        }"#;
-        let sig = sign("test-secret", body);
-        let mut headers = reqwest::header::HeaderMap::new();
-        headers.insert("x-ni-signature", sig.parse().unwrap());
-
-        match gateway.verify_webhook(&headers, body).expect("must verify and parse") {
-            WebhookEvent::Failed { gateway_order_ref } => assert_eq!(gateway_order_ref, "ord-nested-3"),
-            _ => panic!("expected Failed"),
-        }
-    }
-
-    /// A nested payload that looks captured but genuinely has no resolvable
-    /// payment reference anywhere -- must be rejected (`Err`), never
-    /// silently recorded as a Captured payment with a fabricated or empty
-    /// reference that `refund` could never look up later.
-    #[test]
-    fn verify_webhook_rejects_a_captured_payload_with_no_resolvable_payment_reference() {
-        let gateway = test_gateway();
-        let body = br#"{
-            "order": {
-                "reference": "ord-nested-4",
-                "_embedded": { "payment": [ { "state": "CAPTURED" } ] }
-            }
-        }"#;
-        let sig = sign("test-secret", body);
-        let mut headers = reqwest::header::HeaderMap::new();
-        headers.insert("x-ni-signature", sig.parse().unwrap());
-
-        let err = gateway.verify_webhook(&headers, body).expect_err(
-            "a Captured-looking event with no resolvable payment reference must be rejected",
-        );
-        assert!(
-            err.to_string().contains("payment reference"),
-            "error should explain the missing reference, got: {err}"
-        );
-    }
-
-    // --- Body encryption (mismatch B) ---------------------------------------
-
-    /// Encrypt a known JSON body with AES-256-CBC + prepended IV + base64
-    /// (exactly as NI's webhook-encryption-decryption-guide describes),
-    /// HMAC-sign the resulting *still-encrypted* wire body the way NI
-    /// would, and feed it through `verify_webhook` with the encryption key
-    /// configured: verification must pass over the encrypted bytes,
-    /// decryption must recover the plaintext, and parsing must yield the
-    /// right event.
-    #[test]
-    fn verify_webhook_decrypts_an_encrypted_body_before_parsing() {
-        let gateway = test_gateway_with_encryption();
-        let plaintext =
-            br#"{"status":"CAPTURED","orderReference":"ord-enc-1","transactionReference":"txn-enc-1"}"#;
-        let iv = [7u8; 16];
-        let wire_body = encrypt_for_test(TEST_ENCRYPTION_KEY, iv, plaintext);
-
-        // HMAC covers the wire body exactly as NI would send it -- the
-        // still-encrypted bytes -- never the plaintext.
-        let sig = sign("test-secret", &wire_body);
-        let mut headers = reqwest::header::HeaderMap::new();
-        headers.insert("x-ni-signature", sig.parse().unwrap());
-
-        let event = gateway
-            .verify_webhook(&headers, &wire_body)
-            .expect("must verify the encrypted body, decrypt it, and parse the result");
-        match event {
-            WebhookEvent::Captured { gateway_order_ref, gateway_payment_ref } => {
-                assert_eq!(gateway_order_ref, "ord-enc-1");
-                assert_eq!(gateway_payment_ref, "txn-enc-1");
-            }
-            _ => panic!("expected Captured"),
-        }
-    }
-
-    /// Encryption key configured but the body is plaintext JSON (not
-    /// actually encrypted) -> rejected with a clear error. Must never fall
-    /// through to parsing the "ciphertext" as JSON.
-    #[test]
-    fn verify_webhook_rejects_a_plaintext_body_when_encryption_is_configured() {
-        let gateway = test_gateway_with_encryption();
-        let body = br#"{"status":"CAPTURED","orderReference":"ord-1","transactionReference":"txn-1"}"#;
-        let sig = sign("test-secret", body);
-        let mut headers = reqwest::header::HeaderMap::new();
-        headers.insert("x-ni-signature", sig.parse().unwrap());
-
-        let err = gateway.verify_webhook(&headers, body).expect_err(
-            "a plaintext body must be rejected, not silently accepted, when an encryption \
-             key is configured",
-        );
-        assert!(
-            err.to_string().contains("base64"),
-            "error should explain the decode/decryption failure, got: {err}"
-        );
+    fn a_plaintext_body_is_refused_when_encryption_is_configured() {
+        let err = encrypting_gateway()
+            .verify_webhook(&headers("x-webhook-secret", "fake-header-value"), CAPTURED_BODY)
+            .expect_err("must not be read as plaintext");
+        assert!(err.to_string().contains("base64"), "{err}");
     }
 }

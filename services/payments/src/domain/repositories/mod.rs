@@ -2,7 +2,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use logisticos_types::{CustomerId, InvoiceId, MerchantId, TenantId};
 use uuid::Uuid;
-use crate::domain::entities::{Invoice, InvoiceAdjustment, CodCollection, CodRemittanceBatch, Wallet, WalletTransaction, DriverLedger, PaymentIntent};
+use crate::domain::entities::{Invoice, InvoiceAdjustment, CodCollection, CodRemittanceBatch, Wallet, WalletTransaction, DriverLedger, PaymentIntent, PaymentIntentStatus};
 use crate::domain::entities::{BillingInterval, Subscription, SubscriptionPlan};
 
 pub mod payment_gateway;
@@ -323,6 +323,11 @@ pub trait PaymentIntentRepository: Send + Sync {
     /// `PaymentIntentService::find_by_order_ref` for the two-way lookup.
     async fn find_by_gateway_order_ref(&self, gateway_order_ref: &str) -> anyhow::Result<Option<PaymentIntent>>;
     async fn save(&self, intent: &PaymentIntent) -> anyhow::Result<()>;
+    /// Writes `intent`'s payment state in one statement, only while the stored
+    /// row is still `from`. Returns whether it wrote. This is what lets a
+    /// webhook and the expiry sweep race: one of them moves the row, the other
+    /// reads it again.
+    async fn save_transition(&self, intent: &PaymentIntent, from: PaymentIntentStatus) -> anyhow::Result<bool>;
     /// Intents past `expires_at` still in `created`/`pending` — the sweep target.
     async fn list_expired(&self, before: DateTime<Utc>) -> anyhow::Result<Vec<PaymentIntent>>;
 
