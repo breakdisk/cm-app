@@ -84,15 +84,16 @@ async function attempt(o: OrderRequest): Promise<PlaceResult> {
     return refused(UNSURE);
   };
 
-  // Asked before anything else: the last try may have gone through.
+  // Asked before anything else, even if the basket was changed since: the last
+  // try may have gone through, and then this would be a second order.
   let basket: Basket | null = null;
   const kept = readTab(key) as { id: string; print: string } | null;
-  if (kept?.print === print) {
+  if (kept) {
     const res = await customerFetch(slug, `${BASKETS}/${kept.id}`);
     if (res.ok) {
       const found: Basket = await res.json();
       if (found.status !== "draft") return orderFor(found.id);
-      basket = found;
+      if (kept.print === print) basket = found;
     } else if (res.status !== 404) {
       return failed(res.status);
     }
