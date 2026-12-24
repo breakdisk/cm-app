@@ -10,7 +10,7 @@ jest.mock("./client", () => ({
     },
   }),
 }));
-const { stopAndReturnShipment } = jest.requireActual<typeof import("./shipments")>("./shipments");
+const { failureMessage, stopAndReturnShipment } = jest.requireActual<typeof import("./shipments")>("./shipments");
 
 describe("stopAndReturnShipment", () => {
   it("posts the reason and returns who holds the parcel", async () => {
@@ -24,5 +24,14 @@ describe("stopAndReturnShipment", () => {
   ])("does not call a %i answer of %j a success", async (status, data) => {
     answer = { status, data };
     await expect(stopAndReturnShipment("s1", { reason_code: "damaged" })).rejects.toEqual({ code: "UNCONFIRMED" });
+  });
+});
+
+describe("failureMessage", () => {
+  it("shows the server's own words: the client rejects with a plain object, not an Error", () => {
+    const refusal = { code: "BUSINESS_RULE_VIOLATION", status: 422, message: "A neighborhood store has the parcel." };
+    expect(failureMessage(refusal, "Reschedule failed")).toBe("A neighborhood store has the parcel.");
+    expect(failureMessage(new Error("boom"), "Reschedule failed")).toBe("boom");
+    expect(failureMessage(undefined, "Reschedule failed")).toBe("Reschedule failed");
   });
 });

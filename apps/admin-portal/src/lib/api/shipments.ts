@@ -96,6 +96,10 @@ export const stopAndReturnShipment = (id: string, req: { reason_code: string; no
       return heldBy;
     });
 
+/** The server's refusal in its own words; the api client rejects with a plain object, not an Error. */
+export const failureMessage = (err: unknown, fallback: string): string =>
+  (err as { message?: string } | null | undefined)?.message || fallback;
+
 /** Reschedule a failed/attempted delivery. */
 export const rescheduleShipment = (id: string, req: RescheduleRequest) =>
   createApiClient()
