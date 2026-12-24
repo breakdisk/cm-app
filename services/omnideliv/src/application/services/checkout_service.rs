@@ -373,13 +373,16 @@ impl CheckoutService {
                 }
                 // A store never placed on the map is left unlimited for the app,
                 // which took its orders before there was a limit.
-                if (vendor.has_location() || source == OrderSource::Web)
-                    && haversine_km(
+                if vendor.has_location() || source == OrderSource::Web {
+                    let km = haversine_km(
                         LatLng { lat: vendor.lat, lng: vendor.lng },
                         LatLng { lat: delivery_lat, lng: delivery_lng },
-                    ) > self.max_delivery_km
-                {
-                    return Err(CheckoutError::TooFar { limit_km: self.max_delivery_km });
+                    );
+                    // An impossible point can come out as NaN, which is not
+                    // "above the limit": anything not known to be near is far.
+                    if !km.is_finite() || km > self.max_delivery_km {
+                        return Err(CheckoutError::TooFar { limit_km: self.max_delivery_km });
+                    }
                 }
             }
 
@@ -1228,6 +1231,18 @@ mod place_tests {
                 .await
                 .result
                 .expect("within the limit");
+        }
+    }
+
+    /// A latitude past the pole gives no distance at all.
+    #[tokio::test]
+    async fn an_impossible_address_is_refused() {
+        let v = web_on(a_vendor(tenant()));
+        for lat in [f64::NAN, f64::INFINITY, 170.0] {
+            let e = attempt(v.clone(), lat, 0, OrderSource::App, Fulfilment::Delivery)
+                .await
+                .refused();
+            assert!(matches!(e, CheckoutError::TooFar { .. }), "{lat}: got {e:?}");
         }
     }
 

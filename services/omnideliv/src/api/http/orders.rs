@@ -109,6 +109,14 @@ async fn checkout(
         (req.delivery_lat.unwrap_or(0.0), req.delivery_lng.unwrap_or(0.0))
     } else {
         match (req.delivery_lat, req.delivery_lng) {
+            (Some(lat), Some(lng))
+                if !(-90.0..=90.0).contains(&lat) || !(-180.0..=180.0).contains(&lng) =>
+            {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "delivery_lat and delivery_lng are not a point on the map".into(),
+                ))
+            }
             (Some(lat), Some(lng)) => (lat, lng),
             _ => {
                 return Err((
