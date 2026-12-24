@@ -26,6 +26,6 @@ describe("the hub's scan choices", () => {
   it("leave scanning in out for someone who may not read shipments", () => {
     const html = render(false);
     expect(html).not.toContain(en.stores.action.induct);
-    expect(html).toMatch(/checked=""[^>]*\/>Assign to a store/);
+    expect(html).toMatch(/checked=""[^>]*\/>Assign to a MicroHub/);
   });
 });

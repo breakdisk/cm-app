@@ -30,6 +30,12 @@ describe("scanRefusalKey", () => {
     expect(scanRefusalKey({ code: "NOT_FOUND", status: 404 }, "assign")).toBe("refusal.not_found_assign");
     expect(scanRefusalKey({ code: "NOT_FOUND", status: 404 }, "return")).toBe("refusal.not_found_parcel");
   });
+  it("names the skipped step when a parcel is scanned out before it was assigned", () => {
+    const key = scanRefusalKey({ code: "NOT_FOUND", status: 404 }, "dispatch");
+    expect(key).toBe("refusal.not_found_dispatch");
+    expect(lookup(en, key)).toContain(lookup(en, "action.assign"));
+    expect(lookup(ar, key)).toContain(lookup(ar, "action.assign"));
+  });
   it("asks for a retry after a server failure", () => {
     expect(scanRefusalKey({ code: "DATABASE_ERROR", status: 500 }, "return")).toBe("refusal.serverError");
   });
