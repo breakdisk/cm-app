@@ -185,6 +185,7 @@
     "hubTitle": "Scan store parcels",
     "scanMode": "What are you doing?",
     "action": {
+      "induct": "Scan into the hub",
       "assign": "Assign to a store",
       "dispatch": "Scan out to the store",
       "return": "Scan back into the hub"
@@ -236,7 +237,11 @@
       "UNAUTHORIZED": "Your session ended. Sign in again, then retry.",
       "FORBIDDEN": "You do not have permission for this scan.",
       "PARTNER_CONTEXT_REQUIRED": "This sign-in cannot do hub scans.",
-      "not_found_assign": "No parcel with this number was inducted here. Induct it first, then assign it.",
+      "not_found_shipment": "No shipment has this number. Check the label, and scan the main tracking number, not a piece label.",
+      "shipment_closed": "This shipment is already delivered, cancelled or returned. Keep the parcel aside and ask a supervisor.",
+      "parcel_left_hub": "This parcel already left this hub. If a store sent it back, choose \"Scan back into the hub\". Otherwise keep it aside and ask a supervisor.",
+      "hub_full": "The hub is full, so the parcel was not recorded. Free some space or raise the hub's capacity.",
+      "not_found_assign": "This parcel was not scanned into a hub yet. Choose \"Scan into the hub\" first, then assign it.",
       "not_found_parcel": "No store parcel has this number. Check the label.",
       "serverError": "The server failed, so the scan is not confirmed. Press Retry; it is safe.",
       "noAnswer": "No answer came back, so the scan is not confirmed. Press Retry; it cannot be recorded twice.",

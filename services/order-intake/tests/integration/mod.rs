@@ -352,6 +352,7 @@ impl ShipmentRepository for InMemoryShipmentRepository {
                         format!("{:?}", s.status).to_lowercase() == st.to_lowercase()
                     })
                 })
+                .filter(|s| filter.awb.as_ref().is_none_or(|awb| s.awb.as_str() == awb))
                 .filter(|s| {
                     filter.partner_id.is_none_or(|carrier| {
                         self.linked(filter.tenant_id, s.id.inner(), carrier)
@@ -1143,16 +1144,15 @@ mod list_shipments {
         let s1 = make_shipment(tenant_id, merchant_id, ShipmentStatus::Pending);
         let target_tracking = s1.awb.clone();
         repo.shipments.lock().unwrap().push(s1);
-        repo.shipments.lock().unwrap().push(make_shipment(tenant_id, merchant_id, ShipmentStatus::Confirmed));
+        let mut other = make_shipment(tenant_id, merchant_id, ShipmentStatus::Pending);
+        other.awb = Awb::generate(&TenantCode::new("TST").unwrap(), AwbServiceCode::Standard, 2);
+        repo.shipments.lock().unwrap().push(other);
 
         let (server, jwt) = build_test_server(Arc::clone(&repo));
         let token = mint_merchant_token(&jwt, tenant_id, merchant_id);
 
-        // The list endpoint accepts ?status= filter, not ?tracking_number=.
-        // Filtering by tracking_number is not a parameter of ListShipmentsQuery.
-        // We verify GET /v1/shipments?status=pending returns only pending ones.
         let resp = server
-            .get("/v1/shipments?status=Pending")
+            .get(&format!("/v1/shipments?awb={}", target_tracking.as_str()))
             .add_header(
                 axum::http::header::AUTHORIZATION,
                 format!("Bearer {token}").parse::<axum::http::HeaderValue>().unwrap(),
@@ -4000,7 +4000,7 @@ mod partner_scope {
     }
 
     fn all() -> ListShipmentsQuery {
-        ListShipmentsQuery { status: None, merchant_id: None, page: None, per_page: None }
+        ListShipmentsQuery { status: None, merchant_id: None, awb: None, page: None, per_page: None }
     }
 
     fn ids(shipments: &[Shipment]) -> Vec<Uuid> {
@@ -4028,6 +4028,47 @@ mod partner_scope {
         let (rows, total) = w.query.list(&tenant_wide(&w), PartnerAccess::Scoped(stranger_store), all()).await.unwrap();
         assert!(rows.is_empty());
         assert_eq!(total, 0);
+    }
+
+    /// make_shipment gives every seed the same number, so each gets its own.
+    fn numbered(w: &World) -> Vec<String> {
+        let mut seeds = w.repo.shipments.lock().unwrap();
+        seeds.iter_mut().zip(1..).map(|(s, seq)| {
+            s.awb = Awb::generate(&TenantCode::new("TST").unwrap(), AwbServiceCode::Standard, seq);
+            s.awb.as_str().to_owned()
+        }).collect()
+    }
+
+    /// The hub scans a label and needs the one shipment it belongs to.
+    #[tokio::test]
+    async fn a_tracking_number_finds_its_one_shipment() {
+        let w = world();
+        let awbs = numbered(&w);
+        for typed in [awbs[3].clone(), awbs[3].to_lowercase(), awbs[3].replace('-', ""), format!(" {} ", awbs[3])] {
+            let q = ListShipmentsQuery { awb: Some(typed.clone()), ..all() };
+            let (rows, total) = w.query.list(&tenant_wide(&w), PartnerAccess::Unscoped, q).await.unwrap();
+            assert_eq!((ids(&rows), total), (vec![w.s[3]], 1), "{typed:?}");
+        }
+        for unknown in ["CM-TST-S9999999Z", "nonsense", ""] {
+            let q = ListShipmentsQuery { awb: Some(unknown.into()), ..all() };
+            let (rows, _) = w.query.list(&tenant_wide(&w), PartnerAccess::Unscoped, q).await.unwrap();
+            assert!(rows.is_empty(), "{unknown:?} must match nothing, not everything");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_tracking_number_does_not_widen_what_a_caller_may_see() {
+        let w = world();
+        let awbs = numbered(&w);
+        let by_awb = |i: usize| ListShipmentsQuery { awb: Some(awbs[i].clone()), ..all() };
+        let (rows, _) = w.query.list(&tenant_wide(&w), PartnerAccess::Scoped(w.mine), by_awb(2)).await.unwrap();
+        assert!(rows.is_empty(), "another partner's shipment");
+        let merchant = Actor { tenant_id: w.tenant, user_id: w.merchants[1], tenant_wide: false };
+        let (rows, _) = w.query.list(&merchant, PartnerAccess::Unscoped, by_awb(0)).await.unwrap();
+        assert!(rows.is_empty(), "another merchant's shipment");
+        let elsewhere = Actor { tenant_id: Uuid::new_v4(), user_id: Uuid::new_v4(), tenant_wide: true };
+        let (rows, _) = w.query.list(&elsewhere, PartnerAccess::Unscoped, by_awb(0)).await.unwrap();
+        assert!(rows.is_empty(), "another tenant's shipment");
     }
 
     #[tokio::test]
@@ -4101,6 +4142,7 @@ mod partner_scope {
         let (mine, other) = (Uuid::new_v4(), Uuid::new_v4());
         let merchants = [Uuid::new_v4(), Uuid::new_v4()];
         let mut ids = Vec::new();
+        let mut awbs = Vec::new();
         for i in 0..3 {
             let mut s = make_shipment(tenant, merchants[i % 2], ShipmentStatus::Confirmed);
             // make_shipment always uses sequence 1, and tracking numbers are
@@ -4108,6 +4150,7 @@ mod partner_scope {
             let seq = (Uuid::new_v4().as_u128() % 9_000_000) as u32 + 1;
             s.awb = Awb::generate(&TenantCode::new("TST").unwrap(), AwbServiceCode::Standard, seq);
             ids.push(s.id.inner());
+            awbs.push(s.awb.as_str().to_owned());
             repo.save(&s).await.expect("seed a shipment");
         }
         for (shipment, carrier) in [(ids[0], mine), (ids[1], mine), (ids[2], other)] {
@@ -4117,7 +4160,7 @@ mod partner_scope {
 
         let filter = |partner: Option<Uuid>, merchant: Option<Uuid>| ShipmentListFilter {
             tenant_id: tenant, merchant_id: merchant, status: None,
-            updated_from: None, updated_to: None, partner_id: partner, limit: 50, offset: 0,
+            updated_from: None, updated_to: None, partner_id: partner, awb: None, limit: 50, offset: 0,
         };
         let sorted = |rows: &[Shipment]| { let mut v: Vec<Uuid> = rows.iter().map(|s| s.id.inner()).collect(); v.sort(); v };
         let mut want_mine = vec![ids[0], ids[1]]; want_mine.sort();
@@ -4131,6 +4174,12 @@ mod partner_scope {
         // Narrowing by merchant on top of the link can only remove rows.
         let (rows, _) = repo.list(&filter(Some(mine), Some(merchants[1]))).await.unwrap();
         assert_eq!(sorted(&rows), vec![ids[1]], "merchant narrows within the linked set");
+
+        let by_awb = ShipmentListFilter { awb: Some(awbs[2].clone()), ..filter(None, None) };
+        let (rows, total) = repo.list(&by_awb).await.unwrap();
+        assert_eq!((sorted(&rows), total), (vec![ids[2]], 1), "one tracking number, one shipment");
+        let not_mine = ShipmentListFilter { awb: Some(awbs[2].clone()), ..filter(Some(mine), None) };
+        assert_eq!(repo.list(&not_mine).await.unwrap().1, 0, "a number does not reach past the partner link");
 
         let (rows, total) = repo.list(&filter(Some(Uuid::new_v4()), None)).await.unwrap();
         assert!((rows.len(), total) == (0, 0), "a partner with no links sees nothing");

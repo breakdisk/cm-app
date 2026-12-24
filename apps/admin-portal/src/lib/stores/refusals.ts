@@ -3,7 +3,7 @@
  * files. The api client rejects with a flat `{ code, message, status }`.
  */
 
-export type ScanAction = "assign" | "dispatch" | "return";
+export type ScanAction = "induct" | "assign" | "dispatch" | "return";
 
 export interface Failure {
   code?: string;
@@ -11,7 +11,10 @@ export interface Failure {
   status?: number;
 }
 
-/** Codes of `/v1/store-parcels`, including dispatch's reservation refusals. */
+/**
+ * Codes of `/v1/store-parcels`, including dispatch's reservation refusals. The
+ * last two of the parcel codes come from `scanIntoHub`.
+ */
 const SCAN_CODES = [
   "parcel_assigned",
   "parcel_in_transit",
@@ -35,6 +38,8 @@ const SCAN_CODES = [
   "shipment_not_eligible",
   "routed_to_carrier",
   "job_cancelled",
+  "shipment_closed",
+  "parcel_left_hub",
   "VALIDATION_ERROR",
   "UNAUTHORIZED",
   "FORBIDDEN",
@@ -57,8 +62,10 @@ const MEMBER_KEYS = ["other_partner", "driver_busy", "no_driver", "no_user"];
 
 export const REFUSAL_KEYS: string[] = [
   ...SCAN_CODES.map((c) => `refusal.${c}`),
+  "refusal.not_found_shipment",
   "refusal.not_found_assign",
   "refusal.not_found_parcel",
+  "refusal.hub_full",
   "refusal.serverError",
   "refusal.noAnswer",
   "refusal.unknown",
@@ -73,10 +80,19 @@ export function asFailure(err: unknown): Failure {
   return typeof err === "object" && err !== null ? (err as Failure) : {};
 }
 
+const NOT_FOUND_KEYS: Record<ScanAction, string> = {
+  induct: "refusal.not_found_shipment",
+  assign: "refusal.not_found_assign",
+  dispatch: "refusal.not_found_parcel",
+  return: "refusal.not_found_parcel",
+};
+
 export function scanRefusalKey(err: unknown, action: ScanAction): string {
   const { code, status } = asFailure(err);
   if (status === undefined) return "refusal.noAnswer";
-  if (code === "NOT_FOUND") return action === "assign" ? "refusal.not_found_assign" : "refusal.not_found_parcel";
+  if (code === "NOT_FOUND") return NOT_FOUND_KEYS[action];
+  // The only rule the hub applies when it takes a parcel in.
+  if (code === "BUSINESS_RULE_VIOLATION" && action === "induct") return "refusal.hub_full";
   if (code && SCAN_CODES.includes(code)) return `refusal.${code}`;
   if (status >= 500) return "refusal.serverError";
   return "refusal.unknown";

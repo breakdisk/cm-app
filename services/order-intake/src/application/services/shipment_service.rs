@@ -69,6 +69,8 @@ pub struct ShipmentListFilter {
     /// caller that is not a partner-scoped token. It narrows on top of the other
     /// fields, so a caller can never widen the result by also naming a merchant.
     pub partner_id:  Option<uuid::Uuid>,
+    /// One tracking number, exactly as stored.
+    pub awb:         Option<String>,
     pub limit:       i64,
     pub offset:      i64,
 }
