@@ -352,6 +352,7 @@ impl InvoiceService {
             billing_period,
             currency,
         );
+        invoice.tax_included = billing.fee_cents.is_some();
 
         // ── Build line items from billing breakdown ───────────────────────────
         let awb = Awb::parse(&billing.awb)

@@ -201,6 +201,9 @@ pub struct Invoice {
     pub line_items:     Vec<InvoiceLineItem>,
     /// Post-issue adjustments (weight discrepancies, manual credits, etc.).
     pub adjustments:    Vec<InvoiceAdjustment>,
+    /// The line items are the whole price: no tax is added on top.
+    #[serde(default)]
+    pub tax_included:   bool,
     pub status:         InvoiceStatus,
     pub currency:       Currency,
     pub issued_at:      DateTime<Utc>,
@@ -231,6 +234,7 @@ impl Invoice {
             billing_period,
             line_items:     Vec::new(),
             adjustments:    Vec::new(),
+            tax_included:   false,
             status:         InvoiceStatus::Draft,
             currency,
             issued_at:      now,
@@ -346,7 +350,11 @@ impl Invoice {
     }
 
     /// 12% VAT (Philippines standard rate) applied to subtotal + adjustments.
+    /// Nothing where the price already includes it.
     pub fn vat_amount(&self) -> Money {
+        if self.tax_included {
+            return Money::new(0, self.currency);
+        }
         let taxable = self.subtotal().amount + self.adjustments_total().amount;
         Money::new((taxable as f64 * 0.12).round() as i64, self.currency)
     }

@@ -183,6 +183,8 @@ pub struct ShipmentBillingDto {
     pub fuel_surcharge_cents: i64,
     pub insurance_cents:      i64,
     pub total_cents:          i64,
+    /// The price fixed at booking; `total_cents` is it, everything included.
+    pub fee_cents:            Option<i64>,
 }
 
 /// Driven port — fetches per-shipment billing breakdown from order-intake.

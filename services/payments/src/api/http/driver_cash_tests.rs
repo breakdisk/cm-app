@@ -14,7 +14,7 @@ use logisticos_auth::jwt::JwtService;
 use logisticos_auth::rbac::default_permissions_for_role;
 use logisticos_events::producer::KafkaProducer;
 use logisticos_events::topics;
-use logisticos_types::invoice::InvoiceType;
+use logisticos_types::{invoice::InvoiceType, InvoiceId};
 use serde_json::{json, Value};
 use sqlx::PgPool;
 use tower::ServiceExt;
@@ -38,8 +38,8 @@ impl InvoiceSequenceSource for Sequence {
     }
 }
 
-/// Every shipment belongs to one merchant.
-struct Intake(Uuid);
+/// Every shipment belongs to one merchant and, when priced, was booked at one price.
+struct Intake(Uuid, Option<i64>);
 
 #[async_trait::async_trait]
 impl ShipmentBillingSource for Intake {
@@ -49,10 +49,11 @@ impl ShipmentBillingSource for Intake {
             awb: crate::infrastructure::messaging::test_support::awb(),
             merchant_id: self.0,
             currency: "PHP".into(),
-            base_freight_cents: 1_000,
+            base_freight_cents: self.1.unwrap_or(1_000),
             fuel_surcharge_cents: 0,
             insurance_cents: 0,
-            total_cents: 1_000,
+            total_cents: self.1.unwrap_or(1_000),
+            fee_cents: self.1,
         })
     }
 }
@@ -69,11 +70,15 @@ struct App {
 }
 
 fn app(pool: PgPool) -> App {
+    app_priced(pool, None)
+}
+
+fn app_priced(pool: PgPool, fee: Option<i64>) -> App {
     let broker = Broker::start(&[topics::COD_COLLECTED, topics::COD_REMITTED, topics::INVOICE_GENERATED]);
     let kafka = Arc::new(KafkaProducer::new(&broker.addr).expect("producer"));
     let jwt = Arc::new(JwtService::new("test-only-signing-key-0123456789abcdef", 3600, 86_400));
     let merchant = Uuid::new_v4();
-    let intake = Arc::new(Intake(merchant));
+    let intake = Arc::new(Intake(merchant, fee));
     let invoices = Arc::new(PgInvoiceRepository::new(pool.clone()));
     let cod = Arc::new(PgCodRepository::new(pool.clone()));
     let wallets = Arc::new(PgWalletRepository::new(pool.clone()));
@@ -157,13 +162,17 @@ impl App {
 
     /// Every `cod.collected` of this tenant that reached the broker.
     fn published(&self, tenant: Uuid) -> Vec<Value> {
+        self.published_on(topics::COD_COLLECTED, tenant)
+    }
+
+    fn published_on(&self, topic: &str, tenant: Uuid) -> Vec<Value> {
         let consumer: BaseConsumer = ClientConfig::new()
             .set("bootstrap.servers", &self.broker.addr)
             .set("group.id", Uuid::new_v4().to_string())
             .create()
             .expect("consumer");
         let mut at = TopicPartitionList::new();
-        at.add_partition_offset(topics::COD_COLLECTED, 0, Offset::Beginning).expect("offset");
+        at.add_partition_offset(topic, 0, Offset::Beginning).expect("offset");
         consumer.assign(&at).expect("assign");
         let mut events = Vec::new();
         while let Some(message) = consumer.poll(Duration::from_secs(2)) {
@@ -380,7 +389,7 @@ async fn a_failed_publish_is_made_once_by_the_next_delivery_of_the_event() {
     let mut event = pod_event(tenant, driver, 5_000);
     let unreachable = Arc::new(CodService::new(
         Arc::new(PgCodRepository::new(app.pool.clone())),
-        Arc::new(Intake(app.merchant)),
+        Arc::new(Intake(app.merchant, None)),
         Arc::new(KafkaProducer::new("127.0.0.1:1").expect("producer")),
     ));
     handle_pod_captured(unreachable, app.invoices.clone(), event.clone())
@@ -683,4 +692,52 @@ async fn a_batch_the_wallet_cannot_take_is_refused_before_anything_is_written() 
     .bind(batch.id)
     .fetch_one(&app.pool).await.expect("batch row");
     assert_eq!(untouched, ("created".to_owned(), 1));
+}
+
+/// The price paid is the receipt: no tax on top, wherever it is read.
+#[tokio::test]
+async fn a_receipt_for_a_booked_price_totals_exactly_that_price_everywhere() {
+    let Some(db) = pool().await else { return };
+    for (fee, total, vat) in [(Some(50_000), 50_000, 0), (None, 1_120, 120)] {
+        let app = app_priced(db.clone(), fee);
+        let (tenant, customer) = (Uuid::new_v4(), Uuid::new_v4());
+        let mut event = pod_event(tenant, Uuid::new_v4(), 0);
+        event["data"]["booked_by_customer"] = json!(true);
+        event["data"]["customer_id"] = json!(customer);
+        app.pod(&event).await;
+
+        let sent = app.published_on(topics::INVOICE_GENERATED, tenant);
+        assert_eq!(sent[0]["data"]["total_cents"], total);
+
+        let admin = app.token(tenant, "admin", None);
+        let (status, list) = app.call("GET", &format!("/v1/customers/{customer}/invoices"), &admin, json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{list}");
+        let row = &list["data"][0];
+        assert_eq!(
+            (row["total_php"].as_f64(), row["vat_php"].as_f64(), row["subtotal_php"].as_f64()),
+            (Some(total as f64 / 100.0), Some(vat as f64 / 100.0), Some((total - vat) as f64 / 100.0)),
+        );
+        let id = row["id"].as_str().expect("id");
+        let (status, one) = app.call("GET", &format!("/v1/invoices/{id}"), &admin, json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{one}");
+        assert_eq!(one["data"]["total_due"]["amount"], total);
+
+        // The PDF is this template printed.
+        let invoice = app.invoices.get(&InvoiceId::from_uuid(id.parse().expect("uuid"))).await.expect("invoice");
+        let html = tera::Tera::new(concat!(env!("CARGO_MANIFEST_DIR"), "/templates/**/*.html"))
+            .expect("templates")
+            .render("invoice.html", &crate::api::http::invoice_pdf::invoice_context(&invoice, "t"))
+            .expect("render");
+        assert_eq!(html.contains("VAT"), vat > 0);
+        assert!(html.contains(&format!("{:.2}", total as f64 / 100.0)));
+    }
+}
+
+#[tokio::test]
+async fn the_tax_column_migration_runs_twice() {
+    let Some(db) = pool().await else { return };
+    sqlx::raw_sql(include_str!("../../../migrations/0027_invoices_tax_included.sql"))
+        .execute(&db)
+        .await
+        .expect("second run");
 }

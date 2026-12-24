@@ -144,7 +144,7 @@ export function MovePaymentsScreen({ navigation }: { navigation: any }) {
                   </View>
                   <View style={s.divider} />
                   <View style={s.cardMid}>
-                    <Text style={s.vat}>{formatMoney(minor(inv.vat_php), 'PHP')} VAT included</Text>
+                    <Text style={s.vat}>{inv.vat_php > 0 ? `${formatMoney(minor(inv.vat_php), 'PHP')} VAT included` : ''}</Text>
                     <Text style={s.toggle}>{isOpen ? 'Hide jobs' : 'Show jobs'}</Text>
                   </View>
                 </Pressable>

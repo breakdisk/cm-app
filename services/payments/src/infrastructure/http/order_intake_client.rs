@@ -38,6 +38,8 @@ struct BillingResponse {
     fuel_surcharge:       i64,
     insurance:            i64,
     total:                i64,
+    #[serde(default)]
+    fee_cents:            Option<i64>,
 }
 
 #[async_trait]
@@ -67,6 +69,7 @@ impl ShipmentBillingSource for OrderIntakeClient {
             fuel_surcharge_cents: resp.fuel_surcharge,
             insurance_cents:      resp.insurance,
             total_cents:          resp.total,
+            fee_cents:            resp.fee_cents,
         })
     }
 }

@@ -96,7 +96,11 @@ pub async fn get_invoice(
         return Err(AppError::NotFound { resource: "Invoice", id: id.to_string() });
     }
 
-    Ok(Json(serde_json::json!({ "data": invoice })))
+    // The apps show this and the stored entity does not carry it.
+    let total_due = invoice.total_due();
+    let mut data = serde_json::to_value(&invoice).map_err(|e| AppError::Internal(e.into()))?;
+    data["total_due"] = serde_json::json!(total_due);
+    Ok(Json(serde_json::json!({ "data": data })))
 }
 
 /// `GET /v1/customers/:customer_id/invoices` — customer app receipt list.
