@@ -41,11 +41,13 @@ struct BillingResponse {
     #[serde(default)]
     fee_cents:            Option<i64>,
     #[serde(default)]
-    customer_name:        Option<String>,
+    booked_by_customer:   bool,
     #[serde(default)]
-    customer_phone:       Option<String>,
+    booker_name:          Option<String>,
     #[serde(default)]
-    customer_email:       Option<String>,
+    booker_phone:         Option<String>,
+    #[serde(default)]
+    booker_email:         Option<String>,
 }
 
 #[async_trait]
@@ -76,9 +78,10 @@ impl ShipmentBillingSource for OrderIntakeClient {
             insurance_cents:      resp.insurance,
             total_cents:          resp.total,
             fee_cents:            resp.fee_cents,
-            customer_name:        resp.customer_name.unwrap_or_default(),
-            customer_phone:       resp.customer_phone.unwrap_or_default(),
-            customer_email:       resp.customer_email,
+            booked_by_customer:   resp.booked_by_customer,
+            booker_name:          resp.booker_name,
+            booker_phone:         resp.booker_phone,
+            booker_email:         resp.booker_email,
         })
     }
 }

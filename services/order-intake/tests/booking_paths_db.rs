@@ -479,13 +479,16 @@ async fn the_billing_facts_name_the_price_the_kind_and_the_customer() {
     assert_eq!((&body["fee_cents"], &body["fee_currency"]), (&json!(240_000), &json!("PHP")), "{body}");
     assert_eq!(body["paid_online"], false);
     assert_eq!(body["booked_by_customer"], true);
-    assert_eq!(body["customer_name"], "Juan");
-    assert_eq!(body["customer_email"], "juan@test.invalid");
+    // `customer_name` on a shipment is the recipient: it is not the payer's.
+    assert_eq!(body["booker_email"], "juan@test.invalid");
+    assert!(body["booker_name"].is_null() && body["booker_phone"].is_null(), "{body}");
+    assert!(body.get("customer_name").is_none() && body.get("customer_email").is_none(), "{body}");
 
     // Paid online, and a shipment with no stored price.
     sqlx::query(
         "UPDATE order_intake.shipments
-            SET payment_status = 'paid', fee_cents = NULL, fee_currency = NULL, booking_kind = NULL
+            SET payment_status = 'paid', fee_cents = NULL, fee_currency = NULL, booking_kind = NULL,
+                booked_by_customer = FALSE
           WHERE id = $1",
     )
     .bind(id)
@@ -495,4 +498,6 @@ async fn the_billing_facts_name_the_price_the_kind_and_the_customer() {
     let body = facts().await;
     assert_eq!(body["paid_online"], true);
     assert!(body["fee_cents"].is_null() && body["fee_currency"].is_null() && body["booking_kind"].is_null(), "{body}");
+    // Not a customer's booking: nothing is known of who booked it.
+    assert!(body["booker_email"].is_null(), "{body}");
 }

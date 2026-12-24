@@ -185,9 +185,11 @@ pub struct ShipmentBillingDto {
     pub total_cents:          i64,
     /// The price fixed at booking; `total_cents` is it, everything included.
     pub fee_cents:            Option<i64>,
-    pub customer_name:        String,
-    pub customer_phone:       String,
-    pub customer_email:       Option<String>,
+    pub booked_by_customer:   bool,
+    /// Who booked, and so pays -- not the recipient. `None` where not stored.
+    pub booker_name:          Option<String>,
+    pub booker_phone:         Option<String>,
+    pub booker_email:         Option<String>,
 }
 
 /// Driven port — fetches per-shipment billing breakdown from order-intake.

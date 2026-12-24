@@ -55,9 +55,10 @@ impl ShipmentBillingSource for Intake {
             insurance_cents: 0,
             total_cents: self.1.unwrap_or(1_000),
             fee_cents: self.1,
-            customer_name: "Juan".into(),
-            customer_phone: "+639171234567".into(),
-            customer_email: Some("juan@test.invalid".into()),
+            booked_by_customer: true,
+            booker_name: None,
+            booker_phone: None,
+            booker_email: Some("booker@test.invalid".into()),
         })
     }
 }
@@ -704,10 +705,11 @@ async fn a_receipt_for_a_booked_price_totals_exactly_that_price_everywhere() {
     let Some(db) = pool().await else { return };
     for (fee, total, vat) in [(Some(50_000), 50_000, 0), (None, 1_120, 120)] {
         let app = app_priced(db.clone(), fee);
-        let (tenant, customer) = (Uuid::new_v4(), Uuid::new_v4());
+        // The receipt is the booker's, whatever id delivery carries.
+        let (tenant, customer) = (Uuid::new_v4(), app.merchant);
         let mut event = pod_event(tenant, Uuid::new_v4(), 0);
         event["data"]["booked_by_customer"] = json!(true);
-        event["data"]["customer_id"] = json!(customer);
+        event["data"]["customer_id"] = json!(Uuid::new_v4());
         app.pod(&event).await;
 
         let sent = app.published_on(topics::INVOICE_GENERATED, tenant);
@@ -821,7 +823,7 @@ async fn cash_for_a_box_at_pickup_debits_the_driver_and_issues_one_receipt() {
 
     app.pickup(&event).await;
     app.assert_one_pickup_receipt(tenant, &event).await;
-    assert_eq!(app.published_on(topics::INVOICE_GENERATED, tenant)[0]["data"]["customer_name"], "Juan");
+    assert_payer(&app.published_on(topics::INVOICE_GENERATED, tenant)[0]);
 
     // Replayed, alone and at once, then the delivery and its replay.
     app.pickup(&event).await;
@@ -915,4 +917,58 @@ async fn a_receipt_that_cannot_be_built_does_not_lose_the_debit() {
     }
     assert_eq!(app.balance(tenant, driver).await, 50_000);
     assert_eq!(app.entries(tenant, "pickup_debit").await, 1);
+}
+
+/// The receipt goes to the booker. No name or phone is stored for them, and the
+/// shipment's (the recipient's) are never used in their place.
+fn assert_payer(event: &Value) {
+    let data = &event["data"];
+    assert_eq!(
+        (&data["customer_name"], &data["customer_phone"], &data["customer_email"]),
+        (&json!("Customer"), &json!(""), &json!("booker@test.invalid")),
+        "{data}"
+    );
+}
+
+#[tokio::test]
+async fn a_receipt_raised_at_delivery_is_for_the_booker_not_the_recipient() {
+    let Some(db) = pool().await else { return };
+    let app = app_priced(db, Some(50_000));
+    let tenant = Uuid::new_v4();
+    let pickup = pickup_event(tenant, Uuid::new_v4(), None, None);
+    let mut delivery = delivery_of(&pickup, Uuid::new_v4());
+    delivery["data"]["customer_name"] = json!("Recipient");
+    delivery["data"]["customer_phone"] = json!("+971500000000");
+    delivery["data"]["customer_email"] = json!("recipient@test.invalid");
+    app.pod(&delivery).await;
+    let sent = app.published_on(topics::INVOICE_GENERATED, tenant);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_payer(&sent[0]);
+    assert_eq!(sent[0]["data"]["customer_id"], json!(app.merchant));
+}
+
+#[tokio::test]
+async fn the_paid_date_is_the_phones_only_when_it_is_believable() {
+    let Some(db) = pool().await else { return };
+    let app = app_priced(db, Some(50_000));
+    for (device, captured, paid) in [
+        (Some("2026-10-20T01:00:00Z"), "2026-10-21T03:00:00Z", "2026-10-20"),
+        // Within five minutes ahead.
+        (Some("2026-10-22T00:02:00Z"), "2026-10-21T23:58:00Z", "2026-10-22"),
+        // Further ahead, and more than 30 days behind.
+        (Some("2026-10-22T00:00:00Z"), "2026-10-21T03:00:00Z", "2026-10-21"),
+        (Some("2026-09-20T01:00:00Z"), "2026-10-21T03:00:00Z", "2026-10-21"),
+        (None, "2026-10-21T03:00:00Z", "2026-10-21"),
+    ] {
+        let tenant = Uuid::new_v4();
+        let mut event = pickup_event(tenant, Uuid::new_v4(), Some(50_000), Some(50_000));
+        event["data"]["device_timestamp"] = json!(device);
+        event["data"]["captured_at"] = json!(captured);
+        app.pickup(&event).await;
+        let data = app.published_on(topics::INVOICE_GENERATED, tenant)[0]["data"].clone();
+        assert_eq!(data["paid_at"], paid, "{device:?} {captured}");
+        // The number counts in the month it is issued, by the server's clock.
+        let month = chrono::Utc::now().format("-%Y-%m-").to_string();
+        assert!(data["invoice_number"].as_str().is_some_and(|n| n.contains(&month)), "{data}");
+    }
 }

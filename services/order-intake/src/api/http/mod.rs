@@ -718,8 +718,12 @@ async fn get_shipment_billing(
         "fee_currency":         fee_currency,
         "paid_online":          shipment.payment_status == PaymentRequirement::Paid,
         "booked_by_customer":   shipment.booked_by_customer,
-        "customer_name":        shipment.customer_name,
-        "customer_email":       shipment.customer_email,
+        // Who booked, and so pays. `customer_name`/`customer_phone` on a
+        // shipment are the recipient's; the sender's contact is not stored.
+        // A customer's own booking carries the booker's email.
+        "booker_name":          None::<String>,
+        "booker_email":         shipment.customer_email.filter(|_| shipment.booked_by_customer),
+        "booker_phone":         None::<String>,
     }))))
 }
 

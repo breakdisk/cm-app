@@ -92,11 +92,7 @@ pub(crate) async fn handle_pickup_captured(
     // Cash equal to the price due pays for the box: the receipt is issued now,
     // under the id delivery would use, so delivery raises no second one.
     if payload.due_cents == Some(cash) {
-        let paid_at = payload.device_timestamp.as_deref()
-            .into_iter()
-            .chain([payload.captured_at.as_str()])
-            .find_map(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
-            .map_or_else(chrono::Utc::now, |t| t.with_timezone(&chrono::Utc));
+        let paid_at = paid_at(payload.device_timestamp.as_deref(), &payload.captured_at);
         let tenant_code = Some(payload.tenant_code.clone())
             .filter(|c| !c.is_empty())
             .unwrap_or_else(|| "PH1".to_owned());
@@ -106,6 +102,22 @@ pub(crate) async fn handle_pickup_captured(
             .map_err(|e| anyhow::anyhow!("Payment receipt at pickup failed: {e:?}"))?;
     }
     Ok(())
+}
+
+/// The phone's clock at the scan, unless it disagrees with the server's: later
+/// than receipt by over five minutes, or over 30 days before it.
+fn paid_at(device: Option<&str>, captured: &str) -> chrono::DateTime<chrono::Utc> {
+    let parse = |t: &str| {
+        chrono::DateTime::parse_from_rfc3339(t).ok().map(|t| t.with_timezone(&chrono::Utc))
+    };
+    let captured = parse(captured).unwrap_or_else(chrono::Utc::now);
+    device
+        .and_then(parse)
+        .filter(|d| {
+            *d <= captured + chrono::Duration::minutes(5)
+                && *d >= captured - chrono::Duration::days(30)
+        })
+        .unwrap_or(captured)
 }
 
 async fn debit_driver(

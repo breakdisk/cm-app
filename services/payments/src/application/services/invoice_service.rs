@@ -285,7 +285,7 @@ impl InvoiceService {
         Ok(Some(invoice))
     }
 
-    /// The receipt of a box paid in cash at pickup: the booking says who for.
+    /// The receipt of a box paid in cash at pickup.
     /// Same derived id as at delivery, so whichever is second does nothing.
     pub async fn issue_pickup_receipt(
         &self,
@@ -294,18 +294,18 @@ impl InvoiceService {
         tenant_code: String,
         paid_at:     chrono::DateTime<chrono::Utc>,
     ) -> AppResult<Option<Invoice>> {
-        let booking = self.billing_source.fetch(shipment_id).await.map_err(AppError::Internal)?;
         self.issue_payment_receipt(
             tenant_id,
             IssuePaymentReceiptCommand {
                 shipment_id,
                 tenant_code,
-                // A customer's own booking: the booker is the user who reads it.
-                customer_id:    booking.merchant_id,
-                customer_email: booking.customer_email,
+                // Filled in from the booking: a box due at pickup is a
+                // customer's own booking.
+                customer_id:    uuid::Uuid::nil(),
+                customer_email: None,
                 delivered_on:   paid_at.date_naive(),
-                customer_name:  booking.customer_name,
-                customer_phone: booking.customer_phone,
+                customer_name:  String::new(),
+                customer_phone: String::new(),
                 paid_at:        Some(paid_at),
             },
         )
@@ -324,7 +324,7 @@ impl InvoiceService {
     pub async fn issue_payment_receipt(
         &self,
         tenant_id: &TenantId,
-        cmd:       IssuePaymentReceiptCommand,
+        mut cmd:   IssuePaymentReceiptCommand,
     ) -> AppResult<Option<Invoice>> {
         let name = format!("receipt:{}:{}", tenant_id.inner(), cmd.shipment_id);
         let invoice_id = InvoiceId::from_uuid(uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, name.as_bytes()));
@@ -341,17 +341,28 @@ impl InvoiceService {
             .await
             .map_err(AppError::Internal)?;
 
+        // The receipt is the payer's. What a caller carries from the shipment
+        // names the recipient, so a customer's booking says who instead.
+        if billing.booked_by_customer {
+            cmd.customer_id    = billing.merchant_id;
+            cmd.customer_name  = billing.booker_name.clone().unwrap_or_else(|| "Customer".into());
+            cmd.customer_phone = billing.booker_phone.clone().unwrap_or_default();
+            cmd.customer_email = billing.booker_email.clone();
+        }
+
         // ── Generate invoice number (RC-{tenant}-{YYYY}-{MM}-{NNNNN}) ─────────
         let billing_period = BillingPeriod::single_day(cmd.delivered_on);
+        // Numbered by the server's clock, whatever day the money changed hands.
+        let issued_on = chrono::Utc::now().date_naive();
         let sequence = self.sequence_source
-            .next_sequence(InvoiceType::PaymentReceipt, &cmd.tenant_code, cmd.delivered_on)
+            .next_sequence(InvoiceType::PaymentReceipt, &cmd.tenant_code, issued_on)
             .await
             .map_err(AppError::Internal)?;
 
         let invoice_number = InvoiceNumber::generate(
             InvoiceType::PaymentReceipt,
             &cmd.tenant_code,
-            cmd.delivered_on,
+            issued_on,
             sequence,
         )
         .map_err(|e| AppError::Internal(anyhow::anyhow!(e.to_string())))?;
