@@ -184,12 +184,14 @@ export function Modal({ title, onClose, children }: { title: string; onClose: ()
 }
 
 export function ConfirmDialog({
-  title, body, confirmLabel, danger, onConfirm, onClose,
+  title, body, confirmLabel, danger, errorKey, onConfirm, onClose,
 }: {
   title: string;
   body: ReactNode;
   confirmLabel: string;
   danger?: boolean;
+  /** The message key for a refusal, when the general one would mislead. */
+  errorKey?: (failure: unknown) => string;
   onConfirm: () => Promise<void>;
   onClose: () => void;
 }) {
@@ -202,7 +204,7 @@ export function ConfirmDialog({
     <Modal title={title} onClose={onClose}>
       <div className="space-y-4 text-sm text-white/70">
         {body}
-        <ErrorNote failure={failure} />
+        <ErrorNote failure={failure} messageKey={failure && errorKey ? errorKey(failure) : undefined} />
         <div className="flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
           <button type="button" className={btn.secondary} onClick={onClose}>{t("back")}</button>
           <button type="button" className={danger ? btn.danger : btn.primary} disabled={busy} onClick={() => void run()}>

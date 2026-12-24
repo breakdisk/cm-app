@@ -416,8 +416,13 @@ paths:
       description: |
         Internal. Blocked at the API gateway, reachable only inside the mesh.
         Idempotent on `(tenant_id, user_id, carrier_id)`: repeating the call
-        returns the existing active membership. Never reactivates: a suspended
-        membership answers 409, so a retried approval cannot undo a suspension.
+        returns the existing active membership. Without `reactivate` it never
+        reactivates: a suspended membership answers 409, so a retried approval
+        cannot undo a suspension. With `reactivate: true` a suspended membership
+        of this exact partner becomes active again, and a `store_manager` or
+        `store_clerk` role recorded on it is given back (never `driver`, and
+        not on an email address another account uses). Earlier sign-ins stay
+        ended.
         Also 409 when the user already has an active membership for a different
         carrier. `role` is one of `partner`, `store_manager`, `store_clerk`,
         `store_rider`.
@@ -495,6 +500,35 @@ paths:
           description: Missing or wrong internal secret
         "404":
           description: The user has no membership in that tenant
+    delete:
+      operationId: removePartnerMemberInternal
+      tags: [Partner Memberships]
+      summary: Remove a store member (service to service)
+      description: |
+        Internal. Blocked at the API gateway and guarded by the internal secret.
+        Suspends the membership of exactly this partner. Unless another one is
+        active, also removes the store roles and ends earlier sign-ins. Safe to repeat.
+      security: []
+      parameters:
+        - name: user_id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: tenant_id
+          in: query
+          required: true
+          schema: { type: string, format: uuid }
+        - name: carrier_id
+          in: query
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "204":
+          description: Removed
+        "401":
+          description: Missing or wrong internal secret
+        "404":
+          description: No membership of that partner; nothing changed
 
 components:
   securitySchemes:
@@ -746,6 +780,10 @@ components:
         role:
           type: string
           example: store_manager
+        reactivate:
+          type: boolean
+          default: false
+          description: Bring back a removed member of this partner.
       required: [tenant_id, user_id, carrier_id, role]
 
     ErrorResponse:

@@ -300,3 +300,172 @@ async fn a_refused_invite_is_audited_without_the_address() {
     .bind(tenant).fetch_all(&pool).await.expect("audit");
     assert_eq!(entries, [(admin, "admin@test.invalid".into(), "user.invite_refused".into(), "email_in_use".into())]);
 }
+
+async fn remove(app: &Router, tenant: Uuid, user: Uuid, carrier: Uuid, secret: Option<&str>) -> StatusCode {
+    let mut req = Request::builder()
+        .method("DELETE")
+        .uri(format!("/v1/internal/partner-memberships/{user}?tenant_id={tenant}&carrier_id={carrier}"));
+    if let Some(s) = secret {
+        req = req.header(internal::HEADER, s);
+    }
+    app.clone().oneshot(req.body(Body::empty()).expect("request")).await.expect("response").status()
+}
+
+/// Roles, and whether earlier sign-ins were ended.
+async fn account(pool: &PgPool, user: Uuid) -> (Vec<String>, bool) {
+    sqlx::query_as("SELECT roles, sessions_valid_from IS NOT NULL FROM identity.users WHERE id = $1")
+        .bind(user).fetch_one(pool).await.expect("account")
+}
+
+#[tokio::test]
+async fn removing_a_member_suspends_takes_the_store_roles_and_ends_sign_ins() {
+    let Some((app, pool)) = world().await else { return };
+    let (tenant, id) = user(&pool, true).await;
+    set_roles(&pool, id, &["store_manager", "driver", "store_clerk"]).await;
+    let store = Uuid::new_v4();
+    membership(&pool, tenant, id, store, "active").await;
+    let before = (rows(&pool, id).await, account(&pool, id).await);
+
+    for secret in [None, Some("wrong")] {
+        assert_eq!(remove(&app, tenant, id, store, secret).await, StatusCode::UNAUTHORIZED);
+    }
+    for (t, c) in [(tenant, Uuid::new_v4()), (Uuid::new_v4(), store)] {
+        assert_eq!(remove(&app, t, id, c, Some(SECRET)).await, StatusCode::NOT_FOUND);
+    }
+    assert_eq!((rows(&pool, id).await, account(&pool, id).await), before, "nothing was touched");
+
+    for _ in 0..2 {
+        assert_eq!(remove(&app, tenant, id, store, Some(SECRET)).await, StatusCode::NO_CONTENT);
+        assert_eq!(rows(&pool, id).await[0].0, "suspended");
+        assert_eq!(account(&pool, id).await, (vec!["driver".to_owned()], true));
+    }
+}
+
+#[tokio::test]
+async fn removing_an_old_membership_leaves_the_current_store_alone() {
+    let Some((app, pool)) = world().await else { return };
+    let (tenant, id) = user(&pool, true).await;
+    let (old, current) = (Uuid::new_v4(), Uuid::new_v4());
+    membership(&pool, tenant, id, old, "suspended").await;
+    membership(&pool, tenant, id, current, "active").await;
+
+    assert_eq!(remove(&app, tenant, id, old, Some(SECRET)).await, StatusCode::NO_CONTENT);
+    assert_eq!(account(&pool, id).await, (vec!["store_manager".to_owned()], false));
+    let (_, body) = get(&app, id, tenant, Some(SECRET)).await;
+    assert_eq!(body["data"]["status"], "active");
+}
+
+// ── Linking a removed member again ──────────────────────────────────────────
+
+async fn relink(app: &Router, tenant: Uuid, user: Uuid, carrier: Uuid, role: &str) -> StatusCode {
+    let body = serde_json::json!({
+        "tenant_id": tenant, "user_id": user, "carrier_id": carrier, "role": role, "reactivate": true
+    });
+    post(app, "/v1/internal/partner-memberships", (internal::HEADER, SECRET.into()), body).await
+}
+
+/// A user linked to a store as `label`, then removed from it.
+async fn removed(app: &Router, pool: &PgPool, label: &str) -> (Uuid, Uuid, Uuid) {
+    let (tenant, id) = user(pool, true).await;
+    set_roles(pool, id, &[if label == "store_rider" { "driver" } else { label }]).await;
+    let store = Uuid::new_v4();
+    assert_eq!(link(app, tenant, id, store, label).await, StatusCode::OK);
+    assert_eq!(remove(app, tenant, id, store, Some(SECRET)).await, StatusCode::NO_CONTENT);
+    (tenant, id, store)
+}
+
+async fn ended_at(pool: &PgPool, user: Uuid) -> String {
+    sqlx::query_scalar("SELECT sessions_valid_from::text FROM identity.users WHERE id = $1")
+        .bind(user).fetch_one(pool).await.expect("sessions_valid_from")
+}
+
+async fn label_and_status(pool: &PgPool, user: Uuid, carrier: Uuid) -> (String, String) {
+    sqlx::query_as("SELECT role, status FROM identity.partner_memberships WHERE user_id = $1 AND carrier_id = $2")
+        .bind(user).bind(carrier).fetch_one(pool).await.expect("membership")
+}
+
+/// A refresh token from a minute ago, so before any removal made by the test.
+fn old_token(user: Uuid, tenant: Uuid) -> String {
+    let mut c = logisticos_auth::claims::RefreshClaims::new(user, tenant, 86_400);
+    c.iat -= 60;
+    JwtService::new(JWT_KEY, 3600, 86_400).issue_refresh_token(c).expect("refresh token")
+}
+
+#[tokio::test]
+async fn a_removed_member_linked_again_gets_the_recorded_role_and_old_sign_ins_stay_ended() {
+    let Some((app, pool)) = world().await else { return };
+    for (label, platform) in [("store_manager", "store_manager"), ("store_clerk", "store_clerk"), ("store_rider", "driver")] {
+        let (tenant, id, store) = removed(&app, &pool, label).await;
+        let ended = ended_at(&pool, id).await;
+        let old = old_token(id, tenant);
+        assert_eq!(link(&app, tenant, id, store, label).await, StatusCode::CONFLICT, "{label} without reactivate");
+        assert_eq!(label_and_status(&pool, id, store).await.1, "suspended");
+
+        for _ in 0..2 {
+            assert_eq!(relink(&app, tenant, id, store, label).await, StatusCode::OK, "{label}");
+            assert_eq!(label_and_status(&pool, id, store).await, (label.to_owned(), "active".to_owned()));
+            assert_eq!(account(&pool, id).await, (vec![platform.to_owned()], true), "{label}");
+        }
+        assert_eq!(ended_at(&pool, id).await, ended);
+        let refresh = serde_json::json!({ "refresh_token": old });
+        assert_eq!(post(&app, "/v1/auth/refresh", ("x-test", "1".into()), refresh).await, StatusCode::UNAUTHORIZED);
+    }
+}
+
+#[tokio::test]
+async fn linking_again_restores_nothing_it_should_not() {
+    let Some((app, pool)) = world().await else { return };
+    async fn refused(app: &Router, pool: &PgPool, tenant: Uuid, id: Uuid, store: Uuid, role: &str, why: &str) {
+        let before = (rows(pool, id).await, account(pool, id).await);
+        assert_eq!(relink(app, tenant, id, store, role).await, StatusCode::CONFLICT, "{why}");
+        assert_eq!((rows(pool, id).await, account(pool, id).await), before, "{why}");
+    }
+
+    let (tenant, id, store) = removed(&app, &pool, "store_clerk").await;
+    refused(&app, &pool, tenant, id, store, "store_manager", "another label").await;
+    refused(&app, &pool, tenant, id, store, "store_rider", "driver is never handed out").await;
+    assert_eq!(relink(&app, Uuid::new_v4(), id, store, "store_clerk").await, StatusCode::NOT_FOUND);
+
+    let (tenant, id, store) = removed(&app, &pool, "store_rider").await;
+    set_roles(&pool, id, &[]).await;
+    refused(&app, &pool, tenant, id, store, "store_rider", "driver was revoked").await;
+
+    for (roles, why) in [(&["driver"][..], "mixed with driver"), (&["admin"], "not scopable")] {
+        let (tenant, id, store) = removed(&app, &pool, "store_manager").await;
+        set_roles(&pool, id, roles).await;
+        refused(&app, &pool, tenant, id, store, "store_manager", why).await;
+    }
+
+    let (tenant, id, store) = removed(&app, &pool, "store_manager").await;
+    membership(&pool, tenant, id, Uuid::new_v4(), "active").await;
+    refused(&app, &pool, tenant, id, store, "store_manager", "active at another store").await;
+
+    let (tenant, id, store) = removed(&app, &pool, "store_manager").await;
+    let (_, other) = user(&pool, true).await;
+    sqlx::query("UPDATE identity.users SET email = (SELECT upper(email) FROM identity.users WHERE id = $2) WHERE id = $1")
+        .bind(other).bind(id).execute(&pool).await.expect("same address");
+    refused(&app, &pool, tenant, id, store, "store_manager", "the address is shared").await;
+
+    // No row, or an active one: as without the flag.
+    let (tenant, id) = user(&pool, true).await;
+    set_roles(&pool, id, &[]).await;
+    refused(&app, &pool, tenant, id, Uuid::new_v4(), "store_manager", "never a member").await;
+    set_roles(&pool, id, &["store_clerk"]).await;
+    let store = Uuid::new_v4();
+    for _ in 0..2 {
+        assert_eq!(relink(&app, tenant, id, store, "store_clerk").await, StatusCode::OK);
+    }
+    assert_eq!(account(&pool, id).await, (vec!["store_clerk".to_owned()], false));
+}
+
+#[tokio::test]
+async fn two_links_at_once_restore_the_role_once() {
+    let Some((app, pool)) = world().await else { return };
+    let (tenant, id, store) = removed(&app, &pool, "store_manager").await;
+    let (a, b) = tokio::join!(
+        relink(&app, tenant, id, store, "store_manager"),
+        relink(&app, tenant, id, store, "store_manager"),
+    );
+    assert_eq!((a, b), (StatusCode::OK, StatusCode::OK));
+    assert_eq!(account(&pool, id).await.0, ["store_manager"]);
+}

@@ -51,7 +51,8 @@ impl Scan {
     const fn fits(self, from: Status) -> bool {
         match self {
             Self::Dispatch => matches!(from, Status::Assigned),
-            Self::Receive => matches!(from, Status::InTransit | Status::Failed),
+            // With the rider too: they can be back having filed no report.
+            Self::Receive => matches!(from, Status::InTransit | Status::Failed | Status::WithRider),
             Self::Release { .. } => matches!(from, Status::Received),
             // A reported case closes when the parcel is physically back.
             Self::Return => matches!(from, Status::ReturnPending | Status::Missing | Status::Damaged),

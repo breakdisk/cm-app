@@ -78,7 +78,7 @@ fn internal_router() -> Router<Arc<AppState>> {
         // Created by carrier when it approves a store, and by the backfill.
         .route("/v1/internal/partner-memberships", post(partner_memberships::upsert_internal))
         // Carrier checks a store's manager with this; unlike the POST it never writes.
-        .route("/v1/internal/partner-memberships/:user_id", get(partner_memberships::get_internal)),
+        .route("/v1/internal/partner-memberships/:user_id", get(partner_memberships::get_internal).delete(partner_memberships::remove_internal)),
         InternalGuard::new(secret(), false))
 }
 

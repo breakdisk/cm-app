@@ -60,7 +60,7 @@ pub(super) async fn lock_email(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, e
     Ok(())
 }
 
-async fn holders_of(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, email: &str) -> anyhow::Result<Vec<User>> {
+pub(super) async fn holders_of(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, email: &str) -> anyhow::Result<Vec<User>> {
     let rows = sqlx::query_as::<_, UserRow>(
         r#"SELECT id, tenant_id, email, password_hash, first_name, last_name,
                   roles, is_active, email_verified, phone_number,

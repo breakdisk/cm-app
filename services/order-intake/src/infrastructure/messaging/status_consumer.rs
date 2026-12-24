@@ -271,7 +271,7 @@ pub async fn handle(pool: &PgPool, topic: &str, payload: &[u8]) -> anyhow::Resul
             // Locked first, so a store event being applied right now is seen.
             let mut tx = pool.begin().await?;
             if store_status::lock_shipment(&mut tx, tenant, evt.shipment_id).await?
-                && store_status::store_holds(&mut tx, tenant, evt.shipment_id).await?
+                && crate::infrastructure::db::store_holds(&mut tx, tenant, evt.shipment_id).await?
             {
                 tracing::debug!(shipment_id = %evt.shipment_id, "a store holds the parcel - its job decides the status");
                 return Ok(());

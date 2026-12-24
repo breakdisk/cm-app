@@ -7,6 +7,8 @@ export function storeAccess(has: (permission: string) => boolean) {
     manageStores: has(STORES_PERMISSION),
     hubParcels: has("shipments:update"),
     settlements: has("payments:reconcile"),
+    // One fee for the whole tenant, kept by driver-ops.
+    hubDropFee: has("payments:admin"),
     listUsers: has("users:manage"),
     inviteUser: has("users:invite"),
     // A rider also needs a driver record.

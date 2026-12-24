@@ -66,6 +66,7 @@ export const REFUSAL_KEYS: string[] = [
   "error.noAnswer",
   "error.unknown",
   ...MEMBER_KEYS.map((c) => `memberError.${c}`),
+  "memberError.remove_busy",
 ];
 
 export function asFailure(err: unknown): Failure {
@@ -87,6 +88,11 @@ export function requestErrorKey(err: unknown): string {
   if (status === undefined) return "error.noAnswer";
   const known = code ? REQUEST_CODES[code] : undefined;
   return known ? `error.${known}` : "error.unknown";
+}
+
+export function removeRefusalKey(err: unknown): string {
+  const { code, message = "" } = asFailure(err);
+  return code === "CONFLICT" && message.includes("driver_busy") ? "memberError.remove_busy" : requestErrorKey(err);
 }
 
 export function memberRefusalKey(err: unknown): string {

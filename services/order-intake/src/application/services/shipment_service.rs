@@ -113,6 +113,15 @@ pub struct BookingExtras {
 }
 
 pub trait ShipmentRepository: Send + Sync {
+    /// Whether a neighborhood store has the parcel.
+    fn store_holds<'a>(
+        &'a self,
+        _tenant_id: uuid::Uuid,
+        _shipment_id: uuid::Uuid,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<bool>> + Send + 'a>> {
+        Box::pin(async { Ok(false) })
+    }
+
     /// `save` of a new booking together with its extras and pieces: all of it
     /// is stored, or nothing.
     fn save_booking<'a>(
@@ -1425,6 +1434,14 @@ impl ShipmentService {
         if !shipment.can_reschedule() {
             return Err(AppError::BusinessRule(
                 format!("Cannot reschedule shipment in status {:?}", shipment.status),
+            ));
+        }
+
+        // The store's own job retries or returns it; a second request would
+        // send a driver for a parcel the hub does not have.
+        if self.repo.store_holds(shipment.tenant_id.inner(), shipment.id.inner()).await.map_err(AppError::Internal)? {
+            return Err(AppError::BusinessRule(
+                "A neighborhood store has the parcel. It will try the delivery again or return it.".into(),
             ));
         }
 

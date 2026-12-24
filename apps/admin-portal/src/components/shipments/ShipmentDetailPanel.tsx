@@ -34,6 +34,7 @@ import {
   cancelShipment,
   rescheduleShipment,
   overrideShipmentStatus,
+  failureMessage,
 } from "@/lib/api/shipments";
 import { usePermissions } from "@/hooks/usePermissions";
 import { STOP_PERMISSION } from "@/lib/shipments/stop";
@@ -271,7 +272,7 @@ export function ShipmentDetailPanel({ shipment, onClose, onActionComplete, onShi
       setShowReschedule(false);
       onActionComplete?.();
     } catch (e: unknown) {
-      setActionError(e instanceof Error ? e.message : "Reschedule failed");
+      setActionError(failureMessage(e, "Reschedule failed"));
     } finally {
       setActionBusy(false);
     }

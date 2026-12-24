@@ -10,6 +10,14 @@ const ROLES: MemberRole[] = ["store_manager", "store_clerk", "store_rider"];
 /** The platform role a user must hold to be linked. */
 const HELD: Record<MemberRole, string> = { store_manager: "store_manager", store_clerk: "store_clerk", store_rider: "driver" };
 
+/** Removing a manager or clerk takes the role away until they are linked again,
+ *  so someone holding no role is offered too; the server refuses the rest. */
+export function linkableUsers(users: TenantUser[], role: MemberRole) {
+  return users.filter(
+    (u) => u.is_active && (u.roles.includes(HELD[role]) || (role !== "store_rider" && u.roles.length === 0)),
+  );
+}
+
 export function LinkMember({ store, users, onLinked }: { store: Store; users?: TenantUser[]; onLinked: () => void }) {
   const t = useTranslations("stores");
   const [role, setRole] = useState<MemberRole>("store_manager");
@@ -28,7 +36,7 @@ export function LinkMember({ store, users, onLinked }: { store: Store; users?: T
     if (userId.trim()) void run();
   }
 
-  const eligible = users?.filter((u) => u.is_active && u.roles.includes(HELD[role]));
+  const eligible = users && linkableUsers(users, role);
 
   return (
     <form onSubmit={submit} className="space-y-3">

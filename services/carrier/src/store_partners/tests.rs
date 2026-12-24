@@ -97,7 +97,8 @@ impl Peers {
 }
 
 async fn peer_server(peers: Peers) -> String {
-    let (link, read, drivers) = (peers.clone(), peers.clone(), peers);
+    let (link, read, drivers) = (peers.clone(), peers.clone(), peers.clone());
+    let (unlink, undrive) = (peers.clone(), peers);
     let app = Router::new()
         .route(
             "/v1/internal/partner-memberships",
@@ -107,10 +108,18 @@ async fn peer_server(peers: Peers) -> String {
                     return (StatusCode::CONFLICT, Json(json!({ "error": { "message": "suspended" } })));
                 }
                 let user = body["user_id"].as_str().expect("user").to_owned();
-                link.members.lock().expect("lock").entry(user).or_insert_with(|| {
+                let mut members = link.members.lock().expect("lock");
+                let m = members.entry(user).or_insert_with(|| {
                     json!({ "carrier_id": body["carrier_id"], "role": body["role"],
                             "status": "active", "user_active": true })
                 });
+                // As identity does: a suspended row comes back only when asked to.
+                if m["status"] == "suspended" {
+                    if body["reactivate"] != true {
+                        return (StatusCode::CONFLICT, Json(json!({ "error": { "message": "suspended" } })));
+                    }
+                    m["status"] = json!("active");
+                }
                 (StatusCode::OK, Json(json!({ "data": body })))
             }),
         )
@@ -120,6 +129,19 @@ async fn peer_server(peers: Peers) -> String {
                 match read.members.lock().expect("lock").get(&user) {
                     Some(m) => (StatusCode::OK, Json(json!({ "data": m }))),
                     None => (StatusCode::NOT_FOUND, Json(Value::Null)),
+                }
+            })
+            .delete(move |Path(user): Path<String>| async move {
+                unlink.writes.lock().expect("lock").push("identity-remove");
+                if unlink.refuse_link.load(SeqCst) {
+                    return StatusCode::INTERNAL_SERVER_ERROR;
+                }
+                match unlink.members.lock().expect("lock").get_mut(&user) {
+                    Some(m) => {
+                        m["status"] = json!("suspended");
+                        StatusCode::NO_CONTENT
+                    }
+                    None => StatusCode::NOT_FOUND,
                 }
             }),
         )
@@ -133,6 +155,16 @@ async fn peer_server(peers: Peers) -> String {
                         Json(json!({ "error": { "code": code } })),
                     ),
                     None => (StatusCode::OK, Json(json!({}))),
+                }
+            })
+            .delete(move || async move {
+                undrive.writes.lock().expect("lock").push("driver-ops-remove");
+                match *undrive.driver_refusal.lock().expect("lock") {
+                    Some((status, code)) => (
+                        StatusCode::from_u16(status).expect("status"),
+                        Json(json!({ "error": { "code": code } })),
+                    ),
+                    None => (StatusCode::NO_CONTENT, Json(Value::Null)),
                 }
             }),
         );
@@ -554,6 +586,62 @@ async fn a_rider_is_set_in_driver_ops_before_the_membership_is_made() {
 }
 
 #[tokio::test]
+async fn removing_a_member_frees_the_rider_then_the_membership_then_the_record() {
+    let Some(w) = world().await else { return };
+    let store = w.store().await;
+    let clerk = w.link(store, "store_clerk").await;
+    let rider = w.link(store, "store_rider").await;
+    let remove = |tenant: Uuid, store: Uuid, user: Uuid| w.svc.remove_member(tenant, w.admin, store, user);
+    let before = w.peers.writes().len();
+
+    // Not a member, not this tenant: nothing is asked of anyone.
+    let other = w.store().await;
+    for (tenant, at, user) in [(w.tenant, store, Uuid::new_v4()), (w.tenant, other, rider), (Uuid::new_v4(), store, rider)] {
+        assert!(matches!(remove(tenant, at, user).await, Err(AppError::NotFound { .. })));
+    }
+    assert_eq!(w.peers.writes().len(), before);
+
+    *w.peers.driver_refusal.lock().expect("lock") = Some((409, "driver_busy"));
+    let err = remove(w.tenant, store, rider).await.expect_err("busy");
+    assert!(matches!(err, AppError::Conflict(ref m) if m.contains("driver_busy")), "{err:?}");
+    assert_eq!(w.peers.writes()[before..], ["driver-ops-remove"], "identity is not asked");
+
+    // Identity is down: the record stays, so asking again finishes the job.
+    *w.peers.driver_refusal.lock().expect("lock") = None;
+    w.peers.refuse_link.store(true, SeqCst);
+    assert!(matches!(remove(w.tenant, store, rider).await, Err(AppError::ServiceUnavailable(_))));
+    assert_eq!(w.svc.members(w.tenant, store).await.expect("members").len(), 2);
+    w.peers.refuse_link.store(false, SeqCst);
+    let at = w.peers.writes().len();
+    remove(w.tenant, store, rider).await.expect("remove");
+    assert_eq!(w.peers.writes()[at..], ["driver-ops-remove", "identity-remove"]);
+
+    let at = w.peers.writes().len();
+    remove(w.tenant, store, clerk).await.expect("remove");
+    assert_eq!(w.peers.writes()[at..], ["identity-remove"], "only riders touch driver-ops");
+    assert!(w.svc.members(w.tenant, store).await.expect("members").is_empty());
+    assert!(matches!(remove(w.tenant, store, clerk).await, Err(AppError::NotFound { .. })), "a repeat");
+}
+
+#[tokio::test]
+async fn a_removed_or_half_removed_member_can_be_linked_again() {
+    let Some(w) = world().await else { return };
+    let store = w.store().await;
+    let clerk = w.link(store, "store_clerk").await;
+    let link = || w.svc.link_member(w.tenant, w.admin, store, clerk, "store_clerk");
+
+    w.svc.remove_member(w.tenant, w.admin, store, clerk).await.expect("remove");
+    link().await.expect("link again");
+    assert_eq!(w.svc.members(w.tenant, store).await.expect("members").len(), 1);
+
+    // Removed in identity, the record here left behind.
+    IdentityClient::new(w.url.clone(), "test-internal")
+        .remove_member(w.tenant, clerk, store).await.expect("identity only");
+    link().await.expect("link over the old record");
+    assert_eq!(w.svc.members(w.tenant, store).await.expect("members").len(), 1);
+}
+
+#[tokio::test]
 async fn status_moves_only_along_the_allowed_paths() {
     let Some(w) = world().await else { return };
     let store = w.store().await;
@@ -768,6 +856,7 @@ fn admin_routes(store: Uuid) -> Vec<(Method, String, Option<Value>)> {
         (Method::POST, at("/rates"), Some(json!({ "delivery_fee_cents": 1, "failed_attempt_fee_cents": 0 }))),
         (Method::GET, at("/members"), None),
         (Method::POST, at("/members"), Some(json!({ "user_id": Uuid::new_v4(), "role": "store_clerk" }))),
+        (Method::DELETE, at(&format!("/members/{}", Uuid::new_v4())), None),
     ]
 }
 

@@ -11,6 +11,10 @@ describe("storeAccess", () => {
     expect(finance).toMatchObject({ manageStores: false, hubParcels: false, settlements: true });
     expect(storeAccess(can("payments:read")).settlements).toBe(false);
   });
+  it("shows the hub-drop fee only with payments:admin, as its endpoint asks", () => {
+    expect(storeAccess(can("carriers:manage", "payments:reconcile")).hubDropFee).toBe(false);
+    expect(storeAccess(can("payments:admin")).hubDropFee).toBe(true);
+  });
   it("needs both permissions to invite a rider", () => {
     expect(storeAccess(can("users:invite")).inviteRider).toBe(false);
     expect(storeAccess(can("users:invite", "drivers:create")).inviteRider).toBe(true);

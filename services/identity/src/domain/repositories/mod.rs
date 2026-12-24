@@ -83,10 +83,35 @@ pub fn apply_role_change(mut user: User, role: &str, assign: bool, email_is_shar
     }
 }
 
+/// What `PartnerMembershipRepository::reactivate` found or did. Only `Active`
+/// wrote anything.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Reactivation {
+    /// No suspended membership of this partner: link as usual.
+    NotSuspended,
+    Active(PartnerMembership),
+    ConflictsWith(uuid::Uuid),
+    LacksRole,
+    MixedRoles,
+    EmailTaken,
+}
+
 #[async_trait]
 pub trait PartnerMembershipRepository: Send + Sync {
     /// The user's binding across all of their membership rows.
     async fn binding(&self, tenant_id: uuid::Uuid, user_id: uuid::Uuid) -> anyhow::Result<PartnerBinding>;
+    /// Suspends the membership of exactly this partner. Unless another one is
+    /// active, also takes the store roles and ends earlier sign-ins. `false`
+    /// when there is no membership of this partner.
+    async fn remove_member(&self, _tenant_id: uuid::Uuid, _user_id: uuid::Uuid, _carrier_id: uuid::Uuid) -> anyhow::Result<bool> {
+        anyhow::bail!("removing members is not supported here")
+    }
+    /// Bring back a suspended membership of exactly this partner, giving back
+    /// the store role it records if that was taken. Never gives `driver`, and
+    /// does not revive earlier sign-ins.
+    async fn reactivate(&self, _new: &NewPartnerMembership) -> anyhow::Result<Reactivation> {
+        Ok(Reactivation::NotSuspended)
+    }
     /// The user's active membership, if any. At most one can exist.
     async fn find_active(&self, tenant_id: uuid::Uuid, user_id: uuid::Uuid) -> anyhow::Result<Option<PartnerMembership>>;
     /// The membership that describes the user now: the active one, else the

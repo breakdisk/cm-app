@@ -27,6 +27,21 @@ use crate::{
     },
 };
 
+/// Whether a neighborhood store still has this parcel, or is bringing it back.
+pub(crate) async fn store_holds(conn: &mut sqlx::PgConnection, tenant_id: Uuid, shipment_id: Uuid) -> anyhow::Result<bool> {
+    Ok(sqlx::query_scalar(
+        r#"SELECT EXISTS (
+               SELECT 1 FROM order_intake.store_jobs
+                WHERE tenant_id = $1 AND shipment_id = $2
+                  AND COALESCE(job_status, '') NOT IN ('delivered', 'returned', 'cancelled')
+                  AND COALESCE(parcel_status, '') NOT IN ('delivered', 'returned'))"#,
+    )
+    .bind(tenant_id)
+    .bind(shipment_id)
+    .fetch_one(conn)
+    .await?)
+}
+
 pub struct PgShipmentRepository {
     pub pool: PgPool,
 }
@@ -534,6 +549,17 @@ async fn insert_pieces(conn: &mut sqlx::PgConnection, pieces: &[Piece]) -> anyho
 }
 
 impl ShipmentRepository for PgShipmentRepository {
+    fn store_holds<'a>(
+        &'a self,
+        tenant_id: Uuid,
+        shipment_id: Uuid,
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<bool>> + Send + 'a>> {
+        Box::pin(async move {
+            let mut conn = self.pool.acquire().await?;
+            store_holds(&mut conn, tenant_id, shipment_id).await
+        })
+    }
+
     fn is_linked<'a>(
         &'a self,
         tenant_id: Uuid,
