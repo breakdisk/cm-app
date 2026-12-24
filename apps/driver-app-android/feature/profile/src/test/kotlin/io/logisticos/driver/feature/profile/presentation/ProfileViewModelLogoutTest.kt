@@ -41,8 +41,9 @@ class ProfileViewModelLogoutTest {
         sessionManager, identityApi, driverOpsApi, paymentsApi, okHttpClient, homeMoveApi, serverSignOut, syncQueue,
     )
 
-    private fun queued(vararg payloads: String) {
-        coEvery { syncQueue.payloadsFor(SyncAction.POP_SUBMIT) } returns payloads.toList()
+    private fun queued(vararg payloads: String, action: SyncAction = SyncAction.POP_SUBMIT) {
+        coEvery { syncQueue.payloadsFor(any()) } returns emptyList()
+        coEvery { syncQueue.payloadsFor(action) } returns payloads.toList()
     }
 
     @Test
@@ -55,6 +56,14 @@ class ProfileViewModelLogoutTest {
         assertFalse(left)
         vm.dismissUnsentCashWarning()
         assertFalse(vm.uiState.value.warnUnsentCash)
+    }
+
+    @Test
+    fun `signing out warns while delivery cash is unsent`() {
+        queued("""{"taskId":"t1","cashCollectedCents":"50000"}""", action = SyncAction.POD_SUBMIT)
+        val vm = viewModel()
+        vm.requestLogout { }
+        assertTrue(vm.uiState.value.warnUnsentCash)
     }
 
     @Test
