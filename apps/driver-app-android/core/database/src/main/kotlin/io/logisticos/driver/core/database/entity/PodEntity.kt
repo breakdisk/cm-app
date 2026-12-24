@@ -31,6 +31,4 @@ data class PodEntity(
      * contract; `capturedAt` remains the local millis value used for ordering.
      */
     @ColumnInfo(name = "device_timestamp") val deviceTimestamp: String? = null,
-    /** Cash the driver confirmed at the door, for a send that happens later. */
-    @ColumnInfo(name = "cod_collected_cents") val codCollectedCents: Long? = null,
 )

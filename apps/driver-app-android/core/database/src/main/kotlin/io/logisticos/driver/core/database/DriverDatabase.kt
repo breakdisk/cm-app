@@ -94,13 +94,6 @@ val MIGRATION_9_10 = object : Migration(9, 10) {
     }
 }
 
-/** Delivery cash confirmed by the driver. Null on rows from before: never guessed. */
-val MIGRATION_10_11 = object : Migration(10, 11) {
-    override fun migrate(database: SupportSQLiteDatabase) {
-        database.execSQL("ALTER TABLE pod ADD COLUMN cod_collected_cents INTEGER")
-    }
-}
-
 @TypeConverters(Converters::class)
 @Database(
     entities = [
@@ -113,7 +106,7 @@ val MIGRATION_10_11 = object : Migration(10, 11) {
         SyncQueueEntity::class,
         NotificationEntity::class,
     ],
-    version = 11,
+    version = 10,
     exportSchema = true
 )
 abstract class DriverDatabase : RoomDatabase() {

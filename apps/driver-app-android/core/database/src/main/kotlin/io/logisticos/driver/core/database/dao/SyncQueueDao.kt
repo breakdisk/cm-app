@@ -46,9 +46,9 @@ interface SyncQueueDao {
     suspend fun resetAllBackoff()
 }
 
-/** True while a queued proof of pickup holds cash the server has not had. */
+/** True while a queued proof holds cash the server has not had. */
 suspend fun SyncQueueDao.hasUnsentCash(): Boolean =
-    payloadsFor(SyncAction.POP_SUBMIT).any { payload ->
+    (payloadsFor(SyncAction.POP_SUBMIT) + payloadsFor(SyncAction.POD_SUBMIT)).any { payload ->
         runCatching { Json.parseToJsonElement(payload).jsonObject["cashCollectedCents"]?.jsonPrimitive?.content }
             .getOrNull().isNullOrBlank().not()
     }

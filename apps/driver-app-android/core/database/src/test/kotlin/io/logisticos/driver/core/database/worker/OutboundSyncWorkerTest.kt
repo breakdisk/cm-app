@@ -26,6 +26,7 @@ import kotlinx.coroutines.test.runTest
 import okhttp3.OkHttpClient
 import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import io.logisticos.driver.core.database.entity.PodEntity
 import io.logisticos.driver.core.database.entity.TaskEntity
@@ -294,10 +295,18 @@ class OutboundSyncWorkerTest {
 
     // -- Cash collected at delivery, sent later --
 
-    private fun storedPod(cents: Long?) {
+    private val cash = ""","driverId":"A","cashCollectedCents":"50000","shipmentId":"s1""""
+
+    private fun queuedDelivery(
+        action: SyncAction,
+        extra: String = cash,
+        createdAt: Long = System.currentTimeMillis(),
+    ) {
+        every { sessionManager.getDriverId() } returns "A"
+        coEvery { syncQueueDao.getPendingItems(any()) } returns
+            listOf(item(20L, action, """{"taskId":"t1","podId":"pod1"$extra}""", createdAt))
         coEvery { podDao.getForTask("t1") } returns PodEntity(
-            taskId = "t1", photoPath = null, signaturePath = null, otpToken = null,
-            capturedAt = 0L, codCollectedCents = cents,
+            taskId = "t1", photoPath = null, signaturePath = null, otpToken = null, capturedAt = 0L,
         )
         coEvery { taskDao.getById("t1") } returns TaskEntity(
             id = "t1", shiftId = "sh", shipmentId = "s1", awb = "A", recipientName = "R",
@@ -309,11 +318,6 @@ class OutboundSyncWorkerTest {
         coEvery { podApi.initiate(any()) } returns InitiatePodResponse(
             InitiatePodData(podId = "pod1", geofenceVerified = true, status = "draft")
         )
-    }
-
-    private fun queuedDelivery(action: SyncAction) {
-        coEvery { syncQueueDao.getPendingItems(any()) } returns
-            listOf(item(20L, action, """{"taskId":"t1","podId":"pod1"}"""))
         mockkObject(OutboundSyncWorker.Companion)
         every { OutboundSyncWorker.kickOnce(any()) } just runs
     }
@@ -321,36 +325,117 @@ class OutboundSyncWorkerTest {
     private suspend fun submittedByWorker(): SubmitPodRequest {
         val sent = slot<SubmitPodRequest>()
         coEvery { podApi.submit("pod1", capture(sent)) } returns mockk(relaxed = true)
-        queuedDelivery(SyncAction.POD_SUBMIT)
         buildWorker().doWork()
-        unmockkAll()
         return sent.captured
     }
 
+    @AfterEach fun tearDown() = unmockkAll()
+
     @Test
-    fun `a queued delivery sends the confirmed cash`() = runTest {
-        storedPod(50_000L)
+    fun `a queued delivery sends the confirmed cash, and hands it to completion`() = runTest {
+        queuedDelivery(SyncAction.POD_SUBMIT)
 
         assertEquals(50_000L, submittedByWorker().codCollectedCents)
+        coVerify {
+            syncQueueDao.enqueue(match {
+                it.action == SyncAction.TASK_COMPLETE && "\"driverId\":\"A\"" in it.payloadJson &&
+                    "\"cashCollectedCents\":\"50000\"" in it.payloadJson
+            })
+        }
     }
 
     @Test
-    fun `a row without a confirmed amount sends none, not the task's`() = runTest {
-        storedPod(null)
+    fun `an entry without a confirmed amount sends none, not the task's`() = runTest {
+        queuedDelivery(SyncAction.POD_SUBMIT, extra = "")
 
         assertNull(submittedByWorker().codCollectedCents)
     }
 
     @Test
+    fun `a queued delivery is sent after its task row is gone`() = runTest {
+        queuedDelivery(
+            SyncAction.POD_SUBMIT,
+            """$cash,"recipientName":"R","deliveryLat":"1.5","deliveryLng":"2.5","customerPhone":"9"""",
+        )
+        coEvery { taskDao.getById("t1") } returns null
+
+        val sent = submittedByWorker()
+
+        assertEquals(50_000L, sent.codCollectedCents)
+        assertEquals("9", sent.customerPhone)
+        coVerify {
+            podApi.initiate(match {
+                it.shipmentId == "s1" && it.recipientName == "R" && it.deliveryLat == 1.5 && it.deliveryLng == 2.5
+            })
+        }
+    }
+
+    @Test
     fun `a queued completion sends the confirmed cash`() = runTest {
-        storedPod(50_000L)
         queuedDelivery(SyncAction.TASK_COMPLETE)
 
         buildWorker().doWork()
-        unmockkAll()
 
         coVerify {
             driverOpsApi.completeTask("t1", CompleteTaskRequest(podId = "pod1", codCollectedCents = 50_000L))
         }
+    }
+
+    @Test
+    fun `another driver's queued delivery is left alone, and goes out under its own`() = runTest {
+        for (action in listOf(SyncAction.POD_SUBMIT, SyncAction.TASK_COMPLETE)) {
+            queuedDelivery(action)
+            every { sessionManager.getDriverId() } returns "B"
+
+            assertEquals(Result.success(), buildWorker().doWork())
+        }
+
+        coVerify(exactly = 0) { podApi.initiate(any()) }
+        coVerify(exactly = 0) { driverOpsApi.completeTask(any(), any()) }
+        coVerify(exactly = 0) { syncQueueDao.remove(any()) }
+        coVerify(exactly = 2) { syncQueueDao.defer(20L, match { it > System.currentTimeMillis() }) }
+
+        queuedDelivery(SyncAction.POD_SUBMIT)
+        assertEquals(50_000L, submittedByWorker().codCollectedCents)
+    }
+
+    @Test
+    fun `a queued delivery holding cash never expires, whoever is signed in`() = runTest {
+        for (driver in listOf("A", "B")) {
+            queuedDelivery(SyncAction.POD_SUBMIT, createdAt = System.currentTimeMillis() - 10 * OutboundSyncWorker.EXPIRY_MS)
+            every { sessionManager.getDriverId() } returns driver
+            coEvery { podApi.initiate(any()) } throws java.io.IOException("offline")
+
+            buildWorker().doWork()
+        }
+
+        coVerify(exactly = 0) { syncQueueDao.remove(any()) }
+        coVerify(exactly = 0) { taskDao.markSyncFailed(any()) }
+        coVerify(exactly = 1) { syncQueueDao.markFailed(20L, any(), any()) }
+        coVerify(exactly = 1) { syncQueueDao.defer(20L, any()) }
+    }
+
+    @Test
+    fun `an already submitted delivery still completes the task`() = runTest {
+        queuedDelivery(SyncAction.POD_SUBMIT)
+        coEvery { podApi.submit(any(), any()) } throws
+            refusal("""{"error":{"code":"BUSINESS_RULE_VIOLATION","message":"Business rule violation: POD has already been submitted"}}""")
+
+        assertEquals(Result.success(), buildWorker().doWork())
+
+        coVerify { syncQueueDao.enqueue(match { it.action == SyncAction.TASK_COMPLETE }) }
+        coVerify { syncQueueDao.remove(20L) }
+    }
+
+    @Test
+    fun `a delivery refused for another reason stays queued`() = runTest {
+        queuedDelivery(SyncAction.POD_SUBMIT)
+        coEvery { podApi.submit(any(), any()) } throws
+            refusal("""{"error":{"code":"BUSINESS_RULE_VIOLATION","message":"POD incomplete"}}""")
+
+        assertEquals(Result.retry(), buildWorker().doWork())
+
+        coVerify(exactly = 0) { syncQueueDao.enqueue(any()) }
+        coVerify(exactly = 0) { syncQueueDao.remove(any()) }
     }
 }
