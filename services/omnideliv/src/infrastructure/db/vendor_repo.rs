@@ -22,15 +22,19 @@ pub(crate) fn parse_vertical(s: &str) -> anyhow::Result<Vertical> {
     })
 }
 
-fn map_row(r: &sqlx::postgres::PgRow) -> anyhow::Result<Vendor> {
-    let status_str: String = r.get("status");
-    let status = match status_str.as_str() {
+pub(super) fn parse_status(s: &str) -> anyhow::Result<VendorStatus> {
+    Ok(match s {
         "onboarding" => VendorStatus::Onboarding,
         "active"     => VendorStatus::Active,
         "paused"     => VendorStatus::Paused,
         "offboarded" => VendorStatus::Offboarded,
         other => anyhow::bail!("unknown vendor status in database: {other}"),
-    };
+    })
+}
+
+fn map_row(r: &sqlx::postgres::PgRow) -> anyhow::Result<Vendor> {
+    let status_str: String = r.get("status");
+    let status = parse_status(&status_str)?;
     let vertical_str: String = r.get("vertical");
 
     Ok(Vendor {

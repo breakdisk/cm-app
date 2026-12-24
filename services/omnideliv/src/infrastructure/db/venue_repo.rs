@@ -10,9 +10,10 @@ use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
 use crate::domain::entities::{
-    OpeningWindow, Table, TableSession, TableStatus, Venue, VenueKind, VenueStatus,
+    OpeningWindow, Table, TableSession, TableStatus, VendorStatus, Venue, VenueKind, VenueStatus,
 };
 use crate::domain::repositories::VenueRepository;
+use super::vendor_repo::parse_status;
 
 pub struct PgVenueRepository {
     pool: PgPool,
@@ -437,10 +438,10 @@ impl VenueRepository for PgVenueRepository {
         &self,
         tenant_id: Uuid,
         venue_id:  Uuid,
-    ) -> anyhow::Result<Vec<(Uuid, String)>> {
+    ) -> anyhow::Result<Vec<(Uuid, String, VendorStatus)>> {
         let rows = sqlx::query(
             r#"
-            SELECT v.id AS vendor_id, v.name AS vendor_name
+            SELECT v.id AS vendor_id, v.name AS vendor_name, v.status AS vendor_status
               FROM omnideliv.venue_vendors vv
               JOIN omnideliv.vendors v ON v.id = vv.vendor_id
              WHERE vv.tenant_id = $1 AND vv.venue_id = $2
@@ -452,10 +453,12 @@ impl VenueRepository for PgVenueRepository {
         .fetch_all(&self.pool)
         .await?;
 
-        Ok(rows
-            .iter()
-            .map(|r| (r.get("vendor_id"), r.get("vendor_name")))
-            .collect())
+        rows.iter()
+            .map(|r| {
+                let status = parse_status(r.get("vendor_status"))?;
+                Ok((r.get("vendor_id"), r.get("vendor_name"), status))
+            })
+            .collect()
     }
 
     async fn mark_printed(

@@ -260,3 +260,9 @@ test("a sign-in that cannot be renewed is reported", async () => {
   shop(3200, () => text("", 401));
   assert.deepEqual(await placeOrder(order()), { kind: "signed_out" });
 });
+
+test("a store that stops taking orders says so and keeps the basket", async () => {
+  const said = "This store is not taking orders right now.";
+  shop(3200, (c) => (c.path === `${B}/b1/lines` ? text(said, 422) : undefined));
+  assert.deepEqual(await placeOrder(order()), { kind: "refused", message: said });
+});

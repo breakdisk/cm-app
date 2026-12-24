@@ -172,6 +172,8 @@ async function fill(o: OrderRequest): Promise<Basket> {
       body: JSON.stringify(addLineBody(o.store.vendor_id, l.item_id, l.qty, l.option_ids)),
     });
     if (!res.ok) {
+      // The store, not the dish: keep the basket and pass on what was said.
+      if (res.status === 422) throw new Stop(refused(await res.text()));
       const dishRefused = res.status >= 400 && res.status < 500 && ![409, 429].includes(res.status);
       throw new Stop(dishRefused ? { kind: "dish_gone", name: l.name } : failed(res.status));
     }

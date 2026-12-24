@@ -12,8 +12,12 @@
 //! Requires a running Postgres: skipped locally when DATABASE_URL is unset,
 //! fatal in CI where a missing database means the harness broke.
 
+use std::sync::Arc;
+
 use chrono::{Duration, Utc};
 use uuid::Uuid;
+
+use logisticos_omnideliv::application::services::{BasketService, VendorNotAccepting};
 
 use logisticos_omnideliv::domain::entities::{
     Basket, BasketLine, BasketStatus, CatalogItem, CatalogSource, LegStatus, LineState, Order, SelectedModifier, Table,
@@ -294,4 +298,32 @@ async fn an_ended_order_leaves_the_queue() {
     let mut expected = vec![dine.id, open.id];
     expected.sort();
     assert_eq!(listed, expected, "open table and delivery orders only");
+}
+
+#[tokio::test]
+async fn a_paused_store_is_listed_with_its_status_and_refuses_an_add() {
+    let Some(url) = database_url() else { return };
+    let f = Fixture::new(&url).await;
+    assert!(f.venues.link_vendor(f.tenant, f.venue, f.vendor).await.expect("link"));
+
+    let vendors = Arc::new(PgVendorRepository::new(f.pool.clone()));
+    let mut vendor = vendors.find_by_id(f.tenant, f.vendor).await.expect("find").expect("vendor");
+    vendor.pause();
+    vendors.save(&vendor).await.expect("save");
+
+    let listed = f.venues.list_venue_vendors(f.tenant, f.venue).await.expect("list");
+    assert_eq!(listed.len(), 1, "the operator still sees it");
+    assert!(!listed[0].2.is_orderable());
+
+    let basket = f.basket(Uuid::new_v4()).await;
+    let service = BasketService::new(
+        Arc::new(PgBasketRepository::new(f.pool.clone())),
+        vendors,
+        Arc::new(PgCatalogRepository::new(f.pool.clone())),
+    );
+    let refused = service
+        .add_item(f.tenant, basket.id, f.vendor, f.items[0], 1, &[])
+        .await
+        .expect_err("a paused store takes nothing");
+    assert!(refused.downcast_ref::<VendorNotAccepting>().is_some(), "{refused}");
 }
