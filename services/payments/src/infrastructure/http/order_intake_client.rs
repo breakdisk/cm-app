@@ -41,7 +41,7 @@ struct BillingResponse {
     #[serde(default)]
     fee_cents:            Option<i64>,
     #[serde(default)]
-    booked_by_customer:   bool,
+    booked_by_customer:   Option<bool>,
     #[serde(default)]
     booker_name:          Option<String>,
     #[serde(default)]

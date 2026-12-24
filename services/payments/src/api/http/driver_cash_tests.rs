@@ -55,7 +55,7 @@ impl ShipmentBillingSource for Intake {
             insurance_cents: 0,
             total_cents: self.1.unwrap_or(1_000),
             fee_cents: self.1,
-            booked_by_customer: true,
+            booked_by_customer: Some(true),
             booker_name: None,
             booker_phone: None,
             booker_email: Some("booker@test.invalid".into()),
@@ -989,5 +989,60 @@ async fn driver_cash_names_the_tenants_currency() {
         let (status, body) = app.call("GET", "/v1/driver-cash", &token, Value::Null).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["currency"], currency);
+    }
+}
+
+/// pod.captured's flag comes from the driver's phone; the booking's is the truth.
+#[tokio::test]
+async fn the_bookings_own_flag_decides_whether_a_receipt_is_issued() {
+    struct Flagged(Intake, Option<bool>);
+    #[async_trait::async_trait]
+    impl ShipmentBillingSource for Flagged {
+        async fn fetch(&self, shipment_id: Uuid) -> anyhow::Result<ShipmentBillingDto> {
+            Ok(ShipmentBillingDto { booked_by_customer: self.1, ..self.0.fetch(shipment_id).await? })
+        }
+    }
+    #[derive(Default)]
+    struct Counted(std::sync::atomic::AtomicU32);
+    #[async_trait::async_trait]
+    impl InvoiceSequenceSource for Counted {
+        async fn next_sequence(&self, kind: InvoiceType, tenant: &str, on: NaiveDate) -> anyhow::Result<u32> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Sequence.next_sequence(kind, tenant, on).await
+        }
+    }
+
+    let Some(db) = pool().await else { return };
+    let app = app_priced(db, Some(50_000));
+    for flag in [Some(false), Some(true), None] {
+        let numbers = Arc::new(Counted::default());
+        let invoices = Arc::new(InvoiceService::new(
+            Arc::new(PgInvoiceRepository::new(app.pool.clone())),
+            Arc::new(KafkaProducer::new(&app.broker.addr).expect("producer")),
+            numbers.clone(),
+            Arc::new(Flagged(Intake(app.merchant, Some(50_000)), flag)),
+        ));
+        let (tenant, from_phone) = (Uuid::new_v4(), Uuid::new_v4());
+        let mut delivery = delivery_of(&pickup_event(tenant, Uuid::new_v4(), None, None), from_phone);
+        delivery["data"]["customer_email"] = json!("recipient@test.invalid");
+        handle_pod_captured(app.cod.clone(), invoices, delivery).await.expect("pod.captured");
+
+        let sent = app.published_on(topics::INVOICE_GENERATED, tenant);
+        let taken = numbers.0.load(std::sync::atomic::Ordering::SeqCst);
+        match flag {
+            Some(false) => {
+                assert!(sent.is_empty() && app.receipts(tenant).await.is_empty(), "{sent:?}");
+                assert_eq!(taken, 0);
+            }
+            Some(true) => {
+                assert_payer(&sent[0]);
+                assert_eq!(sent[0]["data"]["customer_id"], json!(app.merchant));
+            }
+            // An order-intake that predates the field: as the event says.
+            None => {
+                assert_eq!(sent[0]["data"]["customer_id"], json!(from_phone));
+                assert_eq!(sent[0]["data"]["customer_email"], "recipient@test.invalid");
+            }
+        }
     }
 }

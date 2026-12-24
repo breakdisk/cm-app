@@ -341,9 +341,15 @@ impl InvoiceService {
             .await
             .map_err(AppError::Internal)?;
 
+        // A caller's "booked by a customer" comes from the driver's phone.
+        if billing.booked_by_customer == Some(false) {
+            tracing::warn!(shipment_id = %cmd.shipment_id, "Not a customer's booking — no payment receipt");
+            return Ok(None);
+        }
+
         // The receipt is the payer's. What a caller carries from the shipment
         // names the recipient, so a customer's booking says who instead.
-        if billing.booked_by_customer {
+        if billing.booked_by_customer == Some(true) {
             cmd.customer_id    = billing.merchant_id;
             cmd.customer_name  = billing.booker_name.clone().unwrap_or_else(|| "Customer".into());
             cmd.customer_phone = billing.booker_phone.clone().unwrap_or_default();

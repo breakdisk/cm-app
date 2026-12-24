@@ -185,7 +185,8 @@ pub struct ShipmentBillingDto {
     pub total_cents:          i64,
     /// The price fixed at booking; `total_cents` is it, everything included.
     pub fee_cents:            Option<i64>,
-    pub booked_by_customer:   bool,
+    /// The booking's own flag; `None` from an order-intake that does not say.
+    pub booked_by_customer:   Option<bool>,
     /// Who booked, and so pays -- not the recipient. `None` where not stored.
     pub booker_name:          Option<String>,
     pub booker_phone:         Option<String>,
