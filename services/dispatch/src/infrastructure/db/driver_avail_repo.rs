@@ -149,4 +149,11 @@ impl DriverAvailabilityRepository for PgDriverAvailabilityRepository {
             tenant_id, carrier_id, is_active,
         }))
     }
+
+    async fn profile_tenant(&self, driver_id: &DriverId) -> anyhow::Result<Option<uuid::Uuid>> {
+        Ok(sqlx::query_scalar("SELECT tenant_id FROM dispatch.driver_profiles WHERE id = $1")
+            .bind(driver_id.inner())
+            .fetch_optional(&self.pool)
+            .await?)
+    }
 }

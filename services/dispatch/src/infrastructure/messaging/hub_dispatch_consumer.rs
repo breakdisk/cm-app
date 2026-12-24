@@ -33,9 +33,10 @@ use tokio::sync::watch;
 use uuid::Uuid;
 
 use crate::application::commands::QuickDispatchCommand;
+use crate::application::services::assignment_events::announce_job_dropped;
 use crate::application::services::DriverAssignmentService;
 use crate::infrastructure::db::dispatch_queue_repo::{
-    DispatchQueueRepository, DispatchQueueRow, PgDispatchQueueRepository,
+    DispatchQueueRepository, HubArrival, PgDispatchQueueRepository,
 };
 
 /// Whether a failed own-driver dispatch should escalate to a carrier booking.
@@ -112,6 +113,38 @@ pub async fn handle_hub_dispatch(
         tracing::info!(shipment_id = %d.shipment_id, "hub dispatch request already answered or cancelled");
         return Ok(());
     }
+    // The parcel is at the hub: an earlier leg that is over frees the row.
+    let reopened = match repo.arrive_at_hub(d.tenant_id, d.shipment_id, event.time).await? {
+        HubArrival::Unchanged => false,
+        HubArrival::Delivered => {
+            tracing::info!(shipment_id = %d.shipment_id, "hub dispatch: delivered already — no driver or carrier booked");
+            return Ok(());
+        }
+        HubArrival::Busy => {
+            // A dispatch that half happened still needs a person.
+            let pending = repo
+                .find_by_shipment(d.shipment_id)
+                .await?
+                .is_some_and(|r| r.status == "pending");
+            if pending && repo.holders(d.shipment_id).await?.live_assignment {
+                return Err(Permanent(anyhow::anyhow!(
+                    "shipment {} is pending but has a live assignment",
+                    d.shipment_id
+                ))
+                .into());
+            }
+            tracing::warn!(shipment_id = %d.shipment_id,
+                "hub dispatch: work on the shipment is not over — no driver or carrier booked");
+            return Ok(());
+        }
+        HubArrival::Arrived { reopened, released } => {
+            // Takes the earlier driver off the tracking page, as an ops release does.
+            for gone in released {
+                announce_job_dropped(kafka, d.tenant_id, gone.driver_id, gone.route_id, vec![d.shipment_id], "at_hub").await;
+            }
+            reopened
+        }
+    };
     let row = repo
         .find_by_shipment(d.shipment_id)
         .await?
@@ -120,7 +153,7 @@ pub async fn handle_hub_dispatch(
         let holders = repo.holders(d.shipment_id).await?;
         match row.status.as_str() {
             // No driver can be assigned, so Auto routing books a carrier.
-            _ if earlier_leg(row, event.time) => {}
+            _ if row.earlier_leg(event.time) => {}
             // The revert after a failed assignment failed too.
             "dispatched" if !holders.anyone && row.marketplace_booking_id.is_none() => {
                 return Err(Permanent(anyhow::anyhow!(
@@ -131,7 +164,7 @@ pub async fn handle_hub_dispatch(
             }
             // The assignment was saved and the rest of the dispatch failed.
             // Running it again would hand the job to a second driver.
-            "pending" if holders.live_assignment => {
+            "pending" if holders.live_assignment && !reopened => {
                 return Err(Permanent(anyhow::anyhow!(
                     "shipment {} is pending but has a live assignment",
                     d.shipment_id
@@ -224,16 +257,8 @@ async fn taken(
     asked_at: chrono::DateTime<chrono::Utc>,
 ) -> anyhow::Result<bool> {
     Ok(repo.find_by_shipment(d.shipment_id).await?.is_some_and(|r| {
-        r.tenant_id == d.tenant_id && r.status != "pending" && !earlier_leg(&r, asked_at)
+        r.tenant_id == d.tenant_id && r.status != "pending" && !r.earlier_leg(asked_at)
     }))
-}
-
-/// Dispatched before the hub asked: that driver brought the parcel in, and the
-/// last mile still needs somebody.
-fn earlier_leg(row: &DispatchQueueRow, asked_at: chrono::DateTime<chrono::Utc>) -> bool {
-    row.status == "dispatched"
-        && row.marketplace_booking_id.is_none()
-        && row.dispatched_at.is_some_and(|t| t < asked_at)
 }
 
 const CARRIER_BOOKING_ID_SALT: u128 = 0x6875_625f_6361_7272_6965_725f_626f_6f6b;

@@ -305,7 +305,7 @@ async fn a_handed_leg_is_neither_open_completed_nor_failed() {
     assert_eq!(now.status.as_str(), "handed_to_hub");
     stale.fail("late".into());
     repo.save(&stale).await.expect_err("an ended task stays ended");
-    assert_eq!(repo.cancel_all_for_driver(&DriverId::from_uuid(j.driver)).await.expect("cancel"), 0);
+    assert_eq!(repo.cancel_all_for_driver(&TenantId::from_uuid(tenant), &DriverId::from_uuid(j.driver)).await.expect("cancel"), 0);
     assert!(repo.driver_phone_on_shipment(j.shipment).await.expect("phone").is_none());
 
     // Manifest and tenant summary count the pickup only.
@@ -464,4 +464,23 @@ async fn an_older_scan_does_not_move_the_scan_time_back() {
     complete(&pool, &store, tenant, shipment, pickup).await;
 
     assert_eq!(status(&pool, delivery).await, "handed_to_hub");
+}
+
+#[tokio::test]
+async fn cancelling_a_drivers_tasks_stays_inside_the_tenant() {
+    let Some(pool) = pool().await else { return };
+    let (tenant, _) = tenant_with_store(&pool).await;
+    let j = job(&pool, tenant).await;
+    let repo = PgTaskRepository::new(pool.clone());
+    let driver = DriverId::from_uuid(j.driver);
+
+    let other = TenantId::from_uuid(Uuid::new_v4());
+    assert_eq!(repo.cancel_all_for_driver(&other, &driver).await.expect("other tenant"), 0);
+    assert_eq!(status(&pool, j.delivery).await, "pending");
+
+    let own = TenantId::from_uuid(tenant);
+    assert_eq!(repo.cancel_all_for_driver(&own, &driver).await.expect("own tenant"), 1);
+    assert_eq!(status(&pool, j.delivery).await, "cancelled");
+    assert_eq!(status(&pool, j.pickup).await, "completed");
+    assert_eq!(repo.cancel_all_for_driver(&own, &driver).await.expect("repeat"), 0);
 }

@@ -115,6 +115,11 @@ pub struct ShipmentCreated {
     pub destination_postal_code:  String,
     pub destination_lat:      Option<f64>,
     pub destination_lng:      Option<f64>,
+    /// ISO country codes. Absent on older events.
+    #[serde(default)]
+    pub origin_country:       Option<String>,
+    #[serde(default)]
+    pub destination_country:  Option<String>,
     pub service_type:         String,
     pub cod_amount_cents:     Option<i64>,
     /// AWB tracking number (e.g. "CM-PH1-S0001234X"). Engagement uses this for

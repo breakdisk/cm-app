@@ -102,7 +102,7 @@ pub trait TaskRepository: Send + Sync {
     /// driver (identified by their `drivers.id`). Used to clear a stale task
     /// queue so the driver can receive new auto-dispatch assignments.
     /// Returns the number of rows updated.
-    async fn cancel_all_for_driver(&self, driver_id: &DriverId) -> anyhow::Result<u64>;
+    async fn cancel_all_for_driver(&self, tenant_id: &TenantId, driver_id: &DriverId) -> anyhow::Result<u64>;
 
     /// Per-task earnings entries for the driver (identified by identity
     /// user_id), newest first. Only completed DELIVERY tasks count — a

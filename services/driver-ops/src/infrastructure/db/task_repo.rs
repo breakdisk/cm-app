@@ -495,16 +495,19 @@ impl TaskRepository for PgTaskRepository {
         }).collect())
     }
 
-    async fn cancel_all_for_driver(&self, driver_id: &DriverId) -> anyhow::Result<u64> {
+    async fn cancel_all_for_driver(&self, tenant_id: &TenantId, driver_id: &DriverId) -> anyhow::Result<u64> {
         // driver_id on tasks is drivers.id, which equals the identity user_id
         // (migration 0014). The caller (TaskService) still resolves it via the driver row.
         let result = sqlx::query(
             r#"UPDATE driver_ops.tasks
                SET status = 'cancelled'
                WHERE driver_id = $1
-                 AND status IN ('pending', 'in_progress')"#,
+                 AND status IN ('pending', 'in_progress')
+                 AND EXISTS (SELECT 1 FROM driver_ops.drivers d
+                              WHERE d.id = tasks.driver_id AND d.tenant_id = $2)"#,
         )
         .bind(driver_id.inner())
+        .bind(tenant_id.inner())
         .execute(&self.pool)
         .await?;
         Ok(result.rows_affected())

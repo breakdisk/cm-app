@@ -1046,6 +1046,8 @@ impl ShipmentService {
                 destination_postal_code:  shipment.destination.postal_code.clone(),
                 destination_lat:      shipment.destination.coordinates.map(|c| c.lat),
                 destination_lng:      shipment.destination.coordinates.map(|c| c.lng),
+                origin_country:       Some(shipment.origin.country_code.clone()),
+                destination_country:  Some(shipment.destination.country_code.clone()),
                 service_type:         service_type.as_str().into(),
                 cod_amount_cents:     shipment.cod_amount.map(|m| m.amount),
                 tracking_number:      master_awb.as_str().to_string(),

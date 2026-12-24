@@ -162,9 +162,9 @@ impl DriverAssignmentRepository for MockAssignmentRepo {
         Ok(())
     }
 
-    async fn cancel_active_for_driver(&self, driver_id: &DriverId) -> anyhow::Result<bool> {
+    async fn cancel_active_for_driver(&self, tenant_id: Uuid, driver_id: &DriverId) -> anyhow::Result<bool> {
         let mut guard = self.store.lock().unwrap();
-        if let Some(assignment) = guard.values_mut().find(|a| a.driver_id.inner() == driver_id.inner() && a.is_active()) {
+        if let Some(assignment) = guard.values_mut().find(|a| a.tenant_id.inner() == tenant_id && a.driver_id.inner() == driver_id.inner() && a.is_active()) {
             assignment.cancel().ok();
             Ok(true)
         } else {
@@ -206,6 +206,8 @@ struct MockDriverAvailRepo {
     drivers: Arc<Mutex<Vec<AvailableDriver>>>,
     /// user_id -> marketplace view of the driver (tenant, carrier, active).
     marketplace: Arc<Mutex<HashMap<Uuid, logisticos_dispatch::domain::repositories::MarketplaceDriverRow>>>,
+    /// driver id -> tenant of dispatch's own driver profile.
+    profiles: Arc<Mutex<HashMap<Uuid, Uuid>>>,
 }
 
 impl MockDriverAvailRepo {
@@ -213,6 +215,7 @@ impl MockDriverAvailRepo {
         Self {
             drivers: Arc::new(Mutex::new(drivers)),
             marketplace: Arc::default(),
+            profiles: Arc::default(),
         }
     }
 }
@@ -244,6 +247,10 @@ impl DriverAvailabilityRepository for MockDriverAvailRepo {
         driver_id: &DriverId,
     ) -> anyhow::Result<Option<logisticos_dispatch::domain::repositories::MarketplaceDriverRow>> {
         Ok(self.marketplace.lock().unwrap().get(&driver_id.inner()).cloned())
+    }
+
+    async fn profile_tenant(&self, driver_id: &DriverId) -> anyhow::Result<Option<Uuid>> {
+        Ok(self.profiles.lock().unwrap().get(&driver_id.inner()).copied())
     }
 }
 
@@ -1480,7 +1487,7 @@ mod quick_dispatch {
     use super::*;
     use logisticos_auth::rbac::permissions;
 
-    fn make_queue_item(tenant_id: Uuid, shipment_id: Uuid) -> DispatchQueueRow {
+    pub(super) fn make_queue_item(tenant_id: Uuid, shipment_id: Uuid) -> DispatchQueueRow {
         DispatchQueueRow {
             id:                   Uuid::new_v4(),
             tenant_id,
@@ -1516,6 +1523,8 @@ mod quick_dispatch {
             dispatched_at:          None,
             marketplace_booking_id: None,
             not_before: None,
+            cross_border: false,
+            at_hub: false,
         }
     }
 
@@ -1983,6 +1992,8 @@ mod marketplace_assign {
             dispatched_at: None,
             marketplace_booking_id: Some(booking_id),
             not_before: None,
+            cross_border: false,
+            at_hub: false,
         }
     }
 
@@ -2218,7 +2229,7 @@ mod marketplace_assign {
             async fn find_by_id(&self, id: Uuid) -> anyhow::Result<Option<DriverAssignment>> { self.0.find_by_id(id).await }
             async fn find_active_by_driver(&self, d: &DriverId) -> anyhow::Result<Option<DriverAssignment>> { self.0.find_active_by_driver(d).await }
             async fn save(&self, a: &DriverAssignment) -> anyhow::Result<()> { self.0.save(a).await }
-            async fn cancel_active_for_driver(&self, d: &DriverId) -> anyhow::Result<bool> { self.0.cancel_active_for_driver(d).await }
+            async fn cancel_active_for_driver(&self, t: Uuid, d: &DriverId) -> anyhow::Result<bool> { self.0.cancel_active_for_driver(t, d).await }
             async fn cancel_active_for_route(&self, t: Uuid, r: Uuid) -> anyhow::Result<bool> { self.0.cancel_active_for_route(t, r).await }
             async fn find_route_for_outcome(&self, t: Uuid, a: Option<Uuid>, b: Option<Uuid>) -> anyhow::Result<Option<Uuid>> { self.0.find_route_for_outcome(t, a, b).await }
             async fn close_if_finished(&self, t: Uuid, r: Uuid) -> anyhow::Result<bool> { self.0.close_if_finished(t, r).await }
@@ -2424,5 +2435,183 @@ mod marketplace_assign {
         let status = send(state_app, post_release(&f, None)).await.status();
         std::env::remove_var(logisticos_auth::internal::MODE_ENV);
         assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+}
+
+// ===========================================================================
+// Tests: a driver the caller names must be the tenant's
+// ===========================================================================
+
+mod named_driver {
+    use super::*;
+    use logisticos_dispatch::application::commands::{
+        AutoAssignDriverCommand, CreateRouteCommand, QuickDispatchCommand,
+    };
+    use logisticos_dispatch::domain::repositories::MarketplaceDriverRow;
+    use logisticos_errors::AppError;
+
+    #[derive(Default)]
+    struct World {
+        routes: MockRouteRepo,
+        assignments: MockAssignmentRepo,
+        avail: MockDriverAvailRepo,
+        queue: MockDispatchQueueRepo,
+    }
+
+    impl World {
+        fn service(&self) -> DriverAssignmentService {
+            DriverAssignmentService::new(
+                Arc::new(self.routes.clone()),
+                Arc::new(self.assignments.clone()),
+                Arc::new(self.avail.clone()),
+                create_noop_kafka(),
+                None,
+                Arc::new(self.queue.clone()),
+            )
+        }
+
+        fn driver_of(&self, tenant_id: Uuid) -> Uuid {
+            let id = Uuid::new_v4();
+            self.avail.marketplace.lock().unwrap().insert(
+                id,
+                MarketplaceDriverRow { tenant_id, carrier_id: None, is_active: true },
+            );
+            id
+        }
+
+        fn planned_route(&self, tenant: Uuid) -> Uuid {
+            let route = planned_route_with_stop(tenant, Uuid::new_v4(), Uuid::new_v4());
+            let id = route.id.inner();
+            self.routes.store.lock().unwrap().insert(id, route);
+            id
+        }
+
+        fn pending_shipment(&self, tenant: Uuid) -> Uuid {
+            let shipment = Uuid::new_v4();
+            let row = super::quick_dispatch::make_queue_item(tenant, shipment);
+            self.queue.store.lock().unwrap().insert(shipment, row);
+            shipment
+        }
+
+        fn assignment_count(&self) -> usize {
+            self.assignments.store.lock().unwrap().len()
+        }
+    }
+
+    fn assert_no_such_driver(err: AppError) {
+        assert!(matches!(err, AppError::NotFound { resource: "Driver", .. }), "{err:?}");
+    }
+
+    fn route_for(driver_id: Uuid) -> CreateRouteCommand {
+        CreateRouteCommand { driver_id, vehicle_id: Uuid::new_v4(), shipment_ids: vec![] }
+    }
+
+    #[tokio::test]
+    async fn create_route_refuses_another_tenants_driver() {
+        let (w, tenant) = (World::default(), Uuid::new_v4());
+        let theirs = w.driver_of(Uuid::new_v4());
+
+        let err = w.service().create_route(TenantId::from_uuid(tenant), route_for(theirs)).await.unwrap_err();
+
+        assert_no_such_driver(err);
+        assert!(w.routes.store.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn create_route_takes_an_own_driver_and_one_with_no_row() {
+        let (w, tenant) = (World::default(), Uuid::new_v4());
+        for driver in [w.driver_of(tenant), Uuid::new_v4()] {
+            w.service().create_route(TenantId::from_uuid(tenant), route_for(driver)).await.expect("route");
+        }
+        assert_eq!(w.routes.store.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn auto_assign_refuses_another_tenants_driver() {
+        let (w, tenant) = (World::default(), Uuid::new_v4());
+        let cmd = AutoAssignDriverCommand {
+            route_id: w.planned_route(tenant),
+            preferred_driver_id: Some(w.driver_of(Uuid::new_v4())),
+        };
+
+        let err = w.service().auto_assign_driver(TenantId::from_uuid(tenant), cmd).await.unwrap_err();
+
+        assert_no_such_driver(err);
+        assert_eq!(w.assignment_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn auto_assign_takes_an_own_driver_and_one_with_no_row() {
+        let (w, tenant) = (World::default(), Uuid::new_v4());
+        for driver in [w.driver_of(tenant), Uuid::new_v4()] {
+            let cmd = AutoAssignDriverCommand { route_id: w.planned_route(tenant), preferred_driver_id: Some(driver) };
+            w.service().auto_assign_driver(TenantId::from_uuid(tenant), cmd).await.expect("assigned");
+        }
+        assert_eq!(w.assignment_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn quick_dispatch_refuses_another_tenants_driver() {
+        let (w, tenant) = (World::default(), Uuid::new_v4());
+        let shipment = w.pending_shipment(tenant);
+        let cmd = QuickDispatchCommand {
+            shipment_id: shipment,
+            preferred_driver_id: Some(w.driver_of(Uuid::new_v4())),
+        };
+
+        let err = w.service().quick_dispatch(TenantId::from_uuid(tenant), cmd).await.unwrap_err();
+
+        assert_no_such_driver(err);
+        assert_eq!(w.assignment_count(), 0);
+        assert!(w.routes.store.lock().unwrap().is_empty());
+        assert_eq!(w.queue.store.lock().unwrap()[&shipment].status, "pending");
+    }
+
+    #[tokio::test]
+    async fn quick_dispatch_takes_an_own_driver_and_one_with_no_row() {
+        let (w, tenant) = (World::default(), Uuid::new_v4());
+        for driver in [w.driver_of(tenant), Uuid::new_v4()] {
+            let cmd = QuickDispatchCommand { shipment_id: w.pending_shipment(tenant), preferred_driver_id: Some(driver) };
+            w.service().quick_dispatch(TenantId::from_uuid(tenant), cmd).await.expect("dispatched");
+        }
+        assert_eq!(w.assignment_count(), 2);
+    }
+
+    /// Before their first task a driver has only dispatch's own profile.
+    #[tokio::test]
+    async fn a_driver_with_only_a_profile_is_checked_by_it() {
+        let (w, tenant) = (World::default(), Uuid::new_v4());
+        let (theirs, own) = (Uuid::new_v4(), Uuid::new_v4());
+        w.avail.profiles.lock().unwrap().extend([(theirs, Uuid::new_v4()), (own, tenant)]);
+
+        let err = w.service().create_route(TenantId::from_uuid(tenant), route_for(theirs)).await.unwrap_err();
+        assert_no_such_driver(err);
+        assert!(w.routes.store.lock().unwrap().is_empty());
+
+        w.service().create_route(TenantId::from_uuid(tenant), route_for(own)).await.expect("route");
+    }
+
+    #[tokio::test]
+    async fn a_deactivated_driver_is_refused_everywhere() {
+        let (w, tenant) = (World::default(), Uuid::new_v4());
+        let gone = w.driver_of(tenant);
+        w.avail.marketplace.lock().unwrap().get_mut(&gone).expect("driver").is_active = false;
+        let (route_id, shipment_id) = (w.planned_route(tenant), w.pending_shipment(tenant));
+        let t = || TenantId::from_uuid(tenant);
+
+        let refusals = [
+            w.service().create_route(t(), route_for(gone)).await.err(),
+            w.service()
+                .auto_assign_driver(t(), AutoAssignDriverCommand { route_id, preferred_driver_id: Some(gone) })
+                .await.err(),
+            w.service()
+                .quick_dispatch(t(), QuickDispatchCommand { shipment_id, preferred_driver_id: Some(gone) })
+                .await.err(),
+        ];
+
+        for refusal in refusals {
+            assert!(matches!(refusal, Some(AppError::BusinessRule(_))), "{refusal:?}");
+        }
+        assert_eq!(w.assignment_count(), 0);
     }
 }
