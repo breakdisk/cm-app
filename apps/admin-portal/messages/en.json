@@ -136,7 +136,7 @@
     "hubDropSave": "Set hub-drop fee",
     "hubDropInvalid": "Enter an amount with at most two decimals, up to 100,000.",
     "removeAccess": "Remove access",
-    "removeAccessConfirm": "Remove {person}’s access to {store}? They are signed out and cannot sign in any more, including a rider’s driver app, until they are linked to a store again.",
+    "removeAccessConfirm": "Remove {person}’s access to {store}? They are signed out and cannot sign in any more, including a rider’s driver app, until someone links them again.",
     "membersTitle": "Members and riders",
     "noMembers": "Nobody is linked to this store yet.",
     "linkedOn": "Linked {date}",
