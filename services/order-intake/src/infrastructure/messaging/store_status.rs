@@ -61,21 +61,6 @@ pub(super) async fn lock_shipment(conn: &mut PgConnection, tenant_id: Uuid, ship
     Ok(found.is_some())
 }
 
-/// Whether a store still has this parcel, or is bringing it back.
-pub(super) async fn store_holds(conn: &mut PgConnection, tenant_id: Uuid, shipment_id: Uuid) -> anyhow::Result<bool> {
-    Ok(sqlx::query_scalar(
-        r#"SELECT EXISTS (
-               SELECT 1 FROM order_intake.store_jobs
-                WHERE tenant_id = $1 AND shipment_id = $2
-                  AND COALESCE(job_status, '') NOT IN ('delivered', 'returned', 'cancelled')
-                  AND COALESCE(parcel_status, '') NOT IN ('delivered', 'returned'))"#,
-    )
-    .bind(tenant_id)
-    .bind(shipment_id)
-    .fetch_one(conn)
-    .await?)
-}
-
 /// What the timeline records about the event that moved the shipment.
 struct Source<'a> {
     name: &'a str,

@@ -469,3 +469,39 @@ async fn the_reason_is_one_of_the_six_and_other_needs_a_note() {
     assert_eq!(e.stop_with(id, &admin, body).await, ok("hub", "returned"));
     assert!(e.dispatch.asked.lock().expect("asked")[0].2["note"].is_null());
 }
+
+#[tokio::test]
+async fn a_shipment_a_store_holds_cannot_be_rescheduled() {
+    let Some(e) = env().await else { return };
+    let id = e.shipment("delivery_attempted").await;
+    sqlx::query(
+        "INSERT INTO order_intake.store_jobs (tenant_id, shipment_id, job_id, job_status, parcel_status)
+         VALUES ($1, $2, $3, 'at_store', 'received')",
+    )
+    .bind(e.tenant)
+    .bind(id)
+    .bind(Uuid::new_v4())
+    .execute(&e.pool)
+    .await
+    .expect("store job");
+    let admin = token(e.tenant, e.user, "admin", None);
+    let uri = format!("/v1/shipments/{id}/reschedule");
+    let body = json!({ "preferred_date": "2027-01-05", "reason": "ops" });
+
+    let (status, answer) = send(&e.app, "POST", &uri, &admin, body.clone()).await;
+    assert_eq!(status, 422, "{answer}");
+    let message = answer["error"]["message"].as_str().unwrap_or("");
+    assert!(message.contains("store has the parcel"), "{answer}");
+    assert_eq!(e.status(id).await, "delivery_attempted");
+    assert!(e.topics.0.lock().expect("topics").is_empty(), "nothing is published");
+
+    // Once the store has handed it back, it reschedules as before.
+    sqlx::query("UPDATE order_intake.store_jobs SET parcel_status = 'returned' WHERE shipment_id = $1")
+        .bind(id)
+        .execute(&e.pool)
+        .await
+        .expect("returned");
+    let (status, answer) = send(&e.app, "POST", &uri, &admin, body).await;
+    assert_eq!(status, 204, "{answer}");
+    assert_eq!(e.status(id).await, "confirmed");
+}
