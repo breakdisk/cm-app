@@ -84,6 +84,16 @@ val MIGRATION_8_9 = object : Migration(8, 9) {
     }
 }
 
+/** Cash due at pickup, and a refused pickup's reason. */
+val MIGRATION_9_10 = object : Migration(9, 10) {
+    override fun migrate(database: SupportSQLiteDatabase) {
+        database.execSQL("ALTER TABLE tasks ADD COLUMN pickup_due_cents INTEGER")
+        database.execSQL("ALTER TABLE tasks ADD COLUMN pickup_currency TEXT")
+        database.execSQL("ALTER TABLE tasks ADD COLUMN pickup_paid_online INTEGER NOT NULL DEFAULT 0")
+        database.execSQL("ALTER TABLE tasks ADD COLUMN pickup_refusal TEXT")
+    }
+}
+
 @TypeConverters(Converters::class)
 @Database(
     entities = [
@@ -96,7 +106,7 @@ val MIGRATION_8_9 = object : Migration(8, 9) {
         SyncQueueEntity::class,
         NotificationEntity::class,
     ],
-    version = 9,
+    version = 10,
     exportSchema = true
 )
 abstract class DriverDatabase : RoomDatabase() {

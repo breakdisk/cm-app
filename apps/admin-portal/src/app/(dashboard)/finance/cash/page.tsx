@@ -7,7 +7,7 @@ import { usePermissions } from "@/hooks/usePermissions";
 export default function CashPage() {
   const { hasPermission, loading } = usePermissions();
   const t = useTranslations("cash");
-  if (loading) return <p role="status" className="text-sm text-white/40">{t("loading")}</p>;
+  if (loading) return <p role="status" className="text-sm text-white/60">{t("loading")}</p>;
   if (!hasPermission("payments:reconcile")) return <p className="text-sm text-white/60">{t("noAccess")}</p>;
   return <DriverCashScreen />;
 }

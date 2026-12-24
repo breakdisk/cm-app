@@ -475,3 +475,55 @@ async fn a_parcel_quote_books_only_the_pieces_it_priced() {
         assert_eq!(status, 201, "{quote}: {out}");
     }
 }
+
+/// What pod and payments read to collect a box's price at pickup.
+#[tokio::test]
+async fn the_billing_facts_name_the_price_the_kind_and_the_customer() {
+    let Some(pool) = pool().await else { return };
+    std::env::set_var(logisticos_auth::internal::SECRET_ENV, "billing-facts-test");
+    let (app, jwt) = app(&pool).await;
+    let t = token(&jwt, "customer");
+    let mut booking = air_box("PH", "AE");
+    booking["customer_email"] = json!("juan@test.invalid");
+    let (status, created) = call(&app, &t, "POST", "/v1/shipments", Some(&booking)).await;
+    assert_eq!(status, 201, "{created}");
+    let id = Uuid::parse_str(created["id"].as_str().expect("id")).expect("uuid");
+
+    let facts = || async {
+        let req = Request::builder()
+            .uri(format!("/v1/internal/shipments/{id}/billing"))
+            .header(logisticos_auth::internal::HEADER, logisticos_auth::internal::secret())
+            .body(Body::empty())
+            .expect("request");
+        let resp = app.clone().oneshot(req).await.expect("response");
+        assert_eq!(resp.status().as_u16(), 200);
+        let bytes = resp.into_body().collect().await.expect("body").to_bytes();
+        serde_json::from_slice::<Value>(&bytes).expect("json")
+    };
+    let body = facts().await;
+    assert_eq!(body["booking_kind"], "box", "{body}");
+    assert_eq!((&body["fee_cents"], &body["fee_currency"]), (&json!(240_000), &json!("PHP")), "{body}");
+    assert_eq!(body["paid_online"], false);
+    assert_eq!(body["booked_by_customer"], true);
+    // `customer_name` on a shipment is the recipient: it is not the payer's.
+    assert_eq!(body["booker_email"], "juan@test.invalid");
+    assert!(body["booker_name"].is_null() && body["booker_phone"].is_null(), "{body}");
+    assert!(body.get("customer_name").is_none() && body.get("customer_email").is_none(), "{body}");
+
+    // Paid online, and a shipment with no stored price.
+    sqlx::query(
+        "UPDATE order_intake.shipments
+            SET payment_status = 'paid', fee_cents = NULL, fee_currency = NULL, booking_kind = NULL,
+                booked_by_customer = FALSE
+          WHERE id = $1",
+    )
+    .bind(id)
+    .execute(&pool)
+    .await
+    .expect("update");
+    let body = facts().await;
+    assert_eq!(body["paid_online"], true);
+    assert!(body["fee_cents"].is_null() && body["fee_currency"].is_null() && body["booking_kind"].is_null(), "{body}");
+    // Not a customer's booking: nothing is known of who booked it.
+    assert!(body["booker_email"].is_null(), "{body}");
+}

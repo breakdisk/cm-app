@@ -24,7 +24,7 @@ export class CashRequestError extends Error {
   }
 }
 
-async function request<T>(path: string, body?: unknown): Promise<T> {
+async function send(path: string, body?: unknown) {
   const r = await authFetch(
     `${BASE}${path}`,
     body === undefined
@@ -32,10 +32,16 @@ async function request<T>(path: string, body?: unknown): Promise<T> {
       : { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) },
   );
   if (!r.ok) throw new CashRequestError(r.status);
-  return (await r.json()).data as T;
+  return r.json();
 }
 
-export const fetchDriverCash = () => request<DriverCash[]>("/v1/driver-cash");
+const request = async <T>(path: string, body?: unknown): Promise<T> => (await send(path, body)).data as T;
+
+/** `currency` is the tenant's; a server that does not say it keeps pesos. */
+export async function fetchDriverCash(): Promise<{ rows: DriverCash[]; currency: string }> {
+  const body = await send("/v1/driver-cash");
+  return { rows: body.data, currency: body.currency ?? "PHP" };
+}
 
 export const fetchWaitingBatches = () => request<CodBatch[]>("/v1/cod/batches?status=created");
 

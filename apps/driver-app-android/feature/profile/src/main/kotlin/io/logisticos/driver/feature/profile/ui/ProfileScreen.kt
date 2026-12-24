@@ -394,7 +394,7 @@ fun ProfileScreen(
         Spacer(modifier = Modifier.height(8.dp))
 
         Button(
-            onClick = onLogout,
+            onClick = { viewModel.requestLogout(onLogout) },
             enabled = !state.isOfflineMode,
             modifier = Modifier
                 .fillMaxWidth()
@@ -403,6 +403,30 @@ fun ProfileScreen(
             border = BorderStroke(1.dp, ProfileRed.copy(alpha = 0.4f))
         ) {
             Text("Log Out", color = ProfileRed, fontWeight = FontWeight.Bold)
+        }
+
+        if (state.warnUnsentCash) {
+            AlertDialog(
+                onDismissRequest = { viewModel.dismissUnsentCashWarning() },
+                confirmButton = {
+                    TextButton(onClick = { viewModel.dismissUnsentCashWarning() }) {
+                        Text("Stay signed in", fontWeight = FontWeight.SemiBold)
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { viewModel.dismissUnsentCashWarning(); onLogout() }) {
+                        Text("Sign out anyway", color = ProfileRed)
+                    }
+                },
+                containerColor = Color(0xFF0A0E1A),
+                title = { Text("Cash not sent", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 18.sp) },
+                text = {
+                    Text(
+                        "Cash you confirmed has not been sent yet. Connect before you sign out.",
+                        color = Color.White.copy(alpha = 0.8f), fontSize = 14.sp,
+                    )
+                },
+            )
         }
     }
 }

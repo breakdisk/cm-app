@@ -47,6 +47,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -88,6 +89,11 @@ class OutboundSyncWorker @AssistedInject constructor(
         var failed = 0
         pending.forEach { item ->
             try {
+                if (isAnotherDrivers(item)) {
+                    // Kept for its driver; deferred so it cannot fill the page.
+                    syncQueueDao.defer(item.id, System.currentTimeMillis() + OTHER_DRIVER_DEFER_MS)
+                    return@forEach
+                }
                 processItem(item)
                 syncQueueDao.remove(item.id)
             } catch (e: Exception) {
@@ -124,6 +130,30 @@ class OutboundSyncWorker @AssistedInject constructor(
      */
     private fun isExpired(item: SyncQueueEntity): Boolean =
         item.createdAt < System.currentTimeMillis() - EXPIRY_MS
+
+    /** A proof is charged to whoever's token sends it. An expired one without
+     *  cash is left to processItem, which only discards it. */
+    private fun isAnotherDrivers(item: SyncQueueEntity): Boolean {
+        if (item.action !in DRIVER_BOUND) return false
+        val payload = runCatching { Json.parseToJsonElement(item.payloadJson).jsonObject }.getOrNull()
+        val driver = payload?.get("driverId")?.jsonPrimitive?.contentOrNull
+        if (driver.isNullOrBlank() || driver == sessionManager.getDriverId()) return false
+        // By completion the server has the cash, so that one may expire.
+        return !isExpired(item) ||
+            (item.action != SyncAction.TASK_COMPLETE && payload.text("cashCollectedCents") != null)
+    }
+
+    private fun JsonObject.text(key: String): String? =
+        this[key]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+
+    /** Runs [step] unless an earlier attempt got through and only its answer was lost. */
+    private suspend fun unlessSubmitted(step: suspend () -> Unit) {
+        try {
+            step()
+        } catch (e: retrofit2.HttpException) {
+            if (PickupRejection.of(e) != PickupRejection.AlreadySubmitted) throw e
+        }
+    }
 
     private suspend fun processItem(item: SyncQueueEntity) {
         val payload = runCatching { Json.parseToJsonElement(item.payloadJson).jsonObject }.getOrNull()
@@ -201,8 +231,10 @@ class OutboundSyncWorker @AssistedInject constructor(
                     ?: run { syncQueueDao.remove(item.id); return }
                 // Stop replaying evidence the backend will no longer accept, and
                 // surface it locally so the driver knows to contact support rather
-                // than assuming the delivery synced.
-                if (isExpired(item)) {
+                // than assuming the delivery synced. Never for one holding cash: it
+                // is the only record the driver took it.
+                val cashCents = payload.text("cashCollectedCents")?.toLongOrNull()
+                if (isExpired(item) && cashCents == null) {
                     android.util.Log.w(
                         "OutboundSyncWorker",
                         "POD_SUBMIT for $taskId exceeded the ${EXPIRY_MS / 86_400_000}-day retry window — abandoning"
@@ -214,9 +246,14 @@ class OutboundSyncWorker @AssistedInject constructor(
                 val pod = podDao.getForTask(taskId) ?: run {
                     syncQueueDao.remove(item.id); return
                 }
-                val task = taskDao.getById(taskId) ?: run {
+                // Carried in the entry: the task row goes when another driver signs in.
+                // Entries from older app versions have only the row.
+                val task = taskDao.getById(taskId)
+                val shipmentId = payload.text("shipmentId") ?: task?.shipmentId ?: run {
                     syncQueueDao.remove(item.id); return
                 }
+                val deliveryLat = payload.text("deliveryLat")?.toDoubleOrNull() ?: task?.lat ?: 0.0
+                val deliveryLng = payload.text("deliveryLng")?.toDoubleOrNull() ?: task?.lng ?: 0.0
 
                 val photoFile = pod.photoPath?.let { File(it).takeIf { f -> f.exists() } }
                 val sigFile   = pod.signaturePath?.let { File(it).takeIf { f -> f.exists() } }
@@ -240,13 +277,13 @@ class OutboundSyncWorker @AssistedInject constructor(
                 }
                 val initiateResp = podApi.initiate(
                     InitiatePodRequest(
-                        shipmentId        = task.shipmentId,
+                        shipmentId        = shipmentId,
                         taskId            = taskId,
-                        recipientName     = task.recipientName,
-                        captureLat        = pod.captureLat ?: task.lat,
-                        captureLng        = pod.captureLng ?: task.lng,
-                        deliveryLat       = task.lat,
-                        deliveryLng       = task.lng,
+                        recipientName     = payload.text("recipientName") ?: task?.recipientName.orEmpty(),
+                        captureLat        = pod.captureLat ?: deliveryLat,
+                        captureLng        = pod.captureLng ?: deliveryLng,
+                        deliveryLat       = deliveryLat,
+                        deliveryLng       = deliveryLng,
                         requiresPhoto     = photoFile != null,
                         requiresSignature = sigFile != null,
                         // Preserved from the original capture moment. Without this the
@@ -257,74 +294,78 @@ class OutboundSyncWorker @AssistedInject constructor(
                 )
                 val podId = initiateResp.data.podId
 
-                // 2. Upload photo via presigned R2 URL if the file is available.
-                //    Compress to ≤800 KB JPEG before upload to stay within Cloudflare
-                //    R2 body limits and keep downstream OCR/display snappy.
-                //    Runs on IO because ImageCompressor and OkHttp are both blocking.
-                if (photoFile != null) {
-                    val contentType = "image/jpeg"
+                unlessSubmitted {
+                    // 2. Upload photo via presigned R2 URL if the file is available.
+                    //    Compress to ≤800 KB JPEG before upload to stay within Cloudflare
+                    //    R2 body limits and keep downstream OCR/display snappy.
+                    //    Runs on IO because ImageCompressor and OkHttp are both blocking.
+                    if (photoFile != null) {
+                        val contentType = "image/jpeg"
 
-                    val uploadResp = podApi.getUploadUrl(podId, GetUploadUrlRequest(contentType))
-                    val presignedUrl = uploadResp.data.uploadUrl
-                    val s3Key = uploadResp.data.s3Key
-                    val requiredHeaders = uploadResp.data.uploadHeaders
+                        val uploadResp = podApi.getUploadUrl(podId, GetUploadUrlRequest(contentType))
+                        val presignedUrl = uploadResp.data.uploadUrl
+                        val s3Key = uploadResp.data.s3Key
+                        val requiredHeaders = uploadResp.data.uploadHeaders
 
-                    withContext(Dispatchers.IO) {
-                        // Compress in-place before reading bytes for upload.
-                        // If the file is already ≤800 KB this is still a fast no-op
-                        // (BitmapFactory decode + single-pass compress at quality 85).
-                        ImageCompressor.compressToFile(photoFile)
+                        withContext(Dispatchers.IO) {
+                            // Compress in-place before reading bytes for upload.
+                            // If the file is already ≤800 KB this is still a fast no-op
+                            // (BitmapFactory decode + single-pass compress at quality 85).
+                            ImageCompressor.compressToFile(photoFile)
 
-                        val photoBytes = photoFile.readBytes()
-                        android.util.Log.d(
-                            "OutboundSyncWorker",
-                            "Photo compressed: ${photoBytes.size / 1024} KB (limit ${ImageCompressor.MAX_SIZE_BYTES / 1024} KB)"
-                        )
+                            val photoBytes = photoFile.readBytes()
+                            android.util.Log.d(
+                                "OutboundSyncWorker",
+                                "Photo compressed: ${photoBytes.size / 1024} KB (limit ${ImageCompressor.MAX_SIZE_BYTES / 1024} KB)"
+                            )
 
-                        val reqBuilder = Request.Builder()
-                            .url(presignedUrl)
-                            .put(photoBytes.toRequestBody(contentType.toMediaType()))
-                        // Add any headers the backend says must accompany the presigned PUT.
-                        // For R2 presigned URLs the backend returns only headers that are
-                        // genuinely signed (in X-Amz-SignedHeaders). An empty map is valid —
-                        // the presigned URL itself carries the UNSIGNED-PAYLOAD indicator and
-                        // R2 does not require x-amz-content-sha256 as a separate header when
-                        // the URL is already signed correctly with the right 32-char R2 key.
-                        requiredHeaders.forEach { (k, v) -> reqBuilder.addHeader(k, v) }
-                        val putResponse = okHttpClient.newCall(reqBuilder.build()).execute()
-                        if (!putResponse.isSuccessful) {
-                            val body = try { putResponse.body?.string() ?: "empty" } catch (e: Exception) { "unreadable" }
-                            android.util.Log.e("OutboundSyncWorker", "R2 PUT ${putResponse.code}: $body")
-                            error("R2 photo upload failed: ${putResponse.code}: $body")
+                            val reqBuilder = Request.Builder()
+                                .url(presignedUrl)
+                                .put(photoBytes.toRequestBody(contentType.toMediaType()))
+                            // Add any headers the backend says must accompany the presigned PUT.
+                            // For R2 presigned URLs the backend returns only headers that are
+                            // genuinely signed (in X-Amz-SignedHeaders). An empty map is valid —
+                            // the presigned URL itself carries the UNSIGNED-PAYLOAD indicator and
+                            // R2 does not require x-amz-content-sha256 as a separate header when
+                            // the URL is already signed correctly with the right 32-char R2 key.
+                            requiredHeaders.forEach { (k, v) -> reqBuilder.addHeader(k, v) }
+                            val putResponse = okHttpClient.newCall(reqBuilder.build()).execute()
+                            if (!putResponse.isSuccessful) {
+                                val body = try { putResponse.body?.string() ?: "empty" } catch (e: Exception) { "unreadable" }
+                                android.util.Log.e("OutboundSyncWorker", "R2 PUT ${putResponse.code}: $body")
+                                error("R2 photo upload failed: ${putResponse.code}: $body")
+                            }
+                            putResponse.close()
                         }
-                        putResponse.close()
+
+                        podApi.attachPhoto(podId, AttachPhotoRequest(
+                            s3Key       = s3Key,
+                            contentType = contentType,
+                            sizeBytes   = photoFile.length(),
+                        ))
+                        android.util.Log.d("OutboundSyncWorker", "Photo uploaded: $s3Key")
                     }
 
-                    podApi.attachPhoto(podId, AttachPhotoRequest(
-                        s3Key       = s3Key,
-                        contentType = contentType,
-                        sizeBytes   = photoFile.length(),
-                    ))
-                    android.util.Log.d("OutboundSyncWorker", "Photo uploaded: $s3Key")
-                }
+                    // 3. Attach signature if available
+                    if (sigFile != null) {
+                        val base64 = Base64.encodeToString(sigFile.readBytes(), Base64.NO_WRAP)
+                        podApi.attachSignature(podId, AttachSignatureRequest(base64))
+                    }
 
-                // 3. Attach signature if available
-                if (sigFile != null) {
-                    val base64 = Base64.encodeToString(sigFile.readBytes(), Base64.NO_WRAP)
-                    podApi.attachSignature(podId, AttachSignatureRequest(base64))
-                }
-
-                // 4. Submit POD
-                podApi.submit(
-                    podId,
-                    SubmitPodRequest(
-                        otpCode         = pod.otpToken,
-                        deviceTimestamp = pod.deviceTimestamp,
-                        // Read back off the task rather than the POD row — it is
-                        // already there, so the offline replay needs no extra column.
-                        customerPhone   = task.recipientPhone,
+                    // 4. Submit POD
+                    if (task?.isCod == true && cashCents == null) {
+                        android.util.Log.w("OutboundSyncWorker", "COD task $taskId has no confirmed amount stored; none sent")
+                    }
+                    podApi.submit(
+                        podId,
+                        SubmitPodRequest(
+                            codCollectedCents = cashCents,
+                            otpCode         = pod.otpToken,
+                            deviceTimestamp = pod.deviceTimestamp,
+                            customerPhone   = payload.text("customerPhone") ?: task?.recipientPhone.orEmpty(),
+                        )
                     )
-                )
+                }
 
                 // 4c. Flush offline GPS breadcrumbs accumulated since last sync.
                 //     Runs right after POD submit so chain-of-custody telemetry
@@ -373,7 +414,14 @@ class OutboundSyncWorker @AssistedInject constructor(
                 syncQueueDao.enqueue(
                     io.logisticos.driver.core.database.entity.SyncQueueEntity(
                         action = io.logisticos.driver.core.database.entity.SyncAction.TASK_COMPLETE,
-                        payloadJson = Json.encodeToString(mapOf("taskId" to taskId, "podId" to podId)),
+                        payloadJson = Json.encodeToString(
+                            mapOf(
+                                "taskId" to taskId,
+                                "podId" to podId,
+                                "driverId" to payload.text("driverId").orEmpty(),
+                                "cashCollectedCents" to (cashCents?.toString() ?: ""),
+                            )
+                        ),
                         createdAt = System.currentTimeMillis(),
                     )
                 )
@@ -387,7 +435,8 @@ class OutboundSyncWorker @AssistedInject constructor(
             SyncAction.POP_SUBMIT -> {
                 val taskId     = payload["taskId"]?.jsonPrimitive?.contentOrNull
                     ?: run { syncQueueDao.remove(item.id); return }
-                if (isExpired(item)) {
+                // Never for one holding cash: it is the only record the driver took it.
+                if (isExpired(item) && payload["cashCollectedCents"]?.jsonPrimitive?.contentOrNull.isNullOrBlank()) {
                     android.util.Log.w(
                         "OutboundSyncWorker",
                         "POP_SUBMIT for $taskId exceeded the ${EXPIRY_MS / 86_400_000}-day retry window — abandoning"
@@ -421,18 +470,28 @@ class OutboundSyncWorker @AssistedInject constructor(
                 val boxQuantity        = payload["boxQuantity"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }?.toIntOrNull()
                 val dimensionIntegrity = payload["dimensionIntegrity"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
 
-                val popResp = podApi.initiatePop(
-                    InitiatePopRequest(
-                        shipmentId      = shipmentId,
-                        taskId          = taskId,
-                        captureLat      = captureLat,
-                        captureLng      = captureLng,
-                        pickupLat       = pickupLat,
-                        pickupLng       = pickupLng,
-                        deviceTimestamp = deviceTs,
-                        serviceCode     = serviceCode,
+                // As confirmed by the driver then; absent on items from older builds.
+                val cashCents = payload["cashCollectedCents"]?.jsonPrimitive?.contentOrNull?.toLongOrNull()
+
+                val popResp = try {
+                    podApi.initiatePop(
+                        InitiatePopRequest(
+                            shipmentId      = shipmentId,
+                            taskId          = taskId,
+                            captureLat      = captureLat,
+                            captureLng      = captureLng,
+                            pickupLat       = pickupLat,
+                            pickupLng       = pickupLng,
+                            deviceTimestamp = deviceTs,
+                            serviceCode     = serviceCode,
+                        )
                     )
-                )
+                } catch (e: retrofit2.HttpException) {
+                    val refused = PickupRejection.of(e) as? PickupRejection.Refused ?: throw e
+                    taskDao.reopenRefusedPickup(taskId, refused.reason)
+                    syncQueueDao.remove(item.id)
+                    return
+                }
                 val popId = popResp.data.popId
 
                 // Upload pickup photo to R2 if one was captured offline.
@@ -475,22 +534,35 @@ class OutboundSyncWorker @AssistedInject constructor(
                     }
                 }
 
-                podApi.submitPop(
-                    popId,
-                    SubmitPopRequest(
-                        scannedBarcode     = scannedBarcode,
-                        deviceTimestamp    = deviceTs,
-                        photoS3Key         = photoS3Key,
-                        photoSizeBytes     = photoSizeBytes,
-                        verifiedLengthCm   = verifiedLengthCm,
-                        verifiedWidthCm    = verifiedWidthCm,
-                        verifiedHeightCm   = verifiedHeightCm,
-                        verifiedCbm        = verifiedCbm,
-                        volumetricWeightKg = volumetricWeightKg,
-                        boxQuantity        = boxQuantity,
-                        dimensionIntegrity = dimensionIntegrity,
+                try {
+                    podApi.submitPop(
+                        popId,
+                        SubmitPopRequest(
+                            cashCollectedCents = cashCents,
+                            scannedBarcode     = scannedBarcode,
+                            deviceTimestamp    = deviceTs,
+                            photoS3Key         = photoS3Key,
+                            photoSizeBytes     = photoSizeBytes,
+                            verifiedLengthCm   = verifiedLengthCm,
+                            verifiedWidthCm    = verifiedWidthCm,
+                            verifiedHeightCm   = verifiedHeightCm,
+                            verifiedCbm        = verifiedCbm,
+                            volumetricWeightKg = volumetricWeightKg,
+                            boxQuantity        = boxQuantity,
+                            dimensionIntegrity = dimensionIntegrity,
+                        )
                     )
-                )
+                } catch (e: retrofit2.HttpException) {
+                    when (val rejection = PickupRejection.of(e)) {
+                        null -> throw e
+                        PickupRejection.AlreadySubmitted -> Unit // carry on to completion
+                        is PickupRejection.Refused -> {
+                            taskDao.reopenRefusedPickup(taskId, rejection.reason)
+                            syncQueueDao.remove(item.id)
+                            return
+                        }
+                    }
+                }
                 android.util.Log.d(
                     "OutboundSyncWorker",
                     "POP submitted: pop_id=$popId task=$taskId has_photo=${photoS3Key != null}"
@@ -536,8 +608,12 @@ class OutboundSyncWorker @AssistedInject constructor(
                     return
                 }
 
+                val cashCents = payload.text("cashCollectedCents")?.toLongOrNull()
                 try {
-                    driverOpsApi.completeTask(taskId, CompleteTaskRequest(podId = podId, popId = popId))
+                    driverOpsApi.completeTask(
+                        taskId,
+                        CompleteTaskRequest(podId = podId, popId = popId, codCollectedCents = cashCents),
+                    )
                 } catch (e: retrofit2.HttpException) {
                     if (e.code() == 422 || e.code() == 409) {
                         // Task is already in a valid/terminal state server-side.
@@ -621,6 +697,11 @@ class OutboundSyncWorker @AssistedInject constructor(
 
         /** Retry window for queued items before they are abandoned — 7 days. */
         const val EXPIRY_MS = 7L * 24 * 60 * 60 * 1_000
+
+        private const val OTHER_DRIVER_DEFER_MS = 5L * 60 * 1_000
+
+        /** Sent only by the driver who confirmed them. */
+        private val DRIVER_BOUND = setOf(SyncAction.POP_SUBMIT, SyncAction.POD_SUBMIT, SyncAction.TASK_COMPLETE)
 
         private fun networkConstraints() = Constraints.Builder()
             .setRequiredNetworkType(NetworkType.CONNECTED)

@@ -16,6 +16,7 @@ use tower::ServiceExt;
 use uuid::Uuid;
 
 use super::{router, AppState};
+use crate::infrastructure::messaging::test_support::Broker;
 use crate::application::services::invoice_service::InvoiceSequenceSource;
 use crate::application::services::*;
 use crate::infrastructure::db::*;
@@ -37,7 +38,11 @@ struct App {
 }
 
 fn app(pool: PgPool) -> App {
-    let kafka = Arc::new(KafkaProducer::new("localhost:1").expect("producer"));
+    app_on(pool, "localhost:1")
+}
+
+fn app_on(pool: PgPool, brokers: &str) -> App {
+    let kafka = Arc::new(KafkaProducer::new(brokers).expect("producer"));
     let jwt = Arc::new(JwtService::new("test-only-signing-key-0123456789abcdef", 3600, 86_400));
     let intake = Arc::new(crate::infrastructure::http::OrderIntakeClient::new("http://127.0.0.1:1"));
     let invoices = Arc::new(PgInvoiceRepository::new(pool.clone()));
@@ -107,6 +112,17 @@ impl App {
             .body(Body::from(body.to_owned()))
             .expect("request");
         self.router.clone().oneshot(request).await.expect("response").status()
+    }
+
+    async fn json(&self, uri: &str, token: &str) -> serde_json::Value {
+        let request = Request::builder()
+            .uri(uri)
+            .header("authorization", format!("Bearer {token}"))
+            .body(Body::empty())
+            .expect("request");
+        let response = self.router.clone().oneshot(request).await.expect("response");
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.expect("body");
+        serde_json::from_slice(&bytes).expect("json")
     }
 
     async fn invoice(&self, tenant: Uuid) -> Uuid {
@@ -196,4 +212,89 @@ async fn another_tenants_billing_and_a_partner_token_are_refused() {
     for uri in reads(tenant, invoice) {
         assert_eq!(app.call("GET", &uri, &partner, "").await, StatusCode::FORBIDDEN, "{uri}");
     }
+}
+
+/// Every route that takes an invoice or a billing account by id, or lists a
+/// customer's receipts, answers for the caller's tenant only.
+#[tokio::test]
+async fn another_tenants_ids_are_not_found_and_ones_own_still_work() {
+    let Some(db) = pool().await else { return };
+    let broker = Broker::start(&[logisticos_events::topics::INVOICE_GENERATED]);
+    let app = app_on(db, &broker.addr);
+    let (tenant, other) = (Uuid::new_v4(), Uuid::new_v4());
+    let invoice = app.invoice(tenant).await;
+    let customer = Uuid::new_v4();
+    let receipt = app.invoice(tenant).await;
+    sqlx::query("UPDATE payments.invoices SET invoice_type = 'payment_receipt', customer_id = $2 WHERE id = $1")
+        .bind(receipt).bind(customer)
+        .execute(&app.pool).await.expect("receipt");
+
+    let admin = app.token(tenant, &["admin"], None);
+    let stranger = app.token(other, &["admin"], None);
+    let partner = app.token(tenant, &["admin"], Some(Uuid::new_v4()));
+    let customer_role = app.token(tenant, &["customer"], None);
+
+    // (method, path, what the owner gets: no PDF renderer in tests)
+    let by_id = [
+        ("GET", format!("/v1/invoices/{invoice}"), StatusCode::OK),
+        ("GET", format!("/v1/invoices/{invoice}/pdf"), StatusCode::SERVICE_UNAVAILABLE),
+        ("POST", format!("/v1/invoices/{invoice}/resend"), StatusCode::OK),
+    ];
+    for (method, uri, own) in by_id {
+        assert_eq!(app.call(method, &uri, &stranger, "").await, StatusCode::NOT_FOUND, "{uri}");
+        assert_eq!(app.call(method, &uri, &partner, "").await, StatusCode::FORBIDDEN, "{uri}");
+        assert_eq!(app.call(method, &uri, &admin, "").await, own, "{uri}");
+    }
+    // As before: a customer neither downloads nor resends.
+    for (method, uri) in [("GET", "pdf"), ("POST", "resend")] {
+        let uri = format!("/v1/invoices/{receipt}/{uri}");
+        assert_eq!(app.call(method, &uri, &customer_role, "").await, StatusCode::FORBIDDEN, "{uri}");
+    }
+
+    let list = format!("/v1/customers/{customer}/invoices");
+    assert_eq!(app.json(&list, &admin).await["data"].as_array().map(Vec::len), Some(1));
+    assert_eq!(app.json(&list, &stranger).await["data"].as_array().map(Vec::len), Some(0));
+    assert_eq!(app.call("GET", &list, &partner, "").await, StatusCode::FORBIDDEN);
+
+    let merchant = Uuid::new_v4();
+    let account = format!("/v1/admin/merchants/{merchant}/billing-account");
+    let body = r#"{"billing_email":"a@test.invalid"}"#;
+    assert_eq!(app.call("POST", &account, &admin, body).await, StatusCode::CREATED);
+    for method in ["GET", "PATCH", "POST"] {
+        assert_eq!(app.call(method, &account, &stranger, body).await, StatusCode::NOT_FOUND, "{method}");
+        assert_eq!(app.call(method, &account, &admin, body).await, StatusCode::OK, "{method}");
+    }
+}
+
+#[tokio::test]
+async fn a_partner_token_reaches_no_billing_account_or_tenant_invoice_list() {
+    let Some(db) = pool().await else { return };
+    let app = app(db);
+    let tenant = Uuid::new_v4();
+    let partner = app.token(tenant, &["admin"], Some(Uuid::new_v4()));
+    let account = format!("/v1/admin/merchants/{}/billing-account", Uuid::new_v4());
+    let body = r#"{"billing_email":"a@test.invalid"}"#;
+    for (method, uri) in [
+        ("GET", account.as_str()), ("POST", &account), ("PATCH", &account),
+        ("GET", "/v1/invoices/tenant"),
+    ] {
+        assert_eq!(app.call(method, uri, &partner, body).await, StatusCode::FORBIDDEN, "{method} {uri}");
+    }
+    let admin = app.token(tenant, &["admin"], None);
+    assert_eq!(app.call("GET", "/v1/invoices/tenant", &admin, "").await, StatusCode::OK);
+}
+
+/// The read before the write can be overtaken: the write itself keeps to its tenant.
+#[tokio::test]
+async fn an_upsert_never_rewrites_another_tenants_billing_account() {
+    use crate::domain::{entities::MerchantBillingAccount, repositories::MerchantBillingAccountRepository};
+    let Some(db) = pool().await else { return };
+    let repo = PgMerchantBillingAccountRepository::new(db);
+    let (tenant, merchant) = (Uuid::new_v4(), Uuid::new_v4());
+    let own = MerchantBillingAccount::new(tenant, merchant, "a@test.invalid".into());
+    assert!(repo.upsert(&own).await.expect("own"));
+    let other = MerchantBillingAccount::new(Uuid::new_v4(), merchant, "b@test.invalid".into());
+    assert!(!repo.upsert(&other).await.expect("other"));
+    let stored = repo.find_by_merchant(merchant).await.expect("read").expect("row");
+    assert_eq!((stored.tenant_id, stored.billing_email.as_str()), (tenant, "a@test.invalid"));
 }

@@ -90,7 +90,7 @@
   {% endif %}
   <table class="totals">
     <tr><td>Subtotal</td><td>&#8369;{{ subtotal_php }}</td></tr>
-    <tr><td>VAT (12%)</td><td>&#8369;{{ vat_php }}</td></tr>
+    {% if not tax_included %}<tr><td>VAT (12%)</td><td>&#8369;{{ vat_php }}</td></tr>{% endif %}
     <tr class="total-row"><td>Total Due</td><td>&#8369;{{ total_php }}</td></tr>
   </table>
 </div>

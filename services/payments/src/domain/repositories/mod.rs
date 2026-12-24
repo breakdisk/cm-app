@@ -13,7 +13,7 @@ pub trait InvoiceRepository: Send + Sync {
     async fn find_by_id(&self, id: &InvoiceId) -> anyhow::Result<Option<Invoice>>;
     async fn list_by_merchant(&self, merchant_id: &MerchantId) -> anyhow::Result<Vec<Invoice>>;
     /// Lists PaymentReceipt invoices for a B2C customer (customer app inbox).
-    async fn list_by_customer(&self, customer_id: &CustomerId) -> anyhow::Result<Vec<Invoice>>;
+    async fn list_by_customer(&self, tenant_id: &TenantId, customer_id: &CustomerId) -> anyhow::Result<Vec<Invoice>>;
     /// Lists all invoices for a tenant — admin/ops oversight across every merchant.
     /// Excludes PaymentReceipt (customer-facing) invoices so the admin console
     /// only shows B2B billing state.
@@ -183,6 +183,14 @@ pub struct ShipmentBillingDto {
     pub fuel_surcharge_cents: i64,
     pub insurance_cents:      i64,
     pub total_cents:          i64,
+    /// The price fixed at booking; `total_cents` is it, everything included.
+    pub fee_cents:            Option<i64>,
+    /// The booking's own flag; `None` from an order-intake that does not say.
+    pub booked_by_customer:   Option<bool>,
+    /// Who booked, and so pays -- not the recipient. `None` where not stored.
+    pub booker_name:          Option<String>,
+    pub booker_phone:         Option<String>,
+    pub booker_email:         Option<String>,
 }
 
 /// Driven port — fetches per-shipment billing breakdown from order-intake.
@@ -250,7 +258,7 @@ pub struct BillingRunRecord {
 #[async_trait]
 pub trait MerchantBillingAccountRepository: Send + Sync {
     async fn find_by_merchant(&self, merchant_id: Uuid) -> anyhow::Result<Option<crate::domain::entities::MerchantBillingAccount>>;
-    async fn upsert(&self, account: &crate::domain::entities::MerchantBillingAccount) -> anyhow::Result<()>;
+    async fn upsert(&self, account: &crate::domain::entities::MerchantBillingAccount) -> anyhow::Result<bool>;
 }
 
 /// Repository for the driver cash-flow ledger.

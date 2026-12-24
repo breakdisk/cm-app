@@ -50,6 +50,7 @@ class DeliveryRepositoryFailTaskTest {
         podDao = mockk(relaxed = true),
         shiftDao = mockk(relaxed = true),
         syncQueueDao = syncQueueDao,
+        sessionManager = mockk(relaxed = true),
         driverOpsApi = api,
         podApi = mockk(relaxed = true),
         r2HttpClient = mockk(relaxed = true),

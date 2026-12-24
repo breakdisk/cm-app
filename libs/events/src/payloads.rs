@@ -741,6 +741,12 @@ pub struct PickupCaptured {
     /// declared value, is what the driver owes.
     #[serde(default)]
     pub cash_collected_cents: Option<i64>,
+    /// The booked price the driver was to collect at pickup. Cash equal to it
+    /// pays for the box.
+    #[serde(default)]
+    pub due_cents:          Option<i64>,
+    #[serde(default)]
+    pub due_currency:       Option<String>,
     #[serde(default)]
     pub actual_weight_g:    Option<i64>,
     #[serde(default)]
@@ -1350,6 +1356,7 @@ mod pickup_captured_tests {
         });
         let parsed: PickupCaptured = serde_json::from_value(old).expect("old event");
         assert_eq!(parsed.cash_collected_cents, None);
+        assert_eq!((parsed.due_cents, parsed.due_currency), (None, None));
     }
 }
 

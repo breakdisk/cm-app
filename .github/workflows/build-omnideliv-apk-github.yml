@@ -30,6 +30,12 @@
 name: Build OmniDeliv APK (GitHub)
 
 on:
+  # Every app a merge can change, ready to download from the run's page.
+  push:
+    branches: [master]
+    paths:
+      - "apps/omnideliv-app/**"
+      - ".github/workflows/build-omnideliv-apk-github.yml"
   workflow_dispatch:
     inputs:
       profile:
@@ -56,13 +62,18 @@ on:
           - debug
 
 concurrency:
-  group: omnideliv-apk-${{ github.ref }}
+  group: omnideliv-apk-${{ github.ref }}-${{ inputs.profile || 'push' }}
   cancel-in-progress: false
 
 jobs:
   apk:
-    name: Gradle APK
+    name: Gradle APK (${{ matrix.profile }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # A manual run builds the profile that was picked.
+        profile: ${{ fromJSON(inputs.profile && format('["{0}"]', inputs.profile) || '["preview","preview-ph"]') }}
     defaults:
       run:
         working-directory: apps/omnideliv-app
@@ -92,7 +103,7 @@ jobs:
       # its workflow drift until the APK points somewhere that does not exist.
       - name: Load EXPO_PUBLIC_* from eas.json
         env:
-          PROFILE: ${{ inputs.profile }}
+          PROFILE: ${{ matrix.profile }}
         run: |
           python3 - <<'PY' >> "$GITHUB_ENV"
           import json, os, sys
@@ -145,7 +156,7 @@ jobs:
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: omnideliv-${{ inputs.profile }}-${{ inputs.variant }}-${{ github.run_number }}
+          name: omnideliv-${{ matrix.profile }}-${{ inputs.variant || 'release' }}-${{ github.run_number }}
           path: ${{ steps.apk.outputs.path }}
           if-no-files-found: error
-          retention-days: 30
+          retention-days: 90

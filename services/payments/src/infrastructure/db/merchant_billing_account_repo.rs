@@ -66,8 +66,8 @@ impl MerchantBillingAccountRepository for PgMerchantBillingAccountRepository {
         Ok(row.map(MerchantBillingAccount::from))
     }
 
-    async fn upsert(&self, a: &MerchantBillingAccount) -> anyhow::Result<()> {
-        sqlx::query(
+    async fn upsert(&self, a: &MerchantBillingAccount) -> anyhow::Result<bool> {
+        let done = sqlx::query(
             r#"INSERT INTO payments.merchant_billing_accounts
                 (id, tenant_id, merchant_id, base_rate_override_centavos,
                  payment_terms_days, credit_limit_centavos, tin, vat_registered,
@@ -85,7 +85,8 @@ impl MerchantBillingAccountRepository for PgMerchantBillingAccountRepository {
                  bank_name                   = EXCLUDED.bank_name,
                  bank_account_number         = EXCLUDED.bank_account_number,
                  bank_account_name           = EXCLUDED.bank_account_name,
-                 updated_at                  = EXCLUDED.updated_at"#
+                 updated_at                  = EXCLUDED.updated_at
+               WHERE merchant_billing_accounts.tenant_id = EXCLUDED.tenant_id"#
         )
         .bind(a.id).bind(a.tenant_id).bind(a.merchant_id)
         .bind(a.base_rate_override_centavos).bind(a.payment_terms_days)
@@ -94,6 +95,6 @@ impl MerchantBillingAccountRepository for PgMerchantBillingAccountRepository {
         .bind(a.bank_name.as_deref()).bind(a.bank_account_number.as_deref())
         .bind(a.bank_account_name.as_deref()).bind(a.created_at).bind(a.updated_at)
         .execute(&self.pool).await?;
-        Ok(())
+        Ok(done.rows_affected() > 0)
     }
 }
