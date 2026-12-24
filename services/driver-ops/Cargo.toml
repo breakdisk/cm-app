@@ -73,3 +73,7 @@ path = "tests/failure_position_db.rs"
 [[test]]
 name = "partner_link_db"
 path = "tests/partner_link_db.rs"
+
+[[test]]
+name = "location_trail_db"
+path = "tests/location_trail_db.rs"

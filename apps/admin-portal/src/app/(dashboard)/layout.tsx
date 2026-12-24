@@ -248,11 +248,12 @@ export default function DashboardLayout({ children }: DashboardLayoutProps) {
         authFetch(`${API_BASE}/v1/agents/sessions/escalated`)
           .then((r) => (r.ok ? r.json() : null))
           .catch(() => null) as Promise<{ count?: number } | null>,
-        authFetch(`${API_BASE}/v1/compliance/admin/queue?limit=1`)
+        // The queue sends no total; 100 rows is enough for the badge's "99+".
+        authFetch(`${API_BASE}/api/v1/compliance/admin/queue?limit=100`)
           .then((r) => (r.ok ? r.json() : null))
-          .catch(() => null) as Promise<{ total?: number } | null>,
+          .catch(() => null) as Promise<{ data?: unknown[] } | null>,
       ]);
-      setAlertCount((ai?.count ?? 0) + (compliance?.total ?? 0));
+      setAlertCount((ai?.count ?? 0) + (compliance?.data?.length ?? 0));
     } catch {
       // Keep previous count on transient errors.
     }

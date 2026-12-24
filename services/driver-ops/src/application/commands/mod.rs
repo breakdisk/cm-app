@@ -57,6 +57,22 @@ pub struct UpdateLocationCommand {
     pub recorded_at: chrono::DateTime<chrono::Utc>,
 }
 
+/// GPS breadcrumbs the app kept while offline.
+#[derive(Debug, Deserialize)]
+pub struct BulkLocationCommand {
+    pub locations: Vec<TrailPoint>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct TrailPoint {
+    pub lat: f64,
+    pub lng: f64,
+    pub accuracy_m: Option<f32>,
+    pub speed_kmh: Option<f32>,
+    pub heading: Option<f32>,
+    pub recorded_at: chrono::DateTime<chrono::Utc>,
+}
+
 #[derive(Debug, Deserialize)]
 pub struct StartTaskCommand {
     pub task_id: Uuid,
