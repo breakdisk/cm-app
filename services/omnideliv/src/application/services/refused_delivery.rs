@@ -11,6 +11,9 @@
 //! * cash on delivery: cancel the order;
 //! * either way: withdraw the open courier offers, tell the customer.
 //!
+//! A courier who has already claimed a cash order is released with it; a
+//! claimed card order is left to ops, its money already taken.
+//!
 //! A mixed basket (some restaurants accepted) is not touched. It keeps today's
 //! full capture on claim until partial capture for delivery is decided.
 //!
@@ -63,11 +66,13 @@ pub fn decide_refused_delivery(order: &Order) -> RefusedDelivery {
     if order.fulfilment != Fulfilment::Delivery {
         return RefusedDelivery::Nothing;
     }
-    // `collecting` and beyond have a courier on the job, and possibly money
-    // captured: unwinding that is a refund and a courier to recall, which is
-    // ops' call, not a sweep's.
-    if !matches!(order.status, OrderStatus::Placed | OrderStatus::AwaitingCourier) {
-        return RefusedDelivery::Nothing;
+    // A claimed card order has had its money captured: unwinding that is a
+    // refund, which is ops' call, not a sweep's. A claimed cash order has taken
+    // nothing, so it ends here and the courier is released.
+    match order.status {
+        OrderStatus::Placed | OrderStatus::AwaitingCourier => {}
+        OrderStatus::Collecting if order.payment_method == PaymentMethod::Cod => {}
+        _ => return RefusedDelivery::Nothing,
     }
     if !order.every_leg_declined() {
         return RefusedDelivery::Nothing;
@@ -89,8 +94,8 @@ pub struct Deps<'a> {
     pub payments:  &'a dyn OrderPayments,
     pub events:    &'a dyn OrderEvents,
     pub telemetry: &'a dyn TelemetryRepository,
-    /// `None` where there is nothing to withdraw: the claim path runs after a
-    /// courier already won the job, and claiming expired the other offers.
+    /// Withdraws the offers and releases a courier who claimed. `None` only
+    /// where a caller has no dispatch handle.
     pub dispatch:  Option<&'a dyn CourierDispatch>,
 }
 
@@ -124,8 +129,8 @@ pub async fn resolve(deps: &Deps<'_>, order: &Order) -> anyhow::Result<bool> {
     tracing::warn!(order_id = %order.id, voided, "every restaurant refused — order cancelled");
 
     if let Some(dispatch) = deps.dispatch {
-        // A courier who claims before this lands is handled by the `Assigned`
-        // arm, which finds the order cancelled and captures nothing.
+        // Releases a courier who already claimed, too. One who claims before
+        // this lands is handled by the `Assigned` arm.
         offer_withdrawal::withdraw_or_queue(deps.orders, dispatch, order.tenant_id, order.id).await;
     }
 
@@ -250,7 +255,9 @@ mod tests {
             // Mirrors the guarded UPDATE.
             let mut guard = self.order.lock().unwrap();
             let o = guard.as_mut().expect("order");
-            if !matches!(o.status, OrderStatus::Placed | OrderStatus::AwaitingCourier) {
+            let claimed_cash = o.status == OrderStatus::Collecting
+                && o.payment_method == PaymentMethod::Cod;
+            if !matches!(o.status, OrderStatus::Placed | OrderStatus::AwaitingCourier) && !claimed_cash {
                 return Ok(false);
             }
             if voided && o.payment_status != PaymentStatus::Authorized {
@@ -418,11 +425,37 @@ mod tests {
     }
 
     #[test]
-    fn an_order_a_courier_already_has_is_ops_business() {
+    fn a_claimed_cash_order_every_store_refused_is_cancelled() {
         let mut o = delivery(1, PaymentMethod::Cod);
         refuse_all(&mut o);
         o.status = OrderStatus::Collecting;
+        assert_eq!(decide_refused_delivery(&o), RefusedDelivery::Cancel);
+    }
+
+    /// Money was taken at the claim: unwinding it stays with ops.
+    #[test]
+    fn a_claimed_card_order_is_ops_business() {
+        let mut o = delivery(1, PaymentMethod::Online);
+        o.payment_captured().unwrap();
+        refuse_all(&mut o);
+        o.status = OrderStatus::Collecting;
         assert_eq!(decide_refused_delivery(&o), RefusedDelivery::Nothing);
+    }
+
+    #[tokio::test]
+    async fn a_claimed_cash_order_is_cancelled_withdrawn_and_announced_once() {
+        let mut o = delivery(2, PaymentMethod::Cod);
+        refuse_all(&mut o);
+        o.status = OrderStatus::Collecting;
+        let rig = Rig::with(o.clone());
+
+        assert!(resolve_by_id(&rig.deps(), o.tenant_id, o.id).await.unwrap());
+        assert!(!resolve_by_id(&rig.deps(), o.tenant_id, o.id).await.unwrap());
+
+        assert_eq!(rig.order().status, OrderStatus::Cancelled);
+        assert_eq!(rig.dispatch.0.lock().unwrap().as_slice(), &[o.id]);
+        assert_eq!(rig.events.0.lock().unwrap().as_slice(), &[REASON.to_string()]);
+        assert_eq!(*rig.payments.voids.lock().unwrap(), 0);
     }
 
     #[test]

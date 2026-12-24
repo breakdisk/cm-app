@@ -288,8 +288,17 @@ impl PaymentStatus {
 /// no `Order` to ask — and two subtractions written in two places is exactly
 /// how a partly prepaid order ends up rendered as fully paid on one screen and
 /// fully owed on another.
-pub fn cod_amount_cents(grand_total_cents: i64, prepaid_amount_cents: i64) -> i64 {
-    grand_total_cents - prepaid_amount_cents
+pub fn cod_amount_cents(
+    grand_total_cents: i64,
+    prepaid_amount_cents: i64,
+    refused_goods_cents: i64,
+    every_leg_declined: bool,
+) -> i64 {
+    // Fees and tip stand when one store refuses; when all do, nothing is coming.
+    if every_leg_declined {
+        return 0;
+    }
+    (grand_total_cents - refused_goods_cents - prepaid_amount_cents).max(0)
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -856,7 +865,12 @@ impl Order {
     }
 
     pub fn cod_amount_cents(&self) -> i64 {
-        cod_amount_cents(self.grand_total_cents, self.prepaid_amount_cents)
+        let refused = self.legs.iter()
+            .filter(|l| l.status.declined())
+            .map(|l| l.goods_subtotal_cents)
+            .sum();
+        cod_amount_cents(self.grand_total_cents, self.prepaid_amount_cents,
+                         refused, self.every_leg_declined())
     }
 
     fn advance_payment(
@@ -1958,5 +1972,42 @@ mod failure_and_refund {
         assert_eq!(OrderStatus::Failed.as_str(), "failed");
         assert_eq!(PaymentStatus::RefundPending.as_str(), "refund_pending");
         assert_eq!(PaymentStatus::Refunded.as_str(), "refunded");
+    }
+}
+
+#[cfg(test)]
+mod cash_after_a_refusal {
+    use super::*;
+
+    /// 300 + 200 of goods, 49 fee, 20 tip.
+    fn order() -> Order {
+        let legs = [30_000, 20_000]
+            .map(|c| VendorLeg::settle(Uuid::new_v4(), Uuid::new_v4(), c, 1_500));
+        Order::place(Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4(),
+                     legs.to_vec(), 4_900, 2_000, 4_000, 14.6, 121.0)
+    }
+
+    #[test]
+    fn a_refused_stores_goods_are_not_owed_and_fees_and_tip_are() {
+        let mut o = order();
+        o.legs[1].status = LegStatus::Rejected;
+        assert_eq!(o.cod_amount_cents(), 36_900);
+        o.legs[1].status = LegStatus::Failed;
+        assert_eq!(o.cod_amount_cents(), 36_900);
+    }
+
+    #[test]
+    fn nothing_is_owed_when_every_store_refused() {
+        let mut o = order();
+        o.legs.iter_mut().for_each(|l| l.status = LegStatus::Rejected);
+        assert_eq!(o.cod_amount_cents(), 0);
+    }
+
+    #[test]
+    fn a_fully_prepaid_order_never_goes_negative() {
+        let total = order().grand_total_cents;
+        let mut o = order().with_payment(PaymentMethod::Online, total);
+        o.legs[1].status = LegStatus::Rejected;
+        assert_eq!(o.cod_amount_cents(), 0);
     }
 }

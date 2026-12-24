@@ -4,6 +4,7 @@ import { schema } from './schema';
 type DatabaseType = Awaited<ReturnType<typeof SQLite.openDatabaseAsync>>;
 
 let db: DatabaseType | null = null;
+let opening: Promise<DatabaseType> | null = null;
 
 /**
  * Initialize the SQLite database and create all required tables
@@ -11,18 +12,38 @@ let db: DatabaseType | null = null;
 export async function initializeDatabase(): Promise<DatabaseType> {
   if (db) return db;
 
+  // One open for all callers, and nobody gets the handle before the upgrade.
+  opening ??= open().finally(() => {
+    opening = null;
+  });
+  return opening;
+}
+
+async function open(): Promise<DatabaseType> {
   try {
-    db = await SQLite.openDatabaseAsync('logisticos_offline.db');
+    const handle = await SQLite.openDatabaseAsync('logisticos_offline.db');
 
     // Create tables from schema
     for (const tableSql of schema) {
-      await db.execAsync(tableSql);
+      await handle.execAsync(tableSql);
     }
+    await upgrade(handle);
 
-    return db;
+    db = handle;
+    return handle;
   } catch (error) {
     console.error('Failed to initialize database:', error);
     throw error;
+  }
+}
+
+/** CREATE TABLE IF NOT EXISTS leaves an older install's table as it was. */
+async function upgrade(handle: DatabaseType): Promise<void> {
+  const columns = await handle.getAllAsync<{ name: string }>('PRAGMA table_info(shipments)');
+  for (const column of ['requestJson', 'passportJson']) {
+    if (!columns.some(c => c.name === column)) {
+      await handle.execAsync(`ALTER TABLE shipments ADD COLUMN ${column} TEXT`);
+    }
   }
 }
 

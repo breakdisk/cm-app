@@ -7,7 +7,7 @@ use serde::Deserialize;
 use crate::api::http::AppState;
 use crate::api::http::upload::{parse_date, resolve_document_type_id, store_upload, UploadDocumentRequest};
 use crate::application::services::DocumentActor;
-use crate::domain::entities::ComplianceProfile;
+use crate::domain::entities::{ComplianceProfile, DocumentType, DriverDocument};
 use crate::infrastructure::storage::PRESIGN_TTL_SECS;
 
 // ── Shared helpers used by multiple handlers ───────────────────────────────
@@ -99,6 +99,67 @@ async fn resolve_profile(
     }
 }
 
+/// A document as `/me/profile` lists it: the row, plus the code of its type so
+/// a client can tell a passport from a licence.
+#[derive(serde::Serialize)]
+struct ListedDocument {
+    #[serde(flatten)]
+    document:           DriverDocument,
+    document_type_code: Option<String>,
+}
+
+fn with_type_codes(documents: Vec<DriverDocument>, types: &[DocumentType]) -> Vec<ListedDocument> {
+    documents
+        .into_iter()
+        .map(|document| ListedDocument {
+            document_type_code: types
+                .iter()
+                .find(|t| t.id == document.document_type_id)
+                .map(|t| t.code.clone()),
+            document,
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod listed_document_tests {
+    use super::with_type_codes;
+    use crate::domain::entities::{DocumentStatus, DocumentType, DriverDocument};
+    use uuid::Uuid;
+
+    fn document(type_id: Uuid) -> DriverDocument {
+        DriverDocument {
+            id: Uuid::new_v4(), compliance_profile_id: Uuid::new_v4(), document_type_id: type_id,
+            document_number: "P1234567A".into(), issue_date: None, expiry_date: None,
+            file_url: "s3://b/k".into(), status: DocumentStatus::Submitted, rejection_reason: None,
+            reviewed_by: None, reviewed_at: None, submitted_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+        }
+    }
+
+    #[test]
+    fn each_document_names_its_type_and_keeps_its_fields() {
+        let passport = DocumentType {
+            id: Uuid::new_v4(), code: "passport".into(), jurisdiction: "PH".into(),
+            applicable_to: vec!["customer".into()], name: "Passport".into(), description: None,
+            is_required: true, has_expiry: false, warn_days_before: 0, grace_period_days: 0,
+            vehicle_classes: None,
+        };
+        let known = document(passport.id);
+        let unknown = document(Uuid::new_v4());
+        let before = serde_json::to_value(&known).expect("serialize");
+
+        let listed = serde_json::to_value(with_type_codes(vec![known, unknown], &[passport]))
+            .expect("serialize");
+
+        assert_eq!(listed[0]["document_type_code"], "passport");
+        assert_eq!(listed[1]["document_type_code"], serde_json::Value::Null);
+        for (key, value) in before.as_object().expect("object") {
+            assert_eq!(&listed[0][key], value, "{key}");
+        }
+    }
+}
+
 // ── Handlers ───────────────────────────────────────────────────────────────
 
 pub async fn get_my_profile(
@@ -160,6 +221,7 @@ pub async fn get_my_profile(
     let docs = state.compliance.documents
         .list_by_profile(profile.id)
         .await?;
+    let docs = with_type_codes(docs, &state.compliance.doc_types.list_all().await?);
 
     Ok(Json(serde_json::json!({
         "data": { "profile": profile, "required_types": required, "documents": docs }

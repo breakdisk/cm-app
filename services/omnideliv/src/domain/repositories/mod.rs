@@ -295,6 +295,8 @@ pub struct OrderSummary {
     /// tracking screen does: without it a prepaid order in flight is
     /// indistinguishable from one whose full total is still owed in cash.
     pub prepaid_amount_cents: i64,
+    /// `Order::cod_amount_cents` for this row.
+    pub cod_amount_cents:  i64,
     pub stops_total:       i64,
     /// Comma-joined vendor names, for "Kuya's Silog House, Puregold Ermita".
     /// Empty when an order somehow has no legs — rendered as nothing rather
@@ -407,6 +409,20 @@ pub trait OrderRepository: Send + Sync {
         _tenant_id: Uuid,
         _order_id:  Uuid,
         _task_id:   Option<Uuid>,
+    ) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+
+    /// Takes the next re-offer of a paid card order that reached no courier.
+    /// The stored row is rechecked in the same write: still paid, unclaimed,
+    /// open, between `grace_mins` and `window_mins` after the hold, and not
+    /// taken by another sweep just now.
+    async fn claim_reoffer(
+        &self,
+        _tenant_id:   Uuid,
+        _order_id:    Uuid,
+        _grace_mins:  i64,
+        _window_mins: i64,
     ) -> anyhow::Result<bool> {
         Ok(false)
     }
@@ -549,6 +565,7 @@ pub struct HeldOrder {
     pub payment_method:    String,
     pub payment_status:    String,
     pub grand_total_cents: i64,
+    pub cod_amount_cents:  i64,
     pub delivery_lat:      Option<f64>,
     pub delivery_lng:      Option<f64>,
     pub stops_total:       i64,
@@ -569,6 +586,7 @@ pub struct EscalatedOrder {
     pub payment_method:    String,
     pub payment_status:    String,
     pub grand_total_cents: i64,
+    pub cod_amount_cents:  i64,
     pub delivery_lat:      Option<f64>,
     pub delivery_lng:      Option<f64>,
     pub stops_total:       i64,
@@ -940,6 +958,15 @@ pub trait VendorLedgerRepository: Send + Sync {
     /// copied from `ledger.balance_cents`, so two concurrent credits both land.
     /// The status of an existing ledger is not written from here.
     async fn save(&self, ledger: &VendorLedger) -> anyhow::Result<()>;
+
+    /// A courier's collection: marks the leg `picked_up` and writes `ledger`'s
+    /// entries in one transaction. `false`, with nothing written, when the leg
+    /// is no longer awaiting the courier (refused, or already collected).
+    /// Defaulted for test doubles, which keep no leg rows.
+    async fn save_collection(&self, ledger: &VendorLedger, _leg_id: Uuid) -> anyhow::Result<bool> {
+        self.save(ledger).await?;
+        Ok(true)
+    }
 
     /// Whether this leg has already been credited, in any period.
     ///

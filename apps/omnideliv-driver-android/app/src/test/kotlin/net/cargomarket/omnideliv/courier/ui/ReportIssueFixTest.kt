@@ -14,6 +14,7 @@ import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import net.cargomarket.omnideliv.courier.data.CourierApi
+import net.cargomarket.omnideliv.courier.data.DismissedJobs
 import net.cargomarket.omnideliv.courier.data.OutboundRepository
 import net.cargomarket.omnideliv.courier.data.ProofEncoder
 import net.cargomarket.omnideliv.courier.data.location.CourierLocationSource
@@ -48,7 +49,7 @@ class ReportIssueFixTest {
     @AfterEach fun tearDown() = Dispatchers.resetMain()
 
     private fun vm(source: CourierLocationSource) =
-        ManifestViewModel(mockk<CourierApi>(), outbound, mockk<ProofEncoder>(), source)
+        ManifestViewModel(mockk<CourierApi>(), outbound, mockk<ProofEncoder>(), source, DismissedJobs())
 
     private val draft = ExceptionDraft.of(ExceptionReason.CUSTOMER_UNREACHABLE, "no answer", "")
 

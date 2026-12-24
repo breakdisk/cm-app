@@ -48,6 +48,10 @@ use crate::{
         value_objects::{
             ServiceType, ShipmentWeight, ShipmentDimensions,
             AwbGenerator, generate_child_awbs,
+            customer_price::{
+                booking_kind, gross_rows, is_box, price_changed, BookingKind, DiscountRequest, Discounter,
+                KindSigns, NoDiscount, Price, PriceInput, PriceRow, PIECES_NOT_ALLOWED,
+            },
         },
     },
 };
@@ -99,7 +103,53 @@ pub struct SettledAddendum {
     pub trucks_after: i32,
 }
 
+/// What a booking fixes beside the shipment row. No later save touches it.
+pub struct BookingExtras {
+    pub fragile: bool,
+    /// `None` for a merchant booking.
+    pub kind: Option<BookingKind>,
+    /// A customer's price; `None` for merchant bookings and moves.
+    pub price: Option<Price>,
+}
+
 pub trait ShipmentRepository: Send + Sync {
+    /// `save` of a new booking together with its extras and pieces: all of it
+    /// is stored, or nothing.
+    fn save_booking<'a>(
+        &'a self,
+        shipment: &'a Shipment,
+        _extras: &'a BookingExtras,
+        _pieces: &'a [Piece],
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<()>> + Send + 'a>> {
+        self.save(shipment)
+    }
+
+    /// The price fixed at booking: cents and currency.
+    #[allow(clippy::type_complexity)]
+    fn booking_fee<'a>(
+        &'a self,
+        _shipment_id: uuid::Uuid,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<Option<(i64, String)>>> + Send + 'a>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    /// `booking_fee` of many shipments; only those with one are in the answer.
+    #[allow(clippy::type_complexity)]
+    fn booking_fees<'a>(
+        &'a self,
+        shipment_ids: &'a [uuid::Uuid],
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<std::collections::HashMap<uuid::Uuid, (i64, String)>>> + Send + 'a>> {
+        Box::pin(async move {
+            let mut fees = std::collections::HashMap::new();
+            for &id in shipment_ids {
+                if let Some(fee) = self.booking_fee(id).await? {
+                    fees.insert(id, fee);
+                }
+            }
+            Ok(fees)
+        })
+    }
+
     fn find_by_id<'a>(
         &'a self,
         id: &'a ShipmentId,
@@ -149,11 +199,6 @@ pub trait ShipmentRepository: Send + Sync {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<bool>> + Send + 'a>> {
         Box::pin(async { Ok(false) })
     }
-
-    fn save_pieces<'a>(
-        &'a self,
-        pieces: &'a [Piece],
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<()>> + Send + 'a>>;
 
     // Hand-written boxed future for an object-safe async trait method — the
     // shape is the point; a type alias would only hide it.
@@ -410,6 +455,8 @@ pub struct ShipmentService {
     pub router: Arc<dyn crate::infrastructure::external::RoadRouter>,
     /// Offset for the SLA day boundary (`SLA__UTC_OFFSET_HOURS`, default +08:00).
     pub sla_offset: chrono::FixedOffset,
+    /// Loyalty discounts on a customer's price; promotions, when configured.
+    pub discounter: Arc<dyn Discounter>,
 }
 
 /// What a verified quote was discounted by, all spent at booking.
@@ -426,6 +473,10 @@ struct PricedDiscounts {
 pub struct CreateShipmentResult {
     pub shipment: Shipment,
     pub checkout_url: Option<String>,
+    /// The price fixed at booking, for a customer's parcel or box.
+    pub fee: Option<(i64, String)>,
+    /// That price was fixed without asking promotions for its discounts.
+    pub discounts_unavailable: bool,
 }
 
 impl ShipmentService {
@@ -448,6 +499,7 @@ impl ShipmentService {
             home_teams: Arc::new(crate::infrastructure::http::home_capacity_client::HomeTeamsClient::new(None, None)),
             router: Arc::new(crate::infrastructure::external::DirectRouter),
             sla_offset: crate::config::SlaConfig::default().offset(),
+            discounter: Arc::new(NoDiscount),
         }
     }
 
@@ -477,6 +529,9 @@ impl ShipmentService {
 
     #[must_use]
     pub fn with_promotions(mut self, promotions: Option<Arc<crate::infrastructure::http::PromotionsClient>>) -> Self {
+        if let Some(client) = &promotions {
+            self.discounter = Arc::clone(client) as Arc<dyn Discounter>;
+        }
         self.promotions = promotions;
         self
     }
@@ -497,7 +552,8 @@ impl ShipmentService {
                 .map_err(AppError::Internal)?
             {
                 tracing::info!(shipment_id = %existing.id, "create: idempotent replay — returning existing shipment");
-                return Ok(CreateShipmentResult { shipment: existing, checkout_url: None });
+                let fee = self.repo.booking_fee(existing.id.inner()).await.map_err(AppError::Internal)?;
+                return Ok(CreateShipmentResult { shipment: existing, checkout_url: None, fee, discounts_unavailable: false });
             }
         }
 
@@ -550,13 +606,30 @@ impl ShipmentService {
         // ── Validate weight ──────────────────────────────────────────────────
         // For Balikbayan/International with per-piece declarations the aggregate
         // weight is derived from pieces; skip the single-parcel 70 kg cap.
-        let is_per_piece = matches!(service_type, ServiceType::Balikbayan | ServiceType::International)
-            && cmd.pieces.as_ref().map(|p| !p.is_empty()).unwrap_or(false);
+        let has_pieces = cmd.pieces.as_ref().is_some_and(|p| !p.is_empty());
+        // The app books an air box as `express`: a customer's cross-border
+        // express with declared boxes takes pieces like any other box.
+        let express_box = cmd.booked_by_customer
+            && service_type == ServiceType::Express
+            && is_box(service_type, has_pieces, &cmd.origin.country_code, &cmd.destination.country_code);
+        let takes_pieces = express_box
+            || matches!(service_type, ServiceType::Balikbayan | ServiceType::International);
+        let is_per_piece = takes_pieces && has_pieces;
+        // It is freight all the same: not an express parcel due tomorrow.
+        let promised = if express_box { "international" } else { service_type.as_str() };
         let weight = ShipmentWeight::from_grams(cmd.weight_grams);
         // A household is tonnes, not a 70 kg parcel; its weight is the
         // catalogue's sum, signed into its quote.
         if !is_per_piece && service_type != ServiceType::HomeMove {
             weight.validate().map_err(|e| AppError::Validation(e.to_string()))?;
+        }
+
+        // A piece weighs something. Refused here, before anything is spent.
+        if cmd.pieces.iter().flatten().any(|p| p.weight_grams == 0) {
+            return Err(AppError::Validation("Every piece needs a weight above zero".into()));
+        }
+        if !has_pieces && cmd.piece_count.is_some_and(|n| u32::from(n) > cmd.weight_grams) {
+            return Err(AppError::Validation("There are more pieces than grams of weight".into()));
         }
 
         // ── Resolve delivery category (icon + vehicle matching downstream) ───
@@ -613,8 +686,8 @@ impl ShipmentService {
         let shipment_id = ShipmentId::new();
 
         // ── Build piece records (track-specific) ──────────────────────────────
-        let (piece_count, pieces, shipment_weight_grams) = match service_type {
-            ServiceType::Balikbayan | ServiceType::International => {
+        let (piece_count, pieces, shipment_weight_grams) = match takes_pieces {
+            true => {
                 match cmd.pieces.as_ref().filter(|p| !p.is_empty()) {
                     Some(piece_inputs) => {
                         // Per-piece declaration path (Balikbayan standard flow).
@@ -678,12 +751,10 @@ impl ShipmentService {
                     }
                 }
             }
-            _ => {
+            false => {
                 // Standard / Express / SameDay — pieces array must not be provided.
                 if cmd.pieces.as_ref().map(|p| !p.is_empty()).unwrap_or(false) {
-                    return Err(AppError::Validation(
-                        "Per-piece declarations are only valid for Balikbayan and International shipments.".into()
-                    ));
+                    return Err(AppError::Validation(PIECES_NOT_ALLOWED.into()));
                 }
                 let count = cmd.piece_count.unwrap_or(1).clamp(1, 999);
                 let child_awbs = generate_child_awbs(&master_awb, count)
@@ -718,6 +789,8 @@ impl ShipmentService {
         // Verified before the shipment row is written so a bad/tampered/expired
         // token fails the request before anything is persisted.
         let mut promo: Option<PricedDiscounts> = None;
+        // Whether the quote, if any, was a vehicle move's.
+        let mut move_quote = None;
         let (payment_status, verified_amount_cents, verified_currency) = match &cmd.quote_token {
             None => (PaymentRequirement::NotRequired, None, None),
             Some(token) => {
@@ -739,26 +812,119 @@ impl ShipmentService {
                         "Quote token does not match this booking's service type or weight".into(),
                     ));
                 }
+                // A move is priced on its total weight; listed pieces replace it.
+                let is_move = matches!(payload.pricing_mode.as_deref(), Some("rate_card" | "home_move"));
+                if is_move && has_pieces {
+                    return Err(AppError::Validation("A move's quote cannot book listed pieces".into()));
+                }
+                if let Some(quoted) = &payload.piece_weights {
+                    let booked = crate::domain::value_objects::quote_token::declared_pieces(
+                        cmd.pieces.iter().flatten().map(|p| p.weight_grams),
+                        cmd.piece_count,
+                        cmd.weight_grams,
+                    );
+                    if *quoted != booked {
+                        return Err(AppError::Validation(
+                            "This quote was priced for different pieces — get a new quote".into(),
+                        ));
+                    }
+                }
                 payload.check_route(&cmd.origin, &cmd.destination)
                     .map_err(|e| AppError::Validation(e.to_string()))?;
                 let lines = payload.discount_lines();
+                // A code, a tier and credit are all one account's, so the
+                // discount they bought books for that account only. A loyalty
+                // tier has no line to spend: the account on the token says it.
+                if (!lines.is_empty() || payload.account_id.is_some()) && payload.account_id != Some(cmd.merchant_id) {
+                    return Err(AppError::Validation(
+                        "This quote was priced for a different account — get a new quote".into(),
+                    ));
+                }
                 if !lines.is_empty() {
-                    // A code, a tier and credit are all one account's, so the
-                    // discount they bought books for that account only.
-                    if payload.account_id != Some(cmd.merchant_id) {
-                        return Err(AppError::Validation(
-                            "This quote's discount was priced for a different account — get a new quote".into(),
-                        ));
-                    }
                     promo = Some(PricedDiscounts {
                         code: payload.promo_code.clone().filter(|_| lines.iter().any(|l| l.kind == "code")),
                         lines,
                         account_id: cmd.merchant_id,
                     });
                 }
+                move_quote = Some(payload.route.is_some() || payload.pricing_mode.as_deref() == Some("rate_card"));
                 (PaymentRequirement::AwaitingPayment, Some(payload.amount_cents), Some(payload.currency))
             }
         };
+
+        // ── What a customer booked, decided once ─────────────────────────────
+        let kind = cmd.booked_by_customer.then(|| {
+            booking_kind(KindSigns {
+                home_move: service_type == ServiceType::HomeMove,
+                intake: cmd.intake.is_some(),
+                move_quote,
+                is_box: is_box(service_type, has_pieces, &cmd.origin.country_code, &cmd.destination.country_code),
+                parcel_screen: cmd.declared_value_cents.is_some() || cmd.expected_fee_cents.is_some(),
+            })
+        });
+
+        // ── The customer's price, fixed now ──────────────────────────────────
+        // A booking paid online is charged the quote, so that is its price.
+        // Refused here, nothing is saved, spent or published.
+        // Points taken for this shipment: given back if it does not come to be.
+        let mut spent_points = false;
+        let price = if !matches!(kind, Some(BookingKind::Parcel | BookingKind::Box)) {
+            None
+        } else {
+            let price = match (verified_amount_cents, verified_currency.as_deref()) {
+                (Some(amount), Some(currency)) => Price::new(
+                    currency,
+                    vec![PriceRow { label: "Online quote".into(), note: String::new(), amount_cents: amount }],
+                    Default::default(),
+                ),
+                _ => {
+                    let weights: Vec<u32> = cmd.pieces.iter().flatten().map(|p| p.weight_grams).collect();
+                    let (rows, currency) = gross_rows(&PriceInput {
+                        service: service_type,
+                        pieces: &weights,
+                        piece_count: cmd.piece_count,
+                        weight_grams: cmd.weight_grams,
+                        from_country: &cmd.origin.country_code,
+                        to_country: &cmd.destination.country_code,
+                        freight_mode: cmd.freight_mode,
+                        fragile: cmd.fragile,
+                        aed: cmd.tenant_currency.as_deref() == Some("AED"),
+                    })
+                    .map_err(AppError::Validation)?;
+                    let gross = rows.iter().map(|r| r.amount_cents).sum();
+                    let ask = DiscountRequest {
+                        tenant_id: cmd.tenant_id,
+                        account_id: cmd.merchant_id,
+                        gross_cents: gross,
+                        currency,
+                        redeem_points: cmd.redeem_points,
+                    };
+                    let price = Price::discounted(currency, rows, self.discounter.price(ask).await);
+                    let too_dear = |p: &Price| cmd.expected_fee_cents.is_some_and(|shown| p.amount_cents > shown);
+                    if too_dear(&price) || price.points_spent == 0 {
+                        price
+                    } else {
+                        // The balance may have moved since: what spend answers is the price.
+                        let off = self.discounter.spend(ask, shipment_id.inner()).await;
+                        spent_points = off.is_some();
+                        let price = Price::discounted(currency, price.rows, off);
+                        // A spend with no answer may still have happened.
+                        if !spent_points || too_dear(&price) {
+                            self.discounter.release(shipment_id.inner()).await;
+                            spent_points = false;
+                        }
+                        price
+                    }
+                }
+            };
+            if cmd.expected_fee_cents.is_some_and(|shown| price.amount_cents > shown) {
+                return Err(price_changed(&price));
+            }
+            Some(price)
+        };
+        let fee = price.as_ref().map(|p| (p.amount_cents, p.currency.clone()));
+        let discounts_unavailable = price.as_ref().is_some_and(|p| p.discounts_unavailable);
+        let extras = BookingExtras { fragile: cmd.fragile, kind, price };
 
         // ── Build shipment record ─────────────────────────────────────────────
         let mut shipment = Shipment {
@@ -792,7 +958,7 @@ impl ShipmentService {
             // Only a whole-home move books a slot, and only its own path sets it.
             scheduled_pickup_at: cmd.home_booking.as_ref().map(|h| h.move_at),
             sla_due_at: crate::domain::value_objects::service_promise::sla_due_at(
-                service_type.as_str(),
+                promised,
                 now,
                 cmd.home_booking.as_ref().map(|h| h.move_at),
                 self.sla_offset,
@@ -825,12 +991,15 @@ impl ShipmentService {
             },
         );
 
-        let total_fee_cents = shipment.compute_base_fee_with_pieces(&pieces).amount;
+        let (total_fee_cents, fee_currency) = fee.clone().unwrap_or_else(|| {
+            (shipment.compute_base_fee_with_pieces(&pieces).amount, "PHP".into())
+        });
         let event = Event::new(
             "logisticos/order-intake",
             "shipment.created",
             cmd.tenant_id,
             ShipmentCreated {
+                booking_kind:         kind.map(|k| k.as_str().to_owned()),
                 shipment_id:          shipment.id.inner(),
                 merchant_id:          cmd.merchant_id,
                 customer_id:          shipment.customer_id.inner(),
@@ -854,9 +1023,9 @@ impl ShipmentService {
                 cod_amount_cents:     shipment.cod_amount.map(|m| m.amount),
                 tracking_number:      master_awb.as_str().to_string(),
                 total_fee_cents,
-                currency:             "PHP".into(),
+                currency:             fee_currency,
                 weight_grams:         billable_grams,
-                estimated_delivery:   sla_label(service_type.as_str()).to_string(),
+                estimated_delivery:   sla_label(promised).to_string(),
                 booked_by_customer:   shipment.booked_by_customer,
                 auto_dispatch:        shipment.auto_dispatch,
                 special_instructions: shipment.special_instructions.clone(),
@@ -970,16 +1139,11 @@ impl ShipmentService {
         // have succeeded, so nothing is ever saved half-built (e.g.
         // AwaitingPayment without a payment_intent_id). Still before the
         // publishes below, so a published event always implies a stored row.
-        self.repo.save(&shipment).await.map_err(|e| {
-            tracing::error!(error = ?e, "shipment_repo.save failed");
+        self.repo.save_booking(&shipment, &extras, &pieces).await.map_err(|e| {
+            tracing::error!(error = ?e, "shipment_repo.save_booking failed");
             AppError::Internal(e)
         })?;
         tracing::info!(step = "shipment_saved", "create");
-        self.repo.save_pieces(&pieces).await.map_err(|e| {
-            tracing::error!(error = ?e, "shipment_repo.save_pieces failed");
-            AppError::Internal(e)
-        })?;
-        tracing::info!(step = "pieces_saved", "create");
         Ok(())
         }
         .await;
@@ -988,6 +1152,9 @@ impl ShipmentService {
                 if let Some(client) = &self.promotions {
                     client.release(shipment.id.inner()).await;
                 }
+            }
+            if spent_points {
+                self.discounter.release(shipment.id.inner()).await;
             }
             return Err(e);
         }
@@ -1072,7 +1239,7 @@ impl ShipmentService {
             service_type = service_type.as_str(),
             "Shipment created"
         );
-        Ok(CreateShipmentResult { shipment, checkout_url })
+        Ok(CreateShipmentResult { shipment, checkout_url, fee, discounts_unavailable })
     }
 
     /// What cancelling now would cost: the policy's tier on the booked total,

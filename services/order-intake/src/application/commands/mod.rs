@@ -1,6 +1,9 @@
 use serde::{Deserialize, Serialize};
 use validator::Validate;
 
+use crate::domain::value_objects::customer_price::{is_box, FreightMode};
+use crate::domain::value_objects::ServiceType;
+
 /// Per-piece declaration for Balikbayan / International bookings.
 /// Standard/Express/SameDay bookings must NOT include this — they use `piece_count`.
 #[derive(Debug, Deserialize, Validate, Serialize, Clone)]
@@ -46,7 +49,13 @@ fn weight_within_cap(cmd: &CreateShipmentCommand) -> Result<(), validator::Valid
     }
     let uncapped = cmd.service_type == "home_move"
         || (matches!(cmd.service_type.as_str(), "balikbayan" | "international")
-            && cmd.pieces.as_ref().is_some_and(|p| !p.is_empty()));
+            && cmd.pieces.as_ref().is_some_and(|p| !p.is_empty()))
+        // An air box booked as `express` carries its boxes' sum too.
+        || ServiceType::parse(&cmd.service_type).is_ok_and(|s| {
+            s == ServiceType::Express
+                && is_box(s, cmd.pieces.as_ref().is_some_and(|p| !p.is_empty()),
+                    &cmd.origin.country_code, &cmd.destination.country_code)
+        });
     if !uncapped && cmd.weight_grams > 70_000 {
         return Err(validator::ValidationError::new("range"));
     }
@@ -156,6 +165,19 @@ pub struct CreateShipmentCommand {
     /// (and a duplicate charge).
     #[serde(default)]
     pub idempotency_key: Option<String>,
+    /// `sea` or `air` for a box; derived from the service type when absent.
+    #[serde(default)]
+    pub freight_mode: Option<FreightMode>,
+    #[serde(default)]
+    pub fragile: bool,
+    #[serde(default)]
+    pub redeem_points: bool,
+    /// The price the customer was shown. A higher server price refuses the booking.
+    #[serde(default)]
+    pub expected_fee_cents: Option<i64>,
+    /// The token's billing currency; set by the handler, never by the body.
+    #[serde(skip)]
+    pub tenant_currency: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Validate, Serialize)]

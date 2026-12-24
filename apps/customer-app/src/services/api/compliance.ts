@@ -33,13 +33,17 @@ function getComplianceClient() {
   return cachedComplianceClient;
 }
 
-export type DocumentStatus = 'pending' | 'approved' | 'rejected' | 'expired';
+export type DocumentStatus =
+  | 'submitted' | 'under_review' | 'approved' | 'rejected' | 'expired' | 'superseded';
 export type ContentType = 'image/jpeg' | 'image/png' | 'image/webp' | 'application/pdf';
 
 export interface DriverDocument {
   id: string;
   compliance_profile_id: string;
   document_type_id: string;
+  /** Sent by `/me/profile` only, and not by older servers. */
+  document_type_code?: string | null;
+  rejection_reason?: string | null;
   document_number: string;
   issue_date?: string | null;
   expiry_date?: string | null;

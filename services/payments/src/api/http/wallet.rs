@@ -7,7 +7,7 @@ use logisticos_auth::require_permission;
 use logisticos_errors::AppError;
 use logisticos_types::TenantId;
 use crate::{
-    api::http::AppState,
+    api::http::{invoices::require_billing_read, AppState},
     application::commands::{ReconcileCodCommand, RequestWithdrawalCommand, WalletTransactionDto, WithdrawalRequestDto},
     domain::entities::TransactionType,
 };
@@ -16,7 +16,7 @@ pub async fn get_wallet(
     AuthClaims(claims): AuthClaims,
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    require_permission!(claims, logisticos_auth::rbac::permissions::BILLING_VIEW);
+    require_billing_read(&claims)?;
     // The tenant's own money. A partner-bound token never reads it, whatever
     // permission strings an older token still carries.
     logisticos_auth::partner::require_unscoped(&claims, "tenant wallet")?;
@@ -33,7 +33,7 @@ pub async fn list_transactions(
     Query(q): Query<TransactionQuery>,
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    require_permission!(claims, logisticos_auth::rbac::permissions::BILLING_VIEW);
+    require_billing_read(&claims)?;
     logisticos_auth::partner::require_unscoped(&claims, "tenant wallet transactions")?;
     let tenant_id = TenantId::from_uuid(claims.tenant_id);
     let limit = q.limit.unwrap_or(50).min(200);
@@ -118,7 +118,7 @@ pub async fn get_cod_balance(
     Path(merchant_id): Path<Uuid>,
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    require_permission!(claims, logisticos_auth::rbac::permissions::BILLING_VIEW);
+    require_billing_read(&claims)?;
     logisticos_auth::partner::require_unscoped(&claims, "tenant COD balance")?;
     let tenant_id = TenantId::from_uuid(claims.tenant_id);
     let balance = state.cod_service.cod_balance(&tenant_id, merchant_id).await?;

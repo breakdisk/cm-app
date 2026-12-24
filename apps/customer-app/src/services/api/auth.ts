@@ -148,13 +148,19 @@ export async function logout(): Promise<void> {
     SecureStore.getItemAsync(PUSH_TOKEN_KEY).catch(() => null),
   ]);
   if (refreshToken) endServerSession(refreshToken, pushToken);
-  await SecureStore.deleteItemAsync('auth_token');
-  await SecureStore.deleteItemAsync('refresh_token');
-  await SecureStore.deleteItemAsync(PUSH_TOKEN_KEY);
-  await SecureStore.deleteItemAsync('customer_id');
-  await SecureStore.deleteItemAsync('customer_phone');
-  await SecureStore.deleteItemAsync(PROVIDER_SLUG_KEY);
-  clearCachedTenant();
+  try {
+    await SecureStore.deleteItemAsync('auth_token');
+    await SecureStore.deleteItemAsync('refresh_token');
+    await SecureStore.deleteItemAsync(PUSH_TOKEN_KEY);
+    await SecureStore.deleteItemAsync('customer_id');
+    await SecureStore.deleteItemAsync('customer_phone');
+    await SecureStore.deleteItemAsync(PROVIDER_SLUG_KEY);
+    clearCachedTenant();
+  } finally {
+    // Again: what started while the store was being cleared may have read the old
+    // account, and must not go on into the next sign-in.
+    noteSignOut();
+  }
 }
 
 export async function getStoredToken(): Promise<string | null> {

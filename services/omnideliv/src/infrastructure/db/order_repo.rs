@@ -146,8 +146,17 @@ impl OrderRepository for PgOrderRepository {
                     picked_up_at, created_at
                 ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
                 ON CONFLICT (id) DO UPDATE SET
-                    status       = EXCLUDED.status,
-                    picked_up_at = EXCLUDED.picked_up_at
+                    -- A refusal is final, and a collected leg does not go back
+                    -- to waiting: a writer that read the leg before either must
+                    -- not undo it.
+                    status       = CASE
+                        WHEN omnideliv.order_vendor_legs.status = 'rejected'
+                          OR (omnideliv.order_vendor_legs.status = 'picked_up'
+                              AND EXCLUDED.status IN ('pending', 'accepted', 'preparing', 'ready'))
+                        THEN omnideliv.order_vendor_legs.status
+                        ELSE EXCLUDED.status END,
+                    picked_up_at = COALESCE(EXCLUDED.picked_up_at,
+                                            omnideliv.order_vendor_legs.picked_up_at)
                 "#,
             )
             .bind(l.id).bind(l.order_id).bind(l.tenant_id).bind(l.vendor_id)
@@ -281,6 +290,34 @@ impl OrderRepository for PgOrderRepository {
         Ok(rows)
     }
 
+    async fn claim_reoffer(
+        &self,
+        tenant_id:   Uuid,
+        order_id:    Uuid,
+        grace_mins:  i64,
+        window_mins: i64,
+    ) -> anyhow::Result<bool> {
+        // A concurrent caller waits on the row, then fails the lease condition.
+        // The lease is shorter than the sweep's minute and longer than an offer.
+        let taken = sqlx::query(
+            "UPDATE omnideliv.orders SET reoffer_claimed_at = NOW()
+              WHERE tenant_id = $1 AND id = $2
+                AND fulfilment = 'delivery' AND status = 'placed' AND courier_task_id IS NULL
+                AND payment_method = 'online' AND payment_status = 'authorized'
+                AND NOT offer_owed
+                AND COALESCE(payment_authorized_at, placed_at) <= NOW() - make_interval(mins => $3::int)
+                AND COALESCE(payment_authorized_at, placed_at) >  NOW() - make_interval(mins => $4::int)
+                AND (reoffer_claimed_at IS NULL OR reoffer_claimed_at < NOW() - INTERVAL '50 seconds')",
+        )
+        .bind(tenant_id)
+        .bind(order_id)
+        .bind(grace_mins)
+        .bind(window_mins)
+        .execute(&self.pool)
+        .await?;
+        Ok(taken.rows_affected() == 1)
+    }
+
     async fn set_offer_withdrawal_pending(
         &self,
         tenant_id: Uuid,
@@ -390,7 +427,8 @@ impl OrderRepository for PgOrderRepository {
             SELECT o.tenant_id, o.id
               FROM omnideliv.orders o
              WHERE o.fulfilment = 'delivery'
-               AND o.status IN ('placed', 'awaiting_courier')
+               AND (o.status IN ('placed', 'awaiting_courier')
+                    OR (o.status = 'collecting' AND o.payment_method = 'cod'))
                AND (o.payment_method = 'cod' OR o.payment_status = 'authorized')
                AND EXISTS (SELECT 1 FROM omnideliv.order_vendor_legs l
                             WHERE l.order_id = o.id)
@@ -417,11 +455,14 @@ impl OrderRepository for PgOrderRepository {
             r#"
             UPDATE omnideliv.orders
                SET status         = 'cancelled',
-                   payment_status = CASE WHEN $3 THEN 'voided' ELSE payment_status END
+                   payment_status = CASE WHEN $3 THEN 'voided' ELSE payment_status END,
+                   exception_open_at = NULL,
+                   exception_open_id = NULL
              WHERE id         = $1
                AND tenant_id  = $2
                AND fulfilment = 'delivery'
-               AND status IN ('placed', 'awaiting_courier')
+               AND (status IN ('placed', 'awaiting_courier')
+                    OR (status = 'collecting' AND payment_method = 'cod'))
                AND (NOT $3 OR payment_status = 'authorized')
             "#,
         )
@@ -458,6 +499,10 @@ impl OrderRepository for PgOrderRepository {
                    o.prepaid_amount_cents AS prepaid_amount_cents,
                    o.placed_at         AS placed_at,
                    o.delivered_at      AS delivered_at,
+                   COALESCE(SUM(l.goods_subtotal_cents)
+                            FILTER (WHERE l.status IN ('rejected', 'failed')), 0)::BIGINT
+                       AS refused_goods_cents,
+                   COALESCE(BOOL_AND(l.status IN ('rejected', 'failed')), FALSE) AS every_leg_declined,
                    COUNT(l.id)         AS stops_total,
                    COALESCE(STRING_AGG(DISTINCT v.name, ', '), '') AS vendor_names
               FROM omnideliv.orders o
@@ -487,6 +532,7 @@ impl OrderRepository for PgOrderRepository {
                 payment_method:    r.get("payment_method"),
                 payment_status:    r.get("payment_status"),
                 prepaid_amount_cents: r.get("prepaid_amount_cents"),
+                cod_amount_cents:  cash_due_of(r),
                 stops_total:       r.get("stops_total"),
                 vendor_names:      r.get("vendor_names"),
                 placed_at:         r.get("placed_at"),
@@ -522,7 +568,12 @@ impl OrderRepository for PgOrderRepository {
                    o.status AS status, o.payment_method AS payment_method,
                    o.payment_status AS payment_status,
                    o.grand_total_cents AS grand_total_cents,
+                   o.prepaid_amount_cents AS prepaid_amount_cents,
                    o.delivery_lat AS delivery_lat, o.delivery_lng AS delivery_lng,
+                   COALESCE(SUM(l.goods_subtotal_cents)
+                            FILTER (WHERE l.status IN ('rejected', 'failed')), 0)::BIGINT
+                       AS refused_goods_cents,
+                   COALESCE(BOOL_AND(l.status IN ('rejected', 'failed')), FALSE) AS every_leg_declined,
                    COUNT(l.id) AS stops_total,
                    COALESCE(STRING_AGG(DISTINCT v.name, ', '), '') AS vendor_names,
                    (SELECT MAX(t.server_timestamp)
@@ -551,6 +602,7 @@ impl OrderRepository for PgOrderRepository {
             payment_method:    r.get("payment_method"),
             payment_status:    r.get("payment_status"),
             grand_total_cents: r.get("grand_total_cents"),
+            cod_amount_cents:  cash_due_of(r),
             delivery_lat:      r.get("delivery_lat"),
             delivery_lng:      r.get("delivery_lng"),
             stops_total:       r.get("stops_total"),
@@ -570,7 +622,12 @@ impl OrderRepository for PgOrderRepository {
             SELECT o.id AS id, o.placed_at AS placed_at, o.status AS status,
                    o.payment_method AS payment_method, o.payment_status AS payment_status,
                    o.grand_total_cents AS grand_total_cents,
+                   o.prepaid_amount_cents AS prepaid_amount_cents,
                    o.delivery_lat AS delivery_lat, o.delivery_lng AS delivery_lng,
+                   COALESCE(SUM(l.goods_subtotal_cents)
+                            FILTER (WHERE l.status IN ('rejected', 'failed')), 0)::BIGINT
+                       AS refused_goods_cents,
+                   COALESCE(BOOL_AND(l.status IN ('rejected', 'failed')), FALSE) AS every_leg_declined,
                    o.exception_open_at IS NOT NULL AS exception_open,
                    claim.at AS claimed_at,
                    COUNT(l.id) AS stops_total,
@@ -604,6 +661,7 @@ impl OrderRepository for PgOrderRepository {
             payment_method:    r.get("payment_method"),
             payment_status:    r.get("payment_status"),
             grand_total_cents: r.get("grand_total_cents"),
+            cod_amount_cents:  cash_due_of(r),
             delivery_lat:      r.get("delivery_lat"),
             delivery_lng:      r.get("delivery_lng"),
             stops_total:       r.get("stops_total"),
@@ -651,6 +709,14 @@ impl OrderRepository for PgOrderRepository {
 
         Ok(Some(order_from_row(&r, legs)?))
     }
+}
+
+/// The cash due for a list row, by the same rule as `Order::cod_amount_cents`.
+fn cash_due_of(r: &sqlx::postgres::PgRow) -> i64 {
+    crate::domain::entities::order::cod_amount_cents(
+        r.get("grand_total_cents"), r.get("prepaid_amount_cents"),
+        r.get("refused_goods_cents"), r.get("every_leg_declined"),
+    )
 }
 
 /// One `orders` row, with whatever legs the caller loaded. The single place the

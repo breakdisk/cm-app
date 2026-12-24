@@ -159,3 +159,41 @@ async fn only_a_claimed_assignment_of_the_tenant_is_completed() {
     assert_eq!(after.status, AssignmentStatus::Failed);
     assert!(after.completed_at.is_none());
 }
+
+/// The product ended the job: the courier holding it is freed, unless goods are
+/// already in the bag or their own report is waiting for ops.
+#[tokio::test]
+async fn an_ended_job_releases_only_a_claim_with_nothing_collected() {
+    let Some(pool) = pool().await else { return };
+    let omnideliv = ProductKey::new("omnideliv");
+
+    let (repo, a, _) = job(&pool, true).await;
+    for (tenant, product, external_ref) in [
+        (Uuid::new_v4(), omnideliv.clone(), a.external_ref),
+        (a.tenant_id, ProductKey::new("logistics"), a.external_ref),
+        (a.tenant_id, omnideliv.clone(), Uuid::new_v4()),
+    ] {
+        assert_eq!(repo.release_uncollected_claims(tenant, &product, external_ref).await.unwrap(), 0);
+    }
+    assert_eq!(repo.release_uncollected_claims(a.tenant_id, &omnideliv, a.external_ref).await.unwrap(), 1);
+    assert_eq!(stored(&repo, &a).await.status, AssignmentStatus::Released);
+    assert_eq!(repo.release_uncollected_claims(a.tenant_id, &omnideliv, a.external_ref).await.unwrap(), 0);
+
+    let (repo, carrying, [first, _]) = job(&pool, true).await;
+    repo.record_collected(carrying.tenant_id, carrying.id, first).await.expect("record");
+    assert_eq!(repo.release_uncollected_claims(carrying.tenant_id, &omnideliv, carrying.external_ref)
+        .await.unwrap(), 0);
+    assert_eq!(stored(&repo, &carrying).await.status, AssignmentStatus::Claimed);
+
+    let (repo, reported, _) = job(&pool, true).await;
+    sqlx::query(
+        "INSERT INTO field_ops.assignment_exceptions
+             (id, tenant_id, assignment_id, courier_id, reason, client_ref)
+         VALUES ($1, $2, $3, $4, 'other', $5)",
+    )
+    .bind(Uuid::new_v4()).bind(reported.tenant_id).bind(reported.id)
+    .bind(reported.courier_id).bind(Uuid::new_v4())
+    .execute(&pool).await.expect("exception");
+    assert_eq!(repo.release_uncollected_claims(reported.tenant_id, &omnideliv, reported.external_ref)
+        .await.unwrap(), 0);
+}

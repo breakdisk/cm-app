@@ -63,7 +63,7 @@ const FAQS: FaqItem[] = [
   },
   {
     q: "What is a Balikbayan Box?",
-    a: "A Balikbayan Box is a large freight shipment service for overseas workers sending goods home to the Philippines. It supports both Sea Freight (30–45 days, most economical) and Air Freight (5–10 days). A receiver passport copy is required for customs clearance.",
+    a: "A Balikbayan Box is a large freight shipment service for overseas workers sending goods home to the Philippines. It supports both Sea Freight (30–45 days, most economical) and Air Freight (5–10 days). The sender's passport is needed for the customs papers of the shipment.",
     icon: "globe-outline",
     color: PURPLE,
   },
@@ -110,7 +110,7 @@ const FAQS: FaqItem[] = [
 
 const AI_RESPONSES: Record<string, string> = {
   track:       "To track your shipment, tap the **Track** tab and enter your AWB number (e.g. LS-A1B2C3D4). You'll see a full timeline with driver details and ETA.",
-  balikbayan:  "Balikbayan Box is our international freight service. Sea freight takes 30–45 days (most economical) and air freight takes 5–10 days. A receiver's passport copy is required.",
+  balikbayan:  "Balikbayan Box is our international freight service. Sea freight takes 30–45 days (most economical) and air freight takes 5–10 days. The sender's passport is needed for the customs papers of the shipment.",
   cod:         "Cash on Delivery means the recipient pays when the package arrives. The driver collects the cash, and it's remitted to the merchant. COD is for local shipments only.",
   delay:       "If your package is delayed, please check the tracking timeline first. Common reasons include traffic, hub sorting backlogs, or failed delivery attempts. Contact us if it's been more than 2 extra days.",
   points:      "You earn 50 loyalty points per local booking and 150 for international. Redeem points for discounts. 1,000 pts = Platinum tier with perks like priority handling.",

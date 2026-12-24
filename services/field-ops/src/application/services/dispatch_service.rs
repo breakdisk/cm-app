@@ -14,7 +14,7 @@ use crate::infrastructure::db::{
     LocationRepository,
 };
 use crate::infrastructure::messaging::{CourierEvent, CourierEvents};
-use crate::infrastructure::pickup_check::{PickupCheck, UnconfiguredPickupCheck};
+use crate::infrastructure::pickup_check::{Outstanding, PickupCheck, UnconfiguredPickupCheck};
 
 pub struct DispatchService {
     couriers:    Arc<dyn CourierRepository>,
@@ -155,6 +155,15 @@ pub struct PayoutRun {
     pub skipped_nothing_owed: Vec<Uuid>,
     /// The ledger write failed. These are unpaid and must be retried.
     pub failed: Vec<Uuid>,
+}
+
+/// The offer's cash figure, lowered to what the product says is still due. An
+/// answer never raises it, and no figure leaves it as it was.
+fn cash_due(a: &CourierAssignment, answer: Option<&Outstanding>) -> i64 {
+    let offered = a.cod_amount_cents;
+    answer
+        .and_then(|o| o.cash_due_cents)
+        .map_or(offered, |due| due.clamp(0, offered.max(0)))
 }
 
 /// What became of a courier reporting a job delivered.
@@ -546,6 +555,27 @@ impl DispatchService {
             .await
     }
 
+    /// The job this courier holds, if any. No `is_active` check, unlike offers:
+    /// a courier switched off mid-job still holds the goods.
+    pub async fn claimed_for_user(
+        &self,
+        tenant_id: Uuid,
+        user_id: Uuid,
+    ) -> anyhow::Result<Option<CourierAssignment>> {
+        let Some(courier) = self.couriers.find_by_user(tenant_id, user_id).await? else {
+            return Ok(None);
+        };
+        let held = self
+            .assignments
+            .find_claimed_for_courier(tenant_id, courier.id)
+            .await?;
+        if held.len() > 1 {
+            tracing::warn!(courier_id = %courier.id, count = held.len(),
+                "courier holds more than one claimed job; answering the newest");
+        }
+        Ok(held.into_iter().next())
+    }
+
     /// What a payout run *would* do, without doing it.
     ///
     /// Same source and same rule as `run_payout` — `find_all_open`,
@@ -614,6 +644,17 @@ impl DispatchService {
         external_ref: Uuid,
     ) -> anyhow::Result<u64> {
         self.assignments.expire_other_offers(tenant_id, product, external_ref, Uuid::nil()).await
+    }
+
+    /// The job is over for whoever claimed it too (OmniDeliv: the order was
+    /// cancelled). See `AssignmentRepository::release_uncollected_claims`.
+    pub async fn release_claims(
+        &self,
+        tenant_id: Uuid,
+        product: &ProductKey,
+        external_ref: Uuid,
+    ) -> anyhow::Result<u64> {
+        self.assignments.release_uncollected_claims(tenant_id, product, external_ref).await
     }
 
     /// A courier starts or ends their shift.
@@ -994,10 +1035,15 @@ impl DispatchService {
 
         // Only declared refs are stored, so a job that declared none records
         // nothing and is only published.
-        if !a.pickup_refs.is_empty()
-            && !self.assignments.record_collected(tenant_id, a.id, vendor_id).await?
-        {
-            return Ok(false);
+        if !a.pickup_refs.is_empty() {
+            // A pickup the store refused is not one the courier can report. No
+            // answer records it all the same: delivery asks again.
+            if matches!(self.ask_product(&a).await, Ok(Some(o)) if o.refused_refs.contains(&vendor_id)) {
+                return Ok(false);
+            }
+            if !self.assignments.record_collected(tenant_id, a.id, vendor_id).await? {
+                return Ok(false);
+            }
         }
 
         // Not `emit`: the product has to hear of a collection, so a failed
@@ -1045,6 +1091,18 @@ impl DispatchService {
         // failed to credit it: finish that here. The store credits a job once,
         // and `Delivered` is published by whichever attempt wrote the credit.
         if a.status == AssignmentStatus::Completed {
+            if (a.trip_cents > 0 || a.tip_cents > 0 || a.cod_amount_cents > 0)
+                && !self.ledgers
+                    .entry_exists_for_job(a.tenant_id, a.courier_id, a.external_ref)
+                    .await?
+            {
+                // The credit is still to be written, so it is gated as the
+                // first attempt was.
+                match self.check_delivery(&a).await {
+                    Ok(cash) => a.cod_amount_cents = cash,
+                    Err(refusal) => return Ok(refusal),
+                }
+            }
             if self.credit_courier(&a).await? {
                 self.emit_delivered(&a, device_timestamp).await;
             }
@@ -1059,8 +1117,9 @@ impl DispatchService {
         }
 
         // Before anything is written: a refusal here must leave no trace.
-        if let Some(refusal) = self.pickup_refusal(&a).await {
-            return Ok(refusal);
+        match self.check_delivery(&a).await {
+            Ok(cash) => a.cod_amount_cents = cash,
+            Err(refusal) => return Ok(refusal),
         }
 
         // Conditional, not a whole-row save: the status read above may be
@@ -1103,34 +1162,53 @@ impl DispatchService {
         .await;
     }
 
-    /// Why this job cannot be completed yet, if a declared pickup was never
-    /// reported collected. The product is asked only then, because it may no
-    /// longer expect that pickup.
-    async fn pickup_refusal(&self, a: &CourierAssignment) -> Option<DeliveryOutcome> {
+    /// Refuses a job with a declared pickup never reported collected, or with
+    /// none collected that was supplied, and otherwise says how much cash to
+    /// debit. The product is asked for any job with declared pickups or cash: a
+    /// store may have refused since the offer, whatever the courier reported.
+    async fn check_delivery(&self, a: &CourierAssignment) -> Result<i64, DeliveryOutcome> {
         let mut missing = a.missing_pickups();
-        if missing.is_empty() {
-            return None;
+        if a.pickup_refs.is_empty() && a.cod_amount_cents <= 0 {
+            return Ok(a.cod_amount_cents);
         }
 
-        let product = a.product.as_str();
-        if self.pickups.can_ask(product) {
-            match self.pickups.outstanding(a.tenant_id, product, a.external_ref).await {
-                Ok(expected) => missing.retain(|r| expected.contains(r)),
-                Err(e) => {
-                    tracing::error!(err = %e, %product, job = %a.external_ref,
-                        "could not ask which pickups are outstanding — delivery deferred");
-                    return Some(DeliveryOutcome::CheckUnavailable);
-                }
+        let answer = self.ask_product(a).await?;
+        match &answer {
+            Some(answer) => missing.retain(|r| answer.pickup_refs.contains(r)),
+            None if !missing.is_empty() => {
+                tracing::error!(product = %a.product.as_str(), job = %a.external_ref,
+                    "no pickup check for this product — treating uncollected pickups as outstanding");
             }
-        } else {
-            tracing::error!(%product, job = %a.external_ref,
-                "no pickup check for this product — treating uncollected pickups as outstanding");
+            None => {}
         }
 
         if !missing.is_empty() {
-            return Some(DeliveryOutcome::PickupsOutstanding(missing));
+            return Err(DeliveryOutcome::PickupsOutstanding(missing));
         }
-        a.collected_refs.is_empty().then_some(DeliveryOutcome::NothingCollected)
+        let refused = answer.as_ref().map_or(&[][..], |o| &o.refused_refs);
+        if !a.pickup_refs.is_empty() && a.collected_refs.iter().all(|r| refused.contains(r)) {
+            return Err(DeliveryOutcome::NothingCollected);
+        }
+        Ok(cash_due(a, answer.as_ref()))
+    }
+
+    /// `None` for a product nobody can ask.
+    async fn ask_product(
+        &self,
+        a: &CourierAssignment,
+    ) -> Result<Option<Outstanding>, DeliveryOutcome> {
+        let product = a.product.as_str();
+        if !self.pickups.can_ask(product) {
+            return Ok(None);
+        }
+        match self.pickups.outstanding(a.tenant_id, product, a.external_ref).await {
+            Ok(answer) => Ok(Some(answer)),
+            Err(e) => {
+                tracing::error!(err = %e, %product, job = %a.external_ref,
+                    "could not ask the product about this job — delivery deferred");
+                Err(DeliveryOutcome::CheckUnavailable)
+            }
+        }
     }
 
     /// The assignment, if it is *addressed to* this courier — in any status.
@@ -2144,7 +2222,7 @@ mod position_lookup {
 #[cfg(test)]
 mod milestone_authorization {
     use super::*;
-    use crate::infrastructure::pickup_check::PickupCheck;
+    use crate::infrastructure::pickup_check::{Outstanding, PickupCheck};
     use crate::domain::entities::{AssignmentStatus, Courier, CourierLocation};
     use crate::domain::repositories::CourierRepository;
     use crate::infrastructure::db::{ClaimOutcome, LocationRepository};
@@ -2464,7 +2542,11 @@ mod milestone_authorization {
     }
 
     /// The normal case: the courier claimed the job and is working it.
-    fn fixture() -> Fixture { fixture_in(AssignmentStatus::Claimed) }
+    fn fixture() -> Fixture {
+        let mut f = fixture_in(AssignmentStatus::Claimed);
+        f.svc = f.svc.with_pickup_check(Arc::new(Product::default()));
+        f
+    }
 
     /// The same job in a chosen status.
     ///
@@ -3022,6 +3104,9 @@ mod milestone_authorization {
     #[derive(Default)]
     struct Product {
         expects: Mutex<Vec<Uuid>>,
+        refused: Mutex<Vec<Uuid>>,
+        /// `None` is a product that does not report cash.
+        cash_due: Mutex<Option<i64>>,
         down: std::sync::atomic::AtomicBool,
         unknown: std::sync::atomic::AtomicBool,
         asked: Mutex<Vec<(Uuid, String, Uuid)>>,
@@ -3034,7 +3119,7 @@ mod milestone_authorization {
         fn can_ask(&self, _: &str) -> bool {
             !self.unknown.load(std::sync::atomic::Ordering::SeqCst)
         }
-        async fn outstanding(&self, t: Uuid, product: &str, job: Uuid) -> anyhow::Result<Vec<Uuid>> {
+        async fn outstanding(&self, t: Uuid, product: &str, job: Uuid) -> anyhow::Result<Outstanding> {
             self.asked.lock().unwrap().push((t, product.to_owned(), job));
             tokio::task::yield_now().await;
             if let Some(assignments) = self.fails_job.lock().unwrap().as_ref() {
@@ -3043,7 +3128,11 @@ mod milestone_authorization {
             if self.down.load(std::sync::atomic::Ordering::SeqCst) {
                 anyhow::bail!("product unreachable")
             }
-            Ok(self.expects.lock().unwrap().clone())
+            Ok(Outstanding {
+                pickup_refs: self.expects.lock().unwrap().clone(),
+                refused_refs: self.refused.lock().unwrap().clone(),
+                cash_due_cents: *self.cash_due.lock().unwrap(),
+            })
         }
     }
 
@@ -3076,14 +3165,18 @@ mod milestone_authorization {
     }
 
     #[tokio::test]
-    async fn everything_collected_delivers_without_asking() {
+    async fn everything_collected_on_a_prepaid_job_still_waits_for_the_product() {
         let (f, product) = two_pickups();
-        product.down.store(true, std::sync::atomic::Ordering::SeqCst);
+        f.assignments.rows.lock().unwrap()[0].cod_amount_cents = 0;
         assert!(collect(&f, PICKUP_A).await.unwrap());
         assert!(collect(&f, PICKUP_B).await.unwrap());
+        product.down.store(true, std::sync::atomic::Ordering::SeqCst);
 
+        assert_eq!(deliver(&f).await, DeliveryOutcome::CheckUnavailable);
+        assert_nothing_written_by_delivery(&f);
+
+        product.down.store(false, std::sync::atomic::Ordering::SeqCst);
         assert_eq!(deliver(&f).await, DeliveryOutcome::Accepted);
-        assert!(product.asked.lock().unwrap().is_empty());
         assert_eq!(f.ledgers.saved.lock().unwrap().len(), 1);
     }
 
@@ -3092,6 +3185,7 @@ mod milestone_authorization {
         let (f, product) = two_pickups();
         *product.expects.lock().unwrap() = vec![PICKUP_B];
         assert!(collect(&f, PICKUP_A).await.unwrap());
+        product.asked.lock().unwrap().clear();
 
         assert_eq!(deliver(&f).await, DeliveryOutcome::PickupsOutstanding(vec![PICKUP_B]));
         assert_nothing_written_by_delivery(&f);
@@ -3143,8 +3237,9 @@ mod milestone_authorization {
     }
 
     #[tokio::test]
-    async fn a_job_with_no_declared_pickups_delivers_without_asking() {
+    async fn a_prepaid_job_with_no_declared_pickups_delivers_without_asking() {
         let mut f = fixture();
+        f.assignments.rows.lock().unwrap()[0].cod_amount_cents = 0;
         let product = Arc::new(Product::default());
         product.down.store(true, std::sync::atomic::Ordering::SeqCst);
         f.svc = f.svc.with_pickup_check(product.clone());
@@ -3154,12 +3249,138 @@ mod milestone_authorization {
     }
 
     #[tokio::test]
-    async fn an_already_completed_job_is_accepted_without_asking() {
+    async fn an_already_credited_job_is_accepted_without_asking() {
         let (f, product) = two_pickups();
-        f.assignments.rows.lock().unwrap()[0].status = AssignmentStatus::Completed;
+        assert!(collect(&f, PICKUP_A).await.unwrap());
+        assert_eq!(deliver(&f).await, DeliveryOutcome::Accepted);
+        product.asked.lock().unwrap().clear();
+        product.down.store(true, std::sync::atomic::Ordering::SeqCst);
 
         assert_eq!(deliver(&f).await, DeliveryOutcome::Accepted);
         assert!(product.asked.lock().unwrap().is_empty());
+    }
+
+    // ── Cash due after a refusal ─────────────────────────────────────────
+
+    /// What the courier's ledger was debited for cash, in the job's one save.
+    fn debited(f: &Fixture) -> i64 {
+        f.ledgers.saved.lock().unwrap().iter()
+            .flat_map(|l| l.entries.iter())
+            .filter(|e| e.kind == CourierEntryKind::CodCollected)
+            .map(|e| -e.amount_cents)
+            .sum()
+    }
+
+    /// A cash job with both stores collected, so only the cash is in question.
+    async fn collected_cash_job(cash_due: Option<i64>) -> (Fixture, Arc<Product>) {
+        let (f, product) = two_pickups();
+        *product.cash_due.lock().unwrap() = cash_due;
+        assert!(collect(&f, PICKUP_A).await.unwrap());
+        assert!(collect(&f, PICKUP_B).await.unwrap());
+        (f, product)
+    }
+
+    #[tokio::test]
+    async fn the_courier_is_debited_the_cash_still_due() {
+        let (f, _product) = collected_cash_job(Some(14_900)).await;
+        assert_eq!(deliver(&f).await, DeliveryOutcome::Accepted);
+        assert_eq!(debited(&f), 14_900);
+    }
+
+    #[tokio::test]
+    async fn a_higher_or_absent_answer_never_raises_the_debit() {
+        for answer in [Some(99_999), None] {
+            let (f, _product) = collected_cash_job(answer).await;
+            assert_eq!(deliver(&f).await, DeliveryOutcome::Accepted);
+            assert_eq!(debited(&f), 38_900, "{answer:?}");
+        }
+        let (f, _product) = collected_cash_job(Some(-5)).await;
+        assert_eq!(deliver(&f).await, DeliveryOutcome::Accepted);
+        assert_eq!(debited(&f), 0);
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_product_defers_a_cash_delivery_with_everything_collected() {
+        let (f, product) = collected_cash_job(Some(14_900)).await;
+        product.down.store(true, std::sync::atomic::Ordering::SeqCst);
+
+        assert_eq!(deliver(&f).await, DeliveryOutcome::CheckUnavailable);
+        assert_nothing_written_by_delivery(&f);
+    }
+
+    #[tokio::test]
+    async fn a_retry_that_still_owes_the_credit_debits_the_cash_still_due() {
+        let (f, product) = two_pickups();
+        *product.cash_due.lock().unwrap() = Some(14_900);
+        assert!(collect(&f, PICKUP_A).await.unwrap());
+        f.assignments.rows.lock().unwrap()[0].status = AssignmentStatus::Completed;
+        product.down.store(true, std::sync::atomic::Ordering::SeqCst);
+
+        assert_eq!(deliver(&f).await, DeliveryOutcome::CheckUnavailable);
+        assert!(f.ledgers.saved.lock().unwrap().is_empty());
+
+        product.down.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(deliver(&f).await, DeliveryOutcome::Accepted);
+        assert_eq!(debited(&f), 14_900);
+    }
+
+    // ── Refused pickups reported as collected ────────────────────────────
+
+    #[tokio::test]
+    async fn a_pickup_the_store_refused_cannot_be_marked_collected() {
+        let (f, product) = two_pickups();
+        *product.refused.lock().unwrap() = vec![PICKUP_A];
+
+        assert!(!collect(&f, PICKUP_A).await.unwrap());
+        assert!(f.assignments.rows.lock().unwrap()[0].collected_refs.is_empty());
+        assert!(f.events.emitted.lock().unwrap().is_empty());
+        assert!(collect(&f, PICKUP_B).await.unwrap());
+    }
+
+    /// The store's word is re-checked at delivery, so a collection that could
+    /// not be checked is still recorded.
+    #[tokio::test]
+    async fn an_unreachable_product_does_not_block_a_collection() {
+        let (f, product) = two_pickups();
+        product.down.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(collect(&f, PICKUP_A).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn collecting_only_refused_pickups_delivers_nothing() {
+        for cash in [0, 38_900] {
+            let (f, product) = two_pickups();
+            f.assignments.rows.lock().unwrap()[0].cod_amount_cents = cash;
+            assert!(collect(&f, PICKUP_A).await.unwrap());
+            assert!(collect(&f, PICKUP_B).await.unwrap());
+            *product.refused.lock().unwrap() = vec![PICKUP_A, PICKUP_B];
+
+            assert_eq!(deliver(&f).await, DeliveryOutcome::NothingCollected, "cash {cash}");
+            assert_nothing_written_by_delivery(&f);
+        }
+    }
+
+    #[tokio::test]
+    async fn one_supplied_pickup_is_enough_to_deliver() {
+        let (f, product) = two_pickups();
+        assert!(collect(&f, PICKUP_A).await.unwrap());
+        assert!(collect(&f, PICKUP_B).await.unwrap());
+        *product.refused.lock().unwrap() = vec![PICKUP_B];
+
+        assert_eq!(deliver(&f).await, DeliveryOutcome::Accepted);
+        assert_eq!(f.ledgers.saved.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_retry_never_credits_a_job_whose_collections_were_all_refused() {
+        let (f, product) = two_pickups();
+        assert!(collect(&f, PICKUP_A).await.unwrap());
+        f.assignments.rows.lock().unwrap()[0].status = AssignmentStatus::Completed;
+        *product.refused.lock().unwrap() = vec![PICKUP_A, PICKUP_B];
+
+        assert_eq!(deliver(&f).await, DeliveryOutcome::NothingCollected);
+        assert!(f.ledgers.saved.lock().unwrap().is_empty());
+        assert!(!f.events.emitted.lock().unwrap().contains(&"delivered"));
     }
 
     #[tokio::test]

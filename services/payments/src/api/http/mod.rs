@@ -1,4 +1,6 @@
 pub mod invoices;
+#[cfg(test)]
+mod permission_tests;
 pub mod invoice_pdf;
 pub mod driver_cash;
 #[cfg(test)]
