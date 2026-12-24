@@ -12,9 +12,10 @@
 //! ## What it will and will not say
 //!
 //! It returns exactly what a menu and an order need: the vendor's name, tagline,
-//! address, position, items, delivery price and whether it takes web orders. It does **not** return the vendor's id-bearing internals —
-//! `commission_bps`, `payout_account`, `user_id` — because this response is
-//! world-readable and those are the terms of a commercial contract.
+//! address, position, items, delivery price and whether it takes web orders. It
+//! does **not** return the vendor's id-bearing internals — `commission_bps`,
+//! `payout_account`, `user_id` — because this response is world-readable and
+//! those are the terms of a commercial contract.
 //!
 //! An unpublished storefront is a plain 404, indistinguishable from one that
 //! does not exist. `public_enabled` is in the repository's WHERE clause rather
