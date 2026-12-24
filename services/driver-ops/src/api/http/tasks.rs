@@ -9,6 +9,7 @@ use logisticos_types::{TenantId, DriverId};
 use crate::{
     api::http::AppState,
     application::commands::{StartTaskCommand, CompleteTaskCommand, FailTaskCommand, LeaveTaskCommand},
+    domain::entities::TaskType,
 };
 use validator::Validate;
 
@@ -188,6 +189,38 @@ pub async fn internal_driver_contact(
         Some(phone) => Ok(Json(serde_json::json!({ "data": { "phone": phone } }))),
         None => Err(AppError::NotFound { resource: "Driver on shipment", id: shipment_id.to_string() }),
     }
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Leg {
+    Pickup,
+    Delivery,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct HolderQuery {
+    pub tenant_id: Uuid,
+    pub driver_id: Uuid,
+    pub leg: Leg,
+    pub task_id: Option<Uuid>,
+}
+
+/// `GET /v1/internal/shipments/:shipment_id/holder` — mesh-internal. POD asks it
+/// before a driver opens a proof. "No" is `holds: false`, never a 404.
+pub async fn internal_job_holder(
+    Path(shipment_id): Path<Uuid>,
+    Query(q): Query<HolderQuery>,
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let leg = match q.leg {
+        Leg::Pickup => TaskType::Pickup,
+        Leg::Delivery => TaskType::Delivery,
+    };
+    let holds = state.task_service
+        .driver_holds_job(q.tenant_id, q.driver_id, shipment_id, leg, q.task_id)
+        .await?;
+    Ok(Json(serde_json::json!({ "data": { "holds": holds } })))
 }
 
 /// `POST /v1/tasks/:id/arrive` — the driver is at the stop. Starts the grace

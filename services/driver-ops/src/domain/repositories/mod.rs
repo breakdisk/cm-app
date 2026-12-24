@@ -3,7 +3,7 @@ use chrono::{DateTime, NaiveDate, Utc};
 use logisticos_types::{DriverId, TenantId};
 use serde::Serialize;
 use uuid::Uuid;
-use crate::domain::entities::{Driver, DriverTask, DriverLocation, DutySession};
+use crate::domain::entities::{Driver, DriverTask, DriverLocation, DutySession, TaskType};
 
 /// A save that would have changed how an ended task ended.
 #[derive(Debug, thiserror::Error)]
@@ -77,6 +77,20 @@ pub trait TaskRepository: Send + Sync {
     /// the masked-call bridge. None when nobody does.
     async fn driver_phone_on_shipment(&self, _shipment_id: Uuid) -> anyhow::Result<Option<String>> {
         Ok(None)
+    }
+    /// Whether the driver holds this leg of the shipment: a live or completed
+    /// task of theirs, or an ended one that no other driver has taken over and
+    /// that they did not drop (a proof recorded offline may sync after the
+    /// task closed). `task_id` narrows it to that task.
+    async fn driver_holds_job(
+        &self,
+        _tenant_id: Uuid,
+        _driver_id: Uuid,
+        _shipment_id: Uuid,
+        _leg: TaskType,
+        _task_id: Option<Uuid>,
+    ) -> anyhow::Result<bool> {
+        anyhow::bail!("driver_holds_job is not supported by this repository")
     }
     async fn list_by_driver(&self, driver_id: &DriverId) -> anyhow::Result<Vec<DriverTask>>;
     async fn list_by_route(&self, route_id: Uuid) -> anyhow::Result<Vec<DriverTask>>;

@@ -86,6 +86,7 @@ pub fn router(state: Arc<AppState>) -> Router {
 fn internal_router() -> Router<Arc<AppState>> {
     logisticos_auth::internal::protect(Router::new()
         .route("/v1/internal/shipments/:shipment_id/driver-contact", get(tasks::internal_driver_contact))
+        .route("/v1/internal/shipments/:shipment_id/holder", get(tasks::internal_job_holder))
         .route("/v1/internal/home-leads/capacity", get(provider::internal_home_capacity))
         .route("/v1/internal/earnings/credits", post(credits::internal_credit))
         .route("/v1/internal/drivers/idle", get(idle::internal_idle_drivers)))

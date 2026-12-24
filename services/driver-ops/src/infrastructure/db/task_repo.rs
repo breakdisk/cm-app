@@ -146,6 +146,56 @@ impl TaskRepository for PgTaskRepository {
         Ok(phone.filter(|p| !p.trim().is_empty()))
     }
 
+    async fn driver_holds_job(
+        &self,
+        tenant_id: Uuid,
+        driver_id: Uuid,
+        shipment_id: Uuid,
+        leg: TaskType,
+        task_id: Option<Uuid>,
+    ) -> anyhow::Result<bool> {
+        let leg = match leg {
+            TaskType::Pickup => "pickup",
+            TaskType::Delivery => "delivery",
+        };
+        let holds = sqlx::query_scalar(
+            r#"SELECT EXISTS (
+                 SELECT 1
+                 FROM driver_ops.tasks t
+                 JOIN driver_ops.drivers d ON d.id = t.driver_id
+                 WHERE d.tenant_id = $1
+                   AND t.driver_id = $2
+                   AND t.shipment_id = $3
+                   AND t.task_type = $4
+                   AND ($5::uuid IS NULL OR t.id = $5)
+                   AND (
+                     t.status IN ('pending', 'in_progress', 'completed')
+                     OR (
+                       NOT EXISTS (
+                         SELECT 1 FROM driver_ops.tasks o
+                         WHERE o.shipment_id = t.shipment_id
+                           AND o.task_type = t.task_type
+                           AND o.driver_id <> t.driver_id
+                           AND o.status IN ('pending', 'in_progress', 'completed'))
+                       AND NOT EXISTS (
+                         SELECT 1 FROM driver_ops.job_drops j
+                         WHERE j.driver_id = t.driver_id
+                           AND j.shipment_id = t.shipment_id
+                           AND j.route_id = t.route_id)
+                     )
+                   )
+               )"#,
+        )
+        .bind(tenant_id)
+        .bind(driver_id)
+        .bind(shipment_id)
+        .bind(leg)
+        .bind(task_id)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(holds)
+    }
+
     async fn find_by_id(&self, id: Uuid) -> anyhow::Result<Option<DriverTask>> {
         let row = sqlx::query_as::<_, TaskRow>(
             r#"SELECT id, driver_id, route_id, shipment_id, task_type, sequence, status,
