@@ -25,6 +25,7 @@ import { keyboardOpen, useKeyboardHeight } from '../../hooks/useKeyboardHeight';
 import { readShipmentMessage, readShipmentPhoto, type PhotoReading } from '../../services/api/photoRead';
 import { speechAvailable, transcriptText } from './voice';
 import { useVoiceCapture } from './useVoiceCapture';
+import { VOICE_LANGUAGES, type VoiceLanguage } from './voiceLanguage';
 import { routePhoto, type PhotoHandoff } from './photoIntent';
 import { choosePhoto } from './photoPick';
 import {
@@ -431,6 +432,25 @@ export function AgentIntakePanel({ start, note, hasActiveJob, navigation, onClos
 
         <View style={s.footer}>
           {!!micStatus && <Text style={[s.status, !!voice.error && { color: M.amberText }]}>{micStatus}</Text>}
+          {micOn && canSpeak && (
+            <View style={s.languages} accessibilityRole="radiogroup" accessibilityLabel="Language you speak">
+              {(Object.keys(VOICE_LANGUAGES) as VoiceLanguage[]).map((code) => {
+                const on = voice.language === code;
+                return (
+                  <Pressable
+                    key={code}
+                    onPress={() => { if (!on) voice.switchLanguage(code); }}
+                    accessibilityRole="radio"
+                    accessibilityState={{ checked: on }}
+                    hitSlop={{ top: 8, bottom: 8 }}
+                    style={[s.language, on && s.languageOn]}
+                  >
+                    <Text style={[s.languageText, on && { color: M.accent }]}>{VOICE_LANGUAGES[code]}</Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+          )}
           <View style={s.inputRow}>
             {canSpeak && (
               <Pressable
@@ -526,6 +546,10 @@ const s = StyleSheet.create({
   dot:           { width: 7, height: 7, borderRadius: 4, backgroundColor: M.accent },
   footer:        { paddingHorizontal: 10, paddingTop: 8, paddingBottom: 10, borderTopWidth: 1, borderTopColor: M.hairline },
   status:        { fontSize: 12, lineHeight: 17, color: M.muted, marginBottom: 6, paddingHorizontal: 4 },
+  languages:     { flexDirection: 'row', gap: 8, marginBottom: 8, paddingHorizontal: 4 },
+  language:      { minHeight: 32, paddingHorizontal: 14, borderRadius: 16, justifyContent: 'center', borderWidth: 1, borderColor: M.hairlineStrong },
+  languageOn:    { backgroundColor: M.accentTint, borderColor: M.accentBorder },
+  languageText:  { fontSize: 13, color: M.muted },
   inputRow:      { flexDirection: 'row', alignItems: 'flex-end', gap: 6 },
   round:         { width: 44, height: 44, borderRadius: 14, alignItems: 'center', justifyContent: 'center', backgroundColor: M.accentTint, borderWidth: 1, borderColor: M.accentBorder },
   micLive:       { backgroundColor: M.accent, borderColor: M.accent, shadowColor: M.accent, shadowOpacity: 0.6, shadowRadius: 14, elevation: 8 },

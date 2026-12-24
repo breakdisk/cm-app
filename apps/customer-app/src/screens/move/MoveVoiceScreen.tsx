@@ -17,6 +17,7 @@ import {
   addVoiceListener, EMPTY_TRANSCRIPT, foldResult, isPause, requestVoicePermission, settle, shouldResume,
   startListening, stopListening, transcriptText, VOICE_MAX_MS, voiceErrorMessage, type Transcript,
 } from './voice';
+import { fallBackLanguage, loadVoiceLanguage } from './voiceLanguage';
 
 const BARS = [0, 1, 2, 3, 4, 5, 6];
 
@@ -63,6 +64,7 @@ export function MoveVoiceScreen({ navigation }: { navigation: any }) {
         // A pause — before the first word or between phrases — is not a
         // failure: the 'end' that follows listens again.
         if (isPause(e?.error) && !userStopped.current) return;
+        if (fallBackLanguage(e?.error)) return;
         failed.current = true;
         const message = voiceErrorMessage(e?.error, e?.message);
         if (message) setError(message);
@@ -77,7 +79,7 @@ export function MoveVoiceScreen({ navigation }: { navigation: any }) {
 
   useEffect(() => {
     let cancelled = false;
-    requestVoicePermission().then((granted) => {
+    Promise.all([requestVoicePermission(), loadVoiceLanguage()]).then(([granted]) => {
       if (cancelled) return;
       if (granted) begin();
       else setError(voiceErrorMessage('not-allowed'));

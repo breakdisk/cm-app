@@ -8,12 +8,14 @@ import {
   addVoiceListener, EMPTY_TRANSCRIPT, foldResult, isPause, requestVoicePermission, settle, shouldResume,
   startListening, stopListening, VOICE_MAX_MS, voiceErrorMessage, type Transcript,
 } from './voice';
+import { chooseVoiceLanguage, fallBackLanguage, loadVoiceLanguage, type VoiceLanguage } from './voiceLanguage';
 
 export function useVoiceCapture(enabled: boolean) {
   const [said, setSaid] = useState<Transcript>(EMPTY_TRANSCRIPT);
   const [listening, setListening] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [secondsLeft, setSecondsLeft] = useState(VOICE_MAX_MS / 1000);
+  const [language, setLanguage] = useState<VoiceLanguage>('en-PH');
   const startedAt = useRef(0);
   const userStopped = useRef(false);
   const failed = useRef(false);
@@ -29,6 +31,13 @@ export function useVoiceCapture(enabled: boolean) {
 
   const stop = useCallback(() => {
     userStopped.current = true;
+    stopListening();
+  }, []);
+
+  /** Listen for another language. A session under way ends, and its 'end' starts the next one in it. */
+  const switchLanguage = useCallback((next: VoiceLanguage) => {
+    chooseVoiceLanguage(next);
+    setLanguage(next);
     stopListening();
   }, []);
 
@@ -54,6 +63,7 @@ export function useVoiceCapture(enabled: boolean) {
       addVoiceListener('result', (e) => setSaid((prev) => foldResult(prev, e?.results?.[0]?.transcript, !!e?.isFinal))),
       addVoiceListener('error', (e) => {
         if (isPause(e?.error) && !userStopped.current) return;
+        if (fallBackLanguage(e?.error)) return;
         failed.current = true;
         const message = voiceErrorMessage(e?.error, e?.message);
         if (message) setError(message);
@@ -61,8 +71,9 @@ export function useVoiceCapture(enabled: boolean) {
       }),
     ];
     let cancelled = false;
-    requestVoicePermission().then((granted) => {
+    Promise.all([requestVoicePermission(), loadVoiceLanguage()]).then(([granted, saved]) => {
       if (cancelled) return;
+      setLanguage(saved);
       if (granted) begin();
       else setError(voiceErrorMessage('not-allowed'));
     });
@@ -85,5 +96,5 @@ export function useVoiceCapture(enabled: boolean) {
     return () => clearInterval(t);
   }, [listening]);
 
-  return { said, listening, error, secondsLeft, begin, stop, reset };
+  return { said, listening, error, secondsLeft, language, switchLanguage, begin, stop, reset };
 }
