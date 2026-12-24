@@ -4,6 +4,7 @@ import android.content.Context
 import android.util.Base64
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 import io.logisticos.driver.core.common.TaskSyncBus
 import io.logisticos.driver.core.database.dao.PodDao
@@ -56,6 +57,11 @@ class DeliveryRepository @Inject constructor(
     /** Dedicated client for R2 presigned PUT uploads — longer timeouts, no API interceptors. */
     @Named("r2_upload") private val r2HttpClient: OkHttpClient,
 ) {
+    private companion object {
+        /** Longer than an attempt on this screen takes; the worker keeps off until then. */
+        const val INLINE_HOLD_MS = 5L * 60 * 1_000
+    }
+
     /** Enqueue an item AND immediately kick a one-time worker so it ships
      *  within seconds of network return — not 15 min later on the next
      *  periodic tick. */
@@ -181,6 +187,25 @@ class DeliveryRepository @Inject constructor(
             )
         )
 
+        // Queued before the attempt, so it survives the app dying mid-upload, and
+        // held back from the worker meanwhile. Everything the replay needs beyond
+        // the proof row: the task row goes when another driver signs in here.
+        val row = SyncQueueEntity(
+            action = SyncAction.POD_SUBMIT,
+            payloadJson = Json.encodeToString(
+                confirmed + mapOf(
+                    "shipmentId" to shipmentId,
+                    "recipientName" to recipientName,
+                    "deliveryLat" to deliveryLat.toString(),
+                    "deliveryLng" to deliveryLng.toString(),
+                    "customerPhone" to customerPhone,
+                )
+            ),
+            createdAt = System.currentTimeMillis(),
+            nextRetryAt = System.currentTimeMillis() + INLINE_HOLD_MS,
+        )
+        val rowId = withContext(NonCancellable) { syncQueueDao.replaceDelivery(taskId, driverId, row) }
+
         return try {
             // 1. Initiate
             val initiateResp = podApi.initiate(
@@ -300,27 +325,15 @@ class DeliveryRepository @Inject constructor(
                 )
             }
 
+            syncQueueDao.remove(rowId)
             podId
         } catch (e: Exception) {
-            // Steps 1–6 failed (POD not yet on server). Enqueue a full POD_SUBMIT retry.
+            // Leave it to the worker, also when the screen was left meanwhile.
             android.util.Log.e("DeliveryRepository", "submitPod failed: ${e.javaClass.simpleName}: ${e.message}", e)
-            enqueueAndKick(
-                SyncQueueEntity(
-                    action = SyncAction.POD_SUBMIT,
-                    // Everything the replay needs beyond the proof row: the task
-                    // row goes when another driver signs in on this phone.
-                    payloadJson = Json.encodeToString(
-                        confirmed + mapOf(
-                            "shipmentId" to shipmentId,
-                            "recipientName" to recipientName,
-                            "deliveryLat" to deliveryLat.toString(),
-                            "deliveryLng" to deliveryLng.toString(),
-                            "customerPhone" to customerPhone,
-                        )
-                    ),
-                    createdAt = System.currentTimeMillis()
-                )
-            )
+            withContext(NonCancellable) {
+                syncQueueDao.release(rowId)
+                OutboundSyncWorker.kickOnce(context)
+            }
             throw e
         }
     }

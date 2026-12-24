@@ -20,8 +20,9 @@ import io.mockk.just
 import io.mockk.mockk
 import io.mockk.mockkObject
 import io.mockk.runs
-import io.mockk.slot
 import io.mockk.unmockkAll
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
@@ -41,8 +42,7 @@ class DeliveryCashRepositoryTest {
     private val podApi: PodApiService = mockk(relaxed = true)
     private val driverOpsApi: DriverOpsApiService = mockk(relaxed = true)
     private val session: SessionManager = mockk { every { getDriverId() } returns "A" }
-    private val queued = slot<SyncQueueEntity>()
-    private val queue: SyncQueueDao = mockk(relaxed = true) { coEvery { enqueue(capture(queued)) } returns 1L }
+    private val queue = FakeQueue()
     private val repo = DeliveryRepository(
         context, mockk<TaskDao>(relaxed = true), podDao, mockk<ShiftDao>(relaxed = true),
         queue, session, driverOpsApi, podApi,
@@ -56,17 +56,17 @@ class DeliveryCashRepositoryTest {
 
     @AfterEach fun tearDown() = unmockkAll()
 
-    private suspend fun deliver() = runCatching {
+    private suspend fun deliver(cents: Long = 50_000L) = runCatching {
         repo.submitPod(
             taskId = "t1", shipmentId = "s1", recipientName = "R",
             captureLat = 1.0, captureLng = 2.0, deliveryLat = 3.0, deliveryLng = 4.0,
             photoPath = null, signaturePath = null, otpCode = null,
-            codCollectedCents = 50_000L, deviceTimestamp = "2026-12-24T00:00:00Z",
+            codCollectedCents = cents, deviceTimestamp = "2026-12-24T00:00:00Z",
         )
     }
 
-    private fun queuedValue(key: String) =
-        Json.parseToJsonElement(queued.captured.payloadJson).jsonObject.getValue(key).jsonPrimitive.content
+    private fun queuedValue(key: String, row: SyncQueueEntity = queue.rows.single()) =
+        Json.parseToJsonElement(row.payloadJson).jsonObject.getValue(key).jsonPrimitive.content
 
     private fun accepted() {
         coEvery { podApi.initiate(any()) } returns InitiatePodResponse(
@@ -75,7 +75,8 @@ class DeliveryCashRepositoryTest {
     }
 
     private fun assertKept(action: SyncAction) {
-        assertEquals(action, queued.captured.action)
+        assertEquals(action, queue.rows.single().action)
+        assertEquals(0L, queue.rows.single().nextRetryAt) // due now
         assertEquals("50000", queuedValue("cashCollectedCents"))
         assertEquals("A", queuedValue("driverId"))
     }
@@ -111,12 +112,64 @@ class DeliveryCashRepositoryTest {
         assertEquals("pod1", queuedValue("podId"))
     }
 
+    @Test fun `the entry is there, held back, while the first attempt runs`() = runTest {
+        accepted()
+        coEvery { podApi.submit(any(), any()) } answers {
+            assertEquals("50000", queuedValue("cashCollectedCents"))
+            assertTrue(queue.rows.single().nextRetryAt > System.currentTimeMillis())
+            mockk(relaxed = true)
+        }
+
+        assertTrue(deliver().isSuccess)
+
+        coVerify(exactly = 1) { podApi.submit(any(), any()) }
+        assertTrue(queue.rows.isEmpty())
+    }
+
+    @Test fun `confirming again replaces the amount, and only this driver's`() = runTest {
+        coEvery { podApi.initiate(any()) } throws IOException("offline")
+        every { session.getDriverId() } returns "B"
+        deliver(10_000L)
+        every { session.getDriverId() } returns "A"
+        queue.enqueue(SyncQueueEntity(action = SyncAction.POD_SUBMIT, payloadJson = """{"taskId":"t1"}""", createdAt = 0L))
+        queue.enqueue(SyncQueueEntity(action = SyncAction.POD_SUBMIT, payloadJson = """{"taskId":"t2"}""", createdAt = 0L))
+
+        deliver(50_000L)
+        deliver(30_000L)
+
+        val amounts = queue.rows.filter { queuedValue("taskId", it) == "t1" }
+            .associate { queuedValue("driverId", it) to queuedValue("cashCollectedCents", it) }
+        assertEquals(mapOf("B" to "10000", "A" to "30000"), amounts)
+        assertEquals(3, queue.rows.size)
+    }
+
     @Test fun `cash is not taken without a signed-in driver`() = runTest {
         every { session.getDriverId() } returns null
 
         assertTrue(deliver().isFailure)
 
+        assertTrue(queue.rows.isEmpty())
         coVerify(exactly = 0) { podDao.insert(any()) }
         coVerify(exactly = 0) { podApi.initiate(any()) }
     }
+}
+
+/** The queue table; [replaceDelivery] is the real one. */
+private class FakeQueue : SyncQueueDao {
+    val rows = mutableListOf<SyncQueueEntity>()
+    private var lastId = 0L
+    private fun update(id: Long, change: (SyncQueueEntity) -> SyncQueueEntity) =
+        rows.replaceAll { if (it.id == id) change(it) else it }
+
+    override suspend fun enqueue(item: SyncQueueEntity) = (++lastId).also { rows += item.copy(id = it) }
+    override suspend fun getPendingItems(now: Long) = rows.filter { it.nextRetryAt <= now }
+    override suspend fun payloadsFor(action: SyncAction) = itemsFor(action).map { it.payloadJson }
+    override suspend fun itemsFor(action: SyncAction) = rows.filter { it.action == action }
+    override suspend fun release(id: Long) = update(id) { it.copy(nextRetryAt = 0) }
+    override suspend fun defer(id: Long, until: Long) = update(id) { it.copy(nextRetryAt = until) }
+    override suspend fun remove(id: Long) { rows.removeAll { it.id == id } }
+    override suspend fun markFailed(id: Long, error: String, nextRetry: Long) = update(id) { it.copy(nextRetryAt = nextRetry) }
+    override fun getPendingCount(): Flow<Int> = flowOf(rows.size)
+    override fun observeItems(): Flow<List<SyncQueueEntity>> = flowOf(rows)
+    override suspend fun resetAllBackoff() = rows.replaceAll { it.copy(nextRetryAt = 0) }
 }

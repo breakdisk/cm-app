@@ -19,6 +19,24 @@ interface SyncQueueDao {
     @Query("SELECT payloadJson FROM sync_queue WHERE action = :action")
     suspend fun payloadsFor(action: SyncAction): List<String>
 
+    @Query("SELECT * FROM sync_queue WHERE action = :action")
+    suspend fun itemsFor(action: SyncAction): List<SyncQueueEntity>
+
+    /** Queues a delivery in place of the one [driverId] confirmed before for the
+     *  same task: the server keeps the first amount it gets. Another driver's
+     *  entry stays; one from an older app version has no driver and no amount. */
+    @Transaction
+    suspend fun replaceDelivery(taskId: String, driverId: String, item: SyncQueueEntity): Long {
+        itemsFor(SyncAction.POD_SUBMIT).forEach { old ->
+            val payload = runCatching { Json.parseToJsonElement(old.payloadJson).jsonObject }.getOrNull()
+            val owner = payload?.get("driverId")?.jsonPrimitive?.content.orEmpty()
+            if (payload?.get("taskId")?.jsonPrimitive?.content == taskId && (owner.isBlank() || owner == driverId)) {
+                remove(old.id)
+            }
+        }
+        return enqueue(item)
+    }
+
     /** Makes a row held back for an inline attempt due now. */
     @Query("UPDATE sync_queue SET nextRetryAt = 0 WHERE id = :id")
     suspend fun release(id: Long)
