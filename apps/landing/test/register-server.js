@@ -10,6 +10,7 @@ const SERVER_BUILD = {
   react: "next/dist/compiled/react/react.react-server.js",
   "react/jsx-runtime": "next/dist/compiled/react/jsx-runtime.react-server.js",
   "react-dom": "next/dist/compiled/react-dom/react-dom.react-server.js",
+  "next/navigation": "next/dist/client/components/navigation.react-server",
 };
 const flight = "next/dist/compiled/react-server-dom-webpack/server.node";
 const resolve = Module._resolveFilename;

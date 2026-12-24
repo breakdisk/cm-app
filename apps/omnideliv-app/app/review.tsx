@@ -23,11 +23,8 @@ import { getBasket, removeLine, type BasketView } from "@/api/basket";
 import { checkout, classifyCheckoutError, type PaymentMethod } from "@/api/orders";
 import { openHostedCheckout } from "@/api/payment";
 import { currentDeliveryPoint, hasDeliveryPoint } from "@/deliveryPoint";
+import { currencySymbol, money } from "@/money";
 import { theme } from "@/theme";
-
-function peso(cents: number): string {
-  return `₱${(cents / 100).toFixed(2)}`;
-}
 
 export default function Review() {
   const { basketId } = useLocalSearchParams<{ basketId: string }>();
@@ -232,13 +229,13 @@ export default function Review() {
 
                   {/* The chosen options, priced. Without these a line reads as
                       the wrong price — the delta is already inside the unit
-                      price, so "Adobo ₱200" when the menu says ₱180 looks like
+                      price, so "Adobo 200" when the menu says 180 looks like
                       an error rather than the large one they picked. */}
                   {l.modifiers.map((m) => (
                     <Text key={m.option_id} style={{ color: theme.faint, fontSize: 11 }}>
                       {m.option_name}
                       {m.price_delta_cents !== 0
-                        ? ` (${m.price_delta_cents > 0 ? "+" : "−"}${peso(
+                        ? ` (${m.price_delta_cents > 0 ? "+" : "−"}${money(
                             Math.abs(m.price_delta_cents),
                           )})`
                         : ""}
@@ -253,7 +250,7 @@ export default function Review() {
                 </View>
 
                 <Text style={{ color: theme.text, fontSize: 13, fontWeight: "600" }}>
-                  {peso(l.subtotal_cents)}
+                  {money(l.subtotal_cents)}
                 </Text>
 
                 <Pressable
@@ -283,7 +280,7 @@ export default function Review() {
             <View style={{ flexDirection: "row", justifyContent: "space-between" }}>
               <Text style={{ color: theme.muted, fontSize: 12 }}>Goods</Text>
               <Text style={{ color: theme.text, fontSize: 14, fontWeight: "700" }}>
-                {peso(basket.goods_total_cents)}
+                {money(basket.goods_total_cents)}
               </Text>
             </View>
 
@@ -351,12 +348,12 @@ export default function Review() {
             >
               <Text style={{ color: theme.muted, fontSize: 12 }}>Tip for your courier</Text>
               <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
-                <Text style={{ color: theme.muted, fontSize: 13 }}>₱</Text>
+                <Text style={{ color: theme.muted, fontSize: 13 }}>{currencySymbol()}</Text>
                 <TextInput
                   value={tip}
                   onChangeText={setTip}
                   keyboardType="decimal-pad"
-                  accessibilityLabel="Tip amount in pesos"
+                  accessibilityLabel={`Tip amount in ${currencySymbol()}`}
                   style={{
                     color: theme.text,
                     fontSize: 14,

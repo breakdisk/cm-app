@@ -20,14 +20,11 @@
  * resolves a slug and a domain through one lookup, so `slug` here is really
  * "public handle, whichever kind".
  *
- * ## Why there is no basket
+ * ## Ordering
  *
- * Ordering needs a principal. The diner page has one — the table session, and
- * it is bounded by having to physically see a printed sticker, plus a per-table
- * session cap and a rate limit. A public link has neither bound: it is the open
- * internet. Minting an anonymous ordering principal from an unbounded public
- * page is a materially bigger security surface than ADR-0017 signed off, so
- * this page browses and shares, and ordering is a deliberate next step.
+ * Off unless the server says this store takes web orders; then the same menu is
+ * drawn by `StorefrontOrder`, which signs the customer in by phone before
+ * anything is sent. Without that answer the page is a menu only.
  */
 import type { Metadata } from "next";
 import { notFound } from "next/navigation";
@@ -35,6 +32,8 @@ import { MapPin, UtensilsCrossed } from "lucide-react";
 
 import { MenuList, type MenuItem } from "@/components/menu-list";
 import { ShareBar } from "@/components/share-bar";
+import { StorefrontOrder } from "@/components/storefront-order";
+import { DEFAULT_CURRENCY } from "@/lib/money";
 
 /**
  * Server-side only. `NEXT_PUBLIC_*` is inlined at build time; this runs on the
@@ -60,6 +59,14 @@ interface Storefront {
   vertical: string;
   slug: string | null;
   open: boolean;
+  /** These are all absent from an older server. */
+  currency?: string;
+  tenant_slug?: string | null;
+  lat?: number;
+  lng?: number;
+  delivery_fee_cents?: number;
+  max_delivery_km?: number;
+  ordering?: { enabled: boolean; reason: "off" | "closed" | null };
   items: PublicItem[];
 }
 
@@ -137,6 +144,17 @@ export default async function StorefrontPage({
   const s = await load(params.slug);
   if (!s) notFound();
 
+  const currency = s.currency ?? DEFAULT_CURRENCY;
+  const closed = !s.open || s.ordering?.reason === "closed";
+  const items = s.items.map((i) => ({
+    ...i,
+    photo_url: i.has_photo ? photoUrl(s, i.item_id) : null,
+  }));
+  const orderable =
+    !closed && s.ordering?.enabled && s.tenant_slug && s.delivery_fee_cents !== undefined
+      ? { tenantSlug: s.tenant_slug, feeCents: s.delivery_fee_cents }
+      : null;
+
   return (
     <main className="min-h-screen bg-[#050810]">
       <div className="mx-auto max-w-2xl px-4 py-8">
@@ -159,7 +177,7 @@ export default async function StorefrontPage({
             </div>
           </div>
 
-          {!s.open && (
+          {closed && (
             // The menu still renders. A closed restaurant wants its menu
             // findable — that is most of why this link exists.
             <p className="rounded-lg border border-amber-400/30 bg-amber-400/10 px-3 py-2 text-sm text-amber-300">
@@ -171,12 +189,22 @@ export default async function StorefrontPage({
         </header>
 
         <div className="py-6">
-          <MenuList
-            items={s.items.map((i) => ({
-              ...i,
-              photo_url: i.has_photo ? photoUrl(s, i.item_id) : null,
-            }))}
-          />
+          {orderable ? (
+            <StorefrontOrder
+              items={items}
+              currency={currency}
+              feeCents={orderable.feeCents}
+              maxKm={s.max_delivery_km ?? null}
+              store={{
+                vendor_id: s.vendor_id,
+                tenant_slug: orderable.tenantSlug,
+                handle: params.slug,
+                point: s.lat || s.lng ? { lat: s.lat ?? 0, lng: s.lng ?? 0 } : null,
+              }}
+            />
+          ) : (
+            <MenuList items={items} currency={currency} />
+          )}
         </div>
 
         <footer className="border-t border-white/10 py-6 text-center text-xs text-white/25">

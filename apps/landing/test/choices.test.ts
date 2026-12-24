@@ -35,7 +35,7 @@ const dish = { item_id: "rice", name: "Rice bowl", price_cents: 15000, category:
 
 const sheet = (error: string | null = null) =>
   renderToStaticMarkup(
-    createElement(ChoiceSheet, { item: dish, lines: [], vendorId: "v", busy: false, error, onAdd() {}, onClose() {} }),
+    createElement(ChoiceSheet, { item: dish, currency: "PHP", lines: [], vendorId: "v", busy: false, error, onAdd() {}, onClose() {} }),
   );
 
 test("only a dish with groups needs the sheet", () => {

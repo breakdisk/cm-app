@@ -11,7 +11,7 @@
 import { Text, View } from "react-native";
 
 import type { PaymentStatus } from "@/api/orders";
-import { peso } from "@/money";
+import { money } from "@/money";
 import { theme } from "@/theme";
 
 export interface ReceiptProps {
@@ -63,7 +63,7 @@ export function settlementLine(p: {
     return { text: "Nothing to pay. The restaurant couldn't take your order.", owed: false };
   }
   return {
-    text: `Please have ${peso(p.cod_amount_cents)} in cash ready.`,
+    text: `Please have ${money(p.cod_amount_cents)} in cash ready.`,
     owed: true,
   };
 }
@@ -94,23 +94,23 @@ export function Receipt(p: ReceiptProps) {
         gap: 8,
       }}
     >
-      <Line label="Goods" value={peso(p.goods_total_cents)} />
-      <Line label="Delivery fee" value={peso(p.delivery_fee_cents)} />
+      <Line label="Goods" value={money(p.goods_total_cents)} />
+      <Line label="Delivery fee" value={money(p.delivery_fee_cents)} />
       {/* Zero tip is shown rather than hidden: a missing line reads as a
           number that was rolled into something else. */}
-      <Line label="Tip" value={peso(p.tip_cents)} />
+      <Line label="Tip" value={money(p.tip_cents)} />
 
       <View style={{ height: 1, backgroundColor: theme.border, marginVertical: 2 }} />
 
       <View style={{ flexDirection: "row", justifyContent: "space-between" }}>
         <Text style={{ color: theme.text, fontSize: 14, fontWeight: "800" }}>Total</Text>
         <Text style={{ color: theme.text, fontSize: 14, fontWeight: "800" }}>
-          {peso(p.grand_total_cents)}
+          {money(p.grand_total_cents)}
         </Text>
       </View>
 
-      {notSupplied > 0 && <Line label="Not supplied by the store" value={`-${peso(notSupplied)}`} />}
-      {paidOnline > 0 && <Line label="Paid online" value={peso(paidOnline)} />}
+      {notSupplied > 0 && <Line label="Not supplied by the store" value={`-${money(notSupplied)}`} />}
+      {paidOnline > 0 && <Line label="Paid online" value={money(paidOnline)} />}
 
       <Text style={{ color: line.owed ? theme.amber : theme.faint, fontSize: 12 }}>
         {line.text}
