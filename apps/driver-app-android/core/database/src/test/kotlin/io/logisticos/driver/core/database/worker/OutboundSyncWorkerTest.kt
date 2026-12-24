@@ -9,6 +9,10 @@ import io.logisticos.driver.core.database.dao.SyncQueueDao
 import io.logisticos.driver.core.database.dao.TaskDao
 import io.logisticos.driver.core.database.entity.SyncAction
 import io.logisticos.driver.core.database.entity.SyncQueueEntity
+import io.logisticos.driver.core.database.entity.TaskStatus
+import io.logisticos.driver.core.network.service.InitiatePopData
+import io.logisticos.driver.core.network.service.InitiatePopResponse
+import io.logisticos.driver.core.network.service.SubmitPopRequest
 import io.logisticos.driver.core.network.auth.SessionManager
 import io.logisticos.driver.core.network.service.DriverOpsApiService
 import io.logisticos.driver.core.network.service.HubOpsApiService
@@ -17,11 +21,15 @@ import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
+import io.mockk.slot
 import kotlinx.coroutines.test.runTest
 import okhttp3.OkHttpClient
+import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
+import retrofit2.HttpException
+import retrofit2.Response
 
 class OutboundSyncWorkerTest {
 
@@ -168,4 +176,109 @@ class OutboundSyncWorkerTest {
         coVerify(atLeast = 1) { syncQueueDao.remove(6L) }
         coVerify(exactly = 0) { podApi.initiate(any()) }
     }
+
+    // ── Cash collected at pickup ────────────────────────────────────────────
+
+    private fun queuedPickup(extra: String = ""","cashCollectedCents":"50000"""") {
+        coEvery { syncQueueDao.getPendingItems(any()) } returns listOf(
+            item(9L, SyncAction.POP_SUBMIT, """{"taskId":"t1","shipmentId":"s1"$extra}""")
+        )
+        coEvery { podApi.initiatePop(any()) } returns InitiatePopResponse(
+            InitiatePopData(popId = "p1", geofenceVerified = true, status = "draft")
+        )
+    }
+
+    private fun refusal(body: String) = HttpException(Response.error<Any>(422, body.toResponseBody()))
+
+    @Test
+    fun `a queued pickup sends the amount confirmed at that moment`() = runTest {
+        queuedPickup()
+        val sent = slot<SubmitPopRequest>()
+        coEvery { podApi.submitPop("p1", capture(sent)) } returns Unit
+
+        buildWorker().doWork()
+
+        assertEquals(50_000L, sent.captured.cashCollectedCents)
+    }
+
+    @Test
+    fun `a refused queued pickup is reopened with the reason, not retried`() = runTest {
+        queuedPickup()
+        coEvery { podApi.submitPop(any(), any()) } throws
+            refusal("""{"error":{"code":"BOX_NOT_PAID","message":"Box is not paid"}}""")
+
+        assertEquals(Result.success(), buildWorker().doWork())
+
+        coVerify { taskDao.updateStatus("t1", TaskStatus.IN_PROGRESS) }
+        coVerify { taskDao.setPickupRefusal("t1", "Box is not paid") }
+        coVerify(atLeast = 1) { syncQueueDao.remove(9L) }
+        coVerify(exactly = 0) { driverOpsApi.completeTask(any(), any()) }
+        coVerify(exactly = 0) { syncQueueDao.markFailed(any(), any(), any()) }
+    }
+
+    @Test
+    fun `an already submitted pickup still completes the task`() = runTest {
+        queuedPickup()
+        coEvery { podApi.submitPop(any(), any()) } throws
+            refusal("""{"error":{"code":"BUSINESS_RULE_VIOLATION","message":"Business rule violation: POP has already been submitted"}}""")
+
+        buildWorker().doWork()
+
+        coVerify { driverOpsApi.completeTask("t1", any()) }
+        coVerify(exactly = 0) { taskDao.setPickupRefusal(any(), any()) }
+    }
+
+    @Test
+    fun `a queued pickup holding cash never expires`() = runTest {
+        val old = item(
+            11L, SyncAction.POP_SUBMIT,
+            """{"taskId":"t1","shipmentId":"s1","cashCollectedCents":"50000"}""",
+            createdAt = System.currentTimeMillis() - 10 * OutboundSyncWorker.EXPIRY_MS,
+        )
+        coEvery { syncQueueDao.getPendingItems(any()) } returns listOf(old)
+        coEvery { podApi.initiatePop(any()) } throws java.io.IOException("offline")
+
+        buildWorker().doWork()
+
+        coVerify(exactly = 0) { syncQueueDao.remove(11L) }
+        coVerify(exactly = 0) { taskDao.markSyncFailed(any()) }
+        coVerify { syncQueueDao.markFailed(eq(11L), any(), any()) }
+    }
+
+    @Test
+    fun `another driver's queued pickup is left alone, and goes out under its own`() = runTest {
+        queuedPickup(""","driverId":"A","cashCollectedCents":"50000"""")
+        every { sessionManager.getDriverId() } returns "B"
+
+        assertEquals(Result.success(), buildWorker().doWork())
+
+        coVerify(exactly = 0) { podApi.initiatePop(any()) }
+        coVerify(exactly = 0) { syncQueueDao.remove(any()) }
+        coVerify(exactly = 0) { syncQueueDao.markFailed(any(), any(), any()) }
+        coVerify { syncQueueDao.defer(9L, match { it > System.currentTimeMillis() }) }
+
+        every { sessionManager.getDriverId() } returns "A"
+        buildWorker().doWork()
+
+        coVerify(exactly = 1) { podApi.submitPop("p1", any()) }
+        coVerify { syncQueueDao.remove(9L) }
+    }
+
+    @Test
+    fun `another driver's old row holding cash is not expired`() = runTest {
+        every { sessionManager.getDriverId() } returns null
+        coEvery { syncQueueDao.getPendingItems(any()) } returns listOf(
+            item(
+                12L, SyncAction.POP_SUBMIT,
+                """{"taskId":"t1","shipmentId":"s1","driverId":"A","cashCollectedCents":"50000"}""",
+                createdAt = System.currentTimeMillis() - 10 * OutboundSyncWorker.EXPIRY_MS,
+            )
+        )
+
+        buildWorker().doWork()
+
+        coVerify(exactly = 0) { syncQueueDao.remove(any()) }
+        coVerify(exactly = 0) { taskDao.markSyncFailed(any()) }
+    }
 }
+

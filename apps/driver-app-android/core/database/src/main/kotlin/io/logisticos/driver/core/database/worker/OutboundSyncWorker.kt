@@ -88,6 +88,11 @@ class OutboundSyncWorker @AssistedInject constructor(
         var failed = 0
         pending.forEach { item ->
             try {
+                if (isAnotherDriversPickup(item)) {
+                    // Kept for its driver; deferred so it cannot fill the page.
+                    syncQueueDao.defer(item.id, System.currentTimeMillis() + OTHER_DRIVER_DEFER_MS)
+                    return@forEach
+                }
                 processItem(item)
                 syncQueueDao.remove(item.id)
             } catch (e: Exception) {
@@ -124,6 +129,16 @@ class OutboundSyncWorker @AssistedInject constructor(
      */
     private fun isExpired(item: SyncQueueEntity): Boolean =
         item.createdAt < System.currentTimeMillis() - EXPIRY_MS
+
+    /** A proof of pickup is charged to whoever's token sends it. An expired one
+     *  without cash is left to processItem, which only discards it. */
+    private fun isAnotherDriversPickup(item: SyncQueueEntity): Boolean {
+        if (item.action != SyncAction.POP_SUBMIT) return false
+        val payload = runCatching { Json.parseToJsonElement(item.payloadJson).jsonObject }.getOrNull()
+        val driver = payload?.get("driverId")?.jsonPrimitive?.contentOrNull
+        if (driver.isNullOrBlank() || driver == sessionManager.getDriverId()) return false
+        return !isExpired(item) || !payload["cashCollectedCents"]?.jsonPrimitive?.contentOrNull.isNullOrBlank()
+    }
 
     private suspend fun processItem(item: SyncQueueEntity) {
         val payload = runCatching { Json.parseToJsonElement(item.payloadJson).jsonObject }.getOrNull()
@@ -373,7 +388,8 @@ class OutboundSyncWorker @AssistedInject constructor(
             SyncAction.POP_SUBMIT -> {
                 val taskId     = payload["taskId"]?.jsonPrimitive?.contentOrNull
                     ?: run { syncQueueDao.remove(item.id); return }
-                if (isExpired(item)) {
+                // Never for one holding cash: it is the only record the driver took it.
+                if (isExpired(item) && payload["cashCollectedCents"]?.jsonPrimitive?.contentOrNull.isNullOrBlank()) {
                     android.util.Log.w(
                         "OutboundSyncWorker",
                         "POP_SUBMIT for $taskId exceeded the ${EXPIRY_MS / 86_400_000}-day retry window — abandoning"
@@ -407,18 +423,28 @@ class OutboundSyncWorker @AssistedInject constructor(
                 val boxQuantity        = payload["boxQuantity"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }?.toIntOrNull()
                 val dimensionIntegrity = payload["dimensionIntegrity"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
 
-                val popResp = podApi.initiatePop(
-                    InitiatePopRequest(
-                        shipmentId      = shipmentId,
-                        taskId          = taskId,
-                        captureLat      = captureLat,
-                        captureLng      = captureLng,
-                        pickupLat       = pickupLat,
-                        pickupLng       = pickupLng,
-                        deviceTimestamp = deviceTs,
-                        serviceCode     = serviceCode,
+                // As confirmed by the driver then; absent on items from older builds.
+                val cashCents = payload["cashCollectedCents"]?.jsonPrimitive?.contentOrNull?.toLongOrNull()
+
+                val popResp = try {
+                    podApi.initiatePop(
+                        InitiatePopRequest(
+                            shipmentId      = shipmentId,
+                            taskId          = taskId,
+                            captureLat      = captureLat,
+                            captureLng      = captureLng,
+                            pickupLat       = pickupLat,
+                            pickupLng       = pickupLng,
+                            deviceTimestamp = deviceTs,
+                            serviceCode     = serviceCode,
+                        )
                     )
-                )
+                } catch (e: retrofit2.HttpException) {
+                    val refused = PickupRejection.of(e) as? PickupRejection.Refused ?: throw e
+                    taskDao.reopenRefusedPickup(taskId, refused.reason)
+                    syncQueueDao.remove(item.id)
+                    return
+                }
                 val popId = popResp.data.popId
 
                 // Upload pickup photo to R2 if one was captured offline.
@@ -461,22 +487,35 @@ class OutboundSyncWorker @AssistedInject constructor(
                     }
                 }
 
-                podApi.submitPop(
-                    popId,
-                    SubmitPopRequest(
-                        scannedBarcode     = scannedBarcode,
-                        deviceTimestamp    = deviceTs,
-                        photoS3Key         = photoS3Key,
-                        photoSizeBytes     = photoSizeBytes,
-                        verifiedLengthCm   = verifiedLengthCm,
-                        verifiedWidthCm    = verifiedWidthCm,
-                        verifiedHeightCm   = verifiedHeightCm,
-                        verifiedCbm        = verifiedCbm,
-                        volumetricWeightKg = volumetricWeightKg,
-                        boxQuantity        = boxQuantity,
-                        dimensionIntegrity = dimensionIntegrity,
+                try {
+                    podApi.submitPop(
+                        popId,
+                        SubmitPopRequest(
+                            cashCollectedCents = cashCents,
+                            scannedBarcode     = scannedBarcode,
+                            deviceTimestamp    = deviceTs,
+                            photoS3Key         = photoS3Key,
+                            photoSizeBytes     = photoSizeBytes,
+                            verifiedLengthCm   = verifiedLengthCm,
+                            verifiedWidthCm    = verifiedWidthCm,
+                            verifiedHeightCm   = verifiedHeightCm,
+                            verifiedCbm        = verifiedCbm,
+                            volumetricWeightKg = volumetricWeightKg,
+                            boxQuantity        = boxQuantity,
+                            dimensionIntegrity = dimensionIntegrity,
+                        )
                     )
-                )
+                } catch (e: retrofit2.HttpException) {
+                    when (val rejection = PickupRejection.of(e)) {
+                        null -> throw e
+                        PickupRejection.AlreadySubmitted -> Unit // carry on to completion
+                        is PickupRejection.Refused -> {
+                            taskDao.reopenRefusedPickup(taskId, rejection.reason)
+                            syncQueueDao.remove(item.id)
+                            return
+                        }
+                    }
+                }
                 android.util.Log.d(
                     "OutboundSyncWorker",
                     "POP submitted: pop_id=$popId task=$taskId has_photo=${photoS3Key != null}"
@@ -607,6 +646,8 @@ class OutboundSyncWorker @AssistedInject constructor(
 
         /** Retry window for queued items before they are abandoned — 7 days. */
         const val EXPIRY_MS = 7L * 24 * 60 * 60 * 1_000
+
+        private const val OTHER_DRIVER_DEFER_MS = 5L * 60 * 1_000
 
         private fun networkConstraints() = Constraints.Builder()
             .setRequiredNetworkType(NetworkType.CONNECTED)
