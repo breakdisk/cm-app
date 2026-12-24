@@ -7,6 +7,8 @@
 //! DATABASE_URL is unset; fatal in CI, where a missing database means the
 //! harness broke and a green pass over nothing would be worse than no test.
 
+mod common;
+
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -54,23 +56,6 @@ async fn pool() -> Option<PgPool> {
     }
 }
 
-/// driver-ops stand-in: the driver holds the job.
-struct Holds;
-
-#[async_trait]
-impl logisticos_pod::domain::repositories::JobHolderSource for Holds {
-    async fn holds(
-        &self,
-        _tenant_id: Uuid,
-        _shipment_id: Uuid,
-        _driver_id: Uuid,
-        _leg: logisticos_pod::domain::repositories::JobLeg,
-        _task_id: Option<Uuid>,
-    ) -> anyhow::Result<bool> {
-        Ok(true)
-    }
-}
-
 fn service(pool: &PgPool) -> PodService {
     service_with(pool, None)
 }
@@ -90,7 +75,7 @@ fn service_with(
         ctx,
         DeliveryPinPolicy::default(),
     )
-    .checking_job_holder(Some(Arc::new(Holds)), Default::default())
+    .checking_job_holder(Some(Arc::new(common::Holds)), Default::default())
 }
 
 fn pod_for(tenant: Uuid) -> ProofOfDelivery {

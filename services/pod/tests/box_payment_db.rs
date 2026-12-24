@@ -3,6 +3,8 @@
 //! Needs Postgres with the pod migrations applied. Skipped locally when
 //! DATABASE_URL is unset; fatal in CI.
 
+mod common;
+
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -91,23 +93,6 @@ async fn pool() -> Option<PgPool> {
     }
 }
 
-/// driver-ops stand-in: the driver holds the job.
-struct Holds;
-
-#[async_trait]
-impl logisticos_pod::domain::repositories::JobHolderSource for Holds {
-    async fn holds(
-        &self,
-        _tenant_id: Uuid,
-        _shipment_id: Uuid,
-        _driver_id: Uuid,
-        _leg: logisticos_pod::domain::repositories::JobLeg,
-        _task_id: Option<Uuid>,
-    ) -> anyhow::Result<bool> {
-        Ok(true)
-    }
-}
-
 struct App {
     router: Router,
     token: String,
@@ -127,7 +112,7 @@ fn app(pool: &PgPool, booking: &Booking, required: bool) -> App {
         DeliveryPinPolicy::default(),
     )
     .requiring_box_payment(required)
-    .checking_job_holder(Some(Arc::new(Holds)), Default::default());
+    .checking_job_holder(Some(Arc::new(common::Holds)), Default::default());
     let jwt = Arc::new(JwtService::new(SECRET, 3600, 86_400));
     let claims = Claims::new(
         Uuid::new_v4(), booking.tenant, "demo".into(), "growth".into(), "d@test.invalid".into(),

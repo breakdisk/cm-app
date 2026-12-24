@@ -3,6 +3,8 @@
 //! Needs Postgres with the pod migrations applied. Skipped locally when
 //! DATABASE_URL is unset; fatal in CI.
 
+mod common;
+
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -71,7 +73,8 @@ async fn submit(pool: &PgPool, service_code: &str, extra: serde_json::Value)
         Arc::new(NoOpSmsAdapter),
         None,
         DeliveryPinPolicy::default(),
-    );
+    )
+    .checking_job_holder(Some(Arc::new(common::Holds)), Default::default());
     let mut body = serde_json::json!({ "pop_id": pop.id, "scanned_barcode": "CM-1" });
     for (k, v) in extra.as_object().expect("object") {
         body[k] = v.clone();
