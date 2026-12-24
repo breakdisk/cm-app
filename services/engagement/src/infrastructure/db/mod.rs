@@ -245,6 +245,35 @@ impl NotificationDb {
     }
 
     /// Whether a notification with this id has been recorded for the tenant.
+    /// Files the notification under its own id before it is sent. False means
+    /// that id is already sent or going out. One that failed can be claimed again.
+    pub async fn claim_notification(&self, n: &Notification) -> anyhow::Result<bool> {
+        let claimed = sqlx::query(
+            r#"
+            INSERT INTO engagement.notifications AS n (
+                id, tenant_id, customer_id, channel, recipient,
+                template_id, rendered_body, subject, status, priority, queued_at
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'queued', $9, $10)
+            ON CONFLICT (id) DO UPDATE SET status = 'queued'
+                WHERE n.status = 'failed' AND n.tenant_id = EXCLUDED.tenant_id
+            "#,
+        )
+        .bind(n.id)
+        .bind(n.tenant_id)
+        .bind(n.customer_id)
+        .bind(channel_str(&n.channel))
+        .bind(&n.recipient)
+        .bind(&n.template_id)
+        .bind(&n.rendered_body)
+        .bind(&n.subject)
+        .bind(priority_str(&n.priority))
+        .bind(n.queued_at)
+        .execute(&self.pool)
+        .await?;
+
+        Ok(claimed.rows_affected() == 1)
+    }
+
     pub async fn notification_exists(&self, tenant_id: Uuid, id: Uuid) -> anyhow::Result<bool> {
         Ok(sqlx::query_scalar::<_, bool>(
             "SELECT EXISTS (SELECT 1 FROM engagement.notifications WHERE id = $1 AND tenant_id = $2)",
@@ -420,6 +449,37 @@ impl NotificationDb {
             "#
         )
         .bind(id)
+        .bind(tenant_id)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        Ok(row.map(TemplateRow::into_template))
+    }
+
+    /// The active template of that name for the channel: the tenant's own
+    /// before the platform's, and the newest where a seed was repeated.
+    pub async fn find_template_by_slug(
+        &self,
+        slug:      &str,
+        channel:   NotificationChannel,
+        tenant_id: Uuid,
+    ) -> anyhow::Result<Option<NotificationTemplate>> {
+        let row = sqlx::query_as::<_, TemplateRow>(
+            r#"
+            SELECT id, tenant_id, template_id, channel, language,
+                   subject, body, variables, is_active
+            FROM engagement.notification_templates
+            WHERE template_id = $1
+              AND channel = $2
+              AND (tenant_id = $3 OR tenant_id IS NULL)
+              AND language = 'en'
+              AND is_active
+            ORDER BY tenant_id NULLS LAST, created_at DESC
+            LIMIT 1
+            "#,
+        )
+        .bind(slug)
+        .bind(channel_str(&channel))
         .bind(tenant_id)
         .fetch_optional(&self.pool)
         .await?;

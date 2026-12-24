@@ -36,6 +36,7 @@ async fn marketing() -> (HttpActionExecutor, Arc<Mutex<Vec<Value>>>) {
         http:           reqwest::Client::new(),
         outbound:       OutboundClient::new(WEBHOOK_TIMEOUT).expect("outbound client"),
         engagement_url: String::new(),
+        internal_secret: String::new(),
         order_url:      String::new(),
         dispatch_url:   String::new(),
         marketing_url:  url,

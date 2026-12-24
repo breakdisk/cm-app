@@ -50,6 +50,8 @@ struct HttpActionExecutor {
     /// For the URL a tenant puts on a `WebhookCall` action.
     outbound:       OutboundClient,
     engagement_url: String,
+    /// Sent to engagement's send route. Empty: customers are not notified.
+    internal_secret: String,
     order_url:      String,
     dispatch_url:   String,
     marketing_url:  String,
@@ -61,12 +63,21 @@ struct HttpActionExecutor {
 impl ActionExecutor for HttpActionExecutor {
     async fn notify_customer(
         &self,
+        send_id: Uuid,
         _tenant_id: Uuid,
         customer_id: Uuid,
         channel: &str,
         template_id: &str,
         ctx: &crate::domain::entities::rule::RuleContext,
     ) -> anyhow::Result<()> {
+        if self.internal_secret.is_empty() {
+            tracing::error!(
+                "{} is not set — customers cannot be notified",
+                logisticos_auth::internal::SECRET_ENV
+            );
+            anyhow::bail!("notify_customer: no internal secret configured");
+        }
+
         // Resolve the customer's contact address from CDP before calling engagement.
         // The engagement service requires a non-empty recipient (phone or email).
         let profile_resp = self.http
@@ -98,8 +109,10 @@ impl ActionExecutor for HttpActionExecutor {
         }
 
         let res = self.http
-            .post(format!("{}/v1/notifications", self.engagement_url))
+            .post(format!("{}/v1/internal/notifications/send", self.engagement_url))
+            .header(logisticos_auth::internal::HEADER, &self.internal_secret)
             .json(&serde_json::json!({
+                "id":           send_id,
                 "customer_id":  customer_id,
                 "tenant_id":    ctx.tenant_id,
                 "channel":      channel,
@@ -329,6 +342,7 @@ pub async fn run() -> anyhow::Result<()> {
         http:           service_client()?,
         outbound:       OutboundClient::new(WEBHOOK_TIMEOUT)?,
         engagement_url: urls.engagement,
+        internal_secret: logisticos_auth::internal::secret(),
         order_url:      urls.order_intake,
         dispatch_url:   urls.dispatch,
         marketing_url:  urls.marketing,
@@ -1123,6 +1137,7 @@ mod webhook_call_tests {
             http:           reqwest::Client::new(),
             outbound,
             engagement_url: String::new(),
+            internal_secret: String::new(),
             order_url:      String::new(),
             dispatch_url:   String::new(),
             marketing_url:  String::new(),

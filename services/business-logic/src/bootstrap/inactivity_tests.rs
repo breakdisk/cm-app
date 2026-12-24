@@ -43,7 +43,7 @@ impl Recorder {
 
 #[async_trait::async_trait]
 impl ActionExecutor for Recorder {
-    async fn notify_customer(&self, _: Uuid, _: Uuid, _: &str, _: &str, _: &RuleContext) -> anyhow::Result<()> {
+    async fn notify_customer(&self, _: Uuid, _: Uuid, _: Uuid, _: &str, _: &str, _: &RuleContext) -> anyhow::Result<()> {
         self.record("notify")
     }
     async fn reschedule_delivery(&self, _: Uuid, _: u32) -> anyhow::Result<()> {
