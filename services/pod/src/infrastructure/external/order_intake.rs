@@ -10,7 +10,7 @@
 use async_trait::async_trait;
 use uuid::Uuid;
 
-use crate::domain::repositories::{ShipmentBillingContext, ShipmentBillingContextSource};
+use crate::domain::repositories::{PickupDue, ShipmentBillingContext, ShipmentBillingContextSource};
 
 /// Wall-clock ceiling for the lookup. A hung order-intake becomes a fast error,
 /// which initiate turns into a 503 (the driver app retries), rather than a hung
@@ -50,6 +50,19 @@ struct BillingContextResponse {
     /// The booker (`shipment.merchant_id`).
     #[serde(default)]
     merchant_id:          Option<Uuid>,
+    /// "parcel" | "box" | "move" for a customer's booking.
+    #[serde(default)]
+    booking_kind:         Option<String>,
+    /// The price fixed at booking.
+    #[serde(default)]
+    fee_cents:            Option<i64>,
+    #[serde(default)]
+    fee_currency:         Option<String>,
+    #[serde(default)]
+    currency:             Option<String>,
+    /// Absent from an order-intake that predates the box payment fields.
+    #[serde(default)]
+    paid_online:          Option<bool>,
 }
 
 #[async_trait]
@@ -112,11 +125,22 @@ fn context_from_response(
         )
     })?;
 
+    // A box with a stored price not paid online is collected at pickup.
+    let due = resp.paid_online.map(|paid_online| PickupDue {
+        cents: match (resp.booking_kind.as_deref(), resp.fee_cents) {
+            (Some("box"), Some(fee)) if !paid_online => fee.max(0),
+            _ => 0,
+        },
+        currency: resp.fee_currency.or(resp.currency).unwrap_or_else(|| "PHP".into()),
+        paid_online,
+    });
+
     Ok(ShipmentBillingContext {
         service_code,
         declared_value_cents: resp.declared_value_cents,
         customer_phone:       resp.customer_phone,
         merchant_id:          resp.merchant_id,
+        due,
     })
 }
 
@@ -131,7 +155,34 @@ mod tests {
             customer_phone: Some("+639171234567".into()),
             tenant_id: tenant,
             merchant_id: None,
+            booking_kind: None,
+            fee_cents: None,
+            fee_currency: None,
+            currency: Some("PHP".into()),
+            paid_online: None,
         }
+    }
+
+    #[test]
+    fn only_an_unpaid_box_with_a_stored_price_has_something_due() {
+        let t = Uuid::new_v4();
+        let due = |kind: Option<&str>, fee, paid| {
+            let r = BillingContextResponse {
+                booking_kind: kind.map(Into::into),
+                fee_cents: fee,
+                fee_currency: fee.map(|_| "AED".into()),
+                paid_online: paid,
+                ..resp(Some(t))
+            };
+            context_from_response(t, Uuid::new_v4(), r).expect("owned").due.map(|d| (d.cents, d.currency))
+        };
+        let aed = |c| Some((c, "AED".to_string()));
+        assert_eq!(due(Some("box"), Some(50_000), Some(false)), aed(50_000));
+        assert_eq!(due(Some("box"), Some(50_000), Some(true)), aed(0));
+        assert_eq!(due(Some("parcel"), Some(50_000), Some(false)), aed(0));
+        assert_eq!(due(Some("box"), None, Some(false)), Some((0, "PHP".into())));
+        // An older order-intake: not known, not zero.
+        assert_eq!(due(Some("box"), Some(50_000), None), None);
     }
 
     #[test]

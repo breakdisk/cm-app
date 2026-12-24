@@ -23,6 +23,7 @@ use crate::application::{
     services::shipment_service::ShipmentService,
 };
 use crate::domain::entities::address_code::AddressCode;
+use crate::domain::entities::shipment::PaymentRequirement;
 use crate::domain::value_objects::customer_price::changed_price;
 use crate::domain::value_objects::cancel_authority::{is_tenant_wide, ActingAs, Actor};
 use crate::domain::value_objects::cancellation_policy::CancelTier;
@@ -675,6 +676,9 @@ async fn get_shipment_billing(
 
     // A customer's booking is billed the price fixed then, nothing on top.
     let stored = s.svc.repo.booking_fee(id).await.map_err(AppError::Internal)?;
+    let booking_kind = s.svc.repo.booking_kind(id).await.map_err(AppError::Internal)?;
+    let fee_cents = stored.as_ref().map(|f| f.0);
+    let fee_currency = stored.as_ref().map(|f| f.1.clone());
     let (base_freight, fuel_surcharge, insurance, currency) = match stored {
         Some((fee, currency)) => (fee, 0, 0, currency),
         None => {
@@ -707,6 +711,19 @@ async fn get_shipment_billing(
         "customer_phone":       shipment.customer_phone,
         "service_code":         shipment.service_type.as_str(),
         "declared_value_cents": shipment.declared_value.map(|v| v.amount),
+        // Paying for a box at pickup: pod works out what the driver collects,
+        // payments who the receipt is for.
+        "booking_kind":         booking_kind,
+        "fee_cents":            fee_cents,
+        "fee_currency":         fee_currency,
+        "paid_online":          shipment.payment_status == PaymentRequirement::Paid,
+        "booked_by_customer":   shipment.booked_by_customer,
+        // Who booked, and so pays. `customer_name`/`customer_phone` on a
+        // shipment are the recipient's; the sender's contact is not stored.
+        // A customer's own booking carries the booker's email.
+        "booker_name":          None::<String>,
+        "booker_email":         shipment.customer_email.filter(|_| shipment.booked_by_customer),
+        "booker_phone":         None::<String>,
     }))))
 }
 

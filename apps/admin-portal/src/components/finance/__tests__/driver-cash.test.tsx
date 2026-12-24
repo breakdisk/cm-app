@@ -4,7 +4,6 @@ import { NextIntlClientProvider } from "next-intl";
 import type { ReactElement } from "react";
 import en from "../../../../messages/en.json";
 import ar from "../../../../messages/ar.json";
-import { RecordCashDialog } from "../driver-cash";
 import { cashErrorKey, parseCashAmount } from "@/lib/finance/driver-cash";
 
 let permissions: string[] = [];
@@ -12,9 +11,20 @@ jest.mock("@/hooks/usePermissions", () => ({
   usePermissions: () => ({ loading: false, hasPermission: (p: string) => permissions.includes(p) }),
 }));
 
+// What the dialog hands the hook is what Escape calls.
+let escape = () => {};
+jest.mock("@/lib/hooks/use-dialog-a11y", () => ({
+  useDialogA11y: (_open: boolean, onClose: () => void) => {
+    escape = onClose;
+    return { current: null };
+  },
+}));
+
 // Required after the mock: an imported `jest` does not get hoisted above imports.
 // eslint-disable-next-line @typescript-eslint/no-require-imports
 const CashPage = require("@/app/(dashboard)/finance/cash/page").default as () => ReactElement;
+// eslint-disable-next-line @typescript-eslint/no-require-imports
+const { Dialog, RecordCashDialog } = require("../driver-cash") as typeof import("../driver-cash");
 
 function render(node: ReactElement, locale: "en" | "ar" = "en") {
   return renderToStaticMarkup(
@@ -37,11 +47,27 @@ describe("/finance/cash", () => {
 
   it("opens the hand-in dialog with what the driver holds filled in", () => {
     const html = render(
-      <RecordCashDialog driverId="d1" name="Juan" heldCents={38_900} onClose={() => {}} onDone={() => {}} />,
+      <RecordCashDialog driverId="d1" name="Juan" heldCents={38_900} currency="AED" onClose={() => {}} onDone={() => {}} />,
     );
+    expect(html).toContain("AED");
     expect(html).toContain('role="dialog"');
     expect(html).toContain('value="389.00"');
     expect(html).toContain(en.cash.confirmReceived);
+  });
+});
+
+describe("a cash dialog", () => {
+  it("does not close while its request is running", () => {
+    let closed = 0;
+    const onClose = () => {
+      closed += 1;
+    };
+    render(<Dialog title="t" busy onClose={onClose}>x</Dialog>);
+    escape();
+    expect(closed).toBe(0);
+    render(<Dialog title="t" busy={false} onClose={onClose}>x</Dialog>);
+    escape();
+    expect(closed).toBe(1);
   });
 });
 

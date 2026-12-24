@@ -85,15 +85,25 @@ pub trait TelemetryRepository: Send + Sync {
 
 // ── Shipment billing context (driven port → order-intake) ──────────────────────
 
+/// What is to be collected at pickup: the booked price of a box not paid
+/// online, else 0.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PickupDue {
+    pub cents:       i64,
+    pub currency:    String,
+    pub paid_online: bool,
+}
+
 /// Booking-time billing classification for a shipment, owned by order-intake.
 ///
-/// POP reads this at `initiate_pickup` so the billing track and the debited
-/// amount come from the booking record rather than from the driver's handset.
+/// POP reads this at `initiate_pickup` so the billing track and the amount due
+/// come from the booking record rather than from the driver's handset.
 #[derive(Debug, Clone)]
 pub struct ShipmentBillingContext {
+    /// `None` against an order-intake that does not say: not known.
+    pub due:                  Option<PickupDue>,
     /// `ServiceType::as_str()` — "standard" | "express" | "same_day" |
-    /// "balikbayan" | "international". Payments gates the Track A driver-ledger
-    /// debit on exactly "balikbayan".
+    /// "balikbayan" | "international".
     pub service_code:         String,
     /// Declared value in cents; `None` when the merchant booked without one.
     pub declared_value_cents: Option<i64>,

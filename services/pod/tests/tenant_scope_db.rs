@@ -241,6 +241,7 @@ impl logisticos_pod::domain::repositories::ShipmentBillingContextSource for Book
             declared_value_cents: None,
             customer_phone: self.phone.clone(),
             merchant_id: None,
+            due: None,
         })
     }
 }

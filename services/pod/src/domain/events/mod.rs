@@ -107,6 +107,11 @@ pub struct PickupCaptured {
     /// Cash the driver took at the pickup, when reported. Absent is not zero.
     #[serde(default)]
     pub cash_collected_cents: Option<i64>,
+    /// What the driver was to collect for the box; absent = not known.
+    #[serde(default)]
+    pub due_cents:          Option<i64>,
+    #[serde(default)]
+    pub due_currency:       Option<String>,
     /// Actual weight in grams as measured at pickup (for Track B overage billing).
     #[serde(default)]
     pub actual_weight_g:    Option<i64>,

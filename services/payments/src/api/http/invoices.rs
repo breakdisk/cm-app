@@ -5,7 +5,7 @@ use logisticos_auth::middleware::AuthClaims;
 use logisticos_auth::require_permission;
 use logisticos_errors::AppError;
 use logisticos_types::{CustomerId, InvoiceId, MerchantId, TenantId};
-use crate::{api::http::AppState, application::commands::GenerateInvoiceCommand};
+use crate::{api::http::AppState, application::commands::GenerateInvoiceCommand, domain::entities::Invoice};
 
 pub async fn list_invoices(
     AuthClaims(claims): AuthClaims,
@@ -28,6 +28,7 @@ pub async fn list_tenant_invoices(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     require_permission!(claims, logisticos_auth::rbac::permissions::BILLING_MANAGE);
+    logisticos_auth::partner::require_unscoped(&claims, "tenant invoices")?;
     let tenant_id = TenantId::from_uuid(claims.tenant_id);
     let invoices = state.invoice_service.list_for_tenant(&tenant_id).await?;
     Ok(Json(serde_json::json!({ "data": invoices })))
@@ -76,27 +77,38 @@ pub async fn get_invoice(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let scope = billing_read_scope(&claims)?;
-    logisticos_auth::partner::require_unscoped(&claims, "tenant invoices")?;
-    let invoice_id = InvoiceId::from_uuid(id);
-    let invoice = state.invoice_service.get(&invoice_id).await?;
+    let invoice = authorised_invoice(&state, &claims, scope, id).await?;
+
+    // The apps show this and the stored entity does not carry it.
+    let total_due = invoice.total_due();
+    let mut data = serde_json::to_value(&invoice).map_err(|e| AppError::Internal(e.into()))?;
+    data["total_due"] = serde_json::json!(total_due);
+    Ok(Json(serde_json::json!({ "data": data })))
+}
+
+/// Loads an invoice for a by-id route. Every such route goes through here.
+pub(crate) async fn authorised_invoice(
+    state:  &AppState,
+    claims: &logisticos_auth::claims::Claims,
+    scope:  BillingReadScope,
+    id:     Uuid,
+) -> Result<Invoice, AppError> {
+    logisticos_auth::partner::require_unscoped(claims, "tenant invoices")?;
+    let invoice = state.invoice_service.get(&InvoiceId::from_uuid(id)).await?;
 
     // Tenant isolation. The lookup is `SELECT ... WHERE id = $1` with no
     // tenant predicate, and row-level security is not enabled on
     // payments.invoices, so without this check an id from another tenant
     // returns that tenant's invoice. NotFound rather than Forbidden, so the
     // response does not confirm the id exists.
-    if invoice.tenant_id.inner() != claims.tenant_id {
+    let others = invoice.tenant_id.inner() != claims.tenant_id
+        // A customer reading by id may only read their own.
+        || (scope == BillingReadScope::OwnOnly
+            && invoice.customer_id.as_ref().map(|c| c.inner()) != Some(claims.user_id));
+    if others {
         return Err(AppError::NotFound { resource: "Invoice", id: id.to_string() });
     }
-
-    // A customer reading by id may only read their own.
-    if scope == BillingReadScope::OwnOnly
-        && invoice.customer_id.as_ref().map(|c| c.inner()) != Some(claims.user_id)
-    {
-        return Err(AppError::NotFound { resource: "Invoice", id: id.to_string() });
-    }
-
-    Ok(Json(serde_json::json!({ "data": invoice })))
+    Ok(invoice)
 }
 
 /// `GET /v1/customers/:customer_id/invoices` — customer app receipt list.
@@ -111,6 +123,7 @@ pub async fn list_customer_invoices(
     // requiring BILLING_VIEW here made the app's Invoices screen 403 even
     // once the gateway routed it.
     billing_read_scope(&claims)?;
+    logisticos_auth::partner::require_unscoped(&claims, "tenant invoices")?;
     // Customers may only fetch their own receipts.
     // Callers with BILLING_MANAGE (admins, ops) may fetch any customer's receipts.
     let has_manage = claims.has_permission(logisticos_auth::rbac::permissions::BILLING_MANAGE);
@@ -120,7 +133,8 @@ pub async fn list_customer_invoices(
         });
     }
     let cid = CustomerId::from_uuid(customer_id);
-    let invoices = state.invoice_service.list_for_customer(&cid).await?;
+    let tenant_id = TenantId::from_uuid(claims.tenant_id);
+    let invoices = state.invoice_service.list_for_customer(&tenant_id, &cid).await?;
     Ok(Json(serde_json::json!({ "data": invoices })))
 }
 
@@ -136,8 +150,8 @@ pub async fn resend_invoice(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     require_permission!(claims, logisticos_auth::rbac::permissions::BILLING_VIEW);
-    let invoice_id = InvoiceId::from_uuid(id);
-    state.invoice_service.resend(&invoice_id, claims.user_id).await?;
+    let invoice = authorised_invoice(&state, &claims, BillingReadScope::Tenant, id).await?;
+    state.invoice_service.resend(&invoice.id, claims.user_id).await?;
     Ok(Json(serde_json::json!({ "data": { "sent": true } })))
 }
 
