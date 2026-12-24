@@ -39,7 +39,8 @@ export function searchCatalog(
   vendorId: string,
   query: string,
   avoid: string[] = [],
-  limit = 20
+  // A shop is shown whole. 500 is the most the server returns.
+  limit = 500
 ): Promise<SearchHit[]> {
   const params = new URLSearchParams({
     vendor_id: vendorId,
