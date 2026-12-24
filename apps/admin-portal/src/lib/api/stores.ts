@@ -52,6 +52,13 @@ export interface NewRate {
   effective_from?: string;
 }
 
+/** What a driver earns for a parcel picked up and dropped at the hub. One fee for all stores. */
+export interface HubDropFee {
+  amount_cents: number;
+  currency: string;
+  effective_from: string;
+}
+
 export interface Member {
   user_id: string;
   role: MemberRole;
@@ -188,6 +195,10 @@ export function createStoresApi() {
       client.post<ApiResponse<unknown>>(`${store(id)}/members`, { user_id, role }).then(data),
     directory: (params: { q?: string; status?: StoreStatus }) =>
       client.get<ApiResponse<DirectoryEntry[]>>("/v1/store-partners/directory", { params }).then(data),
+
+    hubDropFee: () => client.get<ApiResponse<HubDropFee | null>>("/v1/drivers/hub-drop-fee").then(data),
+    addHubDropFee: (body: { amount_cents: number; currency: string }) =>
+      client.post<ApiResponse<HubDropFee>>("/v1/drivers/hub-drop-fee", body).then(data),
 
     parcels: (params: { status?: ParcelStatus; page?: number; per_page?: number }) =>
       client.get<PaginatedApiResponse<HubParcel>>("/v1/store-parcels", { params }).then((r) => r.data),
