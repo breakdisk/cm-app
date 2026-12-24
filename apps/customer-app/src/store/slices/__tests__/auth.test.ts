@@ -10,8 +10,6 @@ const initialState: AuthState = {
   email: null,
   kycStatus: 'none',
   onboardingStep: 'phone',
-  loyaltyPoints: 0,
-  loyaltyPts: 0,
   isGuest: true,
   verificationTier: 'none',
 };

@@ -44,6 +44,11 @@ export interface CreateShipmentRequest {
   pieces?: PieceInput[];
   quote_token?: string;
   idempotency_key?: string;
+  freight_mode?: 'sea' | 'air';
+  fragile?: boolean;
+  redeem_points?: boolean;
+  /** The total the customer was shown; a higher price is refused. */
+  expected_fee_cents?: number;
   /** How the booking was described in the prompt box, for measuring the reader. */
   intake?: {
     source: string;
@@ -75,6 +80,9 @@ export interface ShipmentResponse {
   currency?: string;
   payment_status?: 'not_required' | 'awaiting_payment' | 'paid' | 'payment_failed';
   checkout_url?: string;
+  fee_cents?: number;
+  fee_currency?: string;
+  discounts_unavailable?: boolean;
 }
 
 export interface ShipmentsListResponse {

@@ -1,6 +1,15 @@
 /** Drives BookingScreen from a prefilled step 1 to the review step. */
 import { fireEvent, type RenderAPI } from '@testing-library/react-native';
 
+/** services/api/price with a server that always answers ₱105.00. */
+export const mockPriceApi = () => ({
+  ...jest.requireActual('../../../services/api/price'),
+  getPrice: jest.fn(async () => ({
+    amount_cents: 10_500, currency: 'PHP', gross_cents: 10_500, rows: [],
+    tier_discount_cents: 0, points_discount_cents: 0, points_spent: 0,
+  })),
+});
+
 export const BOX_PREFILL = {
   kind: 'balikbayan' as const,
   from_name: 'Ana Sender', from_phone: '+971501234567',
@@ -21,4 +30,10 @@ export const next = (ui: RenderAPI) => fireEvent.press(ui.getByText('Next →'))
 
 export function typeDeclaredValue(ui: RenderAPI, value: string) {
   fireEvent.changeText(ui.getByPlaceholderText('e.g. 15000'), value);
+}
+
+/** The book button works once the review step has a price. */
+export async function pressBook(ui: RenderAPI, label: string) {
+  await ui.findByText('Total');
+  fireEvent.press(ui.getByText(label));
 }

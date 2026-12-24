@@ -5,7 +5,7 @@ import { BookingScreen } from '../BookingScreen';
 import { createShipment } from '../../../services/api/shipments';
 import { savePendingShipment } from '../../../db/sync';
 import { passportOnFile, uploadPassport } from '../../../services/passport';
-import { BOX_PREFILL, next, typeDeclaredValue } from './flow';
+import { BOX_PREFILL, next, typeDeclaredValue, pressBook } from './flow';
 
 let mockConnected = true;
 jest.mock('@react-navigation/native', () => ({ useNavigation: () => ({ navigate: jest.fn(), goBack: jest.fn() }) }));
@@ -22,6 +22,7 @@ jest.mock('../../../services/api/shipments', () => ({
   createShipment: jest.fn(async () => ({ id: 's1', awb: 'LS-1' })),
   getShipmentQuote: jest.fn(),
 }));
+jest.mock('../../../services/api/price', () => require('./flow').mockPriceApi());
 jest.mock('../../../services/api/addresses', () => ({ lookupByCity: jest.fn(), lookupByPostalCode: jest.fn() }));
 jest.mock('../../../services/api/tenant', () => ({ getMyTenant: jest.fn(async () => ({ currency: null })) }));
 jest.mock('../../../services/api/auth', () => ({
@@ -54,7 +55,7 @@ async function photograph(ui: ReturnType<typeof toPassportStep>, number = 'P1234
 
 async function reviewAndBook(ui: ReturnType<typeof toPassportStep>) {
   fireEvent.press(ui.getByText('Review →'));
-  fireEvent.press(ui.getByText('Book Balikbayan Box'));
+  await pressBook(ui, 'Book Balikbayan Box');
 }
 
 beforeEach(() => {
@@ -152,7 +153,7 @@ test('back online before booking, the photo has to be accepted first', async () 
   fireEvent.press(ui.getByText('Review →'));
   mockConnected = true;
   ui.rerender(<BookingScreen route={{ params: { prefill: BOX_PREFILL } }} />);
-  fireEvent.press(ui.getByText('Book Balikbayan Box'));
+  await pressBook(ui, 'Book Balikbayan Box');
   // Sent back to the step, with the photo still there.
   await ui.findByText('Send passport');
   expect(createShipment).not.toHaveBeenCalled();

@@ -9,6 +9,7 @@ import { useFadeInUp } from '../../hooks/useAnimation';
 import QuickActionButton from './QuickActionButton';
 import RecentShipmentCard from './RecentShipmentCard';
 import LoyaltyBanner from './LoyaltyBanner';
+import { usePoints } from '../../hooks/usePoints';
 
 export function HomeScreen({ navigation }: any) {
   const insets = useSafeAreaInsets();
@@ -23,6 +24,7 @@ export function HomeScreen({ navigation }: any) {
 
   const headerAnim    = useFadeInUp(0);
   const actionsAnim   = useFadeInUp(100);
+  const { points, failed: pointsFailed } = usePoints(navigation);
   const shipmentsAnim = useFadeInUp(200);
 
   return (
@@ -58,7 +60,8 @@ export function HomeScreen({ navigation }: any) {
 
       {/* Loyalty Banner — taps jump to Profile where the full loyalty view lives */}
       <LoyaltyBanner
-        points={auth.loyaltyPoints}
+        points={points}
+        failed={pointsFailed}
         onPress={() => navigation.navigate('Profile')}
       />
 
