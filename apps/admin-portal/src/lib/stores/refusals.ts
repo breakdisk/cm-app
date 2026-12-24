@@ -64,6 +64,7 @@ export const REFUSAL_KEYS: string[] = [
   ...SCAN_CODES.map((c) => `refusal.${c}`),
   "refusal.not_found_shipment",
   "refusal.not_found_assign",
+  "refusal.not_found_dispatch",
   "refusal.not_found_parcel",
   "refusal.hub_full",
   "refusal.serverError",
@@ -83,7 +84,7 @@ export function asFailure(err: unknown): Failure {
 const NOT_FOUND_KEYS: Record<ScanAction, string> = {
   induct: "refusal.not_found_shipment",
   assign: "refusal.not_found_assign",
-  dispatch: "refusal.not_found_parcel",
+  dispatch: "refusal.not_found_dispatch",
   return: "refusal.not_found_parcel",
 };
 

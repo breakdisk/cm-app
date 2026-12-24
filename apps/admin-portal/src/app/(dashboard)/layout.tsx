@@ -70,8 +70,8 @@ const NAV_ITEMS: NavItem[] = [
   { label: "Hub Transfer",     href: "/hub-transfer",icon: Container,  requiredPermission: "dispatch:view"      },
   { label: "Carriers",         href: "/carriers",    icon: Boxes,      requiredPermission: "carriers:read"      },
   { label: "Marketplace",      href: "/marketplace", icon: Store                                                },
-  // Neighborhood stores; the label is translated in the layout.
-  { label: "Stores",           href: "/stores",     icon: Store,      requiredPermission: STORES_PERMISSION },
+  // Neighborhood MicroHubs; the label is translated in the layout.
+  { label: "MicroHubs",        href: "/stores",     icon: Store,      requiredPermission: STORES_PERMISSION },
   { label: "OmniDeliv Vendors",href: "/vendors",     icon: Store,      requiredPermission: "vendors:manage"     },
   { label: "Delivery orders",  href: "/omnideliv-orders", icon: Store, requiredPermission: "vendors:manage" },
   // Table QR ordering. Operator-owned on purpose: a foodcourt venue spans

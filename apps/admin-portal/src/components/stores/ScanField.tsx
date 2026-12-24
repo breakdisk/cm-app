@@ -1,16 +1,13 @@
 "use client";
 /**
  * One place to scan from: a field that keeps focus for hand scanners and typing,
- * and the camera where the browser can read barcodes itself.
+ * and the camera.
  */
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { useTranslations } from "next-intl";
 import { Camera, CameraOff } from "lucide-react";
+import { CAMERA, hasCamera, loadBarcodeReader } from "@/lib/stores/barcode-reader";
 import { Field, btn, inputCls } from "./ui";
-
-interface Detector {
-  detect(source: HTMLVideoElement): Promise<Array<{ rawValue: string }>>;
-}
 
 export function ScanField({
   label, disabled, focusKey, onScan,
@@ -27,7 +24,7 @@ export function ScanField({
   const [canUseCamera, setCanUseCamera] = useState(false);
   const input = useRef<HTMLInputElement>(null);
 
-  useEffect(() => setCanUseCamera("BarcodeDetector" in window), []);
+  useEffect(() => setCanUseCamera(hasCamera()), []);
   useEffect(() => {
     if (!disabled) input.current?.focus();
   }, [disabled, focusKey]);
@@ -69,6 +66,7 @@ export function ScanField({
           </button>
         )}
       </form>
+      <p className="text-xs text-white/60">{t("scanHint")}</p>
       {camera && !disabled && <CameraView onCode={(code) => { setCamera(false); take(code); }} />}
     </div>
   );
@@ -88,16 +86,16 @@ function CameraView({ onCode }: { onCode: (code: string) => void }) {
     let timer: ReturnType<typeof setTimeout> | undefined;
 
     async function start() {
-      stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" } });
+      const reader = await loadBarcodeReader();
+      if (stopped) return;
+      stream = await navigator.mediaDevices.getUserMedia(CAMERA);
       if (stopped) return stream.getTracks().forEach((track) => track.stop());
       const element = video.current!;
       element.srcObject = stream;
       await element.play();
-      const Native = (window as unknown as { BarcodeDetector: new () => Detector }).BarcodeDetector;
-      const detector = new Native();
       const read = async () => {
         if (stopped) return;
-        const [found] = await detector.detect(element).catch(() => []);
+        const [found] = await reader.detect(element).catch(() => []);
         if (stopped) return;
         if (found?.rawValue) latest.current(found.rawValue);
         else timer = setTimeout(read, 250);

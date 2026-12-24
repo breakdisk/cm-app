@@ -1,20 +1,14 @@
 "use client";
 /**
  * Where a parcel number comes in: typed, from a hand scanner (which types and
- * presses Enter), or from the camera where the browser can read barcodes.
+ * presses Enter), or from the camera.
  */
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { useTranslations } from "next-intl";
 import { Camera, CameraOff, Keyboard } from "lucide-react";
+import { CAMERA, hasCamera, loadBarcodeReader } from "@/lib/store/barcode-reader";
 import { createHoldFilter } from "@/lib/store/hold-filter";
 import { Button, FIELD } from "./ui";
-
-interface Detector {
-  detect(source: HTMLVideoElement): Promise<{ rawValue: string }[]>;
-}
-type DetectorClass = new () => Detector;
-
-const detectorClass = () => (window as unknown as { BarcodeDetector?: DetectorClass }).BarcodeDetector;
 
 /** Tracking numbers are upper case; a longer value is not one. */
 const toAwb = (raw: string) => raw.trim().toUpperCase().slice(0, 64);
@@ -34,7 +28,7 @@ export function ScanField({ label, onScan }: { label: string; onScan: (awb: stri
   const focusField = useCallback(() => inputRef.current?.focus({ preventScroll: true }), []);
 
   useEffect(() => {
-    setCanUseCamera(!!detectorClass() && !!navigator.mediaDevices?.getUserMedia);
+    setCanUseCamera(hasCamera());
     focusField();
   }, [focusField]);
 
@@ -54,9 +48,9 @@ export function ScanField({ label, onScan }: { label: string; onScan: (awb: stri
 
     (async () => {
       try {
-        const Detector = detectorClass()!;
-        const detector = new Detector();
-        stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" }, audio: false });
+        const reader = await loadBarcodeReader();
+        if (stopped) return;
+        stream = await navigator.mediaDevices.getUserMedia(CAMERA);
         const video = videoRef.current;
         if (stopped || !video) return stream.getTracks().forEach((track) => track.stop());
         video.srcObject = stream;
@@ -64,7 +58,7 @@ export function ScanField({ label, onScan }: { label: string; onScan: (awb: stri
 
         const look = async () => {
           try {
-            for (const found of await detector.detect(video)) {
+            for (const found of await reader.detect(video)) {
               const awb = toAwb(found.rawValue);
               if (!stopped && awb && counts(awb, Date.now())) onScanRef.current(awb);
             }

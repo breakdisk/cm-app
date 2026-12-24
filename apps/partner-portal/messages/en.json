@@ -13,11 +13,11 @@
   },
   "store": {
     "skip": "Skip to content",
-    "navLabel": "Store",
+    "navLabel": "MicroHub",
     "loading": "Loading…",
-    "fallbackName": "Your store",
+    "fallbackName": "Your MicroHub",
     "signOut": "Sign out",
-    "loadFailed": "Your store details could not be loaded.",
+    "loadFailed": "Your MicroHub details could not be loaded.",
     "retry": "Try again",
     "reason": "Reason: {reason}",
     "nav": {
@@ -34,11 +34,11 @@
       "offboarded": "Closed"
     },
     "notice": {
-      "suspended": "This store is suspended and cannot send out new batches. Parcels it holds can still be scanned. Contact your administrator.",
-      "offboarded": "This store is closed and cannot send out new batches. Parcels it holds can still be scanned. Contact your administrator."
+      "suspended": "This MicroHub is suspended and cannot send out new batches. Parcels it holds can still be scanned. Contact your administrator.",
+      "offboarded": "This MicroHub is closed and cannot send out new batches. Parcels it holds can still be scanned. Contact your administrator."
     },
     "refusal": {
-      "NOT_FOUND": "No parcel with this number is held for your store. Check the label and scan again.",
+      "NOT_FOUND": "No parcel with this number is held for your MicroHub. Check the label and scan again.",
       "parcel_assigned": "The hub has not sent this parcel yet. Scan it in once the hub has scanned it out.",
       "parcel_in_transit": "This parcel has not been received yet. Scan it in first.",
       "parcel_received": "This parcel is already on your shelf. Nothing more to do.",
@@ -54,15 +54,15 @@
       "job_not_found": "One of these parcels is no longer yours to assign. Check the list and try again.",
       "job_not_assignable": "A parcel is no longer on the shelf, so nothing was assigned. Check the list and try again.",
       "job_not_assigned": "Only a parcel the rider has not scanned out can be taken back. Check the list.",
-      "rider_not_in_store": "This person is not an active rider of your store. Choose another or contact your administrator.",
+      "rider_not_in_store": "This person is not an active rider of your MicroHub. Choose another or contact your administrator.",
       "rider_busy": "This rider already has a batch. Choose another rider, or wait until it is finished.",
       "rider_not_cleared": "This rider is not cleared for work. Choose another or contact your administrator.",
-      "store_not_active": "Your store cannot send out new batches now. Contact your administrator.",
+      "store_not_active": "Your MicroHub cannot send out new batches now. Contact your administrator.",
       "VALIDATION_ERROR": "The request was not accepted. Check what you entered and try again.",
       "UNAUTHORIZED": "Your session has ended. Sign in again, then repeat this.",
       "FORBIDDEN": "Your account is not allowed to do this. Contact your administrator.",
-      "PARTNER_CONTEXT_REQUIRED": "Your session is not linked to a store. Sign out, sign in again, and repeat this.",
-      "PARTNER_MEMBERSHIP_INACTIVE": "Your store access is suspended. Contact your administrator.",
+      "PARTNER_CONTEXT_REQUIRED": "Your session is not linked to a MicroHub. Sign out, sign in again, and repeat this.",
+      "PARTNER_MEMBERSHIP_INACTIVE": "Your MicroHub access is suspended. Contact your administrator.",
       "rate_limited": "Too many requests. Wait a moment, then try again.",
       "no_answer": "No answer from the server. It may not have been recorded. Retry: it will not be counted twice.",
       "unknown": "The parcel was not recorded. Try again, and contact your administrator if it keeps happening."
@@ -82,7 +82,7 @@
       "useCamera": "Use camera",
       "stopCamera": "Stop camera",
       "useKeyboard": "Type instead",
-      "cameraFailed": "The camera could not be started. Type the number or use a scanner.",
+      "cameraFailed": "The camera could not be started. Check that one is connected and allowed for this site, or type the number.",
       "preview": "Camera view"
     },
     "log": {
@@ -125,7 +125,7 @@
       "truncated": "Only the newest parcels are listed, so the numbers are too low.",
       "onTheWay": {
         "title": "On the way",
-        "hint": "Assigned to your store. Scan each one in when it arrives."
+        "hint": "Assigned to your MicroHub. Scan each one in when it arrives."
       },
       "shelf": {
         "title": "On the shelf",
@@ -182,7 +182,7 @@
     "riders": {
       "title": "Riders",
       "chooseRider": "Choose a rider",
-      "noRiders": "No riders are linked to this store. Your administrator adds them.",
+      "noRiders": "No riders are linked to this MicroHub. Your administrator adds them.",
       "state": {
         "free": "Free",
         "busy": "Busy",
@@ -197,7 +197,7 @@
       "assignTo": "Assign to {name}",
       "assigning": "Assigning…",
       "assigned": "{count, plural, one {# parcel} other {# parcels}} assigned to {name}.",
-      "blocked": "Your store cannot send out new batches now. Contact your administrator.",
+      "blocked": "Your MicroHub cannot send out new batches now. Contact your administrator.",
       "noAnswer": "No answer from the server. Check the lists below before trying again.",
       "notDone": "That was not done. Try again, and contact your administrator if it keeps happening.",
       "line": {
@@ -245,7 +245,7 @@
       "readOnly": "Your company's administrator changes these.",
       "status": "Status",
       "reason": "Reason",
-      "profile": "Store profile",
+      "profile": "MicroHub profile",
       "name": "Name",
       "email": "Email",
       "phone": "Phone",

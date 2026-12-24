@@ -30,6 +30,7 @@
     "@tanstack/react-query": "^5.40.0",
     "@tanstack/react-table": "^8.17.0",
     "axios": "^1.7.0",
+    "barcode-detector": "3.2.6",
     "class-variance-authority": "^0.7.0",
     "clsx": "^2.1.0",
     "cmdk": "^1.0.0",
