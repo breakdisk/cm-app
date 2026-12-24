@@ -69,6 +69,38 @@ impl LocationRepository for PgLocationRepository {
         Ok(())
     }
 
+    async fn record_trail(&self, locations: &[DriverLocation]) -> anyhow::Result<u64> {
+        // No unique key to conflict on, so a resent batch is filtered here.
+        let done = sqlx::query(
+            r#"INSERT INTO driver_ops.driver_locations
+                   (driver_id, tenant_id, lat, lng, accuracy_m, speed_kmh, heading,
+                    battery_pct, recorded_at, received_at)
+               SELECT p.driver_id, p.tenant_id, p.lat, p.lng, p.accuracy_m, p.speed_kmh, p.heading,
+                      p.battery_pct, p.recorded_at, p.received_at
+               FROM UNNEST($1::uuid[], $2::uuid[], $3::float8[], $4::float8[], $5::real[],
+                           $6::real[], $7::real[], $8::smallint[], $9::timestamptz[], $10::timestamptz[])
+                    AS p(driver_id, tenant_id, lat, lng, accuracy_m, speed_kmh, heading,
+                         battery_pct, recorded_at, received_at)
+               WHERE NOT EXISTS (
+                   SELECT 1 FROM driver_ops.driver_locations l
+                   WHERE l.driver_id = p.driver_id AND l.tenant_id = p.tenant_id
+                     AND l.recorded_at = p.recorded_at)"#
+        )
+        .bind(locations.iter().map(|l| l.driver_id).collect::<Vec<_>>())
+        .bind(locations.iter().map(|l| l.tenant_id).collect::<Vec<_>>())
+        .bind(locations.iter().map(|l| l.lat).collect::<Vec<_>>())
+        .bind(locations.iter().map(|l| l.lng).collect::<Vec<_>>())
+        .bind(locations.iter().map(|l| l.accuracy_m).collect::<Vec<_>>())
+        .bind(locations.iter().map(|l| l.speed_kmh).collect::<Vec<_>>())
+        .bind(locations.iter().map(|l| l.heading).collect::<Vec<_>>())
+        .bind(locations.iter().map(|l| l.battery_pct.map(i16::from)).collect::<Vec<_>>())
+        .bind(locations.iter().map(|l| l.recorded_at).collect::<Vec<_>>())
+        .bind(locations.iter().map(|l| l.received_at).collect::<Vec<_>>())
+        .execute(&self.pool)
+        .await?;
+        Ok(done.rows_affected())
+    }
+
     async fn latest(&self, driver_id: &DriverId) -> anyhow::Result<Option<DriverLocation>> {
         let row = sqlx::query_as::<_, LocationRow>(
             r#"SELECT driver_id, tenant_id, lat, lng, accuracy_m, speed_kmh, heading,

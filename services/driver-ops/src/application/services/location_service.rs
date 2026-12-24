@@ -1,12 +1,12 @@
-use std::sync::Arc;
-use chrono::Utc;
+use std::{collections::HashSet, sync::Arc};
+use chrono::{DateTime, Duration, Utc};
 use logisticos_errors::{AppError, AppResult};
 use logisticos_types::{Coordinates, DriverId, TenantId};
 use logisticos_events::{producer::KafkaProducer, topics, envelope::Event, payloads::DriverAvailable};
 use uuid::Uuid;
 
 use crate::{
-    application::commands::UpdateLocationCommand,
+    application::commands::{TrailPoint, UpdateLocationCommand},
     domain::{
         entities::{hos_clock, Driver, DriverLocation, DriverStatus, DriverType, HosClock, HosPolicy},
         events::DriverLocationUpdated,
@@ -14,6 +14,43 @@ use crate::{
         value_objects::STALE_LOCATION_THRESHOLD_MINUTES,
     },
 };
+
+/// Most breadcrumbs one upload may carry; the driver app sends up to 200.
+const MAX_TRAIL_POINTS: usize = 1000;
+const TRAIL_MAX_AGE_DAYS: i64 = 7;
+const TRAIL_CLOCK_SKEW_MINUTES: i64 = 2;
+
+/// The points worth keeping. A bad one is dropped, never refused: the app
+/// resends a refused batch unchanged, which would block its trail for good.
+fn usable_trail(driver_id: Uuid, tenant_id: Uuid, points: Vec<TrailPoint>, now: DateTime<Utc>) -> Vec<DriverLocation> {
+    let oldest = now - Duration::days(TRAIL_MAX_AGE_DAYS);
+    let newest = now + Duration::minutes(TRAIL_CLOCK_SKEW_MINUTES);
+    let mut seen = HashSet::new();
+    points
+        .into_iter()
+        .map(|p| DriverLocation {
+            driver_id,
+            tenant_id,
+            lat: p.lat,
+            lng: p.lng,
+            accuracy_m: p.accuracy_m,
+            speed_kmh: p.speed_kmh,
+            heading: p.heading,
+            battery_pct: None,
+            recorded_at: p.recorded_at,
+            received_at: now,
+        })
+        .filter(|l| {
+            // `contains` is false for NaN and infinities.
+            (-90.0..=90.0).contains(&l.lat)
+                && (-180.0..=180.0).contains(&l.lng)
+                && l.is_plausible_speed()
+                && (oldest..=newest).contains(&l.recorded_at)
+        })
+        // Microseconds: what the database stores.
+        .filter(|l| seen.insert(l.recorded_at.timestamp_micros()))
+        .collect()
+}
 
 pub struct LocationService {
     driver_repo: Arc<dyn DriverRepository>,
@@ -98,6 +135,28 @@ impl LocationService {
         self.kafka.publish_event(topics::DRIVER_LOCATION_UPDATED, &event).await
             .map_err(AppError::Internal)?;
 
+        Ok(())
+    }
+
+    /// Stores breadcrumbs as history only: they say where the driver was, so
+    /// the current position, events and the live roster are left alone.
+    pub async fn record_trail(
+        &self,
+        driver_id: &DriverId,
+        tenant_id: &TenantId,
+        points: Vec<TrailPoint>,
+    ) -> AppResult<()> {
+        if points.len() > MAX_TRAIL_POINTS {
+            return Err(AppError::Validation(format!("At most {MAX_TRAIL_POINTS} locations per request")));
+        }
+        let sent = points.len();
+        let trail = usable_trail(driver_id.inner(), tenant_id.inner(), points, Utc::now());
+        if trail.len() < sent {
+            tracing::warn!(driver_id = %driver_id, sent, skipped = sent - trail.len(), "Skipped unusable or repeated breadcrumbs");
+        }
+        if !trail.is_empty() {
+            self.location_repo.record_trail(&trail).await.map_err(AppError::Internal)?;
+        }
         Ok(())
     }
 
@@ -258,4 +317,53 @@ impl LocationService {
         Ok(driver)
     }
 
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn point(lat: f64, lng: f64, at: DateTime<Utc>) -> TrailPoint {
+        TrailPoint { lat, lng, accuracy_m: None, speed_kmh: None, heading: None, recorded_at: at }
+    }
+
+    fn kept(points: Vec<TrailPoint>, now: DateTime<Utc>) -> usize {
+        usable_trail(Uuid::new_v4(), Uuid::new_v4(), points, now).len()
+    }
+
+    #[test]
+    fn positions_off_the_map_are_skipped() {
+        let now = Utc::now();
+        for (lat, lng) in [(90.1, 0.0), (-90.1, 0.0), (0.0, 180.1), (0.0, -180.1), (f64::NAN, 0.0), (0.0, f64::INFINITY)] {
+            assert_eq!(kept(vec![point(lat, lng, now)], now), 0, "{lat},{lng}");
+        }
+        assert_eq!(kept(vec![point(90.0, -180.0, now)], now), 1);
+    }
+
+    #[test]
+    fn times_outside_the_window_are_skipped() {
+        let now = Utc::now();
+        for (at, expected) in [
+            (now - Duration::days(7), 1),
+            (now - Duration::days(7) - Duration::seconds(1), 0),
+            (now + Duration::minutes(2), 1),
+            (now + Duration::minutes(2) + Duration::seconds(1), 0),
+        ] {
+            assert_eq!(kept(vec![point(14.5, 121.0, at)], now), expected, "{at}");
+        }
+    }
+
+    #[test]
+    fn an_implausible_speed_is_skipped_without_losing_the_rest() {
+        let now = Utc::now();
+        let mut fast = point(14.5, 121.0, now);
+        fast.speed_kmh = Some(201.0);
+        assert_eq!(kept(vec![fast, point(14.5, 121.0, now - Duration::seconds(1))], now), 1);
+    }
+
+    #[test]
+    fn a_time_repeated_in_one_batch_is_kept_once() {
+        let now = Utc::now();
+        assert_eq!(kept(vec![point(14.5, 121.0, now), point(14.6, 121.1, now)], now), 1);
+    }
 }

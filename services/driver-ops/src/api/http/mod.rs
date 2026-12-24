@@ -140,6 +140,7 @@ fn protected_router(state: Arc<AppState>) -> Router<Arc<AppState>> {
         .route("/drivers/:id/tasks/history", get(tasks::admin_list_driver_task_history))
         // Location updates from driver app
         .route("/location", post(location::update_location))
+        .route("/location/bulk", post(location::bulk_location))
         // Task management
         .route("/tasks",           get(tasks::list_my_tasks))
         // Aggregated manifest — partner portal daily view. Must come

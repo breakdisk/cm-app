@@ -221,6 +221,11 @@ impl LocationRepository for MockLocationRepository {
         Ok(())
     }
 
+    async fn record_trail(&self, locations: &[DriverLocation]) -> anyhow::Result<u64> {
+        self.records.lock().unwrap().extend_from_slice(locations);
+        Ok(locations.len() as u64)
+    }
+
     async fn latest(&self, driver_id: &DriverId) -> anyhow::Result<Option<DriverLocation>> {
         Ok(self
             .records

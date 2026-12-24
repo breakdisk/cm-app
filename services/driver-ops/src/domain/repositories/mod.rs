@@ -156,6 +156,9 @@ pub struct DailyEarning {
 pub trait LocationRepository: Send + Sync {
     /// Append a location record to the time-series table.
     async fn record(&self, location: &DriverLocation) -> anyhow::Result<()>;
+    /// Append a batch of past fixes. A fix already stored for the same driver,
+    /// tenant and `recorded_at` is left alone. Returns how many were written.
+    async fn record_trail(&self, locations: &[DriverLocation]) -> anyhow::Result<u64>;
     /// Get the most recent location for a driver.
     async fn latest(&self, driver_id: &DriverId) -> anyhow::Result<Option<DriverLocation>>;
     /// The fix nearest `at`, no further from it than `window`.

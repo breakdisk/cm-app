@@ -5,7 +5,7 @@ use logisticos_errors::AppError;
 use logisticos_types::{TenantId, DriverId};
 use crate::{
     api::http::{AppState, RosterEvent},
-    application::commands::UpdateLocationCommand,
+    application::commands::{BulkLocationCommand, UpdateLocationCommand},
 };
 
 pub async fn update_location(
@@ -34,5 +34,18 @@ pub async fn update_location(
         speed_kmh,
     });
 
+    Ok(axum::http::StatusCode::NO_CONTENT)
+}
+
+/// Offline breadcrumbs, stored as history. Nothing is broadcast: none of them
+/// is where the driver is now.
+pub async fn bulk_location(
+    AuthClaims(claims): AuthClaims,
+    State(state): State<Arc<AppState>>,
+    Json(cmd): Json<BulkLocationCommand>,
+) -> Result<axum::http::StatusCode, AppError> {
+    let driver_id = DriverId::from_uuid(claims.user_id);
+    let tenant_id = TenantId::from_uuid(claims.tenant_id);
+    state.location_service.record_trail(&driver_id, &tenant_id, cmd.locations).await?;
     Ok(axum::http::StatusCode::NO_CONTENT)
 }
