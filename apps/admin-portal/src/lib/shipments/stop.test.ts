@@ -76,6 +76,6 @@ describe("messages", () => {
   });
   it("words success by who holds the parcel", () => {
     expect(lookup(en, "done.hub")).toBe("Stopped. The parcel is at the hub, ready to return to the sender.");
-    expect(lookup(en, "done.store")).toBe("Stopped. The store must send it back; scan it in at the hub when it arrives.");
+    expect(lookup(en, "done.store")).toBe("Stopped. The MicroHub must send it back; scan it in at the hub when it arrives.");
   });
 });
