@@ -137,6 +137,10 @@ impl App {
 
     async fn initiate(&self) -> (String, Uuid) {
         let shipment = Uuid::new_v4();
+        (self.open(shipment).await, shipment)
+    }
+
+    async fn open(&self, shipment: Uuid) -> String {
         let (status, body) = self
             .call("POST", "/v1/pops", json!({
                 "shipment_id": shipment, "task_id": Uuid::new_v4(),
@@ -145,7 +149,7 @@ impl App {
             }))
             .await;
         assert_eq!(status, 200, "{body}");
-        (body["data"]["pop_id"].as_str().expect("pop").to_owned(), shipment)
+        body["data"]["pop_id"].as_str().expect("pop").to_owned()
     }
 
     async fn submit(&self, pop: &str, cash: Option<i64>) -> (u16, Value) {
@@ -263,16 +267,59 @@ async fn until_it_is_required_a_pickup_without_cash_is_accepted() {
 #[tokio::test]
 async fn nothing_due_or_not_known_keeps_todays_rules() {
     let Some(pool) = pool().await else { return };
-    for due in [due(0, true), None] {
-        let balikbayan = app(&pool, &booking("balikbayan", due.clone()), true);
+    for (due, required) in [(due(0, true), true), (None, false)] {
+        let balikbayan = app(&pool, &booking("balikbayan", due.clone()), required);
         let (pop, _) = balikbayan.initiate().await;
         assert_eq!(balikbayan.submit(&pop, Some(1_234)).await.0, 200);
 
-        let express = app(&pool, &booking("express", due), true);
+        let express = app(&pool, &booking("express", due), required);
         let (pop, _) = express.initiate().await;
         assert_eq!(express.submit(&pop, Some(1_234)).await.0, 422);
         assert_eq!(express.submit(&pop, None).await.0, 200);
     }
+}
+
+/// Opened before the amount was stored, or while order-intake did not say it.
+#[tokio::test]
+async fn a_required_payment_is_looked_up_again_for_a_pickup_that_lacks_it() {
+    let Some(pool) = pool().await else { return };
+    let unknown = booking("express", None);
+    let before = app(&pool, &unknown, true);
+    let (pop, _) = before.initiate().await;
+
+    for cash in [None, Some(50_000)] {
+        let (status, body) = before.submit(&pop, cash).await;
+        assert_eq!(status, 503, "{body}");
+    }
+    assert_eq!(before.stored(&pop).await, ("draft".into(), None));
+
+    let mut after = app(&pool, &Booking { due: due(50_000, false), ..unknown }, true);
+    after.token = before.token.clone();
+    assert_eq!(after.submit(&pop, None).await.1["error"]["code"], "BOX_NOT_PAID");
+    let (status, body) = after.submit(&pop, Some(50_000)).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(after.stored(&pop).await.1.expect("event")["due_cents"], 50_000);
+}
+
+#[tokio::test]
+async fn opening_the_pickup_again_refreshes_what_is_due() {
+    let Some(pool) = pool().await else { return };
+    let owed = booking("express", due(50_000, false));
+    let first = app(&pool, &owed, true);
+    let (pop, shipment) = first.initiate().await;
+
+    let mut paid = app(&pool, &Booking { due: due(0, true), ..owed }, true);
+    paid.token = first.token.clone();
+    assert_eq!(paid.open(shipment).await, pop);
+    let stored: (Option<i64>, Option<String>) =
+        sqlx::query_as("SELECT due_cents, due_currency FROM pod.proofs_of_pickup WHERE id = $1")
+            .bind(Uuid::parse_str(&pop).expect("uuid"))
+            .fetch_one(&pool)
+            .await
+            .expect("pop");
+    assert_eq!(stored, (Some(0), Some("PHP".into())));
+    let (status, body) = paid.submit(&pop, None).await;
+    assert_eq!(status, 200, "{body}");
 }
 
 #[tokio::test]

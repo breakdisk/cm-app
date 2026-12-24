@@ -190,6 +190,8 @@ async fn upsert<'e>(
                service_code           = EXCLUDED.service_code,
                declared_value_cents   = EXCLUDED.declared_value_cents,
                cash_collected_cents   = EXCLUDED.cash_collected_cents,
+               due_cents              = EXCLUDED.due_cents,
+               due_currency           = EXCLUDED.due_currency,
                verified_length_cm     = EXCLUDED.verified_length_cm,
                verified_width_cm      = EXCLUDED.verified_width_cm,
                verified_height_cm     = EXCLUDED.verified_height_cm,

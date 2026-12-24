@@ -493,8 +493,18 @@ impl PodService {
         let booking = self.verified_booking(tenant_id.inner(), cmd.shipment_id).await?;
 
         // Idempotency: return existing draft if this driver already started one.
-        if let Some(existing) = self.pickup_repo.find_by_shipment(tenant_id.inner(), cmd.shipment_id).await.map_err(AppError::Internal)? {
+        if let Some(mut existing) = self.pickup_repo.find_by_shipment(tenant_id.inner(), cmd.shipment_id).await.map_err(AppError::Internal)? {
             if existing.driver_id == driver_id.inner() {
+                // The draft keeps up with the booking: it may have been paid online since.
+                if existing.status == crate::domain::entities::PopStatus::Draft {
+                    if let Some(due) = booking.due {
+                        if (existing.due_cents, existing.due_currency.as_deref()) != (Some(due.cents), Some(due.currency.as_str())) {
+                            existing.due_cents = Some(due.cents);
+                            existing.due_currency = Some(due.currency);
+                            self.pickup_repo.save(&existing).await.map_err(save_error)?;
+                        }
+                    }
+                }
                 return Ok(existing);
             }
             return Err(AppError::BusinessRule(format!(
@@ -649,6 +659,18 @@ impl PodService {
         if pop.status == crate::domain::entities::PopStatus::Submitted {
             return Err(AppError::BusinessRule("POP has already been submitted".into()));
         }
+        // Required, and not known when the pickup was opened: ask again, and
+        // refuse for now rather than let an unpaid box through.
+        if self.require_box_payment && pop.due_cents.is_none() {
+            let due = self.verified_booking(tenant_id.inner(), pop.shipment_id).await?.due.ok_or_else(|| {
+                AppError::ServiceUnavailable(
+                    "What is to be collected for this pickup is not known yet. Retry later.".into(),
+                )
+            })?;
+            pop.due_cents = Some(due.cents);
+            pop.due_currency = Some(due.currency);
+        }
+
         // An air box is booked as `express`, so an amount due takes cash whatever
         // the service; it must be exactly that amount.
         match (cmd.cash_collected_cents, pop.due_cents.filter(|d| *d > 0)) {
