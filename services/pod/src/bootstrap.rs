@@ -3,6 +3,7 @@ use sqlx::postgres::PgPoolOptions;
 use anyhow::Context;
 use crate::config::Config;
 use crate::application::services::PodService;
+use crate::infrastructure::db::outbox::relay_once;
 use crate::infrastructure::db::{PgPodRepository, PgOtpRepository, PgPickupRepository, PgTelemetryRepository};
 use crate::infrastructure::external::storage::S3StorageAdapter;
 use crate::infrastructure::external::sms::{NoOpSmsAdapter, TwilioSmsAdapter};
@@ -196,10 +197,24 @@ pub async fn run() -> anyhow::Result<()> {
         Arc::clone(&pod_storage)  as _,
         Arc::clone(&pop_storage)  as _,
         Arc::clone(&sms)          as _,
-        Arc::clone(&kafka),
         shipment_ctx,
         cfg.delivery_pin.clone(),
     ));
+
+    // Sends the events queued with submitted proofs.
+    {
+        let pool = pool.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tick.tick().await;
+                if let Err(e) = relay_once(&pool, kafka.as_ref()).await {
+                    tracing::warn!(error = %e, "event outbox not drained — retrying");
+                }
+            }
+        });
+    }
 
     let state = Arc::new(AppState { pod_service, jwt: Arc::clone(&jwt) });
     let app = router(state);

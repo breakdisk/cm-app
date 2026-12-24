@@ -159,12 +159,16 @@ impl ProofOfDelivery {
         format!("pod/{}/{}/{}/", self.tenant_id, self.shipment_id, self.id)
     }
 
+    /// Whether `key` can only have come from `get_upload_url` for this POD.
+    pub fn owns_photo_key(&self, key: &str) -> bool {
+        key.starts_with(&self.upload_key_prefix()) && !key.contains("..")
+    }
+
     /// Keys of attached photos that sit under this POD's upload prefix.
     pub fn minted_photo_keys(&self) -> Vec<String> {
-        let prefix = self.upload_key_prefix();
         self.photos.iter()
             .map(|p| p.s3_key.as_str())
-            .filter(|k| k.starts_with(&prefix) && !k.contains(".."))
+            .filter(|k| self.owns_photo_key(k))
             .map(str::to_owned)
             .collect()
     }

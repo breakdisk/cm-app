@@ -158,6 +158,15 @@ impl ProofOfPickup {
         self.dimension_integrity  = integrity;
     }
 
+    /// The key prefix `get_pop_upload_url` mints the photo key under.
+    pub fn upload_key_prefix(&self) -> String {
+        format!("pop/{}/{}/{}/", self.tenant_id, self.shipment_id, self.id)
+    }
+
+    pub fn owns_photo_key(&self, key: &str) -> bool {
+        key.starts_with(&self.upload_key_prefix()) && !key.contains("..")
+    }
+
     pub fn attach_photo(&mut self, s3_key: String, size_bytes: u64) {
         self.photo_s3_key = Some(s3_key);
         self.photo_size_bytes = Some(size_bytes);
