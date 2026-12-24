@@ -688,6 +688,21 @@ impl ShipmentRepository for PgShipmentRepository {
         })
     }
 
+    fn booking_kind<'a>(
+        &'a self,
+        shipment_id: Uuid,
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<Option<String>>> + Send + 'a>> {
+        Box::pin(async move {
+            let kind: Option<Option<String>> = sqlx::query_scalar(
+                "SELECT booking_kind FROM order_intake.shipments WHERE id = $1",
+            )
+            .bind(shipment_id)
+            .fetch_optional(&self.pool)
+            .await?;
+            Ok(kind.flatten())
+        })
+    }
+
     fn booking_fees<'a>(
         &'a self,
         shipment_ids: &'a [Uuid],
