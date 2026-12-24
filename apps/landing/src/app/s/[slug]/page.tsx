@@ -35,6 +35,7 @@ import { MapPin, UtensilsCrossed } from "lucide-react";
 
 import { MenuList, type MenuItem } from "@/components/menu-list";
 import { ShareBar } from "@/components/share-bar";
+import { DEFAULT_CURRENCY } from "@/lib/money";
 
 /**
  * Server-side only. `NEXT_PUBLIC_*` is inlined at build time; this runs on the
@@ -60,6 +61,8 @@ interface Storefront {
   vertical: string;
   slug: string | null;
   open: boolean;
+  /** Absent from an older server. */
+  currency?: string;
   items: PublicItem[];
 }
 
@@ -172,6 +175,7 @@ export default async function StorefrontPage({
 
         <div className="py-6">
           <MenuList
+            currency={s.currency ?? DEFAULT_CURRENCY}
             items={s.items.map((i) => ({
               ...i,
               photo_url: i.has_photo ? photoUrl(s, i.item_id) : null,

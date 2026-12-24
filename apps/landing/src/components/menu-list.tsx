@@ -20,6 +20,7 @@
 import { Plus } from "lucide-react";
 
 import { MenuPhoto } from "@/components/menu-photo";
+import { money } from "@/lib/money";
 import type { ModifierGroup } from "@/lib/modifiers";
 
 /** The subset both callers actually have. */
@@ -41,18 +42,6 @@ export interface MenuItem {
   modifiers?: ModifierGroup[];
 }
 
-/**
- * Prices are stored in the smallest unit and rendered in pesos.
- *
- * Shared so the diner page and the public page cannot disagree about what a
- * price looks like — the same number on the sticker and on the shared link.
- */
-export function money(cents: number): string {
-  return `₱${(cents / 100).toLocaleString(undefined, {
-    minimumFractionDigits: 2,
-  })}`;
-}
-
 /** Uncategorised items sort last under "More", rather than vanishing. */
 export function groupByCategory(items: MenuItem[]): [string, MenuItem[]][] {
   const by = new Map<string, MenuItem[]>();
@@ -66,10 +55,12 @@ export function groupByCategory(items: MenuItem[]): [string, MenuItem[]][] {
 
 export function MenuList({
   items,
+  currency,
   onAdd,
   busyItemId,
 }: {
   items: MenuItem[];
+  currency: string;
   /** Omit for a read-only menu. */
   onAdd?: (item: MenuItem) => void;
   busyItemId?: string | null;
@@ -98,7 +89,7 @@ export function MenuList({
                 {item.photo_url && <MenuPhoto src={item.photo_url} />}
                 <div className="min-w-0 flex-1">
                   <p className="truncate text-sm font-medium text-white">{item.name}</p>
-                  <p className="text-sm text-white/50">{money(item.price_cents)}</p>
+                  <p className="text-sm text-white/50">{money(item.price_cents, currency)}</p>
                 </div>
                 {onAdd && (
                   <button
