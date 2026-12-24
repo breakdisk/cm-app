@@ -65,6 +65,14 @@ class PickupPaymentSyncTest {
     }
 
     @Test
+    fun `a later real amount replaces a stored nothing-to-collect`() = runTest {
+        stored(0)
+        answers(PickupPaymentData(dueCents = 50_000))
+        sync.refresh("t1", "s1")
+        coVerify { taskDao.setPickupPayment("t1", 50_000, "PHP", false) }
+    }
+
+    @Test
     fun `404 or null never wipes an amount already known`() = runTest {
         stored(50_000)
         fails(404)

@@ -29,6 +29,8 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -56,6 +58,12 @@ class PickupRepository @Inject constructor(
         if (task.taskType != TaskType.PICKUP) return true
         return paymentSync.refresh(taskId, task.shipmentId)
     }
+
+    private suspend fun hasQueuedPickup(taskId: String): Boolean =
+        syncQueueDao.payloadsFor(SyncAction.POP_SUBMIT).any { payload ->
+            runCatching { Json.parseToJsonElement(payload).jsonObject["taskId"]?.jsonPrimitive?.content }
+                .getOrNull() == taskId
+        }
 
     /** Why this pickup may not be completed with [cashCents] confirmed; null if it may. */
     private fun cashBlock(task: TaskEntity, cashCents: Long?): String? {
@@ -152,10 +160,15 @@ class PickupRepository @Inject constructor(
         cashCollectedCents: Long? = null,
     ) {
         val task = taskDao.getById(taskId) ?: return
+        // Before the state check, which returns quietly and would read as success.
+        if (hasQueuedPickup(taskId)) {
+            throw PickupBlockedException("This pickup is already confirmed and waiting to sync. Do not collect again.")
+        }
         if (!TaskStateMachine.canTransition(task.status, TaskStatus.COMPLETED)) return
         cashBlock(task, cashCollectedCents)?.let { throw PickupBlockedException(it) }
         if (task.pickupRefusal != null) taskDao.setPickupRefusal(taskId, null)
-        taskDao.updateStatus(taskId, TaskStatus.COMPLETED)
+        // Unsynced until the server has the completion, so a re-sync keeps it done.
+        taskDao.updateStatusWithSync(taskId, TaskStatus.COMPLETED, isSynced = false)
         // Optimistic hide: drop the task card immediately on the home screen.
         // HomeViewModel filters out IDs in TaskSyncBus.locallyCompletedIds so
         // the card disappears without waiting for the next server poll.
@@ -316,6 +329,7 @@ class PickupRepository @Inject constructor(
         if (popSubmitted && popId != null) {
             try {
                 driverOpsApi.completeTask(taskId, CompleteTaskRequest(popId = popId))
+                taskDao.markSynced(taskId)
                 // Backend marked the pickup task complete — refresh Home's task
                 // list so the card drops immediately instead of after the 30s poll.
                 TaskSyncBus.requestSync()

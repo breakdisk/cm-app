@@ -71,6 +71,11 @@ class PickupCashTest {
     }
 
     @Test
+    fun `cents are shown in the server's currency`() {
+        assertEquals("PHP 1,500.05", io.logisticos.driver.feature.pickup.ui.formatCents(150_005, "PHP"))
+    }
+
+    @Test
     fun `opening the screen reads what is due`() = runTest {
         opened()
         coVerify { repo.refreshPickupPayment("t1") }

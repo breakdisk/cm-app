@@ -351,6 +351,7 @@ private fun SyncBadge(task: TaskEntity) {
         // about the task's own lifecycle. Wording points at Retry because
         // that path can actually recover these now: it re-enqueues the
         // abandoned sync item instead of only resetting queue backoff.
+        task.pickupRefusal != null -> "Pickup refused — open it and confirm again" to c.penalty
         task.syncFailed -> "Sync failed — tap Retry on Home" to c.penalty
         task.status == TaskStatus.COMPLETED && !task.isSynced -> "Pending sync" to c.amber
         else -> null

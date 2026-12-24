@@ -102,6 +102,8 @@ class ShiftRepository @Inject constructor(
             val existing = existingStatusMap[t.taskId]
             // Also found under an earlier day's shift: the payment answer must survive midnight.
             val stored = existing ?: taskDao.getById(t.taskId)
+            // Done here but not yet on the server: never offer it (and its cash) again.
+            val unsynced = stored?.takeIf { it.status == TaskStatus.COMPLETED && !it.isSynced }
             TaskEntity(
                 id = t.taskId,
                 shiftId = syntheticShiftId,
@@ -122,7 +124,8 @@ class ShiftRepository @Inject constructor(
                 address = t.address,
                 lat = t.lat ?: 0.0,
                 lng = t.lng ?: 0.0,
-                status = existing?.status ?: TaskStatus.ASSIGNED,
+                status = existing?.status ?: unsynced?.status ?: TaskStatus.ASSIGNED,
+                isSynced = unsynced == null,
                 stopOrder = existing?.stopOrder ?: t.sequence,
                 requiresPhoto = t.requiresPhoto,
                 requiresSignature = t.requiresSignature,

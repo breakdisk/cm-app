@@ -227,4 +227,22 @@ class OutboundSyncWorkerTest {
         coVerify { driverOpsApi.completeTask("t1", any()) }
         coVerify(exactly = 0) { taskDao.setPickupRefusal(any(), any()) }
     }
+
+    @Test
+    fun `a queued pickup holding cash never expires`() = runTest {
+        val old = item(
+            11L, SyncAction.POP_SUBMIT,
+            """{"taskId":"t1","shipmentId":"s1","cashCollectedCents":"50000"}""",
+            createdAt = System.currentTimeMillis() - 10 * OutboundSyncWorker.EXPIRY_MS,
+        )
+        coEvery { syncQueueDao.getPendingItems(any()) } returns listOf(old)
+        coEvery { podApi.initiatePop(any()) } throws java.io.IOException("offline")
+
+        buildWorker().doWork()
+
+        coVerify(exactly = 0) { syncQueueDao.remove(11L) }
+        coVerify(exactly = 0) { taskDao.markSyncFailed(any()) }
+        coVerify { syncQueueDao.markFailed(eq(11L), any(), any()) }
+    }
 }
+

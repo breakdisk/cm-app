@@ -132,7 +132,10 @@ class PickupViewModel @Inject constructor(
         // active. Real carrier AWBs (e.g. CM-PHL-S0012345) still require
         // the driver to scan or type them.
         val awbIsReal = task.awb.isNotBlank() && !isUuidFormat(task.awb)
-        _uiState.update { it.copy(task = task, awbScanned = !awbIsReal, awbMismatch = false) }
+        _uiState.update {
+            val next = it.copy(task = task, awbScanned = !awbIsReal, awbMismatch = false)
+            if (next.cashReceived) next else next.copy(tickedPayment = null)
+        }
         viewModelScope.launch {
             repo.transitionToInProgress(taskId)
             checkAddendum()

@@ -79,5 +79,34 @@ class ShiftRepositoryTest {
         coVerify(exactly = 1) { paymentSync.refresh(any(), any()) }
         coVerify { paymentSync.refresh("p", "ship-p") }
     }
+
+    @Test
+    fun `a completion still waiting to sync never comes back as a new task`() = runTest {
+        coEvery { api.listMyTasks() } returns TaskListResponse(
+            data = listOf("yesterday", "today").map {
+                TaskItem(
+                    taskId = it, shipmentId = "ship-$it", sequence = 1, status = "pending",
+                    taskType = "pickup", customerName = "Alice", address = "123 Main St",
+                )
+            }
+        )
+        fun done(id: String) = TaskEntity(
+            id = id, awb = "", recipientName = "", recipientPhone = "", address = "",
+            status = TaskStatus.COMPLETED, stopOrder = 1, syncedAt = null, isSynced = false,
+        )
+        coEvery { shiftDao.getShiftById(any()) } returns null
+        coEvery { taskDao.getTasksForShiftOnce(any()) } returns listOf(done("today"))
+        coEvery { taskDao.getById("yesterday") } returns done("yesterday")
+        val written = slot<List<TaskEntity>>()
+        coEvery { taskDao.insertAll(capture(written)) } returns Unit
+
+        repo.syncShift()
+
+        written.captured.forEach {
+            assertEquals(TaskStatus.COMPLETED, it.status)
+            assertEquals(false, it.isSynced)
+        }
+        coVerify(exactly = 0) { paymentSync.refresh(any(), any()) }
+    }
 }
 

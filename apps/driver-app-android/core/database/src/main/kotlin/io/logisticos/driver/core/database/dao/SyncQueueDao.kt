@@ -1,6 +1,7 @@
 package io.logisticos.driver.core.database.dao
 
 import androidx.room.*
+import io.logisticos.driver.core.database.entity.SyncAction
 import io.logisticos.driver.core.database.entity.SyncQueueEntity
 import kotlinx.coroutines.flow.Flow
 
@@ -11,6 +12,9 @@ interface SyncQueueDao {
 
     @Query("SELECT * FROM sync_queue WHERE nextRetryAt <= :now ORDER BY createdAt ASC LIMIT 50")
     suspend fun getPendingItems(now: Long): List<SyncQueueEntity>
+
+    @Query("SELECT payloadJson FROM sync_queue WHERE action = :action")
+    suspend fun payloadsFor(action: SyncAction): List<String>
 
     @Query("DELETE FROM sync_queue WHERE id = :id")
     suspend fun remove(id: Long)

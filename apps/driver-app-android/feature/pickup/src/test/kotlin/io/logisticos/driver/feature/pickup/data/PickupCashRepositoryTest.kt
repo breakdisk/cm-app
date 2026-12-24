@@ -4,6 +4,7 @@ import android.content.Context
 import io.logisticos.driver.core.database.PickupPaymentSync
 import io.logisticos.driver.core.database.dao.SyncQueueDao
 import io.logisticos.driver.core.database.dao.TaskDao
+import io.logisticos.driver.core.database.entity.SyncAction
 import io.logisticos.driver.core.database.entity.SyncQueueEntity
 import io.logisticos.driver.core.database.entity.TaskEntity
 import io.logisticos.driver.core.database.entity.TaskStatus
@@ -72,7 +73,7 @@ class PickupCashRepositoryTest {
 
     private fun refuses(cash: Long?) {
         assertThrows(PickupBlockedException::class.java) { kotlinx.coroutines.runBlocking { confirm(cash) } }
-        coVerify(exactly = 0) { taskDao.updateStatus(any(), TaskStatus.COMPLETED) }
+        coVerify(exactly = 0) { taskDao.updateStatusWithSync(any(), any(), any()) }
         coVerify(exactly = 0) { podApi.initiatePop(any()) }
         coVerify(exactly = 0) { driverOps.completeTask(any(), any()) }
     }
@@ -84,6 +85,13 @@ class PickupCashRepositoryTest {
     @Test fun `nor a balikbayan box whose amount is unknown`() { stored(null); refuses(null) }
 
     @Test
+    fun `no second confirmation while the first is still queued`() {
+        stored(50_000)
+        coEvery { queue.payloadsFor(SyncAction.POP_SUBMIT) } returns listOf("""{"taskId":"t1"}""")
+        refuses(50_000)
+    }
+
+    @Test
     fun `the confirmed amount is submitted`() = runTest {
         stored(50_000)
         val sent = slot<SubmitPopRequest>()
@@ -91,6 +99,7 @@ class PickupCashRepositoryTest {
         confirm(50_000)
         assertEquals(50_000L, sent.captured.cashCollectedCents)
         coVerify { driverOps.completeTask("t1", any()) }
+        coVerify { taskDao.markSynced("t1") }
     }
 
     @Test
@@ -100,6 +109,8 @@ class PickupCashRepositoryTest {
         val queued = slot<SyncQueueEntity>()
         coEvery { queue.enqueue(capture(queued)) } returns 1L
         confirm(50_000)
+        coVerify { taskDao.updateStatusWithSync("t1", TaskStatus.COMPLETED, false) }
+        coVerify(exactly = 0) { taskDao.markSynced(any()) }
         assertTrue(queued.captured.payloadJson.contains("\"cashCollectedCents\":\"50000\""))
         coVerify(exactly = 0) { driverOps.completeTask(any(), any()) }
     }

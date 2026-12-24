@@ -373,7 +373,8 @@ class OutboundSyncWorker @AssistedInject constructor(
             SyncAction.POP_SUBMIT -> {
                 val taskId     = payload["taskId"]?.jsonPrimitive?.contentOrNull
                     ?: run { syncQueueDao.remove(item.id); return }
-                if (isExpired(item)) {
+                // Never for one holding cash: it is the only record the driver took it.
+                if (isExpired(item) && payload["cashCollectedCents"]?.jsonPrimitive?.contentOrNull.isNullOrBlank()) {
                     android.util.Log.w(
                         "OutboundSyncWorker",
                         "POP_SUBMIT for $taskId exceeded the ${EXPIRY_MS / 86_400_000}-day retry window — abandoning"
@@ -473,21 +474,21 @@ class OutboundSyncWorker @AssistedInject constructor(
 
                 try {
                     podApi.submitPop(
-                    popId,
-                    SubmitPopRequest(
-                        cashCollectedCents = cashCents,
-                        scannedBarcode     = scannedBarcode,
-                        deviceTimestamp    = deviceTs,
-                        photoS3Key         = photoS3Key,
-                        photoSizeBytes     = photoSizeBytes,
-                        verifiedLengthCm   = verifiedLengthCm,
-                        verifiedWidthCm    = verifiedWidthCm,
-                        verifiedHeightCm   = verifiedHeightCm,
-                        verifiedCbm        = verifiedCbm,
-                        volumetricWeightKg = volumetricWeightKg,
-                        boxQuantity        = boxQuantity,
-                        dimensionIntegrity = dimensionIntegrity,
-                    )
+                        popId,
+                        SubmitPopRequest(
+                            cashCollectedCents = cashCents,
+                            scannedBarcode     = scannedBarcode,
+                            deviceTimestamp    = deviceTs,
+                            photoS3Key         = photoS3Key,
+                            photoSizeBytes     = photoSizeBytes,
+                            verifiedLengthCm   = verifiedLengthCm,
+                            verifiedWidthCm    = verifiedWidthCm,
+                            verifiedHeightCm   = verifiedHeightCm,
+                            verifiedCbm        = verifiedCbm,
+                            volumetricWeightKg = volumetricWeightKg,
+                            boxQuantity        = boxQuantity,
+                            dimensionIntegrity = dimensionIntegrity,
+                        )
                     )
                 } catch (e: retrofit2.HttpException) {
                     when (val rejection = PickupRejection.of(e)) {
