@@ -25,6 +25,8 @@ export interface AdminVendor {
    */
   has_owner:  boolean;
   created_at: string;
+  /** Whether the public page takes orders. Absent from an older server. */
+  web_ordering_enabled?: boolean;
 }
 
 async function okJson(r: Response) {
@@ -45,4 +47,23 @@ export async function approveVendor(id: string): Promise<void> {
   if (!r.ok && r.status !== 204) {
     await okJson(r);
   }
+}
+
+export async function setWebOrdering(id: string, enabled: boolean): Promise<void> {
+  const r = await authFetch(`${BASE}/v1/omnideliv/admin/vendors/${id}/web-ordering`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ enabled }),
+  });
+  if (r.ok) return;
+  // This route refuses in plain words; the gateway refuses in JSON.
+  const said = await r.text();
+  let message = said;
+  try {
+    const j = JSON.parse(said);
+    message = j?.error?.message ?? j?.message ?? j?.error ?? "";
+  } catch {
+    // Plain words already.
+  }
+  throw new Error(message || `HTTP ${r.status}`);
 }

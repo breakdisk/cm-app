@@ -80,6 +80,11 @@ pub struct Vendor {
     /// **Opt-in.** False means the storefront 404s even with a slug set.
     /// Publishing a catalog and its prices to the open internet is a decision.
     pub public_enabled:    bool,
+    /// **Opt-in**, switched by an operator. Written only by
+    /// `VendorRepository::set_web_ordering`, never by `save`.
+    pub web_ordering_enabled: bool,
+    /// The company slug a web customer signs in under. Set with the switch.
+    pub web_ordering_tenant_slug: Option<String>,
     /// E.164. What the store typed; **not** proof that anyone answers it, so
     /// alerts go through [`Vendor::verified_contact_phone`] and never read this.
     pub contact_phone:     Option<String>,
@@ -125,6 +130,8 @@ impl Vendor {
             custom_domain_token: None,
             tagline: None,
             public_enabled: false,
+            web_ordering_enabled: false,
+            web_ordering_tenant_slug: None,
             contact_phone: None,
             contact_phone_verified_at: None,
             contact_phone_verification_method: None,
@@ -162,6 +169,19 @@ impl Vendor {
         self.custom_domain
             .as_ref()
             .map(|d| format!("{DOMAIN_CHALLENGE_LABEL}.{d}"))
+    }
+
+    /// `(0, 0)` is what a store nobody has placed on the map carries.
+    pub fn has_location(&self) -> bool {
+        self.lat != 0.0 || self.lng != 0.0
+    }
+
+    /// Whether the public storefront accepts orders for this store. Says nothing
+    /// about whether it is open: see `is_orderable`.
+    pub fn takes_web_orders(&self) -> bool {
+        self.web_ordering_enabled
+            && self.public_enabled
+            && self.web_ordering_tenant_slug.as_deref().is_some_and(|s| !s.is_empty())
     }
 
     pub fn is_orderable(&self) -> bool {

@@ -1,4 +1,6 @@
-import { peso, monthToDate, cashDue, findCashDue } from "../money";
+import * as SecureStore from "expo-secure-store";
+
+import { money, currencySymbol, loadCurrency, monthToDate, cashDue, findCashDue } from "../money";
 import type { OrderListItem } from "../api/orders";
 
 function order(p: Partial<OrderListItem>): OrderListItem {
@@ -21,11 +23,52 @@ function order(p: Partial<OrderListItem>): OrderListItem {
   };
 }
 
-describe("peso", () => {
-  it("formats cents as pesos with two decimals", () => {
-    expect(peso(41200)).toBe("₱412.00");
-    expect(peso(0)).toBe("₱0.00");
-    expect(peso(5)).toBe("₱0.05");
+describe("money", () => {
+  it("writes dirhams with their code", () => {
+    expect(money(3200, "AED")).toBe("AED 32.00");
+    expect(money(123456, "AED")).toBe("AED 1,234.56");
+    expect(money(5, "AED")).toBe("AED 0.05");
+  });
+
+  it("writes pesos with the peso sign", () => {
+    expect(money(3200, "PHP")).toBe("₱32.00");
+  });
+});
+
+describe("loadCurrency", () => {
+  const stored = new Map<string, string>();
+  const answer = (body: unknown, ok = true) => {
+    global.fetch = jest.fn(async () => ({ ok, json: async () => body }) as Response);
+  };
+
+  beforeEach(() => {
+    stored.clear();
+    jest.spyOn(SecureStore, "getItemAsync").mockImplementation(async (k) => stored.get(k) ?? null);
+    jest.spyOn(SecureStore, "setItemAsync").mockImplementation(async (k, v) => void stored.set(k, v));
+  });
+
+  it("is AED when the server says nothing and nothing was kept", async () => {
+    answer({}, false);
+    await loadCurrency();
+    expect(money(100)).toBe("AED 1.00");
+  });
+
+  it("asks the server once and keeps the answer", async () => {
+    answer({ currency: "PHP" });
+    await loadCurrency();
+    expect(money(100)).toBe("₱1.00");
+    expect(currencySymbol()).toBe("₱");
+    expect([...stored.values()]).toEqual(["PHP"]);
+    expect((global.fetch as jest.Mock).mock.calls[0][0]).toMatch(/\/v1\/omnideliv\/public\/config$/);
+  });
+
+  it("uses what was kept when the server cannot be reached", async () => {
+    stored.set("currency", "PHP");
+    global.fetch = jest.fn(async () => {
+      throw new Error("offline");
+    });
+    await loadCurrency();
+    expect(money(100)).toBe("₱1.00");
   });
 });
 

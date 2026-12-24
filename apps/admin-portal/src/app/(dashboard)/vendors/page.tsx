@@ -18,6 +18,7 @@ import { toast } from "sonner";
 import { variants } from "@/lib/design-system/tokens";
 import { GlassCard } from "@/components/ui/glass-card";
 import { fetchVendors, approveVendor, type AdminVendor } from "@/lib/api/vendors";
+import { WebOrderingControl } from "@/components/vendors/web-ordering-control";
 
 function statusPill(status: string) {
   const base = "rounded-full px-2 py-0.5 text-[11px] font-medium";
@@ -130,6 +131,8 @@ export default function VendorsPage() {
                     </p>
                   )}
                 </div>
+
+                {v.status === "active" && <WebOrderingControl vendor={v} onChanged={load} />}
 
                 {v.status === "onboarding" ? (
                   <button

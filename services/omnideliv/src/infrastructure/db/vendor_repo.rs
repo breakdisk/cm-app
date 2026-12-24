@@ -53,6 +53,9 @@ fn map_row(r: &sqlx::postgres::PgRow) -> anyhow::Result<Vendor> {
         custom_domain_token:       r.get("custom_domain_token"),
         tagline:           r.get("tagline"),
         public_enabled:    r.get("public_enabled"),
+        // Absent before migration 0039: off.
+        web_ordering_enabled:     r.try_get("web_ordering_enabled").unwrap_or(false),
+        web_ordering_tenant_slug: r.try_get("web_ordering_tenant_slug").unwrap_or(None),
         contact_phone:             r.get("contact_phone"),
         contact_phone_verified_at: r.get("contact_phone_verified_at"),
         contact_phone_verification_method: r.get("contact_phone_verification_method"),
@@ -109,6 +112,30 @@ impl VendorRepository for PgVendorRepository {
         .bind(v.public_enabled)
         .bind(v.custom_domain_verified_at)
         .bind(&v.custom_domain_token)
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+        Ok(n == 1)
+    }
+
+    async fn set_web_ordering(
+        &self,
+        tenant_id:   Uuid,
+        vendor_id:   Uuid,
+        tenant_slug: Option<&str>,
+    ) -> anyhow::Result<bool> {
+        let n = sqlx::query(
+            r#"
+            UPDATE omnideliv.vendors
+               SET web_ordering_enabled = $3::text IS NOT NULL,
+                   web_ordering_tenant_slug = $3,
+                   updated_at = NOW()
+             WHERE id = $1 AND tenant_id = $2
+            "#,
+        )
+        .bind(vendor_id)
+        .bind(tenant_id)
+        .bind(tenant_slug)
         .execute(&self.pool)
         .await?
         .rows_affected();

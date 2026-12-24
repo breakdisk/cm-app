@@ -13,7 +13,7 @@ describe("settlementLine", () => {
       settled: false,
     });
     expect(l.owed).toBe(true);
-    expect(l.text).toContain("₱42.00");
+    expect(l.text).toContain("AED 42.00");
   });
 
   /** The amount asked for is the COD remainder, never the grand total. */
@@ -23,7 +23,7 @@ describe("settlementLine", () => {
       payment_status: "captured",
       settled: false,
     });
-    expect(l.text).toContain("₱2.00");
+    expect(l.text).toContain("AED 2.00");
     expect(l.owed).toBe(true);
   });
 

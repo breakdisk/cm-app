@@ -241,6 +241,25 @@ impl Fulfilment {
     }
 }
 
+/// Where an order was placed from. Fixed at checkout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum OrderSource {
+    #[default]
+    App,
+    /// The public storefront page.
+    Web,
+}
+
+impl OrderSource {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            OrderSource::App => "app",
+            OrderSource::Web => "web",
+        }
+    }
+}
+
 /// Where an `Online` order's authorization hold stands. Meaningless for `Cod`
 /// orders — cash never touches a gateway, so this simply never leaves
 /// `Pending` for one, and nothing reads it for a `Cod` order.
@@ -444,6 +463,8 @@ pub struct Order {
     pub status:             OrderStatus,
     /// See `Fulfilment`. `Delivery` for every order placed before dine-in.
     pub fulfilment:         Fulfilment,
+    #[serde(default)]
+    pub source:             OrderSource,
     pub goods_total_cents:  i64,
     pub delivery_fee_cents: i64,
     pub tip_cents:          i64,
@@ -751,6 +772,7 @@ impl Order {
             status: OrderStatus::Placed,
             // Delivery unless a caller says otherwise — `for_dine_in()` below.
             fulfilment: Fulfilment::Delivery,
+            source: OrderSource::default(),
             goods_total_cents,
             delivery_fee_cents,
             tip_cents,
@@ -822,6 +844,11 @@ impl Order {
     pub fn with_payment(mut self, method: PaymentMethod, prepaid_amount_cents: i64) -> Self {
         self.payment_method = method;
         self.prepaid_amount_cents = prepaid_amount_cents;
+        self
+    }
+
+    pub fn with_source(mut self, source: OrderSource) -> Self {
+        self.source = source;
         self
     }
 

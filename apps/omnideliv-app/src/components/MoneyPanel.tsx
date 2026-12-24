@@ -14,7 +14,7 @@ import { router } from "expo-router";
 import { listMyOrders, type OrderListItem } from "@/api/orders";
 import { trackOrder } from "@/api/tracking";
 import { kitchenRefused } from "@/components/kitchen";
-import { findCashDue, monthToDate, peso } from "@/money";
+import { findCashDue, money, monthToDate } from "@/money";
 import { theme } from "@/theme";
 
 export function MoneyPanel() {
@@ -45,7 +45,7 @@ export function MoneyPanel() {
   const month = monthToDate(orders);
 
   // Nothing owed and nothing spent yet — say nothing rather than showing a
-  // ₱0.00 that looks like an empty balance.
+  // zero that looks like an empty balance.
   if (!due && month.count === 0) return null;
 
   return (
@@ -61,7 +61,7 @@ export function MoneyPanel() {
         <Pressable
           onPress={() => router.push(`/track/${due.order_id}`)}
           accessibilityRole="button"
-          accessibilityLabel={`Cash due at the door, ${peso(due.cod_amount_cents)}`}
+          accessibilityLabel={`Cash due at the door, ${money(due.cod_amount_cents)}`}
           style={{ padding: 14, gap: 2 }}
         >
           <Text style={{ color: theme.amber, fontSize: 10, letterSpacing: 1.2 }}>
@@ -70,7 +70,7 @@ export function MoneyPanel() {
           {/* The COD amount, not the grand total. On a partly prepaid order
               those differ, and the courier is only collecting the remainder. */}
           <Text style={{ color: theme.text, fontSize: 24, fontWeight: "800" }}>
-            {peso(due.cod_amount_cents)}
+            {money(due.cod_amount_cents)}
           </Text>
           <Text numberOfLines={1} style={{ color: theme.muted, fontSize: 12 }}>
             {due.vendor_names || "Order"} · on the way
@@ -93,7 +93,7 @@ export function MoneyPanel() {
             This month · {month.count} {month.count === 1 ? "order" : "orders"}
           </Text>
           <Text style={{ color: theme.text, fontSize: 14, fontWeight: "700" }}>
-            {peso(month.cents)}
+            {money(month.cents)}
           </Text>
         </View>
       )}
