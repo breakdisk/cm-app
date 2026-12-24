@@ -23,6 +23,7 @@ use crate::application::{
     services::shipment_service::ShipmentService,
 };
 use crate::domain::entities::address_code::AddressCode;
+use crate::domain::value_objects::customer_price::changed_price;
 use crate::domain::value_objects::cancel_authority::{is_tenant_wide, ActingAs, Actor};
 use crate::domain::value_objects::cancellation_policy::CancelTier;
 
@@ -48,6 +49,7 @@ pub mod accessorials;
 pub mod home_move;
 pub mod home_waitlist;
 pub mod home_photos;
+pub mod price;
 pub mod quote;
 
 // ---------------------------------------------------------------------------
@@ -75,6 +77,7 @@ async fn create_shipment(
     cmd.validate().map_err(|e| AppError::Validation(e.to_string()))?;
     cmd.tenant_id   = claims.tenant_id;
     cmd.merchant_id = claims.user_id; // merchant uses their user UUID as merchant_id
+    cmd.tenant_currency = claims.currency.clone();
     // Derive 3-char AWB tenant code from the tenant slug (first 3 alphanumeric chars, uppercased)
     if cmd.tenant_code.is_empty() {
         cmd.tenant_code = claims.tenant_slug
@@ -136,12 +139,24 @@ async fn create_shipment(
                 shipment: crate::domain::entities::shipment::Shipment,
                 #[serde(skip_serializing_if = "Option::is_none")]
                 checkout_url: Option<String>,
+                #[serde(skip_serializing_if = "Option::is_none")]
+                fee_cents: Option<i64>,
+                #[serde(skip_serializing_if = "Option::is_none")]
+                fee_currency: Option<String>,
             }
+            let (fee_cents, fee_currency) = result.fee.map_or((None, None), |(c, cur)| (Some(c), Some(cur)));
             Ok::<_, AppError>((
                 StatusCode::CREATED,
-                Json(Response { shipment: result.shipment, checkout_url: result.checkout_url }),
-            ))
+                Json(Response { shipment: result.shipment, checkout_url: result.checkout_url, fee_cents, fee_currency }),
+            ).into_response())
         }
+        Err(e) if changed_price(&e).is_some() => Ok((
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "error": { "code": "PRICE_CHANGED", "message": "The price has changed. Check it and book again." },
+                "price": changed_price(&e),
+            })),
+        ).into_response()),
         Err(e) => {
             tracing::error!(error = ?e, "create_shipment handler: service returned error");
             Err(e)
@@ -169,6 +184,10 @@ async fn bulk_create_shipments(
     for row in cmd.rows.iter_mut() {
         row.tenant_id   = claims.tenant_id;
         row.merchant_id = claims.user_id;
+        row.tenant_currency = claims.currency.clone();
+        // A customer's rows are customer bookings here too, or bulk would be
+        // a way round the customer's price.
+        row.booked_by_customer |= claims.roles.iter().any(|r| r == "customer");
         if row.tenant_code.is_empty() {
             row.tenant_code = derived_tenant_code.clone();
         }
@@ -498,6 +517,7 @@ pub fn router(state: AppState) -> Router {
         .route("/shipments",        post(create_shipment).get(list_shipments))
         .route("/shipments/bulk",   post(bulk_create_shipments))
         .route("/shipments/quote",  post(quote::get_quote))
+        .route("/shipments/price",  post(price::get_price))
         // Whole-home moving: the catalogue, the calendar, a signed quote.
         .route("/shipments/home/catalogue", get(home_move::catalogue))
         .route("/shipments/home/slots",     get(home_move::slots))
@@ -604,6 +624,11 @@ async fn internal_create_shipment(
         home_booking:      None,
         intake:            None,
         idempotency_key:   None,
+        freight_mode: None,
+        fragile: false,
+        redeem_points: false,
+        expected_fee_cents: None,
+        tenant_currency: None,
     };
 
     match s.svc.create(create_cmd).await {
@@ -636,12 +661,20 @@ async fn get_shipment_billing(
 ) -> impl IntoResponse {
     let shipment = s.query.get_by_id(id).await?;
 
-    let base_freight   = shipment.compute_base_fee();
-    let fuel_surcharge = (base_freight.amount as f64 * 0.05).round() as i64; // 5% fuel levy
-    let insurance      = shipment.declared_value
-        .map(|v| (v.amount as f64 * 0.005).round() as i64) // 0.5% of declared value
-        .unwrap_or(0);
-    let total = base_freight.amount + fuel_surcharge + insurance;
+    // A customer's booking is billed the price fixed then, nothing on top.
+    let stored = s.svc.repo.booking_fee(id).await.map_err(AppError::Internal)?;
+    let (base_freight, fuel_surcharge, insurance, currency) = match stored {
+        Some((fee, currency)) => (fee, 0, 0, currency),
+        None => {
+            let base = shipment.compute_base_fee();
+            let fuel = (base.amount as f64 * 0.05).round() as i64; // 5% fuel levy
+            let insurance = shipment.declared_value
+                .map(|v| (v.amount as f64 * 0.005).round() as i64) // 0.5% of declared value
+                .unwrap_or(0);
+            (base.amount, fuel, insurance, format!("{:?}", base.currency))
+        }
+    };
+    let total = base_freight + fuel_surcharge + insurance;
 
     Ok::<_, AppError>((StatusCode::OK, Json(serde_json::json!({
         "shipment_id":          id,
@@ -650,8 +683,8 @@ async fn get_shipment_billing(
         "tenant_id":            shipment.tenant_id.inner(),
         "awb":                  shipment.awb.as_str(),
         "merchant_id":          shipment.merchant_id.inner(),
-        "currency":             format!("{:?}", base_freight.currency),
-        "base_freight":         base_freight.amount,
+        "currency":             currency,
+        "base_freight":         base_freight,
         "fuel_surcharge":       fuel_surcharge,
         "insurance":            insurance,
         "total":                total,
