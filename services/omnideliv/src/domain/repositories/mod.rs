@@ -20,8 +20,8 @@ use chrono::{DateTime, Utc};
 
 use crate::domain::entities::{
     Availability, Basket, BasketConflict, CatalogItem, CatalogSource, LedgerStatus, LegStatus,
-    Order, PaymentStatus, Table, TableSession, TableStatus, TelemetryEvent, Vendor, VendorLedger, Venue,
-    Vertical,
+    Order, PaymentStatus, Table, TableSession, TableStatus, TelemetryEvent, Vendor, VendorLedger, VendorStatus,
+    Venue, Vertical,
 };
 
 /// A dine-in order with table money still to settle — see
@@ -903,12 +903,13 @@ pub trait VenueRepository: Send + Sync {
         vendor_id: Uuid,
     ) -> anyhow::Result<bool>;
 
-    /// The vendors selling at a venue, as (id, name).
+    /// The vendors selling at a venue, as (id, name, status). Every status:
+    /// the operator sees them all, the diner's scan filters.
     async fn list_venue_vendors(
         &self,
         tenant_id: Uuid,
         venue_id:  Uuid,
-    ) -> anyhow::Result<Vec<(Uuid, String)>>;
+    ) -> anyhow::Result<Vec<(Uuid, String, VendorStatus)>>;
 
     /// Persist an edited venue. Returns false when it is not this tenant's.
     ///

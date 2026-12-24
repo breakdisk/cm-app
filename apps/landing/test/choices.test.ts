@@ -90,6 +90,7 @@ test("server refusals read in plain words", () => {
   assert.match(addErrorText(429, '{"error":"Rate limit exceeded"}'), /Wait a moment/);
   assert.equal(addErrorText(403, "That item is not sold at this venue."), "That item is not sold at this venue.");
   assert.match(addErrorText(500, "could not add the item"), /Could not add that/);
+  assert.equal(addErrorText(422, "This store is not taking orders right now."), "This store is not taking orders right now.");
 });
 
 test("a refusal is shown inside the sheet, which has a labelled close button", () => {

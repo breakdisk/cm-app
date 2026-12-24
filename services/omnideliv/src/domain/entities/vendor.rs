@@ -45,6 +45,10 @@ impl VendorStatus {
             VendorStatus::Offboarded => "offboarded",
         }
     }
+
+    pub fn is_orderable(self) -> bool {
+        self == VendorStatus::Active
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -185,7 +189,7 @@ impl Vendor {
     }
 
     pub fn is_orderable(&self) -> bool {
-        self.status == VendorStatus::Active
+        self.status.is_orderable()
     }
 
     pub fn activate(&mut self) { self.status = VendorStatus::Active; self.updated_at = Utc::now(); }

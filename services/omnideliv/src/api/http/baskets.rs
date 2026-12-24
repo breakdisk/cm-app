@@ -128,10 +128,14 @@ pub(crate) async fn owned(
 }
 
 /// A checked-out basket is closed to edits: 409, the client's cue to start a
-/// fresh basket. Anything else is ours.
+/// fresh basket. A store not taking orders is 422, so no client reads it that
+/// way. Anything else is ours.
 fn edit_error(e: &anyhow::Error, what: &str) -> (StatusCode, String) {
     if let Some(c) = e.downcast_ref::<crate::application::services::BasketClosed>() {
         return (StatusCode::CONFLICT, c.to_string());
+    }
+    if let Some(v) = e.downcast_ref::<crate::application::services::VendorNotAccepting>() {
+        return (StatusCode::UNPROCESSABLE_ENTITY, v.to_string());
     }
     tracing::error!(err = %e, "{what} failed");
     (StatusCode::INTERNAL_SERVER_ERROR, format!("could not {what}"))
@@ -296,4 +300,20 @@ async fn remove_line(
     }
 
     Ok(Json(basket_view(&st, claims.tenant_id, &basket).await))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::application::services::{BasketClosed, VendorNotAccepting};
+
+    #[test]
+    fn a_store_not_taking_orders_is_not_mistaken_for_a_closed_basket() {
+        let (status, said) = edit_error(&anyhow::Error::new(VendorNotAccepting), "add the item");
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(said, "This store is not taking orders right now.");
+
+        let (status, _) = edit_error(&anyhow::Error::new(BasketClosed), "add the item");
+        assert_eq!(status, StatusCode::CONFLICT);
+    }
 }

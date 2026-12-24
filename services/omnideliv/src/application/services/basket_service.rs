@@ -14,6 +14,12 @@ use crate::domain::repositories::{BasketRepository, CatalogRepository, VendorRep
 #[error("this basket has already been ordered — start a new one")]
 pub struct BasketClosed;
 
+/// The store is paused, still onboarding or gone. Not a 409: installed clients
+/// read that as "this basket is closed" and open a new one.
+#[derive(Debug, thiserror::Error)]
+#[error("This store is not taking orders right now.")]
+pub struct VendorNotAccepting;
+
 pub struct BasketService {
     baskets: Arc<dyn BasketRepository>,
     vendors: Arc<dyn VendorRepository>,
@@ -190,7 +196,7 @@ impl BasketService {
             .ok_or_else(|| anyhow::anyhow!("vendor {vendor_id} not found"))?;
 
         if !vendor.is_orderable() {
-            anyhow::bail!("vendor {vendor_id} is not accepting orders");
+            return Err(anyhow::Error::new(VendorNotAccepting));
         }
 
         let item = self

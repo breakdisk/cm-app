@@ -101,6 +101,7 @@ export function addErrorText(status: number, body: string): string {
     return "The menu has changed since you opened it. Reload the page and choose again.";
   }
   if (status === 429) return "Too many requests just now. Wait a moment and try again.";
-  if (status === 403) return body;
+  // 422: the store is not taking orders, said in the server's words.
+  if (status === 403 || status === 422) return body;
   return "Could not add that. It may have just become unavailable. Try again, or ask a member of staff.";
 }

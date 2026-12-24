@@ -24,8 +24,9 @@ use logisticos_auth::middleware::AuthClaims;
 use serde::Serialize;
 use uuid::Uuid;
 
+use crate::api::http::scan_limit::client_ip;
 use crate::api::http::AppState;
-use crate::domain::entities::{new_table_token, orderable_now, TableSession};
+use crate::domain::entities::{new_table_token, orderable_now, TableSession, VendorStatus};
 use logisticos_auth::rbac::permissions::VENDORS_MANAGE;
 
 /// What a scanner gets back.
@@ -152,17 +153,11 @@ async fn scan(
     // unbounded caller spend queries. The gateway's limiter cannot cover this
     // one — it keys on tenant and tier, and a scan carries neither.
     //
-    // The client address comes from X-Forwarded-For, which the gateway appends
-    // to. Absent (a direct call, or a misconfigured hop) the token key still
+    // Absent (a direct call, or a misconfigured hop) the token key still
     // applies, so the limit degrades rather than disappearing.
-    let client_ip = headers
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split(',').next())
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+    let client_ip = client_ip(&headers).map(|ip| ip.to_string());
 
-    if !st.scan_limiter.check(&token, client_ip, now) {
+    if !st.scan_limiter.check(&token, client_ip.as_deref(), now) {
         tracing::warn!(?client_ip, "scan rate limit exceeded");
         // 429, not the blanket 404 the other refusals use: a rate limit is a
         // "come back shortly", and telling a real diner's phone to retry is
@@ -245,7 +240,7 @@ async fn scan(
         StatusCode::INTERNAL_SERVER_ERROR
     })?;
 
-    // A venue with no vendors linked is a working table with nothing to order
+    // A venue with no store taking orders is a working table with nothing to order
     // from. That is an operator mistake rather than a scan failure, so it is a
     // logged warning and an empty list -- refusing the scan would tell the
     // diner the table does not exist, which is worse and untrue.
@@ -257,10 +252,11 @@ async fn scan(
             tracing::error!(err = %e, venue_id = %venue.id, "venue vendor list failed during scan");
             Vec::new()
         });
+    let vendors = orderable_briefs(vendors);
     if vendors.is_empty() {
         tracing::warn!(
             venue_id = %venue.id, table_id = %table.id,
-            "scan succeeded but no vendors sell at this venue — nothing is orderable",
+            "scan succeeded but no vendor at this venue is taking orders — nothing is orderable",
         );
     }
 
@@ -273,11 +269,17 @@ async fn scan(
         table_label: table.label,
         online_payment: st.online_payment_enabled,
         currency: st.currency.clone(),
-        vendors: vendors
-            .into_iter()
-            .map(|(vendor_id, name)| VendorBrief { vendor_id, name })
-            .collect(),
+        vendors,
     }))
+}
+
+/// What the diner is shown: only stores that would accept the order.
+fn orderable_briefs(vendors: Vec<(Uuid, String, VendorStatus)>) -> Vec<VendorBrief> {
+    vendors
+        .into_iter()
+        .filter(|(_, _, status)| status.is_orderable())
+        .map(|(vendor_id, name, _)| VendorBrief { vendor_id, name })
+        .collect()
 }
 
 /// `GET /v1/omnideliv/venues/:venue_id/tables` — the print sheet.
@@ -379,4 +381,22 @@ async fn mark_printed(
         return Err(StatusCode::NOT_FOUND);
     }
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_scan_lists_only_stores_taking_orders() {
+        let row = |name: &str, status| (Uuid::new_v4(), name.to_string(), status);
+        let shown = orderable_briefs(vec![
+            row("open", VendorStatus::Active),
+            row("paused", VendorStatus::Paused),
+            row("applying", VendorStatus::Onboarding),
+            row("gone", VendorStatus::Offboarded),
+        ]);
+        let names: Vec<&str> = shown.iter().map(|v| v.name.as_str()).collect();
+        assert_eq!(names, ["open"]);
+    }
 }

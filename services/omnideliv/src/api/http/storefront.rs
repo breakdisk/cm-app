@@ -33,6 +33,7 @@ use axum::{
 use serde::Serialize;
 use uuid::Uuid;
 
+use crate::api::http::catalog::MAX_SEARCH_LIMIT;
 use crate::api::http::AppState;
 use crate::domain::entities::{ModifierGroup, Vendor, VendorStatus};
 
@@ -163,7 +164,7 @@ async fn get_storefront(
     // does. An empty query lists the whole menu.
     let hits = st
         .catalog
-        .search(vendor.tenant_id, vendor.id, "", &[], 200)
+        .search(vendor.tenant_id, vendor.id, "", &[], MAX_SEARCH_LIMIT)
         .await
         .map_err(|e| {
             tracing::error!(err = %e, vendor_id = %vendor.id, "public menu load failed");

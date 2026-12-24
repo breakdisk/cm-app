@@ -368,7 +368,7 @@ async fn list_vendors(
         })?;
     Ok(Json(
         rows.into_iter()
-            .map(|(vendor_id, name)| VendorRow { vendor_id, name })
+            .map(|(vendor_id, name, _)| VendorRow { vendor_id, name })
             .collect(),
     ))
 }
