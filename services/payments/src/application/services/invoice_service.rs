@@ -285,6 +285,33 @@ impl InvoiceService {
         Ok(Some(invoice))
     }
 
+    /// The receipt of a box paid in cash at pickup.
+    /// Same derived id as at delivery, so whichever is second does nothing.
+    pub async fn issue_pickup_receipt(
+        &self,
+        tenant_id:   &TenantId,
+        shipment_id: uuid::Uuid,
+        tenant_code: String,
+        paid_at:     chrono::DateTime<chrono::Utc>,
+    ) -> AppResult<Option<Invoice>> {
+        self.issue_payment_receipt(
+            tenant_id,
+            IssuePaymentReceiptCommand {
+                shipment_id,
+                tenant_code,
+                // Filled in from the booking: a box due at pickup is a
+                // customer's own booking.
+                customer_id:    uuid::Uuid::nil(),
+                customer_email: None,
+                delivered_on:   paid_at.date_naive(),
+                customer_name:  String::new(),
+                customer_phone: String::new(),
+                paid_at:        Some(paid_at),
+            },
+        )
+        .await
+    }
+
     /// Issue and immediately capture a per-shipment payment receipt for a B2C customer booking.
     ///
     /// Called by `PodConsumer` when `pod.captured` arrives for a shipment where
@@ -297,7 +324,7 @@ impl InvoiceService {
     pub async fn issue_payment_receipt(
         &self,
         tenant_id: &TenantId,
-        cmd:       IssuePaymentReceiptCommand,
+        mut cmd:   IssuePaymentReceiptCommand,
     ) -> AppResult<Option<Invoice>> {
         let name = format!("receipt:{}:{}", tenant_id.inner(), cmd.shipment_id);
         let invoice_id = InvoiceId::from_uuid(uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, name.as_bytes()));
@@ -314,17 +341,41 @@ impl InvoiceService {
             .await
             .map_err(AppError::Internal)?;
 
+        // A caller's "booked by a customer" comes from the driver's phone.
+        if billing.booked_by_customer == Some(false) {
+            tracing::warn!(shipment_id = %cmd.shipment_id, "Not a customer's booking — no payment receipt");
+            return Ok(None);
+        }
+
+        // The receipt is the payer's. What a caller carries from the shipment
+        // names the recipient, so a customer's booking says who instead.
+        if billing.booked_by_customer == Some(true) {
+            cmd.customer_id    = billing.merchant_id;
+            cmd.customer_name  = billing.booker_name.clone().unwrap_or_else(|| "Customer".into());
+            cmd.customer_phone = billing.booker_phone.clone().unwrap_or_default();
+            cmd.customer_email = billing.booker_email.clone();
+        }
+        // A pickup names nobody itself. Saved under no one, the receipt would
+        // never reach the payer: delivery finds it already issued.
+        if cmd.customer_id.is_nil() {
+            return Err(AppError::ServiceUnavailable(format!(
+                "order-intake does not say who booked shipment {}", cmd.shipment_id
+            )));
+        }
+
         // ── Generate invoice number (RC-{tenant}-{YYYY}-{MM}-{NNNNN}) ─────────
         let billing_period = BillingPeriod::single_day(cmd.delivered_on);
+        // Numbered by the server's clock, whatever day the money changed hands.
+        let issued_on = chrono::Utc::now().date_naive();
         let sequence = self.sequence_source
-            .next_sequence(InvoiceType::PaymentReceipt, &cmd.tenant_code, cmd.delivered_on)
+            .next_sequence(InvoiceType::PaymentReceipt, &cmd.tenant_code, issued_on)
             .await
             .map_err(AppError::Internal)?;
 
         let invoice_number = InvoiceNumber::generate(
             InvoiceType::PaymentReceipt,
             &cmd.tenant_code,
-            cmd.delivered_on,
+            issued_on,
             sequence,
         )
         .map_err(|e| AppError::Internal(anyhow::anyhow!(e.to_string())))?;
@@ -352,6 +403,8 @@ impl InvoiceService {
             billing_period,
             currency,
         );
+        invoice.tax_included = billing.fee_cents.is_some();
+        invoice.shipment_id = Some(cmd.shipment_id);
 
         // ── Build line items from billing breakdown ───────────────────────────
         let awb = Awb::parse(&billing.awb)
@@ -388,6 +441,9 @@ impl InvoiceService {
         // ── Issue + capture in one step (Draft → Issued → Paid) ──────────────
         invoice.issue_and_capture()
             .map_err(|e| AppError::BusinessRule(e.to_string()))?;
+        if cmd.paid_at.is_some() {
+            invoice.paid_at = cmd.paid_at;
+        }
 
         let invoice = match existing {
             Some(saved) => saved, // saved earlier, never announced
@@ -412,7 +468,8 @@ impl InvoiceService {
                 recipient_type:  "customer".into(),
                 merchant_id:     uuid::Uuid::nil(),
                 merchant_email:  None,
-                customer_id:     cmd.customer_id,
+                // The saved receipt's, when this call is only publishing it.
+                customer_id:     invoice.customer_id.as_ref().map_or(cmd.customer_id, |c| c.inner()),
                 customer_email:  cmd.customer_email.clone(),
                 tenant_id:       tenant_id.inner(),
                 total_cents:     invoice.total_due().amount,
@@ -422,8 +479,9 @@ impl InvoiceService {
                 // Recipient details from POD — enable WhatsApp + personalised email.
                 customer_name:   cmd.customer_name.clone(),
                 customer_phone:  cmd.customer_phone.clone(),
-                // Delivery date as ISO date string — shown as "Paid on" in receipt.
-                paid_at:         cmd.delivered_on.to_string(),
+                // Shown as "Paid on": the day of the saved receipt (the pickup's,
+                // when delivery is finishing one that pickup could not publish).
+                paid_at:         invoice.billing_period.start.to_string(),
             },
         );
         self.kafka
@@ -465,9 +523,9 @@ impl InvoiceService {
     }
 
     /// List PaymentReceipt invoices for a B2C customer (customer app Profile → Receipts).
-    pub async fn list_for_customer(&self, customer_id: &CustomerId) -> AppResult<Vec<InvoiceSummary>> {
+    pub async fn list_for_customer(&self, tenant_id: &TenantId, customer_id: &CustomerId) -> AppResult<Vec<InvoiceSummary>> {
         let invoices = self.invoice_repo
-            .list_by_customer(customer_id)
+            .list_by_customer(tenant_id, customer_id)
             .await
             .map_err(AppError::Internal)?;
 

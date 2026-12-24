@@ -67,20 +67,22 @@ class AuthRepository @Inject constructor(
         tenantSlug: String,
     ): Result<Unit> {
         if (devBypassEnabled && otp == "123456") {
+            sessionManager.saveDriverId("dev-driver-id")
             sessionManager.saveTokens(jwt = "dev-token", refreshToken = "dev-refresh")
             sessionManager.saveTenantId(tenantSlug)
             sessionManager.saveTenantSlug(tenantSlug)
-            sessionManager.saveDriverId("dev-driver-id")
             return Result.success(Unit)
         }
         return try {
             val response = apiService.verifyOtp(
                 OtpVerifyRequest(phone = phone, email = email, otp = otp, tenantSlug = tenantSlug, role = "driver")
             ).data
+            // Driver id first: the sync worker runs as soon as there is a token, and
+            // sends queued cash only under the driver who confirmed it.
+            sessionManager.saveDriverId(response.driverId)
             sessionManager.saveTokens(jwt = response.jwt, refreshToken = response.refreshToken)
             sessionManager.saveTenantId(response.tenantId)
             sessionManager.saveTenantSlug(tenantSlug)
-            sessionManager.saveDriverId(response.driverId)
 
             // ── Initial profile hydration ─────────────────────────────────
             // Both calls use the JWT just saved above. runCatching prevents

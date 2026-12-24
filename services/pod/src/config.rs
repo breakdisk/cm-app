@@ -23,6 +23,10 @@ pub struct Config {
     /// 1440), `DELIVERY_PIN__MAX_ATTEMPTS` (default 5).
     #[serde(default)]
     pub delivery_pin: DeliveryPinPolicy,
+    /// `REQUIRE_BOX_PAYMENT` (default false): refuse to complete the pickup of
+    /// an unpaid box. Turn on once the driver app that collects it is out.
+    #[serde(default)]
+    pub require_box_payment: bool,
 }
 
 /// Base URLs of sibling services POD calls over the internal mesh.

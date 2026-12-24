@@ -17,9 +17,11 @@ pub async fn get_billing_account(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     require_permission!(claims, logisticos_auth::rbac::permissions::BILLING_MANAGE);
+    logisticos_auth::partner::require_unscoped(&claims, "merchant billing accounts")?;
     let acct = state.merchant_billing_account_repo
         .find_by_merchant(merchant_id).await
         .map_err(AppError::Internal)?
+        .filter(|a| a.tenant_id == claims.tenant_id)
         .ok_or_else(|| AppError::NotFound { resource: "billing_account", id: merchant_id.to_string() })?;
     Ok(Json(account_to_json(&acct)))
 }
@@ -31,6 +33,7 @@ pub async fn upsert_billing_account(
     Json(body): Json<UpsertBillingAccountBody>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), AppError> {
     require_permission!(claims, logisticos_auth::rbac::permissions::BILLING_MANAGE);
+    logisticos_auth::partner::require_unscoped(&claims, "merchant billing accounts")?;
 
     let existing = state.merchant_billing_account_repo
         .find_by_merchant(merchant_id).await
@@ -38,6 +41,9 @@ pub async fn upsert_billing_account(
 
     let is_new = existing.is_none();
     let mut acct = if let Some(existing_acct) = existing {
+        if existing_acct.tenant_id != claims.tenant_id {
+            return Err(AppError::NotFound { resource: "billing_account", id: merchant_id.to_string() });
+        }
         existing_acct
     } else {
         let email = body.billing_email.clone()
@@ -48,7 +54,9 @@ pub async fn upsert_billing_account(
 
     apply_body(&mut acct, body);
     acct.updated_at = Utc::now();
-    state.merchant_billing_account_repo.upsert(&acct).await.map_err(AppError::Internal)?;
+    if !state.merchant_billing_account_repo.upsert(&acct).await.map_err(AppError::Internal)? {
+        return Err(AppError::NotFound { resource: "billing_account", id: merchant_id.to_string() });
+    }
 
     let status = if is_new { StatusCode::CREATED } else { StatusCode::OK };
     Ok((status, Json(account_to_json(&acct))))
@@ -61,15 +69,19 @@ pub async fn patch_billing_account(
     Json(body): Json<UpsertBillingAccountBody>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     require_permission!(claims, logisticos_auth::rbac::permissions::BILLING_MANAGE);
+    logisticos_auth::partner::require_unscoped(&claims, "merchant billing accounts")?;
 
     let mut acct = state.merchant_billing_account_repo
         .find_by_merchant(merchant_id).await
         .map_err(AppError::Internal)?
+        .filter(|a| a.tenant_id == claims.tenant_id)
         .ok_or_else(|| AppError::NotFound { resource: "billing_account", id: merchant_id.to_string() })?;
 
     apply_body(&mut acct, body);
     acct.updated_at = Utc::now();
-    state.merchant_billing_account_repo.upsert(&acct).await.map_err(AppError::Internal)?;
+    if !state.merchant_billing_account_repo.upsert(&acct).await.map_err(AppError::Internal)? {
+        return Err(AppError::NotFound { resource: "billing_account", id: merchant_id.to_string() });
+    }
 
     Ok(Json(account_to_json(&acct)))
 }

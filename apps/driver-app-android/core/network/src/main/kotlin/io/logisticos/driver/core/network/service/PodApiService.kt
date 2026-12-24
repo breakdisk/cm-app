@@ -184,6 +184,22 @@ data class SubmitPopRequest(
     @SerialName("volumetric_weight_kg") val volumetricWeightKg: Double? = null,
     @SerialName("box_quantity")         val boxQuantity: Int? = null,
     @SerialName("dimension_integrity")  val dimensionIntegrity: String? = null,
+    /** Cash the driver confirmed receiving at this pickup, in cents. */
+    @SerialName("cash_collected_cents") val cashCollectedCents: Long? = null,
+)
+
+@Serializable
+data class PickupPaymentResponse(
+    val data: PickupPaymentData
+)
+
+@Serializable
+data class PickupPaymentData(
+    /** Cents to collect; null when the server cannot tell. */
+    @SerialName("due_cents")   val dueCents: Long? = null,
+    val currency: String = "PHP",
+    @SerialName("paid_online") val paidOnline: Boolean = false,
+    val required: Boolean = false,
 )
 
 @Serializable
@@ -258,6 +274,10 @@ interface PodApiService {
     // deployed API gateway only forwards requests matching /v1/pod* to the
     // pod service. The pod service exposes /pod/pops gateway-compat aliases
     // that map to the same handlers as /pops.
+
+    /** GET /v1/pod/pickup-payment — what the driver must collect at this pickup. */
+    @GET("v1/pod/pickup-payment")
+    suspend fun getPickupPayment(@Query("shipment_id") shipmentId: String): PickupPaymentResponse
 
     /** POST /v1/pod/pops — initiate a Proof of Pickup, returns pop_id + geofence result */
     @POST("v1/pod/pops")

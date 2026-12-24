@@ -133,6 +133,14 @@ pub trait ShipmentRepository: Send + Sync {
         Box::pin(async { Ok(None) })
     }
 
+    /// "parcel" | "box" | "move", for a customer's own booking.
+    fn booking_kind<'a>(
+        &'a self,
+        _shipment_id: uuid::Uuid,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<Option<String>>> + Send + 'a>> {
+        Box::pin(async { Ok(None) })
+    }
+
     /// `booking_fee` of many shipments; only those with one are in the answer.
     #[allow(clippy::type_complexity)]
     fn booking_fees<'a>(

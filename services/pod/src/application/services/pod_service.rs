@@ -31,6 +31,19 @@ use crate::{
     infrastructure::external::sms::SmsAdapter,
 };
 
+/// Prefix of the refusal to pick up an unpaid box; the handler turns it into the
+/// error code of the same name.
+pub const BOX_NOT_PAID: &str = "BOX_NOT_PAID: ";
+
+/// `GET /v1/pod/pickup-payment`. `due_cents: null` = not known.
+#[derive(Debug, serde::Serialize)]
+pub struct PickupPayment {
+    pub due_cents:   Option<i64>,
+    pub currency:    String,
+    pub paid_online: bool,
+    pub required:    bool,
+}
+
 pub struct PodService {
     pod_repo:     Arc<dyn PodRepository>,
     otp_repo:     Arc<dyn OtpRepository>,
@@ -48,6 +61,8 @@ pub struct PodService {
     shipment_ctx: Option<Arc<dyn ShipmentBillingContextSource>>,
     /// Delivery PIN policy — required, lifetime, attempts. `DELIVERY_PIN__*`.
     pin_policy:   DeliveryPinPolicy,
+    /// `REQUIRE_BOX_PAYMENT`: refuse to complete the pickup of an unpaid box.
+    require_box_payment: bool,
 }
 
 impl PodService {
@@ -63,7 +78,13 @@ impl PodService {
         shipment_ctx: Option<Arc<dyn ShipmentBillingContextSource>>,
         pin_policy:  DeliveryPinPolicy,
     ) -> Self {
-        Self { pod_repo, otp_repo, pickup_repo, telemetry, pod_storage, pop_storage, sms, shipment_ctx, pin_policy }
+        Self { pod_repo, otp_repo, pickup_repo, telemetry, pod_storage, pop_storage, sms, shipment_ctx, pin_policy, require_box_payment: false }
+    }
+
+    #[must_use]
+    pub fn requiring_box_payment(mut self, required: bool) -> Self {
+        self.require_box_payment = required;
+        self
     }
 
     /// Step 1: Driver initiates POD capture at delivery location.
@@ -448,6 +469,17 @@ impl PodService {
 
     // ── Proof of Pickup ────────────────────────────────────────────────────────
 
+    /// What the driver is to collect before completing a pickup. Stores nothing.
+    pub async fn pickup_payment(&self, tenant_id: &TenantId, shipment_id: Uuid) -> AppResult<PickupPayment> {
+        let due = self.verified_booking(tenant_id.inner(), shipment_id).await?.due;
+        Ok(PickupPayment {
+            due_cents:   due.as_ref().map(|d| d.cents),
+            paid_online: due.as_ref().is_some_and(|d| d.paid_online),
+            currency:    due.map_or_else(|| "PHP".into(), |d| d.currency),
+            required:    self.require_box_payment,
+        })
+    }
+
     /// Step P1: Driver initiates a Proof of Pickup at the merchant/hub.
     /// Performs geofence + OUT_OF_BOUNDS_HANDOVER checks against the pickup address.
     pub async fn initiate_pickup(
@@ -461,8 +493,18 @@ impl PodService {
         let booking = self.verified_booking(tenant_id.inner(), cmd.shipment_id).await?;
 
         // Idempotency: return existing draft if this driver already started one.
-        if let Some(existing) = self.pickup_repo.find_by_shipment(tenant_id.inner(), cmd.shipment_id).await.map_err(AppError::Internal)? {
+        if let Some(mut existing) = self.pickup_repo.find_by_shipment(tenant_id.inner(), cmd.shipment_id).await.map_err(AppError::Internal)? {
             if existing.driver_id == driver_id.inner() {
+                // The draft keeps up with the booking: it may have been paid online since.
+                if existing.status == crate::domain::entities::PopStatus::Draft {
+                    if let Some(due) = booking.due {
+                        if (existing.due_cents, existing.due_currency.as_deref()) != (Some(due.cents), Some(due.currency.as_str())) {
+                            existing.due_cents = Some(due.cents);
+                            existing.due_currency = Some(due.currency);
+                            self.pickup_repo.save(&existing).await.map_err(save_error)?;
+                        }
+                    }
+                }
                 return Ok(existing);
             }
             return Err(AppError::BusinessRule(format!(
@@ -502,7 +544,7 @@ impl PodService {
         let (service_code, declared_value_cents) =
             billing_from_booking(&booking, cmd.shipment_id, &cmd.service_code);
 
-        let pop = ProofOfPickup::new(
+        let mut pop = ProofOfPickup::new(
             tenant_id.inner(),
             cmd.shipment_id,
             cmd.task_id,
@@ -516,6 +558,10 @@ impl PodService {
             declared_value_cents,
             cmd.device_timestamp,
         );
+        if let Some(due) = booking.due {
+            pop.due_cents = Some(due.cents);
+            pop.due_currency = Some(due.currency);
+        }
 
         self.pickup_repo.save(&pop).await.map_err(save_error)?;
         Ok(pop)
@@ -613,8 +659,37 @@ impl PodService {
         if pop.status == crate::domain::entities::PopStatus::Submitted {
             return Err(AppError::BusinessRule("POP has already been submitted".into()));
         }
-        if let Some(cents) = cmd.cash_collected_cents {
-            check_cash_collected(&pop.service_code, cents)?;
+        // Required, and not known when the pickup was opened: ask again, and
+        // refuse for now rather than let an unpaid box through.
+        if self.require_box_payment && pop.due_cents.is_none() {
+            let due = self.verified_booking(tenant_id.inner(), pop.shipment_id).await?.due.ok_or_else(|| {
+                AppError::ServiceUnavailable(
+                    "What is to be collected for this pickup is not known yet. Retry later.".into(),
+                )
+            })?;
+            pop.due_cents = Some(due.cents);
+            pop.due_currency = Some(due.currency);
+        }
+
+        // An air box is booked as `express`, so an amount due takes cash whatever
+        // the service; it must be exactly that amount.
+        match (cmd.cash_collected_cents, pop.due_cents.filter(|d| *d > 0)) {
+            (Some(cents), Some(due)) if cents != due => {
+                return Err(AppError::Validation(format!("cash_collected_cents must be {due}, the amount due")));
+            }
+            (Some(_), Some(_)) | (None, None) => {}
+            (Some(cents), None) => check_cash_collected(&pop.service_code, cents)?,
+            (None, Some(due)) if self.require_box_payment => {
+                return Err(AppError::BusinessRule(format!(
+                    "{BOX_NOT_PAID}collect {:.2} {} in cash to complete this pickup",
+                    due as f64 / 100.0,
+                    pop.due_currency.as_deref().unwrap_or("PHP"),
+                )));
+            }
+            (None, Some(due)) => {
+                tracing::warn!(pop_id = %pop.id, shipment_id = %pop.shipment_id, due_cents = due,
+                    "box picked up without a reported payment (REQUIRE_BOX_PAYMENT is off)");
+            }
         }
         check_text("scanned_barcode", &cmd.scanned_barcode, MAX_REFERENCE_CHARS)?;
         if cmd.photo_s3_key.as_deref().is_some_and(|key| !pop.owns_photo_key(key)) {
@@ -670,6 +745,8 @@ impl PodService {
             service_code:         pop.service_code.clone(),
             declared_value_cents: pop.declared_value_cents,
             cash_collected_cents: pop.cash_collected_cents,
+            due_cents:            pop.due_cents,
+            due_currency:         pop.due_currency.clone(),
             actual_weight_g:      pop.actual_weight_g,
             declared_weight_g:    pop.declared_weight_g,
             weight_overage_ratio: pop.weight_overage_ratio(),

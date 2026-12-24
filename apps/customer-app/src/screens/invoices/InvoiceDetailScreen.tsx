@@ -196,10 +196,13 @@ export function InvoiceDetailScreen() {
             <Text style={s.totalLabel}>Subtotal</Text>
             <Text style={s.totalValue}>{formatAmount(subtotal, currency)}</Text>
           </View>
-          <View style={s.totalRow}>
-            <Text style={s.totalLabel}>VAT (12%)</Text>
-            <Text style={s.totalValue}>{formatAmount(vat, currency)}</Text>
-          </View>
+          {/* A booked price has no tax added on top: no line for it. */}
+          {vat > 0 && (
+            <View style={s.totalRow}>
+              <Text style={s.totalLabel}>VAT (12%)</Text>
+              <Text style={s.totalValue}>{formatAmount(vat, currency)}</Text>
+            </View>
+          )}
           <View style={[s.totalRow, s.grandRow]}>
             <Text style={s.grandLabel}>Total Paid</Text>
             <Text style={[s.grandValue, { color: GREEN }]}>{formatAmount(total, currency)}</Text>

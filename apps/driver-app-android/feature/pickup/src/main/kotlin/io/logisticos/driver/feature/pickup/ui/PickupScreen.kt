@@ -16,6 +16,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -26,6 +27,8 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Phone
 import androidx.compose.material.icons.filled.Place
 import androidx.compose.material.icons.filled.QrCodeScanner
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -37,6 +40,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -63,8 +67,10 @@ import io.logisticos.driver.core.designsystem.MoveTextField
 import io.logisticos.driver.core.designsystem.MoveTone
 import io.logisticos.driver.core.designsystem.MoveViewfinder
 import io.logisticos.driver.feature.pickup.presentation.BoxAuditDims
+import io.logisticos.driver.feature.pickup.presentation.PickupPayment
 import io.logisticos.driver.feature.pickup.presentation.PickupViewModel
 import java.io.File
+import java.util.Locale
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -182,6 +188,25 @@ fun PickupScreen(
                     Text(task.recipientPhone, color = c.muted, fontSize = 15.sp, modifier = Modifier.weight(1f))
                 }
             }
+
+            // ── Payment at pickup ─────────────────────────────────────────────
+            task.pickupRefusal?.let { reason ->
+                MovePanel(tone = MoveTone.Penalty, padding = 16.dp) {
+                    Text("PICKUP REFUSED", color = c.penalty, fontWeight = FontWeight.Bold, fontSize = 12.sp, letterSpacing = 2.sp)
+                    Text(reason, color = c.ink, fontSize = 16.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(top = 6.dp))
+                    Text(
+                        "Custody is not recorded. Check the payment and confirm again.",
+                        color = c.muted, fontSize = 14.sp, modifier = Modifier.padding(top = 6.dp),
+                    )
+                }
+            }
+            PickupPaymentPanel(
+                payment = state.payment,
+                received = state.cashReceived,
+                checking = state.paymentChecking,
+                onReceived = viewModel::onCashReceived,
+                onRetry = viewModel::refreshPayment,
+            )
 
             // ── AWB scan section ──────────────────────────────────────────────
             // Camera permission state for QR scanning
@@ -547,11 +572,17 @@ fun PickupScreen(
             state.isConfirming         -> "CONFIRMING…"
             state.awbMismatch          -> "SCAN THE CORRECT AWB"
             !state.awbScanned          -> "SCAN THE AWB FIRST"
+            state.payment == PickupPayment.Unknown -> "PAYMENT NOT CHECKED"
+            state.payment is PickupPayment.Collect && !state.cashReceived -> "CONFIRM THE CASH FIRST"
             state.addendumHold != null -> "CUSTOMER APPROVAL PENDING"
             else                       -> "SWIPE TO TAKE CUSTODY"
         }
         Column(Modifier.fillMaxWidth().background(c.ground)) {
             MoveDivider()
+            // A refusal from pod has its own panel above.
+            state.error?.takeIf { task.pickupRefusal == null }?.let {
+                Text(it, color = c.penalty, fontSize = 14.sp, modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 8.dp))
+            }
             MoveSwipeToConfirm(
                 label = "SWIPE TO TAKE CUSTODY",
                 onConfirm = { viewModel.confirmPickup(taskId, auditDims) },
@@ -560,6 +591,73 @@ fun PickupScreen(
                 modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 12.dp),
             )
             Spacer(Modifier.navigationBarsPadding())
+        }
+    }
+}
+
+// ── Payment at pickup ───────────────────────────────────────────────────────────
+
+/** Integer cents, in the currency the server named. */
+internal fun formatCents(cents: Long, currency: String): String =
+    "%s %,d.%02d".format(Locale.US, currency, cents / 100, cents % 100)
+
+@Composable
+private fun PickupPaymentPanel(
+    payment: PickupPayment,
+    received: Boolean,
+    checking: Boolean,
+    onReceived: (Boolean) -> Unit,
+    onRetry: () -> Unit,
+) {
+    val c = LocalMoveColors.current
+    when (payment) {
+        PickupPayment.None -> Unit
+        PickupPayment.PaidOnline -> MovePanel(tone = MoveTone.Accent, padding = 16.dp) {
+            Text("Already paid online, collect nothing", color = c.ink, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
+        }
+        PickupPayment.Unknown -> MovePanel(tone = MoveTone.Amber, padding = 16.dp) {
+            Text(
+                if (checking) "Checking whether this box is paid…" else "Can't check whether this box is paid",
+                color = c.ink, fontSize = 18.sp, fontWeight = FontWeight.SemiBold,
+            )
+            Text(
+                "Pickup can't be completed until it is checked. Move to where there is signal and retry.",
+                color = c.muted, fontSize = 14.sp, modifier = Modifier.padding(top = 6.dp, bottom = 12.dp),
+            )
+            MoveBigButton(
+                label = if (checking) "CHECKING…" else "RETRY",
+                onClick = { if (!checking) onRetry() },
+                filled = false,
+                tone = MoveTone.Amber,
+                height = 56.dp,
+            )
+        }
+        is PickupPayment.Collect -> {
+            val amount = formatCents(payment.cents, payment.currency)
+            MovePanel(tone = MoveTone.Amber, padding = 16.dp) {
+                Text("CASH AT PICKUP", color = c.amber, fontSize = 12.sp, letterSpacing = 2.4.sp)
+                Text("Collect $amount", color = c.ink, fontFamily = Condensed, fontWeight = FontWeight.Bold, fontSize = 34.sp, lineHeight = 38.sp)
+                // The whole row toggles, and reads as one checkbox.
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 56.dp)
+                        .toggleable(value = received, onValueChange = onReceived, role = Role.Checkbox),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Checkbox(
+                        checked = received,
+                        onCheckedChange = null,
+                        colors = CheckboxDefaults.colors(
+                            checkedColor = c.amber,
+                            checkmarkColor = c.amberInk,
+                            uncheckedColor = c.muted,
+                        ),
+                    )
+                    Text("I received $amount in cash", color = c.ink, fontSize = 16.sp, modifier = Modifier.weight(1f))
+                }
+            }
         }
     }
 }

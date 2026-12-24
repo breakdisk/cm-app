@@ -308,6 +308,20 @@ paths:
         "404":
           $ref: "#/components/responses/NotFound"
 
+  /pod/pickup-payment:
+    get:
+      summary: What the driver is to collect before completing a pickup
+      parameters:
+        - { name: shipment_id, in: query, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200":
+          description: >
+            data.due_cents (null when not known), data.currency, data.paid_online,
+            data.required. When required, submitting the pickup without
+            cash_collected_cents equal to due_cents is refused with 422 BOX_NOT_PAID.
+        "404": { description: No such shipment in the caller's tenant }
+        "503": { description: The booking could not be read; retry }
+
   /pod/{id}:
     get:
       operationId: getPoD

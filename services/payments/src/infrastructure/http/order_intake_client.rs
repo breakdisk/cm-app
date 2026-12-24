@@ -38,6 +38,16 @@ struct BillingResponse {
     fuel_surcharge:       i64,
     insurance:            i64,
     total:                i64,
+    #[serde(default)]
+    fee_cents:            Option<i64>,
+    #[serde(default)]
+    booked_by_customer:   Option<bool>,
+    #[serde(default)]
+    booker_name:          Option<String>,
+    #[serde(default)]
+    booker_phone:         Option<String>,
+    #[serde(default)]
+    booker_email:         Option<String>,
 }
 
 #[async_trait]
@@ -67,6 +77,11 @@ impl ShipmentBillingSource for OrderIntakeClient {
             fuel_surcharge_cents: resp.fuel_surcharge,
             insurance_cents:      resp.insurance,
             total_cents:          resp.total,
+            fee_cents:            resp.fee_cents,
+            booked_by_customer:   resp.booked_by_customer,
+            booker_name:          resp.booker_name,
+            booker_phone:         resp.booker_phone,
+            booker_email:         resp.booker_email,
         })
     }
 }
