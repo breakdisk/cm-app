@@ -19,6 +19,7 @@ export interface EscalatedOrder extends OrderFacts {
   escalated_at:      string;
   minutes_waiting:   number;
   grand_total_cents: number;
+  cod_amount_cents?: number;
   stops_total:       number;
   vendor_names:      string;
   last_reoffered_at: string | null;
@@ -32,6 +33,7 @@ export interface HeldOrder extends OrderFacts {
   /** No claim time was recorded, so the age counts from `placed_at`. */
   held_since_is_placed_at: boolean;
   grand_total_cents:       number;
+  cod_amount_cents?:       number;
   stops_total:             number;
   vendor_names:            string;
   exception_open:          boolean;

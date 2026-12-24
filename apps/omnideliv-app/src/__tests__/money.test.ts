@@ -140,3 +140,10 @@ describe("findCashDue", () => {
     expect(asked).toEqual([]);
   });
 });
+
+describe("monthToDate after a refusal", () => {
+  it("counts the cash actually handed over, not the original total", () => {
+    const rollup = monthToDate([order({ grand_total_cents: 1000, cod_amount_cents: 600 })]);
+    expect(rollup.cents).toBe(600);
+  });
+});

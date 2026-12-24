@@ -42,6 +42,7 @@ pub struct EscalatedRow {
     pub payment_method:    String,
     pub payment_status:    String,
     pub grand_total_cents: i64,
+    pub cod_amount_cents:  i64,
     pub stops_total:       i64,
     pub vendor_names:      String,
     pub delivery_lat:      Option<f64>,
@@ -71,6 +72,7 @@ async fn list_escalated(
         payment_method:    r.payment_method,
         payment_status:    r.payment_status,
         grand_total_cents: r.grand_total_cents,
+        cod_amount_cents:  r.cod_amount_cents,
         stops_total:       r.stops_total,
         vendor_names:      r.vendor_names,
         delivery_lat:      r.delivery_lat,
@@ -96,6 +98,7 @@ pub struct HeldRow {
     pub payment_method:          String,
     pub payment_status:          String,
     pub grand_total_cents:       i64,
+    pub cod_amount_cents:        i64,
     pub stops_total:             i64,
     pub vendor_names:            String,
     pub delivery_lat:            Option<f64>,
@@ -123,6 +126,7 @@ fn held_row(r: HeldOrder, now: DateTime<Utc>) -> HeldRow {
         held_since_is_placed_at: r.claimed_at.is_none(),
         status: r.status, payment_method: r.payment_method, payment_status: r.payment_status,
         grand_total_cents: r.grand_total_cents, stops_total: r.stops_total,
+        cod_amount_cents: r.cod_amount_cents,
         vendor_names: r.vendor_names, delivery_lat: r.delivery_lat, delivery_lng: r.delivery_lng,
         exception_open: r.exception_open,
     }
@@ -232,7 +236,7 @@ mod held_tests {
         HeldOrder {
             id: Uuid::new_v4(), placed_at, status: "collecting".into(),
             payment_method: "cod".into(), payment_status: "pending".into(),
-            grand_total_cents: 1, delivery_lat: None, delivery_lng: None,
+            grand_total_cents: 1, cod_amount_cents: 1, delivery_lat: None, delivery_lng: None,
             stops_total: 1, vendor_names: "Store".into(), exception_open: false, claimed_at,
         }
     }
