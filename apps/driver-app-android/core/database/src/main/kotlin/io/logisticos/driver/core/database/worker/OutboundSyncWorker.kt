@@ -316,9 +316,13 @@ class OutboundSyncWorker @AssistedInject constructor(
                 }
 
                 // 4. Submit POD
+                if (task.isCod && pod.codCollectedCents == null) {
+                    android.util.Log.w("OutboundSyncWorker", "COD task $taskId has no confirmed amount stored; none sent")
+                }
                 podApi.submit(
                     podId,
                     SubmitPodRequest(
+                        codCollectedCents = pod.codCollectedCents,
                         otpCode         = pod.otpToken,
                         deviceTimestamp = pod.deviceTimestamp,
                         // Read back off the task rather than the POD row — it is
@@ -561,8 +565,12 @@ class OutboundSyncWorker @AssistedInject constructor(
                     return
                 }
 
+                val cashCents = podId?.let { podDao.getForTask(taskId)?.codCollectedCents }
                 try {
-                    driverOpsApi.completeTask(taskId, CompleteTaskRequest(podId = podId, popId = popId))
+                    driverOpsApi.completeTask(
+                        taskId,
+                        CompleteTaskRequest(podId = podId, popId = popId, codCollectedCents = cashCents),
+                    )
                 } catch (e: retrofit2.HttpException) {
                     if (e.code() == 422 || e.code() == 409) {
                         // Task is already in a valid/terminal state server-side.

@@ -164,6 +164,7 @@ class DeliveryRepository @Inject constructor(
                 captureLat = captureLat,
                 captureLng = captureLng,
                 deviceTimestamp = deviceTimestamp,
+                codCollectedCents = codCollectedCents,
             )
         )
 
