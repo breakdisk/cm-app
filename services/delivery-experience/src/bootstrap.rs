@@ -102,7 +102,10 @@ pub async fn run() -> anyhow::Result<()> {
     // Layered over the authenticated half only: the public half is how a
     // customer with a tracking number and no account reaches their delivery,
     // and requiring a token there would break the tracking page outright.
-    let jwt_secret = std::env::var("AUTH__JWT_SECRET").unwrap_or_default();
+    let jwt_secret = std::env::var("AUTH__JWT_SECRET")
+        .ok()
+        .filter(|secret| !secret.trim().is_empty())
+        .context("AUTH__JWT_SECRET env var not set or empty")?;
     let jwt: logisticos_auth::middleware::AuthState =
         Arc::new(logisticos_auth::jwt::JwtService::new(&jwt_secret, 3600, 86_400));
 
