@@ -43,7 +43,7 @@ describe('Database Sync Module', () => {
 
       jest.spyOn(require('../sqlite'), 'getDatabase').mockResolvedValue(mockDb);
 
-      const shipmentId = await savePendingShipment(customerId, shipmentData);
+      const shipmentId = await savePendingShipment(customerId, shipmentData, {} as never);
 
       expect(shipmentId).toBeDefined();
       expect(typeof shipmentId).toBe('string');

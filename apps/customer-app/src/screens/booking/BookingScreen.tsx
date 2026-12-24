@@ -31,6 +31,7 @@ import {
   getTier, calcEarnedPoints, maxRedemptionValue,
   ptsForDiscount, applyTierDiscount, ptsToPhp, REDEMPTION_MIN,
 } from "../../utils/loyalty";
+import { declaredValueCents } from "../../utils/validation";
 import { useDispatch, useSelector } from "react-redux";
 import { useNetInfo } from "@react-native-community/netinfo";
 import { shipmentsActions, authActions } from "../../store";
@@ -617,31 +618,13 @@ export function BookingScreen({ route }: { route?: any }) {
       const origin = `${senderAddress}, ${senderCity} ${senderZip}, ${senderCountryLabel}${pickupCoords ? ` [GPS:${pickupCoords.lat.toFixed(6)},${pickupCoords.lng.toFixed(6)}]` : ""}`;
       const destination = `${receiverAddress}, ${receiverCity} ${receiverZip}, ${receiverCountryLabel}`;
 
-      if (!isConnected) {
-        await savePendingShipment(storedCustomerId, {
-          origin, destination,
-          recipientName: receiverName,
-          recipientPhone: receiverPhone,
-          weight: isIntl
-            ? pieces.reduce((s, p) => s + (parseFloat(p.weight || '0') || 0), 0) || 1
-            : parseFloat(weight) || 1,
-          type: isIntl ? "international" : "local",
-          fee: calcTotal(),
-          currency: "PHP",
-          codAmount: isCOD && !isIntl ? parseInt(codAmount) : undefined,
-        });
-        const tempAwb = `OFFLINE-${Math.random().toString(36).substring(2, 10).toUpperCase()}`;
-        setConfirmedAwb(tempAwb);
-        showToast("Saved offline. Will sync when online.", "info");
-        return;
-      }
-
       const intlTotalGrams = isIntl
         ? Math.round(pieces.reduce((s, p) => s + parseFloat(p.weight || '0') * 1000, 0)) || 1000
         : 0;
       const intlDesc = pieces.map(p => p.description).filter(Boolean).join(', ') || 'Balikbayan Box';
 
-      const response = await shipmentsService.createShipment({
+      // One request for both paths: offline it is stored and replayed as it is.
+      const request: shipmentsService.CreateShipmentRequest = {
         customer_name:  receiverName,
         customer_phone: receiverPhone,
         customer_email: authEmail ?? undefined,
@@ -670,10 +653,39 @@ export function BookingScreen({ route }: { route?: any }) {
         })) : undefined,
         description:   isIntl ? intlDesc : (description || 'Parcel'),
         cod_amount_cents:     isCOD && !isIntl ? Math.round(parseInt(codAmount || '0') * 100) : undefined,
-        declared_value_cents: Math.round(calcTotal() * 100),
+        // Only a box declares one, and it is the sender's figure, never the fee:
+        // the server insures it and caps cash on delivery with it.
+        declared_value_cents: isIntl ? declaredValueCents(declaredValue) ?? undefined : undefined,
         quote_token: payOnline && onlineQuote ? onlineQuote.token : undefined,
         idempotency_key: bookingIdempotencyKey.current,
-      });
+      };
+
+      if (!isConnected) {
+        // A card checkout cannot be queued: its price token expires, and there
+        // would be no page to pay on when it was sent later.
+        if (request.quote_token) {
+          showToast("Paying online needs a connection. Turn off Pay Online to save this booking.", "error");
+          return;
+        }
+        await savePendingShipment(storedCustomerId, {
+          origin, destination,
+          recipientName: receiverName,
+          recipientPhone: receiverPhone,
+          weight: isIntl
+            ? pieces.reduce((s, p) => s + (parseFloat(p.weight || '0') || 0), 0) || 1
+            : parseFloat(weight) || 1,
+          type: isIntl ? "international" : "local",
+          fee: calcTotal(),
+          currency: "PHP",
+          codAmount: isCOD && !isIntl ? parseInt(codAmount) : undefined,
+        }, request);
+        const tempAwb = `OFFLINE-${Math.random().toString(36).substring(2, 10).toUpperCase()}`;
+        setConfirmedAwb(tempAwb);
+        showToast("Saved offline. Will sync when online.", "info");
+        return;
+      }
+
+      const response = await shipmentsService.createShipment(request);
 
       if (response.checkout_url) {
         navigation.navigate('PaymentWebView', {
@@ -758,7 +770,7 @@ export function BookingScreen({ route }: { route?: any }) {
   const canStep1 = senderName.trim().length >= 1 && senderPhone.trim().length >= 7 && senderAddress.trim().length >= 5 && senderCity.trim().length >= 2 && (senderZip.trim().length >= 1 || !hasPostalCodes(senderCountry));
   const canStep2 = receiverName.trim().length >= 1 && receiverPhone.trim().length >= 7 && receiverAddress.trim().length >= 5 && receiverCity.trim().length >= 2 && (receiverZip.trim().length >= 1 || !hasPostalCodes(receiverCountry));
   const canStep3 = isIntl
-    ? pieces.length > 0 && pieces.every(p => p.weight.trim() !== '') && declaredValue.trim() !== ''
+    ? pieces.length > 0 && pieces.every(p => p.weight.trim() !== '') && declaredValueCents(declaredValue) !== null
     : weight.trim() !== '';
   const canStep4 = !!passportUri; // international passport step
 
@@ -1199,7 +1211,11 @@ export function BookingScreen({ route }: { route?: any }) {
               <TextInput value={declaredValue} onChangeText={setDeclaredValue} placeholder="e.g. 15000"
                 placeholderTextColor="rgba(255,171,0,0.3)" style={[s.input, { color: AMBER }]} keyboardType="decimal-pad" />
             </View>
-            <Text style={s.fieldNote}>Must reflect actual contents value for customs clearance.</Text>
+            <Text style={s.fieldNote}>
+              {declaredValue.trim() && declaredValueCents(declaredValue) === null
+                ? "Enter the value in pesos, for example 15000."
+                : "Must reflect actual contents value for customs clearance."}
+            </Text>
 
             <Text style={s.label}>Freight Mode</Text>
             <View style={{ flexDirection: "row", gap: 10 }}>

@@ -22,6 +22,7 @@ import { KIND_LABEL, parcelPrefill, type ParcelKind } from './parcelIntent';
 import { HEADING, HEADING_LIGHT, M } from './theme';
 import { Ambient, IconButton, Label, PrimaryButton } from './ui';
 import { MoveMenuSheet } from './MoveMenuSheet';
+import { RebookNotice } from '../../components/RebookNotice';
 
 /** The courier's everyday jobs, one tap from Home. Each opens the parcel
  *  booking (courier, rate card), never the vehicle planner. */
@@ -116,6 +117,7 @@ export function MoveHomeScreen({ navigation }: { navigation: any }) {
         <Text style={s.h1Light}>Tell me what</Text>
         <Text style={s.h1Strong}>needs moving.</Text>
         <Text style={s.sub}>Type it. I size the vehicle, price it all-in, and find the driver.</Text>
+        <RebookNotice />
 
         <View style={s.chips}>
           {SUGGESTIONS.map((label) => (
