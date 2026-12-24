@@ -244,5 +244,41 @@ class OutboundSyncWorkerTest {
         coVerify(exactly = 0) { taskDao.markSyncFailed(any()) }
         coVerify { syncQueueDao.markFailed(eq(11L), any(), any()) }
     }
+
+    @Test
+    fun `another driver's queued pickup is left alone, and goes out under its own`() = runTest {
+        queuedPickup(""","driverId":"A","cashCollectedCents":"50000"""")
+        every { sessionManager.getDriverId() } returns "B"
+
+        assertEquals(Result.success(), buildWorker().doWork())
+
+        coVerify(exactly = 0) { podApi.initiatePop(any()) }
+        coVerify(exactly = 0) { syncQueueDao.remove(any()) }
+        coVerify(exactly = 0) { syncQueueDao.markFailed(any(), any(), any()) }
+        coVerify { syncQueueDao.defer(9L, match { it > System.currentTimeMillis() }) }
+
+        every { sessionManager.getDriverId() } returns "A"
+        buildWorker().doWork()
+
+        coVerify(exactly = 1) { podApi.submitPop("p1", any()) }
+        coVerify { syncQueueDao.remove(9L) }
+    }
+
+    @Test
+    fun `another driver's old row holding cash is not expired`() = runTest {
+        every { sessionManager.getDriverId() } returns null
+        coEvery { syncQueueDao.getPendingItems(any()) } returns listOf(
+            item(
+                12L, SyncAction.POP_SUBMIT,
+                """{"taskId":"t1","shipmentId":"s1","driverId":"A","cashCollectedCents":"50000"}""",
+                createdAt = System.currentTimeMillis() - 10 * OutboundSyncWorker.EXPIRY_MS,
+            )
+        )
+
+        buildWorker().doWork()
+
+        coVerify(exactly = 0) { syncQueueDao.remove(any()) }
+        coVerify(exactly = 0) { taskDao.markSyncFailed(any()) }
+    }
 }
 

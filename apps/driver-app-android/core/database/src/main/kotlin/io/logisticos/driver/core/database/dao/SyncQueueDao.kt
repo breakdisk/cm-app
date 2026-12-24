@@ -4,6 +4,9 @@ import androidx.room.*
 import io.logisticos.driver.core.database.entity.SyncAction
 import io.logisticos.driver.core.database.entity.SyncQueueEntity
 import kotlinx.coroutines.flow.Flow
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 
 @Dao
 interface SyncQueueDao {
@@ -15,6 +18,14 @@ interface SyncQueueDao {
 
     @Query("SELECT payloadJson FROM sync_queue WHERE action = :action")
     suspend fun payloadsFor(action: SyncAction): List<String>
+
+    /** Makes a row held back for an inline attempt due now. */
+    @Query("UPDATE sync_queue SET nextRetryAt = 0 WHERE id = :id")
+    suspend fun release(id: Long)
+
+    /** Looks again later, without counting a failed attempt. */
+    @Query("UPDATE sync_queue SET nextRetryAt = :until WHERE id = :id")
+    suspend fun defer(id: Long, until: Long)
 
     @Query("DELETE FROM sync_queue WHERE id = :id")
     suspend fun remove(id: Long)
@@ -34,3 +45,11 @@ interface SyncQueueDao {
     @Query("UPDATE sync_queue SET nextRetryAt = 0")
     suspend fun resetAllBackoff()
 }
+
+/** True while a queued proof of pickup holds cash the server has not had. */
+suspend fun SyncQueueDao.hasUnsentCash(): Boolean =
+    payloadsFor(SyncAction.POP_SUBMIT).any { payload ->
+        runCatching { Json.parseToJsonElement(payload).jsonObject["cashCollectedCents"]?.jsonPrimitive?.content }
+            .getOrNull().isNullOrBlank().not()
+    }
+

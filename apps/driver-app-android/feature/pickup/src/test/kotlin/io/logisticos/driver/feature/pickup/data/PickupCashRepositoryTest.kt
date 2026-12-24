@@ -10,6 +10,7 @@ import io.logisticos.driver.core.database.entity.TaskEntity
 import io.logisticos.driver.core.database.entity.TaskStatus
 import io.logisticos.driver.core.database.entity.TaskType
 import io.logisticos.driver.core.database.worker.OutboundSyncWorker
+import io.logisticos.driver.core.network.auth.SessionManager
 import io.logisticos.driver.core.network.service.DriverOpsApiService
 import io.logisticos.driver.core.network.service.InitiatePopData
 import io.logisticos.driver.core.network.service.InitiatePopResponse
@@ -24,6 +25,12 @@ import io.mockk.mockkObject
 import io.mockk.runs
 import io.mockk.slot
 import io.mockk.unmockkAll
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import okhttp3.OkHttpClient
 import okhttp3.ResponseBody.Companion.toResponseBody
@@ -36,18 +43,41 @@ import org.junit.jupiter.api.Test
 import retrofit2.HttpException
 import retrofit2.Response
 
+@OptIn(ExperimentalCoroutinesApi::class)
 class PickupCashRepositoryTest {
     private val context: Context = mockk(relaxed = true)
     private val taskDao: TaskDao = mockk(relaxed = true)
     private val queue: SyncQueueDao = mockk(relaxed = true)
     private val driverOps: DriverOpsApiService = mockk(relaxed = true)
     private val podApi: PodApiService = mockk(relaxed = true)
+    private val session: SessionManager = mockk { every { getDriverId() } returns "A" }
     private val repo = PickupRepository(
         context, taskDao, queue, driverOps, podApi, mockk<OkHttpClient>(),
-        mockk<PickupPaymentSync>(relaxed = true),
+        mockk<PickupPaymentSync>(relaxed = true), session,
     )
 
+    /** The queue as Room would hold it; a cancelled caller cannot write. */
+    private val rows = mutableListOf<SyncQueueEntity>()
+    private var nextId = 0L
+
     @BeforeEach fun setUp() {
+        coEvery { queue.enqueue(any()) } coAnswers {
+            currentCoroutineContext().ensureActive()
+            val id = ++nextId
+            rows += firstArg<SyncQueueEntity>().copy(id = id)
+            id
+        }
+        coEvery { queue.remove(any()) } coAnswers {
+            currentCoroutineContext().ensureActive()
+            rows.removeAll { it.id == firstArg<Long>() }
+        }
+        coEvery { queue.release(any()) } coAnswers {
+            currentCoroutineContext().ensureActive()
+            rows.replaceAll { if (it.id == firstArg<Long>()) it.copy(nextRetryAt = 0) else it }
+        }
+        coEvery { queue.payloadsFor(any()) } coAnswers {
+            rows.filter { it.action == firstArg<SyncAction>() }.map { it.payloadJson }
+        }
         mockkObject(OutboundSyncWorker.Companion)
         every { OutboundSyncWorker.kickOnce(any()) } just runs
         coEvery { podApi.initiatePop(any()) } returns InitiatePopResponse(
@@ -65,9 +95,9 @@ class PickupCashRepositoryTest {
         )
     }
 
-    private suspend fun confirm(cash: Long?) = repo.confirmPickup(
+    private suspend fun confirm(cash: Long?, photo: String? = null) = repo.confirmPickup(
         taskId = "t1", shipmentId = "s1", scannedAwb = "x", captureLat = 1.0, captureLng = 1.0,
-        pickupLat = 1.0, pickupLng = 1.0, photoPath = null, deviceTimestamp = "2026-12-24T00:00:00Z",
+        pickupLat = 1.0, pickupLng = 1.0, photoPath = photo, deviceTimestamp = "2026-12-24T00:00:00Z",
         cashCollectedCents = cash,
     )
 
@@ -85,13 +115,6 @@ class PickupCashRepositoryTest {
     @Test fun `nor a balikbayan box whose amount is unknown`() { stored(null); refuses(null) }
 
     @Test
-    fun `no second confirmation while the first is still queued`() {
-        stored(50_000)
-        coEvery { queue.payloadsFor(SyncAction.POP_SUBMIT) } returns listOf("""{"taskId":"t1"}""")
-        refuses(50_000)
-    }
-
-    @Test
     fun `the confirmed amount is submitted`() = runTest {
         stored(50_000)
         val sent = slot<SubmitPopRequest>()
@@ -102,29 +125,100 @@ class PickupCashRepositoryTest {
         coVerify { taskDao.markSynced("t1") }
     }
 
+    private val cashInRow = "\"cashCollectedCents\":\"50000\""
+
+    private fun rejected(code: String, message: String) = HttpException(
+        Response.error<Any>(422, """{"error":{"code":"$code","message":"$message"}}""".toResponseBody())
+    )
+
     @Test
-    fun `offline the amount is queued and the task is left to the worker`() = runTest {
+    fun `success leaves no row`() = runTest {
         stored(50_000)
-        coEvery { podApi.submitPop(any(), any()) } throws java.io.IOException("offline")
-        val queued = slot<SyncQueueEntity>()
-        coEvery { queue.enqueue(capture(queued)) } returns 1L
         confirm(50_000)
-        coVerify { taskDao.updateStatusWithSync("t1", TaskStatus.COMPLETED, false) }
-        coVerify(exactly = 0) { taskDao.markSynced(any()) }
-        assertTrue(queued.captured.payloadJson.contains("\"cashCollectedCents\":\"50000\""))
-        coVerify(exactly = 0) { driverOps.completeTask(any(), any()) }
+        assertEquals(emptyList<SyncQueueEntity>(), rows)
     }
 
     @Test
-    fun `a refusal reopens the task and completes nothing`() = runTest {
+    fun `offline the row is left for the worker, due at once`() = runTest {
         stored(50_000)
-        coEvery { podApi.submitPop(any(), any()) } throws HttpException(
-            Response.error<Any>(422, """{"error":{"code":"BOX_NOT_PAID","message":"Box is not paid"}}""".toResponseBody())
-        )
+        coEvery { podApi.submitPop(any(), any()) } throws java.io.IOException("offline")
+        confirm(50_000)
+        coVerify { taskDao.updateStatusWithSync("t1", TaskStatus.COMPLETED, false) }
+        coVerify(exactly = 0) { taskDao.markSynced(any()) }
+        coVerify(exactly = 0) { driverOps.completeTask(any(), any()) }
+        assertTrue(rows.single().payloadJson.contains(cashInRow))
+        assertEquals(0L, rows.single().nextRetryAt)
+        coVerify { OutboundSyncWorker.kickOnce(any()) }
+    }
+
+    @Test
+    fun `the row is written first, held back from the worker, and blocks a second confirm`() = runTest {
+        stored(50_000)
+        var checked = false
+        coEvery { podApi.initiatePop(any()) } coAnswers {
+            val row = rows.single()
+            assertEquals(SyncAction.POP_SUBMIT, row.action)
+            assertTrue(row.payloadJson.contains(cashInRow))
+            assertTrue(row.payloadJson.contains("\"driverId\":\"A\""))
+            assertTrue(row.payloadJson.contains("\"photoPath\":\"/no/such.jpg\""))
+            assertTrue(row.nextRetryAt > System.currentTimeMillis())
+            assertThrows(PickupBlockedException::class.java) {
+                kotlinx.coroutines.runBlocking { confirm(50_000) }
+            }
+            checked = true
+            InitiatePopResponse(InitiatePopData(popId = "p1", geofenceVerified = true, status = "draft"))
+        }
+        confirm(50_000, photo = "/no/such.jpg")
+        assertTrue(checked)
+    }
+
+    @Test
+    fun `leaving mid-submit keeps the cash on the queue and the task done`() = runTest {
+        stored(50_000)
+        coEvery { podApi.submitPop(any(), any()) } coAnswers { awaitCancellation() }
+        val job = launch { confirm(50_000) }
+        runCurrent()
+        job.cancel()
+        job.join()
+        assertTrue(job.isCancelled)
+        assertTrue(rows.single().payloadJson.contains(cashInRow))
+        assertEquals(0L, rows.single().nextRetryAt)
+        coVerify { taskDao.updateStatusWithSync("t1", TaskStatus.COMPLETED, false) }
+        coVerify { OutboundSyncWorker.kickOnce(any()) }
+    }
+
+    @Test
+    fun `leaving while the task is being completed keeps the row`() = runTest {
+        stored(50_000)
+        coEvery { driverOps.completeTask(any(), any()) } coAnswers { awaitCancellation() }
+        val job = launch { confirm(50_000) }
+        runCurrent()
+        job.cancel()
+        job.join()
+        assertEquals(SyncAction.POP_SUBMIT, rows.single().action)
+        assertEquals(0L, rows.single().nextRetryAt)
+    }
+
+    @Test
+    fun `already submitted and completed by the worker is a success`() = runTest {
+        stored(50_000)
+        coEvery { podApi.submitPop(any(), any()) } throws
+            rejected("BUSINESS_RULE_VIOLATION", "POP has already been submitted")
+        coEvery { driverOps.completeTask(any(), any()) } throws
+            rejected("BUSINESS_RULE_VIOLATION", "Can only complete an in-progress task")
+        confirm(50_000)
+        // TASK_COMPLETE reads that 422 as done.
+        assertEquals(SyncAction.TASK_COMPLETE, rows.single().action)
+    }
+
+    @Test
+    fun `a refusal leaves no row, reopens the task and completes nothing`() = runTest {
+        stored(50_000)
+        coEvery { podApi.submitPop(any(), any()) } throws rejected("BOX_NOT_PAID", "Box is not paid")
         assertThrows(PickupBlockedException::class.java) { kotlinx.coroutines.runBlocking { confirm(50_000) } }
         coVerify { taskDao.updateStatus("t1", TaskStatus.IN_PROGRESS) }
         coVerify { taskDao.setPickupRefusal("t1", "Box is not paid") }
         coVerify(exactly = 0) { driverOps.completeTask(any(), any()) }
-        coVerify(exactly = 0) { queue.enqueue(any()) }
+        assertEquals(emptyList<SyncQueueEntity>(), rows)
     }
 }

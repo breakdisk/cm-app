@@ -16,6 +16,7 @@ import io.logisticos.driver.core.database.entity.TaskType
 import io.logisticos.driver.core.database.worker.PickupRejection
 import io.logisticos.driver.core.database.worker.reopenRefusedPickup
 import io.logisticos.driver.core.database.worker.OutboundSyncWorker
+import io.logisticos.driver.core.network.auth.SessionManager
 import io.logisticos.driver.core.network.service.CompleteTaskRequest
 import io.logisticos.driver.core.network.service.DriverOpsApiService
 import io.logisticos.driver.core.network.service.GetUploadUrlRequest
@@ -24,7 +25,9 @@ import io.logisticos.driver.core.network.service.PodApiService
 import io.logisticos.driver.core.network.service.SubmitPopRequest
 import io.logisticos.driver.feature.delivery.domain.TaskStateMachine
 import java.io.File
+import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
@@ -51,12 +54,23 @@ class PickupRepository @Inject constructor(
     /** Dedicated client for R2 presigned PUT uploads — longer timeouts, no API interceptors. */
     @Named("r2_upload") private val r2HttpClient: OkHttpClient,
     private val paymentSync: PickupPaymentSync,
+    private val sessionManager: SessionManager,
 ) {
+    private companion object {
+        /** How long the worker leaves a row to the inline attempt. */
+        const val INLINE_HOLD_MS = 5L * 60 * 1_000
+    }
+
     /** False when the server could not be asked what is due. */
     suspend fun refreshPickupPayment(taskId: String): Boolean {
         val task = taskDao.getById(taskId) ?: return false
         if (task.taskType != TaskType.PICKUP) return true
         return paymentSync.refresh(taskId, task.shipmentId)
+    }
+
+    private suspend fun leaveToWorker(rowId: Long) = withContext(NonCancellable) {
+        syncQueueDao.release(rowId)
+        OutboundSyncWorker.kickOnce(context)
     }
 
     private suspend fun hasQueuedPickup(taskId: String): Boolean =
@@ -115,9 +129,9 @@ class PickupRepository @Inject constructor(
     /**
      * Completes a pickup task:
      *
-     * 1. Marks task COMPLETED locally.
+     * 1. Queues the proof, then marks the task COMPLETED locally.
      * 2. Submits Proof of Pickup to the backend (POST /v1/pops → PUT /v1/pops/:id/submit).
-     *    On failure, enqueues POP_SUBMIT so the worker retries on reconnect.
+     *    On failure or cancellation the queued row stays for the worker.
      * 3. Calls completeTask on the backend, once pod has accepted the proof.
      *
      * Throws [PickupBlockedException] when cash is due and not confirmed, or
@@ -167,26 +181,6 @@ class PickupRepository @Inject constructor(
         if (!TaskStateMachine.canTransition(task.status, TaskStatus.COMPLETED)) return
         cashBlock(task, cashCollectedCents)?.let { throw PickupBlockedException(it) }
         if (task.pickupRefusal != null) taskDao.setPickupRefusal(taskId, null)
-        // Unsynced until the server has the completion, so a re-sync keeps it done.
-        taskDao.updateStatusWithSync(taskId, TaskStatus.COMPLETED, isSynced = false)
-        // Optimistic hide: drop the task card immediately on the home screen.
-        // HomeViewModel filters out IDs in TaskSyncBus.locallyCompletedIds so
-        // the card disappears without waiting for the next server poll.
-        TaskSyncBus.markLocallyCompleted(taskId)
-
-        // ── 0. Compress pickup photo if captured ────────────────────────────
-        // Compress before POP submission so the file is always ≤800 KB on disk.
-        // Non-fatal: a compress failure must not block the task from completing.
-        val compressedPhotoPath: String? = photoPath?.let { path ->
-            runCatching {
-                val file = File(path).takeIf { it.exists() } ?: return@let null
-                withContext(Dispatchers.IO) { ImageCompressor.compressToFile(file) }
-                path
-            }.getOrNull()
-        }
-
-        // ── 1. Proof of Pickup ──────────────────────────────────────────────
-        // Try inline first; fall back to sync queue on any network error.
         // The server requires `scanned_barcode` — use the task AWB when no
         // real scan happened (auto-confirmed UUID AWBs).
         val effectiveBarcode = scannedAwb.ifBlank { task.awb }
@@ -195,13 +189,67 @@ class PickupRepository @Inject constructor(
         // mis-scan must not be able to reclassify a Balikbayan box as standard
         // parcel. Falls back to "standard" for legacy/foreign tracking numbers.
         val serviceCode = AwbServiceCode.wireValueFor(task.awb)
-        // Hoisted so that the pop_id is available to completeTask even when
-        // submitPop fails but initiatePop succeeded. The server's idempotent
-        // initiatePop returns the same pop_id on replay, so this is the
-        // canonical chain-of-custody reference for this task completion.
-        var capturedPopId: String? = null
-        var popSubmitted = false
+        // ── 1. The queue row, before anything else ──────────────────────────
+        // The cash confirmation must survive the app dying or the screen being
+        // left mid-upload. Held back from the worker while we try inline.
+        val row = SyncQueueEntity(
+            action = SyncAction.POP_SUBMIT,
+            payloadJson = Json.encodeToString(
+                mapOf(
+                    "taskId"          to taskId,
+                    "shipmentId"      to shipmentId,
+                    "scannedBarcode"  to effectiveBarcode,
+                    "captureLat"      to captureLat.toString(),
+                    "captureLng"      to captureLng.toString(),
+                    "pickupLat"       to pickupLat.toString(),
+                    "pickupLng"       to pickupLng.toString(),
+                    "photoPath"       to (photoPath ?: ""),
+                    "deviceTimestamp" to deviceTimestamp,
+                    // Only this driver's session may send it.
+                    "driverId"        to sessionManager.getDriverId().orEmpty(),
+                    // Carried through the offline path so a queued Balikbayan
+                    // pickup still bills as Track A when it finally ships.
+                    "serviceCode"     to serviceCode,
+                    // AR dimensioning carried through the offline replay path.
+                    "verifiedLengthCm"   to (verifiedLengthCm?.toString() ?: ""),
+                    "verifiedWidthCm"    to (verifiedWidthCm?.toString() ?: ""),
+                    "verifiedHeightCm"   to (verifiedHeightCm?.toString() ?: ""),
+                    "verifiedCbm"        to (verifiedCbm?.toString() ?: ""),
+                    "volumetricWeightKg" to (volumetricWeightKg?.toString() ?: ""),
+                    "boxQuantity"        to (boxQuantity?.toString() ?: ""),
+                    "dimensionIntegrity" to (dimensionIntegrity ?: ""),
+                    // The amount confirmed now, not whatever is due at sync time.
+                    "cashCollectedCents" to (cashCollectedCents?.toString() ?: ""),
+                )
+            ),
+            createdAt = System.currentTimeMillis(),
+            nextRetryAt = System.currentTimeMillis() + INLINE_HOLD_MS,
+        )
+        val rowId = withContext(NonCancellable) {
+            val id = syncQueueDao.enqueue(row)
+            // Unsynced until the server has the completion, so a re-sync keeps it done.
+            taskDao.updateStatusWithSync(taskId, TaskStatus.COMPLETED, isSynced = false)
+            id
+        }
+        // Optimistic hide: drop the task card immediately on the home screen.
+        // HomeViewModel filters out IDs in TaskSyncBus.locallyCompletedIds so
+        // the card disappears without waiting for the next server poll.
+        TaskSyncBus.markLocallyCompleted(taskId)
+
+        var popId: String? = null
         try {
+            // ── Compress pickup photo if captured ───────────────────────────
+            // Compress before POP submission so the file is always ≤800 KB on disk.
+            // Non-fatal: a compress failure must not block the task from completing.
+            val compressedPhotoPath: String? = photoPath?.let { path ->
+                runCatching {
+                    val file = File(path).takeIf { it.exists() } ?: return@let null
+                    withContext(Dispatchers.IO) { ImageCompressor.compressToFile(file) }
+                    path
+                }.getOrNull()
+            }
+
+            // ── 2. Proof of Pickup ──────────────────────────────────────────
             val popResp = podApi.initiatePop(
                 InitiatePopRequest(
                     shipmentId      = shipmentId,
@@ -214,8 +262,8 @@ class PickupRepository @Inject constructor(
                     serviceCode     = serviceCode,
                 )
             )
-            capturedPopId = popResp.data.popId
-            val popId = capturedPopId!!
+            popId = popResp.data.popId
+            val id = popResp.data.popId
 
             // ── Upload pickup photo to R2 if captured ───────────────────────
             // Uses the same presigned-URL flow as delivery POD photos.
@@ -227,7 +275,7 @@ class PickupRepository @Inject constructor(
             if (photoFile != null) {
                 try {
                     val contentType = "image/jpeg"
-                    val uploadResp = podApi.getPopUploadUrl(popId, GetUploadUrlRequest(contentType))
+                    val uploadResp = podApi.getPopUploadUrl(id, GetUploadUrlRequest(contentType))
                     withContext(Dispatchers.IO) {
                         val photoBytes = photoFile.readBytes()
                         val reqBuilder = Request.Builder()
@@ -251,7 +299,7 @@ class PickupRepository @Inject constructor(
             }
 
             podApi.submitPop(
-                popId,
+                id,
                 SubmitPopRequest(
                     scannedBarcode     = effectiveBarcode,
                     deviceTimestamp    = deviceTimestamp,
@@ -267,10 +315,9 @@ class PickupRepository @Inject constructor(
                     cashCollectedCents = cashCollectedCents,
                 )
             )
-            popSubmitted = true
             android.util.Log.d(
                 "PickupRepository",
-                "POP submitted inline: pop_id=$popId " +
+                "POP submitted inline: pop_id=$id " +
                 "geofence=${popResp.data.geofenceVerified} " +
                 "out_of_bounds=${popResp.data.outOfBoundsHandover} " +
                 "has_photo=${photoS3Key != null}"
@@ -278,73 +325,54 @@ class PickupRepository @Inject constructor(
         } catch (e: Exception) {
             when (val rejection = (e as? HttpException)?.let { PickupRejection.of(it) }) {
                 is PickupRejection.Refused -> {
-                    taskDao.reopenRefusedPickup(taskId, rejection.reason)
+                    withContext(NonCancellable) {
+                        taskDao.reopenRefusedPickup(taskId, rejection.reason)
+                        syncQueueDao.remove(rowId)
+                    }
                     throw PickupBlockedException(rejection.reason)
                 }
-                PickupRejection.AlreadySubmitted -> popSubmitted = true
+                // The worker got there first: carry on to completion.
+                PickupRejection.AlreadySubmitted -> Unit
                 null -> {
-            android.util.Log.w("PickupRepository", "POP inline failed — queuing: ${e.message}")
-            enqueueAndKick(
-                SyncQueueEntity(
-                    action = SyncAction.POP_SUBMIT,
-                    payloadJson = Json.encodeToString(
-                        mapOf(
-                            "taskId"          to taskId,
-                            "shipmentId"      to shipmentId,
-                            "scannedBarcode"  to effectiveBarcode,
-                            "captureLat"      to captureLat.toString(),
-                            "captureLng"      to captureLng.toString(),
-                            "pickupLat"       to pickupLat.toString(),
-                            "pickupLng"       to pickupLng.toString(),
-                            "photoPath"       to (compressedPhotoPath ?: ""),
-                            "deviceTimestamp" to deviceTimestamp,
-                            // Carried through the offline path so a queued Balikbayan
-                            // pickup still bills as Track A when it finally ships.
-                            "serviceCode"     to serviceCode,
-                            // AR dimensioning carried through the offline replay path.
-                            "verifiedLengthCm"   to (verifiedLengthCm?.toString() ?: ""),
-                            "verifiedWidthCm"    to (verifiedWidthCm?.toString() ?: ""),
-                            "verifiedHeightCm"   to (verifiedHeightCm?.toString() ?: ""),
-                            "verifiedCbm"        to (verifiedCbm?.toString() ?: ""),
-                            "volumetricWeightKg" to (volumetricWeightKg?.toString() ?: ""),
-                            "boxQuantity"        to (boxQuantity?.toString() ?: ""),
-                            "dimensionIntegrity" to (dimensionIntegrity ?: ""),
-                            // The amount confirmed now, not whatever is due at sync time.
-                            "cashCollectedCents" to (cashCollectedCents?.toString() ?: ""),
-                        )
-                    ),
-                    createdAt = System.currentTimeMillis(),
-                )
-            )
+                    android.util.Log.w("PickupRepository", "POP inline failed — left queued: ${e.message}")
+                    leaveToWorker(rowId)
+                    if (e is CancellationException) throw e
+                    return
                 }
             }
         }
 
-        // ── 2. Task completion ──────────────────────────────────────────────
+        // ── 3. Task completion ──────────────────────────────────────────────
         // Only once pod has accepted the proof: it may still refuse a queued one
-        // (an unpaid box), so otherwise the POP_SUBMIT item completes the task
-        // after its own submit succeeds. A separate TASK_STATUS_UPDATE is not
-        // enqueued, to avoid a double-complete race.
-        val popId = capturedPopId
-        if (popSubmitted && popId != null) {
+        // (an unpaid box). The row goes once the completion is sent or queued.
+        // If the worker ran the row too, driver-ops answers 422 to the second
+        // completion and TASK_COMPLETE reads that as done.
+        val acceptedId = popId ?: return leaveToWorker(rowId)
+        try {
             try {
-                driverOpsApi.completeTask(taskId, CompleteTaskRequest(popId = popId))
+                driverOpsApi.completeTask(taskId, CompleteTaskRequest(popId = acceptedId))
                 taskDao.markSynced(taskId)
                 // Backend marked the pickup task complete — refresh Home's task
                 // list so the card drops immediately instead of after the 30s poll.
                 TaskSyncBus.requestSync()
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 android.util.Log.w("PickupRepository", "completeTask failed, queuing TASK_COMPLETE: ${e.message}")
                 enqueueAndKick(
                     SyncQueueEntity(
                         action = SyncAction.TASK_COMPLETE,
                         payloadJson = Json.encodeToString(
-                            mapOf("taskId" to taskId, "popId" to popId)
+                            mapOf("taskId" to taskId, "popId" to acceptedId)
                         ),
                         createdAt = System.currentTimeMillis(),
                     )
                 )
             }
+            syncQueueDao.remove(rowId)
+        } catch (e: CancellationException) {
+            leaveToWorker(rowId)
+            throw e
         }
     }
 }

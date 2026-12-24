@@ -88,6 +88,11 @@ class OutboundSyncWorker @AssistedInject constructor(
         var failed = 0
         pending.forEach { item ->
             try {
+                if (isAnotherDriversPickup(item)) {
+                    // Kept for its driver; deferred so it cannot fill the page.
+                    syncQueueDao.defer(item.id, System.currentTimeMillis() + OTHER_DRIVER_DEFER_MS)
+                    return@forEach
+                }
                 processItem(item)
                 syncQueueDao.remove(item.id)
             } catch (e: Exception) {
@@ -124,6 +129,16 @@ class OutboundSyncWorker @AssistedInject constructor(
      */
     private fun isExpired(item: SyncQueueEntity): Boolean =
         item.createdAt < System.currentTimeMillis() - EXPIRY_MS
+
+    /** A proof of pickup is charged to whoever's token sends it. An expired one
+     *  without cash is left to processItem, which only discards it. */
+    private fun isAnotherDriversPickup(item: SyncQueueEntity): Boolean {
+        if (item.action != SyncAction.POP_SUBMIT) return false
+        val payload = runCatching { Json.parseToJsonElement(item.payloadJson).jsonObject }.getOrNull()
+        val driver = payload?.get("driverId")?.jsonPrimitive?.contentOrNull
+        if (driver.isNullOrBlank() || driver == sessionManager.getDriverId()) return false
+        return !isExpired(item) || !payload["cashCollectedCents"]?.jsonPrimitive?.contentOrNull.isNullOrBlank()
+    }
 
     private suspend fun processItem(item: SyncQueueEntity) {
         val payload = runCatching { Json.parseToJsonElement(item.payloadJson).jsonObject }.getOrNull()
@@ -631,6 +646,8 @@ class OutboundSyncWorker @AssistedInject constructor(
 
         /** Retry window for queued items before they are abandoned — 7 days. */
         const val EXPIRY_MS = 7L * 24 * 60 * 60 * 1_000
+
+        private const val OTHER_DRIVER_DEFER_MS = 5L * 60 * 1_000
 
         private fun networkConstraints() = Constraints.Builder()
             .setRequiredNetworkType(NetworkType.CONNECTED)
