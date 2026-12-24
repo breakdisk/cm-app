@@ -24,10 +24,14 @@ export interface OrderRequest {
   shownTotalCents: number;
   point: { lat: number; lng: number };
   note: string;
+  /** For tests; really waits otherwise. */
+  wait?: (ms: number) => Promise<unknown>;
 }
 
 const UNREACHABLE = "We could not reach the store. Your basket is safe; try again.";
-const UNSURE = "We could not confirm your order. Check again in a minute, or ask the store before ordering again.";
+const UNSURE = "We are still checking your order. Wait a minute before you try again.";
+const LOOKS = 3;
+const BETWEEN_LOOKS_MS = 2000;
 const FAILED = "Something went wrong. Your basket is safe; try again.";
 const BUSY = "Too many requests just now. Wait a moment and try again.";
 const CLOSED = "This store is not taking orders right now.";
@@ -63,13 +67,21 @@ async function attempt(o: OrderRequest): Promise<PlaceResult> {
   const key = `los.basket.${slug}.${o.store.vendor_id}`;
   const print = JSON.stringify(o.cart.map((l) => [l.item_id, l.qty, [...l.option_ids].sort()]).sort());
 
+  // A basket can be taken before its order shows: that request may still be
+  // running. The basket stays held, so a later try asks again.
+  const wait = o.wait ?? ((ms: number) => new Promise((done) => setTimeout(done, ms)));
   const orderFor = async (basketId: string): Promise<PlaceResult> => {
-    const res = await customerFetch(slug, "/v1/omnideliv/orders");
-    const rows: { order_id: string; basket_id?: string }[] = res.ok ? await res.json() : [];
-    const found = rows.find((r) => r.basket_id === basketId);
-    if (!found) return refused(UNSURE);
-    dropTab(key);
-    return { kind: "placed", orderId: found.order_id };
+    for (let look = 1; look <= LOOKS; look++) {
+      if (look > 1) await wait(BETWEEN_LOOKS_MS);
+      const res = await customerFetch(slug, "/v1/omnideliv/orders");
+      const rows: { order_id: string; basket_id?: string }[] = res.ok ? await res.json() : [];
+      const found = rows.find((r) => r.basket_id === basketId);
+      if (found) {
+        dropTab(key);
+        return { kind: "placed", orderId: found.order_id };
+      }
+    }
+    return refused(UNSURE);
   };
 
   // Asked before anything else: the last try may have gone through.

@@ -91,17 +91,50 @@ test("'already ordered' from checkout shows that order", async () => {
   assert.deepEqual(await placeOrder(order()), { kind: "placed", orderId: "o9" });
 });
 
-test("a closed basket with no order to show does not start another", async () => {
-  shop(3200, (c) => (c.path === CHECKOUT ? text("checkout failed", 500) : undefined));
-  await placeOrder(order());
-  const calls = shop(3200, (c) => {
+const STILL = "We are still checking your order. Wait a minute before you try again.";
+
+/** Records the pauses instead of sleeping through them. */
+const pauses: number[] = [];
+const wait = async (ms: number) => void pauses.push(ms);
+
+test("a taken basket with no order to show is looked for three times, then left held", async () => {
+  pauses.length = 0;
+  let calls = shop(3200, (c) => {
+    if (c.path === CHECKOUT) return text("this basket has already been ordered", 409);
+    if (c.path === "/v1/omnideliv/orders") return json([]);
+  });
+  assert.deepEqual(await placeOrder(order({ wait })), { kind: "refused", message: STILL });
+  assert.equal(calls.filter((c) => c.path === "/v1/omnideliv/orders").length, 3);
+  assert.deepEqual(pauses, [2000, 2000]);
+
+  // The next tap asks about the same basket instead of ordering again.
+  calls = shop(3200, (c) => {
     if (c.method === "GET" && c.path === `${B}/b1`) return json({ id: "b1", status: "confirmed", goods_total_cents: 3200 });
     if (c.path === "/v1/omnideliv/orders") return json([]);
   });
-  const out = await placeOrder(order());
-  assert.equal(out.kind, "refused");
-  assert.match(out.kind === "refused" ? out.message : "", /could not confirm/);
+  assert.deepEqual(await placeOrder(order({ wait })), { kind: "refused", message: STILL });
   assert.equal(calls.filter((c) => c.method === "POST").length, 0);
+});
+
+test("an order that appears while being looked for is shown", async () => {
+  let looked = 0;
+  shop(3200, (c) => {
+    if (c.path === CHECKOUT) return text("this basket has already been ordered", 409);
+    if (c.path === "/v1/omnideliv/orders") {
+      return json(++looked < 2 ? [] : [{ order_id: "o9", basket_id: "b1" }]);
+    }
+  });
+  assert.deepEqual(await placeOrder(order({ wait })), { kind: "placed", orderId: "o9" });
+  assert.equal(looked, 2);
+});
+
+test("a 429 without the service's words says to wait", async () => {
+  for (const body of ["", '{"error":"Rate limit exceeded"}']) {
+    shop(3200, (c) => (c.path === CHECKOUT ? text(body, 429) : undefined));
+    assert.deepEqual(await placeOrder(order()), {
+      kind: "refused", message: "Too many requests just now. Wait a moment and try again.",
+    });
+  }
 });
 
 test("a changed basket is replaced once", async () => {
