@@ -4,7 +4,7 @@
 
 use async_trait::async_trait;
 
-/// How a gateway `capture`/`void` failed, as far as the adapter can tell.
+/// How a gateway `capture`/`void`/`refund` failed, as far as the adapter can tell.
 /// Carried inside the `anyhow::Error` the gateway returns; see
 /// [`GatewayError::is_rejected`].
 ///
@@ -126,7 +126,9 @@ pub trait PaymentGateway: Send + Sync {
     /// caller must never act on an unverified webhook.
     fn verify_webhook(&self, headers: &reqwest::header::HeaderMap, raw_body: &[u8]) -> anyhow::Result<WebhookEvent>;
 
-    /// Refunds against the payment's capture, which is looked up on the order.
+    /// Makes the total returned on a payment `amount_cents`: what the gateway
+    /// already shows is not sent again. A failure is [`GatewayError::Rejected`]
+    /// only when the gateway certainly did not act.
     async fn refund(
         &self,
         gateway_order_ref: &str,

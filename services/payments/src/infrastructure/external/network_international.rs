@@ -212,6 +212,30 @@ fn capture_reference(payment: &Value) -> Option<&str> {
     href.rsplit('/').next().filter(|r| is_plain_ref(r))
 }
 
+/// What NI already shows as returned on a payment: every refund entry not
+/// clearly failed. An entry that cannot be read leaves the total unknown.
+fn refunded_so_far(payment: &Value) -> Result<i64, GatewayError> {
+    let unreadable =
+        || GatewayError::Ambiguous("NI shows a refund that cannot be read; nothing was sent".into());
+    let Some(entries) = payment.get("_embedded").and_then(|e| e.get("cnp:refund")) else {
+        return Ok(0);
+    };
+    let mut total = 0i64;
+    for entry in entries.as_array().ok_or_else(unreadable)? {
+        if in_state(entry, FAILED_REFUND_STATES) {
+            continue;
+        }
+        let value = entry
+            .get("amount")
+            .and_then(|a| a.get("value"))
+            .and_then(Value::as_i64)
+            .filter(|v| *v >= 0)
+            .ok_or_else(unreadable)?;
+        total = total.saturating_add(value);
+    }
+    Ok(total)
+}
+
 #[derive(Deserialize)]
 struct CreateOrderResponse {
     reference: String,
@@ -277,8 +301,10 @@ impl PaymentGateway for NetworkInternationalGateway {
         parse_webhook_body(body_for_parsing)
     }
 
-    /// `POST .../payments/{pay}/captures/{cap}/refund`, the capture reference
-    /// being read from the order first.
+    /// `POST .../payments/{pay}/captures/{cap}/refund`. `amount_cents` is the
+    /// total owed back on the payment: the order is read first and only what it
+    /// does not already show as returned is sent, so calling again after an
+    /// unanswered request does not pay twice.
     async fn refund(
         &self,
         gateway_order_ref: &str,
@@ -288,16 +314,23 @@ impl PaymentGateway for NetworkInternationalGateway {
     ) -> anyhow::Result<()> {
         let url = self.payment_url(gateway_order_ref, gateway_payment_ref)?;
         let wanted = path_ref(gateway_payment_ref, "urn:payment:")?;
+        let nothing_sent = |why: &str| GatewayError::Rejected(format!("{why}; nothing was sent"));
         let order = self
             .order(gateway_order_ref)
             .await?
-            .ok_or_else(|| anyhow::anyhow!("NI knows no order for this refund; nothing was sent"))?;
-        let capture = payments(&order)
+            .ok_or_else(|| nothing_sent("NI knows no order for this refund"))?;
+        let payment = payments(&order)
             .iter()
             .find(|p| payment_reference(p).as_deref() == Some(wanted))
-            .and_then(capture_reference)
-            .ok_or_else(|| anyhow::anyhow!("NI shows no capture for this payment; nothing was sent"))?;
-        let body = json!({ "amount": { "currencyCode": currency, "value": amount_cents } });
+            .ok_or_else(|| nothing_sent("NI shows no such payment on the order"))?;
+        let remaining = amount_cents.saturating_sub(refunded_so_far(payment)?);
+        if remaining <= 0 {
+            tracing::info!("NI already shows this refund; nothing sent");
+            return Ok(());
+        }
+        let capture = capture_reference(payment)
+            .ok_or_else(|| nothing_sent("NI shows no capture for this payment"))?;
+        let body = json!({ "amount": { "currencyCode": currency, "value": remaining } });
         let resp = self
             .send(Method::POST, &format!("{url}/captures/{capture}/refund"), Some(&body))
             .await?;
@@ -427,6 +460,7 @@ fn decrypt_webhook_body(key: &str, raw_body: &[u8]) -> anyhow::Result<Vec<u8>> {
 
 const CAPTURED_STATES: &[&str] = &["CAPTURED", "PURCHASED"];
 const AUTHORISED_STATES: &[&str] = &["AUTHORISED"];
+const FAILED_REFUND_STATES: &[&str] = &["FAILED", "DECLINED", "CANCELLED", "REVERSED"];
 const DECLINED_STATES: &[&str] = &["FAILED", "DECLINED"];
 const FAILED_EVENTS: &[&str] = &[
     "DECLINED",
@@ -894,13 +928,83 @@ mod tests {
             json!({}),
         ] {
             let (p, gw) = Provider::new().reply(200, order).start().await;
-            assert!(gw.refund("ord-1", "pay-1", 500, "AED").await.is_err());
+            let err = gw.refund("ord-1", "pay-1", 500, "AED").await.unwrap_err();
+            assert!(GatewayError::is_rejected(&err), "nothing was sent: {err}");
             assert_eq!(p.calls(), ["GET /transactions/outlets/outlet-1/orders/ord-1"]);
         }
         // The capture of a different payment does not count.
         let (p, gw) = Provider::new().reply(200, captured_order("https://x.example/captures/cap-7")).start().await;
         assert!(gw.refund("ord-1", "pay-2", 500, "AED").await.is_err());
         assert_eq!(p.calls().len(), 1);
+    }
+
+    /// A captured order on which `refunds` have already been made.
+    fn refunded_order(refunds: Value) -> Value {
+        let mut order = captured_order("https://x.example/captures/cap-7");
+        order["_embedded"]["payment"][1]["_embedded"]["cnp:refund"] = refunds;
+        order
+    }
+
+    fn entry(state: &str, value: i64) -> Value {
+        json!({ "state": state, "amount": { "currencyCode": "AED", "value": value } })
+    }
+
+    /// Refunds 500 in total against `order`; returns the amounts POSTed.
+    async fn posted(order: Value) -> (anyhow::Result<()>, Vec<i64>) {
+        let (p, gw) = Provider::new().reply(200, order).start().await;
+        let result = gw.refund("ord-1", "pay-1", 500, "AED").await;
+        let amounts = p
+            .seen()
+            .iter()
+            .filter(|s| s.method == "POST" && s.path.ends_with("/refund"))
+            .map(|s| s.json()["amount"]["value"].as_i64().unwrap())
+            .collect();
+        (result, amounts)
+    }
+
+    #[tokio::test]
+    async fn only_what_has_not_been_returned_is_refunded() {
+        for (refunds, expected) in [
+            (json!([]), vec![500]),
+            (json!([entry("SUCCESS", 500)]), vec![]),
+            (json!([entry("SUCCESS", 300), entry("PENDING", 300)]), vec![]),
+            (json!([entry("SUCCESS", 200)]), vec![300]),
+            (json!([{ "amount": { "value": 100 } }]), vec![400]),
+            (
+                json!([entry("FAILED", 500), entry("Declined", 500), entry("CANCELLED", 500), entry("REVERSED", 500)]),
+                vec![500],
+            ),
+            (json!([{ "state": "FAILED" }, entry("SUCCESS", 100)]), vec![400]),
+        ] {
+            let (result, amounts) = posted(refunded_order(refunds.clone())).await;
+            result.unwrap();
+            assert_eq!(amounts, expected, "{refunds}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_refund_entry_sends_nothing() {
+        for refunds in [
+            json!([{ "state": "SUCCESS" }]),
+            json!([entry("SUCCESS", 100), { "state": "SUCCESS", "amount": { "value": "400" } }]),
+            json!([entry("SUCCESS", -1)]),
+            json!({ "state": "SUCCESS" }),
+        ] {
+            let (result, amounts) = posted(refunded_order(refunds.clone())).await;
+            let err = result.unwrap_err();
+            assert!(!GatewayError::is_rejected(&err), "{refunds}: {err}");
+            assert_eq!(amounts, Vec::<i64>::new(), "{refunds}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refund_lookup_keeps_the_class_of_its_failure() {
+        for (status, rejected) in [(404, true), (403, true), (500, false)] {
+            let (p, gw) = Provider::new().reply(status, json!({})).start().await;
+            let err = gw.refund("ord-1", "pay-1", 500, "AED").await.unwrap_err();
+            assert_eq!(GatewayError::is_rejected(&err), rejected, "{status}: {err}");
+            assert_eq!(p.calls().len(), 1, "{status}");
+        }
     }
 
     #[tokio::test]

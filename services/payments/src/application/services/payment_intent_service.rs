@@ -413,15 +413,12 @@ impl PaymentIntentService {
     ///    intent): both may pass the local check, but only one claim can win.
     ///    The loser bails without ever touching the gateway.
     ///
-    /// `intent` is fetched BEFORE the claim and is deliberately never told
-    /// about the claim's `refunding` status — it stays a `Captured` snapshot
-    /// for the rest of this call. On gateway success, `intent.refund()`
-    /// transitions that snapshot to `Refunded` (its own `Captured`-only
-    /// guard is satisfied because the snapshot was never mutated). On
-    /// gateway failure, that same still-`Captured` snapshot is saved back
-    /// as-is — which is precisely the revert the claim needs: it overwrites
-    /// the DB's `refunding` row back to `captured` so the pending-refund
-    /// sweep retries it, rather than leaving it stuck.
+    /// `intent` is fetched BEFORE the claim and stays a `Captured` snapshot.
+    /// On success it becomes `Refunded`. On a failure the gateway certainly did
+    /// not act on ([`GatewayError::Rejected`]) the snapshot is saved back, which
+    /// releases the claim. On any other failure the refund may have been made,
+    /// so nothing is written: the row stays `refunding` until its lease ends,
+    /// and the gateway then sends only what the order does not show as returned.
     pub async fn refund(&self, intent_id: Uuid) -> anyhow::Result<()> {
         let mut intent = self.repo.find_by_id(intent_id).await?
             .ok_or_else(|| anyhow::anyhow!("no payment_intent {intent_id}"))?;
@@ -487,21 +484,28 @@ impl PaymentIntentService {
                 }
                 Ok(())
             }
+            Err(e) if !GatewayError::is_rejected(&e) => {
+                tracing::warn!(
+                    intent_id = %intent_id,
+                    gateway_error = %e,
+                    "refund: outcome unknown — claim kept; the sweep looks again after the lease",
+                );
+                Err(e)
+            }
             Err(e) => {
-                // Revert the claim: `intent` is still the pre-claim,
-                // still-Captured snapshot (never mutated on this branch), so
-                // saving it now writes 'captured' back over the DB's
-                // 'refunding' row instead of leaving the intent stranded —
-                // `sweep_pending_refunds` needs it back at `captured` (with
-                // `refund_requested_at` still set) to retry it next tick.
+                tracing::warn!(
+                    intent_id = %intent_id,
+                    gateway_error = %e,
+                    "refund: not made — claim released for the next attempt",
+                );
+                // `intent` is still the pre-claim `Captured` snapshot, so saving
+                // it writes `captured` back over `refunding`.
                 intent.updated_at = chrono::Utc::now();
                 if let Err(save_err) = self.repo.save(&intent).await {
                     tracing::error!(
                         intent_id = %intent_id,
-                        gateway_error = %e,
                         revert_error = %save_err,
-                        "refund: gateway call failed AND reverting the 'refunding' claim also failed \
-                         — the claim lease makes it reclaimable rather than stranded",
+                        "refund: releasing the claim failed — the lease makes it reclaimable",
                     );
                 }
                 Err(e)
@@ -593,7 +597,8 @@ impl PaymentIntentService {
     }
 
     /// Called by the periodic sweep in `bootstrap.rs`, alongside
-    /// `sweep_expired`. Retries every `captured` intent with a recorded
+    /// `sweep_expired`. Retries every `captured` intent (or `refunding` one
+    /// whose lease has ended) with a recorded
     /// `refund_requested_at` — a refund `ShipmentCancelledConsumer` already
     /// asked for but never completed (the gateway call failed, or the
     /// process crashed between recording the obligation and calling the
@@ -1401,7 +1406,7 @@ mod tests {
             self.refund_requests.lock().unwrap()
                 .push((order_ref.into(), payment_ref.into(), amount_cents, currency.into()));
             if self.refund_should_fail {
-                anyhow::bail!("gateway refund failed");
+                return Err(self.failure("gateway refund failed"));
             }
             Ok(())
         }
@@ -1458,7 +1463,7 @@ mod tests {
         async fn refund(&self, _order_ref: &str, gateway_payment_ref: &str, _amount_cents: i64, _currency: &str) -> anyhow::Result<()> {
             self.calls.lock().unwrap().push(gateway_payment_ref.to_string());
             if gateway_payment_ref == self.fail_ref {
-                anyhow::bail!("gateway refund failed for {gateway_payment_ref}");
+                return Err(GatewayError::Rejected(format!("gateway refund failed for {gateway_payment_ref}")).into());
             }
             Ok(())
         }
@@ -2324,7 +2329,7 @@ mod tests {
         intent.capture("ni-txn-down".into()).unwrap();
         let id = intent.id;
         repo.seed(intent);
-        let gateway = Arc::new(FakeGateway::new().with_refund_failure());
+        let gateway = Arc::new(FakeGateway::new().with_refund_failure().rejecting());
         let svc = service(repo.clone(), gateway.clone());
 
         let err = svc.refund_intent(id, None, "x").await.expect_err("gateway is down");
@@ -2361,7 +2366,7 @@ mod tests {
         let intent_id = intent.id;
         repo.seed(intent);
 
-        let gateway = Arc::new(FakeGateway::new().with_refund_failure());
+        let gateway = Arc::new(FakeGateway::new().with_refund_failure().rejecting());
         let svc = service(repo.clone(), gateway.clone());
 
         let saves_before = repo.save_count();
@@ -2376,6 +2381,56 @@ mod tests {
         let stored = repo.get(intent_id);
         assert_eq!(stored.status, PaymentIntentStatus::Captured, "must remain captured, not stuck in refunding, not silently refunded");
         assert!(stored.refund_requested_at.is_some(), "the refund obligation must survive the revert so the sweep can retry it");
+    }
+
+    fn refund_owed(repo: &FakeRepo) -> Uuid {
+        let mut intent = make_intent(Uuid::new_v4());
+        intent.capture(format!("ni-txn-{}", intent.id)).unwrap();
+        let id = intent.id;
+        repo.seed(intent);
+        id
+    }
+
+    #[tokio::test]
+    async fn a_refused_refund_gives_the_claim_back_and_can_be_retried_at_once() {
+        let repo = Arc::new(FakeRepo::default());
+        let id = refund_owed(&repo);
+        let refusing = Arc::new(FakeGateway::new().with_refund_failure().rejecting());
+        service(repo.clone(), refusing).refund_intent(id, None, "x").await.expect_err("refused");
+        assert_eq!(repo.get(id).status, PaymentIntentStatus::Captured);
+
+        let healthy = Arc::new(FakeGateway::new());
+        service(repo.clone(), healthy.clone()).refund_intent(id, None, "x").await.expect("retry");
+        assert_eq!(repo.get(id).status, PaymentIntentStatus::Refunded);
+        assert_eq!(healthy.refund_calls(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_unclear_refund_is_not_sent_again_until_the_lease_ends() {
+        let repo = Arc::new(FakeRepo::default());
+        let id = refund_owed(&repo);
+        let unclear = Arc::new(FakeGateway::new().with_refund_failure());
+        let svc = service(repo.clone(), unclear.clone());
+        svc.refund_intent(id, None, "x").await.expect_err("no clear answer");
+
+        let held = repo.get(id);
+        assert_eq!(held.status, PaymentIntentStatus::Refunding);
+        assert_eq!(held.refund_requested_cents, Some(5_000), "the obligation stays");
+        assert!(held.refund_requested_at.is_some());
+
+        let healthy = Arc::new(FakeGateway::new());
+        let svc = service(repo.clone(), healthy.clone());
+        assert!(is_conflict(&svc.refund_intent(id, None, "x").await.unwrap_err()));
+        assert!(is_conflict(&svc.refund(id).await.unwrap_err()));
+        assert_eq!(svc.sweep_pending_refunds().await.unwrap(), 0);
+        assert_eq!(healthy.refund_calls(), 0);
+
+        repo.intents.lock().unwrap().get_mut(&id).unwrap().updated_at =
+            Utc::now() - chrono::Duration::minutes(LEASE_MINUTES + 1);
+        assert_eq!(svc.sweep_pending_refunds().await.unwrap(), 1);
+        assert_eq!(svc.sweep_pending_refunds().await.unwrap(), 0);
+        assert_eq!(repo.get(id).status, PaymentIntentStatus::Refunded);
+        assert_eq!(healthy.refund_calls(), 1);
     }
 
     // ── refund: atomic claim (Gap 2) ────────────────────────────────────────
