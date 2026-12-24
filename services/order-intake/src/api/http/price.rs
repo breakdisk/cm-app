@@ -9,7 +9,7 @@ use logisticos_auth::rbac::permissions;
 use logisticos_errors::AppError;
 
 use crate::api::http::AppState;
-use crate::domain::value_objects::customer_price::{gross_rows, FreightMode, Price, PriceInput};
+use crate::domain::value_objects::customer_price::{gross_rows, DiscountRequest, FreightMode, Price, PriceInput};
 use crate::domain::value_objects::ServiceType;
 
 #[derive(Deserialize)]
@@ -68,7 +68,13 @@ pub async fn get_price(
     let off = s
         .svc
         .discounter
-        .discounts(claims.tenant_id, claims.user_id, gross, currency, req.redeem_points)
+        .price(DiscountRequest {
+            tenant_id: claims.tenant_id,
+            account_id: claims.user_id,
+            gross_cents: gross,
+            currency,
+            redeem_points: req.redeem_points,
+        })
         .await;
-    Ok(Json(Price::new(currency, rows, off)))
+    Ok(Json(Price::discounted(currency, rows, off)))
 }

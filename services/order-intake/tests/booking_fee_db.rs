@@ -108,7 +108,7 @@ async fn the_booked_price_survives_every_later_write() {
         vec![PriceRow { label: "Boxes".into(), note: "1".into(), amount_cents: 50_000 }],
         Discounts::default(),
     );
-    repo.save_booking(&s, &BookingExtras { fragile: true, kind: Some(BookingKind::Box), price: Some(price) }).await.expect("book");
+    repo.save_booking(&s, &BookingExtras { fragile: true, kind: Some(BookingKind::Box), price: Some(price) }, &[]).await.expect("book");
     let booked = stored(&pool, &s).await;
     assert_eq!((booked.0, booked.1.as_deref(), booked.3), (Some(50_000), Some("PHP"), true));
     assert_eq!(booked.2.as_ref().expect("breakdown")["gross_cents"], 50_000);
@@ -126,6 +126,9 @@ async fn the_booked_price_survives_every_later_write() {
     repo.save(&s).await.expect("save");
     assert_eq!(stored(&pool, &s).await, booked);
     assert_eq!(repo.booking_fee(s.id.inner()).await.expect("fee"), Some((50_000, "PHP".into())));
+    // The whole chunk in one query, without the shipments that have no price.
+    let fees = repo.booking_fees(&[s.id.inner(), Uuid::new_v4()]).await.expect("fees");
+    assert_eq!(fees.into_iter().collect::<Vec<_>>(), vec![(s.id.inner(), (50_000, "PHP".to_string()))]);
 }
 
 #[tokio::test]

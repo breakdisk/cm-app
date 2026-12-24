@@ -489,6 +489,50 @@ async fn upsert<'e>(executor: impl sqlx::PgExecutor<'e>, s: &Shipment) -> anyhow
     Ok(())
 }
 
+async fn insert_pieces(conn: &mut sqlx::PgConnection, pieces: &[Piece]) -> anyhow::Result<()> {
+    for p in pieces {
+        let status = match p.status {
+            PieceStatus::Pending    => "pending",
+            PieceStatus::ScannedIn  => "at_hub",
+            PieceStatus::InTransit  => "in_transit",
+            PieceStatus::ScannedOut => "out_for_delivery",
+            PieceStatus::Delivered  => "delivered",
+            PieceStatus::Missing    => "exception",
+            PieceStatus::Damaged    => "exception",
+        };
+        sqlx::query(
+            r#"INSERT INTO order_intake.shipment_pieces (
+                id, shipment_id, tenant_id, piece_number, piece_awb,
+                declared_weight_g,
+                length_cm, width_cm, height_cm,
+                description, status,
+                created_at, updated_at
+            )
+            SELECT $1, $2,
+                   (SELECT tenant_id FROM order_intake.shipments WHERE id = $2),
+                   $3, $4, $5, $6, $7, $8, $9, $10, $11, $12
+            ON CONFLICT (id) DO UPDATE SET
+                status     = EXCLUDED.status,
+                updated_at = EXCLUDED.updated_at"#,
+        )
+        .bind(p.id)
+        .bind(p.shipment_id.inner())
+        .bind(p.piece_number as i16)
+        .bind(p.piece_awb.as_str())
+        .bind(p.declared_weight.grams as i32)
+        .bind(p.dimensions.map(|d| d.length_cm as i32))
+        .bind(p.dimensions.map(|d| d.width_cm as i32))
+        .bind(p.dimensions.map(|d| d.height_cm as i32))
+        .bind(p.description.as_deref())
+        .bind(status)
+        .bind(p.created_at)
+        .bind(p.updated_at)
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(())
+}
+
 impl ShipmentRepository for PgShipmentRepository {
     fn is_linked<'a>(
         &'a self,
@@ -603,6 +647,7 @@ impl ShipmentRepository for PgShipmentRepository {
         &'a self,
         s: &'a Shipment,
         extras: &'a BookingExtras,
+        pieces: &'a [Piece],
     ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>> {
         Box::pin(async move {
             let breakdown = extras.price.as_ref().map(serde_json::to_value).transpose()?;
@@ -622,6 +667,7 @@ impl ShipmentRepository for PgShipmentRepository {
             .bind(extras.kind.map(|k| k.as_str()))
             .execute(&mut *tx)
             .await?;
+            insert_pieces(&mut tx, pieces).await?;
             tx.commit().await?;
             Ok(())
         })
@@ -639,6 +685,22 @@ impl ShipmentRepository for PgShipmentRepository {
             .fetch_optional(&self.pool)
             .await?;
             Ok(row.and_then(|(cents, currency)| cents.zip(currency)))
+        })
+    }
+
+    fn booking_fees<'a>(
+        &'a self,
+        shipment_ids: &'a [Uuid],
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<std::collections::HashMap<Uuid, (i64, String)>>> + Send + 'a>> {
+        Box::pin(async move {
+            let rows: Vec<(Uuid, i64, String)> = sqlx::query_as(
+                "SELECT id, fee_cents, fee_currency FROM order_intake.shipments
+                  WHERE id = ANY($1) AND fee_cents IS NOT NULL AND fee_currency IS NOT NULL",
+            )
+            .bind(shipment_ids)
+            .fetch_all(&self.pool)
+            .await?;
+            Ok(rows.into_iter().map(|(id, cents, currency)| (id, (cents, currency))).collect())
         })
     }
 
@@ -828,55 +890,6 @@ impl ShipmentRepository for PgShipmentRepository {
             .bind(extracted)
             .execute(&self.pool)
             .await?;
-            Ok(())
-        })
-    }
-
-    fn save_pieces<'a>(
-        &'a self,
-        pieces: &'a [Piece],
-    ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>> {
-        Box::pin(async move {
-            for p in pieces {
-                let status = match p.status {
-                    PieceStatus::Pending    => "pending",
-                    PieceStatus::ScannedIn  => "at_hub",
-                    PieceStatus::InTransit  => "in_transit",
-                    PieceStatus::ScannedOut => "out_for_delivery",
-                    PieceStatus::Delivered  => "delivered",
-                    PieceStatus::Missing    => "exception",
-                    PieceStatus::Damaged    => "exception",
-                };
-                sqlx::query(
-                    r#"INSERT INTO order_intake.shipment_pieces (
-                        id, shipment_id, tenant_id, piece_number, piece_awb,
-                        declared_weight_g,
-                        length_cm, width_cm, height_cm,
-                        description, status,
-                        created_at, updated_at
-                    )
-                    SELECT $1, $2,
-                           (SELECT tenant_id FROM order_intake.shipments WHERE id = $2),
-                           $3, $4, $5, $6, $7, $8, $9, $10, $11, $12
-                    ON CONFLICT (id) DO UPDATE SET
-                        status     = EXCLUDED.status,
-                        updated_at = EXCLUDED.updated_at"#,
-                )
-                .bind(p.id)
-                .bind(p.shipment_id.inner())
-                .bind(p.piece_number as i16)
-                .bind(p.piece_awb.as_str())
-                .bind(p.declared_weight.grams as i32)
-                .bind(p.dimensions.map(|d| d.length_cm as i32))
-                .bind(p.dimensions.map(|d| d.width_cm as i32))
-                .bind(p.dimensions.map(|d| d.height_cm as i32))
-                .bind(p.description.as_deref())
-                .bind(status)
-                .bind(p.created_at)
-                .bind(p.updated_at)
-                .execute(&self.pool)
-                .await?;
-            }
             Ok(())
         })
     }

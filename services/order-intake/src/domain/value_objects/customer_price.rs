@@ -4,7 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::ServiceType;
+use super::{ServiceType, ShipmentWeight};
 use crate::domain::entities::shipment::{ae_base_fee_for, ae_piece_fee_for};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -13,6 +13,9 @@ pub enum FreightMode {
     Sea,
     Air,
 }
+
+pub const PIECES_NOT_ALLOWED: &str =
+    "Per-piece declarations are only valid for Balikbayan and International shipments.";
 
 const BOX_CENTS: i64 = 50_000;
 const AIR_CENTS: i64 = 80_000;
@@ -94,26 +97,38 @@ pub struct Discounts {
     pub points_spent: i64,
 }
 
-#[async_trait::async_trait]
-pub trait Discounter: Send + Sync {
-    async fn discounts(
-        &self,
-        tenant_id: uuid::Uuid,
-        account_id: uuid::Uuid,
-        gross_cents: i64,
-        currency: &str,
-        redeem_points: bool,
-    ) -> Discounts;
+/// Whose discount, on what. Both ids come from the caller's token.
+#[derive(Debug, Clone, Copy)]
+pub struct DiscountRequest<'a> {
+    pub tenant_id: uuid::Uuid,
+    pub account_id: uuid::Uuid,
+    pub gross_cents: i64,
+    pub currency: &'a str,
+    pub redeem_points: bool,
 }
 
-/// Until loyalty points live on the server.
+/// The loyalty ledger. `None` means it could not be asked: no discount.
+#[async_trait::async_trait]
+pub trait Discounter: Send + Sync {
+    async fn price(&self, req: DiscountRequest<'_>) -> Option<Discounts>;
+    /// Take the points for this shipment; answers what was really taken.
+    async fn spend(&self, req: DiscountRequest<'_>, shipment_id: uuid::Uuid) -> Option<Discounts>;
+    /// Give back what a booking that never came to be had spent.
+    async fn release(&self, shipment_id: uuid::Uuid);
+}
+
+/// Promotions is not configured.
 pub struct NoDiscount;
 
 #[async_trait::async_trait]
 impl Discounter for NoDiscount {
-    async fn discounts(&self, _: uuid::Uuid, _: uuid::Uuid, _: i64, _: &str, _: bool) -> Discounts {
-        Discounts::default()
+    async fn price(&self, _: DiscountRequest<'_>) -> Option<Discounts> {
+        None
     }
+    async fn spend(&self, _: DiscountRequest<'_>, _: uuid::Uuid) -> Option<Discounts> {
+        None
+    }
+    async fn release(&self, _: uuid::Uuid) {}
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -126,20 +141,32 @@ pub struct Price {
     pub tier_discount_cents: i64,
     pub points_discount_cents: i64,
     pub points_spent: i64,
+    /// Promotions could not be asked, so a discount may be missing.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub discounts_unavailable: bool,
 }
 
 impl Price {
     pub fn new(currency: &str, rows: Vec<PriceRow>, off: Discounts) -> Self {
         let gross_cents = rows.iter().map(|r| r.amount_cents).sum::<i64>();
+        // Never more off than there is, whatever promotions answered.
+        let tier_off = off.tier_off_cents.clamp(0, gross_cents.max(0));
+        let points_off = off.points_off_cents.clamp(0, gross_cents.max(0) - tier_off);
         Self {
-            amount_cents: gross_cents - off.tier_off_cents - off.points_off_cents,
+            amount_cents: gross_cents - tier_off - points_off,
             currency: currency.to_owned(),
             gross_cents,
             rows,
-            tier_discount_cents: off.tier_off_cents,
-            points_discount_cents: off.points_off_cents,
-            points_spent: off.points_spent,
+            tier_discount_cents: tier_off,
+            points_discount_cents: points_off,
+            points_spent: off.points_spent.max(0),
+            discounts_unavailable: false,
         }
+    }
+
+    /// The price with what the ledger answered; `None` if it could not be asked.
+    pub fn discounted(currency: &str, rows: Vec<PriceRow>, off: Option<Discounts>) -> Self {
+        Self { discounts_unavailable: off.is_none(), ..Self::new(currency, rows, off.unwrap_or_default()) }
     }
 }
 
@@ -177,8 +204,15 @@ pub fn gross_rows(i: &PriceInput) -> Result<(Vec<PriceRow>, &'static str), Strin
     if total == 0 {
         return Err("A weight is needed to price this shipment".into());
     }
+    // What booking would refuse, refused in the same words.
+    let boxed = is_box(i.service, !i.pieces.is_empty(), i.from_country, i.to_country);
+    if i.pieces.is_empty() {
+        ShipmentWeight::from_grams(i.weight_grams).validate().map_err(str::to_owned)?;
+    } else if !boxed && i.service != ServiceType::International {
+        return Err(PIECES_NOT_ALLOWED.into());
+    }
 
-    if !is_box(i.service, !i.pieces.is_empty(), i.from_country, i.to_country) {
+    if !boxed {
         if i.aed {
             let grams = u32::try_from(total).unwrap_or(u32::MAX);
             let fee = ae_base_fee_for(i.service, grams).amount;

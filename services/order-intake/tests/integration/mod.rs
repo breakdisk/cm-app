@@ -226,6 +226,7 @@ impl ShipmentRepository for InMemoryShipmentRepository {
         &'a self,
         shipment: &'a Shipment,
         extras: &'a BookingExtras,
+        _pieces: &'a [Piece],
     ) -> Pin<Box<dyn std::future::Future<Output = anyhow::Result<()>> + Send + 'a>> {
         Box::pin(async move {
             self.save(shipment).await?;
@@ -276,13 +277,6 @@ impl ShipmentRepository for InMemoryShipmentRepository {
             store.push(shipment.clone());
             Ok(())
         })
-    }
-
-    fn save_pieces<'a>(
-        &'a self,
-        _pieces: &'a [Piece],
-    ) -> Pin<Box<dyn std::future::Future<Output = anyhow::Result<()>> + Send + 'a>> {
-        Box::pin(async { Ok(()) })
     }
 
     fn find_by_idempotency_key<'a>(
@@ -1566,6 +1560,39 @@ mod bulk_create_shipments {
     }
 }
 
+mod booking_path {
+    use super::*;
+
+    /// The body does not choose who is billed: only a customer's token makes a
+    /// customer booking.
+    #[tokio::test]
+    async fn a_merchant_sending_booked_by_customer_is_still_a_merchant_booking() {
+        let repo = Arc::new(InMemoryShipmentRepository::new());
+        let (server, jwt) = build_test_server(Arc::clone(&repo));
+        let token = mint_merchant_token(&jwt, uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        let mut body = valid_shipment_body();
+        body["booked_by_customer"] = json!(true);
+        body["redeem_points"] = json!(true);
+        for (uri, payload, expected) in [
+            ("/v1/shipments", body.clone(), 201),
+            ("/v1/shipments/bulk", json!({ "rows": [body] }), 207),
+        ] {
+            let resp = server
+                .post(uri)
+                .add_header(
+                    axum::http::header::AUTHORIZATION,
+                    format!("Bearer {token}").parse::<axum::http::HeaderValue>().unwrap(),
+                )
+                .json(&payload)
+                .await;
+            assert_eq!(resp.status_code().as_u16(), expected, "{uri}");
+        }
+        let store = repo.shipments.lock().unwrap();
+        assert_eq!(store.len(), 2);
+        assert!(store.iter().all(|s| !s.booked_by_customer), "billed by invoice, not receipt");
+    }
+}
+
 mod tracking_number_format {
     use super::*;
 
@@ -2284,6 +2311,7 @@ mod payment_aware_create {
     /// cross-checks against the booking request.
     fn sign_quote_token(tenant_id: uuid::Uuid, service_type: &str, weight_grams: u32, amount_cents: i64) -> String {
         let payload = QuoteTokenPayload {
+            piece_weights: None,
             v: quote_token::TOKEN_VERSION,
             route: None,
             tenant_id,
@@ -2651,6 +2679,7 @@ mod payment_aware_create {
         let origin: AddressInput = serde_json::from_value(body["origin"].clone()).expect("origin");
         let dest: AddressInput = serde_json::from_value(body["destination"].clone()).expect("destination");
         let payload = QuoteTokenPayload {
+            piece_weights: None,
             v: version,
             route: Some(quote_token::route_fingerprint(&origin, &dest)),
             pricing_mode: Some("rate_card".to_string()),
@@ -2692,6 +2721,30 @@ mod payment_aware_create {
             .json(&body)
             .await;
         (resp.status_code().as_u16(), resp.json())
+    }
+
+    #[tokio::test]
+    async fn a_move_quote_cannot_book_listed_boxes() {
+        let repo = Arc::new(InMemoryShipmentRepository::new());
+        let (status, body) = book_with(
+            &repo,
+            |t, b| {
+                let signed = route_bound_token(t, b, quote_token::TOKEN_VERSION);
+                let secret = TEST_QUOTE_TOKEN_SECRET.as_bytes();
+                let mut quote = quote_token::verify(secret, &signed).expect("fresh token");
+                quote.service_type = "balikbayan".into();
+                quote_token::sign(secret, &quote)
+            },
+            |b| {
+                b["service_type"] = json!("balikbayan");
+                b["weight_grams"] = json!(1_500);
+                b["pieces"] = json!([{ "weight_grams": 40_000 }]);
+            },
+        )
+        .await;
+        assert_eq!(status, 422, "{body}");
+        assert!(body["error"]["message"].as_str().is_some_and(|m| m.contains("listed pieces")), "{body}");
+        assert_eq!(repo.shipments.lock().unwrap().len(), 0, "nothing may be stored");
     }
 
     #[tokio::test]
@@ -2740,6 +2793,7 @@ mod payment_aware_create {
             &repo,
             |t, _| {
                 let payload = QuoteTokenPayload {
+                    piece_weights: None,
                     route: None,
                     pricing_mode: Some("rate_card".to_string()),
                     ..serde_json::from_str::<QuoteTokenPayload>(&sign_then_open(t)).expect("base")
@@ -3648,6 +3702,7 @@ mod promo_booking {
     /// A quote discounted by MOVE20, priced for `account`.
     fn promo_token(tenant_id: uuid::Uuid, account: uuid::Uuid) -> String {
         let payload = QuoteTokenPayload {
+            piece_weights: None,
             v: quote_token::TOKEN_VERSION,
             route: None,
             tenant_id,
@@ -3670,6 +3725,7 @@ mod promo_booking {
     /// A quote discounted by the Gold tier and 300 of account credit — no code.
     fn stacked_token(tenant_id: uuid::Uuid, account: uuid::Uuid) -> String {
         let payload = QuoteTokenPayload {
+            piece_weights: None,
             v: quote_token::TOKEN_VERSION,
             route: None,
             tenant_id,
@@ -4366,6 +4422,8 @@ mod billing_names_the_tenant {
     }
 }
 
+mod points;
+
 // ── One server price for a box ───────────────────────────────────────────────
 mod box_price {
     use logisticos_events::topics;
@@ -4715,6 +4773,7 @@ mod box_price {
         let origin = serde_json::from_value(body["origin"].clone()).expect("origin");
         let dest = serde_json::from_value(body["destination"].clone()).expect("destination");
         body["quote_token"] = json!(quote_token::sign(TEST_QUOTE_TOKEN_SECRET.as_bytes(), &QuoteTokenPayload {
+            piece_weights: None,
             v: quote_token::TOKEN_VERSION,
             route: Some(quote_token::route_fingerprint(&origin, &dest)),
             tenant_id: tenant, service_type: "standard".into(), weight_grams: 1_500, amount_cents: 99_000,
@@ -4757,6 +4816,7 @@ mod box_price {
 
     fn quote(tenant: uuid::Uuid, service: &str, grams: u32, cents: i64, currency: &str) -> String {
         quote_token::sign(TEST_QUOTE_TOKEN_SECRET.as_bytes(), &QuoteTokenPayload {
+            piece_weights: None,
             v: quote_token::TOKEN_VERSION, route: None, tenant_id: tenant,
             service_type: service.into(), weight_grams: grams, amount_cents: cents,
             currency: currency.into(), expires_at: chrono::Utc::now() + chrono::Duration::minutes(15),
