@@ -1,6 +1,7 @@
 //! Rules of a box order: packing delivered first, boxes sent later. No I/O.
 
-use chrono::{DateTime, Days, FixedOffset, NaiveDate, Utc};
+use chrono::{DateTime, Days, NaiveDate, Utc};
+use logisticos_types::local_day::offset_for;
 use logisticos_errors::AppError;
 use uuid::Uuid;
 
@@ -97,12 +98,6 @@ pub fn split_credit(paid_cents: i64, boxes: usize) -> Vec<i64> {
     let mut out = vec![paid / n; boxes];
     out[0] += paid % n;
     out
-}
-
-/// The offset of the day a place is in: the UAE +4, elsewhere +8.
-pub fn offset_for(country_code: &str) -> FixedOffset {
-    let hours = if country_code.eq_ignore_ascii_case("AE") { 4 } else { 8 };
-    FixedOffset::east_opt(hours * 3600).expect("a whole-hour offset under a day")
 }
 
 pub fn local_day(at: DateTime<Utc>, country_code: &str) -> NaiveDate {

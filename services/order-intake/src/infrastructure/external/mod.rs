@@ -8,6 +8,7 @@ use crate::application::{
     services::shipment_service::AddressNormalizer,
 };
 
+mod city_match;
 pub mod mapbox_geocoder;
 pub use mapbox_geocoder::MapboxGeocoder;
 pub mod road_router;

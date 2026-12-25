@@ -439,3 +439,31 @@ async fn a_new_size_keeps_the_refund_read_from_the_order() {
     assert_eq!((status, &answer["total_cents"]), (200, &json!(7_700)), "{answer}");
     assert_eq!(answer["rows"][1]["label"], "Packing refund");
 }
+
+/// The geocoder says Manila for everything here; the customer's pin wins at
+/// both ends of the packing visit.
+#[tokio::test]
+async fn the_driver_goes_to_the_customers_pin() {
+    let Some(c) = ctx().await else { return };
+    let customer = token(&c, "customer", Uuid::new_v4(), None);
+    let mut body = order_body("pinned");
+    body["address"]["pin_lat"] = json!(24.45);
+    body["address"]["pin_lng"] = json!(54.38);
+    let (status, order) = send(&c, &customer, "POST", "/v1/box-orders", &body).await;
+    assert_eq!(status, 201, "{order}");
+
+    let ends: (Option<f64>, Option<f64>, Option<f64>, Option<f64>) = sqlx::query_as(
+        "SELECT origin_lat, origin_lng, dest_lat, dest_lng FROM order_intake.shipments
+         WHERE tenant_id = $1 AND service_type = 'packing_delivery'",
+    )
+    .bind(c.tenant)
+    .fetch_one(&c.pool)
+    .await
+    .expect("the packing visit");
+    assert_eq!(ends, (Some(24.45), Some(54.38), Some(24.45), Some(54.38)));
+
+    let mut half = order_body("half a pin");
+    half["address"]["pin_lat"] = json!(24.45);
+    let (status, refused) = send(&c, &customer, "POST", "/v1/box-orders", &half).await;
+    assert_eq!(status, 422, "{refused}");
+}

@@ -18,7 +18,7 @@ use logisticos_events::{
     retry::{Permanent, RetryPolicy},
     topics::SHIPMENT_CREATED,
 };
-use logisticos_types::TenantId;
+use logisticos_types::{local_day::day_start, TenantId};
 use sqlx::PgPool;
 use std::sync::Arc;
 use tokio::sync::watch;
@@ -29,12 +29,13 @@ use crate::application::services::{DriverAssignmentService, OfferService};
 use crate::infrastructure::db::dispatch_queue_repo::{DispatchQueueRepository, DispatchQueueRow, PgDispatchQueueRepository};
 use crate::infrastructure::db::HomeRepo;
 
-/// The start of the visit day in UTC, as rescheduling does; `None` once it has come.
+/// Midnight of the visit day where the driver goes; `None` once it has come.
 fn waits_until(
     visit_on: Option<chrono::NaiveDate>,
+    country_code: &str,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Option<chrono::DateTime<chrono::Utc>> {
-    visit_on.map(|d| d.and_time(chrono::NaiveTime::MIN).and_utc()).filter(|t| *t > now)
+    visit_on.map(|d| day_start(d, country_code)).filter(|t| *t > now)
 }
 
 pub async fn start_shipment_consumer(
@@ -126,7 +127,7 @@ pub async fn handle_shipment_created(
         queued_at:              None,
         dispatched_at:          None,
         marketplace_booking_id: None,
-        not_before:             waits_until(d.visit_on, chrono::Utc::now()),
+        not_before:             waits_until(d.visit_on, d.origin_country.as_deref().unwrap_or(""), chrono::Utc::now()),
         cross_border,
         at_hub:                 false,
         partner_carrier_id:     d.partner_carrier_id,
@@ -247,11 +248,21 @@ mod tests {
 
     #[test]
     fn only_a_day_still_to_come_holds_the_job() {
-        let now = Utc.with_ymd_and_hms(2026, 12, 25, 9, 0, 0).unwrap();
+        let at = |d, h| Utc.with_ymd_and_hms(2026, 12, d, h, 0, 0).unwrap();
+        let now = at(25, 9);
         let day = |d| NaiveDate::from_ymd_opt(2026, 12, d);
-        assert_eq!(waits_until(day(28), now), Some(Utc.with_ymd_and_hms(2026, 12, 28, 0, 0, 0).unwrap()));
-        assert_eq!(waits_until(day(25), now), None);
-        assert_eq!(waits_until(day(20), now), None);
-        assert_eq!(waits_until(None, now), None);
+        assert_eq!(waits_until(day(28), "AE", now), Some(at(27, 20)));
+        assert_eq!(waits_until(day(28), "PH", now), Some(at(27, 16)));
+        assert_eq!(waits_until(day(25), "AE", now), None);
+        assert_eq!(waits_until(day(20), "AE", now), None);
+        assert_eq!(waits_until(None, "AE", now), None);
+    }
+
+    /// Ordered at 00:23 in Abu Dhabi for that same day: still the day before in UTC.
+    #[test]
+    fn today_just_after_midnight_does_not_wait() {
+        let now = Utc.with_ymd_and_hms(2026, 12, 25, 20, 23, 0).unwrap();
+        let today = NaiveDate::from_ymd_opt(2026, 12, 26);
+        assert_eq!(waits_until(today, "AE", now), None);
     }
 }
