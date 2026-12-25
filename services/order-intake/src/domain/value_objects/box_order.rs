@@ -12,6 +12,7 @@ pub const MAX_EXTRA_QTY: u32 = 50;
 const PRICE_HOLD_DAYS: u64 = 30;
 const VISIT_AHEAD_DAYS: u64 = 60;
 pub const CREDIT_LABEL: &str = "Packing already paid";
+pub const REFUND_LABEL: &str = "Packing refund";
 
 /// Refusals the HTTP layer answers with their own code. They travel as
 /// `Conflict("CODE: message")`, as `PRICE_CHANGED` does.
@@ -160,12 +161,13 @@ pub fn packing_total(lines: &[PackingLine], delivery_cents: i64) -> Option<(Vec<
     Some((rows, total))
 }
 
-/// `rows` with the packing already paid taken off, never below zero.
-pub fn with_credit(mut rows: Vec<PriceRow>, credit_cents: i64) -> Vec<PriceRow> {
+/// `rows` with the order's packing credit taken off, never below zero: all
+/// that was paid when it comes off the shipping price, else the refund.
+pub fn with_credit(mut rows: Vec<PriceRow>, credit_cents: i64, taken_off_shipping: bool) -> Vec<PriceRow> {
     let total = rows.iter().fold(0_i64, |sum, r| sum.saturating_add(r.amount_cents));
     let off = credit_cents.clamp(0, total.max(0));
     if off > 0 {
-        rows.push(PriceRow { label: CREDIT_LABEL.into(), note: String::new(), amount_cents: -off });
+        rows.push(PriceRow { label: if taken_off_shipping { CREDIT_LABEL } else { REFUND_LABEL }.into(), note: String::new(), amount_cents: -off });
     }
     rows
 }
@@ -216,9 +218,10 @@ mod tests {
     #[test]
     fn credit_never_takes_a_price_below_zero() {
         let row = |a| PriceRow { label: "x".into(), note: String::new(), amount_cents: a };
-        let rows = with_credit(vec![row(500)], 900);
+        let rows = with_credit(vec![row(500)], 900, true);
         assert_eq!(rows[1].amount_cents, -500);
-        assert_eq!(with_credit(vec![row(500)], 0).len(), 1);
+        assert_eq!(with_credit(vec![row(500)], 0, true).len(), 1);
+        assert_eq!(with_credit(vec![row(500)], 900, false)[1], PriceRow { label: REFUND_LABEL.into(), note: String::new(), amount_cents: -500 });
     }
 
     /// Dubai is +4: 21:00 UTC on 1 Jan is 2 Jan there.

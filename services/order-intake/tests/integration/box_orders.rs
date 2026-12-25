@@ -136,10 +136,11 @@ impl BoxOrderRepository for Orders {
             let elsewhere = claims.iter().any(|(id, (k, _))| {
                 k == key && !ids.contains(id) && order.boxes.iter().any(|b| b.id == *id)
             });
-            if elsewhere {
+            let fresh = ids.iter().all(|id| !claims.contains_key(id));
+            let in_part = !fresh && ids.iter().any(|id| !claims.contains_key(id));
+            if elsewhere || in_part {
                 return Ok(Claim::Taken);
             }
-            let fresh = ids.iter().all(|id| !claims.contains_key(id));
             for id in ids {
                 claims.insert(*id, (key.to_owned(), Utc::now()));
             }
@@ -205,6 +206,8 @@ impl BoxOrderRepository for Orders {
 /// Carrier: one partner selling packing, sea freight 10 000 a box.
 struct Carriers {
     packing_version: Mutex<i32>,
+    /// Set: packing is refunded in part (jumbo 300, xl 500), not taken off.
+    refunding: Mutex<bool>,
     asked: Mutex<Vec<Value>>,
 }
 
@@ -247,6 +250,14 @@ impl BoxPricer for Carriers {
     async fn packing_offers(&self, q: &PackingQuery) -> Result<PackingOffers, BoxPricerError> {
         let version = *self.packing_version.lock().unwrap();
         let partners = if q.carrier_id.is_none_or(|c| c == CARRIER) { vec![packing_partner(version)] } else { vec![] };
+        let mut partners = partners;
+        if *self.refunding.lock().unwrap() {
+            for p in &mut partners {
+                p.taken_off_shipping = false;
+                p.sizes[0].refund_cents = 300;
+                p.sizes.push(PackingSize { id: "xl".into(), name: "XL".into(), box_cents: 800, refund_cents: 500, shipping_from_cents: 8_000, ..Default::default() });
+            }
+        }
         Ok(PackingOffers { partners })
     }
     async fn box_sizes(&self, _: Uuid, _: Uuid, _: Option<i32>) -> Result<BoxSizes, BoxPricerError> {
@@ -268,7 +279,7 @@ fn ctx() -> Ctx {
     std::env::set_var(logisticos_auth::internal::SECRET_ENV, INTERNAL_SECRET);
     let repo = Arc::new(InMemoryShipmentRepository::new());
     let events = Arc::new(RecordingEventPublisher::new());
-    let carriers = Arc::new(Carriers { packing_version: Mutex::new(3), asked: Default::default() });
+    let carriers = Arc::new(Carriers { packing_version: Mutex::new(3), refunding: Default::default(), asked: Default::default() });
     let orders = Arc::new(Orders { shipments: repo.clone(), ..Default::default() });
     let mut svc = ShipmentService::new(
         Arc::clone(&repo) as Arc<dyn ShipmentRepository>,
@@ -636,6 +647,7 @@ fn facts(status: &str) -> RepriceFacts {
         from: OfferFrom { country_code: "AE".into(), city: Some("Dubai".into()) },
         to: OfferTo { country_code: "PH".into(), city: Some("Cebu City".into()), province: Some("Cebu".into()) },
         credit_cents: 1_000,
+        taken_off_shipping: true,
     }
 }
 
@@ -732,17 +744,23 @@ async fn an_email_is_optional() {
 
 #[tokio::test]
 async fn one_key_is_for_one_set_of_boxes() {
-    let c = ctx();
-    let t = token(&c, "customer", Uuid::new_v4(), None);
-    let order = ordered(&c, &t, "k1").await;
-    set_status(&c, &order, ShipmentStatus::Delivered);
-    let (uri, a, b) = (url(&order, "/ready"), ready_body(&order, &[0], "r"), ready_body(&order, &[1], "r"));
-    let (first, second) = tokio::join!(send(&c, &t, "POST", &uri, &a), send(&c, &t, "POST", &uri, &b));
-    // The loser is refused, or gets the winner's shipment; never a second one.
-    assert_eq!(saved(&c), 2, "{first:?} {second:?}");
-    let (_, after) = send(&c, &t, "GET", &url(&order, ""), &Value::Null).await;
-    let sent = after["boxes"].as_array().expect("boxes").iter().filter(|b| !b["shipment_id"].is_null()).count();
-    assert_eq!((sent, &after["state"]), (1, &json!("with_customer")), "{after}");
+    // Another box, and the same box with one more.
+    for other in [&[1][..], &[0, 1][..]] {
+        let c = ctx();
+        let t = token(&c, "customer", Uuid::new_v4(), None);
+        let order = ordered(&c, &t, "k1").await;
+        set_status(&c, &order, ShipmentStatus::Delivered);
+        let (uri, a, b) = (url(&order, "/ready"), ready_body(&order, &[0], "r"), ready_body(&order, other, "r"));
+        let (first, second) = tokio::join!(send(&c, &t, "POST", &uri, &a), send(&c, &t, "POST", &uri, &b));
+        // The loser is refused, or gets the winner's shipment; never a second one.
+        assert_eq!(saved(&c), 2, "{first:?} {second:?}");
+        let (_, after) = send(&c, &t, "GET", &url(&order, ""), &Value::Null).await;
+        let sent = after["boxes"].as_array().expect("boxes").iter().filter(|b| !b["shipment_id"].is_null()).count();
+        let pieces = c.repo.shipments.lock().unwrap().iter()
+            .find(|s| s.idempotency_key.as_deref().is_some_and(|k| k.starts_with("box:")))
+            .map(|s| s.piece_count);
+        assert_eq!(pieces.map(usize::from), Some(sent), "{after}");
+    }
 }
 
 #[tokio::test]
@@ -807,4 +825,69 @@ async fn sending_needs_the_permission_to_book() {
         }
     }
     assert_eq!(saved(&c), 1);
+}
+
+/// One jumbo and one XL, with a tape: 1 000 + 800 + 101 + 500 delivery.
+fn mixed_order(key: &str) -> Value {
+    let mut body = order_body(key);
+    body["boxes"] = json!([{ "size_id": "jumbo", "count": 1 }, { "size_id": "xl", "count": 1 }]);
+    body["expected_total_cents"] = json!(2_401);
+    body
+}
+
+#[tokio::test]
+async fn a_refund_is_each_boxs_own_and_comes_off_the_pickup_fee() {
+    let c = ctx();
+    *c.carriers.refunding.lock().unwrap() = true;
+    let t = token(&c, "customer", Uuid::new_v4(), None);
+    let (_, offers) = send(&c, &t, "POST", "/v1/box-orders/packing-offers", &json!({ "address": address("AE", "Dubai") })).await;
+    assert_eq!(offers["partners"][0]["sizes"][0]["refund_cents"], 300, "{offers}");
+    let (status, order) = send(&c, &t, "POST", "/v1/box-orders", &mixed_order("k1")).await;
+    assert_eq!(status, 201, "{order}");
+    assert_eq!((&order["boxes"][0]["credit_cents"], &order["boxes"][1]["credit_cents"]), (&json!(300), &json!(500)));
+    set_status(&c, &order, ShipmentStatus::Delivered);
+
+    // By air too.
+    for mode in ["air", "sea"] {
+        let mut body = ready_body(&order, &[1], "r");
+        body["freight_mode"] = json!(mode);
+        let (status, price) = send(&c, &t, "POST", &url(&order, "/ready/price"), &body).await;
+        assert_eq!((status, &price["amount_cents"]), (200, &json!(7_500)), "{price}");
+        assert_eq!((&price["rows"][1]["label"], &price["rows"][1]["amount_cents"]), (&json!("Packing refund"), &json!(-500)));
+    }
+    let (status, sent) = send(&c, &t, "POST", &url(&order, "/ready"), &ready_body(&order, &[1], "r")).await;
+    assert_eq!((status, &sent["fee_cents"]), (201, &json!(7_500)), "{sent}");
+
+    // Cancelled, the box keeps its refund for the next send.
+    let id: Uuid = sent["id"].as_str().expect("id").parse().expect("uuid");
+    c.repo.shipments.lock().unwrap().iter_mut().find(|s| s.id.inner() == id).expect("box").status =
+        ShipmentStatus::Cancelled;
+    let (_, open) = send(&c, &t, "GET", &url(&order, ""), &Value::Null).await;
+    assert_eq!(open["boxes"][1]["credit_cents"], 500, "{open}");
+}
+
+#[tokio::test]
+async fn own_boxes_get_no_refund() {
+    let c = ctx();
+    *c.carriers.refunding.lock().unwrap() = true;
+    let admin = token(&c, "admin", Uuid::new_v4(), None);
+    let mut body = mixed_order("k1");
+    body["has_packing"] = json!(false);
+    body["extras"] = json!([]);
+    body["expected_total_cents"] = json!(0);
+    let (status, order) = send(&c, &admin, "POST", "/v1/box-orders", &body).await;
+    assert_eq!(status, 201, "{order}");
+    assert_eq!((&order["boxes"][0]["credit_cents"], &order["boxes"][1]["credit_cents"]), (&json!(0), &json!(0)));
+}
+
+#[tokio::test]
+async fn a_new_size_at_the_door_keeps_the_booked_refund() {
+    let c = ctx();
+    let id = Uuid::new_v4();
+    c.orders.facts.lock().unwrap().insert(id, RepriceFacts { taken_off_shipping: false, credit_cents: 300, ..facts("pending") });
+    let body = json!({ "size_ids": ["xl"], "actor_id": Uuid::new_v4() });
+    let (status, answer) = internal(&c, "POST", &format!("/v1/internal/shipments/{id}/box-price"), &body).await;
+    // 8 000 less the 300 refund of the booked box and the 500 tier discount.
+    assert_eq!((status, &answer["total_cents"]), (200, &json!(7_200)), "{answer}");
+    assert_eq!((&answer["rows"][1]["label"], &answer["rows"][1]["amount_cents"]), (&json!("Packing refund"), &json!(-300)));
 }

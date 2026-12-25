@@ -97,6 +97,8 @@ async fn pool() -> Option<PgPool> {
 /// Carrier: one partner selling packing, sea freight 10 000 a box.
 struct Carriers {
     packing_version: Mutex<i32>,
+    /// Set: packing is refunded in part (jumbo 300), not taken off.
+    refunding: Mutex<bool>,
     asked: Mutex<Vec<Value>>,
 }
 
@@ -139,6 +141,13 @@ impl BoxPricer for Carriers {
     async fn packing_offers(&self, q: &PackingQuery) -> Result<PackingOffers, BoxPricerError> {
         let version = *self.packing_version.lock().unwrap();
         let partners = if q.carrier_id.is_none_or(|c| c == CARRIER) { vec![packing_partner(version)] } else { vec![] };
+        let mut partners = partners;
+        if *self.refunding.lock().unwrap() {
+            for p in &mut partners {
+                p.taken_off_shipping = false;
+                p.sizes[0].refund_cents = 300;
+            }
+        }
         Ok(PackingOffers { partners })
     }
     async fn box_sizes(&self, _: Uuid, _: Uuid, _: Option<i32>) -> Result<BoxSizes, BoxPricerError> {
@@ -153,6 +162,7 @@ struct Ctx {
     jwt: JwtService,
     /// One company per test.
     tenant: Uuid,
+    carriers: Arc<Carriers>,
 }
 
 async fn ctx() -> Option<Ctx> {
@@ -171,7 +181,8 @@ async fn ctx() -> Option<Ctx> {
         Default::default(),
         Default::default(),
     );
-    svc.box_pricer = Arc::new(Carriers { packing_version: Mutex::new(3), asked: Default::default() });
+    let carriers = Arc::new(Carriers { packing_version: Mutex::new(3), refunding: Default::default(), asked: Default::default() });
+    svc.box_pricer = Arc::clone(&carriers) as Arc<dyn BoxPricer>;
     let state = AppState {
         svc: Arc::new(svc),
         query: Arc::new(ShipmentQueryService::new(repo)),
@@ -179,7 +190,7 @@ async fn ctx() -> Option<Ctx> {
         pool: pool.clone(),
         box_repo: Arc::new(PgBoxOrderRepository { pool: pool.clone() }),
     };
-    Some(Ctx { pool, app: router(state), jwt: JwtService::new(JWT_SECRET, 3600, 86400), tenant: Uuid::new_v4() })
+    Some(Ctx { pool, app: router(state), jwt: JwtService::new(JWT_SECRET, 3600, 86400), tenant: Uuid::new_v4(), carriers })
 }
 
 fn token(c: &Ctx, role: &str, user: Uuid, pid: Option<Uuid>) -> String {
@@ -390,4 +401,41 @@ async fn one_key_is_for_one_set_of_boxes() {
     let (_, after) = send(&c, &t, "GET", &url(&order, ""), &Value::Null).await;
     let sent = after["boxes"].as_array().expect("boxes").iter().filter(|b| !b["shipment_id"].is_null()).count();
     assert_eq!((sent, &after["state"]), (1, &json!("with_customer")), "{after}");
+}
+
+/// A request for one box still runs; the same key with two is another request.
+#[tokio::test]
+async fn a_key_held_in_part_is_refused() {
+    let Some(c) = ctx().await else { return };
+    let t = token(&c, "customer", Uuid::new_v4(), None);
+    let order = ordered(&c, &t, "k1").await;
+    set_status(&c, &order["packing"]["shipment_id"], "delivered").await;
+    let box_id: Uuid = order["boxes"][0]["id"].as_str().expect("id").parse().expect("uuid");
+    sqlx::query("UPDATE order_intake.box_order_boxes SET claimed_by = $2, claimed_at = NOW() WHERE id = $1")
+        .bind(box_id)
+        .bind(format!("box:{}:r", order["id"].as_str().expect("id")))
+        .execute(&c.pool)
+        .await
+        .expect("claimed");
+    let (status, answer) = send(&c, &t, "POST", &url(&order, "/ready"), &ready_body(&order, &[0, 1], "r")).await;
+    assert_eq!(status, 409, "{answer}");
+    assert_eq!(box_shipments(&c).await, 0);
+}
+
+#[tokio::test]
+async fn a_new_size_keeps_the_refund_read_from_the_order() {
+    let Some(c) = ctx().await else { return };
+    *c.carriers.refunding.lock().unwrap() = true;
+    let t = token(&c, "customer", Uuid::new_v4(), None);
+    let order = ordered(&c, &t, "k1").await;
+    assert_eq!(order["boxes"][0]["credit_cents"], 300, "{order}");
+    set_status(&c, &order["packing"]["shipment_id"], "delivered").await;
+    let (status, sent) = send(&c, &t, "POST", &url(&order, "/ready"), &ready_body(&order, &[0], "a")).await;
+    assert_eq!((status, &sent["fee_cents"]), (201, &json!(9_700)), "{sent}");
+
+    let price = format!("/v1/internal/shipments/{}/box-price", sent["id"].as_str().expect("id"));
+    let body = json!({ "size_ids": ["xl"], "actor_id": Uuid::new_v4() });
+    let (status, answer) = send(&c, &t, "POST", &price, &body).await;
+    assert_eq!((status, &answer["total_cents"]), (200, &json!(7_700)), "{answer}");
+    assert_eq!(answer["rows"][1]["label"], "Packing refund");
 }

@@ -1069,7 +1069,11 @@ impl ShipmentService {
                             rate_version: box_order.and_then(|b| b.rate_version),
                         };
                         let offer = chosen_offer(self.box_pricer.as_ref(), &query).await?;
-                        rows = with_credit(offer.rows, box_order.map_or(0, |b| b.credit_cents));
+                        rows = with_credit(
+                            offer.rows,
+                            box_order.map_or(0, |b| b.credit_cents),
+                            box_order.is_some_and(|b| b.taken_off_shipping),
+                        );
                         booked_partner = Some(BookedPartner {
                             carrier_id: offer.carrier_id,
                             rate_version: offer.rate_version,

@@ -1216,6 +1216,13 @@ components:
         box_prices: { type: object, additionalProperties: { type: number }, example: { jumbo: 25 } }
         delivery_fee: { type: number, minimum: 0 }
         taken_off_shipping: { type: boolean }
+        refunds:
+          type: object
+          additionalProperties: { type: number, minimum: 0 }
+          description: >-
+            Part of the box price given back at pickup, by size id. No more than
+            that size's box price; not together with taken_off_shipping.
+          example: { jumbo: 5 }
 
     BoxSizeInfo:
       type: object
@@ -1288,6 +1295,9 @@ components:
               - type: object
                 properties:
                   box_cents: { type: integer }
+                  refund_cents:
+                    type: integer
+                    description: Taken off the shipping price at pickup; 0 = none
                   shipping_from_cents:
                     type: integer
                     description: Sea price plus the cheapest delivery zone fee for the size

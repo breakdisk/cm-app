@@ -119,6 +119,9 @@ pub struct PackingSize {
     #[serde(default)]
     pub max_weight_kg: f64,
     pub box_cents: i64,
+    /// The part of the box price given back at pickup.
+    #[serde(default)]
+    pub refund_cents: i64,
     pub shipping_from_cents: i64,
 }
 

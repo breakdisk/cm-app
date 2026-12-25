@@ -515,6 +515,23 @@ fn a_packing_offer_lists_boxes_that_can_also_be_shipped() {
 }
 
 #[test]
+fn a_packing_offer_says_what_is_given_back_at_pickup() {
+    let refunds = |rates: &BoxRates| -> Vec<i64> {
+        packing(rates, "AED", None, "Dubai")[0].sizes.iter().map(|s| s.refund_cents).collect()
+    };
+    let mut rates = packed();
+    let p = rates.packing.as_mut().expect("packing");
+    p.refunds = [("xl".to_string(), 7.5)].into();
+    // Taken off the shipping price, nothing else is given back.
+    assert_eq!(refunds(&rates), [0, 0]);
+    rates.packing.as_mut().expect("packing").taken_off_shipping = false;
+    assert_eq!(refunds(&rates), [750, 0]);
+    // A refund that is not an amount drops the size, as a bad price does.
+    rates.packing.as_mut().expect("packing").refunds.insert("xl".into(), -1.0);
+    assert_eq!(refunds(&rates), [0]);
+}
+
+#[test]
 fn a_size_without_a_sea_price_or_any_zone_price_is_left_out() {
     let mut rates = packed();
     rates.sea_cargo[0].prices.remove("xl");

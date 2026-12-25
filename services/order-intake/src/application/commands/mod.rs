@@ -337,6 +337,8 @@ pub struct BoxBooking {
     /// The order's saved rates, while its price holds.
     pub rate_version: Option<i32>,
     pub credit_cents: i64,
+    /// Which of the two the credit is, for the price row.
+    pub taken_off_shipping: bool,
 }
 
 /// What the prompt box read, as the app sends it with the booking.

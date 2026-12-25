@@ -285,10 +285,12 @@ impl BoxOrderRepository for PgBoxOrderRepository {
             .bind(box_ids)
             .fetch_one(&mut *tx)
             .await?;
-            if elsewhere {
+            let fresh = boxes.iter().all(|(claimed, _)| claimed.is_none());
+            // Held by `key` in part: that request was for fewer boxes.
+            let in_part = !fresh && boxes.iter().any(|(claimed, _)| claimed.is_none());
+            if elsewhere || in_part {
                 return Ok(Claim::Taken);
             }
-            let fresh = boxes.iter().all(|(claimed, _)| claimed.is_none());
             sqlx::query(
                 "UPDATE order_intake.box_order_boxes SET claimed_by = $4, claimed_at = NOW(), shipment_id = NULL
                   WHERE tenant_id = $1 AND order_id = $2 AND id = ANY($3)",
@@ -420,9 +422,11 @@ impl BoxOrderRepository for PgBoxOrderRepository {
             .bind(tenant_id)
             .fetch_all(&self.pool)
             .await?;
-            let credit_cents: i64 = sqlx::query_scalar(
-                "SELECT COALESCE(SUM(credit_cents), 0)::bigint FROM order_intake.box_order_boxes
-                  WHERE shipment_id = $1 AND tenant_id = $2",
+            let (credit_cents, taken_off_shipping): (i64, bool) = sqlx::query_as(
+                "SELECT COALESCE(SUM(x.credit_cents), 0)::bigint, COALESCE(BOOL_OR(o.taken_off_shipping), FALSE)
+                   FROM order_intake.box_order_boxes x
+                   JOIN order_intake.box_orders o ON o.id = x.order_id AND o.tenant_id = x.tenant_id
+                  WHERE x.shipment_id = $1 AND x.tenant_id = $2",
             )
             .bind(shipment_id)
             .bind(tenant_id)
@@ -451,6 +455,7 @@ impl BoxOrderRepository for PgBoxOrderRepository {
                     province: Some(r.try_get("dest_province")?),
                 },
                 credit_cents,
+                taken_off_shipping,
             }))
         })
     }

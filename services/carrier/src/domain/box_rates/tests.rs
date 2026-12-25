@@ -209,3 +209,32 @@ fn packing_prices_are_checked() {
     refused(with(|p| { p.box_prices.insert("xl".into(), f64::INFINITY); }), &["packing", "xl"]);
     refused(with(|p| { p.box_prices.insert("ghost".into(), 1.0); }), &["packing", "ghost"]);
 }
+
+#[test]
+fn packing_refunds_are_checked() {
+    // Absent is none; the whole price is the most.
+    assert!(packing().refunds.is_empty());
+    let mut ok = card();
+    let mut p = packing();
+    p.refunds = [("xl".to_string(), 20.0), ("jumbo".to_string(), 0.0)].into();
+    ok.packing = Some(p);
+    assert_eq!(ok.validate(), Ok(()));
+
+    let with = |change: fn(&mut Packing)| {
+        move |r: &mut BoxRates| {
+            let mut p = packing();
+            change(&mut p);
+            r.packing = Some(p);
+        }
+    };
+    refused(with(|p| { p.refunds.insert("ghost".into(), 1.0); }), &["packing", "ghost"]);
+    refused(with(|p| { p.refunds.insert("xl".into(), -1.0); }), &["packing", "refund", "xl"]);
+    refused(with(|p| { p.refunds.insert("xl".into(), f64::NAN); }), &["packing", "refund", "xl"]);
+    refused(with(|p| { p.refunds.insert("xl".into(), 20.5); }), &["refund", "xl", "more than the box price"]);
+    // A size that is not sold has no price to give back from.
+    refused(with(|p| { p.refunds.insert("jumbo".into(), 1.0); }), &["refund", "jumbo"]);
+    refused(with(|p| {
+        p.taken_off_shipping = true;
+        p.refunds.insert("xl".into(), 5.0);
+    }), &["refund", "xl", "shipping"]);
+}

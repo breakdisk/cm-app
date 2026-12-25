@@ -128,6 +128,10 @@ pub struct Packing {
     pub box_prices:         HashMap<String, f64>,
     pub delivery_fee:       f64,
     pub taken_off_shipping: bool,
+    /// Part of a box's price given back at pickup, by size. Not with
+    /// `taken_off_shipping`.
+    #[serde(default)]
+    pub refunds:            HashMap<String, f64>,
 }
 
 /// The whole card. Every section is required, so a partial body cannot erase one.
@@ -283,6 +287,16 @@ impl BoxRates {
             number("packing", "delivery_fee", p.delivery_fee)?;
             for (size, price) in prices("packing", &p.box_prices, &sizes)? {
                 number("packing", &format!("price for `{size}`"), price)?;
+            }
+            for (size, refund) in prices("packing refunds", &p.refunds, &sizes)? {
+                let field = format!("refund for `{}`", shown(size));
+                number("packing", &field, refund)?;
+                if refund > p.box_prices.get(size).copied().unwrap_or(0.0) {
+                    return Err(format!("packing: {field} is more than the box price"));
+                }
+                if refund > 0.0 && p.taken_off_shipping {
+                    return Err(format!("packing: {field} cannot be given when packing is taken off the shipping price"));
+                }
             }
         }
         Ok(())

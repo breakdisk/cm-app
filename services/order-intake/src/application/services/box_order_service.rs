@@ -168,6 +168,8 @@ pub struct RepriceFacts {
     pub to: OfferTo,
     /// Packing already paid for the boxes in this shipment.
     pub credit_cents: i64,
+    /// Their order takes it off the shipping price; else it is a refund.
+    pub taken_off_shipping: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -496,17 +498,22 @@ fn bring_list(order: &BoxOrderRecord) -> String {
     format!("Bring: {}", lines.join(", "))
 }
 
-/// The packing of a partner as asked for: rows, total and size names.
+/// One box's size name and refund.
+type SizedBox<'a> = (&'a str, i64);
+
+/// The packing of a partner as asked for: rows, total, and each box's size name
+/// and refund.
 fn price_packing<'a>(
     partner: &'a PackingPartner,
     body: &CreateBoxOrder,
-) -> Option<(Vec<PriceRow>, i64, Vec<&'a str>)> {
+) -> Option<(Vec<PriceRow>, i64, Vec<SizedBox<'a>>)> {
     let mut names = Vec::new();
     let mut lines = Vec::new();
     let mut notes = Vec::new();
     for b in &body.boxes {
         let size = partner.sizes.iter().find(|s| s.id == b.size_id)?;
-        names.extend((0..b.count).map(|_| size.name.as_str()));
+        let refund = size.refund_cents.clamp(0, size.box_cents.max(0));
+        names.extend((0..b.count).map(|_| (size.name.as_str(), refund)));
         notes.push(format!("x {}", b.count));
         lines.push((format!("{} box", size.name), b.count, size.box_cents));
     }
@@ -609,7 +616,7 @@ impl BoxOrderService {
             city: Some(body.address.city.clone()),
         };
 
-        let (carrier_name, taken_off_shipping, rows, total, size_names, paid_for_goods) = if body.has_packing {
+        let (carrier_name, taken_off_shipping, rows, total, sizes, paid_for_goods) = if body.has_packing {
             let query = PackingQuery {
                 tenant_id: asker.tenant_id,
                 currency: body.currency.clone(),
@@ -638,7 +645,7 @@ impl BoxOrderService {
             if !current || total > body.expected_total_cents {
                 return Err(price_changed(&Price::new(&body.currency, rows, Discounts::default())));
             }
-            let names: Vec<String> = names.into_iter().map(str::to_owned).collect();
+            let names: Vec<(String, i64)> = names.into_iter().map(|(n, refund)| (n.to_owned(), refund)).collect();
             let goods = total - partner.delivery_fee_cents;
             (partner.carrier_name.clone(), partner.taken_off_shipping, rows, total, names, goods)
         } else {
@@ -655,7 +662,7 @@ impl BoxOrderService {
                     .iter()
                     .find(|s| s.id == b.size_id)
                     .ok_or_else(|| invalid("This partner does not have one of those box sizes"))?;
-                names.extend((0..b.count).map(|_| size.name.clone()));
+                names.extend((0..b.count).map(|_| (size.name.clone(), 0)));
             }
             // Only a label; a carrier that gives none leaves it to the packing list.
             let carrier_name = match answer.carrier_name {
@@ -675,11 +682,16 @@ impl BoxOrderService {
         };
 
         let size_ids = body.boxes.iter().flat_map(|b| (0..b.count).map(|_| b.size_id.clone()));
-        let credits = split_credit(if taken_off_shipping { paid_for_goods } else { 0 }, box_count as usize);
+        // Everything paid for the goods, shared out; else each size's refund.
+        let credits = if taken_off_shipping {
+            split_credit(paid_for_goods, box_count as usize)
+        } else {
+            sizes.iter().map(|(_, refund)| *refund).collect()
+        };
         let boxes = size_ids
-            .zip(size_names)
+            .zip(sizes)
             .zip(credits)
-            .map(|((size_id, size_name), credit_cents)| BoxRow {
+            .map(|((size_id, (size_name, _)), credit_cents)| BoxRow {
                 id: Uuid::new_v4(),
                 size_id,
                 size_name,
@@ -778,27 +790,22 @@ impl BoxOrderService {
             });
             cmd.piece_count = Some(count as u16);
             cmd.special_instructions = Some(bring_list(&order));
-            let found = match self.shipments.create(cmd).await {
-                Ok(done) => Ok(done.shipment),
+            let visit = match self.shipments.create(cmd).await {
+                Ok(done) => done.shipment,
                 Err(e) => match self.shipment_of(order.tenant_id, &key).await? {
-                    Some(s) => Ok(s),
-                    None => Err(e),
+                    Some(s) => s,
+                    None => {
+                        // No visit, no order.
+                        if fresh {
+                            self.repo.delete(order.tenant_id, order.id).await.map_err(AppError::Internal)?;
+                        }
+                        return Err(e);
+                    }
                 },
             };
-            let visit = match found {
-                Ok(s) => self.check_own_packing(&order, &s).await.map(|()| s),
-                Err(e) => Err(e),
-            };
-            let shipment_id = match visit {
-                Ok(s) => s.id.inner(),
-                Err(e) => {
-                    // No visit, no order.
-                    if fresh {
-                        self.repo.delete(order.tenant_id, order.id).await.map_err(AppError::Internal)?;
-                    }
-                    return Err(e);
-                }
-            };
+            // The visit exists: the order stays, so a retry can finish it.
+            self.check_own_packing(&order, &visit).await?;
+            let shipment_id = visit.id.inner();
             self.repo
                 .set_packing_shipment(order.tenant_id, order.id, shipment_id)
                 .await
@@ -901,6 +908,7 @@ impl BoxOrderService {
             size_ids: boxes.iter().map(|b| b.size_id.clone()).collect(),
             rate_version: held.then_some(order.rate_version),
             credit_cents: boxes.iter().map(|b| b.credit_cents).sum(),
+            taken_off_shipping: order.taken_off_shipping,
         };
         (booking, held)
     }
@@ -942,7 +950,7 @@ impl BoxOrderService {
             rate_version: booking.rate_version,
         };
         let offer = chosen_offer(self.shipments.box_pricer.as_ref(), &query).await?;
-        let rows = with_credit(offer.rows, booking.credit_cents);
+        let rows = with_credit(offer.rows, booking.credit_cents, booking.taken_off_shipping);
         let off = self
             .shipments
             .discounter
@@ -1224,7 +1232,7 @@ impl BoxOrderService {
             rate_version: Some(partner.rate_version),
         };
         let offer = chosen_offer(self.shipments.box_pricer.as_ref(), &query).await?;
-        let rows = with_credit(offer.rows, facts.credit_cents);
+        let rows = with_credit(offer.rows, facts.credit_cents, facts.taken_off_shipping);
         // What was given at booking stays given.
         let stored = |name: &str| facts.breakdown[name].as_i64().unwrap_or(0);
         let off = Discounts {

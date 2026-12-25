@@ -262,6 +262,8 @@ pub struct PackingSize {
     #[serde(flatten)]
     pub size:                SizeInfo,
     pub box_cents:           i64,
+    /// Given back at pickup; 0 = none, always 0 when `taken_off_shipping`.
+    pub refund_cents:        i64,
     /// Sea freight plus the cheapest Philippine delivery for this size.
     pub shipping_from_cents: i64,
 }
@@ -335,7 +337,12 @@ pub fn packing_offers(
                     } else {
                         rates.ph_delivery_zones.iter().filter_map(|z| z.prices.get(&b.id).copied().and_then(cents)).min()?
                     };
-                    Some(PackingSize { size: b.into(), box_cents, shipping_from_cents: sea.checked_add(delivery)? })
+                    let refund_cents = match packing.refunds.get(&b.id).filter(|_| !packing.taken_off_shipping) {
+                        Some(refund) => cents(*refund)?,
+                        None => 0,
+                    };
+                    let shipping_from_cents = sea.checked_add(delivery)?;
+                    Some(PackingSize { size: b.into(), box_cents, refund_cents, shipping_from_cents })
                 })
                 .collect();
             if sizes.is_empty() {
