@@ -451,6 +451,77 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "403":
           $ref: "#/components/responses/Forbidden"
+  /internal/box-offers:
+    post:
+      operationId: internalBoxOffers
+      tags: [Carriers]
+      summary: What each partner charges for a customer's boxes
+      description: Service to service, with the shared internal secret. Not reachable through the gateway.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/BoxOfferRequest" }
+      responses:
+        "200":
+          description: Offers, cheapest first, or why there are none
+        "422":
+          description: The request breaks a rule, such as rate_version without carrier_id
+  /internal/packing-offers:
+    post:
+      operationId: internalPackingOffers
+      tags: [Carriers]
+      summary: Partners that sell boxes to this sender and can ship them by sea
+      description: Service to service, with the shared internal secret. One entry per matching origin.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [tenant_id, currency, from]
+              properties:
+                tenant_id: { type: string, format: uuid }
+                currency: { type: string }
+                carrier_id: { type: string, format: uuid }
+                from: { $ref: "#/components/schemas/Place" }
+      responses:
+        "200":
+          description: Possibly empty
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  partners:
+                    type: array
+                    items: { $ref: "#/components/schemas/PackingOffer" }
+  /internal/carriers/{carrier_id}/box-sizes:
+    get:
+      operationId: internalBoxSizes
+      tags: [Carriers]
+      summary: The box sizes of one saved rate card version
+      description: Service to service, with the shared internal secret.
+      security: []
+      parameters:
+        - { name: carrier_id, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: tenant_id, in: query, required: true, schema: { type: string, format: uuid } }
+        - { name: rate_version, in: query, required: true, schema: { type: integer } }
+      responses:
+        "200":
+          description: The sizes in the partner's order
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  sizes:
+                    type: array
+                    items: { $ref: "#/components/schemas/BoxSizeInfo" }
+        "404":
+          description: No such version, or the partner is not active
   /store-partners:
     get:
       operationId: listStores
@@ -1127,6 +1198,108 @@ components:
         volumetric_groups: { type: array, items: { type: object } }
         bundles: { type: array, items: { type: object } }
         addons: { type: array, items: { type: object } }
+        packing:
+          nullable: true
+          allOf:
+            - $ref: "#/components/schemas/Packing"
+          description: |
+            Absent or null means no packing is sold. On save, a body without the
+            key is refused when the current version has packing; `null` removes
+            it. Extras are the add-ons of category `packing`, rate type `fixed`,
+            rate above 0, in the packing currency.
+
+    Packing:
+      type: object
+      required: [currency, box_prices, delivery_fee, taken_off_shipping]
+      properties:
+        currency: { type: string, example: AED }
+        box_prices: { type: object, additionalProperties: { type: number }, example: { jumbo: 25 } }
+        delivery_fee: { type: number, minimum: 0 }
+        taken_off_shipping: { type: boolean }
+
+    BoxSizeInfo:
+      type: object
+      required: [id, name, dimensions, max_weight_kg]
+      properties:
+        id: { type: string }
+        name: { type: string }
+        dimensions: { type: string }
+        max_weight_kg: { type: number }
+
+    BoxOfferRequest:
+      type: object
+      required: [tenant_id, currency, mode, from, to, boxes]
+      properties:
+        tenant_id: { type: string, format: uuid }
+        currency: { type: string }
+        mode: { type: string, enum: [sea, air] }
+        carrier_id: { type: string, format: uuid }
+        rate_version:
+          type: integer
+          description: Price with this saved version; needs carrier_id. The partner must still be active.
+        origin_name: { type: string }
+        from: { $ref: "#/components/schemas/Place" }
+        to:
+          type: object
+          required: [country_code]
+          properties:
+            country_code: { type: string }
+            city: { type: string }
+            province: { type: string }
+        boxes:
+          type: array
+          minItems: 1
+          maxItems: 999
+          items:
+            type: object
+            required: [weight_grams]
+            properties:
+              weight_grams: { type: integer, minimum: 1 }
+              size_id:
+                type: string
+                description: Price this size without fitting; an unknown id gives reason `size`.
+              length_cm: { type: number, description: Needed when size_id is absent }
+              width_cm: { type: number }
+              height_cm: { type: number }
+
+    Place:
+      type: object
+      required: [country_code]
+      properties:
+        country_code: { type: string }
+        city: { type: string }
+
+    PackingOffer:
+      type: object
+      properties:
+        carrier_id: { type: string, format: uuid }
+        carrier_name: { type: string }
+        rate_version: { type: integer }
+        currency: { type: string }
+        origin_name: { type: string }
+        transit_days: { type: string }
+        taken_off_shipping: { type: boolean }
+        delivery_fee_cents: { type: integer }
+        sizes:
+          type: array
+          items:
+            allOf:
+              - $ref: "#/components/schemas/BoxSizeInfo"
+              - type: object
+                properties:
+                  box_cents: { type: integer }
+                  shipping_from_cents:
+                    type: integer
+                    description: Sea price plus the cheapest delivery zone fee for the size
+        extras:
+          type: array
+          items:
+            type: object
+            properties:
+              id: { type: string }
+              name: { type: string }
+              description: { type: string }
+              unit_cents: { type: integer }
 
     SavedBoxRates:
       allOf:

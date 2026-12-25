@@ -182,7 +182,10 @@ pub fn internal_router() -> Router<AppState> {
         // card, so the consumer never needs marketplace:book.
         .route("/v1/internal/quote-breakdown", post(internal_quote::internal_quote_breakdown))
         // Called by order-intake: what each partner charges for a customer's boxes.
-        .route("/v1/internal/box-offers", post(box_offers::internal_box_offers)))
+        .route("/v1/internal/box-offers", post(box_offers::internal_box_offers))
+        // The boxes a partner sells before shipping, and one card version's sizes.
+        .route("/v1/internal/packing-offers", post(box_offers::internal_packing_offers))
+        .route("/v1/internal/carriers/:carrier_id/box-sizes", get(box_offers::internal_box_sizes)))
 }
 
 /// Unauthenticated webhook routes — 3PL systems authenticate with a per-carrier

@@ -24,6 +24,15 @@ pub trait BoxRateRepository: Send + Sync {
     /// an error when none can, so that it does not look like no rates at all.
     async fn latest_for_tenant(&self, tenant_id: Uuid) -> anyhow::Result<Vec<(Uuid, String, StoredBoxRates)>>;
 
+    /// `(carrier name, card)` of one saved version, for an active partner of
+    /// the tenant only.
+    async fn active_version(
+        &self,
+        tenant_id: Uuid,
+        carrier_id: Uuid,
+        version: i32,
+    ) -> anyhow::Result<Option<(String, StoredBoxRates)>>;
+
     /// Stores version `expected + 1` (`expected` is 0 for a first save).
     /// `None` when `expected` is not the current version; nothing is written.
     async fn append(
@@ -87,6 +96,28 @@ impl BoxRateRepository for PgBoxRateRepository {
             .collect();
         anyhow::ensure!(saved == 0 || !cards.is_empty(), "no saved box rate card can be read");
         Ok(cards)
+    }
+
+    async fn active_version(
+        &self,
+        tenant_id: Uuid,
+        carrier_id: Uuid,
+        version: i32,
+    ) -> anyhow::Result<Option<(String, StoredBoxRates)>> {
+        let row: Option<(String, Json<BoxRates>, DateTime<Utc>)> = sqlx::query_as(&format!(
+            "SELECT carriers.name, card.rates, card.created_at
+             FROM carrier.carriers
+             JOIN carrier.box_rate_cards card
+               ON card.carrier_id = carriers.id AND card.tenant_id = carriers.tenant_id
+             WHERE carriers.tenant_id = $1 AND carriers.id = $2 AND card.version = $3
+               AND carriers.status = 'active' AND {NOT_A_STORE}"
+        ))
+        .bind(tenant_id)
+        .bind(carrier_id)
+        .bind(version)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|(name, Json(rates), saved_at)| (name, StoredBoxRates { version, rates, saved_at })))
     }
 
     async fn append(

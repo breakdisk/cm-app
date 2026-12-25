@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashMap};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::domain::box_rates::{AirCargoZone, BoxRates, PhDeliveryZone};
+use crate::domain::box_rates::{AddOnCategory, AddOnRateType, AirCargoZone, BoxRates, BoxSize, PhDeliveryZone};
 
 const MAX_BOXES: usize = 999;
 const CM_PER_INCH: f64 = 2.54;
@@ -32,6 +32,8 @@ pub struct Receiver {
 #[derive(Debug, Clone, Deserialize)]
 pub struct BoxSpec {
     pub weight_grams: u32,
+    /// The size seen at the door; the box is then not fitted by its dimensions.
+    pub size_id:      Option<String>,
     pub length_cm:    Option<f64>,
     pub width_cm:     Option<f64>,
     pub height_cm:    Option<f64>,
@@ -42,6 +44,8 @@ pub struct OfferRequest {
     pub currency:    String,
     pub mode:        Mode,
     pub carrier_id:  Option<Uuid>,
+    /// Price with this saved version of `carrier_id`'s card, not the newest.
+    pub rate_version: Option<i32>,
     pub origin_name: Option<String>,
     pub from:        Sender,
     pub to:          Receiver,
@@ -55,6 +59,9 @@ impl OfferRequest {
         }
         if self.boxes.iter().any(|b| b.weight_grams == 0) {
             return Err("boxes: every box needs a weight above 0".into());
+        }
+        if self.rate_version.is_some() && self.carrier_id.is_none() {
+            return Err("rate_version: send carrier_id with it".into());
         }
         Ok(())
     }
@@ -145,12 +152,17 @@ pub fn price_card(
     request: &OfferRequest,
     origin_name: Option<&str>,
 ) -> Result<Vec<Priced>, Reason> {
-    let boxes = request
+    let measured = request
         .boxes
         .iter()
-        .map(|b| Some((b.weight_grams, sorted_sides([b.length_cm?, b.width_cm?, b.height_cm?])?)))
-        .collect::<Option<Vec<_>>>()
-        .ok_or(Reason::NeedsSize)?;
+        .map(|b| {
+            if b.size_id.is_some() {
+                return Ok(None);
+            }
+            let sides = || sorted_sides([b.length_cm?, b.width_cm?, b.height_cm?]);
+            sides().map(Some).ok_or(Reason::NeedsSize)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     if !request.to.country_code.trim().eq_ignore_ascii_case("PH") {
         return Err(Reason::Route);
     }
@@ -184,13 +196,21 @@ pub fn price_card(
     };
 
     let sizes = sizes(rates);
-    let fitting: Vec<Vec<usize>> = boxes
-        .iter()
-        .map(|(grams, sides)| {
-            let kg = f64::from(*grams) / 1000.0;
-            (0..sizes.len()).filter(|&i| sizes[i].holds(sides, kg)).collect()
-        })
-        .collect();
+    let mut boxes = Vec::with_capacity(measured.len());
+    let mut fitting = Vec::with_capacity(measured.len());
+    for (b, own) in request.boxes.iter().zip(measured) {
+        let kg = f64::from(b.weight_grams) / 1000.0;
+        let fits: Vec<usize> = (0..sizes.len())
+            .filter(|&i| match (&b.size_id, &own) {
+                (Some(id), _) => sizes[i].id == id,
+                (None, Some(sides)) => sizes[i].holds(sides, kg),
+                (None, None) => false,
+            })
+            .collect();
+        let sides = own.or_else(|| fits.first().and_then(|&i| sizes[i].sides));
+        boxes.push((b.weight_grams, sides));
+        fitting.push(fits);
+    }
     let job = Job { rates, request, boxes, sizes, fitting, zone: delivery_zone(rates, &request.to) };
 
     let mut priced = Vec::new();
@@ -205,6 +225,140 @@ pub fn price_card(
         return Err(furthest.unwrap_or(Reason::Route));
     }
     Ok(priced)
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct SizeInfo {
+    pub id:            String,
+    pub name:          String,
+    pub dimensions:    String,
+    pub max_weight_kg: f64,
+}
+
+/// A card's sizes in the partner's own order.
+pub fn size_list(rates: &BoxRates) -> Vec<SizeInfo> {
+    ordered(rates).into_iter().map(SizeInfo::from).collect()
+}
+
+fn ordered(rates: &BoxRates) -> Vec<&BoxSize> {
+    let mut all: Vec<&BoxSize> = rates.box_sizes.iter().collect();
+    all.sort_by(|a, b| a.sort_order.total_cmp(&b.sort_order).then(a.id.cmp(&b.id)));
+    all
+}
+
+impl From<&BoxSize> for SizeInfo {
+    fn from(b: &BoxSize) -> Self {
+        Self {
+            id:            b.id.clone(),
+            name:          b.name.clone(),
+            dimensions:    b.dimensions.clone(),
+            max_weight_kg: b.max_weight_kg,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct PackingSize {
+    #[serde(flatten)]
+    pub size:                SizeInfo,
+    pub box_cents:           i64,
+    /// Sea freight plus the cheapest Philippine delivery for this size.
+    pub shipping_from_cents: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Extra {
+    pub id:          String,
+    pub name:        String,
+    pub description: String,
+    pub unit_cents:  i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct PackingOffer {
+    pub carrier_id:         Uuid,
+    pub carrier_name:       String,
+    pub rate_version:       i32,
+    pub currency:           String,
+    pub origin_name:        String,
+    pub transit_days:       String,
+    pub taken_off_shipping: bool,
+    pub delivery_fee_cents: i64,
+    pub sizes:              Vec<PackingSize>,
+    pub extras:             Vec<Extra>,
+}
+
+/// The partners that sell boxes to this sender and can ship them by sea, one
+/// entry per matching origin.
+pub fn packing_offers(
+    cards: &[PartnerCard<'_>],
+    currency: &str,
+    carrier_id: Option<Uuid>,
+    from: &Sender,
+) -> Vec<PackingOffer> {
+    let mut offers = Vec::new();
+    for card in cards.iter().filter(|c| carrier_id.is_none_or(|id| id == c.carrier_id)) {
+        let rates = card.rates;
+        let Some(packing) = rates.packing.as_ref().filter(|p| p.currency == currency) else { continue };
+        if !rates.ph_delivery_zones.is_empty() && rates.ph_delivery_currency != currency {
+            continue;
+        }
+        let Some(delivery_fee_cents) = cents(packing.delivery_fee) else { continue };
+        let extras: Vec<Extra> = rates
+            .addons
+            .iter()
+            .filter(|a| {
+                a.category == AddOnCategory::Packing
+                    && a.rate_type == AddOnRateType::Fixed
+                    && a.currency == currency
+            })
+            .filter_map(|a| {
+                Some(Extra {
+                    id:          a.id.clone(),
+                    name:        a.name.clone(),
+                    description: a.description.clone(),
+                    unit_cents:  cents(a.rate).filter(|c| *c > 0)?,
+                })
+            })
+            .collect();
+        for leg in matching(&rates.sea_cargo, |r| origin_parts(&r.origin), from) {
+            if leg.currency != currency {
+                continue;
+            }
+            let sizes: Vec<PackingSize> = ordered(rates)
+                .into_iter()
+                .filter_map(|b| {
+                    let box_cents = packing.box_prices.get(&b.id).copied().and_then(cents).filter(|c| *c > 0)?;
+                    let sea = sea_price(&leg.prices, &b.id)?;
+                    let delivery = if rates.ph_delivery_zones.is_empty() {
+                        0
+                    } else {
+                        rates.ph_delivery_zones.iter().filter_map(|z| z.prices.get(&b.id).copied().and_then(cents)).min()?
+                    };
+                    Some(PackingSize { size: b.into(), box_cents, shipping_from_cents: sea.checked_add(delivery)? })
+                })
+                .collect();
+            if sizes.is_empty() {
+                continue;
+            }
+            offers.push(PackingOffer {
+                carrier_id:         card.carrier_id,
+                carrier_name:       card.name.to_owned(),
+                rate_version:       card.version,
+                currency:           currency.to_owned(),
+                origin_name:        leg.origin.clone(),
+                transit_days:       leg.transit_days.clone(),
+                taken_off_shipping: packing.taken_off_shipping,
+                delivery_fee_cents,
+                sizes,
+                extras:             extras.clone(),
+            });
+        }
+    }
+    offers.sort_by(|a, b| {
+        (&a.carrier_name, &a.origin_name, a.carrier_id).cmp(&(&b.carrier_name, &b.origin_name, b.carrier_id))
+    });
+    offers
 }
 
 struct Leg<'a> {
@@ -223,10 +377,10 @@ enum Freight<'a> {
 struct Job<'a> {
     rates:   &'a BoxRates,
     request: &'a OfferRequest,
-    /// Weight in grams and sides, smallest first.
-    boxes:   Vec<(u32, [f64; 3])>,
+    /// Weight in grams and sides, smallest first. A named size lends its own.
+    boxes:   Vec<(u32, Option<[f64; 3]>)>,
     sizes:   Vec<Size<'a>>,
-    /// For each box, the sizes it fits, smallest first.
+    /// For each box, the sizes it fits (or the one it names), smallest first.
     fitting: Vec<Vec<usize>>,
     /// `None` when the card includes delivery.
     zone:    Result<Option<&'a PhDeliveryZone>, Reason>,
@@ -245,7 +399,11 @@ impl Job<'_> {
             return Err(Reason::Currency);
         }
         let zone = self.zone?;
-        if self.sizes.is_empty() {
+        let unknown = self.request.boxes.iter().zip(&self.fitting).any(|(b, fits)| match b.size_id {
+            Some(_) => fits.is_empty(),
+            None => self.sizes.iter().all(|s| s.sides.is_none()),
+        });
+        if unknown {
             return Err(Reason::Size);
         }
         if self.fitting.iter().any(Vec::is_empty) {
@@ -310,7 +468,8 @@ impl Job<'_> {
             return Err(Reason::Size);
         }
         let actual: f64 = self.boxes.iter().map(|(grams, _)| f64::from(*grams)).sum();
-        let volume: f64 = self.boxes.iter().map(|(_, s)| s[0] * s[1] * s[2]).sum();
+        let volume = self.boxes.iter().map(|(_, s)| s.map(|s| s[0] * s[1] * s[2]));
+        let volume: f64 = volume.sum::<Option<f64>>().ok_or(Reason::Size)?;
         // The tolerance keeps float noise from adding a gram.
         let volumetric = (volume / fixed.volumetric_divisor * 1000.0 - 1e-6).ceil();
         let grams = actual.max(volumetric).max((fixed.min_weight_kg * 1000.0).round());
@@ -364,18 +523,20 @@ fn sea_price(prices: &HashMap<String, f64>, size_id: &str) -> Option<i64> {
 struct Size<'a> {
     id:         &'a str,
     name:       &'a str,
-    sides:      [f64; 3],
+    /// `None` when the text cannot be read: such a size can only be named.
+    sides:      Option<[f64; 3]>,
     max_kg:     f64,
     sort_order: f64,
 }
 
 impl Size<'_> {
     fn holds(&self, sides: &[f64; 3], kg: f64) -> bool {
-        sides.iter().zip(&self.sides).all(|(b, s)| b <= s) && (self.max_kg <= 0.0 || kg <= self.max_kg)
+        self.sides.is_some_and(|own| sides.iter().zip(&own).all(|(b, s)| b <= s))
+            && (self.max_kg <= 0.0 || kg <= self.max_kg)
     }
 
     fn volume(&self) -> f64 {
-        self.sides.iter().product()
+        self.sides.map_or(f64::INFINITY, |s| s.iter().product())
     }
 }
 
@@ -384,19 +545,17 @@ fn sorted_sides(mut sides: [f64; 3]) -> Option<[f64; 3]> {
     sides.iter().all(|s| s.is_finite() && *s > 0.0).then_some(sides)
 }
 
-/// The sizes whose dimensions can be read, smallest first.
+/// Every size, smallest first.
 fn sizes(rates: &BoxRates) -> Vec<Size<'_>> {
     let mut sizes: Vec<Size<'_>> = rates
         .box_sizes
         .iter()
-        .filter_map(|b| {
-            Some(Size {
-                id:         &b.id,
-                name:       &b.name,
-                sides:      dimensions_cm(&b.dimensions)?,
-                max_kg:     b.max_weight_kg,
-                sort_order: b.sort_order,
-            })
+        .map(|b| Size {
+            id:         &b.id,
+            name:       &b.name,
+            sides:      dimensions_cm(&b.dimensions),
+            max_kg:     b.max_weight_kg,
+            sort_order: b.sort_order,
         })
         .collect();
     sizes.sort_by(|a, b| {

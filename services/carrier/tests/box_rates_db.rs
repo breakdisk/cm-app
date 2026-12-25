@@ -36,7 +36,7 @@ fn card_json(xl: f64) -> Value {
         "air_cargo_fixed": { "currency": "USD", "awb_fee_usd": 25.0, "fuel_surcharge_pct": 0.18, "thc_usd": 1250.5,
             "customs_clearance_usd": 9999999.99, "min_weight_kg": 0.1, "volumetric_divisor": 5000.0 },
         "ph_delivery_zones": [], "ph_delivery_currency": "PHP", "province_zone_map": [],
-        "volumetric_groups": [], "bundles": [], "addons": []
+        "volumetric_groups": [], "bundles": [], "addons": [], "packing": null
     })
 }
 
@@ -203,4 +203,24 @@ async fn an_unreadable_card_does_not_hide_the_others_but_is_not_no_rates() {
     let good = partner(&pool, tenant, "GOOD", CarrierStatus::Active).await;
     repo.append(tenant, good, 0, &card(1.0), Uuid::new_v4()).await.expect("save").expect("first");
     assert_eq!(offering(&repo, tenant).await, [(good, "GOOD".to_owned(), 1)]);
+}
+
+#[tokio::test]
+async fn an_earlier_version_is_read_for_an_active_partner_only() {
+    let Some((pool, tenant, _)) = setup().await else { return };
+    let repo = PgBoxRateRepository::new(pool.clone());
+    let by = Uuid::new_v4();
+    let id = partner(&pool, tenant, "VERSIONS", CarrierStatus::Active).await;
+    repo.append(tenant, id, 0, &card(100.0), by).await.expect("save").expect("first");
+    repo.append(tenant, id, 1, &card(200.0), by).await.expect("save").expect("second");
+
+    let (name, old) = repo.active_version(tenant, id, 1).await.expect("read").expect("version 1");
+    assert_eq!((name.as_str(), old.version), ("VERSIONS", 1));
+    assert_eq!(old.rates, card(100.0));
+    assert!(repo.active_version(tenant, id, 3).await.expect("read").is_none());
+    assert!(repo.active_version(Uuid::new_v4(), id, 1).await.expect("read").is_none());
+
+    sqlx::query("UPDATE carrier.carriers SET status = 'suspended' WHERE id = $1")
+        .bind(id).execute(&pool).await.expect("suspend");
+    assert!(repo.active_version(tenant, id, 1).await.expect("read").is_none());
 }

@@ -5,7 +5,7 @@ use axum::{
     response::Json,
 };
 use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use uuid::Uuid;
 
 use logisticos_auth::middleware::AuthClaims;
@@ -13,7 +13,7 @@ use logisticos_auth::rbac::permissions;
 use logisticos_errors::AppError;
 
 use super::{load_readable_carrier, load_writable_carrier};
-use crate::domain::box_rates::BoxRates;
+use crate::domain::box_rates::{BoxRates, Packing};
 use crate::infrastructure::db::StoredBoxRates;
 use crate::AppState;
 
@@ -36,8 +36,15 @@ impl BoxRatesResponse {
 pub struct SaveBoxRates {
     /// The version the editor loaded; absent or 0 when there was none.
     version: Option<i32>,
+    /// Absent is `None`, an explicit `null` is `Some(None)`.
+    #[serde(default, deserialize_with = "present")]
+    packing: Option<Option<Packing>>,
     #[serde(flatten)]
     rates:   BoxRates,
+}
+
+fn present<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Option<Packing>>, D::Error> {
+    Option::deserialize(d).map(Some)
 }
 
 pub(super) async fn get_box_rates(
@@ -64,7 +71,19 @@ pub(super) async fn put_box_rates(
     ])?;
     load_writable_carrier(&state, &claims, id).await?;
 
-    let Json(save) = body.map_err(|e| AppError::Validation(e.body_text()))?;
+    let Json(mut save) = body.map_err(|e| AppError::Validation(e.body_text()))?;
+    match save.packing {
+        Some(packing) => save.rates.packing = packing,
+        // A page from before packing must not erase it.
+        None => {
+            let saved = state.box_rates.latest(claims.tenant_id, id).await?;
+            if saved.is_some_and(|s| s.rates.packing.is_some()) {
+                return Err(AppError::Validation(
+                    "These rates have packing prices this page does not know. Reload the page and save again.".into(),
+                ));
+            }
+        }
+    }
     save.rates.validate().map_err(AppError::Validation)?;
 
     let stored = state.box_rates

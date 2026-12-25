@@ -121,7 +121,17 @@ pub struct AddOn {
     pub description: String,
 }
 
+/// What the partner sells before the boxes are shipped. Prices are in `currency`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Packing {
+    pub currency:           String,
+    pub box_prices:         HashMap<String, f64>,
+    pub delivery_fee:       f64,
+    pub taken_off_shipping: bool,
+}
+
 /// The whole card. Every section is required, so a partial body cannot erase one.
+/// `packing` came later: `None` means the partner sells none.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BoxRates {
     pub box_sizes:            Vec<BoxSize>,
@@ -134,6 +144,8 @@ pub struct BoxRates {
     pub volumetric_groups:    Vec<VolumetricGroup>,
     pub bundles:              Vec<Bundle>,
     pub addons:               Vec<AddOn>,
+    #[serde(default)]
+    pub packing:              Option<Packing>,
 }
 
 impl BoxRates {
@@ -264,6 +276,14 @@ impl BoxRates {
                 number(&at, "rate", a.rate)?;
             }
             number(&at, "min_charge", a.min_charge)?;
+        }
+
+        if let Some(p) = &self.packing {
+            currency("packing", "currency", &p.currency)?;
+            number("packing", "delivery_fee", p.delivery_fee)?;
+            for (size, price) in prices("packing", &p.box_prices, &sizes)? {
+                number("packing", &format!("price for `{size}`"), price)?;
+            }
         }
         Ok(())
     }

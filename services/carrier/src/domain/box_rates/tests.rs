@@ -176,3 +176,36 @@ fn lists_and_text_have_a_maximum_size() {
     refused(|r| r.province_zone_map[0].province = "a".repeat(501), &["province_zone_map row 1", "province"]);
     refused(|r| r.box_sizes[1].dimensions = "a".repeat(501), &["box_sizes row 2", "dimensions"]);
 }
+
+fn packing() -> Packing {
+    serde_json::from_value(json!({
+        "currency": "AED", "box_prices": { "xl": 20, "jumbo": 0 }, "delivery_fee": 0, "taken_off_shipping": false
+    })).expect("packing")
+}
+
+#[test]
+fn a_card_saved_before_packing_still_loads() {
+    let rates = card();
+    assert_eq!(rates.packing, None);
+    assert!(serde_json::to_value(&rates).expect("json")["packing"].is_null());
+}
+
+#[test]
+fn packing_prices_are_checked() {
+    let mut ok = card();
+    ok.packing = Some(packing());
+    assert_eq!(ok.validate(), Ok(()));
+
+    let with = |change: fn(&mut Packing)| {
+        move |r: &mut BoxRates| {
+            let mut p = packing();
+            change(&mut p);
+            r.packing = Some(p);
+        }
+    };
+    refused(with(|p| p.currency = "aed".into()), &["packing", "currency"]);
+    refused(with(|p| p.delivery_fee = -1.0), &["packing", "delivery_fee"]);
+    refused(with(|p| p.delivery_fee = f64::NAN), &["packing", "delivery_fee"]);
+    refused(with(|p| { p.box_prices.insert("xl".into(), f64::INFINITY); }), &["packing", "xl"]);
+    refused(with(|p| { p.box_prices.insert("ghost".into(), 1.0); }), &["packing", "ghost"]);
+}

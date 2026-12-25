@@ -470,8 +470,18 @@ impl BoxRateRepository for BoxRateCards {
             .max_by_key(|(_, _, s)| s.version)
             .map(|(_, _, s)| s.clone()))
     }
-    async fn latest_for_tenant(&self, _t: Uuid) -> anyhow::Result<Vec<(Uuid, String, StoredBoxRates)>> {
-        anyhow::bail!("needs carrier names and statuses; tested against the database")
+    // Names and statuses are the database's; every carrier here counts as active.
+    async fn latest_for_tenant(&self, t: Uuid) -> anyhow::Result<Vec<(Uuid, String, StoredBoxRates)>> {
+        let mut latest = std::collections::BTreeMap::new();
+        for (_, c, s) in self.0.lock().unwrap().iter().filter(|(rt, _, _)| *rt == t) {
+            latest.insert(*c, s.clone());
+        }
+        Ok(latest.into_iter().map(|(c, s)| (c, "Partner".to_owned(), s)).collect())
+    }
+    async fn active_version(&self, t: Uuid, c: Uuid, version: i32) -> anyhow::Result<Option<(String, StoredBoxRates)>> {
+        Ok(self.0.lock().unwrap().iter()
+            .find(|(rt, rc, s)| *rt == t && *rc == c && s.version == version)
+            .map(|(_, _, s)| ("Partner".to_owned(), s.clone())))
     }
     async fn append(
         &self, t: Uuid, c: Uuid, expected: i32, rates: &BoxRates, _by: Uuid,
