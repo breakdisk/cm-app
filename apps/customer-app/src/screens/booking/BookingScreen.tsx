@@ -1321,7 +1321,7 @@ export function BookingScreen({ route }: { route?: any }) {
             )}
 
             {/* AE-region tenants only — see the tenant-currency effect above. */}
-            {payOnlineAvailable && !partner && (
+            {payOnlineAvailable && !partner && !offers.blocked && (
               <View style={[s.toggleRow, { backgroundColor: B.intlA(0.04), borderColor: B.intlA(0.2) }]}>
                 <View style={{ flex: 1 }}>
                   <Text style={s.toggleLabel}>Pay Online</Text>

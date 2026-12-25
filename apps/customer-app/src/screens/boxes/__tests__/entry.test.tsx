@@ -33,7 +33,6 @@ test('a box is asked about, and each answer goes its own way', async () => {
 test.each([
   ['an older server', () => offers.mockResolvedValue(null)],
   ['no partner with packing', () => offers.mockResolvedValue([])],
-  ['a failure', () => offers.mockRejectedValue(new Error('x'))],
   ['no connection', () => { mockConnected = false; }],
   ['an unknown country', () => (getMyTenant as jest.Mock).mockResolvedValueOnce({ currency: null })],
 ])('%s goes straight to the booking', async (_, arrange) => {
@@ -49,11 +48,26 @@ test('a parcel is not asked about', () => {
   expect(offers).not.toHaveBeenCalled();
 });
 
+test('a failed check says so, and can be tried again or left', async () => {
+  offers.mockRejectedValueOnce(new Error('x')).mockRejectedValueOnce(new Error('x'));
+  const ui = render(<BookingEntry route={BOX} />);
+  expect(ui.queryByText('Do you need a box?')).toBeNull();
+  fireEvent.press(await ui.findByText('Try again'));
+  fireEvent.press(await ui.findByText('Try again'));
+  expect(await ui.findByText('Yes, bring me packing')).toBeTruthy();
+  expect(offers).toHaveBeenCalledTimes(3);
+
+  offers.mockRejectedValue(new Error('x'));
+  const other = render(<BookingEntry route={{ params: { prefill: { kind: 'balikbayan', from_city: 'Ajman' } } }} />);
+  fireEvent.press(await other.findByText('Continue, my box is ready'));
+  expect(other.getByText('the booking')).toBeTruthy();
+});
+
 test('a server that does not answer is not waited for', async () => {
   jest.useFakeTimers();
   offers.mockReturnValue(new Promise(() => {}));
   const ui = render(<BookingEntry route={BOX} />);
   await jest.advanceTimersByTimeAsync(5000);
-  await waitFor(() => expect(ui.getByText('the booking')).toBeTruthy());
+  await waitFor(() => expect(ui.getByText('Try again')).toBeTruthy());
   jest.useRealTimers();
 });

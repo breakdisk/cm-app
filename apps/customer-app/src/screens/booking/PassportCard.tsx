@@ -1,8 +1,8 @@
 /** The sender's passport for the customs papers: photograph it and send it. */
 import React from "react";
-import { ActivityIndicator, Alert, Image, Platform, Pressable, StyleSheet, Text, TextInput, View } from "react-native";
+import { ActivityIndicator, Image, Platform, Pressable, StyleSheet, Text, TextInput, View } from "react-native";
 import { Ionicons } from "@expo/vector-icons";
-import * as ImagePicker from "expo-image-picker";
+import { pickDocument, scanDocument, SAVED_PHOTO_HINT } from "../../lib/documentPhoto";
 import { FadeInView } from "../../components/FadeInView";
 import type { usePassport } from "./usePassport";
 import { B } from "./bookingTheme";
@@ -13,20 +13,11 @@ export function PassportCard({ passport, isConnected, queues = true }: {
   /** False where a booking is not kept to be sent once the phone is online. */
   queues?: boolean;
 }) {
-  async function pickPassport() {
-    const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
-    if (!perm.granted) { Alert.alert("Permission needed", "Allow photo access to upload the passport."); return; }
-    const result = await ImagePicker.launchImageLibraryAsync({ mediaTypes: ['images'] as any, quality: 0.85, allowsEditing: true, aspect: [4, 3] });
-    if (!result.canceled && result.assets.length > 0) passport.pick(result.assets[0].uri);
+  async function add(from: () => Promise<string | null>) {
+    const uri = await from();
+    if (uri) passport.pick(uri);
   }
-
-  async function takePassportPhoto() {
-    if (Platform.OS === "web") { pickPassport(); return; }
-    const perm = await ImagePicker.requestCameraPermissionsAsync();
-    if (!perm.granted) { Alert.alert("Permission needed", "Allow camera access to photograph the passport."); return; }
-    const result = await ImagePicker.launchCameraAsync({ quality: 0.85, allowsEditing: true, aspect: [4, 3] });
-    if (!result.canceled) passport.pick(result.assets[0].uri);
-  }
+  const scan = Platform.OS === "web" ? pickDocument : scanDocument;
 
   return (
     <>
@@ -91,7 +82,7 @@ export function PassportCard({ passport, isConnected, queues = true }: {
 
           {passport.uri ? (
             <FadeInView duration={200}>
-              <Image source={{ uri: passport.uri }} style={s.passportPreview} resizeMode="cover" />
+              <Image source={{ uri: passport.uri }} style={s.passportPreview} resizeMode="contain" />
               {passport.upload === "sending" ? (
                 <View style={s.passportPreviewRow}>
                   <ActivityIndicator size="small" color={B.intl} />
@@ -122,13 +113,13 @@ export function PassportCard({ passport, isConnected, queues = true }: {
         <View style={s.uploadZone}>
           <Ionicons name="document-outline" size={30} color={B.intlA(0.3)} />
           <Text style={s.uploadTitle}>Passport photo</Text>
-          <Text style={s.uploadSub}>One clear photo of the bio-data page</Text>
+          <Text style={s.uploadSub}>One clear photo of the bio-data page. {SAVED_PHOTO_HINT}</Text>
           <View style={s.uploadBtns}>
-            <Pressable onPress={takePassportPhoto} style={[s.uploadBtn, { borderColor: B.intlA(0.3) }]}>
-              <Ionicons name="camera-outline" size={15} color={B.intl} />
-              <Text style={[s.uploadBtnText, { color: B.intl }]}>Camera</Text>
+            <Pressable onPress={() => add(scan)} style={[s.uploadBtn, { borderColor: B.intlA(0.3) }]}>
+              <Ionicons name="scan-outline" size={15} color={B.intl} />
+              <Text style={[s.uploadBtnText, { color: B.intl }]}>Scan</Text>
             </Pressable>
-            <Pressable onPress={pickPassport} style={[s.uploadBtn, { borderColor: B.intlA(0.3) }]}>
+            <Pressable onPress={() => add(pickDocument)} style={[s.uploadBtn, { borderColor: B.intlA(0.3) }]}>
               <Ionicons name="images-outline" size={15} color={B.intl} />
               <Text style={[s.uploadBtnText, { color: B.intl }]}>Gallery</Text>
             </Pressable>
@@ -157,7 +148,7 @@ const s = StyleSheet.create({
   retakeText:        { fontSize: 12, color: B.intl, textDecorationLine: "underline" },
   uploadZone:        { alignItems: "center", gap: 8, backgroundColor: B.intlA(0.04), borderWidth: 1, borderColor: B.intlA(0.15), borderRadius: 14, borderStyle: "dashed", paddingVertical: 28 },
   uploadTitle:       { fontSize: 14, fontWeight: "600", color: "rgba(255,255,255,0.6)" },
-  uploadSub:         { fontSize: 11, color: "rgba(255,255,255,0.25)" },
+  uploadSub:         { fontSize: 12, color: "rgba(255,255,255,0.55)", textAlign: "center", lineHeight: 18, paddingHorizontal: 16 },
   uploadBtns:        { flexDirection: "row", gap: 12, marginTop: 8 },
   uploadBtn:         { flexDirection: "row", alignItems: "center", gap: 6, paddingHorizontal: 16, paddingVertical: 8, borderWidth: 1, borderRadius: 8 },
   uploadBtnText:     { fontSize: 12, fontWeight: "600" },

@@ -24,7 +24,6 @@ import {
 } from "react-native";
 import { LinearGradient } from "expo-linear-gradient";
 import { Ionicons } from "@expo/vector-icons";
-import * as ImagePicker from "expo-image-picker";
 import { File, Paths } from "expo-file-system";
 import { useDispatch, useSelector } from "react-redux";
 import { authActions } from "../../store";
@@ -34,7 +33,7 @@ import { keyboardOpen, useKeyboardHeight } from "../../hooks/useKeyboardHeight";
 import { complianceApi } from "../../services/api/compliance";
 import { getStoredToken } from "../../services/api/auth";
 import { signOut } from "../../services/signOut";
-import DocumentScanner from "react-native-document-scanner-plugin";
+import { pickDocument, scanDocument, SAVED_PHOTO_HINT } from "../../lib/documentPhoto";
 
 const RED    = A.danger;
 const CANVAS = A.canvas;
@@ -151,81 +150,16 @@ export function KYCScreen() {
     }
   }
 
-  /**
-   * "Take Photo" — tries the native document scanner first (edge detection +
-   * perspective correction via VisionKit on iOS / ML Kit on Android).
-   * Falls back to the plain camera picker if the scanner is unavailable or
-   * the user cancels out of it.
-   */
-  async function takePhoto() {
+  /** The scanner (or camera), or a saved photo → same pipeline. */
+  async function addDocument(from: () => Promise<string | null>) {
     if (Platform.OS === "web") {
       // Web: no scanner, just use placeholder for demo
       setImageUri("https://via.placeholder.com/400x240/0A0F1E/00E5FF?text=ID+Document");
       setImageBase64("placeholder");
       return;
     }
-
-    // ── Native document scanner ────────────────────────────────────────────
-    try {
-      const { scannedImages, status } = await DocumentScanner.scanDocument({
-        maxNumDocuments: 1,
-        croppedImageQuality: 90,
-      });
-      if (status === "cancel" || !scannedImages?.length) return;
-      await processCapture(scannedImages[0]!);
-      return;
-    } catch {
-      // Scanner not available (old device, missing Play Services, etc.)
-      // → fall through to camera picker
-    }
-
-    // ── Fallback: camera picker ────────────────────────────────────────────
-    try {
-      const perm = await ImagePicker.requestCameraPermissionsAsync();
-      if (!perm.granted) {
-        Alert.alert("Permission needed", "Go to Settings and allow camera access.");
-        return;
-      }
-      const result = await ImagePicker.launchCameraAsync({
-        quality: 1,
-        allowsEditing: true,
-        aspect: [4, 3],
-        base64: false,
-      });
-      if (!result.canceled && result.assets?.length) {
-        await processCapture(result.assets[0]!.uri);
-      }
-    } catch {
-      Alert.alert("Error", "Could not open camera. Please try again.");
-    }
-  }
-
-  /** "Choose File" — photo library picker → same pipeline. */
-  async function pickImage() {
-    if (Platform.OS === "web") {
-      setImageUri("https://via.placeholder.com/400x240/0A0F1E/00E5FF?text=ID+Document");
-      setImageBase64("placeholder");
-      return;
-    }
-    try {
-      const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
-      if (!perm.granted) {
-        Alert.alert("Permission needed", "Go to Settings and allow photo library access.");
-        return;
-      }
-      const result = await ImagePicker.launchImageLibraryAsync({
-        mediaTypes: ['images'] as any,
-        quality: 1,
-        allowsEditing: true,
-        aspect: [4, 3],
-        base64: false,   // pipeline handles encoding
-      });
-      if (!result.canceled && result.assets?.length) {
-        await processCapture(result.assets[0]!.uri);
-      }
-    } catch {
-      Alert.alert("Error", "Could not open photo library. Please try again.");
-    }
+    const uri = await from();
+    if (uri) await processCapture(uri);
   }
 
   async function handleSubmit() {
@@ -410,7 +344,7 @@ export function KYCScreen() {
 
             {imageUri ? (
               <FadeInView duration={200} style={s.previewWrap}>
-                <Image source={{ uri: imageUri }} style={s.previewImage} resizeMode="cover" />
+                <Image source={{ uri: imageUri }} style={s.previewImage} resizeMode="contain" />
                 {/* Processing overlay */}
                 {isProcessing && (
                   <View style={s.processingOverlay}>
@@ -434,13 +368,13 @@ export function KYCScreen() {
               <View style={s.uploadZone}>
                 <Ionicons name="scan-outline" size={32} color={A.faint} />
                 <Text style={s.uploadTitle}>Scan or Upload ID Document</Text>
-                <Text style={s.uploadSub}>Auto-crop · Grayscale · WebP · Max 10 MB</Text>
+                <Text style={s.uploadSub}>{SAVED_PHOTO_HINT}</Text>
                 <View style={s.uploadBtns}>
-                  <Pressable onPress={takePhoto} style={s.uploadBtn}>
+                  <Pressable onPress={() => addDocument(scanDocument)} style={s.uploadBtn}>
                     <Ionicons name="scan-outline" size={15} color={CYAN} />
                     <Text style={s.uploadBtnText}>Scan Document</Text>
                   </Pressable>
-                  <Pressable onPress={pickImage} style={s.uploadBtn}>
+                  <Pressable onPress={() => addDocument(pickDocument)} style={s.uploadBtn}>
                     <Ionicons name="images-outline" size={15} color={PURPLE} />
                     <Text style={[s.uploadBtnText, { color: PURPLE }]}>Choose File</Text>
                   </Pressable>
@@ -513,7 +447,7 @@ const s = StyleSheet.create({
 
   uploadZone:      { backgroundColor: GLASS, borderWidth: 1, borderColor: BORDER, borderRadius: 16, borderStyle: "dashed", paddingVertical: 32, alignItems: "center", gap: 8 },
   uploadTitle:     { fontSize: 14, ...A.headingSemi, color: "rgba(255,255,255,0.6)" },
-  uploadSub:       { fontSize: 11, ...A.mono, color: "rgba(255,255,255,0.25)" },
+  uploadSub:       { fontSize: 12, color: "rgba(255,255,255,0.55)", textAlign: "center", lineHeight: 18, paddingHorizontal: 16 },
   uploadBtns:      { flexDirection: "row", gap: 12, marginTop: 8 },
   uploadBtn:       { flexDirection: "row", alignItems: "center", gap: 6, backgroundColor: "rgba(255,255,255,0.05)", borderWidth: 1, borderColor: BORDER, borderRadius: 10, paddingHorizontal: 16, paddingVertical: 9 },
   uploadBtnText:   { fontSize: 13, ...A.headingSemi, color: CYAN },
