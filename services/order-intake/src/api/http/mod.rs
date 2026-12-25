@@ -24,6 +24,7 @@ use crate::application::{
 };
 use crate::domain::entities::address_code::AddressCode;
 use crate::domain::entities::shipment::PaymentRequirement;
+use crate::domain::value_objects::box_offer::partner_gone;
 use crate::domain::value_objects::customer_price::changed_price;
 use crate::domain::value_objects::cancel_authority::{is_tenant_wide, ActingAs, Actor};
 use crate::domain::value_objects::cancellation_policy::CancelTier;
@@ -47,6 +48,7 @@ fn acting_as(claims: &AuthClaims) -> ActingAs {
 }
 
 pub mod accessorials;
+pub mod box_offers;
 pub mod home_move;
 pub mod home_waitlist;
 pub mod home_photos;
@@ -169,6 +171,7 @@ async fn create_shipment(
                 "price": changed_price(&e),
             })),
         ).into_response()),
+        Err(e) if partner_gone(&e).is_some() => Ok(price::partner_unavailable(&e)),
         Err(e) => {
             tracing::error!(error = ?e, "create_shipment handler: service returned error");
             Err(e)
@@ -480,6 +483,7 @@ pub fn router(state: AppState) -> Router {
         .route("/shipments/bulk",   post(bulk_create_shipments))
         .route("/shipments/quote",  post(quote::get_quote))
         .route("/shipments/price",  post(price::get_price))
+        .route("/shipments/box-offers", post(box_offers::list_box_offers))
         // Whole-home moving: the catalogue, the calendar, a signed quote.
         .route("/shipments/home/catalogue", get(home_move::catalogue))
         .route("/shipments/home/slots",     get(home_move::slots))
@@ -591,6 +595,7 @@ async fn internal_create_shipment(
         fragile: false,
         redeem_points: false,
         expected_fee_cents: None,
+        partner: None,
         tenant_currency: None,
     };
 

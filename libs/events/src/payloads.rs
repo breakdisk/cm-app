@@ -83,6 +83,9 @@ pub struct ShipmentCreated {
     /// Absent for merchant bookings and on older events.
     #[serde(default)]
     pub booking_kind:         Option<String>,
+    /// The partner whose rate a box was booked at; its drivers get the pickup.
+    #[serde(default)]
+    pub partner_carrier_id:   Option<Uuid>,
     pub shipment_id:          Uuid,
     pub merchant_id:          Uuid,
     pub customer_id:          Uuid,

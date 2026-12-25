@@ -8,6 +8,8 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::domain::value_objects::box_offer::{BoxOfferQuery, BoxOffers, BoxPricer, BoxPricerError};
+
 pub struct CarrierClient {
     base_url: String,
     http: reqwest::Client,
@@ -49,6 +51,33 @@ pub struct CarrierQuoteBreakdown {
     pub breakdown: Breakdown,
     pub per_km_cents: i64,
     pub per_kg_cents: i64,
+}
+
+#[async_trait::async_trait]
+impl BoxPricer for CarrierClient {
+    async fn offers(&self, query: &BoxOfferQuery) -> Result<BoxOffers, BoxPricerError> {
+        let url = format!("{}/v1/internal/box-offers", self.base_url.trim_end_matches('/'));
+        let unavailable = |why: String| BoxPricerError::Unavailable(why);
+        let resp = self
+            .http
+            .post(&url)
+            .header(logisticos_auth::internal::HEADER, logisticos_auth::internal::secret())
+            .json(query)
+            .send()
+            .await
+            .map_err(|e| unavailable(format!("carrier box offers request failed: {e}")))?;
+
+        let status = resp.status();
+        if status == reqwest::StatusCode::UNPROCESSABLE_ENTITY {
+            return Err(BoxPricerError::Invalid(resp.text().await.unwrap_or_default()));
+        }
+        if !status.is_success() {
+            return Err(unavailable(format!("carrier box offers returned {status}")));
+        }
+        resp.json()
+            .await
+            .map_err(|e| unavailable(format!("carrier box offers response did not parse: {e}")))
+    }
 }
 
 impl CarrierClient {

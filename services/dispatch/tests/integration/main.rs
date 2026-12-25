@@ -242,6 +242,10 @@ impl DriverAvailabilityRepository for MockDriverAvailRepo {
         Ok(None)
     }
 
+    async fn carrier_id(&self, driver_id: &DriverId) -> anyhow::Result<Option<Uuid>> {
+        Ok(self.drivers.lock().unwrap().iter().find(|d| &d.driver_id == driver_id).and_then(|d| d.carrier_id))
+    }
+
     async fn marketplace_driver(
         &self,
         driver_id: &DriverId,
@@ -799,6 +803,7 @@ mod auto_assign {
             location: Coordinates { lat: 14.6400, lng: 120.9900 },
             active_stop_count: 0,
             vehicle_type: None,
+            carrier_id:        None,
         }];
 
         let app = build_test_app(
@@ -844,6 +849,7 @@ mod auto_assign {
             location: Coordinates { lat: 15.5000, lng: 120.9842 }, // ~100km north
             active_stop_count: 0,
             vehicle_type: None,
+            carrier_id:        None,
         }];
 
         let app = build_test_app(
@@ -910,6 +916,7 @@ mod auto_assign {
                 location: Coordinates { lat: 14.6700, lng: 120.9842 },
                 active_stop_count: 0,
             vehicle_type: None,
+            carrier_id:        None,
             },
             AvailableDriver {
                 driver_id: DriverId::from_uuid(close_driver_id),
@@ -918,6 +925,7 @@ mod auto_assign {
                 location: Coordinates { lat: 14.6100, lng: 120.9842 },
                 active_stop_count: 0,
             vehicle_type: None,
+            carrier_id:        None,
             },
         ];
 
@@ -963,6 +971,7 @@ mod auto_assign {
             location: Coordinates { lat: 14.6200, lng: 120.9842 },
             active_stop_count: 0,
             vehicle_type: None,
+            carrier_id:        None,
         }];
 
         let app = build_test_app(
@@ -1267,6 +1276,7 @@ mod route_status_transitions {
             location: Coordinates { lat: 14.6200, lng: 120.9842 },
             active_stop_count: 0,
             vehicle_type: None,
+            carrier_id:        None,
         }]);
 
         let app = build_test_app(route_repo.clone(), assignment_repo.clone(), avail_repo);
@@ -1525,6 +1535,7 @@ mod quick_dispatch {
             not_before: None,
             cross_border: false,
             at_hub: false,
+            partner_carrier_id: None,
         }
     }
 
@@ -1549,6 +1560,7 @@ mod quick_dispatch {
             location:          Coordinates { lat: 14.60, lng: 120.98 },
             active_stop_count: 0,
             vehicle_type:      None,
+            carrier_id:        None,
             distance_km:       0.5,
         };
 
@@ -1607,6 +1619,7 @@ mod quick_dispatch {
             location:          Coordinates { lat: 14.60, lng: 120.98 },
             active_stop_count: 0,
             vehicle_type:      None,
+            carrier_id:        None,
             distance_km,
         };
 
@@ -1655,6 +1668,7 @@ mod quick_dispatch {
             location:          Coordinates { lat: 14.60, lng: 120.98 },
             active_stop_count: 0,
             vehicle_type:      None,
+            carrier_id:        None,
             distance_km:       0.5,
         };
 
@@ -1730,6 +1744,7 @@ mod quick_dispatch {
                 location:          Coordinates { lat: 14.60, lng: 120.98 },
                 active_stop_count: 0,
                 vehicle_type:      None,
+                carrier_id:        None,
                 distance_km:       0.5,
             };
             let route_repo = MockRouteRepo::default();
@@ -1994,6 +2009,7 @@ mod marketplace_assign {
             not_before: None,
             cross_border: false,
             at_hub: false,
+            partner_carrier_id: None,
         }
     }
 
@@ -2613,5 +2629,172 @@ mod named_driver {
             assert!(matches!(refusal, Some(AppError::BusinessRule(_))), "{refusal:?}");
         }
         assert_eq!(w.assignment_count(), 0);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// A box booked at a partner's rate: its drivers collect it
+// ---------------------------------------------------------------------------
+
+mod partner_box {
+    use super::quick_dispatch::make_queue_item;
+    use super::*;
+    use logisticos_auth::rbac::permissions;
+
+    const NOBODY: &str = "The chosen partner has no available driver nearby";
+
+    fn driver(id: Uuid, carrier_id: Option<Uuid>, distance_km: f64) -> AvailableDriver {
+        AvailableDriver {
+            driver_id: DriverId::from_uuid(id),
+            name: String::new(),
+            location: Coordinates { lat: 14.676, lng: 121.0437 },
+            active_stop_count: 0,
+            vehicle_type: None,
+            distance_km,
+            carrier_id,
+        }
+    }
+
+    fn queued(partner: Uuid) -> (Uuid, MockDispatchQueueRepo) {
+        let shipment = Uuid::new_v4();
+        let queue = MockDispatchQueueRepo::default();
+        let mut row = make_queue_item(TEST_TENANT_ID, shipment);
+        row.partner_carrier_id = Some(partner);
+        queue.store.lock().unwrap().insert(shipment, row);
+        (shipment, queue)
+    }
+
+    async fn dispatch(
+        queue: &MockDispatchQueueRepo,
+        drivers: Vec<AvailableDriver>,
+        path: String,
+        body: serde_json::Value,
+    ) -> (StatusCode, serde_json::Value) {
+        let app = build_test_app_with_queue(
+            MockRouteRepo::default(),
+            MockAssignmentRepo::default(),
+            MockDriverAvailRepo::with_drivers(drivers),
+            queue.clone(),
+        );
+        let token = mint_jwt_token(Uuid::new_v4(), vec![permissions::DISPATCH_ASSIGN.to_owned()]);
+        let resp = send(app, json_request(Method::POST, &path, body, &token)).await;
+        let status = resp.status();
+        (status, body_json(resp).await)
+    }
+
+    fn quick(shipment: Uuid) -> String {
+        format!("/v1/queue/{shipment}/dispatch")
+    }
+
+    #[tokio::test]
+    async fn the_partners_driver_is_picked_over_nearer_ones() {
+        let (partner, theirs) = (Uuid::new_v4(), Uuid::new_v4());
+        let (shipment, queue) = queued(partner);
+        let drivers = vec![
+            driver(Uuid::new_v4(), None, 0.1),
+            driver(Uuid::new_v4(), Some(Uuid::new_v4()), 0.2),
+            driver(theirs, Some(partner), 9.0),
+        ];
+
+        let (status, json) = dispatch(&queue, drivers, quick(shipment), serde_json::json!({})).await;
+
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(json["data"]["driver_id"].as_str().unwrap(), theirs.to_string());
+    }
+
+    #[tokio::test]
+    async fn with_none_of_the_partners_drivers_the_job_stays_queued() {
+        let (shipment, queue) = queued(Uuid::new_v4());
+        for drivers in [vec![], vec![driver(Uuid::new_v4(), None, 0.1)]] {
+            let (status, json) = dispatch(&queue, drivers, quick(shipment), serde_json::json!({})).await;
+
+            assert_ne!(status, StatusCode::OK);
+            assert!(json.to_string().contains(NOBODY), "{json}");
+        }
+        assert_eq!(queue.store.lock().unwrap()[&shipment].status, "pending");
+    }
+
+    #[tokio::test]
+    async fn the_last_mile_alone_goes_to_anybody() {
+        let (shipment, queue) = queued(Uuid::new_v4());
+        queue.store.lock().unwrap().get_mut(&shipment).unwrap().at_hub = true;
+
+        let (status, json) =
+            dispatch(&queue, vec![driver(Uuid::new_v4(), None, 0.1)], quick(shipment), serde_json::json!({})).await;
+
+        assert_eq!(status, StatusCode::OK, "{json}");
+    }
+
+    #[tokio::test]
+    async fn a_dispatcher_naming_a_driver_is_not_restricted() {
+        let (shipment, queue) = queued(Uuid::new_v4());
+        let body = serde_json::json!({ "preferred_driver_id": Uuid::new_v4() });
+
+        let (status, json) = dispatch(&queue, vec![], quick(shipment), body).await;
+
+        assert_eq!(status, StatusCode::OK, "{json}");
+    }
+
+    #[tokio::test]
+    async fn the_dispatch_agent_may_only_name_the_partners_driver() {
+        let (partner, theirs, other) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let (shipment, queue) = queued(partner);
+        let drivers = vec![driver(theirs, Some(partner), 1.0), driver(other, None, 0.1)];
+        let cluster = rdkafka::mocking::MockCluster::new(1).expect("mock kafka cluster");
+        let kafka = Arc::new(
+            logisticos_events::producer::KafkaProducer::new(&cluster.bootstrap_servers()).expect("producer"),
+        );
+        let service = DriverAssignmentService::new(
+            Arc::new(MockRouteRepo::default()) as _,
+            Arc::new(MockAssignmentRepo::default()) as _,
+            Arc::new(MockDriverAvailRepo::with_drivers(drivers)) as _,
+            kafka,
+            None,
+            Arc::new(queue.clone()) as _,
+        );
+        let named = |id| logisticos_dispatch::application::commands::QuickDispatchCommand { shipment_id: shipment, preferred_driver_id: Some(id) };
+        let tenant = || TenantId::from_uuid(TEST_TENANT_ID);
+
+        let refused = service.assign_for_agent(tenant(), named(other)).await.expect_err("not theirs");
+        assert!(refused.to_string().contains(NOBODY), "{refused}");
+        assert_eq!(queue.store.lock().unwrap()[&shipment].status, "pending");
+
+        let taken = service.assign_for_agent(tenant(), named(theirs)).await.expect("theirs");
+        assert_eq!(taken.driver_id.inner(), theirs);
+    }
+
+    #[tokio::test]
+    async fn route_auto_assignment_keeps_to_the_partners_drivers() {
+        let (partner, theirs) = (Uuid::new_v4(), Uuid::new_v4());
+        let (shipment, queue) = queued(partner);
+        let routes = MockRouteRepo::default();
+        let mut route = planned_route_with_stop(TEST_TENANT_ID, Uuid::new_v4(), Uuid::new_v4());
+        route.stops[0].shipment_id = shipment;
+        let route_id = route.id.inner();
+        let at = route.stops[0].address.coordinates.expect("coords");
+        routes.store.lock().unwrap().insert(route_id, route);
+        let near = |id, carrier| AvailableDriver { location: at, ..driver(id, carrier, 0.1) };
+        let token = mint_jwt_token(Uuid::new_v4(), vec![permissions::DISPATCH_ASSIGN.to_owned()]);
+        let assign = |drivers: Vec<AvailableDriver>| {
+            let app = build_test_app_with_queue(
+                routes.clone(),
+                MockAssignmentRepo::default(),
+                MockDriverAvailRepo::with_drivers(drivers),
+                queue.clone(),
+            );
+            let request = json_request(
+                Method::POST,
+                &format!("/v1/routes/{route_id}/assign"),
+                serde_json::json!({}),
+                &token,
+            );
+            async move { body_json(send(app, request).await).await }
+        };
+
+        let refused = assign(vec![near(Uuid::new_v4(), None)]).await;
+        assert!(refused.to_string().contains(NOBODY), "{refused}");
+
+        let taken = assign(vec![near(Uuid::new_v4(), None), near(theirs, Some(partner))]).await;
+        assert!(taken.to_string().contains(&theirs.to_string()), "{taken}");
     }
 }

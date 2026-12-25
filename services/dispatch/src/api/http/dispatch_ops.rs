@@ -72,7 +72,7 @@ pub async fn internal_assign(
         .and_then(|s| s.parse::<Uuid>().ok());
 
     let cmd = QuickDispatchCommand { shipment_id, preferred_driver_id };
-    let assignment = state.dispatch_service.quick_dispatch(tenant_id, cmd).await?;
+    let assignment = state.dispatch_service.assign_for_agent(tenant_id, cmd).await?;
 
     Ok(Json(serde_json::json!({
         "data": {

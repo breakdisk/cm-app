@@ -37,3 +37,12 @@ export async function pressBook(ui: RenderAPI, label: string) {
   await ui.findByText('Total');
   fireEvent.press(ui.getByText(label));
 }
+
+/** useBoxOffers for suites that are not about partners: nothing asked, nothing held. */
+export const mockNoOffers = () => ({
+  offerKey: () => '',
+  useBoxOffers: () => ({
+    status: 'off', offers: [], reason: null, chosen: null, notice: null, askProvince: false,
+    blocked: false, choose: () => {}, retry: () => {}, reset: () => {},
+  }),
+});

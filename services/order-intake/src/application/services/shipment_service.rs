@@ -49,8 +49,13 @@ use crate::{
             ServiceType, ShipmentWeight, ShipmentDimensions,
             AwbGenerator, generate_child_awbs,
             customer_price::{
-                booking_kind, gross_rows, is_box, price_changed, BookingKind, DiscountRequest, Discounter,
-                KindSigns, NoDiscount, Price, PriceInput, PriceRow, PIECES_NOT_ALLOWED,
+                booking_kind, freight_mode_of, gross_rows, is_box, is_box_to_ph, price_changed, BookingKind,
+                DiscountRequest, Discounter, KindSigns, NoDiscount, Price, PriceInput, PriceRow,
+                PIECES_NOT_ALLOWED,
+            },
+            box_offer::{
+                boxes_of, chosen_offer, BookedPartner, BoxOfferQuery, BoxPricer, BoxSpec, NoBoxPricer, OfferFrom,
+                OfferTo,
             },
         },
     },
@@ -136,6 +141,8 @@ pub struct BookingExtras {
     pub kind: Option<BookingKind>,
     /// A customer's price; `None` for merchant bookings and moves.
     pub price: Option<Price>,
+    /// The partner whose rate the price is.
+    pub partner: Option<BookedPartner>,
 }
 
 pub trait ShipmentRepository: Send + Sync {
@@ -515,6 +522,32 @@ pub struct ShipmentService {
     pub sla_offset: chrono::FixedOffset,
     /// Loyalty discounts on a customer's price; promotions, when configured.
     pub discounter: Arc<dyn Discounter>,
+    /// Partners' box rates; carrier, when configured.
+    pub box_pricer: Arc<dyn BoxPricer>,
+}
+
+/// Only a customer's own box to the Philippines, booked at a price they were
+/// shown, can name a partner. Checked before any work is done.
+fn check_partner_booking(cmd: &CreateShipmentCommand) -> AppResult<()> {
+    if cmd.partner.is_none() {
+        return Ok(());
+    }
+    let service = ServiceType::parse(&cmd.service_type).map_err(AppError::Validation)?;
+    let has_pieces = cmd.pieces.as_ref().is_some_and(|p| !p.is_empty());
+    let refused = if !cmd.booked_by_customer
+        || cmd.home_booking.is_some()
+        || cmd.intake.is_some()
+        || !is_box_to_ph(service, has_pieces, &cmd.origin.country_code, &cmd.destination.country_code)
+    {
+        "A partner can be chosen only for your own box to the Philippines"
+    } else if cmd.quote_token.is_some() {
+        "A partner's box cannot be booked with an online quote"
+    } else if cmd.expected_fee_cents.is_none() {
+        "A partner's box needs the price you were shown"
+    } else {
+        return Ok(());
+    };
+    Err(AppError::Validation(refused.into()))
 }
 
 /// What a verified quote was discounted by, all spent at booking.
@@ -550,7 +583,12 @@ impl ShipmentService {
         accessorials: crate::config::AccessorialsConfig,
         cancellation_policy: CancellationPolicy,
     ) -> Self {
+        let box_pricer: Arc<dyn BoxPricer> = match &carrier {
+            Some(client) => Arc::clone(client) as Arc<dyn BoxPricer>,
+            None => Arc::new(NoBoxPricer),
+        };
         Self {
+            box_pricer,
             repo, publisher, normalizer, awb_generator, payment, carrier, accessorials, cancellation_policy,
             promotions: None,
             home_rates: Default::default(),
@@ -622,6 +660,8 @@ impl ShipmentService {
                 return Ok(CreateShipmentResult { shipment: existing, checkout_url: None, fee, discounts_unavailable: false });
             }
         }
+
+        check_partner_booking(&cmd)?;
 
         // ── Reject a quote_token when online payment isn't configured ────────
         // Checked immediately after the idempotency replay and before any real
@@ -934,6 +974,7 @@ impl ShipmentService {
         // Refused here, nothing is saved, spent or published.
         // Points taken for this shipment: given back if it does not come to be.
         let mut spent_points = false;
+        let mut booked_partner = None;
         let price = if !matches!(kind, Some(BookingKind::Parcel | BookingKind::Box)) {
             None
         } else {
@@ -945,7 +986,7 @@ impl ShipmentService {
                 ),
                 _ => {
                     let weights: Vec<u32> = cmd.pieces.iter().flatten().map(|p| p.weight_grams).collect();
-                    let (rows, currency) = gross_rows(&PriceInput {
+                    let (mut rows, currency) = gross_rows(&PriceInput {
                         service: service_type,
                         pieces: &weights,
                         piece_count: cmd.piece_count,
@@ -957,6 +998,40 @@ impl ShipmentService {
                         aed: cmd.tenant_currency.as_deref() == Some("AED"),
                     })
                     .map_err(AppError::Validation)?;
+                    // Asked again now: the partner's price or standing may have changed.
+                    if let Some(partner) = &cmd.partner {
+                        let declared = cmd.pieces.iter().flatten().map(|p| BoxSpec {
+                            weight_grams: p.weight_grams,
+                            length_cm: p.length_cm,
+                            width_cm: p.width_cm,
+                            height_cm: p.height_cm,
+                        });
+                        let query = BoxOfferQuery {
+                            tenant_id: cmd.tenant_id,
+                            currency: currency.to_owned(),
+                            mode: freight_mode_of(service_type, cmd.freight_mode),
+                            carrier_id: Some(partner.carrier_id),
+                            origin_name: Some(partner.origin_name.clone()),
+                            from: OfferFrom {
+                                country_code: cmd.origin.country_code.clone(),
+                                city: Some(cmd.origin.city.clone()),
+                            },
+                            to: OfferTo {
+                                country_code: cmd.destination.country_code.clone(),
+                                city: Some(cmd.destination.city.clone()),
+                                province: Some(cmd.destination.province.clone()),
+                            },
+                            boxes: boxes_of(declared.collect(), cmd.piece_count, cmd.weight_grams),
+                        };
+                        let offer = chosen_offer(self.box_pricer.as_ref(), &query).await?;
+                        rows = offer.rows;
+                        booked_partner = Some(BookedPartner {
+                            carrier_id: offer.carrier_id,
+                            rate_version: offer.rate_version,
+                            origin_name: offer.origin_name,
+                        });
+                    }
+                    let other_currency = cmd.partner.as_ref().is_some_and(|p| p.currency != currency);
                     let gross = rows.iter().map(|r| r.amount_cents).sum();
                     let ask = DiscountRequest {
                         tenant_id: cmd.tenant_id,
@@ -967,6 +1042,9 @@ impl ShipmentService {
                     };
                     let price = Price::discounted(currency, rows, self.discounter.price(ask).await);
                     let too_dear = |p: &Price| cmd.expected_fee_cents.is_some_and(|shown| p.amount_cents > shown);
+                    if other_currency {
+                        return Err(price_changed(&price));
+                    }
                     if too_dear(&price) || price.points_spent == 0 {
                         price
                     } else {
@@ -990,7 +1068,8 @@ impl ShipmentService {
         };
         let fee = price.as_ref().map(|p| (p.amount_cents, p.currency.clone()));
         let discounts_unavailable = price.as_ref().is_some_and(|p| p.discounts_unavailable);
-        let extras = BookingExtras { fragile: cmd.fragile, kind, price };
+        let partner_carrier_id = booked_partner.as_ref().map(|p| p.carrier_id);
+        let extras = BookingExtras { fragile: cmd.fragile, kind, price, partner: booked_partner };
 
         // ── Build shipment record ─────────────────────────────────────────────
         let mut shipment = Shipment {
@@ -1066,6 +1145,7 @@ impl ShipmentService {
             cmd.tenant_id,
             ShipmentCreated {
                 booking_kind:         kind.map(|k| k.as_str().to_owned()),
+                partner_carrier_id,
                 shipment_id:          shipment.id.inner(),
                 merchant_id:          cmd.merchant_id,
                 customer_id:          shipment.customer_id.inner(),

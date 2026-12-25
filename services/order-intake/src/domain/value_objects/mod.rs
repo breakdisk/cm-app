@@ -11,6 +11,7 @@ pub mod geocoding;
 pub use geocoding::{AddressParts, GeocodedAddress, GeocodingRecord, PROVIDER_CUSTOMER, SOURCE_CUSTOMER_PIN};
 pub mod cancel_authority;
 pub mod cancellation_policy;
+pub mod box_offer;
 pub mod customer_price;
 pub mod home_move;
 pub mod service_promise;

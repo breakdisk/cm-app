@@ -176,7 +176,7 @@ use logisticos_order_intake::{
     },
     domain::{
         entities::{piece::Piece, shipment::{PaymentRequirement, Shipment}},
-        value_objects::{AwbGenerator, AwbGeneratorError, ServiceType, ShipmentWeight},
+        value_objects::{box_offer::BookedPartner, AwbGenerator, AwbGeneratorError, ServiceType, ShipmentWeight},
     },
     infrastructure::{external::PassthroughNormalizer, http::PaymentsClient},
 };
@@ -193,6 +193,7 @@ pub struct InMemoryShipmentRepository {
     /// (tenant, shipment, carrier) partner links, as `shipment_partner_links`.
     links: Mutex<Vec<(uuid::Uuid, uuid::Uuid, uuid::Uuid)>>,
     fees: Mutex<std::collections::HashMap<uuid::Uuid, (i64, String)>>,
+    partners: Mutex<std::collections::HashMap<uuid::Uuid, BookedPartner>>,
 }
 
 impl Default for InMemoryShipmentRepository {
@@ -203,12 +204,12 @@ impl Default for InMemoryShipmentRepository {
 
 impl InMemoryShipmentRepository {
     pub fn new() -> Self {
-        Self { shipments: Mutex::new(Vec::new()), fail_save: false, links: Mutex::new(Vec::new()), fees: Default::default() }
+        Self { shipments: Mutex::new(Vec::new()), fail_save: false, links: Mutex::new(Vec::new()), fees: Default::default(), partners: Default::default() }
     }
 
     /// A repo whose `save` always fails.
     pub fn failing_save() -> Self {
-        Self { shipments: Mutex::new(Vec::new()), fail_save: true, links: Mutex::new(Vec::new()), fees: Default::default() }
+        Self { shipments: Mutex::new(Vec::new()), fail_save: true, links: Mutex::new(Vec::new()), fees: Default::default(), partners: Default::default() }
     }
 
     /// Record that `carrier` handles `shipment`.
@@ -232,6 +233,9 @@ impl ShipmentRepository for InMemoryShipmentRepository {
             self.save(shipment).await?;
             if let Some(p) = &extras.price {
                 self.fees.lock().unwrap().insert(shipment.id.inner(), (p.amount_cents, p.currency.clone()));
+            }
+            if let Some(partner) = &extras.partner {
+                self.partners.lock().unwrap().insert(shipment.id.inner(), partner.clone());
             }
             Ok(())
         })
@@ -4472,6 +4476,7 @@ mod billing_names_the_tenant {
 }
 
 mod points;
+mod partner_box;
 
 // ── One server price for a box ───────────────────────────────────────────────
 mod box_price {
