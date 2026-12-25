@@ -14,7 +14,7 @@ import { motion } from "framer-motion";
 import * as Tabs from "@radix-ui/react-tabs";
 import {
   ArrowLeft, Package, Plane, MapPin, Box, Layers, Gift,
-  Pencil, Save, X, RefreshCw, Download, Upload, Map, Calculator,
+  Pencil, Save, X, RefreshCw, Download, Upload, Map, Calculator, Truck,
 } from "lucide-react";
 import { variants } from "@/lib/design-system/tokens";
 import { GlassCard } from "@/components/ui/glass-card";
@@ -40,6 +40,7 @@ import { PhDeliveryTab }         from "@/components/balikbayan/PhDeliveryTab";
 import { VolumetricTab }         from "@/components/balikbayan/VolumetricTab";
 import { AddOnsTab }             from "@/components/balikbayan/AddOnsTab";
 import { BundlesTab }            from "@/components/balikbayan/BundlesTab";
+import { PackingTab }            from "@/components/balikbayan/PackingTab";
 import { ProvinceZoneMapTab }    from "@/components/balikbayan/ProvinceZoneMapTab";
 import { QuoteCalculatorTab }    from "@/components/balikbayan/QuoteCalculatorTab";
 
@@ -50,6 +51,7 @@ const TABS = [
   { id: "volumetric",   label: "Volumetric",         icon: Box,        editable: true  },
   { id: "addons",       label: "Add-Ons",            icon: Layers,     editable: true  },
   { id: "bundles",      label: "Bundles",            icon: Gift,       editable: true  },
+  { id: "packing",      label: "Packing",            icon: Truck,      editable: true  },
   { id: "province-map", label: "Province Map",       icon: Map,        editable: true  },
   { id: "quote",        label: "Quote Calculator",   icon: Calculator, editable: false },
 ] as const;
@@ -174,7 +176,14 @@ function BoxRatesEditor({ carrierId, carrierName }: { carrierId: string; carrier
       return { ...zone, prices };
     });
     const bundles = editing.bundles.map((b) => ({ ...b, items: b.items.filter((i) => !deletedIds.includes(i.size_id)) }));
-    setEditing({ ...editing, box_sizes: newSizes, sea_cargo: seaCargo, ph_delivery_zones: phZones, bundles });
+    const kept = (amounts: Record<string, number>) =>
+      Object.fromEntries(Object.entries(amounts).filter(([id]) => !deletedIds.includes(id)));
+    const packing = editing.packing && {
+      ...editing.packing,
+      box_prices: kept(editing.packing.box_prices),
+      refunds: kept(editing.packing.refunds ?? {}),
+    };
+    setEditing({ ...editing, box_sizes: newSizes, sea_cargo: seaCargo, ph_delivery_zones: phZones, bundles, packing });
   }
 
   async function handleSave() {
@@ -354,8 +363,9 @@ function BoxRatesEditor({ carrierId, carrierName }: { carrierId: string; carrier
                 <Tabs.Trigger
                   key={id}
                   value={id}
+                  onClick={(e) => e.currentTarget.scrollIntoView({ block: "nearest", inline: "center" })}
                   className={[
-                    "flex items-center gap-1.5 px-4 py-2.5 text-xs font-medium font-mono whitespace-nowrap",
+                    "flex shrink-0 items-center gap-1.5 px-4 py-2.5 text-xs font-medium font-mono whitespace-nowrap",
                     "border-b-2 -mb-px transition-colors outline-none",
                     activeTab === id
                       ? "border-cyan-neon text-cyan-neon"
@@ -423,6 +433,16 @@ function BoxRatesEditor({ carrierId, carrierName }: { carrierId: string; carrier
                 boxSizes={display.box_sizes}
                 editing={isEditing}
                 onChange={(bundles) => editing && setEditing({ ...editing, bundles })}
+              />
+            </Tabs.Content>
+
+            <Tabs.Content value="packing" className="outline-none">
+              <PackingTab
+                packing={display.packing ?? null}
+                boxSizes={display.box_sizes}
+                defaultCurrency={company === "AED" ? "AED" : "PHP"}
+                editing={isEditing}
+                onChange={(packing) => editing && setEditing({ ...editing, packing })}
               />
             </Tabs.Content>
 

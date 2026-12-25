@@ -20,6 +20,7 @@ import {
   X,
   Users,
   PackagePlus,
+  PackageOpen,
   Store,
   Clock,
   ShieldOff,
@@ -46,6 +47,7 @@ interface DashboardLayoutProps {
 const NAV_ITEMS: NavItem[] = [
   { label: "Overview",      href: "/",            icon: LayoutDashboard },
   { label: "New Orders",    href: "/orders",      icon: PackagePlus },
+  { label: "Box Orders",    href: "/box-orders",  icon: PackageOpen },
   { label: "Marketplace",   href: "/marketplace", icon: Store },
   { label: "SLA Dashboard", href: "/sla",         icon: Target },
   { label: "Payouts",       href: "/payouts",     icon: DollarSign },
@@ -60,6 +62,7 @@ const NAV_ITEMS: NavItem[] = [
 const PAGE_TITLE_MAP: Record<string, string> = {
   "/":            "Overview",
   "/orders":      "New Orders",
+  "/box-orders":  "Box Orders",
   "/marketplace": "Marketplace",
   "/sla":         "SLA Dashboard",
   "/payouts":     "Payouts",
