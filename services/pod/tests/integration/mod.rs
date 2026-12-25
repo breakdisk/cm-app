@@ -1190,6 +1190,37 @@ async fn a_new_price_sets_what_is_due_not_the_total() {
     }
 }
 
+/// A bigger box paid by card, priced in order-intake and not stored here.
+#[tokio::test]
+async fn a_price_pod_missed_is_not_waved_through_without_cash() {
+    for (live, down, want) in [
+        (11_500, false, StatusCode::UNPROCESSABLE_ENTITY),
+        // An outage of order-intake does not stop an ordinary pickup.
+        (11_500, true, StatusCode::OK),
+        (0, false, StatusCode::OK),
+    ] {
+        let mut h = TestHarness::new();
+        h.booking.card = true;
+        let pickups = InMemoryPickupRepo::default();
+        *h.booking.box_due.lock().unwrap() = Some(live);
+        *h.booking.down.lock().unwrap() = down;
+        let mut pop = ProofOfPickup::new(
+            h.tenant_id, Uuid::new_v4(), Uuid::new_v4(), h.driver_id,
+            14.5995, 120.9842, true, false, None, "express".into(), None, None,
+        );
+        pop.due_cents = Some(0);
+        pop.due_currency = Some("AED".into());
+        pickups.save(&pop).await.unwrap();
+        let id = pop.id;
+        let body = serde_json::json!({ "pop_id": id, "scanned_barcode": "CM-1" });
+        let (s, b) = on(&h, &pickups, put(&h, format!("/v1/pops/{id}/submit"), body)).await;
+        assert_eq!(s, want, "{live} {down} {b}");
+        if want != StatusCode::OK {
+            assert_eq!(b["error"]["code"], "BOX_NOT_PAID", "{b}");
+        }
+    }
+}
+
 /// order-intake stored the new price and pod did not: the amount is read again.
 #[tokio::test]
 async fn an_agreed_price_pod_missed_is_accepted_at_submit() {

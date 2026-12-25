@@ -836,6 +836,8 @@ impl PodService {
             return Err(AppError::BusinessRule("POP has already been submitted".into()));
         }
         self.check_holder(tenant_id.inner(), pop.shipment_id, driver_id.inner(), JobLeg::Pickup, Some(pop.task_id)).await?;
+        // A stored amount is read again when cash is reported, or payment is required.
+        let read_again = pop.due_cents.is_some() && (cmd.cash_collected_cents.is_some() || self.require_box_payment);
         // Required, and not known when the pickup was opened: ask again, and
         // refuse for now rather than let an unpaid box through.
         if self.require_box_payment && pop.due_cents.is_none() {
@@ -849,9 +851,9 @@ impl PodService {
         }
 
         // A price agreed at the door may be in order-intake and not stored here,
-        // so cash is compared with what the booking says now.
+        // so what was collected is compared with what the booking says now.
         let mut paid_in_full = false;
-        if let (Some(cents), Some(stored)) = (cmd.cash_collected_cents, pop.due_cents) {
+        if let Some(stored) = pop.due_cents.filter(|_| read_again) {
             match self.verified_booking(tenant_id.inner(), pop.shipment_id).await {
                 Ok(ctx) => {
                     if let Some(due) = ctx.due {
@@ -860,10 +862,15 @@ impl PodService {
                         pop.due_currency = Some(due.currency);
                     }
                 }
-                // Another amount and no way to confirm what is owed: retry.
-                Err(e) if cents != stored && stored > 0 => return Err(e),
-                // The stored amount stands while order-intake is away.
-                Err(_) => {}
+                Err(e) => match cmd.cash_collected_cents {
+                    // Another amount and no way to confirm what is owed: retry.
+                    Some(cents) if cents != stored && stored > 0 => return Err(e),
+                    // An outage must not stop every ordinary pickup.
+                    None if stored == 0 => tracing::warn!(pop_id = %pop.id, shipment_id = %pop.shipment_id, error = %e,
+                        "amount due not confirmed with order-intake; nothing was due when stored"),
+                    // The stored amount stands while order-intake is away.
+                    _ => {}
+                },
             }
         }
 
