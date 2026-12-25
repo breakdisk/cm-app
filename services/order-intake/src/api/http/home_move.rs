@@ -523,6 +523,7 @@ pub async fn book(
     let lead_payout = pay.net_cents + surge_added;
 
     let cmd = CreateShipmentCommand {
+        partner: None,
         tenant_id: claims.tenant_id,
         merchant_id: claims.user_id,
         tenant_code: tenant_code(&claims.tenant_slug),

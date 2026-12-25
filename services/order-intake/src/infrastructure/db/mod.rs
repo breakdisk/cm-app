@@ -736,7 +736,8 @@ impl ShipmentRepository for PgShipmentRepository {
             // Written here only: `upsert` never names these columns.
             sqlx::query(
                 "UPDATE order_intake.shipments
-                    SET fragile = $2, fee_cents = $3, fee_currency = $4, fee_breakdown = $5, booking_kind = $6
+                    SET fragile = $2, fee_cents = $3, fee_currency = $4, fee_breakdown = $5, booking_kind = $6,
+                        partner_carrier_id = $7, partner_rate_version = $8, partner_origin = $9
                   WHERE id = $1",
             )
             .bind(s.id.inner())
@@ -745,8 +746,23 @@ impl ShipmentRepository for PgShipmentRepository {
             .bind(extras.price.as_ref().map(|p| p.currency.as_str()))
             .bind(breakdown)
             .bind(extras.kind.map(|k| k.as_str()))
+            .bind(extras.partner.as_ref().map(|p| p.carrier_id))
+            .bind(extras.partner.as_ref().map(|p| p.rate_version))
+            .bind(extras.partner.as_ref().map(|p| p.origin_name.as_str()))
             .execute(&mut *tx)
             .await?;
+            // The order is the partner's from the start.
+            if let Some(partner) = &extras.partner {
+                sqlx::query(
+                    "INSERT INTO order_intake.shipment_partner_links (tenant_id, shipment_id, carrier_id, source)
+                     VALUES ($1, $2, $3, 'booking') ON CONFLICT (shipment_id, carrier_id) DO NOTHING",
+                )
+                .bind(s.tenant_id.inner())
+                .bind(s.id.inner())
+                .bind(partner.carrier_id)
+                .execute(&mut *tx)
+                .await?;
+            }
             insert_pieces(&mut tx, pieces).await?;
             tx.commit().await?;
             Ok(())

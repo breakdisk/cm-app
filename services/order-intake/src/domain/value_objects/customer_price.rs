@@ -83,7 +83,7 @@ pub struct PriceInput<'a> {
     pub aed: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PriceRow {
     pub label: String,
     pub note: String,
@@ -182,6 +182,16 @@ pub fn is_box(service: ServiceType, has_pieces: bool, from_country: &str, to_cou
     }
 }
 
+/// A box with no mode named goes by sea only as a balikbayan box.
+pub fn freight_mode_of(service: ServiceType, named: Option<FreightMode>) -> FreightMode {
+    named.unwrap_or(if service == ServiceType::Balikbayan { FreightMode::Sea } else { FreightMode::Air })
+}
+
+/// The boxes a customer may have priced by a partner.
+pub fn is_box_to_ph(service: ServiceType, has_pieces: bool, from_country: &str, to_country: &str) -> bool {
+    to_country.eq_ignore_ascii_case("PH") && is_box(service, has_pieces, from_country, to_country)
+}
+
 /// Started half kilos over `free_grams`.
 fn half_kilos_over(grams: u64, free_grams: u64) -> i64 {
     grams.saturating_sub(free_grams).div_ceil(500) as i64
@@ -232,10 +242,7 @@ pub fn gross_rows(i: &PriceInput) -> Result<(Vec<PriceRow>, &'static str), Strin
     if i.service == ServiceType::Express && i.freight_mode == Some(FreightMode::Sea) {
         return Err("An express box travels by air; book sea freight as balikbayan".into());
     }
-    let air = match i.freight_mode {
-        Some(mode) => mode == FreightMode::Air,
-        None => i.service != ServiceType::Balikbayan,
-    };
+    let air = freight_mode_of(i.service, i.freight_mode) == FreightMode::Air;
     let weights: Vec<u32> = if i.pieces.is_empty() {
         let count = u32::from(i.piece_count.unwrap_or(1).max(1));
         vec![i.weight_grams / count; count as usize]

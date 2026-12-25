@@ -594,7 +594,8 @@ components:
         The offer the customer picked, on `POST /shipments/price` and
         `POST /shipments`. Boxes only, and not with a quote_token. A booking
         also needs `expected_fee_cents`; a higher price or another currency
-        is refused with 409 PRICE_CHANGED.
+        is refused with 409 PRICE_CHANGED. A partner that no longer takes the
+        box is refused with 409 PARTNER_UNAVAILABLE.
       required: [carrier_id, origin_name, currency]
       properties:
         carrier_id: { type: string, format: uuid }

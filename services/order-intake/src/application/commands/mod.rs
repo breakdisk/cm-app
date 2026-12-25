@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use validator::Validate;
 
+use crate::domain::value_objects::box_offer::ChosenPartner;
 use crate::domain::value_objects::customer_price::{is_box, FreightMode};
 use crate::domain::value_objects::ServiceType;
 
@@ -175,6 +176,9 @@ pub struct CreateShipmentCommand {
     /// The price the customer was shown. A higher server price refuses the booking.
     #[serde(default)]
     pub expected_fee_cents: Option<i64>,
+    /// A box priced and booked at this partner's saved rate.
+    #[serde(default)]
+    pub partner: Option<ChosenPartner>,
     /// The token's billing currency; set by the handler, never by the body.
     #[serde(skip)]
     pub tenant_currency: Option<String>,
