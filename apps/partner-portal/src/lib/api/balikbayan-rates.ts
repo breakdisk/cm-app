@@ -1,6 +1,5 @@
 "use client";
 import { createApiClient } from "./client";
-import { carrierIdOf, type Carrier } from "./carriers";
 
 // ── Box size config ────────────────────────────────────────────────────────────
 
@@ -118,32 +117,35 @@ export interface BalikbayanRates {
   bundles: BoxBundle[];
   addons: AddOnService[];
   updated_at: string;
+  /** Version of the saved card; absent when nothing is saved. Sent back on save. */
+  version?: number;
 }
 
 // ── API ────────────────────────────────────────────────────────────────────────
 
 export const balikbayanRatesApi = {
-  async get(carrier: Carrier): Promise<BalikbayanRates | null> {
+  /** Null means nothing is saved yet (404). Every other failure is thrown. */
+  async get(carrierId: string): Promise<BalikbayanRates | null> {
     try {
       const { data } = await createApiClient().get<BalikbayanRates>(
-        `/v1/carriers/${carrierIdOf(carrier)}/balikbayan-rates`,
+        `/v1/carriers/${carrierId}/balikbayan-rates`,
       );
       return data;
     } catch (e) {
-      const err = e as { status?: number; response?: { status?: number } };
-      const status = err?.response?.status ?? err?.status;
-      if (status === 404 || status === undefined) return null;
+      if ((e as { status?: number }).status === 404) return null;
       throw e;
     }
   },
 
+  /** `version` is the one that was loaded, 0 when none. 409 = saved by someone else since. */
   async save(
-    carrier: Carrier,
-    rates: Omit<BalikbayanRates, "carrier_id" | "updated_at">,
+    carrierId: string,
+    rates: Omit<BalikbayanRates, "carrier_id" | "updated_at" | "version">,
+    version: number,
   ): Promise<BalikbayanRates> {
     const { data } = await createApiClient().put<BalikbayanRates>(
-      `/v1/carriers/${carrierIdOf(carrier)}/balikbayan-rates`,
-      rates,
+      `/v1/carriers/${carrierId}/balikbayan-rates`,
+      { ...rates, version },
     );
     return data;
   },

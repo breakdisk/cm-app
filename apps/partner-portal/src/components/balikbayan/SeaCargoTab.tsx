@@ -2,6 +2,9 @@
 import { useState } from "react";
 import { Plus, Trash2, Download } from "lucide-react";
 import { GlassCard } from "@/components/ui/glass-card";
+import { downloadCsv } from "@/lib/rates/download";
+import { exportBoxRatesCsv } from "@/lib/rates/box-rates-csv";
+import { seaPrice, withPrice } from "@/lib/rates/prices";
 import { CurrencySelect } from "@/components/balikbayan/CurrencySelect";
 import { fmtCurrency } from "@/lib/data/currencies";
 import type { SeaCargoRate, BoxSize } from "@/lib/api/balikbayan-rates";
@@ -13,21 +16,15 @@ interface Props {
   onChange: (rows: SeaCargoRate[]) => void;
 }
 
-function emptyRow(boxSizes: BoxSize[]): SeaCargoRate {
-  const prices: Record<string, number> = {};
-  boxSizes.forEach((s) => { prices[s.id] = 0; });
-  return { origin: "", transit_days: "", currency: "USD", prices };
+// A new row has no prices: every size starts as "not offered".
+function emptyRow(): SeaCargoRate {
+  return { origin: "", transit_days: "", currency: "USD", prices: {} };
 }
 
 function exportCsv(rows: SeaCargoRate[], boxSizes: BoxSize[]) {
-  const header = ["origin", "currency", "transit_days", ...boxSizes.map((s) => s.id)].join(",");
-  const body   = rows.map((r) =>
-    [`"${r.origin}"`, r.currency, r.transit_days, ...boxSizes.map((s) => r.prices[s.id] ?? 0)].join(",")
-  );
-  const blob = new Blob([[header, ...body].join("\n")], { type: "text/csv;charset=utf-8" });
-  const url  = URL.createObjectURL(blob);
-  const a    = Object.assign(document.createElement("a"), { href: url, download: "balikbayan-sea-cargo.csv" });
-  document.body.appendChild(a); a.click(); document.body.removeChild(a); URL.revokeObjectURL(url);
+  downloadCsv("balikbayan-sea-cargo.csv", exportBoxRatesCsv(
+    { box_sizes: boxSizes, sea_cargo: rows }, ["box_sizes", "sea_cargo"],
+  ));
 }
 
 const selectCls = "rounded-md border border-glass-border bg-glass-100 px-2 py-1.5 text-xs text-white outline-none focus:border-cyan-neon/40 w-full";
@@ -36,7 +33,7 @@ export function SeaCargoTab({ rows, boxSizes, editing, onChange }: Props) {
   const [search, setSearch] = useState("");
 
   // grid: Origin | Currency | Transit | [size cols] | Delete
-  const colTemplate = `2fr 70px 100px ${boxSizes.map(() => "80px").join(" ")} 36px`;
+  const colTemplate = `2fr 70px 100px ${boxSizes.map(() => "80px").join(" ")} 44px`;
 
   function patchMeta(idx: number, key: "origin" | "transit_days", value: string) {
     const next = rows.slice();
@@ -48,13 +45,13 @@ export function SeaCargoTab({ rows, boxSizes, editing, onChange }: Props) {
     next[idx] = { ...next[idx], currency: code };
     onChange(next);
   }
-  function patchPrice(idx: number, sizeId: string, value: number) {
+  function patchPrice(idx: number, sizeId: string, raw: string) {
     const next = rows.slice();
-    next[idx] = { ...next[idx], prices: { ...next[idx].prices, [sizeId]: value } };
+    next[idx] = { ...next[idx], prices: withPrice(next[idx].prices, sizeId, raw) };
     onChange(next);
   }
   function remove(idx: number) { onChange(rows.filter((_, i) => i !== idx)); }
-  function add()               { onChange([...rows, emptyRow(boxSizes)]); }
+  function add()               { onChange([...rows, emptyRow()]); }
 
   const visible = search.trim()
     ? rows.filter((r) => r.origin.toLowerCase().includes(search.toLowerCase()))
@@ -162,13 +159,14 @@ export function SeaCargoTab({ rows, boxSizes, editing, onChange }: Props) {
                   type="number"
                   min={0}
                   step={1}
-                  value={r.prices[s.id] ?? 0}
-                  onChange={(e) => patchPrice(idx, s.id, parseFloat(e.target.value || "0"))}
+                  value={r.prices[s.id] ?? ""}
+                  placeholder="—"
+                  onChange={(e) => patchPrice(idx, s.id, e.target.value)}
                   className={cellCls}
                 />
               ) : (
                 <span key={s.id} className="text-xs font-bold font-mono text-cyan-neon text-center">
-                  {fmtCurrency(r.prices[s.id] ?? 0, r.currency ?? "USD")}
+                  {seaPrice(r.prices, s.id) === null ? "—" : fmtCurrency(r.prices[s.id], r.currency ?? "USD")}
                 </span>
               )
             )}
@@ -198,7 +196,7 @@ export function SeaCargoTab({ rows, boxSizes, editing, onChange }: Props) {
       <div className="px-5 py-2 border-t border-glass-border/40">
         <p className="text-2xs font-mono text-white/20">
           ★ Each origin row is priced in its native local currency. Rates are door-to-port.
-          PH local delivery charged separately (PH Delivery Zones tab). Peak season surcharge (Oct–Jan) of 15–20% applies.
+          A blank price means not offered. PH local delivery charged separately (PH Delivery Zones tab). Peak season surcharge (Oct–Jan) of 15–20% applies.
         </p>
       </div>
     </GlassCard>

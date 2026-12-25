@@ -1,6 +1,8 @@
 "use client";
 import { Download } from "lucide-react";
 import { GlassCard } from "@/components/ui/glass-card";
+import { downloadCsv } from "@/lib/rates/download";
+import { exportBoxRatesCsv } from "@/lib/rates/box-rates-csv";
 import { CurrencySelect } from "@/components/balikbayan/CurrencySelect";
 import { fmtCurrency } from "@/lib/data/currencies";
 import type { VolumetricGroup, VolumetricGroupName } from "@/lib/api/balikbayan-rates";
@@ -22,14 +24,7 @@ const GROUP_META: Record<VolumetricGroupName, { color: string; desc: string; cov
 };
 
 function exportCsv(groups: VolumetricGroup[]) {
-  const header = "group,currency,divisor,base_rate,rate_per_cbm,min_charge,surcharge_pct";
-  const rows = groups.map((g) =>
-    [g.group, g.currency ?? "USD", g.divisor, g.base_rate_usd, g.rate_per_cbm_usd, g.min_charge_usd, g.surcharge_pct].join(",")
-  );
-  const blob = new Blob([[header, ...rows].join("\n")], { type: "text/csv;charset=utf-8" });
-  const url  = URL.createObjectURL(blob);
-  const a    = Object.assign(document.createElement("a"), { href: url, download: "balikbayan-volumetric.csv" });
-  document.body.appendChild(a); a.click(); document.body.removeChild(a); URL.revokeObjectURL(url);
+  downloadCsv("balikbayan-volumetric.csv", exportBoxRatesCsv({ volumetric_groups: groups }, ["volumetric_groups"]));
 }
 
 const inputCls = "rounded-md border border-glass-border bg-glass-100 px-2 py-1.5 text-sm text-white font-mono outline-none focus:border-cyan-neon/40 w-full";
@@ -45,8 +40,8 @@ export function VolumetricTab({ groups, editing, onChange }: Props) {
     <div className="flex flex-col gap-4">
       {/* Info banner */}
       <GlassCard glow="cyan" accent>
-        <div className="flex items-start justify-between gap-4">
-          <div>
+        <div className="flex flex-wrap items-start justify-between gap-4">
+          <div className="min-w-0">
             <p className="text-xs font-mono text-cyan-neon font-bold">VOLUMETRIC PRICING — HOW IT WORKS</p>
             <p className="text-2xs font-mono text-white/50 mt-1">
               Volumetric Weight (kg) = L(cm) × W(cm) × H(cm) ÷ Divisor &nbsp;|&nbsp;

@@ -1,6 +1,8 @@
 "use client";
 import { Plus, Trash2, Download, Package } from "lucide-react";
 import { GlassCard } from "@/components/ui/glass-card";
+import { downloadCsv } from "@/lib/rates/download";
+import { exportBoxRatesCsv } from "@/lib/rates/box-rates-csv";
 import { NeonBadge } from "@/components/ui/neon-badge";
 import { CurrencySelect } from "@/components/balikbayan/CurrencySelect";
 import { fmtCurrency } from "@/lib/data/currencies";
@@ -43,18 +45,7 @@ function sizeNameOf(boxSizes: BoxSize[], sizeId: string): string {
 }
 
 function exportCsv(bundles: BoxBundle[]) {
-  const header = "id,name,description,items,currency,price,valid_for,notes";
-  const rows = bundles.map((b) =>
-    [
-      b.id, `"${b.name}"`, `"${b.description}"`,
-      `"${b.items.map((i) => `${i.size_id}×${i.quantity}`).join("; ")}"`,
-      b.currency ?? "USD", b.price_usd, b.valid_for, `"${b.notes}"`,
-    ].join(",")
-  );
-  const blob = new Blob([[header, ...rows].join("\n")], { type: "text/csv;charset=utf-8" });
-  const url  = URL.createObjectURL(blob);
-  const a    = Object.assign(document.createElement("a"), { href: url, download: "balikbayan-bundles.csv" });
-  document.body.appendChild(a); a.click(); document.body.removeChild(a); URL.revokeObjectURL(url);
+  downloadCsv("balikbayan-bundles.csv", exportBoxRatesCsv({ bundles }, ["bundles"]));
 }
 
 const inputCls = "rounded-md border border-glass-border bg-glass-100 px-2 py-1.5 text-xs text-white outline-none focus:border-cyan-neon/40 w-full";
@@ -115,7 +106,7 @@ export function BundlesTab({ bundles, boxSizes, editing, onChange }: Props) {
                 /* ── Edit mode ─────────────────────────────── */
                 <div className="flex flex-col gap-3">
                   {/* Row 1: name / description / currency / price / delete */}
-                  <div className="grid grid-cols-[1fr_1fr_70px_110px_36px] gap-2 items-start">
+                  <div className="grid grid-cols-2 gap-2 items-start sm:grid-cols-[1fr_1fr_70px_110px_44px]">
                     <input value={b.name} onChange={(e) => patchBundle(bIdx, "name", e.target.value)}
                       placeholder="Bundle name" className={inputCls} />
                     <input value={b.description} onChange={(e) => patchBundle(bIdx, "description", e.target.value)}
@@ -131,7 +122,7 @@ export function BundlesTab({ bundles, boxSizes, editing, onChange }: Props) {
                   </div>
 
                   {/* Row 2: scope / notes */}
-                  <div className="grid grid-cols-[120px_1fr] gap-2">
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-[120px_1fr]">
                     <select value={b.valid_for} onChange={(e) => patchBundle(bIdx, "valid_for", e.target.value as BundleScope)}
                       className={inputCls}>
                       {(["sea", "air", "both"] as BundleScope[]).map((v) => (

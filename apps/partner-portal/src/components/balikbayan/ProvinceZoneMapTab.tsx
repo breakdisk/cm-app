@@ -2,6 +2,8 @@
 import { useState } from "react";
 import { Plus, Trash2, Download, Map } from "lucide-react";
 import { GlassCard } from "@/components/ui/glass-card";
+import { downloadCsv } from "@/lib/rates/download";
+import { exportBoxRatesCsv } from "@/lib/rates/box-rates-csv";
 import type { PhProvinceZoneEntry, PhDeliveryZone } from "@/lib/api/balikbayan-rates";
 
 interface Props {
@@ -12,12 +14,7 @@ interface Props {
 }
 
 function exportCsv(entries: PhProvinceZoneEntry[]) {
-  const header = "province,zone_code";
-  const rows = entries.map((e) => [`"${e.province}"`, `"${e.zone_code}"`].join(","));
-  const blob = new Blob([[header, ...rows].join("\n")], { type: "text/csv;charset=utf-8" });
-  const url  = URL.createObjectURL(blob);
-  const a    = Object.assign(document.createElement("a"), { href: url, download: "province-zone-map.csv" });
-  document.body.appendChild(a); a.click(); document.body.removeChild(a); URL.revokeObjectURL(url);
+  downloadCsv("province-zone-map.csv", exportBoxRatesCsv({ province_zone_map: entries }, ["province_zone_map"]));
 }
 
 const inputCls = "rounded-md border border-glass-border bg-glass-100 px-2 py-1.5 text-xs text-white outline-none focus:border-green-signal/40 w-full";
@@ -67,7 +64,7 @@ export function ProvinceZoneMapTab({ entries, zones, editing, onChange }: Props)
             Maps recipient province or city → PH delivery zone · used by Quote Calculator and public API · {entries.length} entries
           </p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <input
             value={search} onChange={(e) => setSearch(e.target.value)}
             placeholder="Search province / zone…"
@@ -90,7 +87,7 @@ export function ProvinceZoneMapTab({ entries, zones, editing, onChange }: Props)
       {editing && (
         <>
           {/* Column headers */}
-          <div className="grid grid-cols-[1fr_200px_36px] gap-2 px-5 py-2.5 border-b border-glass-border">
+          <div className="grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)_44px] gap-2 px-5 py-2.5 border-b border-glass-border">
             {["Province / City", "Delivery Zone", ""].map((h, i) => (
               <span key={i} className="text-2xs font-mono text-white/30 uppercase tracking-wider">{h}</span>
             ))}
@@ -99,7 +96,7 @@ export function ProvinceZoneMapTab({ entries, zones, editing, onChange }: Props)
             {sortedFlat.map((e) => {
               const globalIdx = entries.indexOf(e);
               return (
-                <div key={globalIdx} className="grid grid-cols-[1fr_200px_36px] gap-2 items-center px-5 py-2 hover:bg-glass-100/40 transition-colors">
+                <div key={globalIdx} className="grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)_44px] gap-2 items-center px-5 py-2 hover:bg-glass-100/40 transition-colors">
                   <input
                     value={e.province}
                     onChange={(ev) => patch(globalIdx, "province", ev.target.value)}
