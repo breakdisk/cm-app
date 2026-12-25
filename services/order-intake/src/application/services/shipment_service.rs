@@ -189,6 +189,14 @@ pub trait ShipmentRepository: Send + Sync {
         Box::pin(async { Ok(None) })
     }
 
+    /// The partner whose saved rate the shipment was booked at.
+    fn partner_carrier_id<'a>(
+        &'a self,
+        _shipment_id: uuid::Uuid,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<Option<uuid::Uuid>>> + Send + 'a>> {
+        Box::pin(async { Ok(None) })
+    }
+
     /// `booking_fee` of many shipments; only those with one are in the answer.
     #[allow(clippy::type_complexity)]
     fn booking_fees<'a>(

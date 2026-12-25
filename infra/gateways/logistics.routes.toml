@@ -203,6 +203,9 @@ upstream = "payments"
 [[routes]]
 prefix = "/v1/partner-settlements"
 upstream = "payments"
+[[routes]]
+prefix = "/v1/card-sales"
+upstream = "payments"
 
 # --- Analytics ---
 [[routes]]

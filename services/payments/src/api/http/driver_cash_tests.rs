@@ -60,6 +60,8 @@ impl ShipmentBillingSource for Intake {
             booker_name: None,
             booker_phone: None,
             booker_email: Some("booker@test.invalid".into()),
+            partner_carrier_id: None,
+            paid_online_cents: None,
         })
     }
 }
@@ -145,6 +147,10 @@ fn app_sourced(pool: PgPool, merchant: Uuid, intake: Arc<dyn ShipmentBillingSour
 }
 
 impl App {
+    fn sales(&self) -> Arc<MarketplaceSaleService> {
+        crate::infrastructure::messaging::test_support::no_card_sales(&self.pool, self.invoices.clone())
+    }
+
     fn token(&self, tenant: Uuid, role: &str, partner: Option<Uuid>) -> String {
         let permissions = default_permissions_for_role(role).into_iter().map(str::to_owned).collect();
         let claims = Claims::new(
@@ -201,7 +207,7 @@ impl App {
     }
 
     async fn pod(&self, event: &Value) {
-        handle_pod_captured(self.cod.clone(), self.invoices.clone(), event.clone())
+        handle_pod_captured(self.cod.clone(), self.invoices.clone(), self.sales(), event.clone())
             .await
             .expect("pod.captured");
     }
@@ -401,7 +407,7 @@ async fn a_failed_publish_is_made_once_by_the_next_delivery_of_the_event() {
         Arc::new(Intake(app.merchant, None)),
         Arc::new(KafkaProducer::new("127.0.0.1:1").expect("producer")),
     ));
-    handle_pod_captured(unreachable, app.invoices.clone(), event.clone())
+    handle_pod_captured(unreachable, app.invoices.clone(), app.sales(), event.clone())
         .await
         .expect_err("publish fails");
     assert!(app.published(tenant).is_empty());
@@ -451,7 +457,7 @@ async fn another_tenant_cannot_announce_or_change_a_collection() {
         .execute(&app.pool).await.expect("unmark");
 
     event["tenant_id"] = json!(other);
-    handle_pod_captured(app.cod.clone(), app.invoices.clone(), event)
+    handle_pod_captured(app.cod.clone(), app.invoices.clone(), app.sales(), event)
         .await
         .expect_err("not their shipment");
     assert!(app.published(other).is_empty());
@@ -779,7 +785,7 @@ fn delivery_of(pickup: &Value, customer: Uuid) -> Value {
 impl App {
     async fn pickup_with(&self, invoices: Arc<InvoiceService>, event: &Value) -> anyhow::Result<()> {
         let ledger = Arc::new(PgDriverLedgerRepository::new(self.pool.clone()));
-        handle_pickup_captured(ledger, invoices, event.clone()).await
+        handle_pickup_captured(ledger, invoices, self.sales(), event.clone()).await
     }
 
     async fn pickup(&self, event: &Value) {
@@ -1029,7 +1035,7 @@ async fn the_bookings_own_flag_decides_whether_a_receipt_is_issued() {
         let (tenant, from_phone) = (Uuid::new_v4(), Uuid::new_v4());
         let mut delivery = delivery_of(&pickup_event(tenant, Uuid::new_v4(), None, None), from_phone);
         delivery["data"]["customer_email"] = json!("recipient@test.invalid");
-        handle_pod_captured(app.cod.clone(), invoices.clone(), delivery).await.expect("pod.captured");
+        handle_pod_captured(app.cod.clone(), invoices.clone(), app.sales(), delivery).await.expect("pod.captured");
 
         let sent = app.published_on(topics::INVOICE_GENERATED, tenant);
         let taken = numbers.0.load(std::sync::atomic::Ordering::SeqCst);
@@ -1082,7 +1088,7 @@ async fn packing_cash_is_on_the_driver_once_with_a_receipt_and_nothing_for_a_mer
     let (tenant, driver) = (Uuid::new_v4(), Uuid::new_v4());
     // The phone's booked_by_customer is absent: the booking decides.
     let event = pod_event(tenant, driver, 4_500);
-    let handle = || handle_pod_captured(app.cod.clone(), app.invoices.clone(), event.clone());
+    let handle = || handle_pod_captured(app.cod.clone(), app.invoices.clone(), app.sales(), event.clone());
 
     handle().await.expect("first");
     handle().await.expect("again");

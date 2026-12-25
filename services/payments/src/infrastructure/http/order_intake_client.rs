@@ -50,6 +50,10 @@ struct BillingResponse {
     booker_phone:         Option<String>,
     #[serde(default)]
     booker_email:         Option<String>,
+    #[serde(default)]
+    partner_carrier_id:   Option<Uuid>,
+    #[serde(default)]
+    paid_online_cents:    Option<i64>,
 }
 
 #[async_trait]
@@ -85,6 +89,8 @@ impl ShipmentBillingSource for OrderIntakeClient {
             booker_name:          resp.booker_name,
             booker_phone:         resp.booker_phone,
             booker_email:         resp.booker_email,
+            partner_carrier_id:   resp.partner_carrier_id,
+            paid_online_cents:    resp.paid_online_cents,
         })
     }
 }

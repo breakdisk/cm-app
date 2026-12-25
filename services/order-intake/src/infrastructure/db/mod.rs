@@ -808,6 +808,21 @@ impl ShipmentRepository for PgShipmentRepository {
         })
     }
 
+    fn partner_carrier_id<'a>(
+        &'a self,
+        shipment_id: Uuid,
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<Option<Uuid>>> + Send + 'a>> {
+        Box::pin(async move {
+            let partner: Option<Option<Uuid>> = sqlx::query_scalar(
+                "SELECT partner_carrier_id FROM order_intake.shipments WHERE id = $1",
+            )
+            .bind(shipment_id)
+            .fetch_optional(&self.pool)
+            .await?;
+            Ok(partner.flatten())
+        })
+    }
+
     fn booking_fees<'a>(
         &'a self,
         shipment_ids: &'a [Uuid],

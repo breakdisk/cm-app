@@ -202,6 +202,10 @@ pub struct ShipmentBillingDto {
     pub booker_name:          Option<String>,
     pub booker_phone:         Option<String>,
     pub booker_email:         Option<String>,
+    /// The partner whose rate the order was booked at, if any.
+    pub partner_carrier_id:   Option<Uuid>,
+    /// Taken by card, while the booking counts it as paid.
+    pub paid_online_cents:    Option<i64>,
 }
 
 /// Driven port — fetches per-shipment billing breakdown from order-intake.

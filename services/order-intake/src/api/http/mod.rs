@@ -680,6 +680,9 @@ async fn get_shipment_billing(
     // A customer's booking is billed the price fixed then, nothing on top.
     let stored = s.svc.repo.booking_fee(id).await.map_err(AppError::Internal)?;
     let booking_kind = s.svc.repo.booking_kind(id).await.map_err(AppError::Internal)?;
+    let partner_carrier_id = s.svc.repo.partner_carrier_id(id).await.map_err(AppError::Internal)?;
+    let paid_online = shipment.payment_status == PaymentRequirement::Paid;
+    let paid_online_cents = shipment.booking_amount_cents.filter(|_| paid_online);
     let fee_cents = stored.as_ref().map(|f| f.0);
     let fee_currency = stored.as_ref().map(|f| f.1.clone());
     let (base_freight, fuel_surcharge, insurance, currency) = match stored {
@@ -719,7 +722,10 @@ async fn get_shipment_billing(
         "booking_kind":         booking_kind,
         "fee_cents":            fee_cents,
         "fee_currency":         fee_currency,
-        "paid_online":          shipment.payment_status == PaymentRequirement::Paid,
+        "paid_online":          paid_online,
+        // Payments books the partner's share of a card sale from these two.
+        "paid_online_cents":    paid_online_cents,
+        "partner_carrier_id":   partner_carrier_id,
         "booked_by_customer":   shipment.booked_by_customer,
         // Who booked, and so pays. `customer_name`/`customer_phone` on a
         // shipment are the recipient's; the sender's contact is not stored.
