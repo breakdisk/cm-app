@@ -13,6 +13,29 @@ export type ShipmentStatus =
   | "in_transit" | "out_for_delivery"
   | "delivery_attempted" | "delivered" | "returned" | "cancelled";
 
+/** Every status the screens have words for, plus what the others are shown as. */
+const SHOWN_AS: Record<string, ShipmentStatus> = {
+  pending: "pending",
+  confirmed: "confirmed",
+  picked_up: "picked_up",
+  in_transit: "in_transit",
+  out_for_delivery: "out_for_delivery",
+  delivery_attempted: "delivery_attempted",
+  delivered: "delivered",
+  returned: "returned",
+  cancelled: "cancelled",
+  assigned_to_driver: "confirmed",
+  out_for_pickup: "confirmed",
+  delivery_failed: "delivery_attempted",
+  return_initiated: "in_transit",
+};
+
+function toStatus(raw: unknown): ShipmentStatus {
+  if (raw === null || raw === undefined) return "pending";
+  const key = String(raw);
+  return Object.prototype.hasOwnProperty.call(SHOWN_AS, key) ? SHOWN_AS[key] : "in_transit";
+}
+
 export interface TimelineEvent {
   status:      ShipmentStatus;
   description: string;
@@ -62,7 +85,7 @@ export function mapPublicTracking(body: any, fallbackAwb: string): TrackingResul
 
   return {
     awb:              data.tracking_number ?? fallbackAwb,
-    status:           (data.status ?? "pending") as ShipmentStatus,
+    status:           toStatus(data.status),
     origin_city:      data.origin ?? data.origin_city ?? "",
     destination_city: data.destination ?? data.destination_city ?? "",
     eta:              data.estimated_delivery ?? data.eta,
@@ -70,7 +93,7 @@ export function mapPublicTracking(body: any, fallbackAwb: string): TrackingResul
     driver_phone:     undefined,
     driver_location:  driverLocation,
     timeline: (data.history ?? data.events ?? []).map((e: any) => ({
-      status:      (e.status ?? "pending") as ShipmentStatus,
+      status:      toStatus(e.status),
       description: e.description ?? e.status_label ?? "",
       location:    e.location,
       occurred_at: e.occurred_at ?? e.timestamp ?? "",

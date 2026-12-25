@@ -5,26 +5,13 @@ import { motion, AnimatePresence } from "framer-motion";
 import { Search, Package, Loader2, MapPin, Clock, CheckCircle2, XCircle, Truck, Zap } from "lucide-react";
 
 import { API_BASE } from "@/lib/api-base";
-
-interface TrackingEvent {
-  status:    string;
-  location:  string;
-  timestamp: string;
-  note?:     string;
-}
-
-interface TrackingResult {
-  awb:                string;
-  status:             string;
-  origin:             string;
-  destination:        string;
-  estimated_delivery?: string;
-  events:             TrackingEvent[];
-}
+import { trackResult, type TrackView } from "@/lib/track-result";
 
 const STATUS_ICONS: Record<string, React.ElementType> = {
   delivered:        CheckCircle2,
   failed:           XCircle,
+  delivery_failed:  XCircle,
+  cancelled:        XCircle,
   in_transit:       Truck,
   out_for_delivery: Truck,
   default:          Package,
@@ -33,7 +20,7 @@ const STATUS_ICONS: Record<string, React.ElementType> = {
 export default function TrackPage() {
   const [awb, setAwb]         = useState("");
   const [loading, setLoading] = useState(false);
-  const [result, setResult]   = useState<TrackingResult | null>(null);
+  const [result, setResult]   = useState<TrackView | null>(null);
   const [error, setError]     = useState<string | null>(null);
 
   /**
@@ -62,8 +49,9 @@ export default function TrackPage() {
         return;
       }
       if (!res.ok) throw new Error("Server error");
-      const data = await res.json();
-      setResult(data);
+      const view = trackResult(await res.json(), trimmed);
+      if (!view) throw new Error("Unreadable answer");
+      setResult(view);
     } catch {
       setError("Unable to fetch tracking info. Please try again.");
     } finally {
@@ -123,7 +111,7 @@ export default function TrackPage() {
             value={awb}
             onChange={(e) => setAwb(e.target.value)}
             placeholder="e.g. LS-A1B2C3D4"
-            className="flex-1 rounded-xl border border-white/[0.08] bg-white/[0.04] px-5 py-4 text-base text-white placeholder:text-white/20 outline-none focus:border-cyan-neon/40 focus:bg-white/[0.06] transition-all font-mono"
+            className="flex-1 min-w-0 rounded-xl border border-white/[0.08] bg-white/[0.04] px-5 py-4 text-base text-white placeholder:text-white/20 outline-none focus:border-cyan-neon/40 focus:bg-white/[0.06] transition-all font-mono"
           />
           <button
             type="submit"
@@ -148,24 +136,28 @@ export default function TrackPage() {
               transition={{ duration: 0.4, ease: [0.16, 1, 0.3, 1] }}
             >
               <div className="rounded-2xl border border-white/[0.08] bg-white/[0.03] p-6 mb-4">
-                <div className="flex items-start justify-between mb-4">
-                  <div>
+                <div className="flex flex-wrap items-start justify-between gap-3 mb-4">
+                  <div className="min-w-0">
                     <div className="text-xs text-white/30 mb-1 font-mono">AWB</div>
-                    <div className="text-xl font-bold text-white font-mono">{result.awb}</div>
+                    <div className="text-xl font-bold text-white font-mono break-all">{result.trackingNumber}</div>
                   </div>
-                  <div className="rounded-full border border-cyan-neon/30 bg-cyan-neon/10 px-4 py-1.5 text-sm text-cyan-neon font-semibold capitalize">
-                    {result.status.replace(/_/g, " ")}
+                  <div className="rounded-full border border-cyan-neon/30 bg-cyan-neon/10 px-4 py-1.5 text-sm text-cyan-neon font-semibold">
+                    {result.statusLabel}
                   </div>
                 </div>
-                <div className="flex gap-6 text-sm text-white/50">
-                  <div className="flex items-center gap-1.5">
-                    <MapPin className="h-3.5 w-3.5" />
-                    {result.origin} → {result.destination}
-                  </div>
-                  {result.estimated_delivery && (
+                <div className="flex flex-wrap gap-x-6 gap-y-2 text-sm text-white/50">
+                  {(result.origin || result.destination) && (
+                    <div className="flex items-start gap-1.5 min-w-0">
+                      <MapPin className="h-3.5 w-3.5 flex-shrink-0 mt-1" />
+                      <span className="min-w-0 break-words">
+                        {result.origin ?? "\u2014"} → {result.destination ?? "\u2014"}
+                      </span>
+                    </div>
+                  )}
+                  {result.eta && (
                     <div className="flex items-center gap-1.5">
-                      <Clock className="h-3.5 w-3.5" />
-                      ETA {result.estimated_delivery}
+                      <Clock className="h-3.5 w-3.5 flex-shrink-0" />
+                      ETA {result.eta}
                     </div>
                   )}
                 </div>
@@ -176,17 +168,17 @@ export default function TrackPage() {
                 <div className="relative">
                   <div className="absolute left-[9px] top-2 bottom-2 w-px bg-white/[0.06]" />
                   <div className="flex flex-col gap-5">
-                    {result.events.map((event, i) => {
-                      const Icon = STATUS_ICONS[event.status] ?? STATUS_ICONS.default;
+                    {result.lines.map((line, i) => {
+                      const Icon = STATUS_ICONS[line.status] ?? STATUS_ICONS.default;
+                      const whenAndWhere = [line.time, line.place].filter(Boolean).join(" · ");
                       return (
                         <div key={i} className="flex gap-4 relative">
                           <div className="flex-shrink-0 w-[18px] h-[18px] rounded-full border border-cyan-neon/40 bg-cyan-neon/10 flex items-center justify-center mt-0.5 z-10">
                             <Icon className="h-2.5 w-2.5 text-cyan-neon" />
                           </div>
-                          <div>
-                            <div className="text-sm font-medium text-white capitalize">{event.status.replace(/_/g, " ")}</div>
-                            <div className="text-xs text-white/40 mt-0.5">{event.location} · {event.timestamp}</div>
-                            {event.note && <div className="text-xs text-white/30 mt-0.5">{event.note}</div>}
+                          <div className="min-w-0">
+                            <div className="text-sm font-medium text-white break-words">{line.description}</div>
+                            {whenAndWhere && <div className="text-xs text-white/40 mt-0.5 break-words">{whenAndWhere}</div>}
                           </div>
                         </div>
                       );
