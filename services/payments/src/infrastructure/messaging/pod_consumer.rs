@@ -99,6 +99,7 @@ pub(crate) async fn handle_pod_captured(
                     // "cod_receipt" WhatsApp without a cross-service customer lookup.
                     customer_phone: payload.customer_phone.clone(),
                     customer_name:  payload.customer_name.clone(),
+                    manual:         false,
                 },
             )
             .await

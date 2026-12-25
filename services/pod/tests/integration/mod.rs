@@ -182,6 +182,9 @@ impl ShipmentBillingContextSource for BookingSource {
 #[derive(Default, Clone)]
 struct MockStorage {
     upload_urls: Arc<Mutex<Vec<String>>>,
+    /// Set: nothing was ever uploaded.
+    empty: Arc<Mutex<bool>>,
+    unreachable: Arc<Mutex<bool>>,
 }
 
 #[async_trait]
@@ -194,7 +197,12 @@ impl StorageAdapter for MockStorage {
     async fn presign_download(&self, key: &str, _ttl: u32) -> anyhow::Result<String> {
         Ok(format!("https://s3.test/dl/{}", key))
     }
-    async fn object_exists(&self, _key: &str) -> anyhow::Result<bool> { Ok(true) }
+    async fn object_exists(&self, _key: &str) -> anyhow::Result<bool> {
+        if *self.unreachable.lock().unwrap() {
+            anyhow::bail!("storage unreachable");
+        }
+        Ok(!*self.empty.lock().unwrap())
+    }
     async fn delete(&self, _key: &str) -> anyhow::Result<()> { Ok(()) }
 }
 
@@ -1150,4 +1158,60 @@ async fn an_express_pickup_takes_exactly_what_is_due() {
         let (s, b) = on(&h, &pickups, put(&h, format!("/v1/pops/{id}/submit"), body)).await;
         assert_eq!(s, want, "{b}");
     }
+}
+
+#[tokio::test]
+async fn packing_evidence_is_a_real_signature_or_an_uploaded_photo() {
+    let h = packing(4_500);
+    let pod = open_delivery(&h, false).await;
+    let set = |signature: Option<&str>, key: Option<String>| {
+        let mut store = h.pod_repo.store.lock().unwrap();
+        let p = store.get_mut(&pod).unwrap();
+        p.signature_data = signature.map(str::to_owned);
+        p.photos = key.into_iter().map(|s3_key| PodPhoto {
+            id: Uuid::new_v4(), s3_key, content_type: "image/jpeg".into(), size_bytes: 1,
+            uploaded_at: chrono::Utc::now(),
+        }).collect();
+    };
+    let own = format!("{}a.jpg", h.pod_repo.store.lock().unwrap()[&pod].upload_key_prefix());
+
+    for blank in ["", "   "] {
+        set(Some(blank), None);
+        assert_eq!(deliver(&h, pod, Some(4_500)).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+    set(None, Some("pod/elsewhere.jpg".into()));
+    assert_eq!(deliver(&h, pod, Some(4_500)).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+
+    set(None, Some(own));
+    *h.storage.empty.lock().unwrap() = true;
+    assert_eq!(deliver(&h, pod, Some(4_500)).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    *h.storage.unreachable.lock().unwrap() = true;
+    assert_eq!(deliver(&h, pod, Some(4_500)).await.0, StatusCode::SERVICE_UNAVAILABLE);
+
+    *h.storage.unreachable.lock().unwrap() = false;
+    *h.storage.empty.lock().unwrap() = false;
+    let (s, b) = deliver(&h, pod, Some(4_500)).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+}
+
+/// The door price reached order-intake but was not stored here.
+#[tokio::test]
+async fn the_stored_amount_is_checked_against_the_booking_even_when_the_cash_matches_it() {
+    let h = TestHarness::new();
+    let pickups = InMemoryPickupRepo::default();
+    let pop = open_pickup(&h, &pickups).await;
+    let submit = || {
+        put(&h, format!("/v1/pops/{pop}/submit"),
+            serde_json::json!({ "pop_id": pop, "scanned_barcode": "CM-1", "cash_collected_cents": 9_000 }))
+    };
+
+    *h.booking.box_due.lock().unwrap() = Some(12_000);
+    let (s, b) = on(&h, &pickups, submit()).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{b}");
+    assert!(b["error"]["message"].as_str().unwrap().contains("12000"), "{b}");
+
+    // order-intake away: the stored amount stands.
+    *h.booking.down.lock().unwrap() = true;
+    let (s, b) = on(&h, &pickups, submit()).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
 }

@@ -69,7 +69,7 @@ pub trait CodRepository: Send + Sync {
     /// A new collection and the driver's debit for it, together. `false` when
     /// the shipment already has a collection, and nothing is written.
     async fn record_collected(&self, cod: &CodCollection) -> anyhow::Result<bool>;
-    /// Cash no merchant is owed: the driver's debit alone, once per proof.
+    /// Cash no merchant is owed: the driver's debit alone, once per shipment.
     async fn debit_cash(
         &self,
         tenant_id:    &TenantId,

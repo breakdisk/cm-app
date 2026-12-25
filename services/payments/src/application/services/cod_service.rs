@@ -80,6 +80,17 @@ impl CodService {
         // Resolve merchant owner of the shipment from order-intake.
         let shipment = self.shipment(cmd.shipment_id).await?;
         if shipment.service_code.as_deref() == Some("packing_delivery") {
+            if let Some(fee) = shipment.fee_cents.filter(|fee| *fee != cmd.amount_cents) {
+                if cmd.manual {
+                    return Err(AppError::BusinessRule(format!(
+                        "A packing delivery collects its booked fee, {fee} cents"
+                    )));
+                }
+                // pod refuses this, so the driver's report is what was taken.
+                tracing::error!(shipment_id = %cmd.shipment_id, pod_id = %cmd.pod_id, fee_cents = fee,
+                    collected_cents = cmd.amount_cents,
+                    "packing cash differs from the booked fee — recording what was collected");
+            }
             self.cod_repo
                 .debit_cash(tenant_id, cmd.driver_id, cmd.amount_cents, cmd.shipment_id, cmd.pod_id)
                 .await

@@ -148,6 +148,23 @@ impl CodRepository for PgCodRepository {
         pod_id:       Uuid,
     ) -> anyhow::Result<bool> {
         let mut tx = self.pool.begin().await?;
+        // Once per shipment: a second proof waits here, then finds the first.
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(format!("cash:{}:{shipment_id}", tenant_id.inner()))
+            .execute(&mut *tx)
+            .await?;
+        let debited: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM payments.driver_ledger_entries e
+                              JOIN payments.driver_ledgers l ON l.id = e.ledger_id
+                             WHERE l.tenant_id = $1 AND e.shipment_id = $2 AND e.kind = 'cod_debit')",
+        )
+        .bind(tenant_id.inner())
+        .bind(shipment_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if debited {
+            return Ok(false);
+        }
         let written = crate::infrastructure::db::driver_cash_repo::debit_delivery(
             &mut tx, tenant_id.inner(), driver_id, amount_cents, shipment_id, pod_id,
         )

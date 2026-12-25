@@ -70,6 +70,7 @@ pub async fn reconcile_cod(
     // It debits a driver. The service refuses an amount of zero or less.
     logisticos_auth::partner::require_unscoped(&claims, "COD reconciliation")?;
     let tenant_id = TenantId::from_uuid(claims.tenant_id);
+    let cmd = ReconcileCodCommand { manual: true, ..cmd };
     state.cod_service.reconcile_cod(&tenant_id, cmd).await?;
     Ok(axum::http::StatusCode::NO_CONTENT)
 }

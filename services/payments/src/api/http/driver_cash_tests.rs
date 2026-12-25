@@ -80,11 +80,14 @@ fn app(pool: PgPool) -> App {
 }
 
 fn app_priced(pool: PgPool, fee: Option<i64>) -> App {
+    let merchant = Uuid::new_v4();
+    app_sourced(pool, merchant, Arc::new(Intake(merchant, fee)))
+}
+
+fn app_sourced(pool: PgPool, merchant: Uuid, intake: Arc<dyn ShipmentBillingSource>) -> App {
     let broker = Broker::start(&[topics::COD_COLLECTED, topics::COD_REMITTED, topics::INVOICE_GENERATED]);
     let kafka = Arc::new(KafkaProducer::new(&broker.addr).expect("producer"));
     let jwt = Arc::new(JwtService::new("test-only-signing-key-0123456789abcdef", 3600, 86_400));
-    let merchant = Uuid::new_v4();
-    let intake = Arc::new(Intake(merchant, fee));
     let invoices = Arc::new(PgInvoiceRepository::new(pool.clone()));
     let cod = Arc::new(PgCodRepository::new(pool.clone()));
     let wallets = Arc::new(PgWalletRepository::new(pool.clone()));
@@ -1075,24 +1078,11 @@ impl ShipmentBillingSource for Packing {
 #[tokio::test]
 async fn packing_cash_is_on_the_driver_once_with_a_receipt_and_nothing_for_a_merchant() {
     let Some(db) = pool().await else { return };
-    let app = app_priced(db, Some(4_500));
-    let intake = Arc::new(Packing(Intake(app.merchant, Some(4_500))));
-    let kafka = Arc::new(KafkaProducer::new(&app.broker.addr).expect("producer"));
-    let cod = Arc::new(CodService::new(
-        Arc::new(PgCodRepository::new(app.pool.clone())),
-        intake.clone(),
-        kafka.clone(),
-    ));
-    let invoices = Arc::new(InvoiceService::new(
-        Arc::new(PgInvoiceRepository::new(app.pool.clone())),
-        kafka,
-        Arc::new(Sequence),
-        intake,
-    ));
+    let app = packing_app(db);
     let (tenant, driver) = (Uuid::new_v4(), Uuid::new_v4());
     // The phone's booked_by_customer is absent: the booking decides.
     let event = pod_event(tenant, driver, 4_500);
-    let handle = || handle_pod_captured(cod.clone(), invoices.clone(), event.clone());
+    let handle = || handle_pod_captured(app.cod.clone(), app.invoices.clone(), event.clone());
 
     handle().await.expect("first");
     handle().await.expect("again");
@@ -1122,4 +1112,43 @@ async fn packing_cash_is_on_the_driver_once_with_a_receipt_and_nothing_for_a_mer
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(app.handed_in(shipment).await);
     assert_eq!(app.balance(tenant, driver).await, 0);
+}
+
+fn packing_app(pool: PgPool) -> App {
+    let merchant = Uuid::new_v4();
+    app_sourced(pool, merchant, Arc::new(Packing(Intake(merchant, Some(4_500)))))
+}
+
+/// A second proof, or one typed in by staff, takes nothing more.
+#[tokio::test]
+async fn packing_cash_is_debited_once_per_shipment() {
+    let Some(db) = pool().await else { return };
+    let app = packing_app(db);
+    let (tenant, driver) = (Uuid::new_v4(), Uuid::new_v4());
+    let first = pod_event(tenant, driver, 4_500);
+    let shipment = shipment_of(&first);
+    let again = || {
+        let mut event = pod_event(tenant, driver, 4_500);
+        event["data"]["shipment_id"] = first["data"]["shipment_id"].clone();
+        event
+    };
+    let (a, b, c) = (first.clone(), again(), again());
+    tokio::join!(app.pod(&a), app.pod(&b), app.pod(&c));
+
+    let finance = app.token(tenant, "finance", None);
+    let by_hand = |cents: i64| json!({
+        "shipment_id": shipment, "pod_id": Uuid::new_v4(), "driver_id": driver, "amount_cents": cents,
+    });
+    let (status, body) = app.call("POST", "/v1/cod/reconcile", &finance, by_hand(4_500)).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let (status, body) = app.call("POST", "/v1/cod/reconcile", &finance, by_hand(9_000)).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+
+    assert_eq!(app.balance(tenant, driver).await, 4_500);
+    assert_eq!(app.entries(tenant, "cod_debit").await, 1);
+
+    // A proof's own amount is what the driver holds, whatever the booking says.
+    let tenant = Uuid::new_v4();
+    app.pod(&pod_event(tenant, driver, 4_000)).await;
+    assert_eq!(app.balance(tenant, driver).await, 4_000);
 }

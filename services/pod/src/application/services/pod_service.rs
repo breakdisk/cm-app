@@ -384,7 +384,8 @@ impl PodService {
                     due % 100,
                 )));
             }
-            if pod.signature_data.is_none() && pod.photos.is_empty() {
+            let signed = pod.signature_data.as_deref().is_some_and(|s| !s.trim().is_empty());
+            if !signed && !self.has_stored_photo(&pod).await? {
                 return Err(AppError::BusinessRule("Take a photo or a signature to complete this delivery".into()));
             }
         }
@@ -420,16 +421,8 @@ impl PodService {
             }
             (PinRequirement::Waive, _) => {
                 pod.waive_undelivered_pin().map_err(|e| AppError::BusinessRule(e.into()))?;
-                // attach_photo records a client-asserted key. The waiver rests on
-                // the photo, so the object must really be in the bucket.
-                let mut stored = false;
-                for key in pod.minted_photo_keys() {
-                    if self.pod_storage.object_exists(&key).await.map_err(AppError::Internal)? {
-                        stored = true;
-                        break;
-                    }
-                }
-                if !stored {
+                // The waiver rests on the photo.
+                if !self.has_stored_photo(&pod).await? {
                     return Err(AppError::BusinessRule(
                         "The delivery photo has not finished uploading. Wait for the upload, then submit again.".into(),
                     ));
@@ -664,6 +657,21 @@ impl PodService {
         Ok(pop)
     }
 
+    /// Whether one of this POD's own photos is really in the bucket:
+    /// attach_photo only records the key the app names.
+    async fn has_stored_photo(&self, pod: &ProofOfDelivery) -> AppResult<bool> {
+        for key in pod.minted_photo_keys() {
+            let found = self.pod_storage.object_exists(&key).await.map_err(|e| {
+                tracing::warn!(error = %e, pod_id = %pod.id, "photo storage did not answer");
+                AppError::ServiceUnavailable("The delivery photo could not be checked. Retry later.".into())
+            })?;
+            if found {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// What a packing delivery collects, and `None` for every other delivery.
     /// Read from the booking only for a draft that does not carry it.
     async fn packing_due(&self, tenant_id: Uuid, pod: &ProofOfDelivery) -> AppResult<Option<(i64, String)>> {
@@ -839,21 +847,20 @@ impl PodService {
             pop.due_currency = Some(due.currency);
         }
 
-        // Another amount than the stored one may be a price agreed at the door
-        // that was not stored here: read it again before refusing.
+        // A price agreed at the door may be in order-intake and not stored here,
+        // so cash is compared with what the booking says now.
         if let (Some(cents), Some(stored)) = (cmd.cash_collected_cents, pop.due_cents) {
-            if cents != stored {
-                match self.verified_booking(tenant_id.inner(), pop.shipment_id).await {
-                    Ok(ctx) => {
-                        if let Some(due) = ctx.due {
-                            pop.due_cents = Some(due.cents);
-                            pop.due_currency = Some(due.currency);
-                        }
+            match self.verified_booking(tenant_id.inner(), pop.shipment_id).await {
+                Ok(ctx) => {
+                    if let Some(due) = ctx.due {
+                        pop.due_cents = Some(due.cents);
+                        pop.due_currency = Some(due.currency);
                     }
-                    // Something is owed and it cannot be confirmed: retry.
-                    Err(e) if stored > 0 => return Err(e),
-                    Err(_) => {}
                 }
+                // Another amount and no way to confirm what is owed: retry.
+                Err(e) if cents != stored && stored > 0 => return Err(e),
+                // The stored amount stands while order-intake is away.
+                Err(_) => {}
             }
         }
 

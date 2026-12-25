@@ -83,6 +83,10 @@ pub struct ReconcileCodCommand {
     /// Recipient name from POD — shown in the COD receipt WhatsApp body.
     #[serde(default)]
     pub customer_name:  String,
+    /// Typed in by staff rather than reported by a proof of delivery. Set by
+    /// the route, never read from the request.
+    #[serde(skip)]
+    pub manual:         bool,
 }
 
 #[derive(Debug, Deserialize)]
