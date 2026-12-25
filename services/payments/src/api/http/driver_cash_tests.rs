@@ -1119,7 +1119,7 @@ fn packing_app(pool: PgPool) -> App {
     app_sourced(pool, merchant, Arc::new(Packing(Intake(merchant, Some(4_500)))))
 }
 
-/// A second proof, or one typed in by staff, takes nothing more.
+/// A second proof takes nothing more, and staff cannot type it in.
 #[tokio::test]
 async fn packing_cash_is_debited_once_per_shipment() {
     let Some(db) = pool().await else { return };
@@ -1139,10 +1139,10 @@ async fn packing_cash_is_debited_once_per_shipment() {
     let by_hand = |cents: i64| json!({
         "shipment_id": shipment, "pod_id": Uuid::new_v4(), "driver_id": driver, "amount_cents": cents,
     });
-    let (status, body) = app.call("POST", "/v1/cod/reconcile", &finance, by_hand(4_500)).await;
-    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
-    let (status, body) = app.call("POST", "/v1/cod/reconcile", &finance, by_hand(9_000)).await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    for cents in [4_500, 9_000] {
+        let (status, body) = app.call("POST", "/v1/cod/reconcile", &finance, by_hand(cents)).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    }
 
     assert_eq!(app.balance(tenant, driver).await, 4_500);
     assert_eq!(app.entries(tenant, "cod_debit").await, 1);

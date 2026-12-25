@@ -153,16 +153,21 @@ impl CodRepository for PgCodRepository {
             .bind(format!("cash:{}:{shipment_id}", tenant_id.inner()))
             .execute(&mut *tx)
             .await?;
-        let debited: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM payments.driver_ledger_entries e
-                              JOIN payments.driver_ledgers l ON l.id = e.ledger_id
-                             WHERE l.tenant_id = $1 AND e.shipment_id = $2 AND e.kind = 'cod_debit')",
+        let debited: Option<Uuid> = sqlx::query_scalar(
+            "SELECT l.driver_id FROM payments.driver_ledger_entries e
+               JOIN payments.driver_ledgers l ON l.id = e.ledger_id
+              WHERE l.tenant_id = $1 AND e.shipment_id = $2 AND e.kind = 'cod_debit'
+              LIMIT 1",
         )
         .bind(tenant_id.inner())
         .bind(shipment_id)
-        .fetch_one(&mut *tx)
+        .fetch_optional(&mut *tx)
         .await?;
-        if debited {
+        if let Some(holder) = debited {
+            if holder != driver_id {
+                tracing::error!(%shipment_id, %pod_id, %driver_id, %holder,
+                    "cash of one shipment reported by two drivers — kept with the first");
+            }
             return Ok(false);
         }
         let written = crate::infrastructure::db::driver_cash_repo::debit_delivery(
