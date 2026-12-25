@@ -134,6 +134,7 @@ services/driver-ops/src/api/http/partner_scope.rs::roster_scope: scoped  # pins 
 services/driver-ops/src/api/http/partner_scope.rs::roster_scope_when: scoped  # the roster scoping rule itself (resolve_partner_access + carrier_filter)
 
 # ── order-intake: shipments, scoped to the booker or the linked partner ──────
+services/order-intake/src/api/http/box_orders.rs::caller_of: scoped  # Caller::Partner(pid) from the claim; the service reads, lists and creates only orders of that partner, else NotFound
 services/order-intake/src/api/http/mod.rs::cancellation_preview: scoped  # get_for: tenant, booker, and linked partner
 services/order-intake/src/api/http/mod.rs::get_shipment: scoped  # get_for: tenant, booker, and linked partner
 services/order-intake/src/api/http/mod.rs::list_shipment_events: scoped  # get_for first: tenant, booker, and linked partner
