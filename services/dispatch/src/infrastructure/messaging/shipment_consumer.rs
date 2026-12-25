@@ -121,6 +121,7 @@ pub async fn handle_shipment_created(
         not_before:             None,
         cross_border,
         at_hub:                 false,
+        partner_carrier_id:     d.partner_carrier_id,
     };
 
     repo.upsert(&row).await?;

@@ -104,6 +104,9 @@ fn assignable_from_cache(driver_id: &DriverId, status: anyhow::Result<Option<(St
     }
 }
 
+/// Said when a box's pickup is its partner's and none of its drivers can be had.
+pub(crate) const NO_PARTNER_DRIVER: &str = "The chosen partner has no available driver nearby";
+
 pub struct DriverAssignmentService {
     route_repo: Arc<dyn RouteRepository>,
     assignment_repo: Arc<dyn DriverAssignmentRepository>,
@@ -233,10 +236,22 @@ impl DriverAssignmentService {
             named
         } else {
             // Find nearest available driver automatically
-            let candidates = self.driver_avail_repo
+            let mut candidates = self.driver_avail_repo
                 .find_available_near(&tenant_id, anchor, DEFAULT_DRIVER_SEARCH_RADIUS_KM)
                 .await
                 .map_err(AppError::Internal)?;
+
+            let mut limited = false;
+            for stop in &route.stops {
+                let row = self.queue_repo.find_by_shipment(stop.shipment_id).await.map_err(AppError::Internal)?;
+                let Some(row) = row.filter(|r| r.tenant_id == tenant_id.inner()) else { continue };
+                let legs = self.queue_repo.owed_legs(&row).await.map_err(AppError::Internal)?;
+                limited |= row.partner_limit(legs).is_some();
+                candidates.retain(|c| row.may_take(legs, c.carrier_id));
+            }
+            if limited && candidates.is_empty() {
+                return Err(AppError::BusinessRule(NO_PARTNER_DRIVER.into()));
+            }
 
             if candidates.is_empty() {
                 return Err(AppError::BusinessRule(format!(
@@ -509,6 +524,27 @@ impl DriverAssignmentService {
         self.dispatch_queued(tenant_id, cmd, None, ClaimMode::Automatic).await
     }
 
+    /// The internal assign route: its callers are programs, so a driver they
+    /// name is held to the partner limit, unlike one a dispatcher names.
+    pub async fn assign_for_agent(
+        &self,
+        tenant_id: TenantId,
+        cmd: QuickDispatchCommand,
+    ) -> AppResult<DriverAssignment> {
+        if let Some(id) = cmd.preferred_driver_id {
+            let row = self.queue_repo.find_by_shipment(cmd.shipment_id).await.map_err(AppError::Internal)?;
+            if let Some(row) = row.filter(|r| r.tenant_id == tenant_id.inner()) {
+                let legs = self.queue_repo.owed_legs(&row).await.map_err(AppError::Internal)?;
+                let carrier = self.driver_avail_repo.carrier_id(&DriverId::from_uuid(id)).await
+                    .map_err(AppError::Internal)?;
+                if !row.may_take(legs, carrier) {
+                    return Err(AppError::BusinessRule(NO_PARTNER_DRIVER.into()));
+                }
+            }
+        }
+        self.quick_dispatch(tenant_id, cmd).await
+    }
+
     async fn dispatch_queued(
         &self,
         tenant_id: TenantId,
@@ -585,7 +621,12 @@ impl DriverAssignmentService {
                     .await
                     .map_err(AppError::Internal)?;
                 candidates.retain(|c| !dropped.contains(&c.driver_id.inner()));
+                candidates.retain(|c| queue_item.may_take(legs, c.carrier_id));
+                let limited = queue_item.partner_limit(legs).is_some();
 
+                if limited && candidates.is_empty() {
+                    return Err(AppError::BusinessRule(NO_PARTNER_DRIVER.into()));
+                }
                 if candidates.is_empty() {
                     return Err(AppError::BusinessRule("No available drivers nearby".into()));
                 }
@@ -602,6 +643,9 @@ impl DriverAssignmentService {
                     ))
                     .collect();
 
+                if limited && candidates.is_empty() {
+                    return Err(AppError::BusinessRule(NO_PARTNER_DRIVER.into()));
+                }
                 if candidates.is_empty() {
                     return Err(AppError::BusinessRule(format!(
                         "No available drivers nearby with a vehicle that can carry {} kg ({})",

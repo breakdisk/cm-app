@@ -145,6 +145,7 @@ fn row(tenant: Uuid, shipment: Uuid) -> DispatchQueueRow {
         not_before: None,
         cross_border: false,
         at_hub: false,
+        partner_carrier_id: None,
     }
 }
 

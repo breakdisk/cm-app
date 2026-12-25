@@ -25,6 +25,7 @@ struct AvailableDriverRow {
     lng:               f64,
     distance_meters:   f64,
     active_stop_count: i64,
+    carrier_id:        Option<uuid::Uuid>,
 }
 
 #[async_trait]
@@ -48,6 +49,7 @@ impl DriverAvailabilityRepository for PgDriverAvailabilityRepository {
                 d.first_name,
                 d.last_name,
                 d.vehicle_type,
+                d.carrier_id,
                 COALESCE(dl.lat, 0.0)   AS lat,
                 COALESCE(dl.lng, 0.0)   AS lng,
                 CASE
@@ -113,6 +115,7 @@ impl DriverAvailabilityRepository for PgDriverAvailabilityRepository {
             location: Coordinates { lat: r.lat, lng: r.lng },
             active_stop_count: r.active_stop_count as u32,
             vehicle_type: r.vehicle_type,
+            carrier_id: r.carrier_id,
         }).collect())
     }
 

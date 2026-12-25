@@ -36,6 +36,18 @@ impl DispatchQueueRow {
         }
     }
 
+    /// The partner whose drivers alone may be picked: the one the box was
+    /// booked with, while it is still to be collected.
+    pub fn partner_limit(&self, legs: OwedLegs) -> Option<Uuid> {
+        self.partner_carrier_id.filter(|_| legs.pickup)
+    }
+
+    /// Whether a driver may be picked automatically for these legs. Every
+    /// automatic path asks here; a dispatcher naming a driver does not.
+    pub fn may_take(&self, legs: OwedLegs, driver_carrier: Option<Uuid>) -> bool {
+        self.partner_limit(legs).is_none_or(|partner| driver_carrier == Some(partner))
+    }
+
     /// Where to look for a driver: where their first leg starts. In one country
     /// the sender's end still stands in for a destination nobody geocoded.
     pub fn search_from(&self, legs: OwedLegs) -> Option<(f64, f64)> {
@@ -159,6 +171,9 @@ pub struct DispatchQueueRow {
     /// Hub-ops has asked for the last mile.
     #[serde(default)]
     pub at_hub:               bool,
+    /// The partner the customer booked the box with.
+    #[serde(default)]
+    pub partner_carrier_id:   Option<Uuid>,
 }
 
 /// What a customer's reschedule did to the queue.
@@ -1156,8 +1171,8 @@ impl DispatchQueueRepository for PgDispatchQueueRepository {
                 origin_address_line1, origin_city, origin_province, origin_postal_code,
                 origin_lat, origin_lng,
                 cod_amount_cents, special_instructions, service_type, status,
-                merchant_name, delivery_category, weight_grams, cross_border
-            ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28)
+                merchant_name, delivery_category, weight_grams, cross_border, partner_carrier_id
+            ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29)
             ON CONFLICT (shipment_id) DO NOTHING -- a held row stays held with its booking
             "#,
         )
@@ -1189,6 +1204,7 @@ impl DispatchQueueRepository for PgDispatchQueueRepository {
         .bind(&row.delivery_category)
         .bind(row.weight_grams)
         .bind(row.cross_border)
+        .bind(row.partner_carrier_id)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -1205,7 +1221,7 @@ impl DispatchQueueRepository for PgDispatchQueueRepository {
                     cod_amount_cents, special_instructions, service_type, status,
                     merchant_name, delivery_category, weight_grams,
                     auto_dispatch_attempts, last_dispatch_error, last_attempt_at,
-                    queued_at, dispatched_at, marketplace_booking_id, not_before, cross_border, at_hub
+                    queued_at, dispatched_at, marketplace_booking_id, not_before, cross_border, at_hub, partner_carrier_id
              FROM dispatch.dispatch_queue WHERE shipment_id = $1",
         )
         .bind(shipment_id)
@@ -1243,7 +1259,7 @@ impl DispatchQueueRepository for PgDispatchQueueRepository {
                            cod_amount_cents, special_instructions, service_type, status,
                            merchant_name, delivery_category, weight_grams,
                            auto_dispatch_attempts, last_dispatch_error, last_attempt_at,
-                           queued_at, dispatched_at, marketplace_booking_id, not_before, cross_border, at_hub
+                           queued_at, dispatched_at, marketplace_booking_id, not_before, cross_border, at_hub, partner_carrier_id
                     FROM dispatch.dispatch_queue
                     WHERE tenant_id = $1";
         // Pending stays FIFO (oldest first) so dispatchers naturally work
@@ -1371,7 +1387,7 @@ impl DispatchQueueRepository for PgDispatchQueueRepository {
                     cod_amount_cents, special_instructions, service_type, status,
                     merchant_name, delivery_category, weight_grams,
                     auto_dispatch_attempts, last_dispatch_error, last_attempt_at,
-                    queued_at, dispatched_at, marketplace_booking_id, not_before, cross_border, at_hub
+                    queued_at, dispatched_at, marketplace_booking_id, not_before, cross_border, at_hub, partner_carrier_id
              FROM dispatch.dispatch_queue
              WHERE status = 'pending'
                -- A home move goes to a lead who claims it, then is activated
@@ -1597,5 +1613,76 @@ impl DispatchQueueRepository for PgDispatchQueueRepository {
         .fetch_optional(&self.pool)
         .await?;
         Ok(id.flatten())
+    }
+}
+
+#[cfg(test)]
+mod partner_rule_tests {
+    use super::*;
+
+    fn row(partner: Option<Uuid>) -> DispatchQueueRow {
+        DispatchQueueRow {
+            id: Uuid::new_v4(),
+            tenant_id: Uuid::new_v4(),
+            shipment_id: Uuid::new_v4(),
+            customer_id: Uuid::new_v4(),
+            customer_name: String::new(),
+            customer_phone: String::new(),
+            customer_email: None,
+            tracking_number: None,
+            dest_address_line1: "d".into(),
+            dest_city: String::new(),
+            dest_province: String::new(),
+            dest_postal_code: String::new(),
+            dest_lat: None,
+            dest_lng: None,
+            origin_address_line1: "o".into(),
+            origin_city: String::new(),
+            origin_province: String::new(),
+            origin_postal_code: String::new(),
+            origin_lat: None,
+            origin_lng: None,
+            cod_amount_cents: None,
+            special_instructions: None,
+            service_type: "balikbayan".into(),
+            merchant_name: String::new(),
+            delivery_category: String::new(),
+            weight_grams: 0,
+            status: "pending".into(),
+            auto_dispatch_attempts: 0,
+            last_dispatch_error: None,
+            last_attempt_at: None,
+            queued_at: None,
+            dispatched_at: None,
+            marketplace_booking_id: None,
+            not_before: None,
+            cross_border: true,
+            at_hub: false,
+            partner_carrier_id: partner,
+        }
+    }
+
+    const PICKUP: OwedLegs = OwedLegs { pickup: true, delivery: false };
+    const BOTH: OwedLegs = OwedLegs { pickup: true, delivery: true };
+    const LAST_MILE: OwedLegs = OwedLegs { pickup: false, delivery: true };
+
+    #[test]
+    fn only_the_partners_drivers_while_the_pickup_is_owed() {
+        let partner = Uuid::new_v4();
+        let r = row(Some(partner));
+        for legs in [PICKUP, BOTH] {
+            assert!(r.may_take(legs, Some(partner)));
+            assert!(!r.may_take(legs, Some(Uuid::new_v4())));
+            assert!(!r.may_take(legs, None), "a driver with no carrier is not the partner's");
+        }
+    }
+
+    #[test]
+    fn anybody_on_the_last_mile_or_without_a_partner() {
+        let partner = Uuid::new_v4();
+        for carrier in [None, Some(Uuid::new_v4()), Some(partner)] {
+            assert!(row(Some(partner)).may_take(LAST_MILE, carrier));
+            assert!(row(None).may_take(BOTH, carrier));
+        }
     }
 }
