@@ -504,8 +504,8 @@ impl ContainerOps for PgContainerRepository {
     }
 
     async fn store_held_awbs(&self, tenant_id: Uuid, load: Load<'_>) -> anyhow::Result<Vec<String>> {
-        let named: Vec<String> = load.awbs.iter().map(|a| a.trim().to_uppercase()).collect();
-        // A piece AWB is its master's plus "-NNN".
+        // Compared as letters and digits only: a scanner may send the compact
+        // barcode. A piece AWB is its master's plus three digits.
         Ok(sqlx::query_scalar(
             r#"WITH pallets AS (
                    SELECT $3::uuid AS id
@@ -523,15 +523,22 @@ impl ContainerOps for PgContainerRepository {
                    UNION
                    SELECT unnest(master_awbs) FROM hub_ops.containers
                     WHERE id = $4 AND tenant_id = $1
+                   UNION
+                   SELECT s.awb FROM hub_ops.consolidation_plan_loadings s
+                     JOIN hub_ops.consolidation_plans c ON c.id = s.plan_id AND c.tenant_id = $1
+                    WHERE s.tenant_id = $1 AND c.container_id = $4
+               ), plain AS (
+                   SELECT regexp_replace(upper(awb), '[^A-Z0-9]', '', 'g') AS awb FROM loaded
                )
                SELECT DISTINCT p.awb
                  FROM hub_ops.store_parcels p
-                 JOIN loaded l ON p.awb IN (l.awb, regexp_replace(l.awb, '-[0-9]{3}$', ''))
+                 JOIN plain l ON regexp_replace(upper(p.awb), '[^A-Z0-9]', '', 'g')
+                                 IN (l.awb, regexp_replace(l.awb, '[0-9]{3}$', ''))
                 WHERE p.tenant_id = $1 AND p.status NOT IN ('delivered', 'returned')
                 ORDER BY p.awb"#,
         )
         .bind(tenant_id)
-        .bind(named)
+        .bind(load.awbs)
         .bind(load.pallet)
         .bind(load.container)
         .fetch_all(&self.pool)

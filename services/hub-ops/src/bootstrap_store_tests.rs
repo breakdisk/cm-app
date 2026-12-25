@@ -832,6 +832,7 @@ async fn a_parcel_a_store_holds_is_not_loaded_or_shipped() {
     let Some(w) = world().await else { return };
     let master = Awb::generate(&TenantCode::new("CAR").expect("code"), ServiceCode::Standard, 17);
     let piece = ChildAwb::new(&master, 1).expect("piece");
+    let compact = piece.barcode_str();
     let (master, piece) = (master.as_str(), piece.as_str());
     w.induct(master).await;
     let (st, body) = w.assign(master, "a1").await;
@@ -846,6 +847,7 @@ async fn a_parcel_a_store_holds_is_not_loaded_or_shipped() {
         (format!("/v1/pallets/{pallet}/load"), json!({"container_id": container})),
         (format!("/v1/containers/{container}/load-loose-piece"), json!({"piece_awb": piece, "master_awb": "OTHER"})),
         (format!("/v1/containers/{container}/load-loose-piece"), json!({"piece_awb": "OTHER-001", "master_awb": master.to_lowercase()})),
+        (format!("/v1/containers/{container}/load-loose-piece"), json!({"piece_awb": compact, "master_awb": "OTHER"})),
     ];
     for (uri, load) in &loads {
         let (st, body) = w.post(Who::Hub, uri, load.clone()).await;
@@ -861,6 +863,22 @@ async fn a_parcel_a_store_holds_is_not_loaded_or_shipped() {
         .bind(container).bind(pallet).bind(w.tenant).execute(&w.db.pool).await.expect("loaded");
     let depart = format!("/v1/containers/{container}/depart");
     let (st, body) = w.send(w.tenant, Who::Hub, "PUT", &depart, Some(json!({}))).await;
+    assert_eq!((st, code(&body)), (StatusCode::CONFLICT, "parcel_with_store"), "{body}");
+
+    // So does a container packed by a load plan.
+    let (planned, plan) = (planned_container(&w).await, Uuid::new_v4());
+    sqlx::query(
+        "INSERT INTO hub_ops.truck_specs
+             (id, tenant_id, name, interior_length_cm, interior_width_cm, interior_height_cm, max_payload_kg)
+         VALUES ($1, $2, 'Van', 1, 1, 1, 1)")
+        .bind(plan).bind(w.tenant).execute(&w.db.pool).await.expect("truck");
+    sqlx::query(
+        "INSERT INTO hub_ops.consolidation_plans (id, tenant_id, hub_id, truck_spec_id, container_id, status)
+         VALUES ($1, $2, $3, $1, $4, 'loaded')")
+        .bind(plan).bind(w.tenant).bind(w.hub).bind(planned).execute(&w.db.pool).await.expect("plan");
+    sqlx::query("INSERT INTO hub_ops.consolidation_plan_loadings (plan_id, tenant_id, awb) VALUES ($1, $2, $3)")
+        .bind(plan).bind(w.tenant).bind(master).execute(&w.db.pool).await.expect("scanned");
+    let (st, body) = w.send(w.tenant, Who::Hub, "PUT", &format!("/v1/containers/{planned}/depart"), Some(json!({}))).await;
     assert_eq!((st, code(&body)), (StatusCode::CONFLICT, "parcel_with_store"), "{body}");
 
     // Another company's parcel with the same number holds nothing up here.
