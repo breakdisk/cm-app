@@ -15,3 +15,4 @@ payments|/v1/partner-settlements
 carrier|/v1/carriers/:id/members
 carrier|/v1/store-partners
 identity|/v1/auth/logout
+carrier|/v1/carriers/:id/balikbayan-rates

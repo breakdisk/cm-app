@@ -160,6 +160,36 @@ paths:
         "401":
           $ref: "#/components/responses/Unauthorized"
 
+  /shipments/box-offers:
+    post:
+      operationId: listBoxOffers
+      tags: [Shipments]
+      summary: Partners who can carry these boxes, with their prices
+      description: |
+        Customers only. Cheapest first, before loyalty discounts, in the
+        tenant's billing currency. `has_rates` false means no partner has saved
+        rates: the box is priced as before. With `has_rates` true and no offers,
+        `reason` says what is missing.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/BoxOfferRequest" }
+      responses:
+        "200":
+          description: Offers, possibly none
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/BoxOffers" }
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "422":
+          $ref: "#/components/responses/UnprocessableEntity"
+        "503":
+          description: The partners' rates could not be asked
+
   /shipments/{awb}:
     parameters:
       - name: awb
@@ -557,6 +587,81 @@ components:
         special_instructions:
           type: string
           maxLength: 500
+
+    ChosenPartner:
+      type: object
+      description: |
+        The offer the customer picked, on `POST /shipments/price` and
+        `POST /shipments`. Boxes only, and not with a quote_token. A booking
+        also needs `expected_fee_cents`; a higher price or another currency
+        is refused with 409 PRICE_CHANGED.
+      required: [carrier_id, origin_name, currency]
+      properties:
+        carrier_id: { type: string, format: uuid }
+        origin_name: { type: string }
+        currency: { type: string, example: AED }
+
+    BoxOfferRequest:
+      type: object
+      required: [service_type, origin, destination, pieces]
+      properties:
+        service_type: { type: string, enum: [balikbayan, express, international] }
+        freight_mode: { type: string, enum: [sea, air] }
+        origin:
+          type: object
+          required: [country_code, city]
+          properties:
+            country_code: { type: string, example: AE }
+            city: { type: string, example: Dubai }
+        destination:
+          type: object
+          required: [country_code, city]
+          properties:
+            country_code: { type: string, example: PH }
+            city: { type: string, example: Cebu City }
+            province: { type: string, example: Cebu }
+        pieces:
+          type: array
+          minItems: 1
+          items:
+            type: object
+            required: [weight_grams]
+            properties:
+              weight_grams: { type: integer, minimum: 1 }
+              length_cm: { type: integer }
+              width_cm: { type: integer }
+              height_cm: { type: integer }
+
+    BoxOffers:
+      type: object
+      required: [has_rates, offers]
+      properties:
+        has_rates: { type: boolean }
+        offers:
+          type: array
+          items:
+            type: object
+            required: [carrier_id, carrier_name, origin_name, rate_version, currency, transit_days, total_cents, rows]
+            properties:
+              carrier_id: { type: string, format: uuid }
+              carrier_name: { type: string }
+              origin_name: { type: string, description: The partner's own name for the departure point }
+              rate_version: { type: integer }
+              currency: { type: string }
+              transit_days: { type: string }
+              total_cents: { type: integer, format: int64 }
+              rows:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    label: { type: string }
+                    note: { type: string }
+                    amount_cents: { type: integer, format: int64 }
+        reason:
+          type: string
+          nullable: true
+          enum: [needs_size, route, currency, zone, too_big, size, null]
 
     UpdateShipmentRequest:
       type: object

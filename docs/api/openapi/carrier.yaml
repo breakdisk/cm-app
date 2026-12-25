@@ -401,6 +401,56 @@ paths:
           description: The user is not a partner, already acts for another carrier, or their link is suspended
         "503":
           description: Identity could not be reached; nothing was written
+  /carriers/{id}/balikbayan-rates:
+    get:
+      operationId: getBoxRates
+      tags: [Carriers]
+      summary: The partner's current Balikbayan box rate card
+      description: A partner reads only its own card.
+      parameters:
+        - $ref: "#/components/parameters/CarrierId"
+      responses:
+        "200":
+          description: The newest saved version
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SavedBoxRates" }
+        "404":
+          description: Nothing saved yet, or no such carrier in the caller's tenant
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+    put:
+      operationId: saveBoxRates
+      tags: [Carriers]
+      summary: Save a new version of the rate card
+      description: |
+        The whole card is sent; earlier versions are kept. `version` is the one
+        the editor loaded, absent or 0 for a first save.
+      parameters:
+        - $ref: "#/components/parameters/CarrierId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/BoxRates" }
+      responses:
+        "200":
+          description: Saved
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SavedBoxRates" }
+        "404":
+          description: No such carrier in the caller's tenant
+        "409":
+          description: Someone else saved a newer version; nothing was written
+        "422":
+          description: A rule is broken; the message names the section, row and field
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
   /store-partners:
     get:
       operationId: listStores
@@ -999,6 +1049,94 @@ components:
         error:
           type: string
       required: [error]
+
+    BoxRates:
+      type: object
+      description: |
+        Amounts are in the currency named beside them, whatever the field name
+        says. A size that is not offered has no key in `prices`.
+      required: [box_sizes, sea_cargo, air_cargo_zones, air_cargo_fixed, ph_delivery_zones,
+        ph_delivery_currency, province_zone_map, volumetric_groups, bundles, addons]
+      properties:
+        version: { type: integer, minimum: 0 }
+        box_sizes:
+          type: array
+          minItems: 1
+          items:
+            type: object
+            required: [id, name, dimensions, max_weight_kg, sort_order]
+            properties:
+              id: { type: string, example: jumbo }
+              name: { type: string, example: Jumbo }
+              dimensions: { type: string, example: "61×61×61 cm" }
+              max_weight_kg: { type: number, example: 30 }
+              sort_order: { type: number }
+        sea_cargo:
+          type: array
+          items:
+            type: object
+            required: [origin, transit_days, currency, prices]
+            properties:
+              origin: { type: string, example: "UAE — Dubai / Abu Dhabi" }
+              transit_days: { type: string, example: "18–28" }
+              currency: { type: string, example: AED }
+              prices: { type: object, additionalProperties: { type: number }, example: { jumbo: 460 } }
+        air_cargo_zones:
+          type: array
+          items:
+            type: object
+            required: [zone_name, origins, currency, rate_per_kg_usd, distance_surcharge_per_km, transit_days]
+            properties:
+              zone_name: { type: string }
+              origins: { type: string, description: Countries or cities, separated by commas }
+              currency: { type: string }
+              rate_per_kg_usd: { type: number }
+              distance_surcharge_per_km: { type: number }
+              transit_days: { type: string }
+        air_cargo_fixed:
+          type: object
+          required: [currency, awb_fee_usd, fuel_surcharge_pct, thc_usd, customs_clearance_usd, min_weight_kg, volumetric_divisor]
+          properties:
+            currency: { type: string }
+            awb_fee_usd: { type: number }
+            fuel_surcharge_pct: { type: number, minimum: 0, maximum: 1 }
+            thc_usd: { type: number }
+            customs_clearance_usd: { type: number }
+            min_weight_kg: { type: number }
+            volumetric_divisor: { type: number, exclusiveMinimum: true, minimum: 0 }
+        ph_delivery_zones:
+          type: array
+          items:
+            type: object
+            required: [zone_code, zone_name, coverage, prices, transit_days]
+            properties:
+              zone_code: { type: string, example: Zone 5A }
+              zone_name: { type: string, example: Metro Cebu }
+              coverage: { type: string }
+              prices: { type: object, additionalProperties: { type: number } }
+              transit_days: { type: string }
+        ph_delivery_currency: { type: string, example: AED }
+        province_zone_map:
+          type: array
+          items:
+            type: object
+            required: [province, zone_code]
+            properties:
+              province: { type: string, description: A province or a city }
+              zone_code: { type: string }
+        volumetric_groups: { type: array, items: { type: object } }
+        bundles: { type: array, items: { type: object } }
+        addons: { type: array, items: { type: object } }
+
+    SavedBoxRates:
+      allOf:
+        - $ref: "#/components/schemas/BoxRates"
+        - type: object
+          required: [carrier_id, version, updated_at]
+          properties:
+            carrier_id: { type: string, format: uuid }
+            version: { type: integer, minimum: 1 }
+            updated_at: { type: string, format: date-time }
 
     StoreStatus:
       type: string
