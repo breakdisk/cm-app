@@ -1,10 +1,12 @@
 import { describe, expect, it } from "@jest/globals";
 import { renderToStaticMarkup } from "react-dom/server";
 import { NextIntlClientProvider } from "next-intl";
-import type { CardSalesPage } from "@/lib/api/card-sales";
+import {
+  answered, emptyPanel, failed, loading, type CardSalesPage, type Panel,
+} from "@/lib/api/card-sales";
 import en from "../../../../messages/en.json";
 import ar from "../../../../messages/ar.json";
-import { CardSalesBody } from "../CardSales";
+import { CardSalesBody, CardSalesView } from "../CardSales";
 
 const render = (data: CardSalesPage, locale = "en") =>
   renderToStaticMarkup(
@@ -35,14 +37,76 @@ describe("CardSalesBody", () => {
     expect(html).not.toContain(en.cardSales.halfNote);
   });
 
-  it("says why a share is missing", () => {
-    const html = render({ ...page, data: page.data.slice(0, 1) });
-    expect(html).toContain(en.cardSales.halfNote);
+  it("says why a share is missing, when there is another page", () => {
+    const half = { ...page, data: page.data.slice(0, 1) };
+    const many = render({ ...half, total: 21 });
+    expect(many).toContain(en.cardSales.halfNote);
+    expect(many).toContain(en.cardSales.notHere);
+    expect(render(half)).not.toContain(en.cardSales.halfNote);
+    expect(many).not.toContain("\u2014");
+  });
+
+  it("lists a refund and a payout on their own lines", () => {
+    const html = render({
+      ...page,
+      data: [
+        { ...row, id: "3", entry_type: "refund", amount_cents: -8500, reason: "Damaged" },
+        { ...row, id: "4", entry_type: "payout", amount_cents: -10000, shipment_id: null, awb: null },
+      ],
+    });
+    expect(html).toContain(`${en.cardSales.type.refund}: Damaged`);
+    expect(html).toContain(en.cardSales.type.payout);
+    expect(html).toContain("85.00");
+    expect(html).toContain("100.00");
+    expect(html).toContain(en.cardSales.none);
   });
 
   it("says when there is nothing, in both languages", () => {
     const none = { balances: [], data: [], total: 0 };
     expect(render(none)).toContain(en.cardSales.empty);
     expect(render(none, "ar")).toContain(ar.cardSales.empty);
+  });
+});
+
+const view = (panel: Panel) =>
+  renderToStaticMarkup(
+    <NextIntlClientProvider locale="en" messages={en} timeZone="UTC">
+      <CardSalesView panel={panel} onRetry={() => {}} onPage={() => {}} />
+    </NextIntlClientProvider>,
+  );
+
+describe("the card sales panel", () => {
+  const first = loading(emptyPanel, "a");
+
+  it("is hidden before an answer and for a server without card sales", () => {
+    expect(view(first)).toBe("");
+    expect(view(answered(first, 1, null))).toBe("");
+  });
+
+  it("offers to try again after a failure, and clears it on an answer", () => {
+    const broken = failed(first);
+    expect(view(broken)).toContain(en.cardSales.loadFailed);
+    expect(view(broken)).toContain(en.cardSales.retry);
+    const again = loading(broken, "a");
+    expect(view(again)).toContain(en.cardSales.retry);
+    expect(view(answered(again, 1, page))).not.toContain(en.cardSales.loadFailed);
+  });
+
+  it("keeps the rows and the pager while another page loads", () => {
+    const shown = answered(first, 1, { ...page, total: 45 });
+    expect(view(shown)).toContain("Page 1 of 3");
+    expect(view(shown)).toMatch(/aria-disabled="true"[^>]*>Previous/);
+    expect(view(shown)).toMatch(/aria-disabled="false"[^>]*>Next/);
+    const busy = view(loading(shown, "a"));
+    expect(busy).toContain('aria-busy="true"');
+    expect(busy).toContain("AWB1");
+    expect(busy).toMatch(/aria-disabled="true"[^>]*>Next/);
+    expect(busy).not.toContain('disabled=""');
+  });
+
+  it("drops the former partner's figures and stays on screen", () => {
+    const other = loading(answered(first, 1, page), "b");
+    expect(other).toMatchObject({ data: null, shown: true, busy: true });
+    expect(view(other)).not.toContain("AWB1");
   });
 });

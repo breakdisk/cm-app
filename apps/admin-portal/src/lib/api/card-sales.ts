@@ -77,6 +77,32 @@ async function read(url: string, params: Record<string, string | number>): Promi
   }
 }
 
+/** What the card sales panel shows. `key` is whose sales `data` belongs to. */
+export interface Panel {
+  key: unknown;
+  data: CardSalesPage | null;
+  /** The page `data` came from. */
+  page: number;
+  busy: boolean;
+  failed: boolean;
+  /** Hidden until the server has answered once. */
+  shown: boolean;
+}
+
+export const emptyPanel: Panel = { key: null, data: null, page: 1, busy: true, failed: false, shown: false };
+
+/** The same key keeps what is on screen; another key never shows the former one's figures. */
+export const loading = (p: Panel, key: unknown): Panel =>
+  p.key === key ? { ...p, busy: true } : { ...emptyPanel, key, shown: p.shown };
+
+/** A null result is a server without card sales. */
+export const answered = (p: Panel, page: number, data: CardSalesPage | null): Panel =>
+  data === null
+    ? { ...emptyPanel, key: p.key, busy: false }
+    : { key: p.key, data, page, busy: false, failed: false, shown: true };
+
+export const failed = (p: Panel): Panel => ({ ...p, busy: false, failed: true, shown: true });
+
 export const cardSalesApi = {
   mine: (page: number) => read("/v1/card-sales/me", { page, per_page: CARD_SALES_PER_PAGE }),
   forCarrier: (carrierId: string, page: number) =>

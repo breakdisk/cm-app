@@ -9,8 +9,8 @@ import { MyCardSales } from "@/components/card-sales/MyCardSales";
  * This page used to show the platform account's wallet, invoices and a
  * withdrawal form. That is the tenant's own money, not the partner's, so a
  * partner token can no longer read it and the page was emptied rather than left
- * showing figures that were never theirs. Statements for a partner's own
- * deliveries will replace this once partner settlements exist.
+ * showing figures that were never theirs. Card sales are listed below;
+ * statements to download do not exist yet.
  */
 export default async function PayoutsPage() {
   const t = await getTranslations("payouts");
@@ -24,17 +24,7 @@ export default async function PayoutsPage() {
       </div>
 
       <GlassCard glow="cyan">
-        <div className="flex flex-col gap-2 max-w-prose" role="status">
-          <h2 className="font-heading text-sm font-semibold text-white">
-            {t("emptyHeading")}
-          </h2>
-          <p className="text-sm text-white/60">
-            {t("emptyBody1")}
-          </p>
-          <p className="text-sm text-white/60">
-            {t("emptyBody2")}
-          </p>
-        </div>
+        <p className="max-w-prose text-sm text-white/60">{t("notice")}</p>
       </GlassCard>
 
       <MyCardSales />
