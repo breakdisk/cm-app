@@ -13,7 +13,8 @@ use logisticos_pod::{
     domain::{
         entities::{OtpCode, PodPhoto, PodStatus, PopStatus, ProofOfDelivery, ProofOfPickup},
         repositories::{
-            OtpRepository, PickupRepository, PodRepository, ShipmentBillingContext,
+            BoxPriceAnswer, BoxPriceRequest, BoxPricing, OtpRepository, PickupDue, PickupRepository, PodRepository,
+            ShipmentBillingContext,
             ShipmentBillingContextSource, TelemetryEntry, TelemetryRepository,
         },
         value_objects::delivery_pin::DeliveryPinPolicy,
@@ -144,17 +145,32 @@ impl TelemetryRepository for InMemoryTelemetry {
 }
 
 /// order-intake's answer: every shipment is the caller's, with a recipient phone.
-struct BookingSource;
+#[derive(Default, Clone)]
+struct BookingSource {
+    /// Set: a packing delivery with this to collect, in AED.
+    packing: Option<i64>,
+    /// Set: what a box pickup has to collect.
+    box_due: Arc<Mutex<Option<i64>>>,
+    down: Arc<Mutex<bool>>,
+}
 
 #[async_trait]
 impl ShipmentBillingContextSource for BookingSource {
     async fn fetch(&self, _tenant_id: Uuid, _shipment_id: Uuid) -> anyhow::Result<ShipmentBillingContext> {
+        if *self.down.lock().unwrap() {
+            anyhow::bail!("order-intake unreachable");
+        }
+        let due = self.packing.or(*self.box_due.lock().unwrap()).map(|cents| PickupDue {
+            cents,
+            currency: "AED".into(),
+            paid_online: false,
+        });
         Ok(ShipmentBillingContext {
-            service_code:         "standard".into(),
+            service_code:         if self.packing.is_some() { "packing_delivery" } else { "standard" }.into(),
             declared_value_cents: None,
             customer_phone:       Some(BOOKING_PHONE.into()),
             merchant_id: None,
-            due: None,
+            due,
         })
     }
 }
@@ -166,6 +182,9 @@ impl ShipmentBillingContextSource for BookingSource {
 #[derive(Default, Clone)]
 struct MockStorage {
     upload_urls: Arc<Mutex<Vec<String>>>,
+    /// Set: nothing was ever uploaded.
+    empty: Arc<Mutex<bool>>,
+    unreachable: Arc<Mutex<bool>>,
 }
 
 #[async_trait]
@@ -178,7 +197,12 @@ impl StorageAdapter for MockStorage {
     async fn presign_download(&self, key: &str, _ttl: u32) -> anyhow::Result<String> {
         Ok(format!("https://s3.test/dl/{}", key))
     }
-    async fn object_exists(&self, _key: &str) -> anyhow::Result<bool> { Ok(true) }
+    async fn object_exists(&self, _key: &str) -> anyhow::Result<bool> {
+        if *self.unreachable.lock().unwrap() {
+            anyhow::bail!("storage unreachable");
+        }
+        Ok(!*self.empty.lock().unwrap())
+    }
     async fn delete(&self, _key: &str) -> anyhow::Result<()> { Ok(()) }
 }
 
@@ -226,6 +250,8 @@ struct TestHarness {
     /// Delivery-PIN policy under test. The default makes the PIN mandatory at
     /// submit; most tests here exercise the evidence rules and switch it off.
     pin_policy: DeliveryPinPolicy,
+    booking: BookingSource,
+    pricing: Pricing,
 }
 
 impl TestHarness {
@@ -238,6 +264,8 @@ impl TestHarness {
             tenant_id: Uuid::new_v4(),
             driver_id: Uuid::new_v4(),
             pin_policy: DeliveryPinPolicy { required: false, ..Default::default() },
+            booking:   Default::default(),
+            pricing:   Default::default(),
         }
     }
 
@@ -257,9 +285,11 @@ impl TestHarness {
             Arc::new(self.storage.clone()),
             Arc::new(self.storage.clone()),
             Arc::new(self.sms.clone()),
-            Some(Arc::new(BookingSource)),
+            Some(Arc::new(self.booking.clone())),
             self.pin_policy.clone(),
         )
+        .with_box_pricing(Some(Arc::new(self.pricing.clone())))
+        .requiring_box_payment(true)
         .checking_job_holder(Some(Arc::new(Holds)), Default::default()));
         let jwt_svc = Arc::new(JwtService::new(JWT_SECRET, 3600, 86400));
         let state = Arc::new(AppState { pod_service: svc, jwt: jwt_svc });
@@ -873,4 +903,315 @@ async fn an_overlong_recipient_name_is_refused_when_the_pod_is_opened() {
         .body(TestHarness::jbody(&body)).unwrap();
     let (status, _) = h.call(req).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Packing delivery
+// ─────────────────────────────────────────────────────────────────────────────
+
+fn put(h: &TestHarness, uri: String, body: Value) -> Request<Body> {
+    send(h, Method::PUT, uri, body)
+}
+
+fn send(h: &TestHarness, method: Method, uri: String, body: Value) -> Request<Body> {
+    Request::builder().method(method).uri(uri)
+        .header(header::AUTHORIZATION, h.bearer())
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(TestHarness::jbody(&body)).unwrap()
+}
+
+/// Opens a delivery at the door; `signed` adds the evidence.
+async fn open_delivery(h: &TestHarness, signed: bool) -> Uuid {
+    let req = send(h, Method::POST, "/v1/pods".into(), serde_json::json!({
+        "shipment_id": Uuid::new_v4(), "task_id": Uuid::new_v4(), "recipient_name": "R",
+        "capture_lat": 14.5995, "capture_lng": 120.9842,
+        "delivery_lat": 14.5995, "delivery_lng": 120.9842,
+        "requires_photo": false, "requires_signature": false,
+    }));
+    let (s, b) = h.call(req).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let id: Uuid = b["data"]["pod_id"].as_str().unwrap().parse().unwrap();
+    if signed {
+        h.pod_repo.store.lock().unwrap().get_mut(&id).unwrap().attach_signature("sig".into());
+    }
+    id
+}
+
+async fn deliver(h: &TestHarness, pod: Uuid, cash: Option<i64>) -> (StatusCode, Value) {
+    let body = serde_json::json!({ "pod_id": pod, "cod_collected_cents": cash });
+    h.call(put(h, format!("/v1/pods/{pod}/submit"), body)).await
+}
+
+fn packing(fee: i64) -> TestHarness {
+    let mut h = TestHarness::new().with_pin_required();
+    h.booking.packing = Some(fee);
+    h
+}
+
+#[tokio::test]
+async fn packing_is_delivered_only_for_its_exact_fee_and_without_a_pin() {
+    let h = packing(4_500);
+    let pod = open_delivery(&h, true).await;
+    for cash in [None, Some(0), Some(4_499), Some(4_501)] {
+        let (s, b) = deliver(&h, pod, cash).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{cash:?} {b}");
+        assert_eq!(b["error"]["code"], "VALIDATION_ERROR");
+        assert_eq!(b["error"]["message"], "Collect exactly AED 45.00 to complete this delivery");
+    }
+    // The fee was stored when the delivery was opened.
+    *h.booking.down.lock().unwrap() = true;
+    let (s, b) = deliver(&h, pod, Some(4_500)).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let saved = h.pod_repo.find_by_id(h.tenant_id, pod).await.unwrap().unwrap();
+    assert_eq!((saved.status, saved.cod_collected_cents), (PodStatus::Submitted, Some(4_500)));
+}
+
+#[tokio::test]
+async fn packing_still_needs_a_photo_or_a_signature() {
+    let h = packing(4_500);
+    let pod = open_delivery(&h, false).await;
+    let (s, b) = deliver(&h, pod, Some(4_500)).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{b}");
+}
+
+#[tokio::test]
+async fn no_pin_is_issued_for_a_packing_delivery() {
+    let h = packing(4_500);
+    let req = send(&h, Method::POST, "/v1/otps/generate".into(), serde_json::json!({ "shipment_id": Uuid::new_v4() }));
+    let (s, b) = h.call(req).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{b}");
+    assert!(h.sms.sent.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn an_ordinary_delivery_does_not_need_order_intake_at_submit() {
+    let h = TestHarness::new();
+    let pod = open_delivery(&h, true).await;
+    *h.booking.down.lock().unwrap() = true;
+    let (s, b) = deliver(&h, pod, Some(100)).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+}
+
+#[tokio::test]
+async fn a_draft_from_before_waits_for_order_intake() {
+    let h = TestHarness::new();
+    let mut pod = ProofOfDelivery::new(
+        h.tenant_id, Uuid::new_v4(), Uuid::new_v4(), h.driver_id,
+        "Test".into(), 14.5995, 120.9842, true, false, None, true, true,
+    );
+    pod.attach_signature("sig".into());
+    h.pod_repo.save(&pod).await.unwrap();
+    *h.booking.down.lock().unwrap() = true;
+    let (s, _) = deliver(&h, pod.id, None).await;
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE);
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// A box repriced at the door
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// order-intake's repricing: a fixed answer, and what it was asked.
+#[derive(Default, Clone)]
+struct Pricing {
+    refuse: Option<(u16, &'static str)>,
+    asked: Arc<Mutex<Vec<BoxPriceRequest>>>,
+}
+
+#[async_trait]
+impl BoxPricing for Pricing {
+    async fn box_sizes(&self, _shipment_id: Uuid) -> anyhow::Result<BoxPriceAnswer> {
+        Ok(self.answer(serde_json::json!({ "sizes": [], "boxes": 1, "currency": "AED", "total_cents": 9_000 })))
+    }
+    async fn box_price(&self, _shipment_id: Uuid, request: &BoxPriceRequest) -> anyhow::Result<BoxPriceAnswer> {
+        self.asked.lock().unwrap().push(request.clone());
+        Ok(self.answer(serde_json::json!({ "total_cents": 12_000, "currency": "AED", "rows": [], "changed": true })))
+    }
+}
+
+impl Pricing {
+    fn answer(&self, body: Value) -> BoxPriceAnswer {
+        match self.refuse {
+            Some((status, code)) => BoxPriceAnswer::Refused {
+                status,
+                body: serde_json::json!({ "error": { "code": code, "message": "no" } }),
+            },
+            None => BoxPriceAnswer::Ok(body),
+        }
+    }
+}
+
+/// An open pickup of a box with 9000 to collect.
+async fn open_pickup(h: &TestHarness, pickups: &InMemoryPickupRepo) -> Uuid {
+    *h.booking.box_due.lock().unwrap() = Some(9_000);
+    let mut pop = ProofOfPickup::new(
+        h.tenant_id, Uuid::new_v4(), Uuid::new_v4(), h.driver_id,
+        14.5995, 120.9842, true, false, None, "standard".into(), None, None,
+    );
+    pop.due_cents = Some(9_000);
+    pop.due_currency = Some("AED".into());
+    pickups.save(&pop).await.unwrap();
+    pop.id
+}
+
+async fn on(h: &TestHarness, pickups: &InMemoryPickupRepo, req: Request<Body>) -> (StatusCode, Value) {
+    let r = h.build_app_with(pickups.clone()).oneshot(req).await.unwrap();
+    let status = r.status();
+    let bytes = axum::body::to_bytes(r.into_body(), usize::MAX).await.unwrap();
+    (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+}
+
+fn price(h: &TestHarness, pop: Uuid, agreed: Option<i64>) -> Request<Body> {
+    send(h, Method::POST, format!("/v1/pickups/{pop}/box-price"),
+        serde_json::json!({ "size_ids": ["xl"], "agreed_total_cents": agreed }))
+}
+
+async fn due_of(pickups: &InMemoryPickupRepo, h: &TestHarness, pop: Uuid) -> Option<i64> {
+    pickups.find_by_id(h.tenant_id, pop).await.unwrap().unwrap().due_cents
+}
+
+#[tokio::test]
+async fn only_an_agreed_price_changes_what_is_due() {
+    let h = TestHarness::new();
+    let pickups = InMemoryPickupRepo::default();
+    let pop = open_pickup(&h, &pickups).await;
+
+    let get = send(&h, Method::GET, format!("/v1/pickups/{pop}/box-sizes"), Value::Null);
+    let (s, b) = on(&h, &pickups, get).await;
+    assert_eq!((s, b["data"]["total_cents"].as_i64()), (StatusCode::OK, Some(9_000)), "{b}");
+
+    let (s, b) = on(&h, &pickups, price(&h, pop, None)).await;
+    assert_eq!((s, b["data"]["total_cents"].as_i64()), (StatusCode::OK, Some(12_000)), "{b}");
+    assert_eq!(due_of(&pickups, &h, pop).await, Some(9_000));
+
+    let (s, _) = on(&h, &pickups, price(&h, pop, Some(12_000))).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(due_of(&pickups, &h, pop).await, Some(12_000));
+    let asked = h.pricing.asked.lock().unwrap();
+    assert_eq!((asked[1].agreed_total_cents, asked[1].actor_id), (Some(12_000), h.driver_id));
+}
+
+#[tokio::test]
+async fn a_refused_price_is_passed_on_and_nothing_is_stored() {
+    for refusal in [(409, "PRICE_CHANGED"), (409, "NOT_REPRICEABLE"), (503, "SERVICE_UNAVAILABLE")] {
+        let mut h = TestHarness::new();
+        h.pricing.refuse = Some(refusal);
+        let pickups = InMemoryPickupRepo::default();
+        let pop = open_pickup(&h, &pickups).await;
+        let (s, b) = on(&h, &pickups, price(&h, pop, Some(12_000))).await;
+        assert_eq!((s.as_u16(), b["error"]["code"].as_str()), (refusal.0, Some(refusal.1)), "{b}");
+        assert_eq!(b["error"]["message"], "no");
+        assert_eq!(due_of(&pickups, &h, pop).await, Some(9_000));
+    }
+}
+
+#[tokio::test]
+async fn only_the_holder_of_an_open_pickup_may_reprice() {
+    let h = TestHarness::new();
+    let pickups = InMemoryPickupRepo::default();
+    let pop = open_pickup(&h, &pickups).await;
+    let other = Request::builder().method(Method::POST).uri(format!("/v1/pickups/{pop}/box-price"))
+        .header(header::AUTHORIZATION, format!("Bearer {}", h.make_jwt_as(Uuid::new_v4(), &["driver"])))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(TestHarness::jbody(&serde_json::json!({ "size_ids": ["xl"] }))).unwrap();
+    assert_eq!(on(&h, &pickups, other).await.0, StatusCode::FORBIDDEN);
+
+    pickups.store.lock().unwrap().get_mut(&pop).unwrap().submit();
+    let (s, _) = on(&h, &pickups, price(&h, pop, None)).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(h.pricing.asked.lock().unwrap().is_empty());
+}
+
+/// order-intake stored the new price and pod did not: the amount is read again.
+#[tokio::test]
+async fn an_agreed_price_pod_missed_is_accepted_at_submit() {
+    let h = TestHarness::new();
+    let pickups = InMemoryPickupRepo::default();
+    let pop = open_pickup(&h, &pickups).await;
+    *h.booking.box_due.lock().unwrap() = Some(12_000);
+    let body = |cash: i64| serde_json::json!({ "pop_id": pop, "scanned_barcode": "CM-1", "cash_collected_cents": cash });
+
+    let (s, b) = on(&h, &pickups, put(&h, format!("/v1/pops/{pop}/submit"), body(11_000))).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{b}");
+    assert!(b["error"]["message"].as_str().unwrap().contains("12000"), "{b}");
+
+    let (s, b) = on(&h, &pickups, put(&h, format!("/v1/pops/{pop}/submit"), body(12_000))).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(due_of(&pickups, &h, pop).await, Some(12_000));
+}
+
+/// An air box is booked as `express`; its cash is the amount due.
+#[tokio::test]
+async fn an_express_pickup_takes_exactly_what_is_due() {
+    let h = TestHarness::new();
+    let pickups = InMemoryPickupRepo::default();
+    *h.booking.box_due.lock().unwrap() = Some(5_000);
+    let mut pop = ProofOfPickup::new(
+        h.tenant_id, Uuid::new_v4(), Uuid::new_v4(), h.driver_id,
+        14.5995, 120.9842, true, false, None, "express".into(), None, None,
+    );
+    pop.due_cents = Some(5_000);
+    pop.due_currency = Some("AED".into());
+    pickups.save(&pop).await.unwrap();
+    let id = pop.id;
+    for (cash, want) in [(4_000, StatusCode::UNPROCESSABLE_ENTITY), (5_000, StatusCode::OK)] {
+        let body = serde_json::json!({ "pop_id": id, "scanned_barcode": "CM-1", "cash_collected_cents": cash });
+        let (s, b) = on(&h, &pickups, put(&h, format!("/v1/pops/{id}/submit"), body)).await;
+        assert_eq!(s, want, "{b}");
+    }
+}
+
+#[tokio::test]
+async fn packing_evidence_is_a_real_signature_or_an_uploaded_photo() {
+    let h = packing(4_500);
+    let pod = open_delivery(&h, false).await;
+    let set = |signature: Option<&str>, key: Option<String>| {
+        let mut store = h.pod_repo.store.lock().unwrap();
+        let p = store.get_mut(&pod).unwrap();
+        p.signature_data = signature.map(str::to_owned);
+        p.photos = key.into_iter().map(|s3_key| PodPhoto {
+            id: Uuid::new_v4(), s3_key, content_type: "image/jpeg".into(), size_bytes: 1,
+            uploaded_at: chrono::Utc::now(),
+        }).collect();
+    };
+    let own = format!("{}a.jpg", h.pod_repo.store.lock().unwrap()[&pod].upload_key_prefix());
+
+    for blank in ["", "   "] {
+        set(Some(blank), None);
+        assert_eq!(deliver(&h, pod, Some(4_500)).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+    set(None, Some("pod/elsewhere.jpg".into()));
+    assert_eq!(deliver(&h, pod, Some(4_500)).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+
+    set(None, Some(own));
+    *h.storage.empty.lock().unwrap() = true;
+    assert_eq!(deliver(&h, pod, Some(4_500)).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    *h.storage.unreachable.lock().unwrap() = true;
+    assert_eq!(deliver(&h, pod, Some(4_500)).await.0, StatusCode::SERVICE_UNAVAILABLE);
+
+    *h.storage.unreachable.lock().unwrap() = false;
+    *h.storage.empty.lock().unwrap() = false;
+    let (s, b) = deliver(&h, pod, Some(4_500)).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+}
+
+/// The door price reached order-intake but was not stored here.
+#[tokio::test]
+async fn the_stored_amount_is_checked_against_the_booking_even_when_the_cash_matches_it() {
+    let h = TestHarness::new();
+    let pickups = InMemoryPickupRepo::default();
+    let pop = open_pickup(&h, &pickups).await;
+    let submit = || {
+        put(&h, format!("/v1/pops/{pop}/submit"),
+            serde_json::json!({ "pop_id": pop, "scanned_barcode": "CM-1", "cash_collected_cents": 9_000 }))
+    };
+
+    *h.booking.box_due.lock().unwrap() = Some(12_000);
+    let (s, b) = on(&h, &pickups, submit()).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{b}");
+    assert!(b["error"]["message"].as_str().unwrap().contains("12000"), "{b}");
+
+    // order-intake away: the stored amount stands.
+    *h.booking.down.lock().unwrap() = true;
+    let (s, b) = on(&h, &pickups, submit()).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
 }

@@ -2726,6 +2726,24 @@ mod partner_box {
     }
 
     #[tokio::test]
+    async fn an_ordinary_parcel_passes_over_partners_drivers() {
+        let (shipment, queue) = queued(Uuid::new_v4());
+        queue.store.lock().unwrap().get_mut(&shipment).unwrap().partner_carrier_id = None;
+        let linked = || driver(Uuid::new_v4(), Some(Uuid::new_v4()), 0.1);
+
+        let (status, json) = dispatch(&queue, vec![linked()], quick(shipment), serde_json::json!({})).await;
+        assert_ne!(status, StatusCode::OK);
+        assert!(json.to_string().contains("Only partners' drivers are nearby"), "{json}");
+        assert_eq!(queue.store.lock().unwrap()[&shipment].status, "pending");
+
+        let ours = Uuid::new_v4();
+        let drivers = vec![linked(), driver(ours, None, 9.0)];
+        let (status, json) = dispatch(&queue, drivers, quick(shipment), serde_json::json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(json["data"]["driver_id"].as_str().unwrap(), ours.to_string());
+    }
+
+    #[tokio::test]
     async fn a_dispatcher_naming_a_driver_is_not_restricted() {
         let (shipment, queue) = queued(Uuid::new_v4());
         let body = serde_json::json!({ "preferred_driver_id": Uuid::new_v4() });

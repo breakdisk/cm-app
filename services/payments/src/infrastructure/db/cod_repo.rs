@@ -139,6 +139,48 @@ impl CodRepository for PgCodRepository {
         Ok(inserted)
     }
 
+    async fn debit_cash(
+        &self,
+        tenant_id:    &TenantId,
+        driver_id:    Uuid,
+        amount_cents: i64,
+        shipment_id:  Uuid,
+        pod_id:       Uuid,
+    ) -> anyhow::Result<bool> {
+        let mut tx = self.pool.begin().await?;
+        // Once per shipment: a second proof waits here, then finds the first.
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(format!("cash:{}:{shipment_id}", tenant_id.inner()))
+            .execute(&mut *tx)
+            .await?;
+        let debited: Option<Uuid> = sqlx::query_scalar(
+            "SELECT l.driver_id FROM payments.driver_ledger_entries e
+               JOIN payments.driver_ledgers l ON l.id = e.ledger_id
+              WHERE l.tenant_id = $1 AND e.shipment_id = $2 AND e.kind = 'cod_debit'
+              LIMIT 1",
+        )
+        .bind(tenant_id.inner())
+        .bind(shipment_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some(holder) = debited {
+            if holder != driver_id {
+                tracing::error!(%shipment_id, %pod_id, %driver_id, %holder,
+                    "cash of one shipment reported by two drivers — kept with the first");
+            }
+            return Ok(false);
+        }
+        let written = crate::infrastructure::db::driver_cash_repo::debit_delivery(
+            &mut tx, tenant_id.inner(), driver_id, amount_cents, shipment_id, pod_id,
+        )
+        .await?;
+        // Dropped otherwise, which undoes the balance.
+        if written {
+            tx.commit().await?;
+        }
+        Ok(written)
+    }
+
     async fn is_announced(&self, id: Uuid) -> anyhow::Result<bool> {
         Ok(sqlx::query_scalar("SELECT announced FROM payments.cod_collections WHERE id = $1")
             .bind(id)

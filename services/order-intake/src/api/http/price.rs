@@ -103,6 +103,7 @@ impl PriceRequest {
                 length_cm: p.length_cm,
                 width_cm: p.width_cm,
                 height_cm: p.height_cm,
+                size_id: None,
             })
             .collect();
         BoxOfferQuery {
@@ -118,6 +119,7 @@ impl PriceRequest {
                 province: self.destination.province.clone(),
             },
             boxes: boxes_of(declared, self.piece_count, self.weight_grams),
+            rate_version: None,
         }
     }
 }

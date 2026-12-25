@@ -547,6 +547,9 @@ fn build_test_server_with_publisher_and_payments(
         pool: sqlx::postgres::PgPoolOptions::new()
             .connect_lazy("postgres://unused:unused@127.0.0.1:1/unused")
             .expect("lazy pool construction is infallible"),
+            box_repo: std::sync::Arc::new(logisticos_order_intake::infrastructure::db::box_orders::PgBoxOrderRepository {
+                pool: sqlx::postgres::PgPoolOptions::new().connect_lazy("postgres://unused:unused@127.0.0.1:1/unused").expect("lazy pool"),
+            }),
     };
     let app = router(state);
 
@@ -589,6 +592,9 @@ fn build_test_server_with_payment_disabled(
         pool: sqlx::postgres::PgPoolOptions::new()
             .connect_lazy("postgres://unused:unused@127.0.0.1:1/unused")
             .expect("lazy pool construction is infallible"),
+            box_repo: std::sync::Arc::new(logisticos_order_intake::infrastructure::db::box_orders::PgBoxOrderRepository {
+                pool: sqlx::postgres::PgPoolOptions::new().connect_lazy("postgres://unused:unused@127.0.0.1:1/unused").expect("lazy pool"),
+            }),
     };
     let app = router(state);
 
@@ -3699,6 +3705,9 @@ mod promo_booking {
             pool: sqlx::postgres::PgPoolOptions::new()
                 .connect_lazy("postgres://unused:unused@127.0.0.1:1/unused")
                 .expect("lazy pool construction is infallible"),
+                box_repo: std::sync::Arc::new(logisticos_order_intake::infrastructure::db::box_orders::PgBoxOrderRepository {
+                    pool: sqlx::postgres::PgPoolOptions::new().connect_lazy("postgres://unused:unused@127.0.0.1:1/unused").expect("lazy pool"),
+                }),
         };
         (TestClient::new(router(state)), JwtService::new(TEST_JWT_SECRET, 3600, 86400))
     }
@@ -3896,6 +3905,9 @@ mod home_moves {
             pool: sqlx::postgres::PgPoolOptions::new()
                 .connect_lazy("postgres://unused:unused@127.0.0.1:1/unused")
                 .expect("lazy pool construction is infallible"),
+                box_repo: std::sync::Arc::new(logisticos_order_intake::infrastructure::db::box_orders::PgBoxOrderRepository {
+                    pool: sqlx::postgres::PgPoolOptions::new().connect_lazy("postgres://unused:unused@127.0.0.1:1/unused").expect("lazy pool"),
+                }),
         };
         (TestClient::new(router(state)), JwtService::new(TEST_JWT_SECRET, 3600, 86400))
     }
@@ -4304,6 +4316,9 @@ mod scope_over_http {
             query,
             jwt: Arc::new(JwtService::new(TEST_JWT_SECRET, 3600, 86400)),
             pool: pool.clone(),
+            box_repo: std::sync::Arc::new(logisticos_order_intake::infrastructure::db::box_orders::PgBoxOrderRepository {
+                pool: sqlx::postgres::PgPoolOptions::new().connect_lazy("postgres://unused:unused@127.0.0.1:1/unused").expect("lazy pool"),
+            }),
         };
         Some(Pg {
             server: TestClient::new(router(state)),
@@ -4476,6 +4491,7 @@ mod billing_names_the_tenant {
 }
 
 mod points;
+mod box_orders;
 mod partner_box;
 
 // ── One server price for a box ───────────────────────────────────────────────

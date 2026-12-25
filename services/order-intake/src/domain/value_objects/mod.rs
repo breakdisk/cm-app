@@ -12,6 +12,7 @@ pub use geocoding::{AddressParts, GeocodedAddress, GeocodingRecord, PROVIDER_CUS
 pub mod cancel_authority;
 pub mod cancellation_policy;
 pub mod box_offer;
+pub mod box_order;
 pub mod customer_price;
 pub mod home_move;
 pub mod service_promise;
@@ -30,6 +31,8 @@ pub enum ServiceType {
     /// A whole home or office, priced by `home_move` and booked only through
     /// `POST /v1/shipments/home`.
     HomeMove,
+    /// Boxes and packing brought to a customer, created only by a box order.
+    PackingDelivery,
 }
 
 impl ServiceType {
@@ -41,6 +44,7 @@ impl ServiceType {
             Self::Balikbayan => "balikbayan",
             Self::International => "international",
             Self::HomeMove => "home_move",
+            Self::PackingDelivery => box_order::PACKING_SERVICE,
         }
     }
 
@@ -64,6 +68,7 @@ impl ServiceType {
             "balikbayan"    => Ok(Self::Balikbayan),
             "international" => Ok(Self::International),
             "home_move"     => Ok(Self::HomeMove),
+            box_order::PACKING_SERVICE => Ok(Self::PackingDelivery),
             other => Err(format!("Unknown service type: {other}")),
         }
     }

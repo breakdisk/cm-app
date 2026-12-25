@@ -194,6 +194,9 @@ pub async fn get_quote(
     Json(req): Json<QuoteRequest>,
 ) -> Result<(StatusCode, Json<QuoteResponse>), AppError> {
     let service_type = ServiceType::parse(&req.service_type).map_err(AppError::Validation)?;
+    if service_type == ServiceType::PackingDelivery {
+        return Err(AppError::Validation("Packing is priced by its box order".into()));
+    }
 
     let is_move = req.origin.is_some() && req.destination.is_some();
     // A customer's parcel or box is quoted as `/price` prices it.

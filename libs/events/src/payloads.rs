@@ -86,6 +86,9 @@ pub struct ShipmentCreated {
     /// The partner whose rate a box was booked at; its drivers get the pickup.
     #[serde(default)]
     pub partner_carrier_id:   Option<Uuid>,
+    /// The day the driver is to come; no one is sent before it.
+    #[serde(default)]
+    pub visit_on:             Option<chrono::NaiveDate>,
     pub shipment_id:          Uuid,
     pub merchant_id:          Uuid,
     pub customer_id:          Uuid,

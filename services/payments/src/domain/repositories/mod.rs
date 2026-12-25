@@ -69,6 +69,15 @@ pub trait CodRepository: Send + Sync {
     /// A new collection and the driver's debit for it, together. `false` when
     /// the shipment already has a collection, and nothing is written.
     async fn record_collected(&self, cod: &CodCollection) -> anyhow::Result<bool>;
+    /// Cash no merchant is owed: the driver's debit alone, once per shipment.
+    async fn debit_cash(
+        &self,
+        tenant_id:    &TenantId,
+        driver_id:    Uuid,
+        amount_cents: i64,
+        shipment_id:  Uuid,
+        pod_id:       Uuid,
+    ) -> anyhow::Result<bool>;
     /// Whether `cod.collected` has been published for the collection.
     async fn is_announced(&self, id: Uuid) -> anyhow::Result<bool>;
     async fn mark_announced(&self, id: Uuid) -> anyhow::Result<()>;
@@ -185,6 +194,8 @@ pub struct ShipmentBillingDto {
     pub total_cents:          i64,
     /// The price fixed at booking; `total_cents` is it, everything included.
     pub fee_cents:            Option<i64>,
+    /// The booking's service; `None` from an order-intake that does not say.
+    pub service_code:         Option<String>,
     /// The booking's own flag; `None` from an order-intake that does not say.
     pub booked_by_customer:   Option<bool>,
     /// Who booked, and so pays -- not the recipient. `None` where not stored.

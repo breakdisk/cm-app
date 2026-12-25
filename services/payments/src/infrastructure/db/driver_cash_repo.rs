@@ -33,6 +33,23 @@ pub(crate) async fn debit_cod(
     tx:  &mut Transaction<'_, Postgres>,
     cod: &CodCollection,
 ) -> anyhow::Result<()> {
+    let written = debit_delivery(
+        tx, cod.tenant_id.inner(), cod.driver_id, cod.amount.amount, cod.shipment_id, cod.pod_id,
+    )
+    .await?;
+    anyhow::ensure!(written, "proof {} is already debited", cod.pod_id);
+    Ok(())
+}
+
+/// `false`: this proof is already on the driver; the caller must not commit.
+pub(crate) async fn debit_delivery(
+    tx:           &mut Transaction<'_, Postgres>,
+    tenant_id:    Uuid,
+    driver_id:    Uuid,
+    amount_cents: i64,
+    shipment_id:  Uuid,
+    pod_id:       Uuid,
+) -> anyhow::Result<bool> {
     sqlx::query(
         "INSERT INTO payments.driver_ledgers (tenant_id, driver_id)
          VALUES ($1, $2)
@@ -40,8 +57,8 @@ pub(crate) async fn debit_cod(
              WHERE status = 'open'
          DO NOTHING",
     )
-    .bind(cod.tenant_id.inner())
-    .bind(cod.driver_id)
+    .bind(tenant_id)
+    .bind(driver_id)
     .execute(&mut **tx)
     .await?;
 
@@ -51,24 +68,26 @@ pub(crate) async fn debit_cod(
           WHERE tenant_id = $1 AND driver_id = $2 AND shift_id IS NULL AND status = 'open'
           RETURNING id",
     )
-    .bind(cod.tenant_id.inner())
-    .bind(cod.driver_id)
-    .bind(cod.amount.amount)
+    .bind(tenant_id)
+    .bind(driver_id)
+    .bind(amount_cents)
     .fetch_one(&mut **tx)
     .await?;
 
-    sqlx::query(
+    let written = sqlx::query(
         "INSERT INTO payments.driver_ledger_entries
              (ledger_id, kind, amount_cents, shipment_id, reference, created_at)
-         VALUES ($1, 'cod_debit', $2, $3, $4, clock_timestamp())",
+         VALUES ($1, 'cod_debit', $2, $3, $4, clock_timestamp())
+         ON CONFLICT (reference) WHERE kind = 'cod_debit' DO NOTHING",
     )
     .bind(ledger_id)
-    .bind(cod.amount.amount)
-    .bind(cod.shipment_id)
-    .bind(cod.pod_id.to_string())
+    .bind(amount_cents)
+    .bind(shipment_id)
+    .bind(pod_id.to_string())
     .execute(&mut **tx)
-    .await?;
-    Ok(())
+    .await?
+    .rows_affected() == 1;
+    Ok(written)
 }
 
 pub struct PgDriverCashRepository {

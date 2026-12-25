@@ -206,6 +206,9 @@ pub fn gross_rows(i: &PriceInput) -> Result<(Vec<PriceRow>, &'static str), Strin
     if i.service == ServiceType::HomeMove {
         return Err("A move is priced by its own quote".into());
     }
+    if i.service == ServiceType::PackingDelivery {
+        return Err("Packing is priced by its box order".into());
+    }
     if i.pieces.len() > 999 || i.piece_count.is_some_and(|n| n > 999) {
         return Err("Shipment cannot exceed 999 pieces.".into());
     }

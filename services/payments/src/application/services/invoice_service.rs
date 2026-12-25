@@ -285,7 +285,7 @@ impl InvoiceService {
         Ok(Some(invoice))
     }
 
-    /// The receipt of a box paid in cash at pickup.
+    /// The receipt of a box paid in cash at pickup, or of packing paid at the door.
     /// Same derived id as at delivery, so whichever is second does nothing.
     pub async fn issue_pickup_receipt(
         &self,

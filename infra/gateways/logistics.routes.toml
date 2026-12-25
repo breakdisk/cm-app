@@ -64,6 +64,9 @@ upstream = "identity"
 prefix = "/v1/shipments"
 upstream = "order_intake"
 [[routes]]
+prefix = "/v1/box-orders"
+upstream = "order_intake"
+[[routes]]
 prefix = "/v1/orders"
 upstream = "order_intake"
 [[routes]]
@@ -167,6 +170,9 @@ prefix = "/v1/pod"
 upstream = "pod"
 [[routes]]
 prefix = "/v1/pops"
+upstream = "pod"
+[[routes]]
+prefix = "/v1/pickups"
 upstream = "pod"
 [[routes]]
 prefix = "/v1/otps"

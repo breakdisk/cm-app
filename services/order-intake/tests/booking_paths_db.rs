@@ -137,6 +137,9 @@ async fn app_with(pool: &PgPool, discounter: Option<Arc<dyn Discounter>>) -> (Ro
         query: Arc::new(ShipmentQueryService::new(repo)),
         jwt: Arc::new(JwtService::new(JWT_SECRET, 3600, 86400)),
         pool: pool.clone(),
+        box_repo: std::sync::Arc::new(logisticos_order_intake::infrastructure::db::box_orders::PgBoxOrderRepository {
+            pool: sqlx::postgres::PgPoolOptions::new().connect_lazy("postgres://unused:unused@127.0.0.1:1/unused").expect("lazy pool"),
+        }),
     };
     (router(state), JwtService::new(JWT_SECRET, 3600, 86400))
 }
@@ -257,7 +260,8 @@ fn every_service_type() -> Vec<ServiceType> {
         ServiceType::SameDay => Some(ServiceType::Balikbayan),
         ServiceType::Balikbayan => Some(ServiceType::International),
         ServiceType::International => Some(ServiceType::HomeMove),
-        ServiceType::HomeMove => None,
+        ServiceType::HomeMove => Some(ServiceType::PackingDelivery),
+        ServiceType::PackingDelivery => None,
     })
     .collect()
 }

@@ -41,6 +41,8 @@ struct BillingResponse {
     #[serde(default)]
     fee_cents:            Option<i64>,
     #[serde(default)]
+    service_code:         Option<String>,
+    #[serde(default)]
     booked_by_customer:   Option<bool>,
     #[serde(default)]
     booker_name:          Option<String>,
@@ -78,6 +80,7 @@ impl ShipmentBillingSource for OrderIntakeClient {
             insurance_cents:      resp.insurance,
             total_cents:          resp.total,
             fee_cents:            resp.fee_cents,
+            service_code:         resp.service_code,
             booked_by_customer:   resp.booked_by_customer,
             booker_name:          resp.booker_name,
             booker_phone:         resp.booker_phone,

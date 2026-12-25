@@ -323,6 +323,7 @@ pub async fn run() -> anyhow::Result<()> {
         query,
         jwt,
         pool: pool_for_dims,
+        box_repo: Arc::new(crate::infrastructure::db::box_orders::PgBoxOrderRepository { pool: pool.clone() }),
     };
     // The priority waitlist: every minute, lapse unclaimed holds and offer
     // opened windows to the queue, first come first served.

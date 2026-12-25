@@ -4,6 +4,9 @@
 //! `collected` status and emits `cod.collected`. That's it.
 //!
 //! **What this service does NOT do:** credit the merchant wallet.
+//! A packing delivery is the exception: that cash is the platform's own, so only
+//! the driver's ledger is debited, with no collection row and no event.
+//!
 //! Wallet credit happens in `CodRemittanceService::confirm_batch` once the
 //! physical cash has been handed to finance. Collection and remittance are
 //! intentionally decoupled — a driver carrying cash is not yet the platform's
@@ -42,11 +45,12 @@ impl CodService {
     /// when a driver reports COD collection on a delivered shipment.
     ///
     /// Records the collection; does NOT credit the merchant wallet.
+    /// `true`: it was a packing delivery, whose receipt the caller issues.
     pub async fn reconcile_cod(
         &self,
         tenant_id: &TenantId,
         cmd: ReconcileCodCommand,
-    ) -> AppResult<()> {
+    ) -> AppResult<bool> {
         if cmd.amount_cents <= 0 {
             return Err(AppError::BusinessRule("COD amount must be positive".into()));
         }
@@ -66,14 +70,34 @@ impl CodService {
                     shipment_id = %cmd.shipment_id,
                     "COD already recorded for shipment — skipping",
                 );
-                return Ok(());
+                return Ok(false);
             }
             let awb = self.shipment(cmd.shipment_id).await?.awb;
-            return self.announce(&saved, awb, &cmd).await;
+            self.announce(&saved, awb, &cmd).await?;
+            return Ok(false);
         }
 
         // Resolve merchant owner of the shipment from order-intake.
         let shipment = self.shipment(cmd.shipment_id).await?;
+        if shipment.service_code.as_deref() == Some("packing_delivery") {
+            // Only the driver's proof says who took this cash and how much.
+            if cmd.manual {
+                return Err(AppError::BusinessRule(
+                    "The cash of this shipment is recorded by its proof of delivery".into(),
+                ));
+            }
+            if let Some(fee) = shipment.fee_cents.filter(|fee| *fee != cmd.amount_cents) {
+                // pod refuses this, so the driver's report is what was taken.
+                tracing::error!(shipment_id = %cmd.shipment_id, pod_id = %cmd.pod_id, fee_cents = fee,
+                    collected_cents = cmd.amount_cents,
+                    "packing cash differs from the booked fee — recording what was collected");
+            }
+            self.cod_repo
+                .debit_cash(tenant_id, cmd.driver_id, cmd.amount_cents, cmd.shipment_id, cmd.pod_id)
+                .await
+                .map_err(AppError::Internal)?;
+            return Ok(true);
+        }
         let cod = CodCollection::new(
             tenant_id.clone(),
             MerchantId::from_uuid(shipment.merchant_id),
@@ -84,9 +108,10 @@ impl CodService {
         );
 
         if !self.cod_repo.record_collected(&cod).await.map_err(AppError::Internal)? {
-            return Ok(()); // another delivery of this event recorded it
+            return Ok(false); // another delivery of this event recorded it
         }
-        self.announce(&cod, shipment.awb, &cmd).await
+        self.announce(&cod, shipment.awb, &cmd).await?;
+        Ok(false)
     }
 
     /// ShipmentBillingSource is our existing port; reusing it avoids a second

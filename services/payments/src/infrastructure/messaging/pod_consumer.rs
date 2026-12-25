@@ -1,6 +1,7 @@
 //! Kafka consumer for `logisticos.pod.captured`.
 //!
-//! On each event:
+//! A packing delivery's cash goes on the driver only, and its receipt follows
+//! the booking. Otherwise, on each event:
 //!  1. If COD was collected (`cod_amount_cents > 0`), calls `CodService::reconcile_cod`.
 //!  2. If the shipment was booked by a customer (`booked_by_customer == true`),
 //!     calls `InvoiceService::issue_payment_receipt` to issue and capture a
@@ -86,7 +87,7 @@ pub(crate) async fn handle_pod_captured(
             cod_cents   = payload.cod_amount_cents,
             "Reconciling COD from pod.captured"
         );
-        cod_service
+        let packing = cod_service
             .reconcile_cod(
                 &tenant_id,
                 ReconcileCodCommand {
@@ -98,10 +99,26 @@ pub(crate) async fn handle_pod_captured(
                     // "cod_receipt" WhatsApp without a cross-service customer lookup.
                     customer_phone: payload.customer_phone.clone(),
                     customer_name:  payload.customer_name.clone(),
+                    manual:         false,
                 },
             )
             .await
             .map_err(|e| anyhow::anyhow!("COD reconciliation failed: {e:?}"))?;
+
+        // Who booked and pays is the booking's answer, not the driver's phone's.
+        if packing {
+            let paid_at = chrono::DateTime::parse_from_rfc3339(&payload.captured_at)
+                .map(|t| t.with_timezone(&chrono::Utc))
+                .unwrap_or_else(|_| chrono::Utc::now());
+            let tenant_code = Some(payload.tenant_code.clone())
+                .filter(|c| !c.is_empty())
+                .unwrap_or_else(|| "PH1".to_owned());
+            invoice_service
+                .issue_pickup_receipt(&tenant_id, payload.shipment_id, tenant_code, paid_at)
+                .await
+                .map_err(|e| anyhow::anyhow!("Payment receipt for packing failed: {e:?}"))?;
+            return Ok(());
+        }
     } else {
         tracing::debug!(pod_id = %payload.pod_id, "POD captured — no COD");
     }

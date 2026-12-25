@@ -317,7 +317,7 @@ impl RouteTable {
             "/v1/push-tokens", "/v1/public", "/v1/pickup-addresses", "/v1/pricing/features",
         ]));
         rules.extend(plain(OrderIntake, &[
-            "/v1/shipments", "/v1/orders", "/v1/address", "/v1/accessorials",
+            "/v1/shipments", "/v1/box-orders", "/v1/orders", "/v1/address", "/v1/accessorials",
         ]));
         rules.extend(plain(Dispatch, &[
             "/v1/routes", "/v1/queue", "/v1/assignments", "/v1/offers",
@@ -333,7 +333,7 @@ impl RouteTable {
             "/v1/store-parcels",
         ]));
         rules.extend(plain(Carrier, &["/v1/carriers", "/v1/marketplace", "/v1/store-partners"]));
-        rules.extend(plain(Pod, &["/v1/pod", "/v1/pops", "/v1/otps"]));
+        rules.extend(plain(Pod, &["/v1/pod", "/v1/pops", "/v1/pickups", "/v1/otps"]));
         rules.extend(plain(Payments, &[
             "/v1/payments", "/v1/invoices", "/v1/wallet", "/v1/cod", "/v1/subscriptions",
             "/v1/partner-ledger", "/v1/partner-settlements",

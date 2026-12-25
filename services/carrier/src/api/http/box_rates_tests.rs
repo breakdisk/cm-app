@@ -4,8 +4,10 @@ use std::sync::Arc;
 
 use axum::{
     body::Body,
+    extract::{Path, Query, State},
     http::{header, Method, Request, StatusCode},
     middleware::Next,
+    Json,
 };
 use logisticos_auth::{claims::Claims, rbac::default_permissions_for_role};
 use logisticos_types::TenantId;
@@ -13,6 +15,7 @@ use serde_json::{json, Value};
 use tower::ServiceExt;
 use uuid::Uuid;
 
+use super::box_offers::{internal_box_offers, internal_box_sizes, InternalBoxOffers, SizesQuery};
 use crate::domain::box_rates::{tests::card_json, BoxRates};
 use crate::domain::entities::{Carrier, SlaCommitment};
 use crate::infrastructure::adapters::AdapterRegistry;
@@ -238,4 +241,104 @@ async fn reading_permission_alone_does_not_save() {
     let (s, b) = w.put(claims, w.mine, body(0)).await;
     assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
     assert_eq!(w.saved(), 0);
+}
+
+fn packing() -> Value {
+    json!({ "currency": "USD", "box_prices": { "xl": 10.0 }, "delivery_fee": 5.0, "taken_off_shipping": true })
+}
+
+#[tokio::test]
+async fn packing_is_saved_read_back_and_removed_by_null() {
+    let w = world();
+    let (s, b) = w.put(w.partner(), w.mine, body(0)).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert!(b.as_object().is_some_and(|o| o.get("packing") == Some(&Value::Null)), "{b}");
+
+    let mut with = body(1);
+    with["packing"] = packing();
+    let (s, b) = w.put(w.partner(), w.mine, with).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["packing"], packing());
+    let (_, read) = w.get(w.partner(), w.mine).await;
+    assert_eq!(read["packing"], packing());
+
+    let mut removed = body(2);
+    removed["packing"] = Value::Null;
+    let (s, b) = w.put(w.partner(), w.mine, removed).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["packing"], Value::Null);
+    // Nothing to lose any more, so a body without the key is fine.
+    let (s, b) = w.put(w.partner(), w.mine, body(3)).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+}
+
+#[tokio::test]
+async fn an_old_page_cannot_erase_packing() {
+    let w = world();
+    let mut with = body(0);
+    with["packing"] = packing();
+    w.put(w.partner(), w.mine, with).await;
+
+    let (s, b) = w.put(w.partner(), w.mine, body(1)).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{b}");
+    assert_eq!(b["error"]["code"], "VALIDATION_ERROR");
+    assert!(b["error"]["message"].as_str().is_some_and(|m| m.contains(
+        "These rates have packing prices this page does not know. Reload the page and save again."
+    )), "{b}");
+    assert_eq!(w.saved(), 1);
+}
+
+#[tokio::test]
+async fn the_sizes_of_a_saved_version_are_listed() {
+    let w = world();
+    w.put(w.partner(), w.mine, body(0)).await;
+    let mut next = body(1);
+    next["box_sizes"][0]["name"] = json!("Extra large");
+    w.put(w.partner(), w.mine, next).await;
+
+    let mut state = app_state(w.carriers.clone(), Arc::new(Market::default()), AdapterRegistry::new(), "s", None);
+    state.box_rates = w.cards.clone();
+    let ask = |tenant_id, rate_version| {
+        internal_box_sizes(State(state.clone()), Path(w.mine), Query(SizesQuery { tenant_id, rate_version }))
+    };
+    let Json(first) = ask(w.tenant, 1).await.expect("version 1");
+    assert_eq!(serde_json::to_value(first).expect("json"), json!({ "sizes": [
+        { "id": "xl", "name": "XL", "dimensions": "61×46×46 cm", "max_weight_kg": 25.0 },
+        { "id": "jumbo", "name": "Jumbo", "dimensions": "61×61×61 cm", "max_weight_kg": 30.0 },
+    ] }));
+    let Json(second) = ask(w.tenant, 2).await.expect("version 2");
+    assert_eq!(second.sizes[0].name, "Extra large");
+    assert!(ask(w.tenant, 3).await.is_err());
+    assert!(ask(Uuid::new_v4(), 1).await.is_err());
+}
+
+#[tokio::test]
+async fn a_saved_version_keeps_its_price() {
+    let w = world();
+    let mut first = body(0);
+    first["ph_delivery_zones"] = json!([]);
+    first["province_zone_map"] = json!([]);
+    let mut second = first.clone();
+    second["version"] = json!(1);
+    second["sea_cargo"][1]["prices"]["xl"] = json!(200);
+    w.put(w.partner(), w.mine, first).await;
+    w.put(w.partner(), w.mine, second).await;
+
+    let mut state = app_state(w.carriers.clone(), Arc::new(Market::default()), AdapterRegistry::new(), "s", None);
+    state.box_rates = w.cards.clone();
+    let ask = |rate_version: Option<i32>| {
+        let req: InternalBoxOffers = serde_json::from_value(json!({
+            "tenant_id": w.tenant, "currency": "USD", "mode": "sea", "carrier_id": w.mine,
+            "rate_version": rate_version,
+            "from": { "country_code": "US", "city": "Honolulu" }, "to": { "country_code": "PH" },
+            "boxes": [ { "weight_grams": 1000, "size_id": "xl" } ]
+        })).expect("request");
+        internal_box_offers(State(state.clone()), Json(req))
+    };
+    let Json(old) = ask(Some(1)).await.expect("old");
+    assert_eq!((old.offers[0].total_cents, old.offers[0].rate_version), (11_000, 1));
+    let Json(newest) = ask(None).await.expect("newest");
+    assert_eq!((newest.offers[0].total_cents, newest.offers[0].rate_version), (20_000, 2));
+    let Json(gone) = ask(Some(9)).await.expect("unknown version");
+    assert!(gone.offers.is_empty());
 }

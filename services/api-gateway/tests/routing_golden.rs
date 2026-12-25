@@ -64,6 +64,7 @@ const GOLDEN: &[(&str, Option<&str>)] = &[
         ("/v1/pricing/features/white_label/tiers", Some("http://identity")),
         // order-intake
         ("/v1/shipments/abc", Some("http://order-intake")),
+        ("/v1/box-orders/abc/ready", Some("http://order-intake")),
         ("/v1/orders", Some("http://order-intake")),
         ("/v1/address/autocomplete", Some("http://order-intake")),
         ("/v1/accessorials", Some("http://order-intake")),
@@ -101,6 +102,9 @@ const GOLDEN: &[(&str, Option<&str>)] = &[
         // pod
         ("/v1/pod/submit", Some("http://pod")),
         ("/v1/pops", Some("http://pod")),
+        ("/v1/pickups/abc/box-price", Some("http://pod")),
+        // Identity's saved addresses stay with identity.
+        ("/v1/pickup-addresses", Some("http://identity")),
         ("/v1/otps/verify", Some("http://pod")),
         // payments
         ("/v1/payments/intents", Some("http://payments")),

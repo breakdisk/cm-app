@@ -93,7 +93,8 @@ paths:
         "422":
           description: >-
             Validation failed: an invalid or half-given customer pin, or an
-            address part that exceeds its length limit (`VALIDATION_ERROR`).
+            address part that exceeds its length limit, or an idempotency_key
+            starting with `pack:` or `box:` (`VALIDATION_ERROR`).
             Never 400.
           content:
             application/json:
@@ -448,6 +449,187 @@ paths:
         "503":
           description: Dispatch could not be asked; nothing was written
 
+  /box-orders/packing-offers:
+    post:
+      operationId: listPackingOffers
+      tags: [Shipments]
+      summary: Partners selling packing at this address (customer, staff, a partner its own)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/PackingOffersRequest" }
+      responses:
+        "200":
+          description: OK
+        "503":
+          description: "The partners could not be asked"
+
+  /box-orders:
+    post:
+      operationId: createBoxOrder
+      tags: [Shipments]
+      summary: Order packing, or record a customer with their own boxes (staff and partner)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CreateBoxOrderRequest" }
+      responses:
+        "201":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/BoxOrder" }
+        "400":
+          description: "visit_on is outside today to today plus 60"
+        "409":
+          description: "PRICE_CHANGED (with price) or PARTNER_UNAVAILABLE"
+        "422":
+          description: "Invalid request"
+    get:
+      operationId: listBoxOrders
+      tags: [Shipments]
+      summary: The callers own orders (customer), its partners (partner) or the companys (staff)
+      parameters:
+        - { name: phone, in: query, schema: { type: string } }
+        - { name: state, in: query, schema: { $ref: "#/components/schemas/BoxOrderState" } }
+        - { name: limit, in: query, schema: { type: integer, default: 20, maximum: 100 } }
+        - { name: offset, in: query, schema: { type: integer, default: 0 } }
+      responses:
+        "200":
+          description: "data: BoxOrder[], total"
+
+  /box-orders/{id}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+    get:
+      operationId: getBoxOrder
+      tags: [Shipments]
+      summary: One order; not yours is not found
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/BoxOrder" }
+
+  /box-orders/{id}/ready/price:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+    post:
+      operationId: priceBoxOrderReady
+      tags: [Shipments]
+      summary: The price of sending these boxes
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ReadyRequest" }
+      responses:
+        "403":
+          description: "Needs the permission to book shipments"
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ReadyPrice" }
+        "409":
+          description: "BOX_ALREADY_SENT, NOT_READY or PARTNER_UNAVAILABLE"
+
+  /box-orders/{id}/ready:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+    post:
+      operationId: sendBoxOrderBoxes
+      tags: [Shipments]
+      summary: Send boxes as one shipment (recipient_name, recipient_phone, expected_fee_cents and idempotency_key required)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ReadyRequest" }
+      responses:
+        "403":
+          description: "Needs the permission to book shipments"
+        "201":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ShipmentResponse" }
+        "400":
+          description: "visit_on out of range"
+        "409":
+          description: "PRICE_CHANGED, PARTNER_UNAVAILABLE, BOX_ALREADY_SENT or NOT_READY"
+
+  /box-orders/{id}/cancel:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+    post:
+      operationId: cancelBoxOrder
+      tags: [Shipments]
+      summary: Cancel before the packing is delivered
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/BoxOrder" }
+        "422":
+          description: "Too late to cancel"
+
+  /box-orders/{id}/close:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+    post:
+      operationId: closeBoxOrder
+      tags: [Shipments]
+      summary: No more boxes are coming
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/BoxOrder" }
+        "422":
+          description: "No boxes are with the customer"
+
+  /internal/shipments/{id}/box-sizes:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+    get:
+      operationId: getRepriceSizes
+      tags: [Shipments]
+      summary: Internal (x-internal-secret). Sizes a partner sea box can be changed to
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RepriceSizes" }
+        "409":
+          description: "NOT_REPRICEABLE"
+
+  /internal/shipments/{id}/box-price:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+    post:
+      operationId: repriceBox
+      tags: [Shipments]
+      summary: Internal. The price with other sizes; stored only with agreed_total_cents
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/RepriceRequest" }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Repriced" }
+        "409":
+          description: "PRICE_CHANGED or NOT_REPRICEABLE"
 
 components:
   securitySchemes:
@@ -457,6 +639,129 @@ components:
       bearerFormat: JWT
 
   schemas:
+    BoxOrderState:
+      type: string
+      enum: [packing_ordered, with_customer, shipped, packing_failed, cancelled, closed]
+    PackingOffersRequest:
+      type: object
+      required: [address]
+      properties:
+        address:
+          type: object
+          required: [country_code]
+          properties: { country_code: { type: string }, city: { type: string } }
+    CreateBoxOrderRequest:
+      type: object
+      required: [carrier_id, origin_name, currency, rate_version, has_packing, boxes, address, expected_total_cents, idempotency_key]
+      properties:
+        carrier_id: { type: string, format: uuid }
+        origin_name: { type: string }
+        currency: { type: string, enum: [AED, PHP] }
+        rate_version: { type: integer }
+        has_packing: { type: boolean, description: "false: own boxes; staff and partner only" }
+        boxes:
+          type: array
+          description: 1 to 20 boxes in all
+          items: { type: object, properties: { size_id: { type: string }, count: { type: integer, minimum: 1 } } }
+        extras:
+          type: array
+          items: { type: object, properties: { id: { type: string }, qty: { type: integer, minimum: 1, maximum: 50 } } }
+        visit_on: { type: [string, "null"], format: date }
+        address: { $ref: "#/components/schemas/Address" }
+        customer_name: { type: string }
+        customer_phone: { type: string }
+        customer_email: { type: string, description: Optional }
+        expected_total_cents: { type: integer }
+        idempotency_key: { type: string, maxLength: 200 }
+    ReadyRequest:
+      type: object
+      required: [box_ids, freight_mode, destination, weights_grams]
+      properties:
+        box_ids: { type: array, items: { type: string, format: uuid } }
+        freight_mode: { type: string, enum: [sea, air] }
+        visit_on: { type: [string, "null"], format: date }
+        pickup_address: { $ref: "#/components/schemas/Address" }
+        recipient_name: { type: string }
+        recipient_phone: { type: string }
+        destination: { $ref: "#/components/schemas/Address" }
+        weights_grams: { type: array, items: { type: integer, minimum: 100, maximum: 150000 } }
+        description: { type: string }
+        declared_value_cents: { type: integer }
+        expected_fee_cents: { type: integer }
+        redeem_points: { type: boolean }
+        idempotency_key: { type: string, maxLength: 200 }
+    ReadyPrice:
+      type: object
+      description: The price fields of a booking, plus the two below
+      properties:
+        amount_cents: { type: integer }
+        currency: { type: string }
+        rows: { type: array, items: { $ref: "#/components/schemas/PriceRow" } }
+        price_held: { type: boolean }
+        transit_days: { type: string }
+    PriceRow:
+      type: object
+      properties: { label: { type: string }, note: { type: string }, amount_cents: { type: integer } }
+    BoxOrder:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        state: { $ref: "#/components/schemas/BoxOrderState" }
+        carrier_id: { type: string, format: uuid }
+        carrier_name: { type: string }
+        origin_name: { type: string }
+        currency: { type: string }
+        has_packing: { type: boolean }
+        taken_off_shipping: { type: boolean }
+        customer_name: { type: string }
+        customer_phone: { type: string }
+        address: { $ref: "#/components/schemas/Address" }
+        visit_on: { type: [string, "null"], format: date }
+        price_holds_until: { type: string, format: date }
+        created_at: { type: string, format: date-time }
+        packing:
+          type: [object, "null"]
+          properties:
+            total_cents: { type: integer }
+            rows: { type: array, items: { $ref: "#/components/schemas/PriceRow" } }
+            shipment_id: { type: [string, "null"] }
+            tracking_number: { type: [string, "null"] }
+            status: { type: [string, "null"] }
+        boxes:
+          type: array
+          items:
+            type: object
+            properties:
+              id: { type: string, format: uuid }
+              size_id: { type: string }
+              size_name: { type: string }
+              credit_cents: { type: integer }
+              shipment_id: { type: [string, "null"] }
+              tracking_number: { type: [string, "null"] }
+        can_ready: { type: boolean }
+        can_cancel: { type: boolean }
+        can_close: { type: boolean }
+    RepriceSizes:
+      type: object
+      properties:
+        sizes: { type: array, items: { type: object } }
+        boxes: { type: integer }
+        currency: { type: string }
+        total_cents: { type: integer }
+    RepriceRequest:
+      type: object
+      required: [size_ids, actor_id]
+      properties:
+        size_ids: { type: array, items: { type: string }, description: One per box }
+        agreed_total_cents: { type: integer }
+        actor_id: { type: string, format: uuid }
+    Repriced:
+      type: object
+      properties:
+        total_cents: { type: integer }
+        currency: { type: string }
+        rows: { type: array, items: { $ref: "#/components/schemas/PriceRow" } }
+        changed: { type: boolean }
     Address:
       type: object
       required: [name, phone, address, city, province, zip]
@@ -563,6 +868,10 @@ components:
       type: object
       required: [sender, recipient, parcel, service_type, payment_method]
       properties:
+        visit_on:
+          type: string
+          format: date
+          description: "A customer's box only: the pickup day, today to today plus 60 at the origin."
         merchant_reference:
           type: string
           maxLength: 100

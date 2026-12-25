@@ -39,6 +39,9 @@ struct PodRow {
     requires_photo:         bool,
     requires_signature:     bool,
     pin_exception:          Option<String>,
+    service_code:           Option<String>,
+    due_cents:              Option<i64>,
+    due_currency:           Option<String>,
     captured_at:            chrono::DateTime<chrono::Utc>,
     created_at:             chrono::DateTime<chrono::Utc>,
 }
@@ -85,6 +88,9 @@ impl From<PodRow> for ProofOfDelivery {
             requires_photo:         r.requires_photo,
             requires_signature:     r.requires_signature,
             pin_exception:          r.pin_exception,
+            service_code:           r.service_code,
+            due_cents:              r.due_cents,
+            due_currency:           r.due_currency,
             captured_at:            r.captured_at,
             created_at:             r.created_at,
         }
@@ -102,6 +108,7 @@ impl PodRepository for PgPodRepository {
                       device_timestamp,
                       otp_verified, otp_id, cod_collected_cents,
                       requires_photo, requires_signature, pin_exception,
+                      service_code, due_cents, due_currency,
                       captured_at, created_at
                FROM pod.proofs WHERE id = $1 AND tenant_id = $2"#
         )
@@ -121,6 +128,7 @@ impl PodRepository for PgPodRepository {
                       device_timestamp,
                       otp_verified, otp_id, cod_collected_cents,
                       requires_photo, requires_signature, pin_exception,
+                      service_code, due_cents, due_currency,
                       captured_at, created_at
                FROM pod.proofs WHERE shipment_id = $1 AND tenant_id = $2
                ORDER BY created_at DESC LIMIT 1"#
@@ -181,8 +189,9 @@ async fn upsert<'e>(
                 out_of_bounds_handover, device_timestamp,
                 otp_verified, otp_id, cod_collected_cents,
                 requires_photo, requires_signature,
-                captured_at, created_at, pin_exception)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22)
+                captured_at, created_at, pin_exception,
+                service_code, due_cents, due_currency)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25)
            ON CONFLICT (id) DO UPDATE SET
                status                 = EXCLUDED.status,
                signature_data         = EXCLUDED.signature_data,
@@ -217,6 +226,9 @@ async fn upsert<'e>(
     .bind(pod.captured_at)
     .bind(pod.created_at)
     .bind(&pod.pin_exception)
+    .bind(&pod.service_code)
+    .bind(pod.due_cents)
+    .bind(&pod.due_currency)
     .execute(executor)
     .await.map_err(|e| super::save_failure(e, pod.id))?;
     Ok(done.rows_affected())

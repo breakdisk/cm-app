@@ -29,6 +29,14 @@ use crate::application::services::{DriverAssignmentService, OfferService};
 use crate::infrastructure::db::dispatch_queue_repo::{DispatchQueueRepository, DispatchQueueRow, PgDispatchQueueRepository};
 use crate::infrastructure::db::HomeRepo;
 
+/// The start of the visit day in UTC, as rescheduling does; `None` once it has come.
+fn waits_until(
+    visit_on: Option<chrono::NaiveDate>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<chrono::DateTime<chrono::Utc>> {
+    visit_on.map(|d| d.and_time(chrono::NaiveTime::MIN).and_utc()).filter(|t| *t > now)
+}
+
 pub async fn start_shipment_consumer(
     brokers: &str,
     group_id: &str,
@@ -118,7 +126,7 @@ pub async fn handle_shipment_created(
         queued_at:              None,
         dispatched_at:          None,
         marketplace_booking_id: None,
-        not_before:             None,
+        not_before:             waits_until(d.visit_on, chrono::Utc::now()),
         cross_border,
         at_hub:                 false,
         partner_carrier_id:     d.partner_carrier_id,
@@ -129,6 +137,11 @@ pub async fn handle_shipment_created(
 
     if let Some(req) = &home_move {
         home.save_requirement(tenant_id, shipment_id, req).await?;
+    }
+    // Booked for a later day: the sweep takes it then.
+    if let Some(day) = d.visit_on.filter(|_| row.not_before.is_some()) {
+        tracing::info!(shipment_id = %shipment_id, %day, "shipment waits for its visit day");
+        return Ok(());
     }
     // The row may be days old: a redelivery, or a replayed dead letter. One
     // that has been offered, assigned or moved on is not offered again.
@@ -225,4 +238,20 @@ pub async fn handle_shipment_created(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::waits_until;
+    use chrono::{NaiveDate, TimeZone, Utc};
+
+    #[test]
+    fn only_a_day_still_to_come_holds_the_job() {
+        let now = Utc.with_ymd_and_hms(2026, 12, 25, 9, 0, 0).unwrap();
+        let day = |d| NaiveDate::from_ymd_opt(2026, 12, d);
+        assert_eq!(waits_until(day(28), now), Some(Utc.with_ymd_and_hms(2026, 12, 28, 0, 0, 0).unwrap()));
+        assert_eq!(waits_until(day(25), now), None);
+        assert_eq!(waits_until(day(20), now), None);
+        assert_eq!(waits_until(None, now), None);
+    }
 }

@@ -55,6 +55,7 @@ impl ShipmentBillingSource for Intake {
             insurance_cents: 0,
             total_cents: self.1.unwrap_or(1_000),
             fee_cents: self.1,
+            service_code: Some("balikbayan".into()),
             booked_by_customer: Some(true),
             booker_name: None,
             booker_phone: None,
@@ -79,11 +80,14 @@ fn app(pool: PgPool) -> App {
 }
 
 fn app_priced(pool: PgPool, fee: Option<i64>) -> App {
+    let merchant = Uuid::new_v4();
+    app_sourced(pool, merchant, Arc::new(Intake(merchant, fee)))
+}
+
+fn app_sourced(pool: PgPool, merchant: Uuid, intake: Arc<dyn ShipmentBillingSource>) -> App {
     let broker = Broker::start(&[topics::COD_COLLECTED, topics::COD_REMITTED, topics::INVOICE_GENERATED]);
     let kafka = Arc::new(KafkaProducer::new(&broker.addr).expect("producer"));
     let jwt = Arc::new(JwtService::new("test-only-signing-key-0123456789abcdef", 3600, 86_400));
-    let merchant = Uuid::new_v4();
-    let intake = Arc::new(Intake(merchant, fee));
     let invoices = Arc::new(PgInvoiceRepository::new(pool.clone()));
     let cod = Arc::new(PgCodRepository::new(pool.clone()));
     let wallets = Arc::new(PgWalletRepository::new(pool.clone()));
@@ -1053,4 +1057,99 @@ async fn the_bookings_own_flag_decides_whether_a_receipt_is_issued() {
             }
         }
     }
+}
+
+// ── Packing delivered for cash ──────────────────────────────────────────────
+
+/// Every booking is a packing delivery.
+struct Packing(Intake);
+
+#[async_trait::async_trait]
+impl ShipmentBillingSource for Packing {
+    async fn fetch(&self, shipment_id: Uuid) -> anyhow::Result<ShipmentBillingDto> {
+        Ok(ShipmentBillingDto {
+            service_code: Some("packing_delivery".into()),
+            ..self.0.fetch(shipment_id).await?
+        })
+    }
+}
+
+/// The cash is the driver's to hand in; no merchant is owed it.
+#[tokio::test]
+async fn packing_cash_is_on_the_driver_once_with_a_receipt_and_nothing_for_a_merchant() {
+    let Some(db) = pool().await else { return };
+    let app = packing_app(db);
+    let (tenant, driver) = (Uuid::new_v4(), Uuid::new_v4());
+    // The phone's booked_by_customer is absent: the booking decides.
+    let event = pod_event(tenant, driver, 4_500);
+    let handle = || handle_pod_captured(app.cod.clone(), app.invoices.clone(), event.clone());
+
+    handle().await.expect("first");
+    handle().await.expect("again");
+    let (a, b) = tokio::join!(handle(), handle());
+    a.expect("concurrent");
+    b.expect("concurrent");
+
+    assert_eq!(app.balance(tenant, driver).await, 4_500);
+    assert_eq!(app.entries(tenant, "cod_debit").await, 1);
+    let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM payments.cod_collections WHERE tenant_id = $1")
+        .bind(tenant)
+        .fetch_one(&app.pool)
+        .await
+        .expect("cod");
+    assert_eq!(rows, 0);
+    assert!(app.published(tenant).is_empty(), "no cod.collected");
+    assert_eq!(app.receipts(tenant).await.len(), 1);
+    assert_payer(&app.published_on(topics::INVOICE_GENERATED, tenant)[0]);
+
+    // Handing it in clears the driver, together with a merchant's cash taken after.
+    let finance = app.token(tenant, "finance", None);
+    let shop = app_sourced(app.pool.clone(), app.merchant, Arc::new(Intake(app.merchant, None)));
+    let shipment = shop.deliver(tenant, driver, 1_000).await;
+    let (status, body) = app.hand_in(&finance, driver, 4_500, "packing").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(!app.handed_in(shipment).await, "the older packing cash is paid first");
+    let (status, body) = app.hand_in(&finance, driver, 1_000, "rest").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(app.handed_in(shipment).await);
+    assert_eq!(app.balance(tenant, driver).await, 0);
+}
+
+fn packing_app(pool: PgPool) -> App {
+    let merchant = Uuid::new_v4();
+    app_sourced(pool, merchant, Arc::new(Packing(Intake(merchant, Some(4_500)))))
+}
+
+/// A second proof takes nothing more, and staff cannot type it in.
+#[tokio::test]
+async fn packing_cash_is_debited_once_per_shipment() {
+    let Some(db) = pool().await else { return };
+    let app = packing_app(db);
+    let (tenant, driver) = (Uuid::new_v4(), Uuid::new_v4());
+    let first = pod_event(tenant, driver, 4_500);
+    let shipment = shipment_of(&first);
+    let again = || {
+        let mut event = pod_event(tenant, driver, 4_500);
+        event["data"]["shipment_id"] = first["data"]["shipment_id"].clone();
+        event
+    };
+    let (a, b, c) = (first.clone(), again(), again());
+    tokio::join!(app.pod(&a), app.pod(&b), app.pod(&c));
+
+    let finance = app.token(tenant, "finance", None);
+    let by_hand = |cents: i64| json!({
+        "shipment_id": shipment, "pod_id": Uuid::new_v4(), "driver_id": driver, "amount_cents": cents,
+    });
+    for cents in [4_500, 9_000] {
+        let (status, body) = app.call("POST", "/v1/cod/reconcile", &finance, by_hand(cents)).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    }
+
+    assert_eq!(app.balance(tenant, driver).await, 4_500);
+    assert_eq!(app.entries(tenant, "cod_debit").await, 1);
+
+    // A proof's own amount is what the driver holds, whatever the booking says.
+    let tenant = Uuid::new_v4();
+    app.pod(&pod_event(tenant, driver, 4_000)).await;
+    assert_eq!(app.balance(tenant, driver).await, 4_000);
 }

@@ -171,10 +171,12 @@ async fn saved_pickup(pool: &PgPool, tenant: Uuid, shipment: Uuid) -> ProofOfPic
 }
 
 async fn saved_pod(pool: &PgPool, tenant: Uuid, shipment: Uuid) -> ProofOfDelivery {
-    let pod = ProofOfDelivery::new(
+    let mut pod = ProofOfDelivery::new(
         tenant, shipment, Uuid::new_v4(), Uuid::new_v4(), "R".into(),
         14.5995, 120.9842, true, false, None, false, false,
     );
+    // As a delivery opened through the service is.
+    pod.service_code = Some("balikbayan".into());
     PgPodRepository::new(pool.clone()).save(&pod).await.expect("seed");
     pod
 }
@@ -200,10 +202,11 @@ async fn a_failed_publish_is_sent_later_exactly_once_and_in_order() {
     let broker = Broker::default();
     let (tenant, shipment) = (Uuid::new_v4(), Uuid::new_v4());
     let pop = saved_pickup(&pool, tenant, shipment).await;
-    let pod = ProofOfDelivery::new(
+    let mut pod = ProofOfDelivery::new(
         tenant, shipment, Uuid::new_v4(), Uuid::new_v4(), "R".into(),
         14.5995, 120.9842, true, false, None, false, false,
     );
+    pod.service_code = Some("balikbayan".into());
     PgPodRepository::new(pool.clone()).save(&pod).await.expect("seed");
     // Whatever earlier runs left behind, so it cannot fill the batch.
     while relay_once(&pool, &broker).await.expect("drain") > 0 {}

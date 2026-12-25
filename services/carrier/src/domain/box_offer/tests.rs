@@ -43,7 +43,7 @@ fn template() -> BoxRates {
 }
 
 fn boxed(weight_grams: u32, l: f64, w: f64, h: f64) -> BoxSpec {
-    BoxSpec { weight_grams, length_cm: Some(l), width_cm: Some(w), height_cm: Some(h) }
+    BoxSpec { weight_grams, size_id: None, length_cm: Some(l), width_cm: Some(w), height_cm: Some(h) }
 }
 
 fn jumbo() -> BoxSpec { boxed(20_000, 61.0, 61.0, 61.0) }
@@ -53,6 +53,7 @@ fn request(boxes: Vec<BoxSpec>) -> OfferRequest {
         currency: "AED".into(),
         mode: Mode::Sea,
         carrier_id: None,
+        rate_version: None,
         origin_name: None,
         from: Sender { country_code: "AE".into(), city: Some("Dubai".into()) },
         to: Receiver { country_code: "PH".into(), city: Some("Cebu City".into()), province: Some("Cebu".into()) },
@@ -409,4 +410,171 @@ fn the_wire_names_are_the_contract() {
     }));
     assert_eq!(serde_json::to_value(Reason::NeedsSize).expect("json"), json!("needs_size"));
     assert_eq!(serde_json::to_value(Reason::TooBig).expect("json"), json!("too_big"));
+}
+
+fn named(id: &str) -> BoxSpec {
+    BoxSpec { weight_grams: 90_000, size_id: Some(id.into()), length_cm: None, width_cm: None, height_cm: None }
+}
+
+#[test]
+fn a_named_size_is_priced_without_fitting_or_weight() {
+    let priced = one(&template(), &request(vec![named("jumbo")]));
+    assert_eq!(priced.rows[0].note, "Jumbo × 1");
+    assert_eq!(priced.total_cents, 216_000);
+    // Dimensions that would fit a smaller size change nothing.
+    let mut small = named("jumbo");
+    (small.length_cm, small.width_cm, small.height_cm) = (Some(10.0), Some(10.0), Some(10.0));
+    assert_eq!(one(&template(), &request(vec![small])).rows[0].note, "Jumbo × 1");
+}
+
+#[test]
+fn a_named_size_and_a_measured_box_go_together() {
+    let large = boxed(10_000, 41.0, 51.0, 41.0);
+    let priced = one(&template(), &request(vec![named("jumbo"), large]));
+    assert_eq!(priced.rows[0].note, "Jumbo × 1");
+    assert_eq!(priced.rows[1].note, "Large × 1");
+}
+
+#[test]
+fn an_unknown_size_is_not_offered() {
+    assert_eq!(refused(&template(), &request(vec![named("ghost")])), Reason::Size);
+    assert_eq!(refused(&template(), &request(vec![jumbo(), named("ghost")])), Reason::Size);
+}
+
+#[test]
+fn a_named_size_needs_readable_dimensions_for_air_only() {
+    let mut rates = template();
+    rates.box_sizes[1].dimensions = "as agreed".into();
+    assert_eq!(one(&rates, &request(vec![named("jumbo")])).total_cents, 216_000);
+}
+
+#[test]
+fn air_with_a_named_size_uses_its_dimensions() {
+    let mut rates = template();
+    rates.air_cargo_zones[0].origins = "Dubai".into();
+    rates.air_cargo_zones[0].currency = "AED".into();
+    rates.air_cargo_fixed.currency = "AED".into();
+    let mut light = named("jumbo");
+    light.weight_grams = 1_000;
+    let mut air = request(vec![light]);
+    air.mode = Mode::Air;
+    // 61 cm cubed over 5000 is 45.4 kg.
+    assert_eq!(one(&rates, &air).rows[0].note, "45.4 kg chargeable");
+}
+
+#[test]
+fn a_saved_version_needs_a_partner() {
+    let mut r = request(vec![jumbo()]);
+    r.rate_version = Some(1);
+    assert!(r.validate().is_err());
+    r.carrier_id = Some(Uuid::new_v4());
+    assert_eq!(r.validate(), Ok(()));
+}
+
+// ── Packing offers ──────────────────────────────────────────────
+
+fn packed() -> BoxRates {
+    let mut rates = template();
+    rates.packing = Some(serde_json::from_value(json!({
+        "currency": "AED", "box_prices": { "jumbo": 25.5, "xl": 20, "large": 0 },
+        "delivery_fee": 15, "taken_off_shipping": true
+    })).expect("packing"));
+    let addon = |id: &str, category: &str, currency: &str, rate: f64, rate_type: &str| {
+        json!({ "id": id, "name": id, "category": category, "currency": currency, "rate": rate,
+                "rate_type": rate_type, "min_charge": 0, "description": "d" })
+    };
+    rates.addons = serde_json::from_value(json!([
+        addon("tape", "packing", "AED", 5.0, "fixed"),
+        addon("free", "packing", "AED", 0.0, "fixed"),
+        addon("usd", "packing", "USD", 5.0, "fixed"),
+        addon("share", "packing", "AED", 0.5, "percent"),
+        addon("crate", "crate", "AED", 5.0, "fixed"),
+    ])).expect("addons");
+    rates
+}
+
+fn packing(rates: &BoxRates, currency: &str, carrier_id: Option<Uuid>, city: &str) -> Vec<PackingOffer> {
+    let card = PartnerCard { carrier_id: Uuid::from_u128(1), name: "Ace", version: 4, rates };
+    let from = Sender { country_code: "AE".into(), city: Some(city.into()) };
+    packing_offers(&[card], currency, carrier_id, &from)
+}
+
+#[test]
+fn a_packing_offer_lists_boxes_that_can_also_be_shipped() {
+    let all = packing(&packed(), "AED", None, "Dubai");
+    assert_eq!(all.len(), 1);
+    let o = &all[0];
+    assert_eq!((o.carrier_name.as_str(), o.rate_version, o.currency.as_str()), ("Ace", 4, "AED"));
+    assert_eq!((o.origin_name.as_str(), o.transit_days.as_str()), ("UAE — Dubai / Abu Dhabi", "18–28"));
+    assert_eq!((o.taken_off_shipping, o.delivery_fee_cents), (true, 1_500));
+    // "large" has no box price. Shipping is sea plus the cheapest zone.
+    let sizes: Vec<_> = o.sizes.iter().map(|s| (s.size.id.as_str(), s.box_cents, s.shipping_from_cents)).collect();
+    assert_eq!(sizes, [("xl", 2_000, 36_800 + 135_000), ("jumbo", 2_550, 46_000 + 170_000)]);
+    let extras: Vec<_> = o.extras.iter().map(|e| (e.id.as_str(), e.unit_cents)).collect();
+    assert_eq!(extras, [("tape", 500)]);
+}
+
+#[test]
+fn a_packing_offer_says_what_is_given_back_at_pickup() {
+    let refunds = |rates: &BoxRates| -> Vec<i64> {
+        packing(rates, "AED", None, "Dubai")[0].sizes.iter().map(|s| s.refund_cents).collect()
+    };
+    let mut rates = packed();
+    let p = rates.packing.as_mut().expect("packing");
+    p.refunds = [("xl".to_string(), 7.5)].into();
+    // Taken off the shipping price, nothing else is given back.
+    assert_eq!(refunds(&rates), [0, 0]);
+    rates.packing.as_mut().expect("packing").taken_off_shipping = false;
+    assert_eq!(refunds(&rates), [750, 0]);
+    // A refund that is not an amount drops the size, as a bad price does.
+    rates.packing.as_mut().expect("packing").refunds.insert("xl".into(), -1.0);
+    assert_eq!(refunds(&rates), [0]);
+}
+
+#[test]
+fn a_size_without_a_sea_price_or_any_zone_price_is_left_out() {
+    let mut rates = packed();
+    rates.sea_cargo[0].prices.remove("xl");
+    assert_eq!(packing(&rates, "AED", None, "Dubai")[0].sizes.len(), 1);
+    for zone in &mut rates.ph_delivery_zones {
+        zone.prices.remove("jumbo");
+    }
+    assert!(packing(&rates, "AED", None, "Dubai").is_empty());
+}
+
+#[test]
+fn a_card_with_delivery_included_ships_for_the_sea_price() {
+    let mut rates = packed();
+    rates.ph_delivery_zones.clear();
+    assert_eq!(packing(&rates, "AED", None, "Dubai")[0].sizes[1].shipping_from_cents, 46_000);
+}
+
+#[test]
+fn packing_needs_the_currency_the_origin_and_the_partner() {
+    assert!(packing(&template(), "AED", None, "Dubai").is_empty(), "sells no packing");
+    assert!(packing(&packed(), "PHP", None, "Dubai").is_empty());
+    let mut rates = packed();
+    rates.packing.as_mut().expect("packing").currency = "USD".into();
+    assert!(packing(&rates, "AED", None, "Dubai").is_empty());
+    let mut rates = packed();
+    rates.sea_cargo[0].currency = "USD".into();
+    assert!(packing(&rates, "AED", None, "Dubai").is_empty());
+    let mut rates = packed();
+    rates.ph_delivery_currency = "PHP".into();
+    assert!(packing(&rates, "AED", None, "Dubai").is_empty());
+    assert!(packing(&packed(), "AED", Some(Uuid::from_u128(2)), "Dubai").is_empty());
+    assert_eq!(packing(&packed(), "AED", Some(Uuid::from_u128(1)), "Dubai").len(), 1);
+    let card = packed();
+    let card = PartnerCard { carrier_id: Uuid::from_u128(1), name: "Ace", version: 1, rates: &card };
+    let japan = Sender { country_code: "JP".into(), city: None };
+    assert!(packing_offers(&[card], "AED", None, &japan).is_empty());
+}
+
+#[test]
+fn each_matching_origin_is_its_own_entry() {
+    let mut rates = packed();
+    let mut second = rates.sea_cargo[0].clone();
+    second.origin = "UAE — Sharjah".into();
+    rates.sea_cargo.push(second);
+    assert_eq!(packing(&rates, "AED", None, "Ajman").len(), 2);
 }
