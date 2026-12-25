@@ -139,6 +139,26 @@ impl CodRepository for PgCodRepository {
         Ok(inserted)
     }
 
+    async fn debit_cash(
+        &self,
+        tenant_id:    &TenantId,
+        driver_id:    Uuid,
+        amount_cents: i64,
+        shipment_id:  Uuid,
+        pod_id:       Uuid,
+    ) -> anyhow::Result<bool> {
+        let mut tx = self.pool.begin().await?;
+        let written = crate::infrastructure::db::driver_cash_repo::debit_delivery(
+            &mut tx, tenant_id.inner(), driver_id, amount_cents, shipment_id, pod_id,
+        )
+        .await?;
+        // Dropped otherwise, which undoes the balance.
+        if written {
+            tx.commit().await?;
+        }
+        Ok(written)
+    }
+
     async fn is_announced(&self, id: Uuid) -> anyhow::Result<bool> {
         Ok(sqlx::query_scalar("SELECT announced FROM payments.cod_collections WHERE id = $1")
             .bind(id)

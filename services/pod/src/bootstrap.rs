@@ -159,7 +159,7 @@ pub async fn run() -> anyhow::Result<()> {
     // Server-side authority for the POP billing track and declared value.
     // Without it, POP trusts whatever the driver's handset sends — which is how
     // Track A ledger debits silently never fired.
-    let shipment_ctx: Option<Arc<dyn crate::domain::repositories::ShipmentBillingContextSource>> =
+    let order_intake: Option<Arc<crate::infrastructure::external::order_intake::OrderIntakeClient>> =
         match cfg.services.order_intake_url.as_deref().map(str::trim) {
             Some(url) if !url.is_empty() => {
                 tracing::info!(order_intake_url = %url, "POP billing context: resolving from order-intake");
@@ -212,9 +212,10 @@ pub async fn run() -> anyhow::Result<()> {
         Arc::clone(&pod_storage)  as _,
         Arc::clone(&pop_storage)  as _,
         Arc::clone(&sms)          as _,
-        shipment_ctx,
+        order_intake.clone().map(|c| c as _),
         cfg.delivery_pin.clone(),
     )
+    .with_box_pricing(order_intake.map(|c| c as _))
     .requiring_box_payment(cfg.require_box_payment)
     .checking_job_holder(job_holder, cfg.job_holder_check));
     tracing::info!(required = cfg.require_box_payment, "Box payment at pickup");

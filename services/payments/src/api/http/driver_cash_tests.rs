@@ -55,6 +55,7 @@ impl ShipmentBillingSource for Intake {
             insurance_cents: 0,
             total_cents: self.1.unwrap_or(1_000),
             fee_cents: self.1,
+            service_code: Some("balikbayan".into()),
             booked_by_customer: Some(true),
             booker_name: None,
             booker_phone: None,
@@ -1053,4 +1054,72 @@ async fn the_bookings_own_flag_decides_whether_a_receipt_is_issued() {
             }
         }
     }
+}
+
+// ── Packing delivered for cash ──────────────────────────────────────────────
+
+/// Every booking is a packing delivery.
+struct Packing(Intake);
+
+#[async_trait::async_trait]
+impl ShipmentBillingSource for Packing {
+    async fn fetch(&self, shipment_id: Uuid) -> anyhow::Result<ShipmentBillingDto> {
+        Ok(ShipmentBillingDto {
+            service_code: Some("packing_delivery".into()),
+            ..self.0.fetch(shipment_id).await?
+        })
+    }
+}
+
+/// The cash is the driver's to hand in; no merchant is owed it.
+#[tokio::test]
+async fn packing_cash_is_on_the_driver_once_with_a_receipt_and_nothing_for_a_merchant() {
+    let Some(db) = pool().await else { return };
+    let app = app_priced(db, Some(4_500));
+    let intake = Arc::new(Packing(Intake(app.merchant, Some(4_500))));
+    let kafka = Arc::new(KafkaProducer::new(&app.broker.addr).expect("producer"));
+    let cod = Arc::new(CodService::new(
+        Arc::new(PgCodRepository::new(app.pool.clone())),
+        intake.clone(),
+        kafka.clone(),
+    ));
+    let invoices = Arc::new(InvoiceService::new(
+        Arc::new(PgInvoiceRepository::new(app.pool.clone())),
+        kafka,
+        Arc::new(Sequence),
+        intake,
+    ));
+    let (tenant, driver) = (Uuid::new_v4(), Uuid::new_v4());
+    // The phone's booked_by_customer is absent: the booking decides.
+    let event = pod_event(tenant, driver, 4_500);
+    let handle = || handle_pod_captured(cod.clone(), invoices.clone(), event.clone());
+
+    handle().await.expect("first");
+    handle().await.expect("again");
+    let (a, b) = tokio::join!(handle(), handle());
+    a.expect("concurrent");
+    b.expect("concurrent");
+
+    assert_eq!(app.balance(tenant, driver).await, 4_500);
+    assert_eq!(app.entries(tenant, "cod_debit").await, 1);
+    let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM payments.cod_collections WHERE tenant_id = $1")
+        .bind(tenant)
+        .fetch_one(&app.pool)
+        .await
+        .expect("cod");
+    assert_eq!(rows, 0);
+    assert!(app.published(tenant).is_empty(), "no cod.collected");
+    assert_eq!(app.receipts(tenant).await.len(), 1);
+    assert_payer(&app.published_on(topics::INVOICE_GENERATED, tenant)[0]);
+
+    // Handing it in clears the driver, together with a merchant's cash taken after.
+    let finance = app.token(tenant, "finance", None);
+    let shipment = app.deliver(tenant, driver, 1_000).await;
+    let (status, body) = app.hand_in(&finance, driver, 4_500, "packing").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(!app.handed_in(shipment).await, "the older packing cash is paid first");
+    let (status, body) = app.hand_in(&finance, driver, 1_000, "rest").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(app.handed_in(shipment).await);
+    assert_eq!(app.balance(tenant, driver).await, 0);
 }

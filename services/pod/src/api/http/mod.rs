@@ -53,6 +53,12 @@ fn protected_router(state: Arc<AppState>) -> Router<Arc<AppState>> {
         .route("/pod/pops/:id/submit",           put(pod::submit_pickup))
         .route("/pod/pops/:id",                  get(pod::get_pop))
         .route("/pod/pickup-payment",            get(pod::pickup_payment))
+        // Repricing a box at the door. The /pod alias is what the gateway
+        // already forwards here.
+        .route("/pickups/:id/box-sizes",         get(pod::box_sizes))
+        .route("/pickups/:id/box-price",         post(pod::box_price))
+        .route("/pod/pickups/:id/box-sizes",     get(pod::box_sizes))
+        .route("/pod/pickups/:id/box-price",     post(pod::box_price))
         // Whole-home survey photos (condition evidence, access constraints)
         .route("/pod/survey-photos/upload-url",  post(pod::survey_photo_upload_url))
         // OTP management

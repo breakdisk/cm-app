@@ -16,6 +16,7 @@ use crate::{
         repositories::{
             ProofConflict, PodRepository, OtpRepository, PickupRepository, TelemetryRepository, TelemetryEntry,
             ShipmentBillingContext, ShipmentBillingContextSource, JobHolderSource, JobLeg,
+            BoxPriceAnswer, BoxPriceRequest, BoxPricing, PACKING_DELIVERY,
         },
         value_objects::{
             POD_GEOFENCE_METERS, OUT_OF_BOUNDS_HANDOVER_METERS,
@@ -34,6 +35,9 @@ use crate::{
 /// Prefix of the refusal to pick up an unpaid box; the handler turns it into the
 /// error code of the same name.
 pub const BOX_NOT_PAID: &str = "BOX_NOT_PAID: ";
+
+/// Prefix of the refusal of a packing delivery's cash; the handler answers 400.
+pub const WRONG_PACKING_CASH: &str = "WRONG_PACKING_CASH: ";
 
 /// `GET /v1/pod/pickup-payment`. `due_cents: null` = not known.
 #[derive(Debug, serde::Serialize)]
@@ -66,6 +70,8 @@ pub struct PodService {
     /// Who holds a job, from driver-ops. `None` when its URL is unset.
     job_holder: Option<Arc<dyn JobHolderSource>>,
     holder_check: JobHolderCheck,
+    /// order-intake's repricing. `None` when its URL is unset.
+    box_pricing: Option<Arc<dyn BoxPricing>>,
 }
 
 impl PodService {
@@ -83,7 +89,13 @@ impl PodService {
     ) -> Self {
         Self {
             pod_repo, otp_repo, pickup_repo, telemetry, pod_storage, pop_storage, sms, shipment_ctx, pin_policy, require_box_payment: false,
-            job_holder: None, holder_check: JobHolderCheck::Enforce }
+            job_holder: None, holder_check: JobHolderCheck::Enforce, box_pricing: None }
+    }
+
+    #[must_use]
+    pub fn with_box_pricing(mut self, pricing: Option<Arc<dyn BoxPricing>>) -> Self {
+        self.box_pricing = pricing;
+        self
     }
 
     #[must_use]
@@ -149,7 +161,7 @@ impl PodService {
         check_text("recipient_name", &cmd.recipient_name, MAX_NAME_CHARS)?;
 
         // The booking decides whose shipment this is, never who wrote a row first.
-        self.verified_booking(tenant_id.inner(), cmd.shipment_id).await?;
+        let booking = self.verified_booking(tenant_id.inner(), cmd.shipment_id).await?;
 
         let existing = self.pod_repo.find_by_shipment(tenant_id.inner(), cmd.shipment_id).await.map_err(AppError::Internal)?;
         // A lost answer must be repeatable, whatever has happened to the job since.
@@ -198,7 +210,7 @@ impl PodService {
             );
         }
 
-        let pod = ProofOfDelivery::new(
+        let mut pod = ProofOfDelivery::new(
             tenant_id.inner(),
             cmd.shipment_id,
             cmd.task_id,
@@ -212,6 +224,11 @@ impl PodService {
             cmd.requires_photo,
             cmd.requires_signature,
         );
+        if let Some(due) = booking.due.filter(|_| booking.service_code == PACKING_DELIVERY) {
+            pod.due_cents = Some(due.cents);
+            pod.due_currency = Some(due.currency);
+        }
+        pod.service_code = Some(booking.service_code);
 
         match stranded {
             Some(draft) => {
@@ -356,8 +373,28 @@ impl PodService {
         // A PIN is demanded only if it reached the recipient. Shipments booked
         // outside the customer app, with no SMS provider, never got one; those
         // deliveries are waived on photo evidence and tagged PIN_UNDELIVERED.
-        let supplied_code = cmd.otp_code.as_deref().map(str::trim).filter(|c| !c.is_empty());
-        let live_pin = if supplied_code.is_none() && self.pin_policy.required {
+        // Packing is handed over for its exact fee: no PIN, but still a photo
+        // or a signature.
+        let packing = self.packing_due(tenant_id.inner(), &pod).await?;
+        if let Some((due, currency)) = &packing {
+            if cmd.cod_collected_cents.unwrap_or(0) != *due {
+                return Err(AppError::Validation(format!(
+                    "{WRONG_PACKING_CASH}Collect exactly {currency} {}.{:02} to complete this delivery",
+                    due / 100,
+                    due % 100,
+                )));
+            }
+            if pod.signature_data.is_none() && pod.photos.is_empty() {
+                return Err(AppError::BusinessRule("Take a photo or a signature to complete this delivery".into()));
+            }
+        }
+        let pin_required = self.pin_policy.required && packing.is_none();
+        let supplied_code = cmd
+            .otp_code
+            .as_deref()
+            .map(str::trim)
+            .filter(|c| !c.is_empty() && packing.is_none());
+        let live_pin = if supplied_code.is_none() && pin_required {
             self.otp_repo
                 .find_active_by_shipment(pod.shipment_id, tenant_id.inner()).await
                 .map_err(AppError::Internal)?
@@ -368,7 +405,7 @@ impl PodService {
         };
         let mut pin_waived = false;
         let pin = match (
-            pin_requirement(self.pin_policy.required, supplied_code.is_some(), live_pin),
+            pin_requirement(pin_required, supplied_code.is_some(), live_pin),
             supplied_code,
         ) {
             (PinRequirement::Check, Some(code)) => {
@@ -627,6 +664,73 @@ impl PodService {
         Ok(pop)
     }
 
+    /// What a packing delivery collects, and `None` for every other delivery.
+    /// Read from the booking only for a draft that does not carry it.
+    async fn packing_due(&self, tenant_id: Uuid, pod: &ProofOfDelivery) -> AppResult<Option<(i64, String)>> {
+        let stored = pod.due_cents.zip(pod.due_currency.clone());
+        let (service, due) = match &pod.service_code {
+            Some(service) if service != PACKING_DELIVERY || stored.is_some() => (service.clone(), stored),
+            _ => {
+                let booking = self.verified_booking(tenant_id, pod.shipment_id).await?;
+                (booking.service_code, booking.due.map(|d| (d.cents, d.currency)))
+            }
+        };
+        if service != PACKING_DELIVERY {
+            return Ok(None);
+        }
+        due.map(Some).ok_or_else(|| {
+            AppError::ServiceUnavailable("What is to be collected for this delivery is not known yet. Retry later.".into())
+        })
+    }
+
+    /// The box sizes the driver may choose from at this pickup.
+    pub async fn box_sizes(&self, driver_id: &DriverId, tenant_id: &TenantId, pop_id: Uuid) -> AppResult<BoxPriceAnswer> {
+        let pop = self.open_own_pickup(driver_id, tenant_id, pop_id).await?;
+        self.box_pricing()?.box_sizes(pop.shipment_id).await.map_err(pricing_down)
+    }
+
+    /// Prices the boxes at the door. With an agreed total, order-intake stores
+    /// it and the pickup's amount due follows.
+    pub async fn box_price(
+        &self,
+        driver_id: &DriverId,
+        tenant_id: &TenantId,
+        pop_id: Uuid,
+        size_ids: Vec<String>,
+        agreed_total_cents: Option<i64>,
+    ) -> AppResult<BoxPriceAnswer> {
+        let mut pop = self.open_own_pickup(driver_id, tenant_id, pop_id).await?;
+        let request = BoxPriceRequest { size_ids, agreed_total_cents, actor_id: driver_id.inner() };
+        let answer = self.box_pricing()?.box_price(pop.shipment_id, &request).await.map_err(pricing_down)?;
+        if let (BoxPriceAnswer::Ok(price), Some(_)) = (&answer, agreed_total_cents) {
+            let (Some(total), Some(currency)) = (price["total_cents"].as_i64(), price["currency"].as_str()) else {
+                return Err(pricing_down(anyhow::anyhow!("order-intake's price names no total")));
+            };
+            pop.due_cents = Some(total);
+            pop.due_currency = Some(currency.to_owned());
+            self.pickup_repo.save(&pop).await.map_err(save_error)?;
+        }
+        Ok(answer)
+    }
+
+    /// The caller's own pickup, still open, for a job they still hold.
+    async fn open_own_pickup(&self, driver_id: &DriverId, tenant_id: &TenantId, pop_id: Uuid) -> AppResult<ProofOfPickup> {
+        let pop = self.pickup_repo.find_by_id(tenant_id.inner(), pop_id).await.map_err(AppError::Internal)?
+            .ok_or_else(|| AppError::NotFound { resource: "POP", id: pop_id.to_string() })?;
+        if pop.driver_id != driver_id.inner() {
+            return Err(AppError::Forbidden { resource: "POP".into() });
+        }
+        if pop.status == crate::domain::entities::PopStatus::Submitted {
+            return Err(AppError::BusinessRule("POP has already been submitted".into()));
+        }
+        self.check_holder(tenant_id.inner(), pop.shipment_id, driver_id.inner(), JobLeg::Pickup, Some(pop.task_id)).await?;
+        Ok(pop)
+    }
+
+    fn box_pricing(&self) -> AppResult<&dyn BoxPricing> {
+        self.box_pricing.as_deref().ok_or_else(|| pricing_down(anyhow::anyhow!("SERVICES__ORDER_INTAKE_URL is not set")))
+    }
+
     /// The recipient's phone for a shipment, from the booking record.
     ///
     /// Resolved through the same verified lookup as POD/POP initiate
@@ -635,6 +739,9 @@ impl PodService {
     /// the hole this closes (a driver pointing the PIN at their own handset).
     pub async fn recipient_phone_for_shipment(&self, tenant_id: &TenantId, shipment_id: Uuid) -> AppResult<String> {
         let ctx = self.verified_booking(tenant_id.inner(), shipment_id).await?;
+        if ctx.service_code == PACKING_DELIVERY {
+            return Err(AppError::BusinessRule("A packing delivery needs no delivery PIN".into()));
+        }
 
         ctx.customer_phone
             .filter(|p| !p.trim().is_empty())
@@ -730,6 +837,24 @@ impl PodService {
             })?;
             pop.due_cents = Some(due.cents);
             pop.due_currency = Some(due.currency);
+        }
+
+        // Another amount than the stored one may be a price agreed at the door
+        // that was not stored here: read it again before refusing.
+        if let (Some(cents), Some(stored)) = (cmd.cash_collected_cents, pop.due_cents) {
+            if cents != stored {
+                match self.verified_booking(tenant_id.inner(), pop.shipment_id).await {
+                    Ok(ctx) => {
+                        if let Some(due) = ctx.due {
+                            pop.due_cents = Some(due.cents);
+                            pop.due_currency = Some(due.currency);
+                        }
+                    }
+                    // Something is owed and it cannot be confirmed: retry.
+                    Err(e) if stored > 0 => return Err(e),
+                    Err(_) => {}
+                }
+            }
         }
 
         // An air box is booked as `express`, so an amount due takes cash whatever
@@ -1314,6 +1439,11 @@ fn save_error(e: anyhow::Error) -> AppError {
 const MAX_CASH_COLLECTED_CENTS: i64 = 10_000_000;
 
 /// The driver is charged this amount, so only a balikbayan pickup may carry it.
+fn pricing_down(e: anyhow::Error) -> AppError {
+    tracing::warn!(error = %e, "box price not available from order-intake");
+    AppError::ServiceUnavailable("The price could not be worked out. Try again.".into())
+}
+
 fn check_cash_collected(service_code: &str, cents: i64) -> AppResult<()> {
     if !service_code.eq_ignore_ascii_case("balikbayan") {
         return Err(AppError::Validation(

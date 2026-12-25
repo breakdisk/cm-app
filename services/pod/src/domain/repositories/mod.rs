@@ -159,6 +159,34 @@ pub trait ShipmentBillingContextSource: Send + Sync {
     async fn fetch(&self, tenant_id: Uuid, shipment_id: Uuid) -> anyhow::Result<ShipmentBillingContext>;
 }
 
+// ── Repricing a box at the door (driven port → order-intake) ──────────────────
+
+/// The service type of the visit that brings a customer their packing.
+pub const PACKING_DELIVERY: &str = "packing_delivery";
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct BoxPriceRequest {
+    pub size_ids: Vec<String>,
+    /// Set: the price the customer agreed to, to be stored.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agreed_total_cents: Option<i64>,
+    pub actor_id: Uuid,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum BoxPriceAnswer {
+    Ok(serde_json::Value),
+    /// order-intake's refusal, its body passed to the driver as it is.
+    Refused { status: u16, body: serde_json::Value },
+}
+
+/// An error means order-intake did not answer.
+#[async_trait]
+pub trait BoxPricing: Send + Sync {
+    async fn box_sizes(&self, shipment_id: Uuid) -> anyhow::Result<BoxPriceAnswer>;
+    async fn box_price(&self, shipment_id: Uuid, request: &BoxPriceRequest) -> anyhow::Result<BoxPriceAnswer>;
+}
+
 // ── Job holder (driven port → driver-ops) ─────────────────────────────────────
 
 /// Which leg of a shipment a proof is for.

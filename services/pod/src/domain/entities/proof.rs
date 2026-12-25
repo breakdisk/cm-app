@@ -58,6 +58,16 @@ pub struct ProofOfDelivery {
     #[serde(default)]
     pub pin_exception: Option<String>,
 
+    /// The booking's service, read when the delivery was opened. `None` on a
+    /// draft from before it was kept.
+    #[serde(default)]
+    pub service_code: Option<String>,
+    /// What a packing delivery must collect.
+    #[serde(default)]
+    pub due_cents: Option<i64>,
+    #[serde(default)]
+    pub due_currency: Option<String>,
+
     pub captured_at: DateTime<Utc>,
     pub created_at: DateTime<Utc>,
 }
@@ -122,6 +132,9 @@ impl ProofOfDelivery {
             requires_photo,
             requires_signature,
             pin_exception: None,
+            service_code: None,
+            due_cents: None,
+            due_currency: None,
             captured_at: now,
             created_at: now,
         }

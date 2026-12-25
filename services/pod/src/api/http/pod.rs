@@ -13,8 +13,11 @@ use logisticos_types::{DriverId, TenantId};
 use logisticos_types::awb::TenantCode;
 use crate::{
     api::http::AppState,
-    application::{commands::*, services::pod_service::BOX_NOT_PAID},
-    domain::value_objects::{delivery_pin::IssuedPin, evidence_access::EvidenceAccess},
+    application::{commands::*, services::pod_service::{BOX_NOT_PAID, WRONG_PACKING_CASH}},
+    domain::{
+        repositories::BoxPriceAnswer,
+        value_objects::{delivery_pin::IssuedPin, evidence_access::EvidenceAccess},
+    },
 };
 
 #[derive(serde::Deserialize)]
@@ -180,7 +183,7 @@ pub async fn submit(
     Path(pod_id): Path<Uuid>,
     State(state): State<Arc<AppState>>,
     Json(cmd): Json<SubmitPodCommand>,
-) -> Result<Json<serde_json::Value>, AppError> {
+) -> Result<Response, AppError> {
     let driver_id = DriverId::from_uuid(claims.user_id);
     let tenant_id = TenantId::from_uuid(claims.tenant_id);
     // Derive the invoice tenant code from the JWT, whatever the client sends:
@@ -199,8 +202,67 @@ pub async fn submit(
             .unwrap_or_default(),
         ..cmd
     };
-    let pod_id = state.pod_service.submit(&driver_id, &tenant_id, cmd).await?;
-    Ok(Json(serde_json::json!({ "data": { "pod_id": pod_id, "status": "submitted" } })))
+    match state.pod_service.submit(&driver_id, &tenant_id, cmd).await {
+        Ok(pod_id) => {
+            Ok(Json(serde_json::json!({ "data": { "pod_id": pod_id, "status": "submitted" } })).into_response())
+        }
+        // No AppError variant answers 400.
+        Err(AppError::Validation(m)) if m.starts_with(WRONG_PACKING_CASH) => {
+            Ok(refusal(StatusCode::BAD_REQUEST, "VALIDATION_ERROR", &m[WRONG_PACKING_CASH.len()..]))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn refusal(status: StatusCode, code: &str, message: &str) -> Response {
+    (status, Json(serde_json::json!({ "error": { "code": code, "message": message } }))).into_response()
+}
+
+fn price_response(answer: BoxPriceAnswer) -> Response {
+    match answer {
+        BoxPriceAnswer::Ok(data) => Json(serde_json::json!({ "data": data })).into_response(),
+        BoxPriceAnswer::Refused { status, body } => {
+            (StatusCode::from_u16(status).unwrap_or(StatusCode::SERVICE_UNAVAILABLE), Json(body)).into_response()
+        }
+    }
+}
+
+/// `GET /v1/pickups/:id/box-sizes`
+pub async fn box_sizes(
+    AuthClaims(claims): AuthClaims,
+    Path(pop_id): Path<Uuid>,
+    State(state): State<Arc<AppState>>,
+) -> Result<Response, AppError> {
+    let answer = state.pod_service
+        .box_sizes(&DriverId::from_uuid(claims.user_id), &TenantId::from_uuid(claims.tenant_id), pop_id)
+        .await?;
+    Ok(price_response(answer))
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub struct BoxPriceBody {
+    pub size_ids: Vec<String>,
+    #[serde(default)]
+    pub agreed_total_cents: Option<i64>,
+}
+
+/// `POST /v1/pickups/:id/box-price`
+pub async fn box_price(
+    AuthClaims(claims): AuthClaims,
+    Path(pop_id): Path<Uuid>,
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<BoxPriceBody>,
+) -> Result<Response, AppError> {
+    let answer = state.pod_service
+        .box_price(
+            &DriverId::from_uuid(claims.user_id),
+            &TenantId::from_uuid(claims.tenant_id),
+            pop_id,
+            body.size_ids,
+            body.agreed_total_cents,
+        )
+        .await?;
+    Ok(price_response(answer))
 }
 
 /// May this caller read the proof (captured by `recorded_driver`) of `shipment_id`?
