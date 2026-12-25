@@ -130,7 +130,7 @@ pub struct Packing {
     pub taken_off_shipping: bool,
     /// Part of a box's price given back at pickup, by size. Not with
     /// `taken_off_shipping`.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub refunds:            HashMap<String, f64>,
 }
 
