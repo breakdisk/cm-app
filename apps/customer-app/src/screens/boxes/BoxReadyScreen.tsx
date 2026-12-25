@@ -9,8 +9,6 @@ import { PassportCard } from '../booking/PassportCard';
 import { PointsToggle } from '../booking/PointsToggle';
 import { usePassport } from '../booking/usePassport';
 import { usePoints } from '../../hooks/usePoints';
-import { AwbQRCode } from '../../components/AwbQRCode';
-import { DeliveryPinCard } from '../../components/DeliveryPinCard';
 import {
   getBoxOrder, priceReady, refusalCode, sendReady,
   type BoxOrder, type BoxOrderBox, type PaymentMethod, type ReadyPrice, type ReadyPriceRequest,
@@ -20,7 +18,8 @@ import { lookupByCity, type AddressCode } from '../../services/api/addresses';
 import { hasPostalCodes } from '../move/intakeDetails';
 import { makeIdempotencyKey } from '../../utils/idempotency';
 import { declaredValueCents } from '../../utils/validation';
-import { dayKey, formatDay } from '../../utils/localDate';
+import { dayKey } from '../../utils/localDate';
+import { BoxConfirmed } from './BoxConfirmed';
 import { PayChoice, bankPage, isWaiting } from './PayChoice';
 import { Button, Card, Choice, Failed, Line, Loading, Notice, Rows, Screen, s } from './ui';
 
@@ -173,6 +172,8 @@ export function BoxReadyScreen({ route }: { route?: any }) {
         if (due) {
           navigation.replace('PaymentWebView', {
             checkoutUrl: bankPage(due.payment), shipmentId: due.shipment_id, orderId: id,
+            // What the confirmation needs and the order does not carry.
+            confirm: { day, phone: body.recipient_phone },
           });
           return;
         }
@@ -209,27 +210,7 @@ export function BoxReadyScreen({ route }: { route?: any }) {
     }
   }
 
-  if (done) {
-    return (
-      <Screen title="Booking Confirmed!" sub="Your Balikbayan Box has been registered.">
-        {done.boxes.map((b) => b.tracking_number && (
-          <Card key={b.id} title="Tracking Number">
-            <Text style={s.total}>{b.tracking_number}</Text>
-            <AwbQRCode awb={b.tracking_number} size={200} accent="#A855F7" />
-            {!!b.shipment_id && <DeliveryPinCard shipmentId={b.shipment_id} recipientPhone={phone} autoIssue />}
-            <Button label="Track Pickup" secondary onPress={() => navigation.navigate('Collection', {
-              awb: b.tracking_number, shipmentId: b.shipment_id ?? undefined, type: 'international',
-            })} />
-          </Card>
-        ))}
-        <Card>
-          <Line label="Pickup day" value={formatDay(day)} />
-          <Line total label={done.byCard ? 'Paid by card' : 'Pay cash at pickup'} value={done.total} />
-        </Card>
-        <Button label="Back to my box order" onPress={() => navigation.goBack()} />
-      </Screen>
-    );
-  }
+  if (done) return <BoxConfirmed {...done} day={day} phone={phone} />;
 
   if (!order || !from) {
     return (

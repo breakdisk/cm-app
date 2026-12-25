@@ -5,18 +5,23 @@
 import React, { useEffect, useState } from 'react';
 import { Text } from 'react-native';
 import { useNavigation } from '@react-navigation/native';
-import { getBoxOrder, type BoxOrder } from '../../services/api/boxOrders';
+import { getBoxOrder, type BoxOrder, type BoxOrderBox } from '../../services/api/boxOrders';
 import { money } from '../../services/api/price';
+import { BoxConfirmed } from './BoxConfirmed';
 import { isWaiting } from './PayChoice';
-import { Button, Card, Line, Loading, Screen, s } from './ui';
+import { Button, Card, Loading, Screen, s } from './ui';
 
 const EVERY_MS = 2_000;
 const FOR_MS = 60_000;
 
 const NOT_CHARGED = 'This was not paid in time. You were not charged.';
 
-/** What to say once there is an answer, else null. */
-function answer(order: BoxOrder, shipmentId: string): { title: string; text: string; tracking?: string | null } | null {
+type Answer =
+  | { paid: true; packing: boolean; boxes: BoxOrderBox[]; total: string }
+  | { paid?: false; title: string; text: string };
+
+/** What the order says once there is an answer, else null. */
+function answer(order: BoxOrder, shipmentId: string): Answer | null {
   const part = order.packing?.shipment_id === shipmentId
     ? order.packing : order.boxes.find((b) => b.shipment_id === shipmentId);
   // A box not paid in time is free again, and no longer has the shipment.
@@ -30,15 +35,18 @@ function answer(order: BoxOrder, shipmentId: string): { title: string; text: str
     return { title: 'Cash', text: `Pay ${money(payment.amount_cents, order.currency)} in cash` };
   }
   if (payment.status === 'paid') {
-    return { title: 'Paid by card', text: `${money(payment.amount_cents, order.currency)} paid.`, tracking: part.tracking_number };
+    return {
+      paid: true, packing: part === order.packing, total: money(payment.amount_cents, order.currency),
+      boxes: order.boxes.filter((b) => b.shipment_id === shipmentId),
+    };
   }
   return payment.status === 'not_paid' ? { title: 'Not paid', text: NOT_CHARGED } : null;
 }
 
 export function BoxPaymentScreen({ route }: { route?: any }) {
   const navigation = useNavigation<any>();
-  const { orderId, shipmentId } = route.params;
-  const [result, setResult] = useState<ReturnType<typeof answer>>(null);
+  const { orderId, shipmentId, confirm } = route.params;
+  const [result, setResult] = useState<Answer | null>(null);
   const [late, setLate] = useState(false);
 
   useEffect(() => {
@@ -56,14 +64,23 @@ export function BoxPaymentScreen({ route }: { route?: any }) {
     return stop;
   }, [orderId, shipmentId]);
 
+  // A box just booked ends on its confirmation. Packing, or a box paid later
+  // from the order (the receiver's phone is not at hand), ends on the order.
+  const confirmed = !!result?.paid && !result.packing && !!confirm;
+  useEffect(() => {
+    if (result?.paid && !confirmed) navigation.goBack();
+  }, [result, confirmed, navigation]);
+
+  if (result?.paid && confirmed) {
+    return <BoxConfirmed boxes={result.boxes} total={result.total} byCard day={confirm.day} phone={confirm.phone} />;
+  }
+  const said = result && 'title' in result ? result : null;
+
   return (
-    <Screen title={result?.title ?? 'Your payment'}>
+    <Screen title={said?.title ?? 'Your payment'}>
       <Card>
-        {result ? (
-          <>
-            <Text style={s.text} accessibilityLiveRegion="polite">{result.text}</Text>
-            {!!result.tracking && <Line label="Tracking number" value={result.tracking} />}
-          </>
+        {said ? (
+          <Text style={s.text} accessibilityLiveRegion="polite">{said.text}</Text>
         ) : late ? (
           <Text style={s.text} accessibilityLiveRegion="polite">
             We're still waiting for your bank. We'll update this order when it answers.

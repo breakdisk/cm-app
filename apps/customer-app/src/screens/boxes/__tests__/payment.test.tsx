@@ -11,6 +11,7 @@ import {
   createBoxOrder, getBoxOrder, getPackingOffers, listBoxOrders, payWithCash, priceReady, sendReady,
   type BoxOrder, type BoxPayment,
 } from '../../../services/api/boxOrders';
+import { dayKey } from '../../../utils/localDate';
 import { ORDER, PARTNER, refusal } from './fixtures';
 
 const mockNav = { navigate: jest.fn(), replace: jest.fn(), goBack: jest.fn() };
@@ -35,7 +36,9 @@ jest.mock('../../../services/passport', () => ({
 jest.mock('../../../services/api/points', () => ({ getMyPoints: jest.fn(async () => ({ enabled: false, balance: 0 })) }));
 jest.mock('../../../services/api/addresses', () => ({ lookupByCity: jest.fn(async () => []) }));
 jest.mock('../../../components/AwbQRCode', () => ({ AwbQRCode: () => null }));
-jest.mock('../../../components/DeliveryPinCard', () => ({ DeliveryPinCard: () => null }));
+jest.mock('../../../components/DeliveryPinCard', () => ({
+  DeliveryPinCard: (props: object) => require('react').createElement('PinCard', props),
+}));
 jest.mock('react-native-webview', () => ({ WebView: 'WebView' }));
 
 jest.setTimeout(30_000);
@@ -167,7 +170,7 @@ test('a box paid by card goes to the bank page in place of the ready screen', as
   expect(ui.queryByText('Pay cash at pickup.')).toBeNull();
   confirm(ui);
   await waitFor(() => expect(mockNav.replace).toHaveBeenCalledWith('PaymentWebView',
-    { checkoutUrl: URL, shipmentId: 's-b1', orderId: 'o1' }));
+    { checkoutUrl: URL, shipmentId: 's-b1', orderId: 'o1', confirm: { day: dayKey(new Date()), phone: '+639171234567' } }));
   expect(send.mock.calls[0][1].payment_method).toBe('card');
 });
 
@@ -203,32 +206,63 @@ test('with an older server the ready screen is as today', async () => {
 
 // ── After the bank page ──────────────────────────────────────────────────────
 
+const CONFIRM = { day: '2026-12-28', phone: '+639171234567' };
+
 test('the bank page returns to the payment screen for a box order', () => {
   const nav = { replace: jest.fn(), goBack: jest.fn() };
   const ui = render(<PaymentWebViewScreen navigation={nav}
-    route={{ params: { checkoutUrl: URL, shipmentId: 'p1', orderId: 'o1' } }} />);
+    route={{ params: { checkoutUrl: URL, shipmentId: 'p1', orderId: 'o1', confirm: CONFIRM } }} />);
   fireEvent(ui.UNSAFE_getByType('WebView' as any), 'navigationStateChange',
     { url: 'https://x.example.com/payment/return?shipment_id=p1' });
-  expect(nav.replace).toHaveBeenCalledWith('BoxPayment', { orderId: 'o1', shipmentId: 'p1' });
+  expect(nav.replace).toHaveBeenCalledWith('BoxPayment', { orderId: 'o1', shipmentId: 'p1', confirm: CONFIRM });
 });
 
 describe('the payment screen', () => {
   beforeEach(() => jest.useFakeTimers());
   afterEach(() => jest.useRealTimers());
-  const screen = () => render(<BoxPaymentScreen route={{ params: { orderId: 'o1', shipmentId: 'p1' } }} />);
+  const screen = (params: object = {}) =>
+    render(<BoxPaymentScreen route={{ params: { orderId: 'o1', shipmentId: 'p1', ...params } }} />);
   const tick = (ms: number) => act(async () => { await jest.advanceTimersByTimeAsync(ms); });
 
   test('after the bank page the order is read until it is paid', async () => {
     read.mockResolvedValueOnce(packed(payment())).mockResolvedValue(packed(payment({ status: 'paid' })));
     const ui = screen();
     await tick(0);
-    expect(ui.queryByText('Paid by card')).toBeNull();
+    expect(mockNav.goBack).not.toHaveBeenCalled();
     await tick(2_000);
-    expect(ui.getByText('Paid by card')).toBeTruthy();
+    // Packing ends on the order.
+    expect(mockNav.goBack).toHaveBeenCalledTimes(1);
+    expect(ui.queryByText('Booking Confirmed!')).toBeNull();
     await tick(10_000);
     expect(read).toHaveBeenCalledTimes(2);
-    fireEvent.press(ui.getByRole('button', { name: 'Back to my order' }));
-    expect(mockNav.goBack).toHaveBeenCalled();
+  });
+
+  const paidBox = { ...ORDER, boxes: [
+    { ...ORDER.boxes[0], shipment_id: 's1', tracking_number: 'AWB-1', payment: payment({ status: 'paid' }) },
+    ORDER.boxes[1],
+  ] };
+
+  test('a box just booked ends on the confirmation, once paid', async () => {
+    const waiting = { ...paidBox, boxes: [{ ...paidBox.boxes[0], payment: payment() }, ORDER.boxes[1]] };
+    read.mockResolvedValueOnce(waiting).mockResolvedValue(paidBox);
+    const ui = screen({ shipmentId: 's1', confirm: CONFIRM });
+    await tick(0);
+    expect(ui.queryByText('Booking Confirmed!')).toBeNull();
+    await tick(2_000);
+    expect(ui.getByText('Booking Confirmed!')).toBeTruthy();
+    expect(ui.getByText('AWB-1')).toBeTruthy();
+    expect(ui.getByText('Paid by card')).toBeTruthy();
+    expect(ui.getByText('AED 125.00')).toBeTruthy();
+    expect(ui.UNSAFE_getByType('PinCard' as any).props).toMatchObject(
+      { shipmentId: 's1', recipientPhone: CONFIRM.phone, autoIssue: true });
+    expect(mockNav.goBack).not.toHaveBeenCalled();
+  });
+
+  test('a box paid later, from the order, goes back to it', async () => {
+    read.mockResolvedValue(paidBox);
+    screen({ shipmentId: 's1' });
+    await tick(0);
+    expect(mockNav.goBack).toHaveBeenCalledTimes(1);
   });
 
   test('after 60 seconds it stops and says so, also when reads fail', async () => {
