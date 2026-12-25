@@ -37,3 +37,25 @@ test('an order can be made ready, or closed after a second yes', async () => {
   fireEvent.press(ui.getByRole('button', { name: 'Yes, close it' }));
   await waitFor(() => expect(closeBoxOrder).toHaveBeenCalledWith('o1'));
 });
+
+const detail = async (changes: object) => {
+  (getBoxOrder as jest.Mock).mockResolvedValue({ ...ORDER, taken_off_shipping: false, ...changes });
+  const ui = render(<BoxOrderDetailScreen route={{ params: { id: 'o1' } }} />);
+  await ui.findByText('Your address');
+  return ui;
+};
+
+test('each open box says what comes back at pickup', async () => {
+  const sent = { ...ORDER.boxes[1], shipment_id: 's2', tracking_number: 'AWB-2' };
+  const ui = await detail({ boxes: [ORDER.boxes[0], sent] });
+  expect(ui.getAllByText('AED 27.50 back at pickup')).toHaveLength(1);
+});
+
+test.each([
+  ['no refund', { boxes: ORDER.boxes.map((b) => ({ ...b, credit_cents: 0 })) }],
+  ['taken off the shipping price', { taken_off_shipping: true }],
+  ['a closed order', { state: 'closed' }],
+])('%s shows nothing coming back', async (_, changes) => {
+  const ui = await detail(changes);
+  expect(ui.queryByText(/back at pickup/)).toBeNull();
+});

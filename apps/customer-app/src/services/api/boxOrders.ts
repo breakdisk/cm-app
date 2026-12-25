@@ -13,6 +13,8 @@ export interface PackingSize {
   dimensions: string;
   max_weight_kg: number;
   box_cents: number;
+  /** Part of the packing money taken off the cash at pickup; absent is none. */
+  refund_cents?: number;
   shipping_from_cents: number;
 }
 

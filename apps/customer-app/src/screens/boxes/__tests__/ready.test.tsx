@@ -181,3 +181,10 @@ test('no points toggle on a dirham order', async () => {
   await ui.findByRole('button', { name: 'Confirm · AED 572.50' }, WAIT);
   expect(ui.queryByRole('switch', { name: 'Use loyalty points' })).toBeNull();
 });
+
+test('a packing refund reads as money off', async () => {
+  ask.mockResolvedValue({ ...PRICE, rows: [PRICE.rows[0], { label: 'Packing refund', note: '', amount_cents: -2_750 }] });
+  const ui = await filled();
+  expect(await ui.findByText('Packing refund', {}, WAIT)).toBeTruthy();
+  expect(ui.getByText('−AED 27.50')).toBeTruthy();
+});

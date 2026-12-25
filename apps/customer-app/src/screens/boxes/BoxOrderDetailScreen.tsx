@@ -3,6 +3,7 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { Text, View } from 'react-native';
 import { useNavigation } from '@react-navigation/native';
 import { cancelBoxOrder, closeBoxOrder, getBoxOrder, type BoxOrder } from '../../services/api/boxOrders';
+import { money } from '../../services/api/price';
 import { formatDay } from '../../utils/localDate';
 import { Button, Card, Failed, Line, Loading, Notice, Rows, Screen, s, stateLabel } from './ui';
 
@@ -53,6 +54,8 @@ export function BoxOrderDetailScreen({ route }: { route?: any }) {
   }
   const open = order.boxes.some((b) => !b.shipment_id);
   const { address } = order;
+  // Where the packing is taken off the shipping price, that line says it instead.
+  const refundDue = !order.taken_off_shipping && !['cancelled', 'closed', 'packing_failed'].includes(order.state);
   return (
     <Screen title={stateLabel(order)} sub={order.carrier_name}>
       {failed && <Failed message="We couldn't refresh this order." onRetry={load} />}
@@ -61,8 +64,12 @@ export function BoxOrderDetailScreen({ route }: { route?: any }) {
 
       <Card title="Boxes">
         {order.boxes.map((b, i) => (
-          <Line key={b.id} label={`Box ${i + 1} · ${b.size_name}`}
-            value={b.tracking_number ?? 'Not sent yet'} />
+          <View key={b.id}>
+            <Line label={`Box ${i + 1} · ${b.size_name}`} value={b.tracking_number ?? 'Not sent yet'} />
+            {refundDue && !b.shipment_id && b.credit_cents > 0 && (
+              <Text style={s.muted}>{money(b.credit_cents, order.currency)} back at pickup</Text>
+            )}
+          </View>
         ))}
         {open && !!order.price_holds_until && (
           <Text style={s.muted}>Shipping price held until {formatDay(order.price_holds_until)}</Text>

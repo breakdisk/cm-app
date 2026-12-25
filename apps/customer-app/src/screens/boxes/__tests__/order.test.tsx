@@ -85,3 +85,31 @@ test('at most 50 of one extra, and no delivery row when delivery is free', async
   expect(ui.getByLabelText('50 of Tape')).toBeTruthy();
   expect(add().props.accessibilityState).toMatchObject({ disabled: true });
 });
+
+const withRefund = (refund_cents: number | undefined, taken_off_shipping = false) => offers.mockResolvedValue([{
+  ...PARTNER, taken_off_shipping, sizes: [{ ...PARTNER.sizes[0], refund_cents }],
+}]);
+
+test('a part refund is said on the partner, the size and the total', async () => {
+  withRefund(1_000);
+  const ui = await filled();
+  expect(ui.getByText('Part of the packing is refunded at pickup')).toBeTruthy();
+  expect(ui.getByRole('radio', { name: /Part of the packing is refunded at pickup/ })).toBeTruthy();
+  expect(ui.getByText(/· AED 25.00 · AED 10.00 back at pickup/)).toBeTruthy();
+  expect(ui.getByText('AED 20.00 of this comes off what you pay when we collect the boxes.')).toBeTruthy();
+});
+
+test.each([0, undefined])('a refund of %s says nothing', async (refund) => {
+  withRefund(refund);
+  const ui = await filled();
+  expect(ui.getByText('Packing is separate from the shipping price')).toBeTruthy();
+  expect(ui.queryByText(/back at pickup|refunded at pickup|comes off what you pay/)).toBeNull();
+});
+
+test('taken off the shipping price is worded as before', async () => {
+  withRefund(0, true);
+  const ui = await filled();
+  expect(ui.getByText('Packing is taken off the shipping price')).toBeTruthy();
+  expect(ui.getByText('What you pay for packing is taken off when you ship.')).toBeTruthy();
+  expect(ui.queryByText(/back at pickup|refunded at pickup|comes off what you pay/)).toBeNull();
+});

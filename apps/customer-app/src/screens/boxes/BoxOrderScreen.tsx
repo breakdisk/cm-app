@@ -81,6 +81,9 @@ export function BoxOrderScreen({ route }: { route?: any }) {
   const total = rows.reduce((sum, r) => sum + r.amount_cents, 0);
   const shippingFrom = boxes.reduce((sum, z) => sum + z.shipping_from_cents * counts[z.id], 0);
 
+  const backAtPickup = partner?.taken_off_shipping ? 0
+    : boxes.reduce((sum, z) => sum + (z.refund_cents ?? 0) * counts[z.id], 0);
+
   // ── Order ──────────────────────────────────────────────────────────────────
   const [sending, setSending] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
@@ -162,8 +165,9 @@ export function BoxOrderScreen({ route }: { route?: any }) {
               ? money(p.delivery_fee_cents + Math.min(...p.sizes.map((z) => z.box_cents)), p.currency) : null;
             const shipping = p.sizes.length
               ? money(Math.min(...p.sizes.map((z) => z.shipping_from_cents)), p.currency) : null;
-            const taken = p.taken_off_shipping
-              ? 'Packing is taken off the shipping price' : 'Packing is separate from the shipping price';
+            const taken = p.taken_off_shipping ? 'Packing is taken off the shipping price'
+              : p.sizes.some((z) => (z.refund_cents ?? 0) > 0) ? 'Part of the packing is refunded at pickup'
+              : 'Packing is separate from the shipping price';
             const title = several ? `${p.carrier_name} · ${p.origin_name}` : p.carrier_name;
             return (
               <Choice key={partnerKey(p)} selected={selected}
@@ -184,7 +188,10 @@ export function BoxOrderScreen({ route }: { route?: any }) {
         <Card title="Boxes">
           {partner.sizes.map((z) => (
             <Stepper key={z.id} name={`${z.name} box`}
-              note={`${z.dimensions} · up to ${z.max_weight_kg} kg · ${money(z.box_cents, partner.currency)}`}
+              note={[`${z.dimensions} · up to ${z.max_weight_kg} kg · ${money(z.box_cents, partner.currency)}`,
+                !partner.taken_off_shipping && (z.refund_cents ?? 0) > 0
+                  ? `${money(z.refund_cents!, partner.currency)} back at pickup` : null,
+              ].filter(Boolean).join(' · ')}
               value={counts[z.id] ?? 0} max={(counts[z.id] ?? 0) + MAX_BOXES - boxCount}
               onChange={(v) => setCounts({ ...counts, [z.id]: v })} />
           ))}
@@ -207,6 +214,11 @@ export function BoxOrderScreen({ route }: { route?: any }) {
               {dayLabel(addDays(dayKey(new Date()), PRICE_HOLD_DAYS))}
             </Text>
             {partner.taken_off_shipping && <Text style={s.muted}>What you pay for packing is taken off when you ship.</Text>}
+            {backAtPickup > 0 && (
+              <Text style={s.muted}>
+                {money(backAtPickup, partner.currency)} of this comes off what you pay when we collect the boxes.
+              </Text>
+            )}
           </View>
         </Card>
       )}
