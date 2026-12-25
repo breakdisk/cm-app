@@ -64,7 +64,13 @@ export function PartnerOffers({ offers, province, onProvince }: {
         </View>
       )}
 
-      {status === 'failed' && (
+      {status === 'failed' && offers.refused && (
+        <Text style={s.error}>
+          This account cannot book boxes. Sign out, then sign in with a customer phone number.
+        </Text>
+      )}
+
+      {status === 'failed' && !offers.refused && (
         <View style={s.line}>
           <Text style={[s.error, s.grow]}>We couldn't check partner prices.</Text>
           <Pressable onPress={offers.retry} accessibilityRole="button" style={s.retry}>

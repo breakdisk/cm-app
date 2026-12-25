@@ -20,7 +20,7 @@ export const offerKey = (o: BoxOffer) => `${o.carrier_id}|${o.origin_name}|${o.c
  */
 export function useBoxOffers(request: BoxOfferRequest | null) {
   const key = request && JSON.stringify(request);
-  const [answer, setAnswer] = useState<{ key: string; data?: BoxOffers } | null>(null);
+  const [answer, setAnswer] = useState<{ key: string; data?: BoxOffers; refused?: boolean } | null>(null);
   const [attempt, setAttempt] = useState(0);
   const [picked, setPicked] = useState<BoxOffer | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -52,7 +52,7 @@ export function useBoxOffers(request: BoxOfferRequest | null) {
     const timer = setTimeout(() => {
       getBoxOffers(JSON.parse(key))
         .then(data => { if (!stale) settle(data); })
-        .catch(() => { if (!stale) setAnswer({ key }); });
+        .catch(e => { if (!stale) setAnswer({ key, refused: e?.status === 403 }); });
     }, 400);
     return () => { stale = true; clearTimeout(timer); };
   }, [key, attempt]);
@@ -75,6 +75,8 @@ export function useBoxOffers(request: BoxOfferRequest | null) {
     status,
     offers,
     reason: data?.reason ?? null,
+    /** Failed because of who is signed in: asking again does not help. */
+    refused: !!current?.refused,
     chosen,
     notice,
     askProvince,

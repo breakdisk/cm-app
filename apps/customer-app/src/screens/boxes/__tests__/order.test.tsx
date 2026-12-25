@@ -1,8 +1,9 @@
 /** Ordering packing: the total sent is the total shown. */
 import React from 'react';
-import { fireEvent, render, waitFor } from '@testing-library/react-native';
+import { act, fireEvent, render, waitFor } from '@testing-library/react-native';
 import { BoxOrderScreen } from '../BoxOrderScreen';
 import { createBoxOrder, getPackingOffers } from '../../../services/api/boxOrders';
+import { NoPlaceError, currentPlace } from '../../../lib/currentPlace';
 import { PARTNER, ORDER, refusal } from './fixtures';
 
 const mockNav = { navigate: jest.fn(), replace: jest.fn(), goBack: jest.fn() };
@@ -12,17 +13,24 @@ jest.mock('../../../services/api/boxOrders', () => ({
   ...jest.requireActual('../../../services/api/boxOrders'),
   getPackingOffers: jest.fn(), createBoxOrder: jest.fn(),
 }));
+jest.mock('expo-location', () => ({}));
+jest.mock('../../../lib/currentPlace', () => ({
+  ...jest.requireActual('../../../lib/currentPlace'), currentPlace: jest.fn(),
+}));
 jest.mock('../../../services/api/tenant', () => ({ getMyTenant: jest.fn(async () => ({ currency: 'AED' })) }));
 
 jest.setTimeout(30_000);
 const WAIT = { timeout: 3_000 };
 const offers = getPackingOffers as jest.Mock;
 const create = createBoxOrder as jest.Mock;
+const here = currentPlace as jest.Mock;
+const PLACE = { lat: 24.45, lng: 54.38, line1: '5 Corniche Road', city: 'Abu Dhabi', zip: '', country: 'AE' };
 
 beforeEach(() => {
   jest.clearAllMocks();
   offers.mockReset().mockResolvedValue([PARTNER]);
   create.mockReset().mockResolvedValue(ORDER);
+  here.mockReset().mockResolvedValue(null);
 });
 
 async function filled() {
@@ -112,4 +120,65 @@ test('taken off the shipping price is worded as before', async () => {
   expect(ui.getByText('Packing is taken off the shipping price')).toBeTruthy();
   expect(ui.getByText('What you pay for packing is taken off when you ship.')).toBeTruthy();
   expect(ui.queryByText(/back at pickup|refunded at pickup|comes off what you pay/)).toBeNull();
+});
+
+// ── The pin ──────────────────────────────────────────────────────────────────
+
+const sentAddress = async (ui: ReturnType<typeof render>) => {
+  // Another city asks for its partners again.
+  await ui.findByText('AED 65.00', {}, WAIT);
+  order(ui);
+  await waitFor(() => expect(create).toHaveBeenCalled());
+  return create.mock.calls[0][0].address;
+};
+
+test('my current location fills the address and sends the pin', async () => {
+  const ui = await filled();
+  // A given address is not replaced by itself.
+  expect(here).not.toHaveBeenCalled();
+  here.mockResolvedValue(PLACE);
+  fireEvent.press(ui.getByRole('button', { name: 'Use my current location' }));
+  expect(await ui.findByText(/The driver comes to this pin/)).toBeTruthy();
+  expect(here).toHaveBeenCalledWith(false);
+  // A villa number belongs to the same place.
+  fireEvent.changeText(ui.getByDisplayValue('5 Corniche Road'), 'Villa 3, 5 Corniche Road');
+  expect(await sentAddress(ui)).toMatchObject({
+    line1: 'Villa 3, 5 Corniche Road', city: 'Abu Dhabi', country_code: 'AE', pin_lat: 24.45, pin_lng: 54.38,
+  });
+});
+
+test('another address typed, or Remove, sends no pin', async () => {
+  const ui = await filled();
+  here.mockResolvedValue(PLACE);
+  fireEvent.press(ui.getByRole('button', { name: 'Use my current location' }));
+  await ui.findByText(/The driver comes to this pin/);
+  fireEvent.changeText(ui.getByDisplayValue('Abu Dhabi'), 'Dubai');
+  expect(ui.queryByText(/The driver comes to this pin/)).toBeNull();
+  fireEvent.changeText(ui.getByDisplayValue('Dubai'), 'Abu Dhabi');
+  fireEvent.press(ui.getByRole('button', { name: 'Remove the pin' }));
+  expect(await sentAddress(ui)).not.toHaveProperty('pin_lat');
+});
+
+test('opened empty, the place is found by itself where that is allowed', async () => {
+  here.mockResolvedValue(PLACE);
+  const ui = render(<BoxOrderScreen />);
+  expect(await ui.findByDisplayValue('5 Corniche Road', {}, WAIT)).toBeTruthy();
+  expect(here).toHaveBeenCalledWith(true);
+});
+
+test('what was typed while the phone was looking stays', async () => {
+  let found: (p: typeof PLACE) => void = () => {};
+  here.mockReturnValue(new Promise((r) => { found = r; }));
+  const ui = render(<BoxOrderScreen />);
+  fireEvent.changeText(ui.getByPlaceholderText('Enter street address'), '12 Marina Walk');
+  await act(async () => found(PLACE));
+  expect(ui.getByDisplayValue('12 Marina Walk')).toBeTruthy();
+  expect(ui.queryByText(/The driver comes to this pin/)).toBeNull();
+});
+
+test('no location says why', async () => {
+  const ui = await filled();
+  here.mockRejectedValue(new NoPlaceError('Allow location access in your phone settings, or type the address.'));
+  fireEvent.press(ui.getByRole('button', { name: 'Use my current location' }));
+  expect(await ui.findByText(/Allow location access/)).toBeTruthy();
 });

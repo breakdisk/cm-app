@@ -27,6 +27,25 @@ export interface AuthResponse {
   email: string;
 }
 
+/** The number signs in to an account that is not a customer's. */
+export class NotACustomerError extends Error {
+  constructor() {
+    super('This number belongs to a driver or staff account. Sign in with a different number.');
+    this.name = 'NotACustomerError';
+  }
+}
+
+/** False only when the token names its roles and customer is not one of them. */
+function mayBeCustomer(accessToken: string): boolean {
+  try {
+    const payload = accessToken.split('.')[1]!.replace(/-/g, '+').replace(/_/g, '/');
+    const { roles } = JSON.parse(atob(payload));
+    return !Array.isArray(roles) || roles.length === 0 || roles.includes('customer');
+  } catch {
+    return true;
+  }
+}
+
 function normalizeSlug(slug: string): string {
   return slug.trim().toLowerCase();
 }
@@ -73,6 +92,9 @@ export async function verifyOTP(phone: string, otp: string, providerSlug: string
   });
 
   const { access_token, refresh_token, driver_id } = response.data.data;
+  // A phone number has one account per company, and the server signs in to it
+  // whichever app asks. With a driver's, every price and booking is refused.
+  if (!mayBeCustomer(access_token)) throw new NotACustomerError();
 
   await SecureStore.setItemAsync('auth_token',      access_token);
   await SecureStore.setItemAsync('refresh_token',   refresh_token);

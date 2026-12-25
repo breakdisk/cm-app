@@ -14,7 +14,7 @@ import { Ionicons } from "@expo/vector-icons";
 import { useDispatch } from "react-redux";
 import { authActions } from "../../store";
 import type { AppDispatch } from "../../store";
-import { verifyOTP, verifyPhone, getStoredProviderSlug, DEFAULT_PROVIDER_SLUG } from "../../services/api/auth";
+import { verifyOTP, verifyPhone, getStoredProviderSlug, DEFAULT_PROVIDER_SLUG, NotACustomerError } from "../../services/api/auth";
 import { registerForPushNotifications } from "../../services/notifications";
 import { useBranding } from "../../hooks/useBranding";
 import { A } from "./authTheme";
@@ -156,6 +156,7 @@ export function PhoneScreen() {
       // Real login succeeded
       dispatch(authActions.setPhone(fullPhone));
     } catch (e: unknown) {
+      if (e instanceof NotACustomerError) { setError(e.message); return; }
       // ApiError (from client.ts interceptor) exposes status directly; AxiosError via .response.status
       const status  = (e as any)?.status ?? (e as any)?.response?.status;
       const message = (e as { message?: string })?.message ?? "Unknown error";
