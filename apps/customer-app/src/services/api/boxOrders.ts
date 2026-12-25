@@ -188,6 +188,7 @@ export async function sendReady(id: string, request: ReadyRequest): Promise<void
 /** Turns a card payment still waiting into cash. Refused with `ALREADY_PAID` if it arrived. */
 export async function payWithCash(id: string, shipmentId: string): Promise<BoxOrder> {
   const { data } = await getOrderClient().post<BoxOrder>(`/v1/box-orders/${id}/pay-cash`, { shipment_id: shipmentId });
+  if (!Array.isArray(data?.boxes)) throw new Error('No order in the answer');
   return data;
 }
 

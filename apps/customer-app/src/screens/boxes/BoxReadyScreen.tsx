@@ -134,6 +134,8 @@ export function BoxReadyScreen({ route }: { route?: any }) {
   const [sending, setSending] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const sentBody = useRef<string | null>(null);
+  const here = useRef(true);
+  useEffect(() => { here.current = true; return () => { here.current = false; }; }, []);
   const [done, setDone] = useState<{ boxes: BoxOrderBox[]; total: string; byCard: boolean } | null>(null);
 
   const missing = !order?.can_ready ? 'This order has no box to send now.'
@@ -168,6 +170,8 @@ export function BoxReadyScreen({ route }: { route?: any }) {
       const sent = await getBoxOrder(id).catch(() => null);
       const booked = sent?.boxes.filter((b) => body.box_ids.includes(b.id)) ?? [];
       if (byCard) {
+        // Left while it was being sent: nothing is opened over where the customer is now.
+        if (!here.current || navigation.isFocused?.() === false) return;
         const due = booked.find((b) => b.shipment_id && isWaiting(b.payment) && bankPage(b.payment));
         if (due) {
           navigation.replace('PaymentWebView', {

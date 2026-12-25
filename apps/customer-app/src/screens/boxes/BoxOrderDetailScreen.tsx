@@ -1,13 +1,13 @@
 /** One box order: where it stands, what was bought, and what can be done now. */
-import React, { useCallback, useEffect, useState } from 'react';
-import { Text, View } from 'react-native';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { AppState, Text, View } from 'react-native';
 import { useNavigation } from '@react-navigation/native';
 import {
   cancelBoxOrder, closeBoxOrder, getBoxOrder, payWithCash, refusalCode, type BoxOrder, type BoxPayment,
 } from '../../services/api/boxOrders';
 import { money } from '../../services/api/price';
 import { formatDay } from '../../utils/localDate';
-import { Waiting, isWaiting } from './PayChoice';
+import { Waiting, bankPage, isWaiting } from './PayChoice';
 import { Button, Card, Failed, Line, Loading, Notice, Rows, Screen, s, stateLabel } from './ui';
 
 const CONFIRM = {
@@ -21,16 +21,30 @@ function packingLabel(payment?: BoxPayment | null) {
   return { due: 'To pay by card', waiting: 'To pay by card', paid: 'Paid by card', not_paid: 'Not paid', refunded: 'Refunded' }[payment.status];
 }
 
+/** The payment of a shipment: the packing's, or that of the boxes sent on it. */
+const paymentOf = (order: BoxOrder, shipmentId: string) =>
+  order.packing?.shipment_id === shipmentId
+    ? order.packing.payment : order.boxes.find((b) => b.shipment_id === shipmentId)?.payment;
+
 /** What a payment that is not waiting still has to say. */
-function paymentNote(payment: BoxPayment | null | undefined, currency: string, cancelled: boolean) {
+function paymentNote(payment: BoxPayment | null | undefined, order: BoxOrder, packing: boolean) {
   if (!payment) return null;
+  const cancelled = order.state === 'cancelled';
+  const amount = money(payment.amount_cents, order.currency);
   if (payment.method === 'cash') {
-    return payment.status === 'due' && !cancelled ? `Pay ${money(payment.amount_cents, currency)} in cash` : null;
+    if (cancelled) return null;
+    if (payment.status === 'paid') return 'Paid in cash';
+    if (payment.status !== 'due') return null;
+    // Packing not yet delivered is still to be paid; a box is paid at pickup.
+    if (!packing) return `Cash at pickup: ${amount}`;
+    return order.state === 'packing_ordered' ? `Pay ${amount} in cash` : null;
   }
   if (payment.status === 'refunded' || (cancelled && payment.status === 'paid')) {
-    return 'Your money is on its way back to your card.';
+    return 'Paid by card, the money goes back to your card';
   }
-  return payment.status === 'not_paid' ? 'You were not charged.' : null;
+  if (payment.status === 'not_paid') return 'Not paid in time';
+  // The packing's total already says it.
+  return payment.status === 'paid' && !packing ? 'Paid by card' : null;
 }
 
 /** The order screen filled with what this one held. */
@@ -63,15 +77,49 @@ export function BoxOrderDetailScreen({ route }: { route?: any }) {
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
 
+  // Reads can overlap: only the latest one asked for is shown.
+  const asked = useRef(0);
+  /** A change to cash whose answer did not arrive. */
+  const lostCash = useRef<string | null>(null);
   const load = useCallback(() => {
+    const n = ++asked.current;
     setFailed(false);
-    getBoxOrder(id).then(setOrder).catch(() => setFailed(true));
+    return getBoxOrder(id).then((fresh) => {
+      if (n !== asked.current) return null;
+      setOrder(fresh);
+      if (lostCash.current && paymentOf(fresh, lostCash.current)?.method === 'cash') {
+        lostCash.current = null;
+        setNotice(null);
+      }
+      return fresh;
+    }).catch(() => { if (n === asked.current) setFailed(true); return null; });
   }, [id]);
 
   useEffect(() => {
-    load();
+    void load();
     return navigation.addListener?.('focus', load);
   }, [load, navigation]);
+
+  // While a payment waits, the server may settle it or end it at any time.
+  const waiting = !!order && [order.packing?.payment, ...order.boxes.map((b) => b.payment)].some(isWaiting);
+  useEffect(() => {
+    if (!waiting) return;
+    const timer = setInterval(() => { if (navigation.isFocused?.() !== false) void load(); }, 5_000);
+    return () => clearInterval(timer);
+  }, [waiting, load, navigation]);
+  useEffect(() => {
+    const listener = AppState.addEventListener('change', (state) => {
+      if (state === 'active' && navigation.isFocused?.() !== false) void load();
+    });
+    return () => listener?.remove();
+  }, [load, navigation]);
+
+  const [refreshing, setRefreshing] = useState(false);
+  async function refresh() {
+    setRefreshing(true);
+    await load();
+    setRefreshing(false);
+  }
 
   async function run(action: keyof typeof CONFIRM) {
     setBusy(true);
@@ -90,14 +138,41 @@ export function BoxOrderDetailScreen({ route }: { route?: any }) {
   async function changeToCash(shipmentId: string) {
     setBusy(true);
     setNotice(null);
+    lostCash.current = null;
     try {
-      setOrder(await payWithCash(id, shipmentId));
+      const changed = await payWithCash(id, shipmentId);
+      asked.current++;
+      setOrder(changed);
     } catch (error: any) {
-      setNotice(refusalCode(error) === 'ALREADY_PAID' ? 'This is already paid. There is nothing more to pay.'
-        : error?.message ?? "That didn't work. Please try again.");
+      if (refusalCode(error) === 'ALREADY_PAID') {
+        setNotice('This is already paid. There is nothing more to pay.');
+      } else {
+        lostCash.current = shipmentId;
+        setNotice(error?.message ?? "That didn't work. Please try again.");
+      }
     } finally {
       setBusy(false);
-      load();
+      void load();
+    }
+  }
+
+  /** The order is read first: the page is opened only for a payment still waiting. */
+  async function payAgain(shipmentId: string) {
+    setBusy(true);
+    setNotice(null);
+    try {
+      const fresh = await getBoxOrder(id);
+      asked.current++;
+      setOrder(fresh);
+      const payment = paymentOf(fresh, shipmentId);
+      const url = isWaiting(payment) ? bankPage(payment) : null;
+      if (url && navigation.isFocused?.() !== false) {
+        navigation.navigate('PaymentWebView', { checkoutUrl: url, shipmentId, orderId: id });
+      }
+    } catch (error: any) {
+      setNotice(error?.message ?? "That didn't work. Please try again.");
+    } finally {
+      setBusy(false);
     }
   }
 
@@ -113,21 +188,26 @@ export function BoxOrderDetailScreen({ route }: { route?: any }) {
   // Where the packing is taken off the shipping price, that line says it instead.
   const refundDue = !order.taken_off_shipping && !['cancelled', 'closed', 'packing_failed'].includes(order.state);
   const cancelled = order.state === 'cancelled';
-  const payNotes = (payment: BoxPayment | null | undefined, shipmentId: string | null, ends: string) => {
+  const payNotes = (
+    payment: BoxPayment | null | undefined, shipmentId: string | null, packing: boolean,
+  ) => {
     if (payment && isWaiting(payment) && shipmentId) {
       return (
-        <Waiting payment={payment} currency={order.currency} ends={ends} busy={busy}
-          onPay={(checkoutUrl) => navigation.navigate('PaymentWebView', { checkoutUrl, shipmentId, orderId: id })}
-          onCash={() => changeToCash(shipmentId)} />
+        <Waiting payment={payment} currency={order.currency} busy={busy}
+          ends={packing ? 'After that this order ends.' : 'After that the box is free to send again.'}
+          onPay={() => payAgain(shipmentId)} onCash={() => changeToCash(shipmentId)} />
       );
     }
-    const note = paymentNote(payment, order.currency, cancelled);
+    const note = paymentNote(payment, order, packing);
     return note ? <Text style={s.text}>{note}</Text> : null;
   };
+  // Boxes sent together have one payment: it goes under the last of them.
+  const lastOfShipment = (shipmentId: string | null, i: number) =>
+    !shipmentId || order.boxes.every((b, n) => n <= i || b.shipment_id !== shipmentId);
   const unpaid = cancelled && order.packing?.payment?.method === 'card' && order.packing.payment.status === 'not_paid';
 
   return (
-    <Screen title={stateLabel(order)} sub={order.carrier_name}>
+    <Screen title={stateLabel(order)} sub={order.carrier_name} onRefresh={refresh} refreshing={refreshing}>
       {failed && <Failed message="We couldn't refresh this order." onRetry={load} />}
       <Notice text={notice} />
       {unpaid && <Button label="Order again" onPress={() => navigation.replace('BoxOrder', orderAgain(order))} />}
@@ -140,10 +220,7 @@ export function BoxOrderDetailScreen({ route }: { route?: any }) {
             {refundDue && !b.shipment_id && b.credit_cents > 0 && (
               <Text style={s.muted}>{money(b.credit_cents, order.currency)} back at pickup</Text>
             )}
-            {b.payment?.method === 'card' && b.payment.status === 'paid' && !cancelled && (
-              <Text style={s.text}>Paid by card</Text>
-            )}
-            {payNotes(b.payment, b.shipment_id, 'After that the box is free to send again.')}
+            {lastOfShipment(b.shipment_id, i) && payNotes(b.payment, b.shipment_id, false)}
           </View>
         ))}
         {open && !!order.price_holds_until && (
@@ -156,7 +233,7 @@ export function BoxOrderDetailScreen({ route }: { route?: any }) {
         <Card title="Packing">
           <Rows rows={order.packing.rows} totalCents={order.packing.total_cents}
             totalLabel={packingLabel(order.packing.payment)} currency={order.currency} />
-          {payNotes(order.packing.payment, order.packing.shipment_id, 'After that this order ends.')}
+          {payNotes(order.packing.payment, order.packing.shipment_id, true)}
           {!!order.packing.tracking_number && <Line label="Tracking number" value={order.packing.tracking_number} />}
           {!!order.visit_on && <Line label="Delivery day" value={formatDay(order.visit_on)} />}
         </Card>

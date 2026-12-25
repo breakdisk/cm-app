@@ -51,6 +51,8 @@ export function BoxOrderScreen({ route }: { route?: any }) {
   const [locating, setLocating] = useState(false);
   const [placeError, setPlaceError] = useState<string | null>(null);
   const pin = place && pinFits(place, { line1: street, city, country }) ? place : null;
+  /** The pin brought over by "Order again", not where the phone is now. */
+  const lastPin = useRef(prefill.pin_lat != null ? place : null);
   // Typed while the phone was still looking: what was typed stays.
   const typed = useRef(false);
   typed.current = !!(street.trim() || city.trim());
@@ -145,6 +147,8 @@ export function BoxOrderScreen({ route }: { route?: any }) {
 
   // ── Order ──────────────────────────────────────────────────────────────────
   const [sending, setSending] = useState(false);
+  const here = useRef(true);
+  useEffect(() => { here.current = true; return () => { here.current = false; }; }, []);
   const [notice, setNotice] = useState<string | null>(null);
   const key = useRef(makeIdempotencyKey());
   const sentBody = useRef<string | null>(null);
@@ -186,6 +190,8 @@ export function BoxOrderScreen({ route }: { route?: any }) {
     sentBody.current = text;
     try {
       const order = await createBoxOrder({ ...body, idempotency_key: key.current });
+      // Left while it was being sent: nothing is opened over where the customer is now.
+      if (!here.current || navigation.isFocused?.() === false) return;
       if (!order?.id) {
         navigation.replace('BoxOrders');
         return;
@@ -206,6 +212,7 @@ export function BoxOrderScreen({ route }: { route?: any }) {
         setAttempt((a) => a + 1);
       } else if (code === 'CARD_NOT_AVAILABLE') {
         setMethod('cash');
+        setAttempt((a) => a + 1);
         setNotice('Card is not available right now. Nothing is ordered yet. You can pay in cash.');
       } else {
         setNotice(error?.message ?? "We couldn't place the order. Please try again.");
@@ -225,7 +232,8 @@ export function BoxOrderScreen({ route }: { route?: any }) {
         {pin ? (
           <View style={s.line}>
             <Text style={[s.text, s.grow]} accessibilityLiveRegion="polite">
-              📍 Pinned where you are now. The driver comes to this pin.
+              📍 {pin === lastPin.current ? 'Pinned at the address of your last order'
+                : 'Pinned where you are now. The driver comes to this pin.'}
             </Text>
             <Pressable onPress={() => setPlace(null)} hitSlop={12} accessibilityRole="button" accessibilityLabel="Remove the pin">
               <Text style={s.link}>Remove</Text>

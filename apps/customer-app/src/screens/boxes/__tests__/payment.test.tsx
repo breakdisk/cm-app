@@ -1,6 +1,7 @@
 /** Paying for a box order by card or cash. */
 import React from 'react';
 import { act, fireEvent, render, waitFor } from '@testing-library/react-native';
+import { AppState, RefreshControl } from 'react-native';
 import { BoxOrderScreen } from '../BoxOrderScreen';
 import { BoxReadyScreen } from '../BoxReadyScreen';
 import { BoxOrderDetailScreen } from '../BoxOrderDetailScreen';
@@ -130,7 +131,21 @@ test('card refused as not available goes back to cash', async () => {
   fireEvent.press(ui.getByRole('radio', { name: 'Card now' }));
   orderPacking(ui);
   expect(await ui.findByText(/Card is not available right now/)).toBeTruthy();
-  expect(ui.getByRole('radio', { name: 'Cash on delivery' }).props.accessibilityState).toMatchObject({ checked: true });
+  expect((await ui.findByRole('radio', { name: 'Cash on delivery' }, WAIT)).props.accessibilityState)
+    .toMatchObject({ checked: true });
+  await waitFor(() => expect(offers).toHaveBeenCalledTimes(2), WAIT);
+});
+
+test('a screen left while ordering opens no bank page', async () => {
+  let answered: (o: BoxOrder) => void = () => {};
+  create.mockReturnValue(new Promise((r) => { answered = r; }));
+  const ui = await filled();
+  fireEvent.press(ui.getByRole('radio', { name: 'Card now' }));
+  orderPacking(ui);
+  ui.unmount();
+  await act(async () => answered(packed(payment())));
+  expect(mockNav.replace).not.toHaveBeenCalled();
+  expect(mockNav.navigate).not.toHaveBeenCalled();
 });
 
 // ── Ready ────────────────────────────────────────────────────────────────────
@@ -174,6 +189,21 @@ test('a box paid by card goes to the bank page in place of the ready screen', as
   expect(send.mock.calls[0][1].payment_method).toBe('card');
 });
 
+test('a ready screen left while sending opens nothing', async () => {
+  ask.mockResolvedValue(PRICE);
+  read.mockResolvedValueOnce(ORDER).mockResolvedValue(sentBoxes(payment()));
+  let answered: () => void = () => {};
+  send.mockReturnValue(new Promise<void>((r) => { answered = r; }));
+  const ui = await readied();
+  fireEvent.press(ui.getByRole('radio', { name: 'Card now' }));
+  confirm(ui);
+  ui.unmount();
+  await act(async () => answered());
+  expect(read).toHaveBeenCalledTimes(2);
+  expect(mockNav.replace).not.toHaveBeenCalled();
+  expect(mockNav.goBack).not.toHaveBeenCalled();
+});
+
 test('a card booking that cannot be read lands on the order', async () => {
   ask.mockResolvedValue(PRICE);
   read.mockResolvedValueOnce(ORDER).mockRejectedValue(new Error('Network Error'));
@@ -215,6 +245,14 @@ test('the bank page returns to the payment screen for a box order', () => {
   fireEvent(ui.UNSAFE_getByType('WebView' as any), 'navigationStateChange',
     { url: 'https://x.example.com/payment/return?shipment_id=p1' });
   expect(nav.replace).toHaveBeenCalledWith('BoxPayment', { orderId: 'o1', shipmentId: 'p1', confirm: CONFIRM });
+});
+
+test('without an order id the bank page returns as a booking does', () => {
+  const nav = { replace: jest.fn(), goBack: jest.fn() };
+  const ui = render(<PaymentWebViewScreen navigation={nav} route={{ params: { checkoutUrl: URL, shipmentId: 'p1' } }} />);
+  fireEvent(ui.UNSAFE_getByType('WebView' as any), 'navigationStateChange',
+    { url: 'https://x.example.com/payment/return?shipment_id=p1' });
+  expect(nav.replace).toHaveBeenCalledWith('BookingConfirmationPending', { shipmentId: 'p1' });
 });
 
 describe('the payment screen', () => {
@@ -277,9 +315,19 @@ describe('the payment screen', () => {
     expect(read).toHaveBeenCalledTimes(reads);
   });
 
+  test('leaving the screen stops the reading', async () => {
+    read.mockResolvedValue(packed(payment()));
+    const ui = screen();
+    await tick(2_000);
+    ui.unmount();
+    const reads = read.mock.calls.length;
+    await tick(10_000);
+    expect(read).toHaveBeenCalledTimes(reads);
+  });
+
   test.each([
-    ['a payment that ran out', packed(payment({ status: 'not_paid' }), { state: 'cancelled' }), /You were not charged/],
-    ['a box that is free again', { ...ORDER, packing: null }, /You were not charged/],
+    ['a payment that ran out', packed(payment({ status: 'not_paid' }), { state: 'cancelled' }), /If your bank took the money/],
+    ['a box that is free again', { ...ORDER, packing: null }, /If your bank took the money/],
     ['a refund', packed(payment({ status: 'refunded' }), { state: 'cancelled' }), /on its way back to your card/],
     ['a change to cash', packed(payment({ method: 'cash', status: 'due' })), 'Pay AED 125.00 in cash'],
   ])('%s is said plainly', async (_, order, words) => {
@@ -304,9 +352,12 @@ test('closing the page shows Pay again and Change to cash', async () => {
   expect(ui.getByText('Waiting for payment')).toBeTruthy();
   expect(ui.getByText(/Pay before \d/)).toBeTruthy();
   fireEvent.press(ui.getByRole('button', { name: 'Pay again' }));
-  expect(mockNav.navigate).toHaveBeenCalledWith('PaymentWebView', { checkoutUrl: URL, shipmentId: 'p1', orderId: 'o1' });
+  await waitFor(() => expect(mockNav.navigate)
+    .toHaveBeenCalledWith('PaymentWebView', { checkoutUrl: URL, shipmentId: 'p1', orderId: 'o1' }));
   toCash.mockResolvedValue(packed(payment({ method: 'cash', status: 'due', checkout_url: null })));
   read.mockResolvedValue(packed(payment({ method: 'cash', status: 'due', checkout_url: null })));
+  await waitFor(() => expect(ui.getByRole('button', { name: 'Change to cash' }).props.accessibilityState)
+    .toMatchObject({ disabled: false }));
   fireEvent.press(ui.getByRole('button', { name: 'Change to cash' }));
   expect(await ui.findByText('Pay AED 125.00 in cash')).toBeTruthy();
   expect(toCash).toHaveBeenCalledWith('o1', 'p1');
@@ -317,7 +368,8 @@ test('a box waiting for payment has the same two buttons', async () => {
   const boxes = [{ ...ORDER.boxes[0], shipment_id: 's1', tracking_number: 'AWB-1', payment: payment() }, ORDER.boxes[1]];
   const ui = await detail({ ...ORDER, boxes });
   fireEvent.press(ui.getByRole('button', { name: 'Pay again' }));
-  expect(mockNav.navigate).toHaveBeenCalledWith('PaymentWebView', { checkoutUrl: URL, shipmentId: 's1', orderId: 'o1' });
+  await waitFor(() => expect(mockNav.navigate)
+    .toHaveBeenCalledWith('PaymentWebView', { checkoutUrl: URL, shipmentId: 's1', orderId: 'o1' }));
   expect(ui.getByRole('button', { name: 'Change to cash' })).toBeTruthy();
 });
 
@@ -336,14 +388,83 @@ test('the order shows Paid by card, or Pay AED 125.00 in cash', async () => {
   expect(card.getByText('Paid by card')).toBeTruthy();
   expect(card.queryByText(/cash/i)).toBeNull();
   card.unmount();
-  const boxes = [{ ...ORDER.boxes[0], shipment_id: 's1', payment: payment({ method: 'cash', status: 'due' }) }];
-  const cash = await detail({ ...ORDER, boxes });
+  const cash = await detail(packed(payment({ method: 'cash', status: 'due' })));
   expect(cash.getByText('Pay AED 125.00 in cash')).toBeTruthy();
 });
 
-test('a cancelled card order that was paid says the money is coming back', async () => {
-  const ui = await detail(packed(payment({ status: 'refunded' }), { state: 'cancelled' }));
-  expect(ui.getByText('Your money is on its way back to your card.')).toBeTruthy();
+const oneBox = (p: BoxPayment, changes: Partial<BoxOrder> = {}): BoxOrder =>
+  ({ ...ORDER, packing: null, boxes: [{ ...ORDER.boxes[0], shipment_id: 's1', payment: p }], ...changes });
+const cashDue = payment({ method: 'cash', status: 'due' });
+
+test.each([
+  ['a box not yet picked up', oneBox(cashDue), 'Cash at pickup: AED 125.00'],
+  ['a box picked up', oneBox(payment({ method: 'cash', status: 'paid' })), 'Paid in cash'],
+  ['packing delivered', packed(payment({ method: 'cash', status: 'paid' }), { state: 'with_customer' }), 'Paid in cash'],
+  ['a payment that ran out', oneBox(payment({ status: 'not_paid' })), 'Not paid in time'],
+])('%s is said on the order', async (_, order, words) => {
+  const ui = await detail(order);
+  expect(ui.getByText(words)).toBeTruthy();
+  expect(ui.queryByText(/Pay AED/)).toBeNull();
+});
+
+test.each([
+  ['delivered packing still marked due', packed(cashDue, { state: 'with_customer' })],
+  ['a cancelled order', oneBox(cashDue, { state: 'cancelled' })],
+])('no cash is asked for on %s', async (_, order) => {
+  const ui = await detail(order);
+  expect(ui.queryByText(/Pay AED|Cash at pickup:|Paid in cash/)).toBeNull();
+});
+
+test('boxes sent together have one payment block', async () => {
+  const boxes = ORDER.boxes.map((b) => ({ ...b, shipment_id: 's1', payment: payment() }));
+  const ui = await detail({ ...ORDER, packing: null, boxes });
+  expect(ui.getAllByRole('button', { name: 'Pay again' })).toHaveLength(1);
+  expect(ui.getAllByRole('button', { name: 'Change to cash' })).toHaveLength(1);
+  expect(ui.getAllByText(/Card payment of AED 125.00 is waiting/)).toHaveLength(1);
+});
+
+test('Pay again opens nothing when the payment no longer waits', async () => {
+  const ui = await detail(packed(payment()));
+  read.mockResolvedValue(packed(payment({ status: 'paid' })));
+  fireEvent.press(ui.getByRole('button', { name: 'Pay again' }));
+  expect(await ui.findByText('Paid by card')).toBeTruthy();
+  expect(mockNav.navigate).not.toHaveBeenCalled();
+});
+
+test('a lost answer to Change to cash clears once the order says cash', async () => {
+  const ui = await detail(packed(payment()));
+  toCash.mockRejectedValue(new Error('Network Error'));
+  read.mockResolvedValue(packed(cashDue));
+  fireEvent.press(ui.getByRole('button', { name: 'Change to cash' }));
+  expect(await ui.findByText('Pay AED 125.00 in cash')).toBeTruthy();
+  await waitFor(() => expect(ui.queryByText('Network Error')).toBeNull());
+});
+
+test('a waiting payment is read again every 5 seconds, on return to the app and on pull', async () => {
+  jest.useFakeTimers();
+  const listen = jest.spyOn(AppState, 'addEventListener');
+  const tick = (ms: number) => act(async () => { await jest.advanceTimersByTimeAsync(ms); });
+  read.mockResolvedValue(packed(payment()));
+  const ui = render(<BoxOrderDetailScreen route={{ params: { id: 'o1' } }} />);
+  await tick(0);
+  await tick(5_000);
+  expect(read).toHaveBeenCalledTimes(2);
+  await act(async () => { listen.mock.calls[listen.mock.calls.length - 1][1]('active'); });
+  expect(read).toHaveBeenCalledTimes(3);
+  await act(async () => { ui.UNSAFE_getByType(RefreshControl).props.onRefresh(); });
+  expect(read).toHaveBeenCalledTimes(4);
+  read.mockResolvedValue(packed(payment({ status: 'paid' })));
+  await tick(5_000);
+  await tick(20_000);
+  expect(read).toHaveBeenCalledTimes(5);
+  ui.unmount();
+  listen.mockRestore();
+  jest.useRealTimers();
+});
+
+test.each(['refunded', 'paid'] as const)('a cancelled card order, %s, says the money goes back', async (status) => {
+  const ui = await detail(packed(payment({ status }), { state: 'cancelled' }));
+  expect(ui.getByText('Paid by card, the money goes back to your card')).toBeTruthy();
   expect(ui.queryByRole('button', { name: 'Order again' })).toBeNull();
 });
 
@@ -360,10 +481,17 @@ const UNPAID = packed(payment({ status: 'not_paid', checkout_url: null }), {
 });
 
 test('an unpaid order that ended offers Order again, filled in', async () => {
+  create.mockResolvedValue(ORDER);
+  const first = await filled();
+  orderPacking(first);
+  await waitFor(() => expect(create).toHaveBeenCalledTimes(1));
+  const firstKey = create.mock.calls[0][0].idempotency_key;
+  first.unmount();
+
   const ui = await detail(UNPAID);
-  expect(ui.getByText('You were not charged.')).toBeTruthy();
+  expect(ui.getByText('Not paid in time')).toBeTruthy();
   fireEvent.press(ui.getByRole('button', { name: 'Order again' }));
-  const [name, params] = mockNav.replace.mock.calls[0];
+  const [name, params] = mockNav.replace.mock.calls[mockNav.replace.mock.calls.length - 1];
   expect(name).toBe('BoxOrder');
   ui.unmount();
 
@@ -373,8 +501,9 @@ test('an unpaid order that ended offers Order again, filled in', async () => {
   expect(again.getByLabelText('3 of Tape')).toBeTruthy();
   expect(again.getByDisplayValue('12 Marina Walk')).toBeTruthy();
   orderPacking(again);
-  await waitFor(() => expect(create).toHaveBeenCalled());
-  expect(create.mock.calls[0][0]).toMatchObject({
+  await waitFor(() => expect(create).toHaveBeenCalledTimes(2));
+  expect(create.mock.calls[1][0].idempotency_key).not.toBe(firstKey);
+  expect(create.mock.calls[1][0]).toMatchObject({
     carrier_id: 'c1', boxes: [{ size_id: 'jumbo', count: 2 }], extras: [{ id: 'tape', qty: 3 }],
     expected_total_cents: 7_500, idempotency_key: expect.any(String),
   });

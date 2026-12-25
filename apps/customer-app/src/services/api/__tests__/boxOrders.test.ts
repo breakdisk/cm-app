@@ -42,3 +42,8 @@ test('changing to cash names the shipment', async () => {
   await expect(payWithCash('o1', 's1')).resolves.toMatchObject({ id: 'o1' });
   expect(client.post).toHaveBeenCalledWith('/v1/box-orders/o1/pay-cash', { shipment_id: 's1' });
 });
+
+test('a change to cash answered without the order is an error', async () => {
+  client.post.mockResolvedValue({ data: {} });
+  await expect(payWithCash('o1', 's1')).rejects.toThrow();
+});

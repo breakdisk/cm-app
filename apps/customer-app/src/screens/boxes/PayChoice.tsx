@@ -35,9 +35,8 @@ export function PayChoice({ cashLabel, available, value, onChange, total }: {
 
 /** A card payment still waiting: the bank page again, or cash. */
 export function Waiting({ payment, currency, ends, busy, onPay, onCash }: {
-  payment: BoxPayment; currency: string; ends: string; busy: boolean; onPay: (url: string) => void; onCash: () => void;
+  payment: BoxPayment; currency: string; ends: string; busy: boolean; onPay: () => void; onCash: () => void;
 }) {
-  const url = bankPage(payment);
   const until = payment.pay_until
     ? new Date(payment.pay_until).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : null;
   return (
@@ -46,7 +45,7 @@ export function Waiting({ payment, currency, ends, busy, onPay, onCash }: {
         Card payment of {money(payment.amount_cents, currency)} is waiting.
         {until ? ` Pay before ${until}. ${ends}` : ''}
       </Text>
-      {!!url && <Button label="Pay again" onPress={() => onPay(url)} disabled={busy} />}
+      {!!bankPage(payment) && <Button label="Pay again" onPress={onPay} disabled={busy} />}
       <Button label="Change to cash" secondary onPress={onCash} busy={busy} />
     </View>
   );

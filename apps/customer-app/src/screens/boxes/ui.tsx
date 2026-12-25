@@ -1,7 +1,7 @@
 /** What the box order screens share, in the booking's look. */
 import React from 'react';
 import {
-  ActivityIndicator, KeyboardAvoidingView, Platform, Pressable, ScrollView, StyleSheet, Text, View,
+  ActivityIndicator, KeyboardAvoidingView, Platform, Pressable, RefreshControl, ScrollView, StyleSheet, Text, View,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { LinearGradient } from 'expo-linear-gradient';
@@ -27,7 +27,9 @@ export const stateLabel = (order: Pick<BoxOrder, 'state' | 'has_packing' | 'pack
   return !order.has_packing && order.state === 'with_customer' ? 'Box with you' : STATE_LABEL[order.state] ?? order.state;
 };
 
-export function Screen({ title, sub, children }: { title: string; sub?: string; children: React.ReactNode }) {
+export function Screen({ title, sub, children, onRefresh, refreshing }: {
+  title: string; sub?: string; children: React.ReactNode; onRefresh?: () => void; refreshing?: boolean;
+}) {
   const navigation = useNavigation<any>();
   const insets = useSafeAreaInsets();
   const keyboard = useKeyboardHeight();
@@ -37,6 +39,8 @@ export function Screen({ title, sub, children }: { title: string; sub?: string; 
         style={{ marginBottom: keyboard }}
         contentContainerStyle={[s.content, { paddingTop: insets.top + 16, paddingBottom: keyboardOpen(keyboard) ? 24 : 40 }]}
         keyboardShouldPersistTaps="handled"
+        refreshControl={onRefresh
+          ? <RefreshControl refreshing={!!refreshing} onRefresh={onRefresh} tintColor={B.intl} /> : undefined}
       >
         <Pressable onPress={() => navigation.goBack()} accessibilityRole="button" accessibilityLabel="Back" style={s.back}>
           <Ionicons name="chevron-back" size={20} color={B.ink} />

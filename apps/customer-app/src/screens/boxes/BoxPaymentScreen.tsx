@@ -14,7 +14,8 @@ import { Button, Card, Loading, Screen, s } from './ui';
 const EVERY_MS = 2_000;
 const FOR_MS = 60_000;
 
-const NOT_CHARGED = 'This was not paid in time. You were not charged.';
+// The bank page may have stayed open past the limit, so a charge cannot be ruled out.
+const NOT_PAID = 'This was not paid in time. If your bank took the money, it goes back to your card by itself.';
 
 type Answer =
   | { paid: true; packing: boolean; boxes: BoxOrderBox[]; total: string }
@@ -25,14 +26,19 @@ function answer(order: BoxOrder, shipmentId: string): Answer | null {
   const part = order.packing?.shipment_id === shipmentId
     ? order.packing : order.boxes.find((b) => b.shipment_id === shipmentId);
   // A box not paid in time is free again, and no longer has the shipment.
-  if (!part) return { title: 'Not paid', text: NOT_CHARGED };
+  if (!part) return { title: 'Not paid', text: NOT_PAID };
   const payment = part.payment;
   if (!payment || isWaiting(payment)) return null;
   if (payment.status === 'refunded' || (order.state === 'cancelled' && payment.status === 'paid')) {
     return { title: 'Cancelled', text: 'Your money is on its way back to your card.' };
   }
   if (payment.method === 'cash') {
-    return { title: 'Cash', text: `Pay ${money(payment.amount_cents, order.currency)} in cash` };
+    const amount = money(payment.amount_cents, order.currency);
+    return {
+      title: 'Cash',
+      text: payment.status === 'paid' ? 'Paid in cash'
+        : part === order.packing ? `Pay ${amount} in cash` : `Cash at pickup: ${amount}`,
+    };
   }
   if (payment.status === 'paid') {
     return {
@@ -40,7 +46,7 @@ function answer(order: BoxOrder, shipmentId: string): Answer | null {
       boxes: order.boxes.filter((b) => b.shipment_id === shipmentId),
     };
   }
-  return payment.status === 'not_paid' ? { title: 'Not paid', text: NOT_CHARGED } : null;
+  return payment.status === 'not_paid' ? { title: 'Not paid', text: NOT_PAID } : null;
 }
 
 export function BoxPaymentScreen({ route }: { route?: any }) {
