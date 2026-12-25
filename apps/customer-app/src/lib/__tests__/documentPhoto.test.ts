@@ -3,6 +3,7 @@ import * as ImagePicker from 'expo-image-picker';
 import DocumentScanner from 'react-native-document-scanner-plugin';
 import { pickDocument, scanDocument } from '../documentPhoto';
 
+jest.mock('../../services/passport', () => ({ keepScan: (uri: string) => `kept:${uri}` }));
 jest.mock('react-native-document-scanner-plugin', () => ({ __esModule: true, default: { scanDocument: jest.fn() } }));
 jest.mock('expo-image-picker', () => ({
   launchCameraAsync: jest.fn(), launchImageLibraryAsync: jest.fn(),
@@ -19,7 +20,7 @@ beforeEach(() => jest.clearAllMocks());
 
 test('the scanned page is used, and closing the scanner opens nothing else', async () => {
   scan.mockResolvedValueOnce({ status: 'success', scannedImages: ['file:///scan.jpg'] });
-  await expect(scanDocument()).resolves.toBe('file:///scan.jpg');
+  await expect(scanDocument()).resolves.toBe('kept:file:///scan.jpg');
   scan.mockResolvedValueOnce({ status: 'cancel' });
   await expect(scanDocument()).resolves.toBeNull();
   expect(camera).not.toHaveBeenCalled();

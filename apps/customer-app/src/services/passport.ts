@@ -49,6 +49,25 @@ export function discardPhoto(uri: string): void {
   remove(() => new File(uri));
 }
 
+const SCANS = 'DocumentScans';
+
+/**
+ * A scan, moved from where the scanner left it (on iOS a folder that is backed
+ * up) to a cache folder that sign-out empties. Where it cannot be moved, it
+ * stays usable where it is.
+ */
+export function keepScan(uri: string): string {
+  try {
+    const own = new Directory(Paths.cache, SCANS);
+    own.create({ intermediates: true, idempotent: true });
+    const file = new File(uri);
+    file.move(new File(own, `${Date.now()}.jpg`));
+    return file.uri;
+  } catch {
+    return uri;
+  }
+}
+
 async function compress(uri: string) {
   const image = await processKycImage(uri);
   discardPhoto(image.uri);
@@ -118,5 +137,6 @@ export async function deleteAllPassportCopies(bookingIds: string[]): Promise<voi
   remove(folder);
   remove(() => new Directory(Paths.cache, 'ImagePicker'));
   remove(() => new Directory(Paths.cache, 'ImageManipulator'));
+  remove(() => new Directory(Paths.cache, SCANS));
   await Promise.all(bookingIds.map(id => deletePassportCopy(id)));
 }

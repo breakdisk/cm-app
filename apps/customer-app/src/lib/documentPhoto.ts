@@ -11,6 +11,7 @@
  */
 import { Alert, Platform } from 'react-native';
 import * as ImagePicker from 'expo-image-picker';
+import { keepScan } from '../services/passport';
 
 const WHOLE = { quality: 1, allowsEditing: Platform.OS === 'android', base64: false };
 
@@ -31,7 +32,8 @@ export async function scanDocument(): Promise<string | null> {
       maxNumDocuments: 1,
       croppedImageQuality: 90,
     });
-    return status === 'cancel' ? null : scannedImages?.[0] ?? null;
+    const scan = status === 'cancel' ? null : scannedImages?.[0];
+    return scan ? keepScan(scan) : null;
   } catch {
     // No scanner on this phone (no Play Services, too little memory): the camera.
   }

@@ -1,7 +1,7 @@
 /** The sender's passport: what is on file, what is uploaded, what stays on the phone. */
 import {
   passportNumber, passportOnFile, uploadPassport,
-  keepPassport, uploadKeptPassport, deleteAllPassportCopies,
+  keepPassport, keepScan, uploadKeptPassport, deleteAllPassportCopies,
 } from '../passport';
 import { complianceApi } from '../api/compliance';
 import * as SecureStore from 'expo-secure-store';
@@ -19,6 +19,12 @@ jest.mock('expo-file-system', () => {
     write(data: string) { mockFiles.set(this.uri, data); }
     async base64() { return mockFiles.get(this.uri)!; }
     delete() { mockFiles.delete(this.uri); }
+    move(to: File) {
+      if (!this.exists) throw new Error('no such file');
+      to.write(mockFiles.get(this.uri)!);
+      this.delete();
+      this.uri = to.uri;
+    }
   }
   class Directory extends Entry {
     get exists() { return [...mockFiles.keys()].some(k => k.startsWith(`${this.uri}/`)); }
@@ -96,6 +102,16 @@ test('clearing removes kept copies, numbers and the picker caches', async () => 
   await deleteAllPassportCopies(['pending-1']);
   expect(mockFiles.size).toBe(0);
   expect(SecureStore.deleteItemAsync).toHaveBeenCalledWith('passport_no_pending-1');
+});
+
+test('a scan leaves the scanner\'s folder, and clearing removes it', async () => {
+  mockFiles.set('doc/DOCUMENT_SCAN_0.jpg', 'X');
+  const kept = keepScan('doc/DOCUMENT_SCAN_0.jpg');
+  expect([...mockFiles.keys()]).toEqual([kept]);
+  expect(kept).toMatch(/^cache\/DocumentScans\//);
+  await deleteAllPassportCopies([]);
+  expect(mockFiles.size).toBe(0);
+  expect(keepScan('elsewhere.jpg')).toBe('elsewhere.jpg');
 });
 
 test('a queued photo does not replace a passport already on file', async () => {

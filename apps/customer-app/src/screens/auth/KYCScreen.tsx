@@ -34,6 +34,7 @@ import { complianceApi } from "../../services/api/compliance";
 import { getStoredToken } from "../../services/api/auth";
 import { signOut } from "../../services/signOut";
 import { pickDocument, scanDocument, SAVED_PHOTO_HINT } from "../../lib/documentPhoto";
+import { discardPhoto } from "../../services/passport";
 
 const RED    = A.danger;
 const CANVAS = A.canvas;
@@ -103,6 +104,9 @@ export function KYCScreen() {
   React.useEffect(() => {
     getStoredToken().then((t) => setIsDemo(!t));
   }, []);
+
+  // The photo goes when it is replaced, removed, or the screen is left.
+  React.useEffect(() => () => { if (imageUri) discardPhoto(imageUri); }, [imageUri]);
 
   function clearImage() {
     setImageUri(null);
