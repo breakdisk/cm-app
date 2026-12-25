@@ -124,8 +124,8 @@ async fn the_booked_price_survives_every_later_write() {
     s.status = ShipmentStatus::Delivered;
     s.booking_amount_cents = Some(1);
     repo.save(&s).await.expect("save");
-    let change = StatusChange { event_type: "status_changed", actor_type: "system", actor_id: None, reason: None, is_override: true };
-    repo.save_status(&s, change).await.expect("save status");
+    let change = StatusChange { event_type: "status_changed", actor_type: "system", actor_id: None, reason: None, is_override: true, only_from: None };
+    assert!(repo.save_status(&s, change).await.expect("save status"));
     assert_eq!(stored(&pool, &s).await, booked);
     assert_eq!(repo.booking_fee(s.id.inner()).await.expect("fee"), Some((50_000, "PHP".into())));
     // The whole chunk in one query, without the shipments that have no price.

@@ -677,7 +677,7 @@ impl ShipmentRepository for PgShipmentRepository {
         &'a self,
         s: &'a Shipment,
         change: StatusChange,
-    ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<bool>> + Send + 'a>> {
         Box::pin(async move {
             let status = status_str(&s.status);
             let mut tx = self.pool.begin().await?;
@@ -687,10 +687,14 @@ impl ShipmentRepository for PgShipmentRepository {
                     .bind(s.id.inner())
                     .fetch_optional(&mut *tx)
                     .await?;
-            upsert(&mut *tx, s).await?;
-            sqlx::query("UPDATE order_intake.shipments SET status = $2 WHERE id = $1")
+            let Some(from) = from else { return Ok(false) };
+            if change.only_from.is_some_and(|only| status_str(&only) != from) {
+                return Ok(false);
+            }
+            sqlx::query("UPDATE order_intake.shipments SET status = $2, updated_at = $3 WHERE id = $1")
                 .bind(s.id.inner())
                 .bind(status)
+                .bind(s.updated_at)
                 .execute(&mut *tx)
                 .await?;
             sqlx::query(
@@ -715,7 +719,7 @@ impl ShipmentRepository for PgShipmentRepository {
             .execute(&mut *tx)
             .await?;
             tx.commit().await?;
-            Ok(())
+            Ok(true)
         })
     }
 

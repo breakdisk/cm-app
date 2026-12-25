@@ -157,8 +157,9 @@ async fn pin_survives_a_later_save_and_address_parts_round_trip() {
     // A later save of the loaded shipment (a status change, say) keeps the pin.
     let mut back = repo.find_by_id(&s.id).await.expect("find").expect("row");
     back.status = ShipmentStatus::Confirmed;
-    let change = StatusChange { event_type: "status_changed", actor_type: "system", actor_id: None, reason: None, is_override: false };
-    repo.save_status(&back, change).await.expect("second save");
+    let change = StatusChange { event_type: "status_changed", actor_type: "system", actor_id: None, reason: None, is_override: false, only_from: None };
+    repo.save(&back).await.expect("second save");
+    assert!(repo.save_status(&back, change).await.expect("status"));
 
     let back = repo.find_by_id(&s.id).await.expect("find").expect("row");
     assert_eq!(back.status, ShipmentStatus::Confirmed);

@@ -97,6 +97,9 @@ pub struct StatusChange {
     /// Read by customers and merchants. Never what a customer typed.
     pub reason:      Option<String>,
     pub is_override: bool,
+    /// The status the caller's rule was checked against. The change is refused
+    /// when the shipment has left it since. `None` for an override.
+    pub only_from:   Option<ShipmentStatus>,
 }
 
 impl StatusChange {
@@ -106,7 +109,7 @@ impl StatusChange {
             ActingAs::User(actor) => ("user", Some(actor.user_id)),
             ActingAs::System | ActingAs::Unset => ("system", None),
         };
-        Self { event_type, actor_type, actor_id, reason: None, is_override: false }
+        Self { event_type, actor_type, actor_id, reason: None, is_override: false, only_from: None }
     }
 }
 
@@ -202,14 +205,15 @@ pub trait ShipmentRepository: Send + Sync {
         shipment: &'a Shipment,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<()>> + Send + 'a>>;
 
-    /// `save` with the shipment's new status and its timeline row, all or
-    /// nothing. The default is for test doubles, which keep no timeline.
+    /// Stores the shipment's new status with its timeline row, and nothing
+    /// else of it. `false`: it has left `only_from`, and nothing was written.
+    /// The default is for test doubles, which keep no timeline.
     fn save_status<'a>(
         &'a self,
         shipment: &'a Shipment,
         _change: StatusChange,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<()>> + Send + 'a>> {
-        self.save(shipment)
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<bool>> + Send + 'a>> {
+        Box::pin(async move { self.save(shipment).await.map(|()| true) })
     }
 
     /// Idempotent re-submission lookup, scoped per tenant.
@@ -1340,6 +1344,13 @@ impl ShipmentService {
         Ok((quote, kept))
     }
 
+    async fn move_status(&self, shipment: &Shipment, change: StatusChange) -> AppResult<()> {
+        if self.repo.save_status(shipment, change).await.map_err(AppError::Internal)? {
+            return Ok(());
+        }
+        Err(AppError::Conflict("The shipment's status has just changed. Check it and try again.".into()))
+    }
+
     pub async fn cancel(&self, cmd: CancelShipmentCommand) -> AppResult<()> {
         let id = ShipmentId::from_uuid(cmd.shipment_id);
         let mut shipment = self.repo.find_by_id(&id).await.map_err(AppError::Internal)?
@@ -1372,11 +1383,11 @@ impl ShipmentService {
                 .unwrap_or(&self.cancellation_policy.version));
         }
 
+        let only_from = Some(shipment.status);
         shipment.status     = ShipmentStatus::Cancelled;
         shipment.updated_at = Utc::now();
-        self.repo.save_status(&shipment, StatusChange::by("status_changed", &cmd.acting_as))
-            .await
-            .map_err(AppError::Internal)?;
+        self.move_status(&shipment, StatusChange { only_from, ..StatusChange::by("status_changed", &cmd.acting_as) })
+            .await?;
 
         let event = Event::new(
             "logisticos/order-intake",
@@ -1485,11 +1496,11 @@ impl ShipmentService {
         }
 
         // Reset status to Confirmed so dispatch can re-assign
+        let only_from = Some(shipment.status);
         shipment.status     = ShipmentStatus::Confirmed;
         shipment.updated_at = Utc::now();
-        self.repo.save_status(&shipment, StatusChange::by("rescheduled", &cmd.acting_as))
-            .await
-            .map_err(AppError::Internal)?;
+        self.move_status(&shipment, StatusChange { only_from, ..StatusChange::by("rescheduled", &cmd.acting_as) })
+            .await?;
 
         let event = Event::new(
             "logisticos/order-intake",
@@ -1531,7 +1542,7 @@ impl ShipmentService {
         shipment.status     = new_status;
         shipment.updated_at = Utc::now();
         let change = StatusChange { reason, is_override: true, ..StatusChange::by("status_changed", acting_as) };
-        self.repo.save_status(&shipment, change).await.map_err(AppError::Internal)?;
+        self.move_status(&shipment, change).await?;
 
         tracing::info!(
             shipment_id = %shipment_id,

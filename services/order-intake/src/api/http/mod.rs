@@ -326,8 +326,6 @@ async fn admin_override_status(
 
 #[derive(serde::Deserialize)]
 struct InternalOverrideStatusBody {
-    /// The caller still sends it; the shipment's own tenant is what is recorded.
-    #[allow(dead_code)]
     tenant_id: Uuid,
     status:    String,
     reason:    Option<String>,
@@ -361,6 +359,19 @@ async fn internal_override_status(
         "returned"           => ShipmentStatus::Returned,
         other => return Err(AppError::Validation(format!("Unknown status: {other}"))),
     };
+
+    // The caller names the tenant its rule belongs to; it may not reach another's shipment.
+    let own: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM order_intake.shipments WHERE id = $1 AND tenant_id = $2)",
+    )
+    .bind(id)
+    .bind(body.tenant_id)
+    .fetch_one(&s.pool)
+    .await
+    .map_err(|e| AppError::Internal(anyhow::anyhow!(e)))?;
+    if !own {
+        return Err(AppError::NotFound { resource: "Shipment", id: id.to_string() });
+    }
 
     s.svc.override_status(id, new_status, "automation_rule", &ActingAs::System, body.reason).await?;
 

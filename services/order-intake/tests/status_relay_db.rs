@@ -21,7 +21,7 @@ use logisticos_order_intake::{
     application::{
         commands::{CancelShipmentCommand, RescheduleShipmentCommand},
         services::{
-            shipment_service::{EventPublisher, NewShipmentEvent, ShipmentRepository, ShipmentService},
+            shipment_service::{EventPublisher, NewShipmentEvent, ShipmentRepository, ShipmentService, StatusChange},
             stop_and_return::{stop_and_return, StopCommand},
         },
     },
@@ -367,6 +367,29 @@ async fn a_plain_save_never_moves_the_status() {
     assert_eq!(status_of(&pool, s.id.inner()).await, "at_hub");
     let back = repo(&pool).find_by_id(&s.id).await.expect("find").expect("row");
     assert_eq!(back.customer_name, "Renamed");
+}
+
+#[tokio::test]
+async fn a_change_is_refused_once_the_shipment_has_moved_on() {
+    let Some(pool) = pool().await else { return };
+    let mut s = seed(&pool, "picked_up").await;
+    s.status = ShipmentStatus::Cancelled;
+    let change = StatusChange {
+        event_type: "status_changed",
+        actor_type: "system",
+        actor_id: None,
+        reason: None,
+        is_override: false,
+        only_from: Some(ShipmentStatus::Pending),
+    };
+    assert!(!repo(&pool).save_status(&s, change).await.expect("refused"));
+    assert_eq!(status_of(&pool, s.id.inner()).await, "picked_up");
+    let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM order_intake.shipment_events WHERE shipment_id = $1")
+        .bind(s.id.inner())
+        .fetch_one(&pool)
+        .await
+        .expect("count");
+    assert_eq!(rows, 0);
 }
 
 #[tokio::test]
