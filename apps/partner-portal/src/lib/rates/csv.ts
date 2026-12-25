@@ -42,7 +42,7 @@ export function parseCsv(input: string): ParsedCsv {
   let inQuotes = false;  // still inside it
 
   const endCell = () => {
-    cells.push({ value, quoted });
+    cells.push({ value: value.replace(GUARDED, "$1"), quoted });
     value = "";
     quoted = false;
   };
@@ -85,10 +85,20 @@ export function parseCsv(input: string): ParsedCsv {
   return { delimiter, records, problems };
 }
 
+/**
+ * Text that a spreadsheet would run as a formula gets a "'" in front, and the
+ * reader takes that one off again. Text that already looks guarded gets one
+ * more, so every value reads back as it was.
+ */
+const FORMULA = /^'*[\s\uFEFF]*[=+\-@\uFF1D\uFF0B\uFF0D\uFF20]|^'*[\t\r]/;
+const GUARDED = /^'('*(?:[\s\uFEFF]*[=+\-@\uFF1D\uFF0B\uFF0D\uFF20]|[\t\r]))/;
+const PLAIN_NUMBER = /^-?\d+(\.\d+)?$/;
+
 function writeCell(v: string | number): string {
   const s = String(v);
+  const safe = FORMULA.test(s) && !PLAIN_NUMBER.test(s) ? `'${s}` : s;
   // "=" is quoted so that a text value is never read as a section line.
-  return /[",;\r\n]|^[=\s\uFEFF]|\s$/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+  return /[",;\r\n]|^[=\s\uFEFF]|\s$/.test(s) ? `"${safe.replace(/"/g, '""')}"` : safe;
 }
 
 export function writeRow(cells: (string | number)[]): string {
