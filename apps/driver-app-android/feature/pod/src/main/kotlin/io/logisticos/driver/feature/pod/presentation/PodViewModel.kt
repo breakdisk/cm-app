@@ -73,6 +73,9 @@ data class PodUiState(
                 (!requiresOtp || otpToken != null) &&
                 (!isPacking || !isCod || codCollected)
 
+    /** Empty boxes with no cash due: they were paid for by card. */
+    val paidByCard: Boolean get() = isPacking && !isCod
+
     /** What the recipient pays, in exact cents. */
     val codCents: Long get() = (codAmount * 100).roundToLong()
 }

@@ -120,15 +120,17 @@ class PickupRepository @Inject constructor(
         pricing { podApi.boxPrice(popId, BoxPriceRequest(sizeIds)).data }
 
     /**
-     * Stores the price the customer agreed to, on the server and then where the
-     * amount due is kept, so it is what gets collected and submitted.
+     * Stores the price the customer agreed to on the server, and then what is
+     * still due at it, so that is what gets collected and submitted.
      */
     suspend fun agreeBoxPrice(taskId: String, popId: String, sizeIds: List<String>, totalCents: Long): BoxPricing<BoxPriceData> =
         pricing {
             // Once the server has it, leaving the screen must not lose it here.
             withContext(NonCancellable) {
                 val price = podApi.boxPrice(popId, BoxPriceRequest(sizeIds, totalCents)).data
-                taskDao.setPickupPayment(taskId, price.totalCents, price.currency, false)
+                taskDao.setPickupPayment(
+                    taskId, price.dueCents ?: price.totalCents, price.currency, (price.paidCents ?: 0) > 0,
+                )
                 price
             }
         }
