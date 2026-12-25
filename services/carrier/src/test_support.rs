@@ -470,6 +470,9 @@ impl BoxRateRepository for BoxRateCards {
             .max_by_key(|(_, _, s)| s.version)
             .map(|(_, _, s)| s.clone()))
     }
+    async fn latest_for_tenant(&self, _t: Uuid) -> anyhow::Result<Vec<(Uuid, String, StoredBoxRates)>> {
+        anyhow::bail!("needs carrier names and statuses; tested against the database")
+    }
     async fn append(
         &self, t: Uuid, c: Uuid, expected: i32, rates: &BoxRates, _by: Uuid,
     ) -> anyhow::Result<Option<StoredBoxRates>> {

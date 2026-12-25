@@ -1,3 +1,4 @@
+pub mod box_offer;
 pub mod box_rates;
 pub mod entities;
 pub mod events;

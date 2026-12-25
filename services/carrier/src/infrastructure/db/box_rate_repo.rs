@@ -5,6 +5,7 @@ use chrono::{DateTime, Utc};
 use sqlx::{types::Json, PgPool};
 use uuid::Uuid;
 
+use super::NOT_A_STORE;
 use crate::domain::box_rates::BoxRates;
 
 #[derive(Debug, Clone)]
@@ -17,6 +18,11 @@ pub struct StoredBoxRates {
 #[async_trait]
 pub trait BoxRateRepository: Send + Sync {
     async fn latest(&self, tenant_id: Uuid, carrier_id: Uuid) -> anyhow::Result<Option<StoredBoxRates>>;
+
+    /// `(carrier id, carrier name, latest card)` of every active partner of the
+    /// tenant that has saved one. A card that cannot be read is left out; it is
+    /// an error when none can, so that it does not look like no rates at all.
+    async fn latest_for_tenant(&self, tenant_id: Uuid) -> anyhow::Result<Vec<(Uuid, String, StoredBoxRates)>>;
 
     /// Stores version `expected + 1` (`expected` is 0 for a first save).
     /// `None` when `expected` is not the current version; nothing is written.
@@ -51,6 +57,36 @@ impl BoxRateRepository for PgBoxRateRepository {
         .fetch_optional(&self.pool)
         .await?;
         Ok(row.map(|(version, Json(rates), saved_at)| StoredBoxRates { version, rates, saved_at }))
+    }
+
+    async fn latest_for_tenant(&self, tenant_id: Uuid) -> anyhow::Result<Vec<(Uuid, String, StoredBoxRates)>> {
+        let rows: Vec<(Uuid, String, i32, Json<serde_json::Value>, DateTime<Utc>)> = sqlx::query_as(&format!(
+            "SELECT DISTINCT ON (carriers.id) carriers.id, carriers.name, card.version, card.rates, card.created_at
+             FROM carrier.carriers
+             JOIN carrier.box_rate_cards card
+               ON card.carrier_id = carriers.id AND card.tenant_id = carriers.tenant_id
+             WHERE carriers.tenant_id = $1 AND carriers.status = 'active' AND {NOT_A_STORE}
+             ORDER BY carriers.id, card.version DESC"
+        ))
+        .bind(tenant_id)
+        .fetch_all(&self.pool)
+        .await?;
+
+        let saved = rows.len();
+        let cards: Vec<_> = rows
+            .into_iter()
+            .filter_map(|(carrier_id, name, version, Json(rates), saved_at)| {
+                match serde_json::from_value(rates) {
+                    Ok(rates) => Some((carrier_id, name, StoredBoxRates { version, rates, saved_at })),
+                    Err(e) => {
+                        tracing::warn!(%tenant_id, %carrier_id, version, error = %e, "box rate card cannot be read");
+                        None
+                    }
+                }
+            })
+            .collect();
+        anyhow::ensure!(saved == 0 || !cards.is_empty(), "no saved box rate card can be read");
+        Ok(cards)
     }
 
     async fn append(

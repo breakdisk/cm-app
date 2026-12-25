@@ -25,6 +25,7 @@ use crate::domain::entities::{Carrier, SlaRecord};
 use crate::AppState;
 
 pub mod admin_marketplace;
+pub mod box_offers;
 pub mod box_rates;
 pub mod internal_quote;
 #[cfg(test)]
@@ -179,7 +180,9 @@ pub fn internal_router() -> Router<AppState> {
     logisticos_auth::internal::protect(Router::new()
         // Called by order-intake to price a consumer move off a carrier rate
         // card, so the consumer never needs marketplace:book.
-        .route("/v1/internal/quote-breakdown", post(internal_quote::internal_quote_breakdown)))
+        .route("/v1/internal/quote-breakdown", post(internal_quote::internal_quote_breakdown))
+        // Called by order-intake: what each partner charges for a customer's boxes.
+        .route("/v1/internal/box-offers", post(box_offers::internal_box_offers)))
 }
 
 /// Unauthenticated webhook routes — 3PL systems authenticate with a per-carrier

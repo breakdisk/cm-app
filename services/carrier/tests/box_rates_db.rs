@@ -2,7 +2,7 @@
 //! skipped locally without DATABASE_URL, fatal in CI.
 
 use logisticos_carrier::domain::box_rates::BoxRates;
-use logisticos_carrier::domain::entities::{Carrier, SlaCommitment};
+use logisticos_carrier::domain::entities::{Carrier, CarrierStatus, SlaCommitment};
 use logisticos_carrier::domain::repositories::CarrierRepository;
 use logisticos_carrier::infrastructure::db::{BoxRateRepository, PgBoxRateRepository, PgCarrierRepository};
 use logisticos_types::TenantId;
@@ -134,4 +134,73 @@ async fn another_tenant_reads_nothing() {
     let repo = PgBoxRateRepository::new(pool);
     repo.append(tenant, carrier, 0, &card(1.0), Uuid::new_v4()).await.expect("save").expect("first");
     assert!(repo.latest(Uuid::new_v4(), carrier).await.expect("read").is_none());
+}
+
+async fn partner(pool: &PgPool, tenant: Uuid, name: &str, status: CarrierStatus) -> Uuid {
+    let mut carrier = Carrier::new(
+        TenantId::from_uuid(tenant), name.into(), name.into(), format!("{name}@rates.test"),
+        SlaCommitment { on_time_target_pct: 90.0, max_delivery_days: 3, penalty_per_breach: 0 },
+    );
+    carrier.status = status;
+    PgCarrierRepository::new(pool.clone()).save(&carrier).await.expect("carrier");
+    carrier.id.inner()
+}
+
+async fn offering(repo: &PgBoxRateRepository, tenant: Uuid) -> Vec<(Uuid, String, i32)> {
+    let mut all: Vec<_> = repo.latest_for_tenant(tenant).await.expect("cards").into_iter()
+        .map(|(id, name, card)| (id, name, card.version))
+        .collect();
+    all.sort_by(|a, b| a.1.cmp(&b.1));
+    all
+}
+
+/// A card as an older release might have left it.
+async fn unreadable(pool: &PgPool, tenant: Uuid, carrier: Uuid) {
+    sqlx::query(
+        "INSERT INTO carrier.box_rate_cards (id, tenant_id, carrier_id, version, rates, created_by)
+         VALUES ($1, $2, $3, 1, '{}'::jsonb, $1)",
+    )
+    .bind(Uuid::new_v4())
+    .bind(tenant)
+    .bind(carrier)
+    .execute(pool)
+    .await
+    .expect("insert");
+}
+
+#[tokio::test]
+async fn only_the_tenants_active_partners_offer_their_latest_card() {
+    let Some((pool, tenant, first)) = setup().await else { return };
+    let repo = PgBoxRateRepository::new(pool.clone());
+    let by = Uuid::new_v4();
+    let second = partner(&pool, tenant, "SECOND", CarrierStatus::Active).await;
+    let suspended = partner(&pool, tenant, "SUSPENDED", CarrierStatus::Suspended).await;
+    let elsewhere = Uuid::new_v4();
+    let foreign = partner(&pool, elsewhere, "FOREIGN", CarrierStatus::Active).await;
+    // `setup` leaves its carrier pending verification.
+    sqlx::query("UPDATE carrier.carriers SET status = 'active' WHERE id = $1")
+        .bind(first).execute(&pool).await.expect("activate");
+    for (t, c) in [(tenant, first), (tenant, second), (tenant, suspended), (elsewhere, foreign)] {
+        repo.append(t, c, 0, &card(100.0), by).await.expect("save").expect("first");
+    }
+    repo.append(tenant, first, 1, &card(90.0), by).await.expect("save").expect("second");
+
+    assert_eq!(offering(&repo, tenant).await, [
+        (first, "Rates".to_owned(), 2),
+        (second, "SECOND".to_owned(), 1),
+    ]);
+}
+
+#[tokio::test]
+async fn an_unreadable_card_does_not_hide_the_others_but_is_not_no_rates() {
+    let Some((pool, tenant, _)) = setup().await else { return };
+    let repo = PgBoxRateRepository::new(pool.clone());
+    assert!(offering(&repo, tenant).await.is_empty());
+    let broken = partner(&pool, tenant, "BROKEN", CarrierStatus::Active).await;
+    unreadable(&pool, tenant, broken).await;
+    assert!(repo.latest_for_tenant(tenant).await.is_err());
+
+    let good = partner(&pool, tenant, "GOOD", CarrierStatus::Active).await;
+    repo.append(tenant, good, 0, &card(1.0), Uuid::new_v4()).await.expect("save").expect("first");
+    assert_eq!(offering(&repo, tenant).await, [(good, "GOOD".to_owned(), 1)]);
 }
