@@ -518,6 +518,19 @@ impl DispatchService {
             .await
     }
 
+    /// Whether ops' lever keeps this courier from every offer. Their own duty
+    /// toggle and compliance are not reported here.
+    pub async fn activation_block(
+        &self,
+        tenant_id: Uuid,
+        user_id: Uuid,
+    ) -> anyhow::Result<Option<DispatchBlock>> {
+        let courier = self.couriers.find_by_user(tenant_id, user_id).await?;
+        Ok(courier
+            .and_then(|c| c.dispatch_block(false))
+            .filter(|b| matches!(b, DispatchBlock::AwaitingApproval | DispatchBlock::Suspended)))
+    }
+
     /// The job this courier holds, if any. No `is_active` check, unlike offers:
     /// a courier switched off mid-job still holds the goods.
     pub async fn claimed_for_user(

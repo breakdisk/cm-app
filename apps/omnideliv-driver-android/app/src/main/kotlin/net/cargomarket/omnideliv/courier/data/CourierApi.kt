@@ -190,6 +190,8 @@ data class MyOffersDto(
     val offers: List<OfferDto>,
     /** The job this courier already holds. Absent from an older server. */
     val claimed: ClaimedDto? = null,
+    /** `awaiting_approval` or `suspended`: no offer can come until ops acts. */
+    @SerialName("block_reason") val blockReason: String? = null,
 )
 
 @Serializable

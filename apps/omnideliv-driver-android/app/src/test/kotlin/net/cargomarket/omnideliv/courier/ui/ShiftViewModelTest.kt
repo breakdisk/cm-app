@@ -149,6 +149,39 @@ class ShiftViewModelTest {
         assertInstanceOf(ShiftState.Offline::class.java, vm.state.value)
     }
 
+    private fun blocked(reason: String?) =
+        Response.success(MyOffersDto(offers = emptyList(), blockReason = reason))
+
+    @Test
+    fun `a courier not yet approved is told so on and off duty, until they are`() = runTest {
+        coEvery { api.setStatus(any()) } returns Response.success(Unit)
+        coEvery { api.myOffers() } returns blocked("awaiting_approval")
+        val vm = opened()
+        val told = (vm.state.value as ShiftState.Offline).notice
+        assertNotNull(told)
+
+        vm.goOnline()
+        runCurrent()
+        assertEquals(told, (vm.state.value as ShiftState.Online).blocked)
+
+        coEvery { api.myOffers() } returns blocked(null)
+        testScheduler.advanceTimeBy(60_000)
+        runCurrent()
+        assertNull((vm.state.value as ShiftState.Online).blocked)
+
+        vm.goOffline()
+        runCurrent()
+        assertNull((vm.state.value as ShiftState.Offline).notice)
+    }
+
+    @Test
+    fun `a suspended courier is told something else, and an unknown reason nothing`() = runTest {
+        coEvery { api.myOffers() } returns blocked("suspended")
+        assertTrue((opened().state.value as ShiftState.Offline).notice!!.contains("suspended"))
+        coEvery { api.myOffers() } returns blocked("something_new")
+        assertNull((opened().state.value as ShiftState.Offline).notice)
+    }
+
     @Test
     fun `opening the shift screen reopens a job already held`() = runTest {
         coEvery { api.myOffers() } returns held()

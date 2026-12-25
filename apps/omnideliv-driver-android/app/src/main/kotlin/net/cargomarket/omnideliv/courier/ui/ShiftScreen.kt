@@ -143,6 +143,7 @@ fun ShiftScreen(
         DutyBar(
             online = onShift,
             stale = (state as? ShiftState.Online)?.stale == true,
+            blocked = (state as? ShiftState.Online)?.blocked != null,
             onToggle = { on -> setDuty(on) },
             onEarnings = onEarnings,
             onCompliance = onCompliance,
@@ -173,7 +174,7 @@ fun ShiftScreen(
                 if (s.offers.isEmpty()) {
                     Centered(
                         "No offers right now",
-                        "You will see jobs here as they come in.",
+                        s.blocked ?: "You will see jobs here as they come in.",
                     )
                 } else {
                     LazyColumn(
@@ -202,6 +203,8 @@ fun ShiftScreen(
 private fun DutyBar(
     online: Boolean,
     stale: Boolean,
+    /** On duty, but no offer can come. */
+    blocked: Boolean,
     onToggle: (Boolean) -> Unit,
     onEarnings: () -> Unit,
     onCompliance: () -> Unit,
@@ -226,7 +229,7 @@ private fun DutyBar(
                     fontSize = 19.sp,
                 )
                 Text(
-                    text = if (online) "Watching for offers" else "Not receiving offers",
+                    text = if (online && !blocked) "Watching for offers" else "Not receiving offers",
                     color = Tokens.TextMuted,
                     fontSize = 12.sp,
                 )
