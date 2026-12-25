@@ -5,6 +5,7 @@ import io.logisticos.driver.core.designsystem.MovePhotoFill
 import io.logisticos.driver.core.designsystem.rememberPhotoBitmap
 import android.Manifest
 import android.content.pm.PackageManager
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.core.CameraSelector
@@ -40,7 +41,10 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -130,6 +134,21 @@ fun PickupScreen(
         return
     }
 
+    // The price screens take the whole page: one of them is shown to the customer.
+    state.reprice?.let { reprice ->
+        BackHandler { viewModel.closeReprice() }
+        RepriceScreen(
+            state = reprice,
+            busy = state.repriceBusy,
+            onSelect = viewModel::selectBoxSize,
+            onShowPrice = viewModel::showNewPrice,
+            onAgree = viewModel::agreeNewPrice,
+            onDecline = viewModel::declineNewPrice,
+            onBack = viewModel::closeReprice,
+        )
+        return
+    }
+
     val task = state.task
     val taskType = task?.taskType
 
@@ -207,6 +226,21 @@ fun PickupScreen(
                 onReceived = viewModel::onCashReceived,
                 onRetry = viewModel::refreshPayment,
             )
+            if (state.canReprice) {
+                MoveBigButton(
+                    label = if (state.repriceBusy) "CHECKING…" else "BOX IS A DIFFERENT SIZE",
+                    onClick = viewModel::openReprice,
+                    filled = false,
+                    tone = MoveTone.Amber,
+                    height = 56.dp,
+                )
+            }
+            state.repriceNote?.let {
+                Text(
+                    it, color = c.amber, fontSize = 15.sp, lineHeight = 20.sp,
+                    modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                )
+            }
 
             // ── AWB scan section ──────────────────────────────────────────────
             // Camera permission state for QR scanning

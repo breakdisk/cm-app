@@ -51,6 +51,27 @@ class ShiftRepositoryTest {
     }
 
     @Test
+    fun `syncShift stores the job's delivery category`() = runTest {
+        coEvery { api.listMyTasks() } returns TaskListResponse(
+            data = listOf(
+                TaskItem(
+                    taskId = "k", shipmentId = "s", sequence = 1, status = "pending", taskType = "delivery",
+                    customerName = "Alice", address = "123 Main St", deliveryCategory = "packing",
+                )
+            )
+        )
+        coEvery { shiftDao.getShiftById(any()) } returns null
+        coEvery { taskDao.getTasksForShiftOnce(any()) } returns emptyList()
+        coEvery { taskDao.getById(any()) } returns null
+        val written = slot<List<TaskEntity>>()
+        coEvery { taskDao.insertAll(capture(written)) } returns Unit
+
+        repo.syncShift()
+
+        assertEquals("packing", written.captured.single().deliveryCategory)
+    }
+
+    @Test
     fun `syncShift keeps the stored payment and reads it for pickups only`() = runTest {
         fun item(id: String, type: String) = TaskItem(
             taskId = id, shipmentId = "ship-$id", sequence = 1, status = "pending",

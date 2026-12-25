@@ -7,6 +7,7 @@ import io.logisticos.driver.core.common.AwbServiceCode
 import io.logisticos.driver.core.database.entity.TaskEntity
 import io.logisticos.driver.core.database.entity.TaskType
 import io.logisticos.driver.core.location.LocationRepository
+import io.logisticos.driver.feature.pickup.data.BoxPricing
 import io.logisticos.driver.feature.pickup.data.PickupRepository
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -57,6 +58,19 @@ sealed interface PickupPayment {
     data object Unknown : PickupPayment
 }
 
+/** "Box is a different size": choosing the sizes, then showing the price. */
+data class RepriceState(
+    val popId: String,
+    val choices: io.logisticos.driver.core.network.service.BoxSizesData,
+    /** One per box; null until the driver picks it. */
+    val selected: List<String?>,
+    /** The new price, once asked: the screen the customer is shown. */
+    val quote: io.logisticos.driver.core.network.service.BoxPriceData? = null,
+    val error: String? = null,
+) {
+    val sizeIds: List<String>? get() = selected.filterNotNull().takeIf { it.size == selected.size }
+}
+
 data class PickupUiState(
     val task: TaskEntity? = null,
     val awbScanned: Boolean = false,
@@ -74,7 +88,15 @@ data class PickupUiState(
     val paymentChecking: Boolean = false,
     /** The amount the driver ticked as received; only counts while it is still due. */
     val tickedPayment: PickupPayment.Collect? = null,
+    val reprice: RepriceState? = null,
+    val repriceBusy: Boolean = false,
+    /** Why the price was not opened or changed, shown on the pickup screen. */
+    val repriceNote: String? = null,
+    /** The server has no repricing, so it is not offered. */
+    val repriceUnsupported: Boolean = false,
 ) {
+    /** A box with cash due (so not paid online) may turn out another size. */
+    val canReprice: Boolean get() = !repriceUnsupported && payment is PickupPayment.Collect
     val payment: PickupPayment get() {
         val t = task?.takeIf { it.taskType == TaskType.PICKUP } ?: return PickupPayment.None
         val due = t.pickupDueCents
@@ -91,6 +113,12 @@ data class PickupUiState(
     val canConfirm: Boolean get() = awbScanned && !awbMismatch && addendumHold == null &&
         payment != PickupPayment.Unknown && (payment !is PickupPayment.Collect || cashReceived)
 }
+
+internal const val KEEPS_PRICE = "This box keeps its booked price."
+internal const val NEEDS_CONNECTION =
+    "A new price needs a connection. Move to where there is signal and try again."
+internal const val DECLINED =
+    "Nothing changed: the booked price still applies. If you can't take the box, go back to the stop screen."
 
 @HiltViewModel
 class PickupViewModel @Inject constructor(
@@ -207,6 +235,112 @@ class PickupViewModel @Inject constructor(
             onAwbScanned("")
             typedVerdict = false
         }
+    }
+
+    // ── Box is a different size ──────────────────────────────────────────────
+
+    fun openReprice() {
+        val state = _uiState.value
+        val task = state.task ?: return
+        if (!state.canReprice || state.repriceBusy) return
+        val deviceTimestamp = DateTimeFormatter.ISO_INSTANT.format(Instant.now())
+        viewModelScope.launch {
+            _uiState.update { it.copy(repriceBusy = true, repriceNote = null) }
+            val loc = locationRepo.getCurrentOrLastKnownLocation()
+            val answer = repo.boxSizes(
+                task.id,
+                loc?.lat?.takeIf { it != 0.0 } ?: task.lat,
+                loc?.lng?.takeIf { it != 0.0 } ?: task.lng,
+                deviceTimestamp,
+            )
+            _uiState.update {
+                val next = it.copy(repriceBusy = false)
+                when (answer) {
+                    is BoxPricing.Ok -> next.copy(
+                        reprice = RepriceState(
+                            popId = answer.data.popId,
+                            choices = answer.data.sizes,
+                            selected = List(answer.data.sizes.boxes.coerceAtLeast(1)) { null },
+                        )
+                    )
+                    BoxPricing.Unsupported -> next.copy(repriceUnsupported = true)
+                    BoxPricing.NotRepriceable -> next.copy(repriceNote = KEEPS_PRICE)
+                    BoxPricing.PriceChanged -> next.copy(repriceNote = "The price changed. Try again.")
+                    BoxPricing.Offline -> next.copy(repriceNote = NEEDS_CONNECTION)
+                    is BoxPricing.Failed -> next.copy(repriceNote = answer.message)
+                }
+            }
+        }
+    }
+
+    fun selectBoxSize(box: Int, sizeId: String) {
+        _uiState.update {
+            val r = it.reprice ?: return@update it
+            it.copy(reprice = r.copy(selected = r.selected.mapIndexed { i, s -> if (i == box) sizeId else s }, error = null))
+        }
+    }
+
+    fun showNewPrice() {
+        val r = _uiState.value.reprice ?: return
+        val ids = r.sizeIds ?: return
+        if (_uiState.value.repriceBusy) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(repriceBusy = true, reprice = it.reprice?.copy(error = null)) }
+            applyQuote(repo.quoteBoxPrice(r.popId, ids), changed = false)
+        }
+    }
+
+    /** "Customer agrees": the shown total becomes the amount to collect. */
+    fun agreeNewPrice() {
+        val state = _uiState.value
+        val r = state.reprice ?: return
+        val quote = r.quote ?: return
+        val ids = r.sizeIds ?: return
+        val taskId = state.task?.id ?: return
+        if (state.repriceBusy) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(repriceBusy = true, reprice = it.reprice?.copy(error = null)) }
+            when (val answer = repo.agreeBoxPrice(taskId, r.popId, ids, quote.totalCents)) {
+                is BoxPricing.Ok -> _uiState.update { it.copy(repriceBusy = false, reprice = null) }
+                BoxPricing.PriceChanged -> applyQuote(repo.quoteBoxPrice(r.popId, ids), changed = true)
+                else -> {
+                    applyQuote(answer, changed = false)
+                    // The answer may have been lost after the server stored it.
+                    runCatching { repo.refreshPickupPayment(taskId) }
+                }
+            }
+        }
+    }
+
+    private fun applyQuote(
+        answer: BoxPricing<io.logisticos.driver.core.network.service.BoxPriceData>,
+        changed: Boolean,
+    ) {
+        _uiState.update {
+            val next = it.copy(repriceBusy = false)
+            val r = it.reprice ?: return@update next
+            when (answer) {
+                is BoxPricing.Ok -> next.copy(
+                    reprice = r.copy(quote = answer.data, error = if (changed) "The price changed. This is the newest one." else null)
+                )
+                BoxPricing.NotRepriceable -> next.copy(reprice = null, repriceNote = KEEPS_PRICE)
+                BoxPricing.Unsupported -> next.copy(reprice = null, repriceUnsupported = true)
+                BoxPricing.Offline -> next.copy(reprice = r.copy(error = NEEDS_CONNECTION))
+                // A price that moved and could not be read again is not one to agree to.
+                BoxPricing.PriceChanged -> next.copy(reprice = r.copy(quote = null, error = "The price changed. Ask for it again."))
+                is BoxPricing.Failed -> next.copy(reprice = r.copy(error = answer.message))
+            }
+        }
+    }
+
+    /** "Customer does not agree": nothing was stored. */
+    fun declineNewPrice() {
+        _uiState.update { it.copy(reprice = null, repriceNote = DECLINED) }
+    }
+
+    fun closeReprice() {
+        if (_uiState.value.repriceBusy) return
+        _uiState.update { it.copy(reprice = null) }
     }
 
     fun onPhotoCaptured(path: String) {

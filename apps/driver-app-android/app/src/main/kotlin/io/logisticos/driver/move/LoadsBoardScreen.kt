@@ -53,6 +53,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.hilt.navigation.compose.hiltViewModel
+import io.logisticos.driver.core.common.JobKind
+import io.logisticos.driver.core.common.formatMoney
+import io.logisticos.driver.core.designsystem.LocalJobCurrency
 import io.logisticos.driver.core.common.AssignmentPayload
 import io.logisticos.driver.core.designsystem.Condensed
 import io.logisticos.driver.core.designsystem.LocalMoveColors
@@ -225,7 +228,7 @@ private fun Board(
                 if (isGig && weekCents != null) Text("This week ${money(weekCents)}", color = c.muted, fontSize = 13.sp)
             }
             MoveDigitReel(
-                text = if (isGig) todayCents?.let(::money) ?: "—" else "${state.tasks.size} stops",
+                text = if (isGig) todayCents?.let { money(it) } ?: "—" else "${state.tasks.size} stops",
                 fontSize = 60.sp,
             )
             Spacer(Modifier.height(10.dp))
@@ -314,13 +317,13 @@ private fun LoadCard(offer: AssignmentPayload, secondsLeft: Int?, taken: Boolean
         }
         Row(Modifier.fillMaxWidth().padding(top = 12.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.Bottom) {
             Text(
-                offer.payoutCents?.let(::money) ?: "Rate hidden",
+                offer.payoutCents?.let { money(it) } ?: "Rate hidden",
                 color = c.ink, fontFamily = Condensed, fontWeight = FontWeight.Bold,
                 fontSize = if (offer.payoutCents != null) 46.sp else 28.sp,
             )
             Column(horizontalAlignment = Alignment.End) {
                 Text(
-                    io.logisticos.driver.core.common.JobKind.homeHeadline(offer.deliveryCategory) ?: offer.deliveryCategory.uppercase(Locale.US),
+                    io.logisticos.driver.core.common.JobKind.homeHeadline(offer.deliveryCategory) ?: if (JobKind.isPacking(offer.deliveryCategory)) "DELIVER PACKING" else offer.deliveryCategory.uppercase(Locale.US),
                     color = c.accent, fontFamily = Condensed, fontWeight = FontWeight.Bold, fontSize = 22.sp,
                 )
                 if (offer.weightGrams > 0) Text(kg(offer.weightGrams), color = c.muted, fontSize = 12.sp)
@@ -353,7 +356,7 @@ private fun StopCard(task: TaskItem, onNavigate: () -> Unit) {
                 )
                 Text(task.address, color = c.ink, fontSize = 15.sp, modifier = Modifier.padding(top = 4.dp))
                 Text(
-                    listOfNotNull(task.taskType.uppercase(Locale.US), task.trackingNumber).joinToString(" · "),
+                    listOfNotNull(if (JobKind.isPacking(task.deliveryCategory)) "DELIVER PACKING" else task.taskType.uppercase(Locale.US), task.trackingNumber).joinToString(" · "),
                     color = c.muted, fontSize = 13.sp, modifier = Modifier.padding(top = 3.dp),
                 )
                 Spacer(Modifier.height(14.dp))
@@ -394,7 +397,7 @@ private fun OfferDetail(
             if (secondsLeft != null && !taken) Text("Expires in ${secondsLeft}s", color = c.accent, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
         }
         MoveDigitReel(
-            text = offer.payoutCents?.let(::money) ?: "Rate hidden",
+            text = offer.payoutCents?.let { money(it) } ?: "Rate hidden",
             fontSize = if (offer.payoutCents != null) 72.sp else 36.sp,
         )
         Row(Modifier.padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(11.dp)) {
@@ -408,7 +411,7 @@ private fun OfferDetail(
         Spacer(Modifier.height(22.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
             StatTile("WEIGHT", if (offer.weightGrams > 0) kg(offer.weightGrams) else "—", "declared", Modifier.weight(1f))
-            StatTile("LOAD", offer.deliveryCategory.replaceFirstChar { it.titlecase(Locale.US) }, "type", Modifier.weight(1f))
+            StatTile("LOAD", if (JobKind.isPacking(offer.deliveryCategory)) "Empty boxes" else offer.deliveryCategory.replaceFirstChar { it.titlecase(Locale.US) }, "type", Modifier.weight(1f))
         }
         io.logisticos.driver.core.common.JobKind.homeDetail(offer.deliveryCategory)?.let { detail ->
             Spacer(Modifier.height(12.dp))
@@ -744,9 +747,9 @@ private fun RequestDriverPermissions(onGranted: () -> Unit, onDenied: () -> Unit
 }
 
 /** Driver payouts are pesos across the existing app (TaskCards); kept consistent here. */
+@Composable
 private fun money(cents: Long): String =
-    if (cents % 100 == 0L) "₱" + String.format(Locale.US, "%,d", cents / 100)
-    else "₱" + String.format(Locale.US, "%,.2f", cents / 100.0)
+    formatMoney(cents, LocalJobCurrency.current, trimWhole = true)
 
 private fun kg(grams: Long): String {
     val kg = grams / 1000.0

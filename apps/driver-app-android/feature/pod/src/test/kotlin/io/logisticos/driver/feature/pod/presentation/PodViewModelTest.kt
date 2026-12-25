@@ -11,7 +11,12 @@ import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
+import io.mockk.mockkConstructor
 import io.mockk.slot
+import io.mockk.unmockkConstructor
+import okhttp3.ResponseBody.Companion.toResponseBody
+import retrofit2.HttpException
+import retrofit2.Response
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.flowOf
@@ -151,6 +156,71 @@ class PodViewModelTest {
 
         assertEquals(null, vm.uiState.value.otpToken)
         assertTrue(vm.uiState.value.otpError?.contains("4 attempts left") == true, "got ${vm.uiState.value.otpError}")
+    }
+
+    // ── Deliver packing ──────────────────────────────────────────────────────
+
+    private fun openPacking() {
+        every { repo.observeTask("p1") } returns flowOf(
+            task().copy(id = "p1", deliveryCategory = "packing", isCod = true, codAmount = 0.29)
+        )
+        vm = PodViewModel(repo, locationRepo)
+        // As the nav graph opens every delivery: asking for a PIN.
+        vm.setRequirements("p1", "s1", "Ana Cruz", requiresPhoto = true, requiresSignature = false, requiresOtp = true)
+        vm.loadTaskMeta("p1")
+        vm.onPhotoCaptured("/path/photo.jpg")
+    }
+
+    private fun sentCash(): Long? {
+        val cash = mutableListOf<Long?>()
+        coEvery {
+            repo.submitPod(
+                any(), any(), any(), any(), any(), any(), any(), any(), any(), any(),
+                codCollectedCents = captureNullable(cash), any(), any(), any(), any(),
+            )
+        } returns "pod-1"
+        vm.submit("p1")
+        return cash.single()
+    }
+
+    @Test
+    fun `packing asks no PIN but cannot be submitted with the cash unticked`() = runTest {
+        openPacking()
+        assertTrue(vm.uiState.value.isPacking)
+        assertFalse(vm.uiState.value.requiresOtp)
+        assertFalse(vm.uiState.value.canSubmit)
+        vm.onCodToggled(true)
+        assertTrue(vm.uiState.value.canSubmit)
+    }
+
+    @Test
+    fun `packing sends exactly the task's amount and takes no partial`() = runTest {
+        coEvery { locationRepo.getCurrentOrLastKnownLocation() } returns null
+        openPacking()
+        vm.onCodToggled(true)
+        vm.onPartialCodAmountChanged("0.10")
+        assertEquals(29L, sentCash())
+    }
+
+    @Test
+    fun `the server's refusal of the cash is shown in its words`() = runTest {
+        coEvery { locationRepo.getCurrentOrLastKnownLocation() } returns null
+        openPacking()
+        vm.onCodToggled(true)
+        val body = """{"error":{"code":"VALIDATION_ERROR","message":"Collect exactly AED 0.29 to complete this delivery"}}"""
+        coEvery {
+            repo.submitPod(any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any())
+        } throws HttpException(Response.error<Any>(400, body.toResponseBody()))
+        mockkConstructor(org.json.JSONObject::class)
+        val error = mockk<org.json.JSONObject>()
+        every { anyConstructed<org.json.JSONObject>().optJSONObject("error") } returns error
+        every { error.optString("message") } returns "Collect exactly AED 0.29 to complete this delivery"
+
+        vm.submit("p1")
+
+        assertFalse(vm.uiState.value.isSubmitted)
+        assertTrue(vm.uiState.value.error!!.contains("Collect exactly AED 0.29"), vm.uiState.value.error)
+        unmockkConstructor(org.json.JSONObject::class)
     }
 
     @Test

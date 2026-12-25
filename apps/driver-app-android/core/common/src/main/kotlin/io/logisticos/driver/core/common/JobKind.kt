@@ -12,6 +12,9 @@ package io.logisticos.driver.core.common
  * Anything else is a freight load, named as before.
  */
 object JobKind {
+    /** Empty boxes taken to the customer: the "deliver packing" job. */
+    fun isPacking(category: String): Boolean = category == "packing"
+
     /** The card's headline for a home-move slot; null for any other load. */
     fun homeHeadline(category: String): String? = when (category) {
         "home_move" -> "WHOLE-HOME MOVE"

@@ -1,7 +1,11 @@
 package io.logisticos.driver.core.network.auth
 
+import java.util.Base64
 import javax.inject.Inject
 import javax.inject.Singleton
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.jsonObject
 
 @Singleton
 class SessionManager @Inject constructor(
@@ -47,6 +51,9 @@ class SessionManager @Inject constructor(
     }
 
     fun getJwt(): String? = cachedJwt
+
+    /** The company's billing currency, from the token; null when it names none. */
+    fun getCurrency(): String? = currencyOf(cachedJwt)
     fun getRefreshToken(): String? = tokenStorage.getRefreshToken()
     fun getTenantId(): String? = tokenStorage.getTenantId()
     fun saveTenantId(tenantId: String) = tokenStorage.saveTenantId(tenantId)
@@ -93,3 +100,10 @@ class SessionManager @Inject constructor(
         return true
     }
 }
+
+/** Reads the `currency` claim. Display only: the signature is the server's to check. */
+internal fun currencyOf(jwt: String?): String? = runCatching {
+    val payload = String(Base64.getUrlDecoder().decode(jwt!!.split('.')[1]), Charsets.UTF_8)
+    (Json.parseToJsonElement(payload).jsonObject["currency"] as? JsonPrimitive)
+        ?.takeIf { it.isString && it.content.isNotBlank() }?.content
+}.getOrNull()

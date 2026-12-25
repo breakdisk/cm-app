@@ -1,5 +1,9 @@
 package io.logisticos.driver.feature.home.ui
 
+import io.logisticos.driver.core.common.JobKind
+import io.logisticos.driver.core.common.formatMoney
+import io.logisticos.driver.core.designsystem.LocalJobCurrency
+
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -61,12 +65,19 @@ internal fun categoryEmoji(category: String): String = when (category) {
     else       -> "📦"   // parcel (default)
 }
 
+internal fun taskVerb(taskType: String, category: String): String = when {
+    taskType == "pickup" -> "Pickup"
+    JobKind.isPacking(category) -> "Deliver packing"
+    else -> "Deliver"
+}
+
 internal fun categoryLabel(category: String): String = when (category) {
     "food"     -> "Food"
     "grocery"  -> "Grocery"
     "medicine" -> "Medicine"
     "heavy"    -> "Heavy"
     "large"    -> "Big Shipment"
+    "packing"  -> "Empty boxes"
     else       -> io.logisticos.driver.core.common.JobKind.homeHeadline(category)
         ?.lowercase()?.replaceFirstChar { it.uppercase() } ?: "Parcel"
 }
@@ -238,8 +249,11 @@ internal fun TaskOfferCard(
                     color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Bold,
                 )
                 Text(
-                    text = if (offer.taskType == "pickup") "Pickup • ${offer.address}"
-                           else "Deliver to • ${offer.address}",
+                    text = when {
+                        offer.taskType == "pickup" -> "Pickup • ${offer.address}"
+                        JobKind.isPacking(offer.deliveryCategory) -> "Deliver packing to • ${offer.address}"
+                        else -> "Deliver to • ${offer.address}"
+                    },
                     color = Color.White.copy(alpha = 0.6f), fontSize = 12.sp,
                 )
                 if (offer.trackingNumber.isNotBlank()) {
@@ -269,7 +283,7 @@ internal fun TaskOfferCard(
                 Metric("Trip", routeKm?.let(::formatKm) ?: "—", Cyan)
                 Metric("ETA", totalKm?.let(::etaLabel) ?: "—", Color.White)
                 if (gigPayoutCents != null) {
-                    Metric("Payout", "₱${"%.2f".format(gigPayoutCents / 100.0)}", Green)
+                    Metric("Payout", formatMoney(gigPayoutCents.toLong(), LocalJobCurrency.current), Green)
                 }
             }
 
@@ -285,7 +299,7 @@ internal fun TaskOfferCard(
                 ) {
                     Text("💰 COD to collect", color = Amber, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                     Text(
-                        "₱${"%.2f".format(offer.codAmountCents / 100.0)}",
+                        formatMoney(offer.codAmountCents, LocalJobCurrency.current),
                         color = Amber, fontSize = 13.sp,
                         fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace,
                     )
@@ -392,7 +406,7 @@ internal fun GrabOfferCard(
                     color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Bold,
                 )
                 Text(
-                    text = "Deliver to • ${offer.address}",
+                    text = "${if (JobKind.isPacking(offer.deliveryCategory)) "Deliver packing to" else "Deliver to"} • ${offer.address}",
                     color = Color.White.copy(alpha = 0.6f), fontSize = 12.sp,
                 )
                 if (offer.trackingNumber.isNotBlank()) {
@@ -426,7 +440,7 @@ internal fun GrabOfferCard(
                 offer.payoutCents?.let { payout ->
                     // Contractual price — what the backend snapshotted for THIS driver.
                     Text(
-                        "₱${"%.2f".format(payout / 100.0)}",
+                        formatMoney(payout.toLong(), LocalJobCurrency.current),
                         color = Green, fontSize = 22.sp,
                         fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace,
                     )
@@ -444,7 +458,7 @@ internal fun GrabOfferCard(
                 ) {
                     Text("💰 COD to collect", color = Amber, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                     Text(
-                        "₱${"%.2f".format(offer.codAmountCents / 100.0)}",
+                        formatMoney(offer.codAmountCents, LocalJobCurrency.current),
                         color = Amber, fontSize = 13.sp,
                         fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace,
                     )
@@ -609,7 +623,7 @@ internal fun TaskCard(
                         color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.SemiBold,
                     )
                     Text(
-                        text = "${if (task.taskType == "pickup") "Pickup" else "Deliver"} • ${task.address}",
+                        text = "${taskVerb(task.taskType, task.deliveryCategory)} • ${task.address}",
                         color = Color.White.copy(alpha = 0.55f), fontSize = 11.sp,
                         maxLines = 1,
                     )
@@ -640,7 +654,7 @@ internal fun TaskCard(
                 Spacer(Modifier.weight(1f))
                 task.payoutCents?.let { payout ->
                     Text(
-                        "₱${"%.2f".format(payout / 100.0)}",
+                        formatMoney(payout.toLong(), LocalJobCurrency.current),
                         color = Green, fontSize = 13.sp,
                         fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace,
                     )

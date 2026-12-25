@@ -133,6 +133,7 @@ class ShiftRepository @Inject constructor(
                 isCod = (t.codAmountCents ?: 0L) > 0L,
                 codAmount = (t.codAmountCents ?: 0L) / 100.0,
                 notes = t.notes,
+                deliveryCategory = t.deliveryCategory,
                 pickupDueCents = stored?.pickupDueCents,
                 pickupCurrency = stored?.pickupCurrency,
                 pickupPaidOnline = stored?.pickupPaidOnline ?: false,

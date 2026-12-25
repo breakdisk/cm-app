@@ -32,11 +32,14 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.hilt.navigation.compose.hiltViewModel
+import io.logisticos.driver.core.common.JobKind
+import io.logisticos.driver.core.common.formatMoney
 import io.logisticos.driver.core.database.entity.TaskEntity
 import io.logisticos.driver.core.database.entity.TaskStatus
 import io.logisticos.driver.core.designsystem.*
 import io.logisticos.driver.feature.route.presentation.RouteViewModel
 import kotlin.math.roundToInt
+import kotlin.math.roundToLong
 
 /** Space between stop cards; part of one reorder step when dragging. */
 private val CardGap = 14.dp
@@ -165,9 +168,10 @@ fun RouteScreen(
                 Text(task.recipientName, color = c.ink, fontFamily = Condensed, fontWeight = FontWeight.Bold, fontSize = 28.sp)
                 Text(task.awb, color = c.accent, fontSize = 14.sp, fontFamily = FontFamily.Monospace)
                 MoveDivider()
+                if (JobKind.isPacking(task.deliveryCategory)) MoveDetailRow("Job", "Deliver packing (empty boxes)")
                 MoveDetailRow("Phone", task.recipientPhone)
                 MoveDetailRow("Address", task.address)
-                if (task.isCod) MoveDetailRow("COD", "₱${task.codAmount.toInt()}")
+                if (task.isCod) MoveDetailRow("COD", formatMoney((task.codAmount * 100).roundToLong(), LocalJobCurrency.current))
                 if (task.attemptCount > 0) MoveDetailRow("Attempts", task.attemptCount.toString())
                 task.failureReason?.takeIf { it.isNotBlank() }?.let { MoveDetailRow("Reason", it, valueColor = c.amber) }
                 Spacer(Modifier.height(4.dp))
@@ -301,6 +305,9 @@ private fun StopCard(
                 }
             }
             Text(task.address, color = c.ink, fontSize = 15.sp, maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 4.dp))
+            if (JobKind.isPacking(task.deliveryCategory)) {
+                Text("Deliver packing · empty boxes", color = c.amber, fontSize = 14.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(top = 3.dp))
+            }
             Text(task.awb, color = c.muted, fontSize = 13.sp, fontFamily = FontFamily.Monospace, modifier = Modifier.padding(top = 3.dp))
             SyncBadge(task)
             Spacer(Modifier.height(14.dp))
@@ -335,7 +342,7 @@ private fun CompletedStopRow(task: TaskEntity, onClick: () -> Unit) {
         Box(Modifier.size(10.dp).clip(CircleShape).background(color))
         Column(Modifier.weight(1f)) {
             Text(task.recipientName, color = c.ink, fontSize = 16.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Text("$outcome · ${task.awb}", color = c.muted, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text("$outcome · ${if (JobKind.isPacking(task.deliveryCategory)) "Empty boxes · " else ""}${task.awb}", color = c.muted, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
             SyncBadge(task)
         }
         Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null, tint = c.muted)

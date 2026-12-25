@@ -79,4 +79,6 @@ data class TaskEntity(
     @ColumnInfo(name = "pickup_paid_online") val pickupPaidOnline: Boolean = false,
     /** Why the server refused a queued pickup. Cleared on the next confirm. */
     @ColumnInfo(name = "pickup_refusal") val pickupRefusal: String? = null,
+    /** The server's `delivery_category`; "packing" is empty boxes to a customer. */
+    @ColumnInfo(name = "delivery_category") val deliveryCategory: String = "parcel",
 )
