@@ -37,7 +37,7 @@ pub(crate) fn authorize_shipment(acting_as: &ActingAs, shipment: &Shipment) -> A
 
 use crate::{
     application::commands::{
-        CreateShipmentCommand, CancelShipmentCommand, RescheduleShipmentCommand,
+        BoxOrderJob, CreateShipmentCommand, CancelShipmentCommand, RescheduleShipmentCommand,
         BulkCreateShipmentCommand, BulkCreateResult, BulkRowError,
     },
     domain::{
@@ -51,8 +51,9 @@ use crate::{
             customer_price::{
                 booking_kind, freight_mode_of, gross_rows, is_box, is_box_to_ph, price_changed, BookingKind,
                 DiscountRequest, Discounter, KindSigns, NoDiscount, Price, PriceInput, PriceRow,
-                PIECES_NOT_ALLOWED,
+                FreightMode, PIECES_NOT_ALLOWED,
             },
+            box_order::{check_visit_day, offset_for, with_credit},
             box_offer::{
                 boxes_of, chosen_offer, BookedPartner, BoxOfferQuery, BoxPricer, BoxSpec, NoBoxPricer, OfferFrom,
                 OfferTo,
@@ -143,6 +144,10 @@ pub struct BookingExtras {
     pub price: Option<Price>,
     /// The partner whose rate the price is.
     pub partner: Option<BookedPartner>,
+    /// How a partner's box travels; decides whether it can be re-priced.
+    pub freight_mode: Option<FreightMode>,
+    /// The day the driver is to come.
+    pub visit_on: Option<chrono::NaiveDate>,
 }
 
 pub trait ShipmentRepository: Send + Sync {
@@ -687,6 +692,23 @@ impl ShipmentService {
         if service_type == ServiceType::HomeMove && cmd.home_booking.is_none() {
             return Err(AppError::Validation("Book a whole-home move through /v1/shipments/home".into()));
         }
+        // Boxes and packing are brought only for a box order.
+        let packing = match &cmd.box_job {
+            Some(BoxOrderJob::Packing(job)) => Some(job.clone()),
+            _ => None,
+        };
+        if (service_type == ServiceType::PackingDelivery) != packing.is_some() {
+            return Err(AppError::Validation("Packing is ordered with a box order".into()));
+        }
+        if let Some(day) = cmd.visit_on {
+            let has_pieces = cmd.pieces.as_ref().is_some_and(|p| !p.is_empty());
+            let own_box = cmd.booked_by_customer
+                && is_box(service_type, has_pieces, &cmd.origin.country_code, &cmd.destination.country_code);
+            if packing.is_none() && !own_box {
+                return Err(AppError::Validation("A pickup day is chosen only for your own box".into()));
+            }
+            check_visit_day(day, &cmd.origin.country_code, Utc::now())?;
+        }
         tracing::info!(step = "service_type_ok", ?service_type, "create");
 
         let service_code = match service_type {
@@ -697,6 +719,7 @@ impl ShipmentService {
             ServiceType::International => ServiceCode::International,
             // No AWB letter of its own: the service type column says what it is.
             ServiceType::HomeMove      => ServiceCode::Standard,
+            ServiceType::PackingDelivery => ServiceCode::Standard,
         };
 
         // ── Business rule: same-day cutoff at 14:00 ──────────────────────────
@@ -739,11 +762,14 @@ impl ShipmentService {
         }
 
         // ── Resolve delivery category (icon + vehicle matching downstream) ───
-        let delivery_category = resolve_delivery_category(
-            cmd.delivery_category.as_deref(),
-            cmd.service_type.as_str(),
-            cmd.weight_grams,
-        ).map_err(AppError::Validation)?;
+        let delivery_category = match packing {
+            Some(_) => "packing".to_string(),
+            None => resolve_delivery_category(
+                cmd.delivery_category.as_deref(),
+                cmd.service_type.as_str(),
+                cmd.weight_grams,
+            ).map_err(AppError::Validation)?,
+        };
 
         // ── Business rule: COD must not exceed declared value ────────────────
         if let (Some(cod), Some(declared)) = (cmd.cod_amount_cents, cmd.declared_value_cents) {
@@ -959,7 +985,7 @@ impl ShipmentService {
         };
 
         // ── What a customer booked, decided once ─────────────────────────────
-        let kind = cmd.booked_by_customer.then(|| {
+        let kind = (cmd.booked_by_customer && packing.is_none()).then(|| {
             booking_kind(KindSigns {
                 home_move: service_type == ServiceType::HomeMove,
                 intake: cmd.intake.is_some(),
@@ -975,9 +1001,18 @@ impl ShipmentService {
         // Points taken for this shipment: given back if it does not come to be.
         let mut spent_points = false;
         let mut booked_partner = None;
-        let price = if !matches!(kind, Some(BookingKind::Parcel | BookingKind::Box)) {
+        let price = if let Some(job) = &packing {
+            // Worked out from the partner's card by the box order; the driver
+            // collects exactly this.
+            booked_partner = Some(job.partner.clone());
+            Some(Price::new(&job.currency, job.rows.clone(), Default::default()))
+        } else if !matches!(kind, Some(BookingKind::Parcel | BookingKind::Box)) {
             None
         } else {
+            let box_order = match &cmd.box_job {
+                Some(BoxOrderJob::Ready(b)) => Some(b),
+                _ => None,
+            };
             let price = match (verified_amount_cents, verified_currency.as_deref()) {
                 (Some(amount), Some(currency)) => Price::new(
                     currency,
@@ -1000,11 +1035,13 @@ impl ShipmentService {
                     .map_err(AppError::Validation)?;
                     // Asked again now: the partner's price or standing may have changed.
                     if let Some(partner) = &cmd.partner {
-                        let declared = cmd.pieces.iter().flatten().map(|p| BoxSpec {
+                        let size_of = |i: usize| box_order.and_then(|b| b.size_ids.get(i).cloned());
+                        let declared = cmd.pieces.iter().flatten().enumerate().map(|(i, p)| BoxSpec {
                             weight_grams: p.weight_grams,
                             length_cm: p.length_cm,
                             width_cm: p.width_cm,
                             height_cm: p.height_cm,
+                            size_id: size_of(i),
                         });
                         let query = BoxOfferQuery {
                             tenant_id: cmd.tenant_id,
@@ -1022,9 +1059,10 @@ impl ShipmentService {
                                 province: Some(cmd.destination.province.clone()),
                             },
                             boxes: boxes_of(declared.collect(), cmd.piece_count, cmd.weight_grams),
+                            rate_version: box_order.and_then(|b| b.rate_version),
                         };
                         let offer = chosen_offer(self.box_pricer.as_ref(), &query).await?;
-                        rows = offer.rows;
+                        rows = with_credit(offer.rows, box_order.map_or(0, |b| b.credit_cents));
                         booked_partner = Some(BookedPartner {
                             carrier_id: offer.carrier_id,
                             rate_version: offer.rate_version,
@@ -1069,7 +1107,25 @@ impl ShipmentService {
         let fee = price.as_ref().map(|p| (p.amount_cents, p.currency.clone()));
         let discounts_unavailable = price.as_ref().is_some_and(|p| p.discounts_unavailable);
         let partner_carrier_id = booked_partner.as_ref().map(|p| p.carrier_id);
-        let extras = BookingExtras { fragile: cmd.fragile, kind, price, partner: booked_partner };
+        let extras = BookingExtras {
+            fragile: cmd.fragile,
+            kind,
+            price,
+            freight_mode: booked_partner
+                .as_ref()
+                .filter(|_| packing.is_none())
+                .map(|_| freight_mode_of(service_type, cmd.freight_mode)),
+            partner: booked_partner,
+            visit_on: cmd.visit_on,
+        };
+        // A chosen day is where the delivery promise starts. It is not a
+        // schedule: that would switch on the cancellation fees of a move.
+        let visit_start = cmd.visit_on.and_then(|day| {
+            use chrono::TimeZone;
+            let midnight = day.and_hms_opt(0, 0, 0)?;
+            let local = offset_for(&cmd.origin.country_code).from_local_datetime(&midnight).single();
+            local.map(|t| t.with_timezone(&Utc))
+        });
 
         // ── Build shipment record ─────────────────────────────────────────────
         let mut shipment = Shipment {
@@ -1091,7 +1147,11 @@ impl ShipmentService {
             weight: ShipmentWeight::from_grams(billable_grams),
             dimensions,
             declared_value: cmd.declared_value_cents.map(|v| Money::new(v, Currency::PHP)),
-            cod_amount: cmd.cod_amount_cents.map(|v| Money::new(v, Currency::PHP)),
+            cod_amount: packing
+                .as_ref()
+                .map(|p| p.total_cents)
+                .or(cmd.cod_amount_cents)
+                .map(|v| Money::new(v, Currency::PHP)),
             special_instructions: cmd.special_instructions,
             merchant_reference: cmd.merchant_reference.clone(),
             source_platform: cmd.source_platform.clone(),
@@ -1105,7 +1165,7 @@ impl ShipmentService {
             sla_due_at: crate::domain::value_objects::service_promise::sla_due_at(
                 promised,
                 now,
-                cmd.home_booking.as_ref().map(|h| h.move_at),
+                cmd.home_booking.as_ref().map(|h| h.move_at).or(visit_start),
                 self.sla_offset,
             ),
             cancellation_policy_version: Some(self.cancellation_policy.version.clone()),
@@ -1146,6 +1206,7 @@ impl ShipmentService {
             ShipmentCreated {
                 booking_kind:         kind.map(|k| k.as_str().to_owned()),
                 partner_carrier_id,
+                visit_on:             cmd.visit_on,
                 shipment_id:          shipment.id.inner(),
                 merchant_id:          cmd.merchant_id,
                 customer_id:          shipment.customer_id.inner(),

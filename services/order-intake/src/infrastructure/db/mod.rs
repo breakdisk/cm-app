@@ -6,6 +6,8 @@ pub mod home_moves;
 pub mod home_addenda;
 pub mod home_waitlist;
 pub mod home_photos;
+/// Box orders and their boxes.
+pub mod box_orders;
 
 use std::pin::Pin;
 use std::future::Future;
@@ -23,7 +25,7 @@ use crate::{
     application::services::shipment_service::{BookingExtras, NewShipmentEvent, ShipmentListFilter, ShipmentRepository, StatusChange},
     domain::{
         entities::{shipment::{PaymentRequirement, Shipment}, piece::Piece},
-        value_objects::{GeocodingRecord, ServiceType, ShipmentDimensions, ShipmentWeight},
+        value_objects::{customer_price::FreightMode, GeocodingRecord, ServiceType, ShipmentDimensions, ShipmentWeight},
     },
 };
 
@@ -165,6 +167,7 @@ impl ShipmentRow {
             "balikbayan"    => ServiceType::Balikbayan,
             "international" => ServiceType::International,
             "home_move"     => ServiceType::HomeMove,
+            "packing_delivery" => ServiceType::PackingDelivery,
             _               => ServiceType::Standard,
         };
         let status = match self.status.as_str() {
@@ -737,7 +740,8 @@ impl ShipmentRepository for PgShipmentRepository {
             sqlx::query(
                 "UPDATE order_intake.shipments
                     SET fragile = $2, fee_cents = $3, fee_currency = $4, fee_breakdown = $5, booking_kind = $6,
-                        partner_carrier_id = $7, partner_rate_version = $8, partner_origin = $9
+                        partner_carrier_id = $7, partner_rate_version = $8, partner_origin = $9,
+                        freight_mode = $10, visit_on = $11
                   WHERE id = $1",
             )
             .bind(s.id.inner())
@@ -749,6 +753,11 @@ impl ShipmentRepository for PgShipmentRepository {
             .bind(extras.partner.as_ref().map(|p| p.carrier_id))
             .bind(extras.partner.as_ref().map(|p| p.rate_version))
             .bind(extras.partner.as_ref().map(|p| p.origin_name.as_str()))
+            .bind(extras.freight_mode.map(|m| match m {
+                FreightMode::Sea => "sea",
+                FreightMode::Air => "air",
+            }))
+            .bind(extras.visit_on)
             .execute(&mut *tx)
             .await?;
             // The order is the partner's from the start.

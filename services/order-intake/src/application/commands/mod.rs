@@ -1,8 +1,8 @@
 use serde::{Deserialize, Serialize};
 use validator::Validate;
 
-use crate::domain::value_objects::box_offer::ChosenPartner;
-use crate::domain::value_objects::customer_price::{is_box, FreightMode};
+use crate::domain::value_objects::box_offer::{BookedPartner, ChosenPartner};
+use crate::domain::value_objects::customer_price::{is_box, FreightMode, PriceRow};
 use crate::domain::value_objects::ServiceType;
 
 /// Per-piece declaration for Balikbayan / International bookings.
@@ -156,6 +156,12 @@ pub struct CreateShipmentCommand {
     /// set it could choose its own fee.
     #[serde(skip)]
     pub home_booking: Option<HomeBooking>,
+    /// Set only by the box-order path: a packing visit, or boxes sent from one.
+    #[serde(skip)]
+    pub box_job: Option<BoxOrderJob>,
+    /// The day the driver is to come; today to 60 days on. For a customer's box.
+    #[serde(default)]
+    pub visit_on: Option<chrono::NaiveDate>,
     /// How the booking was described, when it came from the prompt box or
     /// voice: what was read from the sentence, before the customer corrected
     /// it. Stored for measuring the reader; never used to price or route.
@@ -306,6 +312,31 @@ pub struct HomeBooking {
     pub move_at: chrono::DateTime<chrono::Utc>,
     /// What the lead who takes it must bring; carried on shipment.created.
     pub requirement: logisticos_events::payloads::HomeMoveRequirement,
+}
+
+#[derive(Debug, Clone)]
+pub enum BoxOrderJob {
+    Packing(PackingJob),
+    Ready(BoxBooking),
+}
+
+/// A `packing_delivery` and what the driver collects for it.
+#[derive(Debug, Clone)]
+pub struct PackingJob {
+    pub total_cents: i64,
+    pub currency: String,
+    pub rows: Vec<PriceRow>,
+    pub partner: BookedPartner,
+}
+
+/// Boxes of a box order: priced by size id, less the packing already paid.
+#[derive(Debug, Clone)]
+pub struct BoxBooking {
+    /// One per piece, in order.
+    pub size_ids: Vec<String>,
+    /// The order's saved rates, while its price holds.
+    pub rate_version: Option<i32>,
+    pub credit_cents: i64,
 }
 
 /// What the prompt box read, as the app sends it with the booking.

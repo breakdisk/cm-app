@@ -1,0 +1,378 @@
+//! Box orders against a real database: the claim, the scoping, the state the
+//! listing filters on and the re-pricing are all SQL.
+//!
+//! Skipped locally when DATABASE_URL is unset; fatal in CI.
+
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+use axum::{body::Body, http::Request, Router};
+use chrono::{Duration, Utc};
+use http_body_util::BodyExt as _;
+use serde_json::{json, Value};
+use sqlx::{postgres::PgPoolOptions, PgPool, Row};
+use tower::ServiceExt as _;
+use uuid::Uuid;
+
+use logisticos_auth::{claims::Claims, jwt::JwtService, rbac::default_permissions_for_role};
+use logisticos_order_intake::{
+    api::http::{router, AppState},
+    application::{
+        commands::AddressInput,
+        queries::ShipmentQueryService,
+        services::shipment_service::{AddressNormalizer, EventPublisher, ShipmentRepository, ShipmentService},
+    },
+    domain::value_objects::{
+        box_offer::{
+            BoxOffer, BoxOfferQuery, BoxOffers, BoxPricer, BoxPricerError, BoxSizeInfo, BoxSizes, PackingExtra,
+            PackingOffers, PackingPartner, PackingQuery, PackingSize,
+        },
+        customer_price::PriceRow,
+        AwbGenerator, AwbGeneratorError,
+    },
+    infrastructure::db::{box_orders::PgBoxOrderRepository, PgShipmentRepository},
+};
+use logisticos_types::awb::{Awb, ServiceCode, TenantCode};
+
+const JWT_SECRET: &str = "box-orders-test";
+const INTERNAL_SECRET: &str = "box-orders-test-internal";
+const CARRIER: Uuid = Uuid::from_u128(0xC1);
+const RIVAL: Uuid = Uuid::from_u128(0xC2);
+const ORIGIN: &str = "UAE - Dubai";
+
+struct Silent;
+impl EventPublisher for Silent {
+    fn publish<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a str,
+        _: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<()>> + Send + 'a>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// Geocodes everything to Manila: a home move is priced on the distance.
+struct Located;
+impl AddressNormalizer for Located {
+    fn normalize<'a>(
+        &'a self,
+        i: &'a AddressInput,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<logisticos_types::Address>> + Send + 'a>> {
+        Box::pin(async move {
+            Ok(logisticos_types::Address {
+                line1: i.line1.clone(),
+                line2: None,
+                barangay: None,
+                city: i.city.clone(),
+                province: i.province.clone(),
+                postal_code: i.postal_code.clone(),
+                country_code: i.country_code.clone(),
+                coordinates: Some(logisticos_types::Coordinates { lat: 14.6, lng: 121.0 }),
+            })
+        })
+    }
+}
+
+/// Other test files share the database, so numbers are random.
+struct Numbered;
+#[async_trait]
+impl AwbGenerator for Numbered {
+    async fn next_awb(&self, tenant: &TenantCode, service: ServiceCode) -> Result<Awb, AwbGeneratorError> {
+        Ok(Awb::generate(tenant, service, Uuid::new_v4().as_u128() as u32 % 9_000_000 + 1))
+    }
+}
+
+async fn pool() -> Option<PgPool> {
+    match std::env::var("DATABASE_URL") {
+        Ok(url) => Some(PgPoolOptions::new().max_connections(4).connect(&url).await.expect("connect")),
+        Err(_) => {
+            assert!(std::env::var("CI").is_err(), "DATABASE_URL is unset while CI is set");
+            eprintln!("skipping: DATABASE_URL not set (this is fatal when CI is set)");
+            None
+        }
+    }
+}
+
+/// Carrier: one partner selling packing, sea freight 10 000 a box.
+struct Carriers {
+    packing_version: Mutex<i32>,
+    asked: Mutex<Vec<Value>>,
+}
+
+fn packing_partner(version: i32) -> PackingPartner {
+    PackingPartner {
+        carrier_id: CARRIER,
+        carrier_name: "Atlas".into(),
+        rate_version: version,
+        currency: "PHP".into(),
+        origin_name: ORIGIN.into(),
+        transit_days: "18-28".into(),
+        taken_off_shipping: true,
+        delivery_fee_cents: 500,
+        sizes: vec![PackingSize { id: "jumbo".into(), name: "Jumbo".into(), box_cents: 1_000, shipping_from_cents: 9_000, ..Default::default() }],
+        extras: vec![PackingExtra { id: "tape".into(), name: "Tape".into(), description: Value::Null, unit_cents: 101 }],
+    }
+}
+
+#[async_trait]
+impl BoxPricer for Carriers {
+    async fn offers(&self, q: &BoxOfferQuery) -> Result<BoxOffers, BoxPricerError> {
+        self.asked.lock().unwrap().push(serde_json::to_value(q).expect("query"));
+        let per_box = |size: &Option<String>| if size.as_deref() == Some("xl") { 8_000 } else { 10_000 };
+        let total: i64 = q.boxes.iter().map(|b| per_box(&b.size_id)).sum();
+        Ok(BoxOffers {
+            has_rates: true,
+            reason: None,
+            offers: vec![BoxOffer {
+                carrier_id: CARRIER,
+                carrier_name: "Atlas".into(),
+                origin_name: ORIGIN.into(),
+                rate_version: q.rate_version.unwrap_or(9),
+                currency: q.currency.clone(),
+                transit_days: "18-28".into(),
+                total_cents: total,
+                rows: vec![PriceRow { label: "Sea freight".into(), note: String::new(), amount_cents: total }],
+            }],
+        })
+    }
+    async fn packing_offers(&self, q: &PackingQuery) -> Result<PackingOffers, BoxPricerError> {
+        let version = *self.packing_version.lock().unwrap();
+        let partners = if q.carrier_id.is_none_or(|c| c == CARRIER) { vec![packing_partner(version)] } else { vec![] };
+        Ok(PackingOffers { partners })
+    }
+    async fn box_sizes(&self, _: Uuid, _: Uuid, _: Option<i32>) -> Result<BoxSizes, BoxPricerError> {
+        let size = |id: &str| BoxSizeInfo { id: id.into(), name: id.into(), dimensions: Value::Null, max_weight_kg: 50.0 };
+        Ok(BoxSizes { sizes: vec![size("jumbo"), size("xl")], carrier_name: Some("Atlas".into()) })
+    }
+}
+
+struct Ctx {
+    pool: PgPool,
+    app: Router,
+    jwt: JwtService,
+    /// One company per test.
+    tenant: Uuid,
+}
+
+async fn ctx() -> Option<Ctx> {
+    let pool = pool().await?;
+    // Safe to run twice; CI has run it once already.
+    sqlx::raw_sql(include_str!("../migrations/0033_box_orders.sql")).execute(&pool).await.expect("second run");
+    std::env::set_var(logisticos_auth::internal::SECRET_ENV, INTERNAL_SECRET);
+    let repo: Arc<dyn ShipmentRepository> = Arc::new(PgShipmentRepository { pool: pool.clone() });
+    let mut svc = ShipmentService::new(
+        Arc::clone(&repo),
+        Arc::new(Silent),
+        Arc::new(Located),
+        Arc::new(Numbered),
+        None,
+        None,
+        Default::default(),
+        Default::default(),
+    );
+    svc.box_pricer = Arc::new(Carriers { packing_version: Mutex::new(3), asked: Default::default() });
+    let state = AppState {
+        svc: Arc::new(svc),
+        query: Arc::new(ShipmentQueryService::new(repo)),
+        jwt: Arc::new(JwtService::new(JWT_SECRET, 3600, 86400)),
+        pool: pool.clone(),
+        box_repo: Arc::new(PgBoxOrderRepository { pool: pool.clone() }),
+    };
+    Some(Ctx { pool, app: router(state), jwt: JwtService::new(JWT_SECRET, 3600, 86400), tenant: Uuid::new_v4() })
+}
+
+fn token(c: &Ctx, role: &str, user: Uuid, pid: Option<Uuid>) -> String {
+    let permissions = default_permissions_for_role(role).iter().map(|p| p.to_string()).collect();
+    let claims = Claims::new(
+        user, c.tenant, "test-tenant".into(), "starter".into(), format!("{role}@test.local"),
+        vec![role.to_string()], permissions, 3600,
+    )
+    .with_partner(pid);
+    c.jwt.issue_access_token(claims).expect("token")
+}
+
+async fn send(c: &Ctx, token: &str, method: &str, uri: &str, body: &Value) -> (u16, Value) {
+    let req = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("authorization", format!("Bearer {token}"))
+        .header(logisticos_auth::internal::HEADER, INTERNAL_SECRET)
+        .header("content-type", "application/json")
+        .body(Body::from(if method == "GET" { String::new() } else { body.to_string() }))
+        .expect("request");
+    let resp = c.app.clone().oneshot(req).await.expect("response");
+    let status = resp.status().as_u16();
+    let bytes = resp.into_body().collect().await.expect("body").to_bytes();
+    (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+}
+fn address(country: &str, city: &str) -> Value {
+    json!({ "line1": "12 Sample Street", "city": city, "province": city, "postal_code": "1000", "country_code": country })
+}
+
+fn today(offset_days: i64) -> String {
+    (logisticos_order_intake::domain::value_objects::box_order::local_day(Utc::now(), "AE")
+        + Duration::days(offset_days))
+    .to_string()
+}
+
+/// Two jumbo boxes and one tape: 2 000 + 101, plus 500 delivery.
+fn order_body(key: &str) -> Value {
+    json!({
+        "carrier_id": CARRIER, "origin_name": ORIGIN, "currency": "PHP", "rate_version": 3,
+        "has_packing": true, "boxes": [{ "size_id": "jumbo", "count": 2 }], "extras": [{ "id": "tape", "qty": 1 }],
+        "visit_on": today(1), "address": address("AE", "Dubai"),
+        "customer_name": "Sample Sender", "customer_phone": "+971 50 000 0001", "customer_email": "sender@test.local",
+        "expected_total_cents": 2_601, "idempotency_key": key,
+    })
+}
+
+async fn ordered(c: &Ctx, token: &str, key: &str) -> Value {
+    let (status, order) = send(c, token, "POST", "/v1/box-orders", &order_body(key)).await;
+    assert_eq!(status, 201, "{order}");
+    order
+}
+
+async fn set_status(c: &Ctx, shipment_id: &Value, status: &str) {
+    let id: Uuid = shipment_id.as_str().expect("id").parse().expect("uuid");
+    sqlx::query("UPDATE order_intake.shipments SET status = $2 WHERE id = $1")
+        .bind(id)
+        .bind(status)
+        .execute(&c.pool)
+        .await
+        .expect("status");
+}
+
+fn ready_body(order: &Value, boxes: &[usize], key: &str) -> Value {
+    let ids: Vec<&Value> = boxes.iter().map(|&i| &order["boxes"][i]["id"]).collect();
+    json!({
+        "box_ids": ids, "freight_mode": "sea", "visit_on": today(2),
+        "recipient_name": "Sample Recipient", "recipient_phone": "+639170000001",
+        "destination": address("PH", "Cebu City"), "weights_grams": vec![20_000; boxes.len()],
+        "description": "Clothes", "expected_fee_cents": 20_000, "idempotency_key": key,
+    })
+}
+
+fn url(order: &Value, tail: &str) -> String {
+    format!("/v1/box-orders/{}{tail}", order["id"].as_str().expect("id"))
+}
+
+async fn listed(c: &Ctx, token: &str, query: &str) -> i64 {
+    let (status, list) = send(c, token, "GET", &format!("/v1/box-orders{query}"), &Value::Null).await;
+    assert_eq!(status, 200, "{list}");
+    list["total"].as_i64().expect("total")
+}
+
+/// Shipments of the company that are not the packing visit.
+async fn box_shipments(c: &Ctx) -> i64 {
+    sqlx::query_scalar(
+        "SELECT COUNT(*) FROM order_intake.shipments WHERE tenant_id = $1 AND service_type <> 'packing_delivery'",
+    )
+    .bind(c.tenant)
+    .fetch_one(&c.pool)
+    .await
+    .expect("count")
+}
+
+/// Pressed twice at once, with two keys: one goes through.
+async fn race(c: &Ctx, token: &str, order: &Value, keys: [&str; 2]) -> Value {
+    let uri = url(order, "/ready");
+    let (a, b) = (ready_body(order, &[0], keys[0]), ready_body(order, &[0], keys[1]));
+    let (first, second) = tokio::join!(send(c, token, "POST", &uri, &a), send(c, token, "POST", &uri, &b));
+    let mut statuses = [first.0, second.0];
+    statuses.sort_unstable();
+    assert_eq!(statuses, [201, 409], "{first:?} {second:?}");
+    if first.0 == 201 { first.1 } else { second.1 }
+}
+
+#[tokio::test]
+async fn one_box_is_one_shipment_until_that_shipment_is_cancelled() {
+    let Some(c) = ctx().await else { return };
+    let user = Uuid::new_v4();
+    let t = token(&c, "customer", user, None);
+    let order = ordered(&c, &t, "k1").await;
+    assert_eq!(order["state"], "packing_ordered", "{order}");
+    assert_eq!(listed(&c, &t, "?state=packing_ordered").await, 1);
+    set_status(&c, &order["packing"]["shipment_id"], "delivered").await;
+    assert_eq!(listed(&c, &t, "?state=with_customer").await, 1);
+
+    let sent = race(&c, &t, &order, ["a", "b"]).await;
+    let (status, rest) = send(&c, &t, "POST", &url(&order, "/ready"), &ready_body(&order, &[1], "c")).await;
+    assert_eq!(status, 201, "{rest}");
+    assert_eq!((listed(&c, &t, "?state=shipped").await, box_shipments(&c).await), (1, 2));
+
+    set_status(&c, &sent["id"], "cancelled").await;
+    let (_, open) = send(&c, &t, "GET", &url(&order, ""), &Value::Null).await;
+    assert_eq!(
+        (&open["state"], &open["boxes"][0]["shipment_id"], &open["boxes"][0]["tracking_number"]),
+        (&json!("with_customer"), &Value::Null, &Value::Null),
+        "{open}"
+    );
+    assert_eq!(open["boxes"][0]["credit_cents"], 1_051);
+    assert_eq!((listed(&c, &t, "?state=with_customer").await, listed(&c, &t, "?state=shipped").await), (1, 0));
+
+    let again = race(&c, &t, &order, ["d", "e"]).await;
+    assert_ne!(again["id"], sent["id"]);
+    assert_eq!(again["fee_cents"], 8_949, "{again}");
+    assert_eq!((listed(&c, &t, "?state=shipped").await, box_shipments(&c).await), (1, 3));
+}
+
+#[tokio::test]
+async fn the_listing_is_the_callers_own() {
+    let Some(c) = ctx().await else { return };
+    let t = token(&c, "customer", Uuid::new_v4(), None);
+    let order = ordered(&c, &t, "k1").await;
+    // The same key is the same order.
+    assert_eq!(ordered(&c, &t, "k1").await["id"], order["id"]);
+    let own = token(&c, "partner", Uuid::new_v4(), Some(CARRIER));
+    let rival = token(&c, "partner", Uuid::new_v4(), Some(RIVAL));
+    let stranger = token(&c, "customer", Uuid::new_v4(), None);
+    let admin = token(&c, "admin", Uuid::new_v4(), None);
+    for (token, total) in [(&t, 1), (&own, 1), (&admin, 1), (&rival, 0), (&stranger, 0)] {
+        assert_eq!(listed(&c, token, "?phone=%2B971500000001").await, total);
+    }
+    let (status, _) = send(&c, &rival, "GET", &url(&order, ""), &Value::Null).await;
+    assert_eq!(status, 404);
+    let (status, cancelled) = send(&c, &t, "POST", &url(&order, "/cancel"), &json!({})).await;
+    assert_eq!((status, &cancelled["state"]), (200, &json!("cancelled")), "{cancelled}");
+    assert_eq!(listed(&c, &t, "?state=cancelled").await, 1);
+}
+
+#[tokio::test]
+async fn a_new_size_is_stored_with_its_timeline_row_once() {
+    let Some(c) = ctx().await else { return };
+    let t = token(&c, "customer", Uuid::new_v4(), None);
+    let order = ordered(&c, &t, "k1").await;
+    set_status(&c, &order["packing"]["shipment_id"], "delivered").await;
+    let (status, sent) = send(&c, &t, "POST", &url(&order, "/ready"), &ready_body(&order, &[0], "a")).await;
+    assert_eq!(status, 201, "{sent}");
+    let id: Uuid = sent["id"].as_str().expect("id").parse().expect("uuid");
+
+    let price = format!("/v1/internal/shipments/{id}/box-price");
+    // XL is 8 000 at sea, less the box's 1 051 of packing.
+    let body = json!({ "size_ids": ["xl"], "agreed_total_cents": 6_949, "actor_id": Uuid::new_v4() });
+    for _ in 0..2 {
+        let (status, answer) = send(&c, &t, "POST", &price, &body).await;
+        assert_eq!((status, &answer["total_cents"]), (200, &json!(6_949)), "{answer}");
+    }
+    let row = sqlx::query("SELECT fee_cents, fee_breakdown FROM order_intake.shipments WHERE id = $1")
+        .bind(id)
+        .fetch_one(&c.pool)
+        .await
+        .expect("row");
+    assert_eq!(row.get::<i64, _>("fee_cents"), 6_949);
+    assert_eq!(row.get::<Value, _>("fee_breakdown")["size_ids"], json!(["xl"]));
+    let events: Vec<Value> = sqlx::query_scalar(
+        "SELECT metadata FROM order_intake.shipment_events WHERE shipment_id = $1 AND event_type = 'box_repriced'",
+    )
+    .bind(id)
+    .fetch_all(&c.pool)
+    .await
+    .expect("events");
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["old_total_cents"], 8_949);
+
+    set_status(&c, &sent["id"], "picked_up").await;
+    let (status, answer) = send(&c, &t, "POST", &price, &body).await;
+    assert_eq!((status, &answer["error"]["code"]), (409, &json!("NOT_REPRICEABLE")), "{answer}");
+}

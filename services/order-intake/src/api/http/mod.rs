@@ -3,7 +3,7 @@ use std::sync::Arc;
 use axum::{
     extract::{Path, Query, State},
     http::StatusCode,
-    response::{IntoResponse, Json},
+    response::{IntoResponse, Json, Response},
     routing::{get, post, put},
     Router,
 };
@@ -20,11 +20,13 @@ use logisticos_errors::AppError;
 use crate::application::{
     commands::{BulkCreateShipmentCommand, CancelShipmentCommand, CreateShipmentCommand, InternalCreateShipmentCommand, RescheduleShipmentCommand},
     queries::ShipmentQueryService,
-    services::shipment_service::ShipmentService,
+    services::shipment_service::{CreateShipmentResult, ShipmentService},
 };
 use crate::domain::entities::address_code::AddressCode;
 use crate::domain::entities::shipment::PaymentRequirement;
+use crate::application::services::box_order_service::{BoxOrderRepository, BoxOrderService};
 use crate::domain::value_objects::box_offer::partner_gone;
+use crate::domain::value_objects::box_order::{refusal_of, BAD_VISIT_DAY};
 use crate::domain::value_objects::customer_price::changed_price;
 use crate::domain::value_objects::cancel_authority::{is_tenant_wide, ActingAs, Actor};
 use crate::domain::value_objects::cancellation_policy::CancelTier;
@@ -49,6 +51,8 @@ fn acting_as(claims: &AuthClaims) -> ActingAs {
 
 pub mod accessorials;
 pub mod box_offers;
+pub mod box_orders;
+pub mod box_reprice;
 pub mod home_move;
 pub mod home_waitlist;
 pub mod home_photos;
@@ -66,6 +70,76 @@ pub struct AppState {
     pub query:  Arc<ShipmentQueryService>,
     pub jwt:    Arc<logisticos_auth::jwt::JwtService>,
     pub pool:   PgPool,
+    pub box_repo: Arc<dyn BoxOrderRepository>,
+}
+
+impl AppState {
+    fn box_orders(&self) -> BoxOrderService {
+        BoxOrderService { shipments: Arc::clone(&self.svc), repo: Arc::clone(&self.box_repo) }
+    }
+}
+
+/// The 3-character AWB code of a tenant: the first alphanumerics of its slug.
+fn tenant_code_of(slug: &str) -> String {
+    slug.chars()
+        .filter(|c| c.is_ascii_alphanumeric() && *c != 'O' && *c != 'I')
+        .take(3)
+        .collect::<String>()
+        .to_uppercase()
+}
+
+/// A shipment just booked, as `POST /v1/shipments` answers it.
+fn booked(result: CreateShipmentResult) -> Response {
+    #[derive(serde::Serialize)]
+    struct Booked {
+        #[serde(flatten)]
+        shipment: crate::domain::entities::shipment::Shipment,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        checkout_url: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        fee_cents: Option<i64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        fee_currency: Option<String>,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        discounts_unavailable: bool,
+    }
+    let (fee_cents, fee_currency) = result.fee.map_or((None, None), |(c, cur)| (Some(c), Some(cur)));
+    (
+        StatusCode::CREATED,
+        Json(Booked {
+            shipment: result.shipment,
+            checkout_url: result.checkout_url,
+            fee_cents,
+            fee_currency,
+            discounts_unavailable: result.discounts_unavailable,
+        }),
+    )
+        .into_response()
+}
+
+/// The refusals an app acts on, with their codes; any other error stays as it is.
+fn refusal_response(e: AppError) -> Result<Response, AppError> {
+    let body = |status: StatusCode, code: &str, message: &str| {
+        (status, Json(serde_json::json!({ "error": { "code": code, "message": message } }))).into_response()
+    };
+    if let Some(price) = changed_price(&e) {
+        return Ok((
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "error": { "code": "PRICE_CHANGED", "message": "The price has changed. Check it and book again." },
+                "price": price,
+            })),
+        )
+            .into_response());
+    }
+    if partner_gone(&e).is_some() {
+        return Ok(price::partner_unavailable(&e));
+    }
+    match refusal_of(&e) {
+        Some((BAD_VISIT_DAY, message)) => Ok(body(StatusCode::BAD_REQUEST, "VALIDATION_ERROR", message)),
+        Some((code, message)) => Ok(body(StatusCode::CONFLICT, code, message)),
+        None => Err(e),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -82,14 +156,9 @@ async fn create_shipment(
     cmd.tenant_id   = claims.tenant_id;
     cmd.merchant_id = claims.user_id; // merchant uses their user UUID as merchant_id
     cmd.tenant_currency = claims.currency.clone();
-    // Derive 3-char AWB tenant code from the tenant slug (first 3 alphanumeric chars, uppercased)
+    // Derive 3-char AWB tenant code from the tenant slug.
     if cmd.tenant_code.is_empty() {
-        cmd.tenant_code = claims.tenant_slug
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() && *c != 'O' && *c != 'I')
-            .take(3)
-            .collect::<String>()
-            .to_uppercase();
+        cmd.tenant_code = tenant_code_of(&claims.tenant_slug);
     }
     // Mark as customer-booked when the JWT role is "customer" (customer app self-booking).
     let is_customer = claims.roles.contains(&"customer".to_string());
@@ -138,44 +207,10 @@ async fn create_shipment(
         "create_shipment handler entered",
     );
     match s.svc.create(cmd).await {
-        Ok(result) => {
-            #[derive(serde::Serialize)]
-            struct Response {
-                #[serde(flatten)]
-                shipment: crate::domain::entities::shipment::Shipment,
-                #[serde(skip_serializing_if = "Option::is_none")]
-                checkout_url: Option<String>,
-                #[serde(skip_serializing_if = "Option::is_none")]
-                fee_cents: Option<i64>,
-                #[serde(skip_serializing_if = "Option::is_none")]
-                fee_currency: Option<String>,
-                #[serde(skip_serializing_if = "std::ops::Not::not")]
-                discounts_unavailable: bool,
-            }
-            let (fee_cents, fee_currency) = result.fee.map_or((None, None), |(c, cur)| (Some(c), Some(cur)));
-            Ok::<_, AppError>((
-                StatusCode::CREATED,
-                Json(Response {
-                    shipment: result.shipment,
-                    checkout_url: result.checkout_url,
-                    fee_cents,
-                    fee_currency,
-                    discounts_unavailable: result.discounts_unavailable,
-                }),
-            ).into_response())
-        }
-        Err(e) if changed_price(&e).is_some() => Ok((
-            StatusCode::CONFLICT,
-            Json(serde_json::json!({
-                "error": { "code": "PRICE_CHANGED", "message": "The price has changed. Check it and book again." },
-                "price": changed_price(&e),
-            })),
-        ).into_response()),
-        Err(e) if partner_gone(&e).is_some() => Ok(price::partner_unavailable(&e)),
-        Err(e) => {
+        Ok(result) => Ok::<_, AppError>(booked(result)),
+        Err(e) => refusal_response(e).inspect_err(|e| {
             tracing::error!(error = ?e, "create_shipment handler: service returned error");
-            Err(e)
-        }
+        }),
     }
 }
 
@@ -430,6 +465,7 @@ fn event_row_to_json(r: &sqlx::postgres::PgRow) -> serde_json::Value {
         "description": match event_type.as_str() {
             "return_requested" => "Return requested",
             "rescheduled" => "Delivery rescheduled",
+            "box_repriced" => "Box price updated",
             _ => status_description(&to_status),
         },
         "location":    location,
@@ -493,6 +529,14 @@ pub fn router(state: AppState) -> Router {
         .route("/shipments/home/waitlist",   post(home_waitlist::join).get(home_waitlist::mine))
         .route("/shipments/home/waitlist/:id",       axum::routing::delete(home_waitlist::withdraw))
         .route("/shipments/home/waitlist/:id/claim", post(home_waitlist::claim))
+        // Packing first, the boxes later.
+        .route("/box-orders/packing-offers", post(box_orders::packing_offers))
+        .route("/box-orders",                 post(box_orders::create).get(box_orders::list))
+        .route("/box-orders/:id",             get(box_orders::get_order))
+        .route("/box-orders/:id/ready",       post(box_orders::ready))
+        .route("/box-orders/:id/ready/price", post(box_orders::ready_price))
+        .route("/box-orders/:id/cancel",      post(box_orders::cancel))
+        .route("/box-orders/:id/close",       post(box_orders::close))
         .route("/accessorials",     get(accessorials::list_accessorials))
         .route("/shipments/:id",    get(get_shipment))
         .route("/shipments/:id/events",     get(list_shipment_events))
@@ -519,6 +563,8 @@ pub fn router(state: AppState) -> Router {
             .route("/shipments",             post(internal_create_shipment))
             .route("/shipments/dims",        get(batch_shipment_dims))
             .route("/shipments/:id/billing", get(get_shipment_billing))
+            .route("/shipments/:id/box-sizes", get(box_reprice::box_sizes))
+            .route("/shipments/:id/box-price", post(box_reprice::box_price))
             .route("/shipments/:id/status",  put(internal_override_status))
             .route("/billing/shipments",     get(list_billing_shipments))
             .route("/address/lookup",        get(internal_lookup_address))
@@ -589,6 +635,8 @@ async fn internal_create_shipment(
         delivery_category: None,
         quote_token:       None,
         home_booking:      None,
+        box_job:           None,
+        visit_on:          None,
         intake:            None,
         idempotency_key:   None,
         freight_mode: None,

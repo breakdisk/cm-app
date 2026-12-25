@@ -560,6 +560,8 @@ pub async fn book(
         merchant_name: None,
         delivery_category: Some("large".into()),
         quote_token: Some(quote_token::sign(secret, &parcel)),
+        box_job: None,
+        visit_on: None,
         home_booking: Some(HomeBooking {
             move_at: req.move_at,
             requirement: logisticos_events::payloads::HomeMoveRequirement {

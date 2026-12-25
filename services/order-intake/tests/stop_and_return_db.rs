@@ -179,6 +179,9 @@ fn app(pool: &PgPool, topics: Arc<Topics>, dispatch_url: Option<String>) -> Rout
         query: Arc::new(ShipmentQueryService::new(repo)),
         jwt: Arc::new(JwtService::new(JWT_SECRET, 3600, 86400)),
         pool: pool.clone(),
+        box_repo: std::sync::Arc::new(logisticos_order_intake::infrastructure::db::box_orders::PgBoxOrderRepository {
+            pool: sqlx::postgres::PgPoolOptions::new().connect_lazy("postgres://unused:unused@127.0.0.1:1/unused").expect("lazy pool"),
+        }),
     })
 }
 

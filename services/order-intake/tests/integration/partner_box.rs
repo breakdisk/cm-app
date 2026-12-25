@@ -116,6 +116,9 @@ fn ctx_with(box_pricer: Option<Arc<dyn BoxPricer>>) -> Ctx {
         pool: sqlx::postgres::PgPoolOptions::new()
             .connect_lazy("postgres://unused:unused@127.0.0.1:1/unused")
             .expect("lazy pool"),
+            box_repo: std::sync::Arc::new(logisticos_order_intake::infrastructure::db::box_orders::PgBoxOrderRepository {
+                pool: sqlx::postgres::PgPoolOptions::new().connect_lazy("postgres://unused:unused@127.0.0.1:1/unused").expect("lazy pool"),
+            }),
     };
     Ctx {
         server: TestClient::new(router(state)),

@@ -8,7 +8,9 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::domain::value_objects::box_offer::{BoxOfferQuery, BoxOffers, BoxPricer, BoxPricerError};
+use crate::domain::value_objects::box_offer::{
+    BoxOfferQuery, BoxOffers, BoxPricer, BoxPricerError, BoxSizes, PackingOffers, PackingQuery,
+};
 
 pub struct CarrierClient {
     base_url: String,
@@ -56,27 +58,56 @@ pub struct CarrierQuoteBreakdown {
 #[async_trait::async_trait]
 impl BoxPricer for CarrierClient {
     async fn offers(&self, query: &BoxOfferQuery) -> Result<BoxOffers, BoxPricerError> {
-        let url = format!("{}/v1/internal/box-offers", self.base_url.trim_end_matches('/'));
+        let url = self.internal("box-offers");
+        self.answer("box offers", self.http.post(url).json(query)).await
+    }
+
+    async fn packing_offers(&self, query: &PackingQuery) -> Result<PackingOffers, BoxPricerError> {
+        let url = self.internal("packing-offers");
+        self.answer("packing offers", self.http.post(url).json(query)).await
+    }
+
+    async fn box_sizes(
+        &self,
+        tenant_id: Uuid,
+        carrier_id: Uuid,
+        rate_version: Option<i32>,
+    ) -> Result<BoxSizes, BoxPricerError> {
+        let mut url = self.internal(&format!("carriers/{carrier_id}/box-sizes?tenant_id={tenant_id}"));
+        if let Some(version) = rate_version {
+            url.push_str(&format!("&rate_version={version}"));
+        }
+        self.answer("box sizes", self.http.get(url)).await
+    }
+}
+
+impl CarrierClient {
+    fn internal(&self, path: &str) -> String {
+        format!("{}/v1/internal/{path}", self.base_url.trim_end_matches('/'))
+    }
+
+    async fn answer<T: serde::de::DeserializeOwned>(
+        &self,
+        what: &str,
+        request: reqwest::RequestBuilder,
+    ) -> Result<T, BoxPricerError> {
         let unavailable = |why: String| BoxPricerError::Unavailable(why);
-        let resp = self
-            .http
-            .post(&url)
+        let resp = request
             .header(logisticos_auth::internal::HEADER, logisticos_auth::internal::secret())
-            .json(query)
             .send()
             .await
-            .map_err(|e| unavailable(format!("carrier box offers request failed: {e}")))?;
+            .map_err(|e| unavailable(format!("carrier {what} request failed: {e}")))?;
 
         let status = resp.status();
         if status == reqwest::StatusCode::UNPROCESSABLE_ENTITY {
             return Err(BoxPricerError::Invalid(resp.text().await.unwrap_or_default()));
         }
         if !status.is_success() {
-            return Err(unavailable(format!("carrier box offers returned {status}")));
+            return Err(unavailable(format!("carrier {what} returned {status}")));
         }
         resp.json()
             .await
-            .map_err(|e| unavailable(format!("carrier box offers response did not parse: {e}")))
+            .map_err(|e| unavailable(format!("carrier {what} response did not parse: {e}")))
     }
 }
 
