@@ -59,6 +59,8 @@ const ADDON_COLUMNS   = ["id", "name", "category", "currency", "rate", "rate_typ
 /** Followed by one column per box size: the price of an empty box. */
 const PACKING_COLUMNS = ["currency", "delivery_fee", "taken_off_shipping"];
 const YES_NO = ["yes", "no"] as const;
+/** Followed by the size id: what comes off at pickup. Optional when reading. */
+const REFUND = "refund:";
 
 /** The API's field names, accepted as column names too. */
 const ALIASES: Record<string, string> = {
@@ -130,8 +132,9 @@ function sectionLines(key: BoxSectionKey, r: BoxRates): string[] {
         writeRow([a.id, a.name, a.category, a.currency ?? "USD", n(a.rate), a.rate_type, n(a.min_charge), a.description]))];
     case "packing": {
       const p = r.packing!;
-      return [writeRow([...PACKING_COLUMNS, ...ids]), writeRow([
+      return [writeRow([...PACKING_COLUMNS, ...ids, ...ids.map((id) => REFUND + id)]), writeRow([
         p.currency, n(p.delivery_fee), p.taken_off_shipping ? "yes" : "no", ...priceCells(p.box_prices, r.box_sizes),
+        ...priceCells(p.refunds ?? {}, r.box_sizes),
       ])];
     }
   }
@@ -311,7 +314,7 @@ export function parseBoxRatesCsv(input: string, saved: BoxRates | null): BoxImpo
   const sizes = table<BoxSize>("box_sizes", SIZE_COLUMNS, (r) => {
     const id = r.text("id");
     // An id is also a price column name and part of a bundle's item list.
-    if (/[;×]/.test(id) || [...SEA_COLUMNS, ...PH_COLUMNS, ...PACKING_COLUMNS].includes(id)) r.fail(`id "${id}" cannot be used.`);
+    if (/[;×]/.test(id) || [...SEA_COLUMNS, ...PH_COLUMNS, ...PACKING_COLUMNS].includes(id) || id.startsWith(REFUND)) r.fail(`id "${id}" cannot be used.`);
     return {
       id, name: r.text("name"), dimensions: r.text("dimensions"),
       max_weight_kg: r.number("max_weight_kg"), sort_order: r.number("sort_order"),
@@ -400,12 +403,34 @@ export function parseBoxRatesCsv(input: string, saved: BoxRates | null): BoxImpo
   }, { column: "id", of: (a) => a.id });
   if (addons) rates.addons = addons;
 
-  const packing = table<PackingSettings>("packing", [...PACKING_COLUMNS, ...sizeIds], (r) => ({
-    currency: r.currency("currency"),
-    delivery_fee: r.number("delivery_fee"),
-    taken_off_shipping: r.oneOf("taken_off_shipping", YES_NO) === "yes",
-    box_prices: r.prices(rates.box_sizes, false),
-  }));
+  // A file from before refunds has no refund columns: the saved refunds stay.
+  const header = sections.get("packing")?.records[0]?.cells.map((x) => x.value.trim()) ?? [];
+  const refundColumns = sizeIds.map((id) => REFUND + id).filter((column) => header.includes(column));
+  const packing = table<PackingSettings>("packing", [...PACKING_COLUMNS, ...sizeIds, ...refundColumns], (r, row) => {
+    const taken = r.oneOf("taken_off_shipping", YES_NO) === "yes";
+    const box_prices = r.prices(rates.box_sizes, false);
+    let refunds: Record<string, number> = {};
+    if (refundColumns.length) {
+      for (const column of refundColumns) {
+        if (!row.get(column).trim()) continue;
+        const value = r.number(column);
+        if (value > 0) refunds[column.slice(REFUND.length)] = value;
+      }
+    } else if (!taken) {
+      refunds = saved?.packing?.refunds ?? {};
+    }
+    for (const [id, value] of Object.entries(refunds)) {
+      if (taken) r.fail(`${REFUND}${id}: no refund when packing is taken off the shipping price.`);
+      else if (!(value <= (box_prices[id] ?? 0))) r.fail(`${REFUND}${id}: cannot be more than the box price.`);
+    }
+    return {
+      currency: r.currency("currency"),
+      delivery_fee: r.number("delivery_fee"),
+      taken_off_shipping: taken,
+      box_prices,
+      ...(Object.keys(refunds).length ? { refunds } : {}),
+    };
+  });
   if (packing) {
     if (packing.length === 1) rates.packing = packing[0];
     else problems.push({ line: sections.get("packing")!.line, message: "This section needs exactly one row." });
@@ -544,11 +569,17 @@ export function tidyForSave(rates: BoxRates): BoxRates {
     bundles:              copy.bundles,
     addons:               copy.addons,
     // Always sent: the server refuses a save that leaves out packing it has.
-    packing: copy.packing
-      ? {
-          ...copy.packing,
-          box_prices: clean(copy.packing.box_prices, (v) => v !== 0),
-        }
-      : null,
+    packing: copy.packing ? tidyPacking(copy.packing) : null,
   };
+}
+
+/** Refunds go only when that choice stands, and only for sizes that are sold. */
+function tidyPacking({ refunds, refund_chosen, ...packing }: PackingSettings): PackingSettings {
+  const box_prices = Object.fromEntries(
+    Object.entries(packing.box_prices).filter(([, v]) => typeof v === "number" && v !== 0),
+  );
+  const kept = packing.taken_off_shipping || refund_chosen === false
+    ? []
+    : Object.entries(refunds ?? {}).filter(([id, v]) => typeof v === "number" && v !== 0 && id in box_prices);
+  return { ...packing, box_prices, ...(kept.length ? { refunds: Object.fromEntries(kept) } : {}) };
 }

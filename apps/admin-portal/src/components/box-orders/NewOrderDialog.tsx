@@ -4,7 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { boxOrdersApi } from "@/lib/api/box-orders";
 import {
   MAX_BOXES, addressProblem, boxTotal, buildCreate, dayProblem, emptyAddress, errorText, keyFor,
-  latestDay, localDay, money, originsIn, packingTotalCents,
+  latestDay, localDay, money, originsIn, packingTotalCents, refundLines, backAtPickup,
   type BoxOrder, type OrderSource, type PackingPartner, type PackingSize, type RateCardLike,
 } from "@/lib/box-orders/view";
 import { AddressFields, Field, Modal, Notice, inputClass, primaryClass, quietClass } from "./parts";
@@ -217,6 +217,7 @@ export function NewOrderDialog({ currency, loadPartners, onClose, onCreated }: {
                   {"box_cents" in s && (
                     <span className="block text-xs text-white/40">
                       Empty box {money(s.box_cents, currency)}, shipping from {money(s.shipping_from_cents, currency)}
+                      {!offer?.taken_off_shipping && !!s.refund_cents && `, ${backAtPickup(s.refund_cents, currency)}`}
                     </span>
                   )}
                 </span>
@@ -251,9 +252,13 @@ export function NewOrderDialog({ currency, loadPartners, onClose, onCreated }: {
                 <span>To pay for packing</span>
                 <span className="font-mono">{money(total ? packingTotalCents(offer, counts, qty) : 0, offer.currency)}</span>
               </div>
-              <p className="text-xs text-white/40">
-                {offer.taken_off_shipping ? "This amount is taken off the shipping price." : "Shipping is paid separately, when the box is collected."}
-              </p>
+              {refundLines(offer, counts).length ? (
+                refundLines(offer, counts).map((line) => <p key={line} className="text-xs text-white/40">{line}</p>)
+              ) : (
+                <p className="text-xs text-white/40">
+                  {offer.taken_off_shipping ? "This amount is taken off the shipping price." : "Shipping is paid separately, when the box is collected."}
+                </p>
+              )}
             </div>
           </>
         )}

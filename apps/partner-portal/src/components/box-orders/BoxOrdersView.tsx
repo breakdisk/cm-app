@@ -6,7 +6,7 @@ import { GlassCard } from "@/components/ui/glass-card";
 import { boxOrdersApi } from "@/lib/api/box-orders";
 import { getAccessToken } from "@/lib/auth/auth-fetch";
 import {
-  ORDER_STATES, addressText, boxesText, companyCurrency, errorText, formatDay, money, stateLabel,
+  ORDER_STATES, addressText, backAtPickup, boxesText, companyCurrency, errorText, formatDay, hasRefund, money, stateLabel,
   type BoxOrder,
 } from "@/lib/box-orders/view";
 import { NewOrderDialog, type PartnerChoice } from "./NewOrderDialog";
@@ -228,7 +228,12 @@ function DetailDialog({ initial, onClose, onReady, onChanged }: {
         <ul className="space-y-1 text-xs text-white/70">
           {order.boxes.map((b) => (
             <li key={b.id} className="flex flex-wrap justify-between gap-x-3">
-              <span>{b.size_name}</span>
+              <span>
+                {b.size_name}
+                {hasRefund(order) && b.credit_cents > 0 && (
+                  <span className="text-white/40"> · {backAtPickup(b.credit_cents, order.currency)}</span>
+                )}
+              </span>
               <span className="break-all font-mono">{b.tracking_number ?? (b.shipment_id ? "Sent" : "Not sent yet")}</span>
             </li>
           ))}
@@ -248,7 +253,9 @@ function DetailDialog({ initial, onClose, onReady, onChanged }: {
             <span>Total</span><span className="font-mono">{money(order.packing.total_cents, order.currency)}</span>
           </div>
           {order.packing.tracking_number && <p className="break-all font-mono text-white/40">Tracking number {order.packing.tracking_number}</p>}
-          <p className="text-white/40">{order.taken_off_shipping ? "Taken off the shipping price." : "Shipping is paid separately."}</p>
+          {!hasRefund(order) && (
+            <p className="text-white/40">{order.taken_off_shipping ? "Taken off the shipping price." : "Shipping is paid separately."}</p>
+          )}
         </section>
       )}
 

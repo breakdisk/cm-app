@@ -2,7 +2,7 @@ import { describe, expect, it } from "@jest/globals";
 import {
   addressProblem, boxLines, boxesText, buildCreate, buildPriceBody, buildReadyBody, companyCurrency,
   dayProblem, declaredCents, emptyAddress, errorCode, extraLines, formatDay, keyFor, kgToGrams, latestDay, localDay,
-  money, originsIn, packingTotalCents, stateLabel, type PackingPartner, type ReadyForm,
+  money, originsIn, packingTotalCents, stateLabel, hasRefund, refundLines, type PackingPartner, type ReadyForm,
 } from "./view";
 
 // 2026-12-25 21:00 UTC is already the 26th in the UAE and the Philippines.
@@ -87,6 +87,22 @@ describe("creating", () => {
       ],
     };
     expect(originsIn(card, "AED")).toEqual([{ origin_name: "Dubai", sizes: [{ id: "jumbo", name: "Jumbo" }] }]);
+  });
+});
+
+describe("refunds", () => {
+  const back = { ...offer, sizes: [{ ...offer.sizes[0], refund_cents: 1000 }] };
+  it("says what each chosen size gives back", () => {
+    expect(refundLines(back, { jumbo: 2 })).toEqual([`Jumbo: ${money(1000, "AED")} back at pickup for each box.`]);
+    expect(refundLines(back, {})).toEqual([]);
+    expect(refundLines({ ...back, taken_off_shipping: true }, { jumbo: 1 })).toEqual([]);
+    expect(refundLines(offer, { jumbo: 1 })).toEqual([]);
+  });
+  it("tells a refund from all of it taken off", () => {
+    const boxes = [{ id: "b", size_id: "jumbo", size_name: "Jumbo", credit_cents: 1000, shipment_id: null, tracking_number: null }];
+    expect(hasRefund({ taken_off_shipping: false, boxes })).toBe(true);
+    expect(hasRefund({ taken_off_shipping: true, boxes })).toBe(false);
+    expect(hasRefund({ taken_off_shipping: false, boxes: [] })).toBe(false);
   });
 });
 

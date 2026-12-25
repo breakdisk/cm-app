@@ -62,6 +62,8 @@ export interface PackingSize {
   max_weight_kg: number;
   box_cents: number;
   shipping_from_cents: number;
+  /** Comes off at pickup. Absent from an older server. */
+  refund_cents?: number;
 }
 
 export interface PackingPartner {
@@ -121,6 +123,20 @@ export function companyCurrency(token: string | null | undefined): string {
     return "PHP";
   }
 }
+
+export const backAtPickup = (cents: number, currency: string) => `${money(cents, currency)} back at pickup`;
+
+/** What the chosen boxes give back at pickup, one line per size. */
+export function refundLines(offer: PackingPartner, counts: Record<string, number>): string[] {
+  if (offer.taken_off_shipping) return [];
+  return offer.sizes
+    .filter((s) => (s.refund_cents ?? 0) > 0 && (counts[s.id] ?? 0) > 0)
+    .map((s) => `${s.name}: ${backAtPickup(s.refund_cents as number, offer.currency)} for each box.`);
+}
+
+/** True when an ordered box gives money back, as opposed to all of it being taken off. */
+export const hasRefund = (order: Pick<BoxOrder, "taken_off_shipping" | "boxes">) =>
+  !order.taken_off_shipping && order.boxes.some((b) => b.credit_cents > 0);
 
 // ── Days ─────────────────────────────────────────────────────────────────────
 // A day is "YYYY-MM-DD" where the parcel starts: UAE is UTC+4, elsewhere UTC+8.

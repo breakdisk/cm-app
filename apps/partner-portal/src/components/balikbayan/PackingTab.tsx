@@ -14,15 +14,28 @@ interface Props {
   onChange: (packing: PackingSettings | null) => void;
 }
 
-const CHOICES = [
-  { takenOff: false, label: "Separate price", help: "The customer pays for packing, and later pays the full shipping price." },
-  { takenOff: true, label: "Taken off the shipping price", help: "What the customer paid for the boxes and extras is subtracted when they ship." },
+type Choice = "separate" | "refund" | "taken";
+
+const CHOICES: { value: Choice; label: string; help: string }[] = [
+  { value: "separate", label: "Separate price", help: "The customer pays for packing, and later pays the full shipping price." },
+  { value: "refund", label: "Part refunded at pickup", help: "An amount per box comes off what the customer pays when the box is collected." },
+  { value: "taken", label: "Taken off the shipping price", help: "What the customer paid for the boxes and extras is subtracted when they ship." },
 ];
+
+/** A saved card says it through its refunds: all zero reads as a separate price. */
+function choiceOf(p: PackingSettings): Choice {
+  if (p.taken_off_shipping) return "taken";
+  const refunding = p.refund_chosen ?? Object.values(p.refunds ?? {}).some((v) => v > 0);
+  return refunding ? "refund" : "separate";
+}
 
 const input = "w-full min-w-0 rounded-md border border-glass-border bg-glass-100 px-2 py-1.5 text-xs text-white outline-none focus:border-green-signal/40";
 
 export function PackingTab({ packing, boxSizes, defaultCurrency, editing, onChange }: Props) {
   const patch = (next: Partial<PackingSettings>) => packing && onChange({ ...packing, ...next });
+
+  const choice = packing ? choiceOf(packing) : "separate";
+  const sold = packing ? boxSizes.filter((s) => seaPrice(packing.box_prices, s.id) !== null) : [];
 
   return (
     <GlassCard>
@@ -111,13 +124,49 @@ export function PackingTab({ packing, boxSizes, defaultCurrency, editing, onChan
                     type="radio"
                     name="packing-pricing"
                     className="mt-0.5 h-4 w-4 shrink-0 !min-h-0"
-                    checked={packing.taken_off_shipping === c.takenOff}
-                    onChange={() => patch({ taken_off_shipping: c.takenOff })}
+                    checked={choice === c.value}
+                    onChange={() => patch({ taken_off_shipping: c.value === "taken", refund_chosen: c.value === "refund" })}
                   />
                   <span>{c.label}<span className="block text-xs text-white/40">{c.help}</span></span>
                 </label>
               ))}
             </fieldset>
+
+            {choice === "refund" && (
+              <fieldset>
+                <legend className="mb-2 text-xs text-white/60">Refund per box at pickup (blank = no refund)</legend>
+                {sold.length === 0 && <p className="text-xs text-white/40">Set a box price first.</p>}
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                  {sold.map((s) => {
+                    const refund = packing.refunds?.[s.id];
+                    const problem = refund === undefined ? null
+                      : refund < 0 ? "Cannot be less than 0."
+                      : refund > packing.box_prices[s.id] ? "More than the box price."
+                      : null;
+                    return (
+                      <label key={s.id} className="block min-w-0 text-xs text-white/60">
+                        {s.name}
+                        {editing ? (
+                          <input
+                            type="number" min={0} step="any"
+                            aria-label={`Refund for ${s.name}`}
+                            aria-invalid={problem !== null}
+                            value={refund ?? ""}
+                            onChange={(e) => patch({ refunds: withPrice(packing.refunds ?? {}, s.id, e.target.value) })}
+                            className={`${input} mt-1 ${problem ? "!border-red-400" : ""}`}
+                          />
+                        ) : (
+                          <span className="mt-1 block font-mono text-white">
+                            {refund ? fmtCurrency(refund, packing.currency) : "No refund"}
+                          </span>
+                        )}
+                        {problem && <span role="alert" className="mt-1 block text-red-300">{problem}</span>}
+                      </label>
+                    );
+                  })}
+                </div>
+              </fieldset>
+            )}
           </>
         )}
       </div>

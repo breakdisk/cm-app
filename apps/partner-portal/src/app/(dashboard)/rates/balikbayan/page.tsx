@@ -176,9 +176,12 @@ function BoxRatesEditor({ carrierId, carrierName }: { carrierId: string; carrier
       return { ...zone, prices };
     });
     const bundles = editing.bundles.map((b) => ({ ...b, items: b.items.filter((i) => !deletedIds.includes(i.size_id)) }));
+    const kept = (amounts: Record<string, number>) =>
+      Object.fromEntries(Object.entries(amounts).filter(([id]) => !deletedIds.includes(id)));
     const packing = editing.packing && {
       ...editing.packing,
-      box_prices: Object.fromEntries(Object.entries(editing.packing.box_prices).filter(([id]) => !deletedIds.includes(id))),
+      box_prices: kept(editing.packing.box_prices),
+      refunds: kept(editing.packing.refunds ?? {}),
     };
     setEditing({ ...editing, box_sizes: newSizes, sea_cargo: seaCargo, ph_delivery_zones: phZones, bundles, packing });
   }

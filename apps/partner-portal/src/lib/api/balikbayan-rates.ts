@@ -110,6 +110,10 @@ export interface PackingSettings {
   box_prices: Record<string, number>;   // by BoxSize.id; absent = not sold
   delivery_fee: number;
   taken_off_shipping: boolean;
+  /** Per box size: comes off what the customer pays at pickup. Absent = none. */
+  refunds?: Record<string, number>;
+  /** Editor only, never sent: false keeps typed refunds without applying them. */
+  refund_chosen?: boolean;
 }
 
 // ── Root document ──────────────────────────────────────────────────────────────

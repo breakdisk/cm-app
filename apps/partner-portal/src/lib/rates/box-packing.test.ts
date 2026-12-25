@@ -48,4 +48,40 @@ describe("packing on the box card", () => {
     };
     expect(boxCurrencyWarning(own, "AED")).toContain("cannot order packing");
   });
+
+  const refunding = { ...packing, taken_off_shipping: false, refunds: { jumbo: 10 } };
+
+  it("sends refunds only while that choice stands, for sold sizes", () => {
+    const sent = (p: BoxRates["packing"]) => tidyForSave({ ...card(), packing: p }).packing;
+    expect(sent(refunding)?.refunds).toEqual({ jumbo: 10 });
+    expect(sent({ ...refunding, refund_chosen: true })).not.toHaveProperty("refund_chosen");
+    expect(sent({ ...refunding, refund_chosen: false })).not.toHaveProperty("refunds");
+    expect(sent({ ...refunding, taken_off_shipping: true })).not.toHaveProperty("refunds");
+    expect(sent({ ...refunding, refunds: { jumbo: 0, xl: 5 } })).not.toHaveProperty("refunds");
+  });
+
+  it("takes refunds to CSV and back", () => {
+    const r = parseBoxRatesCsv(exportBoxRatesCsv({ ...card(), packing: refunding }), null);
+    expect(r.ok && r.rates.packing).toEqual(refunding);
+  });
+
+  it("loads a file without refund columns and keeps the saved refunds", () => {
+    const old = exportBoxRatesCsv(card()) +
+      "\r\n=== PACKING ===\r\ncurrency,delivery_fee,taken_off_shipping," +
+      card().box_sizes.map((x) => x.id).join(",") + "\r\nAED,15,no," +
+      card().box_sizes.map((x) => (x.id === "jumbo" ? "25" : "")).join(",") + "\r\n";
+    const fresh = parseBoxRatesCsv(old, null);
+    expect(fresh.ok && fresh.rates.packing).not.toHaveProperty("refunds");
+    const kept = parseBoxRatesCsv(old, { ...card(), packing: refunding });
+    expect(kept.ok && kept.rates.packing?.refunds).toEqual({ jumbo: 10 });
+  });
+
+  it.each([
+    ["more than the box price", { ...refunding, refunds: { jumbo: 26 } }],
+    ["for a size that is not sold", { ...refunding, refunds: { xl: 1 } }],
+    ["below zero", { ...refunding, refunds: { jumbo: -1 } }],
+    ["with taken off", { ...refunding, taken_off_shipping: true }],
+  ])("refuses a refund %s", (_name, bad) => {
+    expect(parseBoxRatesCsv(exportBoxRatesCsv({ ...card(), packing: bad }), null).ok).toBe(false);
+  });
 });
