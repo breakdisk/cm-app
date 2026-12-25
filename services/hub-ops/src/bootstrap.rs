@@ -272,6 +272,15 @@ struct ContainerRow {
     master_awbs:      Vec<String>,
 }
 
+/// What is being loaded or shipped: AWBs the caller names (master or piece),
+/// what a pallet really carries, or everything in a container.
+#[derive(Default)]
+struct Load<'a> {
+    awbs: &'a [&'a str],
+    pallet: Option<Uuid>,
+    container: Option<Uuid>,
+}
+
 /// What the container HTTP handlers need from storage. Every method takes the
 /// caller's `tenant_id` (from the validated JWT) and scopes its SQL to it, so a
 /// container, pallet or AWB owned by another tenant is simply not found.
@@ -315,6 +324,8 @@ trait ContainerOps: Send + Sync {
         master_awb: &str,
     ) -> anyhow::Result<()>;
     async fn finalise(&self, container_id: Uuid, tenant_id: Uuid) -> anyhow::Result<()>;
+    /// The AWBs among `load` that a store holds.
+    async fn store_held_awbs(&self, tenant_id: Uuid, load: Load<'_>) -> anyhow::Result<Vec<String>>;
     /// Best-effort rollback of a container created by `confirm_plan_handler`.
     async fn delete_planning(&self, container_id: Uuid, tenant_id: Uuid) -> anyhow::Result<()>;
 }
@@ -490,6 +501,48 @@ impl ContainerOps for PgContainerRepository {
         ).bind(master_awb).bind(container_id).bind(tenant_id).execute(&self.pool).await?;
 
         Ok(())
+    }
+
+    async fn store_held_awbs(&self, tenant_id: Uuid, load: Load<'_>) -> anyhow::Result<Vec<String>> {
+        // Compared as letters and digits only: a scanner may send the compact
+        // barcode. A piece AWB is its master's plus three digits.
+        Ok(sqlx::query_scalar(
+            r#"WITH pallets AS (
+                   SELECT $3::uuid AS id
+                   UNION
+                   SELECT pallet_id FROM hub_ops.container_pallets
+                    WHERE container_id = $4 AND tenant_id = $1
+               ), loaded AS (
+                   SELECT unnest($2::text[]) AS awb
+                   UNION
+                   SELECT piece_awb FROM hub_ops.pallet_pieces
+                    WHERE tenant_id = $1 AND pallet_id IN (SELECT id FROM pallets)
+                   UNION
+                   SELECT piece_awb FROM hub_ops.container_loose_pieces
+                    WHERE tenant_id = $1 AND container_id = $4
+                   UNION
+                   SELECT unnest(master_awbs) FROM hub_ops.containers
+                    WHERE id = $4 AND tenant_id = $1
+                   UNION
+                   SELECT s.awb FROM hub_ops.consolidation_plan_loadings s
+                     JOIN hub_ops.consolidation_plans c ON c.id = s.plan_id AND c.tenant_id = $1
+                    WHERE s.tenant_id = $1 AND c.container_id = $4
+               ), plain AS (
+                   SELECT regexp_replace(upper(awb), '[^A-Z0-9]', '', 'g') AS awb FROM loaded
+               )
+               SELECT DISTINCT p.awb
+                 FROM hub_ops.store_parcels p
+                 JOIN plain l ON regexp_replace(upper(p.awb), '[^A-Z0-9]', '', 'g')
+                                 IN (l.awb, regexp_replace(l.awb, '[0-9]{3}$', ''))
+                WHERE p.tenant_id = $1 AND p.status NOT IN ('delivered', 'returned')
+                ORDER BY p.awb"#,
+        )
+        .bind(tenant_id)
+        .bind(load.awbs)
+        .bind(load.pallet)
+        .bind(load.container)
+        .fetch_all(&self.pool)
+        .await?)
     }
 
     async fn finalise(&self, container_id: Uuid, tenant_id: Uuid) -> anyhow::Result<()> {
@@ -1056,6 +1109,28 @@ async fn require_own_container(
         .ok_or_else(|| AppError::NotFound { resource: "container", id: container_id.to_string() })
 }
 
+/// The refusal for a load that includes a parcel a store holds: it leaves on the
+/// store scan, never on a pallet or in a container.
+async fn refuse_store_held(
+    s: &AppState,
+    claims: &AuthClaims,
+    load: Load<'_>,
+) -> Result<Option<(StatusCode, Json<serde_json::Value>)>, AppError> {
+    let held = s.containers.store_held_awbs(claims.tenant_id, load).await.map_err(AppError::internal)?;
+    if held.is_empty() {
+        return Ok(None);
+    }
+    tracing::warn!(?held, "load refused: held by a store");
+    Ok(Some((
+        StatusCode::CONFLICT,
+        Json(serde_json::json!({"error": {
+            "code": "parcel_with_store",
+            "message": format!("Held by a MicroHub: {}", held.join(", ")),
+            "awbs": held,
+        }})),
+    )))
+}
+
 // ---------------------------------------------------------------------------
 // HTTP handlers
 // ---------------------------------------------------------------------------
@@ -1098,6 +1173,11 @@ async fn depart_container(
     logisticos_auth::partner::require_unscoped(&claims, "hub operations")?;
 
     let container = require_own_container(&s, &claims, container_id).await?;
+    if let Some(refused) =
+        refuse_store_held(&s, &claims, Load { container: Some(container_id), ..Load::default() }).await?
+    {
+        return Ok::<_, AppError>(refused);
+    }
 
     // Billing clearance guard — only applies to sea/air containers where Balikbayan
     // boxes are loaded (Track A billing). Road containers for last-mile skip this.
@@ -1258,6 +1338,12 @@ async fn load_pallet_handler(
         .find_pallet(logisticos_types::PalletId::from_uuid(req.pallet_id), &logisticos_types::TenantId::from_uuid(claims.tenant_id))
         .await?
         .ok_or_else(|| AppError::NotFound { resource: "pallet", id: req.pallet_id.to_string() })?;
+    let named: Vec<&str> = req.master_awbs.iter().map(String::as_str).collect();
+    if let Some(refused) =
+        refuse_store_held(&s, &claims, Load { awbs: &named, pallet: Some(req.pallet_id), container: None }).await?
+    {
+        return Ok::<_, AppError>(refused);
+    }
 
     let shipment_ids = s.containers
         .resolve_awbs_to_shipment_ids(claims.tenant_id, &req.master_awbs)
@@ -1352,6 +1438,11 @@ async fn load_loose_piece_handler(
     logisticos_auth::partner::require_unscoped(&claims, "hub operations")?;
 
     require_own_container(&s, &claims, container_id).await?;
+    if let Some(refused) =
+        refuse_store_held(&s, &claims, Load { awbs: &[&req.piece_awb, &req.master_awb], ..Load::default() }).await?
+    {
+        return Ok::<_, AppError>(refused);
+    }
 
     let shipment_ids = s.containers
         .resolve_awbs_to_shipment_ids(claims.tenant_id, std::slice::from_ref(&req.master_awb))
@@ -1626,6 +1717,12 @@ async fn scan_piece_handler(
     let master_awb = logisticos_types::awb::Awb::parse(&body.master_awb)
         .map_err(|e| AppError::Validation(e.to_string()))?;
 
+    if let Some(refused) =
+        refuse_store_held(&s, &claims, Load { awbs: &[piece_awb.as_str(), master_awb.as_str()], ..Load::default() }).await?
+    {
+        return Ok::<_, AppError>(refused);
+    }
+
     let pallet = s.pallet_svc.load_piece_onto_pallet(LoadPieceCommand {
         tenant_id:           logisticos_types::TenantId::from_uuid(claims.tenant_id),
         hub_id:              logisticos_types::HubId::from_uuid(hub_id),
@@ -1704,6 +1801,13 @@ async fn load_pallet_into_container_handler(
 ) -> impl IntoResponse {
     claims.require_permission(permissions::SHIPMENT_UPDATE)?;
     logisticos_auth::partner::require_unscoped(&claims, "hub operations")?;
+
+    let named: Vec<&str> = body.pallet_awbs.iter().map(String::as_str).collect();
+    if let Some(refused) =
+        refuse_store_held(&s, &claims, Load { awbs: &named, pallet: Some(pallet_id), container: None }).await?
+    {
+        return Ok::<_, AppError>(refused);
+    }
 
     let pallet_awbs: Vec<logisticos_types::awb::Awb> = body.pallet_awbs
         .iter()
@@ -1983,6 +2087,10 @@ async fn scan_consolidation_piece_handler(
                 "awb":     body.awb,
             })),
         ));
+    }
+
+    if let Some(refused) = refuse_store_held(&s, &claims, Load { awbs: &[&body.awb], ..Load::default() }).await? {
+        return Ok(refused);
     }
 
     // Insert the loading record. `false` means UNIQUE conflict → already scanned.

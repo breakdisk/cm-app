@@ -207,6 +207,7 @@ impl ContainerOps for FakeOps {
         if self.rows.iter().any(|r| r.id == id && r.tenant_id == t) { self.w.note("ops.finalise"); Ok(()) }
         else { anyhow::bail!("not found") }
     }
+    async fn store_held_awbs(&self, _: Uuid, _: Load<'_>) -> anyhow::Result<Vec<String>> { Ok(vec![]) }
     async fn delete_planning(&self, _: Uuid, _: Uuid) -> anyhow::Result<()> { self.w.note("ops.delete"); Ok(()) }
 }
 
