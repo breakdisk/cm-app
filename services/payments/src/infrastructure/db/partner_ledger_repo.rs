@@ -336,7 +336,7 @@ impl PartnerLedgerRepo {
 
         if draft.entry_count == 0 {
             // Dropping the transaction removes the empty draft.
-            return Err(AppError::BusinessRule("there is nothing to settle for this store".into()));
+            return Err(AppError::BusinessRule("there is nothing to settle for this MicroHub".into()));
         }
         tx.commit().await?;
         Ok((draft, true))

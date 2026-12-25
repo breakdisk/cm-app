@@ -1574,7 +1574,7 @@ async fn dispatch(State(s): State<AppState>, claims: AuthClaims, Path(id): Path<
             StatusCode::CONFLICT,
             Json(serde_json::json!({"error": {
                 "code": "parcel_with_store",
-                "message": "This parcel belongs to a store",
+                "message": "This parcel belongs to a MicroHub",
             }})),
         )
             .into_response());

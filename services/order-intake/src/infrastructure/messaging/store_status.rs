@@ -149,7 +149,8 @@ pub(super) async fn apply_parcel(
 }
 
 /// Moves the shipment to what the job's row now says and records the step.
-/// Delivered and cancelled are final, and so is returned.
+/// Delivered and cancelled are final. So is returned, unless an earlier job
+/// returned it and this one takes it out again.
 async fn advance(
     conn: &mut PgConnection,
     tenant_id: Uuid,
@@ -181,7 +182,11 @@ async fn advance(
                UPDATE order_intake.shipments s SET status = $3, updated_at = NOW()
                  FROM cur
                 WHERE s.id = cur.id AND cur.from_status <> $3
-                  AND cur.from_status NOT IN ('delivered', 'cancelled', 'returned')
+                  AND cur.from_status NOT IN ('delivered', 'cancelled')
+                  AND (cur.from_status <> 'returned' OR EXISTS (
+                        SELECT 1 FROM order_intake.store_jobs r
+                         WHERE r.tenant_id = $2 AND r.shipment_id = $1 AND r.job_id <> $4
+                           AND (r.job_status = 'returned' OR r.parcel_status = 'returned')))
                   AND NOT EXISTS (
                         SELECT 1 FROM order_intake.store_jobs o, order_intake.store_jobs j
                          WHERE o.tenant_id = $2 AND o.shipment_id = $1 AND o.job_id <> $4

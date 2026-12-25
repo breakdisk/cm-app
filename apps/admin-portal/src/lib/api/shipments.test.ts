@@ -29,8 +29,8 @@ describe("stopAndReturnShipment", () => {
 
 describe("failureMessage", () => {
   it("shows the server's own words: the client rejects with a plain object, not an Error", () => {
-    const refusal = { code: "BUSINESS_RULE_VIOLATION", status: 422, message: "A neighborhood store has the parcel." };
-    expect(failureMessage(refusal, "Reschedule failed")).toBe("A neighborhood store has the parcel.");
+    const refusal = { code: "BUSINESS_RULE_VIOLATION", status: 422, message: "A MicroHub has the parcel." };
+    expect(failureMessage(refusal, "Reschedule failed")).toBe("A MicroHub has the parcel.");
     expect(failureMessage(new Error("boom"), "Reschedule failed")).toBe("boom");
     expect(failureMessage(undefined, "Reschedule failed")).toBe("Reschedule failed");
   });

@@ -268,6 +268,36 @@ async fn the_hub_scan_back_is_returned_in_every_order() {
 }
 
 #[tokio::test]
+async fn a_returned_shipment_given_to_another_store_goes_out_again() {
+    let Some(pool) = pool().await else { return };
+    let mut run = Run::new(&pool).await;
+    let first = run.job;
+    run.send(&pool, parcel(70, 7, "returned")).await;
+    run.send(&pool, job(71, 6, "returned", 3)).await;
+    assert_eq!(status_of(&pool, run.shipment).await, "returned");
+
+    run.job = Uuid::new_v4();
+    run.send(&pool, job(80, 1, "assigned", 0)).await;
+    run.send(&pool, parcel(85, 1, "received")).await;
+    assert_eq!(status_of(&pool, run.shipment).await, "returned", "still on a shelf");
+    run.send(&pool, parcel(90, 2, "with_rider")).await;
+    assert_eq!(status_of(&pool, run.shipment).await, "out_for_delivery");
+
+    // The first job has no more say.
+    let second = std::mem::replace(&mut run.job, first);
+    run.send(&pool, job(72, 7, "returned", 3)).await;
+    assert_eq!(status_of(&pool, run.shipment).await, "out_for_delivery");
+
+    run.job = second;
+    run.send(&pool, job(100, 2, "failed", 1)).await;
+    assert_eq!(status_of(&pool, run.shipment).await, "delivery_attempted");
+    run.send(&pool, parcel(110, 3, "returned")).await;
+    assert_eq!(status_of(&pool, run.shipment).await, "returned");
+    run.send(&pool, job(120, 3, "at_store", 1)).await;
+    assert_eq!(status_of(&pool, run.shipment).await, "returned", "its own return is final");
+}
+
+#[tokio::test]
 async fn the_delivery_event_still_delivers() {
     let Some(pool) = pool().await else { return };
     every_order_ends_in(&pool, "delivered", &[

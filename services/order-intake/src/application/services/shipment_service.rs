@@ -1491,7 +1491,7 @@ impl ShipmentService {
         // send a driver for a parcel the hub does not have.
         if self.repo.store_holds(shipment.tenant_id.inner(), shipment.id.inner()).await.map_err(AppError::Internal)? {
             return Err(AppError::BusinessRule(
-                "A neighborhood store has the parcel. It will try the delivery again or return it.".into(),
+                "A MicroHub has the parcel. It will try the delivery again or return it.".into(),
             ));
         }
 

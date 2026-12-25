@@ -124,7 +124,7 @@ fn invalid(msg: impl Into<String>) -> AppError {
 }
 
 fn not_found(id: Uuid) -> AppError {
-    AppError::NotFound { resource: "Store", id: id.to_string() }
+    AppError::NotFound { resource: "MicroHub", id: id.to_string() }
 }
 
 fn text(field: &str, value: &str, max: usize) -> AppResult<String> {
@@ -146,7 +146,7 @@ fn email(value: &str) -> AppResult<String> {
 fn check_place(lat: f64, lng: f64, capacity: i32, weight: i64) -> AppResult<()> {
     // 0,0 is what an unset location looks like.
     if !(-90.0..=90.0).contains(&lat) || !(-180.0..=180.0).contains(&lng) || (lat == 0.0 && lng == 0.0) {
-        return Err(invalid("lat and lng must be the store's location"));
+        return Err(invalid("lat and lng must be the MicroHub's location"));
     }
     if !(1..=MAX_DAILY_CAPACITY).contains(&capacity) {
         return Err(invalid(format!("daily_capacity must be 1 to {MAX_DAILY_CAPACITY}")));
@@ -353,7 +353,7 @@ impl StoreService {
         .await?;
         if let Some((id, stored)) = existing {
             if stored != hash {
-                return Err(AppError::Conflict("idempotency_key was already used for a different store".into()));
+                return Err(AppError::Conflict("idempotency_key was already used for a different MicroHub".into()));
             }
             return Ok((read(&mut tx, tenant, id).await?, false));
         }
@@ -441,7 +441,7 @@ impl StoreService {
         let mut tx = self.pool.begin().await?;
         let status = lock(&mut tx, tenant, id).await?;
         if status == "offboarded" {
-            return Err(AppError::BusinessRule("an offboarded store cannot be changed".into()));
+            return Err(AppError::BusinessRule("an offboarded MicroHub cannot be changed".into()));
         }
         let old = read(&mut tx, tenant, id).await?;
         let name = patch.name.as_deref().map(|v| text("name", v, 200)).transpose()?.unwrap_or_else(|| old.name.clone());
@@ -539,7 +539,7 @@ impl StoreService {
                 return Ok(user);
             }
         }
-        Err(AppError::BusinessRule("an active store needs an active store_manager".into()))
+        Err(AppError::BusinessRule("an active MicroHub needs an active manager".into()))
     }
 
     /// Asking for the current status changes nothing.
@@ -548,7 +548,7 @@ impl StoreService {
             return Err(invalid("status must be active, paused, suspended or offboarded"));
         };
         let reason = text("reason", reason, 500)?;
-        let refused = |current: &str| AppError::BusinessRule(format!("a {current} store cannot become {to}"));
+        let refused = |current: &str| AppError::BusinessRule(format!("a {current} MicroHub cannot become {to}"));
 
         // Checked before identity is asked, which must not happen under a row lock.
         let current = self.get(tenant, id).await?;
@@ -560,7 +560,7 @@ impl StoreService {
         }
         let manager = if to == "active" {
             if current.rate.is_none() {
-                return Err(AppError::BusinessRule("an active store needs a rate in force".into()));
+                return Err(AppError::BusinessRule("an active MicroHub needs a rate in force".into()));
             }
             Some(self.confirmed_manager(tenant, id).await?)
         } else {
@@ -640,7 +640,7 @@ impl StoreService {
         }
         let mut tx = self.pool.begin().await?;
         if lock(&mut tx, tenant, id).await? == "offboarded" {
-            return Err(AppError::BusinessRule("an offboarded store takes no new rate".into()));
+            return Err(AppError::BusinessRule("an offboarded MicroHub takes no new rate".into()));
         }
         let now = clock(&mut tx).await?;
         let from = new.effective_from.unwrap_or(now);
@@ -704,7 +704,7 @@ impl StoreService {
             return Err(invalid(format!("role must be one of {}", MEMBER_ROLES.join(", "))));
         }
         if self.get(tenant, id).await?.status == "offboarded" {
-            return Err(AppError::BusinessRule("an offboarded store takes no new members".into()));
+            return Err(AppError::BusinessRule("an offboarded MicroHub takes no new members".into()));
         }
         if role == "store_rider" {
             self.driver_ops.set_partner(tenant, user, id).await?;

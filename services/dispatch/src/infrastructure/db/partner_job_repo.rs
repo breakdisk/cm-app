@@ -56,11 +56,11 @@ impl StoreReserveRefusal {
 
     pub const fn message(self) -> &'static str {
         match self {
-            Self::StoreNotActive => "This store is not taking parcels",
-            Self::StoreAtCapacity => "This store is full for today",
-            Self::NoRate => "This store has no agreed rate",
-            Self::CodNotSupported => "Cash on delivery parcels cannot go to a store",
-            Self::ShipmentBusy => "A driver or another store has this shipment",
+            Self::StoreNotActive => "This MicroHub is not taking parcels",
+            Self::StoreAtCapacity => "This MicroHub is full for today",
+            Self::NoRate => "This MicroHub has no agreed rate",
+            Self::CodNotSupported => "Cash on delivery parcels cannot go to a MicroHub",
+            Self::ShipmentBusy => "A driver or another MicroHub has this shipment",
             Self::ShipmentNotEligible(why) => why,
         }
     }
@@ -615,7 +615,7 @@ impl PgPartnerJobRepository {
             || q.try_get::<Option<Uuid>, _>("marketplace_booking_id")?.is_some()
             || q.try_get::<String, _>("service_type")? == "home_move"
         {
-            return Ok(Refused(R::ShipmentNotEligible("The shipment is not one a store can deliver")));
+            return Ok(Refused(R::ShipmentNotEligible("The shipment is not one a MicroHub can deliver")));
         }
         if q.try_get::<Option<i64>, _>("cod_amount_cents")?.is_some_and(|c| c != 0) {
             return Ok(Refused(R::CodNotSupported));
@@ -631,7 +631,7 @@ impl PgPartnerJobRepository {
         };
         let max_weight: i64 = store.try_get("max_weight_g")?;
         if max_weight > 0 && q.try_get::<i64, _>("weight_grams")? > max_weight {
-            return Ok(Refused(R::ShipmentNotEligible("The parcel is too heavy for this store")));
+            return Ok(Refused(R::ShipmentNotEligible("The parcel is too heavy for this MicroHub")));
         }
 
         // Under the queue row's lock, which the carrier fallback also takes.
@@ -1101,7 +1101,7 @@ impl PgPartnerJobRepository {
                 sqlx::query(
                     "UPDATE dispatch.dispatch_queue
                         SET status = 'dispatched', dispatched_at = NOW(),
-                            last_dispatch_error = 'returned by a store — needs ops', last_attempt_at = NOW()
+                            last_dispatch_error = 'returned by a MicroHub — needs ops', last_attempt_at = NOW()
                       WHERE shipment_id = $1 AND tenant_id = $2 AND status = 'partner_fulfilment'",
                 )
                 .bind(job.shipment_id)

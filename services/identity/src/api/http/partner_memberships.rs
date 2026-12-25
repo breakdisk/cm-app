@@ -76,10 +76,10 @@ fn reactivated(result: Reactivation, role: &str) -> Result<Option<PartnerMembers
         Reactivation::ConflictsWith(c) => outcome_to_result(UpsertOutcome::ConflictsWith(c)).map(Some),
         Reactivation::LacksRole => Err(lacks_role(role)),
         Reactivation::MixedRoles => Err(AppError::Conflict(
-            "a store role cannot be combined with this user's other roles".into(),
+            "a MicroHub role cannot be combined with this user's other roles".into(),
         )),
         Reactivation::EmailTaken => Err(AppError::Conflict(
-            "another account uses this user's email address, so a store role cannot be given back".into(),
+            "another account uses this user's email address, so a MicroHub role cannot be given back".into(),
         )),
     }
 }

@@ -491,7 +491,7 @@ async fn a_shipment_a_store_holds_cannot_be_rescheduled() {
     let (status, answer) = send(&e.app, "POST", &uri, &admin, body.clone()).await;
     assert_eq!(status, 422, "{answer}");
     let message = answer["error"]["message"].as_str().unwrap_or("");
-    assert!(message.contains("store has the parcel"), "{answer}");
+    assert!(message.contains("MicroHub has the parcel"), "{answer}");
     assert_eq!(e.status(id).await, "delivery_attempted");
     assert!(e.topics.0.lock().expect("topics").is_empty(), "nothing is published");
 

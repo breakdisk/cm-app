@@ -37,7 +37,7 @@ pub(super) fn delivery(state: &AppState) -> Result<&PartnerDelivery, AppError> {
     state
         .partner
         .as_deref()
-        .ok_or_else(|| AppError::ServiceUnavailable("Store delivery is not wired here".into()))
+        .ok_or_else(|| AppError::ServiceUnavailable("MicroHub delivery is not wired here".into()))
 }
 
 /// The store the token acts for. Refused without one, whatever the rollout switch says.
@@ -212,13 +212,13 @@ pub async fn create_batch(
             BatchRefusal::RiderNotInStore => coded(
                 StatusCode::CONFLICT,
                 "rider_not_in_store",
-                "The rider is not an active rider of this store",
+                "The rider is not an active rider of this MicroHub",
             ),
             BatchRefusal::RiderBusy => {
                 coded(StatusCode::CONFLICT, "rider_busy", "The rider already has a batch")
             }
             BatchRefusal::StoreNotActive => {
-                coded(StatusCode::CONFLICT, "store_not_active", "This store is not set up yet")
+                coded(StatusCode::CONFLICT, "store_not_active", "This MicroHub is not set up yet")
             }
         },
     })
