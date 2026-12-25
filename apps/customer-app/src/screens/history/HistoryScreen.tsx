@@ -20,6 +20,7 @@ import { cancelShipment, getCancellationPreview, type CancellationPreview } from
 import { describeCancellation } from "../../utils/cancellation";
 import { DeliveryPinCard } from "../../components/DeliveryPinCard";
 import { RebookNotice } from "../../components/RebookNotice";
+import { useBoxOrdersSupported } from "../boxes/useBoxOrdersSupported";
 
 const CANVAS = "#050810";
 const CYAN   = "#00E5FF";
@@ -197,6 +198,7 @@ function ShipmentCard({ item, onShowQR, onViewReceipt, onTrackPickup, onCancel }
 export function HistoryScreen({ navigation }: { navigation: any }) {
   const { list: hookShipments, loading, refetch } = useShipments();
   const reduxShipments = useSelector((s: RootState) => s.shipments.list);
+  const boxOrders = useBoxOrdersSupported();
 
   // Prefer the hook's live list, fall back to Redux cache, else empty.
   // DEMO_SHIPMENTS retained above for Storybook/local dev but never shown to
@@ -336,6 +338,17 @@ export function HistoryScreen({ navigation }: { navigation: any }) {
 
       <RebookNotice />
 
+      {boxOrders && (
+        <Pressable
+          onPress={() => navigation.navigate("BoxOrders")}
+          accessibilityRole="button"
+          style={s.boxOrders}
+        >
+          <Text style={s.boxOrdersText}>My box orders</Text>
+          <Ionicons name="chevron-forward" size={16} color={CYAN} />
+        </Pressable>
+      )}
+
       {/* List */}
       {filtered.length === 0 ? (
         <FadeInView fromY={16} style={s.emptyCard}>
@@ -418,6 +431,8 @@ const s = StyleSheet.create({
   filterTabText:  { fontSize: 12, fontFamily: "JetBrainsMono-Regular", color: "rgba(255,255,255,0.4)" },
 
   list:           { paddingHorizontal: 16, gap: 10 },
+  boxOrders:      { flexDirection: "row", alignItems: "center", justifyContent: "space-between", minHeight: 44, marginHorizontal: 16, marginBottom: 12, paddingHorizontal: 14, borderRadius: 12, borderWidth: 1, borderColor: BORDER, backgroundColor: GLASS },
+  boxOrdersText:  { fontSize: 14, color: "#FFF" },
 
   card:           { backgroundColor: GLASS, borderWidth: 1, borderColor: BORDER, borderRadius: 16, padding: 16, gap: 10 },
   cardHeader:     { flexDirection: "row", alignItems: "flex-start", gap: 10 },

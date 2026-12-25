@@ -26,13 +26,15 @@ import {
 } from "react-native";
 import { LinearGradient } from "expo-linear-gradient";
 import { Ionicons } from "@expo/vector-icons";
-import * as ImagePicker from "expo-image-picker";
 import * as Location from "expo-location";
 import * as priceService from "../../services/api/price";
 import { usePrice } from "./usePrice";
 import { PriceSummary } from "./PriceSummary";
 import { useBoxOffers } from "./useBoxOffers";
 import { PartnerOffers, SizeChips, transitText } from "./PartnerOffers";
+import { DayPicker } from "./DayPicker";
+import { useBoxOrdersSupported } from "../boxes/useBoxOrdersSupported";
+import { dayLabel } from "../../utils/localDate";
 import { usePoints } from "../../hooks/usePoints";
 import { makeIdempotencyKey } from "../../utils/idempotency";
 import { declaredValueCents } from "../../utils/validation";
@@ -51,6 +53,8 @@ import { signOut } from "../../services/signOut";
 import { getMyTenant } from "../../services/api/tenant";
 import { savePendingShipment } from "../../db/sync";
 import { usePassport } from "./usePassport";
+import { PassportCard } from "./PassportCard";
+import { PointsToggle } from "./PointsToggle";
 import { COUNTRY_FOR_CURRENCY } from "../../services/api/move";
 import { describeParcel, stillNeededLine, type ParcelPrefill } from "../move/parcelIntent";
 import { hasPostalCodes } from "../move/intakeDetails";
@@ -132,11 +136,11 @@ const ALL_COUNTRIES: Country[] = [
   { code: "VN", label: "Vietnam",      flag: "🇻🇳" },
 ].sort((a, b) => a.label.localeCompare(b.label));
 
-const ALL_COUNTRY_LIST: Country[] = [...POPULAR_COUNTRIES, ...ALL_COUNTRIES];
+export const ALL_COUNTRY_LIST: Country[] = [...POPULAR_COUNTRIES, ...ALL_COUNTRIES];
 
 // ── Country picker ──────────────────────────────────────────────────────────
 
-function CountryPickerRN({ value, onChange, accent = CYAN }: {
+export function CountryPickerRN({ value, onChange, accent = CYAN }: {
   value: string;
   onChange: (code: string) => void;
   accent?: string;
@@ -406,6 +410,7 @@ export function BookingScreen({ route }: { route?: any }) {
   const [pieces,        setPieces]        = useState<PieceEntry[]>([{ ...EMPTY_PIECE }]);
   const [declaredValue, setDeclaredValue] = useState("");
   const [freightMode,   setFreightMode]   = useState<FreightMode>("sea");
+  const [visitOn,       setVisitOn]       = useState<string | null>(null);
 
   // ── Pay Online (AE-region tenants only) ───────────────────────────────────
   // Eligibility is read from the tenant's actual billing currency
@@ -437,6 +442,10 @@ export function BookingScreen({ route }: { route?: any }) {
   const totalSteps = isIntl ? 5 : 4; // passport step only for international
   const accent   = isIntl ? PURPLE : CYAN;
   const accentAlt = isIntl ? PURPLE : GREEN;
+
+  // A pickup day for a balikbayan box, where the server keeps one.
+  const isBalikbayan = isIntl && freightMode === "sea";
+  const canPickDay = useBoxOrdersSupported(isBalikbayan && step >= 3);
 
   // ── Step 4 — the sender's passport (international only)
   const passport = usePassport(isIntl && step === 4, !!isConnected);
@@ -471,23 +480,6 @@ export function BookingScreen({ route }: { route?: any }) {
     } finally {
       setLocLoading(false);
     }
-  }
-
-  // ── Passport ─────────────────────────────────────────────────────────────
-
-  async function pickPassport() {
-    const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
-    if (!perm.granted) { Alert.alert("Permission needed", "Allow photo access to upload the passport."); return; }
-    const result = await ImagePicker.launchImageLibraryAsync({ mediaTypes: ['images'] as any, quality: 0.85, allowsEditing: true, aspect: [4, 3] });
-    if (!result.canceled && result.assets.length > 0) passport.pick(result.assets[0].uri);
-  }
-
-  async function takePassportPhoto() {
-    if (Platform.OS === "web") { pickPassport(); return; }
-    const perm = await ImagePicker.requestCameraPermissionsAsync();
-    if (!perm.granted) { Alert.alert("Permission needed", "Allow camera access to photograph the passport."); return; }
-    const result = await ImagePicker.launchCameraAsync({ quality: 0.85, allowsEditing: true, aspect: [4, 3] });
-    if (!result.canceled) passport.pick(result.assets[0].uri);
   }
 
   // ── The price ─────────────────────────────────────────────────────────────
@@ -711,6 +703,7 @@ export function BookingScreen({ route }: { route?: any }) {
         // the server insures it and caps cash on delivery with it.
         declared_value_cents: isIntl ? declaredValueCents(declaredValue) ?? undefined : undefined,
         quote_token: card?.token,
+        ...(isBalikbayan && visitOn ? { visit_on: visitOn } : {}),
       };
 
       // The same booking again (answer lost) keeps its key, so the server
@@ -840,6 +833,7 @@ export function BookingScreen({ route }: { route?: any }) {
     setReceiverName(""); setReceiverPhone(""); setReceiverAddress(""); setReceiverCity(""); setReceiverZip(""); setReceiverCountry("PH");
     setWeight(""); setDescription(""); setIsCOD(false); setCodAmount(""); setIsFragile(false);
     setPieces([{ weight: "", l: "", w: "", h: "", description: "" }]); setDeclaredValue(""); setFreightMode("sea");
+    setVisitOn(null);
     passport.reset(); offers.reset(); setReceiverProvince(""); setRedeemPoints(false); setPriceChange(null); setBookedFee(null);
     sentBody.current = null;
     // payOnlineAvailable is session/tenant-scoped (from GET /v1/tenants/me),
@@ -1322,6 +1316,10 @@ export function BookingScreen({ route }: { route?: any }) {
 
             <PartnerOffers offers={offers} province={receiverProvince} onProvince={setReceiverProvince} />
 
+            {isBalikbayan && canPickDay && (
+              <DayPicker label="Pickup day" value={visitOn} onChange={setVisitOn} asap />
+            )}
+
             {/* AE-region tenants only — see the tenant-currency effect above. */}
             {payOnlineAvailable && !partner && (
               <View style={[s.toggleRow, { backgroundColor: B.intlA(0.04), borderColor: B.intlA(0.2) }]}>
@@ -1357,112 +1355,7 @@ export function BookingScreen({ route }: { route?: any }) {
           <FadeInView fromY={16} style={s.card}>
             <Text style={s.cardTitle}>Your Passport</Text>
 
-            <View style={s.passportInfoBox}>
-              <Ionicons name="information-circle-outline" size={15} color={PURPLE} />
-              <Text style={s.passportInfoText}>
-                We need your passport, as the sender, for the customs papers of this shipment, and we keep it with your documents as the sender.
-              </Text>
-            </View>
-
-            {passport.held || passport.accepted ? (
-              <View style={s.passportPreviewRow}>
-                <Ionicons name="checkmark-circle" size={16} color={GREEN} />
-                <Text style={s.passportPreviewText}>
-                  {passport.accepted
-                    ? "Passport uploaded"
-                    : `Passport on file · ${passport.onFile?.status === "approved" ? "approved" : "waiting for review"}`}
-                </Text>
-                <Pressable onPress={passport.replace} hitSlop={8}>
-                  <Text style={s.retakeText}>Use a different passport</Text>
-                </Pressable>
-              </View>
-            ) : (
-              <>
-                {(passport.onFile?.status === "rejected" || passport.onFile?.status === "expired") && (
-                  <Text style={s.passportError}>
-                    {`Your last passport photo was not accepted${passport.onFile.reason ? `: ${passport.onFile.reason}` : ""}. Please photograph it again.`}
-                  </Text>
-                )}
-
-                <View style={s.reqBox}>
-                  {[
-                    "Your own passport, as the sender",
-                    "Bio-data page (photo + personal details)",
-                    "Must be valid (not expired)",
-                    "All text clearly readable, no glare",
-                  ].map((r, i) => (
-                    <View key={i} style={s.reqRow}>
-                      <Ionicons name="checkmark-circle-outline" size={13} color={B.intlA(0.6)} />
-                      <Text style={s.reqText}>{r}</Text>
-                    </View>
-                  ))}
-                </View>
-
-                <Text style={s.label}>Passport Number</Text>
-                <View style={s.inputWrap}>
-                  <Ionicons name="card-outline" size={16} color="rgba(255,255,255,0.3)" />
-                  <TextInput
-                    value={passport.number}
-                    onChangeText={passport.setNumber}
-                    editable={passport.upload !== "sending"}
-                    placeholder="e.g. P1234567A"
-                    placeholderTextColor="rgba(255,255,255,0.2)"
-                    autoCapitalize="characters"
-                    autoCorrect={false}
-                    style={s.input}
-                  />
-                </View>
-                {passport.numberInvalid && (
-                  <Text style={s.passportError}>Enter the number as printed: 6 to 12 letters and digits.</Text>
-                )}
-
-                {passport.uri ? (
-                  <FadeInView duration={200}>
-                    <Image source={{ uri: passport.uri }} style={s.passportPreview} resizeMode="cover" />
-                    {passport.upload === "sending" ? (
-                      <View style={s.passportPreviewRow}>
-                        <ActivityIndicator size="small" color={PURPLE} />
-                        <Text style={s.passportPreviewText}>Sending your passport…</Text>
-                      </View>
-                    ) : (
-                      <View style={s.passportPreviewRow}>
-                        {isConnected ? (
-                          <Pressable onPress={passport.send} style={[s.uploadBtn, { borderColor: B.intlA(0.3) }]}>
-                            <Text style={[s.uploadBtnText, { color: PURPLE }]}>
-                              {passport.upload === "failed" ? "Try again" : "Send passport"}
-                            </Text>
-                          </Pressable>
-                        ) : (
-                          <Text style={[s.passportPreviewText, { color: AMBER }]}>
-                            You're offline. It is sent with this booking when you reconnect.
-                          </Text>
-                        )}
-                        <Pressable onPress={() => passport.pick(null)} hitSlop={8}>
-                          <Text style={s.retakeText}>Retake</Text>
-                        </Pressable>
-                      </View>
-                    )}
-                    {!!passport.error && <Text style={s.passportError}>{passport.error}</Text>}
-                  </FadeInView>
-                ) : (
-              <View style={s.uploadZone}>
-                <Ionicons name="document-outline" size={30} color={B.intlA(0.3)} />
-                <Text style={s.uploadTitle}>Passport photo</Text>
-                <Text style={s.uploadSub}>One clear photo of the bio-data page</Text>
-                <View style={s.uploadBtns}>
-                  <Pressable onPress={takePassportPhoto} style={[s.uploadBtn, { borderColor: B.intlA(0.3) }]}>
-                    <Ionicons name="camera-outline" size={15} color={PURPLE} />
-                    <Text style={[s.uploadBtnText, { color: PURPLE }]}>Camera</Text>
-                  </Pressable>
-                  <Pressable onPress={pickPassport} style={[s.uploadBtn, { borderColor: B.intlA(0.3) }]}>
-                    <Ionicons name="images-outline" size={15} color={PURPLE} />
-                    <Text style={[s.uploadBtnText, { color: PURPLE }]}>Gallery</Text>
-                  </Pressable>
-                </View>
-              </View>
-                )}
-              </>
-            )}
+            <PassportCard passport={passport} isConnected={!!isConnected} />
 
             <View style={{ flexDirection: "row", gap: 10 }}>
               <BackBtn to={3} />
@@ -1528,6 +1421,8 @@ export function BookingScreen({ route }: { route?: any }) {
               { label: "Declared Value", value: `₱${declaredValue}` },
               { label: "Freight Mode",   value: (freightMode === "sea" ? "Sea Freight" : "Air Freight")
                 + (partner ? "" : ` (${freightMode === "sea" ? SEA_DAYS : AIR_DAYS})`) },
+              ...(isBalikbayan && canPickDay
+                ? [{ label: "Pickup day", value: visitOn ? dayLabel(visitOn) : "As soon as possible" }] : []),
               ...(partner ? [{ label: "Partner", value: `${partner.carrier_name} · ${partner.origin_name}` }] : []),
               { label: "Sender ID",      value: passport.accepted ? "✓ Passport uploaded"
                 : passport.held ? "✓ Passport on file" : passport.queued ? "Sent when online" : "—" },
@@ -1539,16 +1434,7 @@ export function BookingScreen({ route }: { route?: any }) {
             ))}
 
             {canRedeem && (
-              <View style={s.loyaltyRedeemRow}>
-                <View style={{ flex: 1 }}>
-                  <Text style={s.loyaltyRedeemTitle}>Use Loyalty Points</Text>
-                  <Text style={s.loyaltyRedeemSub}>{points!.balance} pts available</Text>
-                </View>
-                <Switch value={redeemPoints} onValueChange={setRedeemPoints}
-                  accessibilityLabel="Use loyalty points"
-                  thumbColor={redeemPoints ? GREEN : "rgba(255,255,255,0.3)"}
-                  trackColor={{ false: BORDER, true: B.localA(0.3) }} />
-              </View>
+              <PointsToggle balance={points!.balance} value={redeemPoints} onChange={setRedeemPoints} />
             )}
 
             {/* Reached with no partner, e.g. after reconnecting: choose it here. */}
@@ -1752,22 +1638,6 @@ const s = StyleSheet.create({
   freightSub:        { fontSize: 11, color: "rgba(255,255,255,0.35)" },
   freightNote:       { fontSize: 10, marginTop: 2 },
 
-  passportInfoBox:   { flexDirection: "row", alignItems: "flex-start", gap: 10, backgroundColor: B.intlA(0.06), borderWidth: 1, borderColor: B.intlA(0.2), borderRadius: 10, padding: 12 },
-  passportInfoText:  { flex: 1, fontSize: 12, color: "rgba(255,255,255,0.55)", lineHeight: 18 },
-  reqBox:            { backgroundColor: "rgba(255,255,255,0.02)", borderWidth: 1, borderColor: BORDER, borderRadius: 10, padding: 12, gap: 8 },
-  reqRow:            { flexDirection: "row", alignItems: "flex-start", gap: 8 },
-  reqText:           { flex: 1, fontSize: 12, color: "rgba(255,255,255,0.5)", lineHeight: 18 },
-  passportPreview:   { width: "100%", height: 180, borderRadius: 12, backgroundColor: B.intlA(0.1) },
-  passportPreviewRow:{ flexDirection: "row", alignItems: "center", gap: 8, paddingTop: 10 },
-  passportError:     { fontSize: 12, color: AMBER, lineHeight: 17 },
-  passportPreviewText:{ flex: 1, fontSize: 13, color: GREEN },
-  retakeText:        { fontSize: 12, color: PURPLE, textDecorationLine: "underline" },
-  uploadZone:        { alignItems: "center", gap: 8, backgroundColor: B.intlA(0.04), borderWidth: 1, borderColor: B.intlA(0.15), borderRadius: 14, borderStyle: "dashed", paddingVertical: 28 },
-  uploadTitle:       { fontSize: 14, fontWeight: "600", color: "rgba(255,255,255,0.6)" },
-  uploadSub:         { fontSize: 11, color: "rgba(255,255,255,0.25)" },
-  uploadBtns:        { flexDirection: "row", gap: 12, marginTop: 8 },
-  uploadBtn:         { flexDirection: "row", alignItems: "center", gap: 6, paddingHorizontal: 16, paddingVertical: 8, borderWidth: 1, borderRadius: 8 },
-  uploadBtnText:     { fontSize: 12, fontWeight: "600" },
 
   serviceTypeBadge:  { flexDirection: "row", alignItems: "center", gap: 8, borderRadius: 10, paddingHorizontal: 12, paddingVertical: 8, borderWidth: 1, marginBottom: 4 },
   badgeLocal:        { backgroundColor: B.localA(0.06), borderColor: B.localA(0.2) },
@@ -1786,9 +1656,6 @@ const s = StyleSheet.create({
   totalValue:        { fontSize: 20, fontWeight: "700" },
 
   priceChanged:      { fontSize: 12, lineHeight: 17, color: AMBER, paddingVertical: 4 },
-  loyaltyRedeemRow:  { flexDirection: "row", alignItems: "center", backgroundColor: B.localA(0.04), borderWidth: 1, borderColor: B.localA(0.15), borderRadius: 10, padding: 12, gap: 12 },
-  loyaltyRedeemTitle:{ fontSize: 13, fontWeight: "600", color: B.ink },
-  loyaltyRedeemSub:  { fontSize: 11, color: "rgba(255,255,255,0.35)", marginTop: 2 },
 
   earnPtsRow:        { flexDirection: "row", alignItems: "center", gap: 8, paddingVertical: 8 },
   earnPtsText:       { fontSize: 12 },

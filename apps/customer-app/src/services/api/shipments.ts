@@ -51,6 +51,8 @@ export interface CreateShipmentRequest {
   partner?: { carrier_id: string; origin_name: string; currency: string };
   /** The total the customer was shown; a higher price is refused. */
   expected_fee_cents?: number;
+  /** "YYYY-MM-DD": the day to collect a box; absent is as soon as possible. */
+  visit_on?: string;
   /** How the booking was described in the prompt box, for measuring the reader. */
   intake?: {
     source: string;

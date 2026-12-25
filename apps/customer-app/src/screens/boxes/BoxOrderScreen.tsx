@@ -1,0 +1,219 @@
+/** Order packing: where and when, which partner, how many boxes, what it costs. */
+import React, { useEffect, useRef, useState } from 'react';
+import { Text, View } from 'react-native';
+import { useNavigation } from '@react-navigation/native';
+import { useSelector } from 'react-redux';
+import * as SecureStore from 'expo-secure-store';
+import type { RootState } from '../../store';
+import AddressInput from '../booking/AddressInput';
+import { CountryPickerRN } from '../booking/BookingScreen';
+import { DayPicker } from '../booking/DayPicker';
+import { createBoxOrder, getPackingOffers, refusalCode, type PackingPartner } from '../../services/api/boxOrders';
+import { money } from '../../services/api/price';
+import { getMyTenant } from '../../services/api/tenant';
+import { COUNTRY_FOR_CURRENCY } from '../../services/api/move';
+import { hasPostalCodes } from '../move/intakeDetails';
+import { makeIdempotencyKey } from '../../utils/idempotency';
+import { addDays, dayKey, dayLabel } from '../../utils/localDate';
+import { Button, Card, Choice, Failed, Loading, Notice, Rows, Screen, Stepper, s } from './ui';
+
+const MAX_BOXES = 20;
+const MAX_PER_EXTRA = 50;
+const PRICE_HOLD_DAYS = 30;
+const partnerKey = (p: PackingPartner) => `${p.carrier_id}|${p.origin_name}`;
+
+export function BoxOrderScreen({ route }: { route?: any }) {
+  const navigation = useNavigation<any>();
+  const prefill = route?.params?.prefill ?? {};
+  const auth = useSelector((state: RootState) => state.auth);
+
+  const [name, setName] = useState<string>(prefill.from_name ?? auth.name ?? '');
+  const [phone, setPhone] = useState<string>(prefill.from_phone ?? '');
+  const [street, setStreet] = useState<string>(prefill.from_line ?? '');
+  const [city, setCity] = useState<string>(prefill.from_city ?? '');
+  const [zip, setZip] = useState<string>(prefill.from_zip ?? '');
+  const [country, setCountry] = useState<string>(prefill.from_country ?? '');
+  const [visitOn, setVisitOn] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!prefill.from_phone) {
+      SecureStore.getItemAsync('customer_phone').then((v) => { if (v) setPhone((now) => now || v); }).catch(() => {});
+    }
+    if (!prefill.from_country) {
+      getMyTenant()
+        .then((t) => (t.currency && COUNTRY_FOR_CURRENCY[t.currency]) || 'PH')
+        .catch(() => 'PH')
+        .then((c) => setCountry((now) => now || c));
+    }
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // ── Partners for this address ──────────────────────────────────────────────
+  const [offers, setOffers] = useState<{ key: string; partners: PackingPartner[] | null; failed?: boolean } | null>(null);
+  const [attempt, setAttempt] = useState(0);
+  const offersKey = country ? `${country}|${city.trim()}|${attempt}` : '';
+  useEffect(() => {
+    if (!offersKey) return;
+    let stale = false;
+    const timer = setTimeout(() => {
+      getPackingOffers({ country_code: country, city: city.trim() || undefined })
+        .then((partners) => { if (!stale) setOffers({ key: offersKey, partners: partners ?? [] }); })
+        .catch(() => { if (!stale) setOffers({ key: offersKey, partners: null, failed: true }); });
+    }, 400);
+    return () => { stale = true; clearTimeout(timer); };
+  }, [offersKey]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const current = offers?.key === offersKey ? offers : null;
+  const partners = current?.partners ?? [];
+
+  const [picked, setPicked] = useState<string | null>(null);
+  const [counts, setCounts] = useState<Record<string, number>>({});
+  const [extras, setExtras] = useState<Record<string, number>>({});
+  const partner = partners.find((p) => partnerKey(p) === picked) ?? (partners.length === 1 ? partners[0] : null);
+
+  const boxes = (partner?.sizes ?? []).filter((z) => counts[z.id] > 0);
+  const chosenExtras = (partner?.extras ?? []).filter((e) => extras[e.id] > 0);
+  const boxCount = boxes.reduce((sum, z) => sum + counts[z.id], 0);
+  const rows = partner ? [
+    ...boxes.map((z) => ({ label: `${counts[z.id]} × ${z.name} box`, amount_cents: z.box_cents * counts[z.id] })),
+    ...chosenExtras.map((e) => ({ label: `${extras[e.id]} × ${e.name}`, amount_cents: e.unit_cents * extras[e.id] })),
+    ...(partner.delivery_fee_cents ? [{ label: 'Packing delivery', amount_cents: partner.delivery_fee_cents }] : []),
+  ] : [];
+  const total = rows.reduce((sum, r) => sum + r.amount_cents, 0);
+  const shippingFrom = boxes.reduce((sum, z) => sum + z.shipping_from_cents * counts[z.id], 0);
+
+  // ── Order ──────────────────────────────────────────────────────────────────
+  const [sending, setSending] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
+  const key = useRef(makeIdempotencyKey());
+  const sentBody = useRef<string | null>(null);
+
+  const missing = !name.trim() || phone.trim().length < 7 ? 'Add your name and phone number.'
+    : street.trim().length < 5 || city.trim().length < 2 || (!zip.trim() && hasPostalCodes(country))
+      ? 'Add your street, city and ZIP.'
+    : !partner ? 'Choose a partner.'
+    : boxCount === 0 ? 'Add at least one box.'
+    : null;
+
+  async function submit() {
+    if (!partner || missing) return;
+    setSending(true);
+    setNotice(null);
+    const body = {
+      carrier_id: partner.carrier_id,
+      origin_name: partner.origin_name,
+      currency: partner.currency,
+      rate_version: partner.rate_version,
+      has_packing: true,
+      boxes: boxes.map((z) => ({ size_id: z.id, count: counts[z.id] })),
+      extras: chosenExtras.map((e) => ({ id: e.id, qty: extras[e.id] })),
+      visit_on: visitOn,
+      address: {
+        line1: street.trim(), city: city.trim(), province: city.trim(),
+        postal_code: zip.trim() || '0000', country_code: country,
+      },
+      customer_name: name.trim(),
+      customer_phone: phone.trim(),
+      customer_email: auth.email ?? undefined,
+      expected_total_cents: total,
+    };
+    // The same order again (answer lost) keeps its key.
+    const text = JSON.stringify(body);
+    if (sentBody.current !== null && sentBody.current !== text) key.current = makeIdempotencyKey();
+    sentBody.current = text;
+    try {
+      const order = await createBoxOrder({ ...body, idempotency_key: key.current });
+      if (order?.id) navigation.replace('BoxOrderDetail', { id: order.id });
+      else navigation.replace('BoxOrders');
+    } catch (error: any) {
+      const code = refusalCode(error);
+      if (code === 'PRICE_CHANGED' || code === 'PARTNER_UNAVAILABLE') {
+        setNotice(code === 'PRICE_CHANGED'
+          ? 'Prices have changed. Please check the new total, then order again. Nothing is ordered yet.'
+          : "This partner can't take the order now. Please choose again.");
+        setAttempt((a) => a + 1);
+      } else {
+        setNotice(error?.message ?? "We couldn't place the order. Please try again.");
+      }
+    } finally {
+      setSending(false);
+    }
+  }
+
+  return (
+    <Screen title="Order packing" sub="We bring the packing. You pay for it in cash when it arrives.">
+      <Card title="Where to bring it">
+        <AddressInput label="Your name" value={name} onChange={setName} />
+        <AddressInput label="Your phone" value={phone} onChange={setPhone} keyboardType="phone-pad" />
+        <AddressInput label="Street address" value={street} onChange={setStreet} />
+        <AddressInput label="City" value={city} onChange={setCity} />
+        <AddressInput label="ZIP" value={zip} onChange={setZip} />
+        <CountryPickerRN value={country} onChange={setCountry} />
+        <DayPicker label="Delivery day" value={visitOn} onChange={setVisitOn} asap />
+      </Card>
+
+      <Card title="Partner">
+        {!current ? <Loading />
+          : current.failed ? <Failed message="We couldn't check the partners." onRetry={() => setAttempt((a) => a + 1)} />
+          : !partners.length ? <Text style={s.warning}>No partner brings packing to this address yet. Check the city and country.</Text>
+          : partners.map((p) => {
+            const selected = !!partner && partnerKey(partner) === partnerKey(p);
+            const several = partners.filter((x) => x.carrier_id === p.carrier_id).length > 1;
+            const packing = p.sizes.length
+              ? money(p.delivery_fee_cents + Math.min(...p.sizes.map((z) => z.box_cents)), p.currency) : null;
+            const shipping = p.sizes.length
+              ? money(Math.min(...p.sizes.map((z) => z.shipping_from_cents)), p.currency) : null;
+            const taken = p.taken_off_shipping
+              ? 'Packing is taken off the shipping price' : 'Packing is separate from the shipping price';
+            const title = several ? `${p.carrier_name} · ${p.origin_name}` : p.carrier_name;
+            return (
+              <Choice key={partnerKey(p)} selected={selected}
+                label={`${title}. Packing from ${packing}. Shipping from ${shipping}. ${taken}`}
+                onPress={() => {
+                  if (!selected) { setCounts({}); setExtras({}); }
+                  setPicked(partnerKey(p));
+                }}>
+                <Text style={s.cardTitle}>{title}</Text>
+                <Text style={s.muted}>Packing from {packing} · Shipping from {shipping}</Text>
+                <Text style={s.muted}>{taken}</Text>
+              </Choice>
+            );
+          })}
+      </Card>
+
+      {partner && (
+        <Card title="Boxes">
+          {partner.sizes.map((z) => (
+            <Stepper key={z.id} name={`${z.name} box`}
+              note={`${z.dimensions} · up to ${z.max_weight_kg} kg · ${money(z.box_cents, partner.currency)}`}
+              value={counts[z.id] ?? 0} max={(counts[z.id] ?? 0) + MAX_BOXES - boxCount}
+              onChange={(v) => setCounts({ ...counts, [z.id]: v })} />
+          ))}
+          {partner.extras.length > 0 && <Text style={s.cardTitle}>Extras</Text>}
+          {partner.extras.map((e) => (
+            <Stepper key={e.id} name={e.name}
+              note={[e.description, money(e.unit_cents, partner.currency)].filter(Boolean).join(' · ')}
+              value={extras[e.id] ?? 0} max={MAX_PER_EXTRA}
+              onChange={(v) => setExtras({ ...extras, [e.id]: v })} />
+          ))}
+        </Card>
+      )}
+
+      {partner && boxCount > 0 && (
+        <Card title="Pay now (cash on delivery)">
+          <Rows rows={rows} totalCents={total} totalLabel="Pay now" currency={partner.currency} />
+          <View>
+            <Text style={s.text}>
+              Shipping, paid later: from {money(shippingFrom, partner.currency)}, price held until{' '}
+              {dayLabel(addDays(dayKey(new Date()), PRICE_HOLD_DAYS))}
+            </Text>
+            {partner.taken_off_shipping && <Text style={s.muted}>What you pay for packing is taken off when you ship.</Text>}
+          </View>
+        </Card>
+      )}
+
+      <Notice text={notice} />
+      {!!missing && <Text style={s.muted}>{missing}</Text>}
+      <Button label="Order packing" onPress={submit} disabled={!!missing} busy={sending} />
+    </Screen>
+  );
+}

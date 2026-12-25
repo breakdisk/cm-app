@@ -10,6 +10,8 @@ import QuickActionButton from './QuickActionButton';
 import RecentShipmentCard from './RecentShipmentCard';
 import LoyaltyBanner from './LoyaltyBanner';
 import { usePoints } from '../../hooks/usePoints';
+import { useBoxOrdersSupported } from '../boxes/useBoxOrdersSupported';
+import { parcelPrefill } from '../move/parcelIntent';
 
 export function HomeScreen({ navigation }: any) {
   const insets = useSafeAreaInsets();
@@ -26,6 +28,7 @@ export function HomeScreen({ navigation }: any) {
   const actionsAnim   = useFadeInUp(100);
   const { points, failed: pointsFailed } = usePoints(navigation);
   const shipmentsAnim = useFadeInUp(200);
+  const boxOrders = useBoxOrdersSupported();
 
   return (
     <ScrollView
@@ -84,6 +87,18 @@ export function HomeScreen({ navigation }: any) {
           <View style={{ width: '48%' }}>
             <QuickActionButton icon="support-agent" label="Support"   onPress={() => navigation.navigate('Support')} />
           </View>
+          {boxOrders && (
+            <View style={{ width: '48%' }}>
+              {/* The booking asks first whether packing is needed. */}
+              <QuickActionButton icon="all-inbox" label="Balikbayan Box"
+                onPress={() => navigation.navigate('Book', { prefill: parcelPrefill('balikbayan', { from: '', to: '' }) })} />
+            </View>
+          )}
+          {boxOrders && (
+            <View style={{ width: '48%' }}>
+              <QuickActionButton icon="inventory" label="My Box Orders" onPress={() => navigation.navigate('BoxOrders')} />
+            </View>
+          )}
         </View>
       </Animated.View>
 
