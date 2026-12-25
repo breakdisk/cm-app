@@ -37,7 +37,11 @@ import { InvoiceDetailScreen } from '../screens/invoices/InvoiceDetailScreen';
 import { NotificationsScreen } from '../screens/notifications/NotificationsScreen';
 import { PaymentWebViewScreen } from '../screens/booking/PaymentWebView';
 import { BookingConfirmationPendingScreen } from '../screens/booking/BookingConfirmationPending';
-import { BookingScreen } from '../screens/booking/BookingScreen';
+import { BookingEntry } from '../screens/boxes/BookingEntry';
+import { BoxOrderScreen } from '../screens/boxes/BoxOrderScreen';
+import { BoxOrdersScreen } from '../screens/boxes/BoxOrdersScreen';
+import { BoxOrderDetailScreen } from '../screens/boxes/BoxOrderDetailScreen';
+import { BoxReadyScreen } from '../screens/boxes/BoxReadyScreen';
 import { CollectionScreen } from '../screens/collection/CollectionScreen';
 import { ReceiptScreen } from '../screens/history/ReceiptScreen';
 
@@ -80,7 +84,11 @@ export function MoveNavigator() {
       <Stack.Screen name="PaymentWebView" component={PaymentWebViewScreen} />
       <Stack.Screen name="BookingConfirmationPending" component={BookingConfirmationPendingScreen} />
       {/* Parcel, documents and balikbayan boxes: the courier booking, not a vehicle. */}
-      <Stack.Screen name="Booking" component={BookingScreen} />
+      <Stack.Screen name="Booking" component={BookingEntry} />
+      <Stack.Screen name="BoxOrder" component={BoxOrderScreen} />
+      <Stack.Screen name="BoxOrders" component={BoxOrdersScreen} />
+      <Stack.Screen name="BoxOrderDetail" component={BoxOrderDetailScreen} />
+      <Stack.Screen name="BoxReady" component={BoxReadyScreen} />
       <Stack.Screen name="Collection" component={CollectionScreen} />
       <Stack.Screen name="Receipt" component={ReceiptScreen} />
       <Stack.Screen name="Tabs" component={MoveHomeScreen} />

@@ -23,6 +23,7 @@ import { HEADING, HEADING_LIGHT, M } from './theme';
 import { Ambient, IconButton, Label, PrimaryButton } from './ui';
 import { MoveMenuSheet } from './MoveMenuSheet';
 import { RebookNotice } from '../../components/RebookNotice';
+import { useBoxOrdersSupported } from '../boxes/useBoxOrdersSupported';
 
 /** The courier's everyday jobs, one tap from Home. Each opens the parcel
  *  booking (courier, rate card), never the vehicle planner. */
@@ -59,6 +60,7 @@ export function MoveHomeScreen({ navigation }: { navigation: any }) {
   const keyboard = useKeyboardHeight();
   const brand = useSelector((s: RootState) => s.branding.displayName);
   const { list, refetch } = useShipments();
+  const boxOrders = useBoxOrdersSupported();
   const [prompt, setPrompt] = useState('');
   // Offered only where this build and this phone can actually listen.
   const [canSpeak] = useState(speechAvailable);
@@ -148,6 +150,21 @@ export function MoveHomeScreen({ navigation }: { navigation: any }) {
             </Pressable>
           ))}
         </View>
+
+        {boxOrders && (
+          <Pressable
+            onPress={() => navigation.navigate('BoxOrders')}
+            accessibilityRole="button"
+            style={({ pressed }) => [s.homeCard, pressed && { transform: [{ scale: 0.98 }] }]}
+          >
+            <Ionicons name="archive-outline" size={20} color={M.accent} />
+            <View style={{ flex: 1 }}>
+              <Text style={s.homeTitle}>My box orders</Text>
+              <Text style={s.homeMeta}>Packing with you · send it when ready</Text>
+            </View>
+            <Ionicons name="chevron-forward" size={18} color={M.faint} />
+          </Pressable>
+        )}
 
         <Pressable
           onPress={() => { resetDraft(); navigation.navigate('MoveHomeSet'); }}

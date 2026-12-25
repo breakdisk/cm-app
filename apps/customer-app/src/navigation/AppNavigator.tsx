@@ -14,7 +14,11 @@ import { navigationRef } from "./navigationRef";
 
 import { HomeScreen }             from "../screens/home/HomeScreen";
 import { TrackingScreen }         from "../screens/tracking/TrackingScreen";
-import { BookingScreen }          from "../screens/booking/BookingScreen";
+import { BookingEntry } from "../screens/boxes/BookingEntry";
+import { BoxOrderScreen } from "../screens/boxes/BoxOrderScreen";
+import { BoxOrdersScreen } from "../screens/boxes/BoxOrdersScreen";
+import { BoxOrderDetailScreen } from "../screens/boxes/BoxOrderDetailScreen";
+import { BoxReadyScreen } from "../screens/boxes/BoxReadyScreen";
 import { ProfileScreen }          from "../screens/profile/ProfileScreen";
 import { NotificationsScreen }    from "../screens/notifications/NotificationsScreen";
 import { HistoryScreen }          from "../screens/history/HistoryScreen";
@@ -84,7 +88,7 @@ function TabNavigator() {
     >
       <Tab.Screen name="Home"    component={HomeScreen}     />
       <Tab.Screen name="Track"   component={TrackingScreen} />
-      <Tab.Screen name="Book"    component={BookingScreen}  />
+      <Tab.Screen name="Book"    component={BookingEntry}   />
       <Tab.Screen name="History" component={HistoryScreen}  />
       <Tab.Screen name="Support" component={SupportScreen}  />
       <Tab.Screen name="Profile" component={ProfileScreen}  />
@@ -120,6 +124,10 @@ function AuthenticatedNavigator() {
       <Stack.Screen name="Tabs"          component={TabNavigator}        />
       <Stack.Screen name="Receipt"       component={ReceiptScreen}        />
       <Stack.Screen name="Collection"    component={CollectionScreen}     />
+      <Stack.Screen name="BoxOrder" component={BoxOrderScreen} />
+      <Stack.Screen name="BoxOrders" component={BoxOrdersScreen} />
+      <Stack.Screen name="BoxOrderDetail" component={BoxOrderDetailScreen} />
+      <Stack.Screen name="BoxReady" component={BoxReadyScreen} />
       <Stack.Screen name="Invoices"      component={InvoicesScreen}       />
       <Stack.Screen name="InvoiceDetail" component={InvoiceDetailScreen}  />
       <Stack.Screen name="Quote"         component={QuoteScreen}          />

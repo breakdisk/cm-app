@@ -46,7 +46,8 @@ export function changedPrice(error: any): Price | null {
 }
 
 export function money(cents: number, currency: string): string {
-  return `${currency === 'PHP' ? '₱' : `${currency} `}${(cents / 100).toFixed(2)}`;
+  const sign = cents < 0 ? '−' : '';
+  return `${sign}${currency === 'PHP' ? '₱' : `${currency} `}${(Math.abs(cents) / 100).toFixed(2)}`;
 }
 
 /**
