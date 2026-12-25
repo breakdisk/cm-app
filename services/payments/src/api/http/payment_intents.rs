@@ -13,7 +13,9 @@ use uuid::Uuid;
 use logisticos_errors::AppError;
 
 use crate::api::http::AppState;
-use crate::application::services::payment_intent_service::{CreateIntentCommand, IntentConflict};
+use crate::application::services::payment_intent_service::{
+    BankUnreachable, CloseOutcome, CreateIntentCommand, IntentConflict, UnknownIntentError,
+};
 use crate::domain::repositories::payment_gateway::PaymentAction;
 
 #[derive(Deserialize)]
@@ -179,6 +181,62 @@ pub async fn refund_intent(
     }))))
 }
 
+/// `POST /v1/internal/payments/intents/:id/close` — ends a payment page that
+/// may still be open. `"paid"` means the money was already taken.
+pub async fn close_intent(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let payment_intent_service = state.payment_intent_service.as_ref().ok_or_else(|| {
+        AppError::ServiceUnavailable(
+            "Online card payment is not configured for this deployment (Network \
+             International credentials are unset), so no payment intent can be closed"
+                .into(),
+        )
+    })?;
+    let outcome = payment_intent_service.close_unpaid(id).await.map_err(|e| {
+        if e.downcast_ref::<UnknownIntentError>().is_some() {
+            AppError::NotFound { resource: "payment intent", id: id.to_string() }
+        } else if e.downcast_ref::<BankUnreachable>().is_some() {
+            tracing::warn!(intent_id = %id, error = ?e, "close: the bank could not be asked");
+            AppError::ServiceUnavailable("The payment could not be checked with the bank. Try again.".into())
+        } else {
+            intent_error(e)
+        }
+    })?;
+    let outcome = match outcome {
+        CloseOutcome::Closed => "closed",
+        CloseOutcome::Paid => "paid",
+    };
+    Ok(Json(serde_json::json!({ "outcome": outcome })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RefundByReferenceRequest {
+    pub purpose: String,
+    pub reference_type: String,
+    pub reference_id: Uuid,
+}
+
+/// `POST /v1/internal/payments/refunds` — returns what was paid for an order,
+/// for a caller that does not hold the intent id.
+pub async fn refund_by_reference(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<RefundByReferenceRequest>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let payment_intent_service = state.payment_intent_service.as_ref().ok_or_else(|| {
+        AppError::ServiceUnavailable(
+            "Online card payment is not configured for this deployment (Network \
+             International credentials are unset), so nothing can be refunded"
+                .into(),
+        )
+    })?;
+    let owed = payment_intent_service
+        .refund_by_reference(&req.purpose, &req.reference_type, req.reference_id)
+        .await?;
+    Ok(Json(serde_json::json!({ "refund": if owed { "owed" } else { "nothing_paid" } })))
+}
+
 #[cfg(test)]
 mod tests {
     //! Router-level test: with Network International unconfigured, the real
@@ -326,7 +384,7 @@ mod tests {
 
     #[tokio::test]
     async fn moving_money_without_the_internal_secret_is_refused() {
-        for action in ["capture", "void", "refund"] {
+        for action in ["capture", "void", "refund", "close"] {
             let req = Request::builder()
                 .method("POST")
                 .uri(format!("/v1/internal/payments/intents/{}/{action}", uuid::Uuid::new_v4()))
@@ -334,6 +392,36 @@ mod tests {
                 .expect("build request");
             let resp = internal_app().oneshot(req).await.expect("oneshot request");
             assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "{action}");
+        }
+        let req = Request::builder()
+            .method("POST")
+            .uri("/v1/internal/payments/refunds")
+            .body(Body::empty())
+            .expect("build request");
+        let resp = internal_app().oneshot(req).await.expect("oneshot request");
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "refunds");
+    }
+
+    #[tokio::test]
+    async fn closing_and_refunding_by_order_answer_503_without_a_gateway() {
+        let order = serde_json::json!({
+            "purpose": "shipping_fee",
+            "reference_type": "shipment",
+            "reference_id": uuid::Uuid::new_v4(),
+        });
+        for (path, body) in [
+            (format!("/v1/internal/payments/intents/{}/close", uuid::Uuid::new_v4()), String::new()),
+            ("/v1/internal/payments/refunds".to_string(), order.to_string()),
+        ] {
+            let req = Request::builder()
+                .method("POST")
+                .uri(&path)
+                .header(logisticos_auth::internal::HEADER, TEST_SECRET)
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .expect("build request");
+            let resp = internal_app().oneshot(req).await.expect("oneshot request");
+            assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE, "{path}");
         }
     }
 

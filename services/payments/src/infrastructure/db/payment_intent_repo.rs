@@ -198,6 +198,49 @@ impl PaymentIntentRepository for PgPaymentIntentRepository {
         row.map(PaymentIntent::try_from).transpose()
     }
 
+    async fn find_open_by_reference(
+        &self,
+        purpose: &str,
+        reference_type: &str,
+        reference_id: Uuid,
+    ) -> anyhow::Result<Option<PaymentIntent>> {
+        let query = format!(
+            "SELECT {INTENT_COLS} FROM payments.payment_intents \
+             WHERE purpose = $1 AND reference_type = $2 AND reference_id = $3 \
+               AND status IN ('created','pending') \
+             ORDER BY created_at DESC LIMIT 1"
+        );
+        let row = sqlx::query_as::<_, PaymentIntentRow>(&query)
+            .bind(purpose)
+            .bind(reference_type)
+            .bind(reference_id)
+            .fetch_optional(&self.pool)
+            .await?;
+        row.map(PaymentIntent::try_from).transpose()
+    }
+
+    async fn find_money_taken_by_reference(
+        &self,
+        purpose: &str,
+        reference_type: &str,
+        reference_id: Uuid,
+    ) -> anyhow::Result<Option<PaymentIntent>> {
+        let query = format!(
+            "SELECT {INTENT_COLS} FROM payments.payment_intents \
+             WHERE purpose = $1 AND reference_type = $2 AND reference_id = $3 \
+               AND status IN ('captured','refunding','refunded') \
+             ORDER BY (status = 'captured' AND refund_requested_at IS NULL) DESC, created_at DESC \
+             LIMIT 1"
+        );
+        let row = sqlx::query_as::<_, PaymentIntentRow>(&query)
+            .bind(purpose)
+            .bind(reference_type)
+            .bind(reference_id)
+            .fetch_optional(&self.pool)
+            .await?;
+        row.map(PaymentIntent::try_from).transpose()
+    }
+
     async fn mark_refund_requested(&self, id: Uuid, amount_cents: Option<i64>) -> anyhow::Result<()> {
         // COALESCE keeps this idempotent — a redelivered cancellation event
         // (or a duplicate call) must not push the clock forward and reset
@@ -388,6 +431,31 @@ mod db_tests {
             repo.save_transition(&late, PaymentIntentStatus::Expired),
         );
         assert!(a.expect("query") != b.expect("query"), "exactly one of two writers wins");
+    }
+
+    #[tokio::test]
+    async fn an_order_is_found_open_until_money_is_taken_on_it() {
+        let Some(repo) = repo().await else { return };
+        let intent = PaymentIntent::new(
+            Uuid::new_v4(), "shipping_fee", "shipment", Uuid::new_v4(), 5_000, "AED",
+            "network_international", chrono::Duration::minutes(30),
+        )
+        .with_gateway_order_ref(Uuid::new_v4().to_string());
+        repo.save(&intent).await.expect("save");
+        let order = intent.reference_id;
+
+        let open = repo.find_open_by_reference("shipping_fee", "shipment", order).await.expect("query");
+        assert_eq!(open.map(|i| i.id), Some(intent.id));
+        let taken = repo.find_money_taken_by_reference("shipping_fee", "shipment", order).await.expect("query");
+        assert!(taken.is_none());
+
+        let mut paid = intent.clone();
+        paid.capture(format!("pay-{}", intent.id)).expect("open");
+        repo.save(&paid).await.expect("save");
+        let open = repo.find_open_by_reference("shipping_fee", "shipment", order).await.expect("query");
+        assert!(open.is_none());
+        let taken = repo.find_money_taken_by_reference("shipping_fee", "shipment", order).await.expect("query");
+        assert_eq!(taken.map(|i| i.id), Some(intent.id));
     }
 
     #[tokio::test]
