@@ -10,13 +10,17 @@ use uuid::Uuid;
 
 use crate::domain::entities::{PaymentIntent, PaymentIntentStatus};
 use crate::domain::repositories::{
-    payment_gateway::{CreateSessionRequest, GatewayError, PaymentAction, PaymentGateway, WebhookEvent},
+    payment_gateway::{CreateSessionRequest, GatewayError, OrderOutcome, PaymentAction, PaymentGateway, WebhookEvent},
     PaymentIntentRepository,
 };
 
 /// Hosted-checkout sessions must be completed within this window before the
 /// sweep expires them — matches the design spec's stated 30-minute figure.
 pub const INTENT_TTL: Duration = Duration::minutes(30);
+
+/// How long past expiry a failing order lookup is retried before the intent is
+/// expired without an answer.
+const LOOKUP_GRACE: Duration = Duration::hours(24);
 
 pub struct PaymentIntentService {
     repo: Arc<dyn PaymentIntentRepository>,
@@ -58,7 +62,7 @@ pub enum WebhookError {
 /// any `payment_intent` row this service knows about." Returned (via the
 /// ordinary `anyhow::Result` chain, not a signature change) from
 /// `find_by_order_ref` so `handle_webhook` can downcast it out of the flat
-/// `anyhow::Result<()>` that `apply_captured`/`apply_failed` still return,
+/// `anyhow::Result<()>` that the `apply_*` methods return,
 /// and classify it as `WebhookError::Rejected` rather than `::Internal`.
 ///
 /// This is safe specifically because this service has a single Postgres
@@ -130,7 +134,11 @@ impl PaymentIntentService {
                 self.apply_authorized(&gateway_order_ref, &gateway_payment_ref).await
             }
             WebhookEvent::Failed { gateway_order_ref } => {
-                self.apply_failed(&gateway_order_ref, "gateway_declined").await
+                self.apply_failed(&gateway_order_ref).await
+            }
+            WebhookEvent::Ignored { reason } => {
+                tracing::info!(reason = %reason, "webhook ignored");
+                Ok(())
             }
         };
         result.map_err(|e| {
@@ -194,120 +202,183 @@ impl PaymentIntentService {
         )).into())
     }
 
+    /// The intent a payment notification is about. The stored payment
+    /// reference is tried first, so a replay resolves whatever order
+    /// reference it carries.
+    async fn find_paid(&self, gateway_order_ref: &str, gateway_payment_ref: &str) -> anyhow::Result<PaymentIntent> {
+        match self.repo.find_by_gateway_payment_ref(gateway_payment_ref).await? {
+            Some(intent) => Ok(intent),
+            None => self.find_by_order_ref(gateway_order_ref).await,
+        }
+    }
+
+    /// Money taken. Reached from the webhook and from the expiry sweep, which
+    /// can race: the row is written only if it is still in the status read
+    /// here, and only the writer publishes.
     async fn apply_captured(&self, gateway_order_ref: &str, gateway_payment_ref: &str) -> anyhow::Result<()> {
-        // Idempotency: a replay of the same transaction reference is a no-op.
-        if let Some(existing) = self.repo.find_by_gateway_payment_ref(gateway_payment_ref).await? {
-            if existing.status == crate::domain::entities::PaymentIntentStatus::Captured {
-                return Ok(());
-            }
-        }
-
-        let mut intent = self.find_by_order_ref(gateway_order_ref).await?;
-        intent.capture(gateway_payment_ref.to_string())
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
-        self.repo.save(&intent).await?;
-
-        let evt = Event::new(
-            "logisticos/payments",
-            "payment.intent.captured",
-            intent.tenant_id,
-            PaymentIntentCaptured {
-                intent_id: intent.id,
-                purpose: intent.purpose.clone(),
-                reference_type: intent.reference_type.clone(),
-                reference_id: intent.reference_id,
-                amount_cents: intent.amount_cents,
-                currency: intent.currency.clone(),
-            },
-        );
-        self.kafka.publish_event(topics::PAYMENT_INTENT_CAPTURED, &evt).await?;
-        Ok(())
-    }
-
-    /// Applies an `AUTHORISED` webhook — the AUTH counterpart of
-    /// `apply_captured`. Funds are ring-fenced, not taken; publishes
-    /// `payment.intent.authorized`, never `payment.intent.captured`. See
-    /// `network_international.rs::parse_webhook_body` for why these are now
-    /// two distinct `WebhookEvent` variants rather than one.
-    async fn apply_authorized(&self, gateway_order_ref: &str, gateway_payment_ref: &str) -> anyhow::Result<()> {
-        // Idempotency: a replay of the same payment reference that's already
-        // Authorized — or has since moved further along to Captured via
-        // `capture_intent` (which never changes gateway_payment_ref, see
-        // `PaymentIntent::capture_authorized`) — is a no-op. Falling through
-        // to `intent.authorize()` for an already-Captured intent would
-        // otherwise error (Captured is not an authorizable source state),
-        // which would misclassify a harmless out-of-order redelivery as a
-        // permanent Rejected/Internal failure.
-        if let Some(existing) = self.repo.find_by_gateway_payment_ref(gateway_payment_ref).await? {
-            if matches!(
-                existing.status,
+        for _ in 0..2 {
+            let mut intent = self.find_paid(gateway_order_ref, gateway_payment_ref).await?;
+            let same_payment = intent.gateway_payment_ref.as_deref() == Some(gateway_payment_ref);
+            let from = intent.status;
+            match from {
+                // Ours already: our own capture call (which owns that
+                // transition), a replay, or what has happened since.
                 PaymentIntentStatus::Authorized
-                    | PaymentIntentStatus::Captured
-                    | PaymentIntentStatus::Capturing
-                    | PaymentIntentStatus::Voiding
-                    | PaymentIntentStatus::Voided
-            ) {
-                return Ok(());
+                | PaymentIntentStatus::Capturing
+                | PaymentIntentStatus::Captured
+                | PaymentIntentStatus::Refunding
+                | PaymentIntentStatus::Refunded
+                    if same_payment => return Ok(()),
+                PaymentIntentStatus::Voiding | PaymentIntentStatus::Voided if same_payment => {
+                    tracing::warn!(intent_id = %intent.id, "capture reported for a voided hold — check with NI");
+                    return Ok(());
+                }
+                PaymentIntentStatus::Expired | PaymentIntentStatus::Failed => {
+                    intent.capture_after_close(gateway_payment_ref.to_string())
+                        .map_err(|e| anyhow::anyhow!("{e}"))?;
+                    if self.repo.save_transition(&intent, from).await? {
+                        tracing::error!(
+                            intent_id = %intent.id,
+                            "payment taken after the order was cancelled — recorded as owed back",
+                        );
+                        return Ok(());
+                    }
+                }
+                _ => {
+                    intent.capture(gateway_payment_ref.to_string())
+                        .map_err(|e| anyhow::anyhow!("{e}"))?;
+                    if self.repo.save_transition(&intent, from).await? {
+                        return self.publish_captured(&intent).await;
+                    }
+                }
             }
         }
+        anyhow::bail!("payment intent changed while a capture was being recorded")
+    }
 
-        let mut intent = self.find_by_order_ref(gateway_order_ref).await?;
-        intent.authorize(gateway_payment_ref.to_string())
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
-        self.repo.save(&intent).await?;
+    /// The `AUTH` counterpart of `apply_captured`: funds are held, not taken.
+    async fn apply_authorized(&self, gateway_order_ref: &str, gateway_payment_ref: &str) -> anyhow::Result<()> {
+        for _ in 0..2 {
+            let mut intent = self.find_paid(gateway_order_ref, gateway_payment_ref).await?;
+            let same_payment = intent.gateway_payment_ref.as_deref() == Some(gateway_payment_ref);
+            let from = intent.status;
+            match from {
+                // A replay, or the hold has since moved on.
+                PaymentIntentStatus::Authorized
+                | PaymentIntentStatus::Capturing
+                | PaymentIntentStatus::Captured
+                | PaymentIntentStatus::Refunding
+                | PaymentIntentStatus::Refunded
+                | PaymentIntentStatus::Voiding
+                | PaymentIntentStatus::Voided
+                    if same_payment => return Ok(()),
+                PaymentIntentStatus::Expired | PaymentIntentStatus::Failed => {
+                    intent.authorize_after_close(gateway_payment_ref.to_string())
+                        .map_err(|e| anyhow::anyhow!("{e}"))?;
+                    if self.repo.save_transition(&intent, from).await? {
+                        tracing::error!(
+                            intent_id = %intent.id,
+                            "hold placed after the order was cancelled — releasing it",
+                        );
+                        if let Err(e) = self.void_intent(intent.id).await {
+                            tracing::error!(
+                                intent_id = %intent.id,
+                                error = %e,
+                                "could not release the hold of a cancelled order — release it in NI's portal",
+                            );
+                        }
+                        return Ok(());
+                    }
+                }
+                _ => {
+                    intent.authorize(gateway_payment_ref.to_string())
+                        .map_err(|e| anyhow::anyhow!("{e}"))?;
+                    if self.repo.save_transition(&intent, from).await? {
+                        let evt = Event::new(
+                            "logisticos/payments",
+                            "payment.intent.authorized",
+                            intent.tenant_id,
+                            PaymentIntentAuthorized {
+                                intent_id: intent.id,
+                                purpose: intent.purpose.clone(),
+                                reference_type: intent.reference_type.clone(),
+                                reference_id: intent.reference_id,
+                                amount_cents: intent.amount_cents,
+                                currency: intent.currency.clone(),
+                            },
+                        );
+                        self.kafka.publish_event(topics::PAYMENT_INTENT_AUTHORIZED, &evt).await?;
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        anyhow::bail!("payment intent changed while a hold was being recorded")
+    }
 
-        let evt = Event::new(
-            "logisticos/payments",
-            "payment.intent.authorized",
-            intent.tenant_id,
-            PaymentIntentAuthorized {
-                intent_id: intent.id,
-                purpose: intent.purpose.clone(),
-                reference_type: intent.reference_type.clone(),
-                reference_id: intent.reference_id,
-                amount_cents: intent.amount_cents,
-                currency: intent.currency.clone(),
-            },
-        );
-        self.kafka.publish_event(topics::PAYMENT_INTENT_AUTHORIZED, &evt).await?;
+    /// One declined attempt. The customer may try again on the same order, so
+    /// nothing is closed here: the expiry sweep looks the order up and cancels
+    /// only if nothing on it was paid.
+    async fn apply_failed(&self, gateway_order_ref: &str) -> anyhow::Result<()> {
+        let intent = self.find_by_order_ref(gateway_order_ref).await?;
+        tracing::info!(intent_id = %intent.id, status = intent.status.as_str(), "payment attempt declined");
         Ok(())
     }
 
-    async fn apply_failed(&self, gateway_order_ref: &str, reason: &str) -> anyhow::Result<()> {
-        let mut intent = self.find_by_order_ref(gateway_order_ref).await?;
-        intent.fail().map_err(|e| anyhow::anyhow!("{e}"))?;
-        self.repo.save(&intent).await?;
-
-        let evt = Event::new(
-            "logisticos/payments",
-            "payment.intent.failed",
-            intent.tenant_id,
-            PaymentIntentFailed {
-                intent_id: intent.id,
-                purpose: intent.purpose.clone(),
-                reference_type: intent.reference_type.clone(),
-                reference_id: intent.reference_id,
-                reason: reason.to_string(),
-            },
-        );
-        self.kafka.publish_event(topics::PAYMENT_INTENT_FAILED, &evt).await?;
-        Ok(())
-    }
-
-    /// Called by the periodic sweep in `bootstrap.rs`. Expires every
-    /// `created`/`pending` intent past its TTL and publishes the same
-    /// `payment.intent.failed` event a declined payment would — order-intake's
-    /// consumer treats both identically (cancel the shipment).
+    /// Called by the periodic sweep in `bootstrap.rs`. An overdue intent with
+    /// a gateway order is looked up first: a payment found there is applied
+    /// exactly as its webhook would be. Otherwise it expires and publishes
+    /// `payment.intent.failed`, on which order-intake cancels the shipment.
+    ///
+    /// Returns how many expired.
     pub async fn sweep_expired(&self) -> anyhow::Result<usize> {
-        let expired = self.repo.list_expired(chrono::Utc::now()).await?;
+        let now = chrono::Utc::now();
+        let expired = self.repo.list_expired(now).await?;
         let mut expired_count = 0;
         for mut intent in expired {
-            if intent.expire().is_err() {
-                continue; // raced with a webhook that captured it — leave it alone
+            let from = intent.status;
+            if !matches!(from, PaymentIntentStatus::Created | PaymentIntentStatus::Pending) {
+                continue;
             }
-            if let Err(e) = self.repo.save(&intent).await {
-                tracing::error!(intent_id = %intent.id, error = %e, "sweep_expired: failed to save expired intent — will retry next tick");
-                continue; // don't publish an event for a state change that didn't persist
+            if let Some(order_ref) = intent.gateway_order_ref.clone() {
+                let applied = match self.gateway.order_outcome(&order_ref).await {
+                    Ok(OrderOutcome::Captured { payment_ref }) => {
+                        Some(self.apply_captured(&order_ref, &payment_ref).await)
+                    }
+                    Ok(OrderOutcome::Authorized { payment_ref }) => {
+                        Some(self.apply_authorized(&order_ref, &payment_ref).await)
+                    }
+                    Ok(OrderOutcome::NotPaid) => None,
+                    Err(e) if now < intent.expires_at + LOOKUP_GRACE => {
+                        tracing::warn!(intent_id = %intent.id, error = %e, "sweep_expired: order lookup failed — will retry");
+                        continue;
+                    }
+                    Err(e) => {
+                        tracing::error!(
+                            intent_id = %intent.id,
+                            error = %e,
+                            "sweep_expired: order could not be looked up for a day — expiring it",
+                        );
+                        None
+                    }
+                };
+                if let Some(result) = applied {
+                    if let Err(e) = result {
+                        tracing::error!(intent_id = %intent.id, error = %e, "sweep_expired: could not record a payment found on the order");
+                    }
+                    continue;
+                }
+            }
+            if intent.expire().is_err() {
+                continue;
+            }
+            match self.repo.save_transition(&intent, from).await {
+                Ok(true) => {}
+                Ok(false) => continue, // a webhook moved it first
+                Err(e) => {
+                    tracing::error!(intent_id = %intent.id, error = %e, "sweep_expired: failed to save expired intent — will retry next tick");
+                    continue; // don't publish an event for a state change that didn't persist
+                }
             }
             expired_count += 1;
             let evt = Event::new(
@@ -342,15 +413,12 @@ impl PaymentIntentService {
     ///    intent): both may pass the local check, but only one claim can win.
     ///    The loser bails without ever touching the gateway.
     ///
-    /// `intent` is fetched BEFORE the claim and is deliberately never told
-    /// about the claim's `refunding` status — it stays a `Captured` snapshot
-    /// for the rest of this call. On gateway success, `intent.refund()`
-    /// transitions that snapshot to `Refunded` (its own `Captured`-only
-    /// guard is satisfied because the snapshot was never mutated). On
-    /// gateway failure, that same still-`Captured` snapshot is saved back
-    /// as-is — which is precisely the revert the claim needs: it overwrites
-    /// the DB's `refunding` row back to `captured` so the pending-refund
-    /// sweep retries it, rather than leaving it stuck.
+    /// `intent` is fetched BEFORE the claim and stays a `Captured` snapshot.
+    /// On success it becomes `Refunded`. On a failure the gateway certainly did
+    /// not act on ([`GatewayError::Rejected`]) the snapshot is saved back, which
+    /// releases the claim. On any other failure the refund may have been made,
+    /// so nothing is written: the row stays `refunding` until its lease ends,
+    /// and the gateway then sends only what the order does not show as returned.
     pub async fn refund(&self, intent_id: Uuid) -> anyhow::Result<()> {
         let mut intent = self.repo.find_by_id(intent_id).await?
             .ok_or_else(|| anyhow::anyhow!("no payment_intent {intent_id}"))?;
@@ -372,6 +440,8 @@ impl PaymentIntentService {
         }
         let gateway_payment_ref = intent.gateway_payment_ref.clone()
             .ok_or_else(|| anyhow::anyhow!("intent {intent_id} has no captured payment to refund"))?;
+        let gateway_order_ref = intent.gateway_order_ref.clone()
+            .ok_or_else(|| anyhow::anyhow!("intent {intent_id} has no gateway order reference"))?;
 
         if !self.repo.claim_for_refund(intent_id).await? {
             return Err(IntentConflict(format!(
@@ -395,7 +465,7 @@ impl PaymentIntentService {
             .unwrap_or_else(|| intent.captured_or_full())
             .min(intent.captured_or_full());
 
-        match self.gateway.refund(&gateway_payment_ref, refund_cents).await {
+        match self.gateway.refund(&gateway_order_ref, &gateway_payment_ref, refund_cents, &intent.currency).await {
             Ok(()) => {
                 intent.refund().map_err(|e| anyhow::anyhow!("{e}"))?;
                 intent.refunded_cents = Some(refund_cents);
@@ -414,21 +484,28 @@ impl PaymentIntentService {
                 }
                 Ok(())
             }
+            Err(e) if !GatewayError::is_rejected(&e) => {
+                tracing::warn!(
+                    intent_id = %intent_id,
+                    gateway_error = %e,
+                    "refund: outcome unknown — claim kept; the sweep looks again after the lease",
+                );
+                Err(e)
+            }
             Err(e) => {
-                // Revert the claim: `intent` is still the pre-claim,
-                // still-Captured snapshot (never mutated on this branch), so
-                // saving it now writes 'captured' back over the DB's
-                // 'refunding' row instead of leaving the intent stranded —
-                // `sweep_pending_refunds` needs it back at `captured` (with
-                // `refund_requested_at` still set) to retry it next tick.
+                tracing::warn!(
+                    intent_id = %intent_id,
+                    gateway_error = %e,
+                    "refund: not made — claim released for the next attempt",
+                );
+                // `intent` is still the pre-claim `Captured` snapshot, so saving
+                // it writes `captured` back over `refunding`.
                 intent.updated_at = chrono::Utc::now();
                 if let Err(save_err) = self.repo.save(&intent).await {
                     tracing::error!(
                         intent_id = %intent_id,
-                        gateway_error = %e,
                         revert_error = %save_err,
-                        "refund: gateway call failed AND reverting the 'refunding' claim also failed \
-                         — the claim lease makes it reclaimable rather than stranded",
+                        "refund: releasing the claim failed — the lease makes it reclaimable",
                     );
                 }
                 Err(e)
@@ -520,7 +597,8 @@ impl PaymentIntentService {
     }
 
     /// Called by the periodic sweep in `bootstrap.rs`, alongside
-    /// `sweep_expired`. Retries every `captured` intent with a recorded
+    /// `sweep_expired`. Retries every `captured` intent (or `refunding` one
+    /// whose lease has ended) with a recorded
     /// `refund_requested_at` — a refund `ShipmentCancelledConsumer` already
     /// asked for but never completed (the gateway call failed, or the
     /// process crashed between recording the obligation and calling the
@@ -654,7 +732,7 @@ impl PaymentIntentService {
             )).into());
         }
 
-        match self.gateway.capture(&gateway_order_ref, &gateway_payment_ref, to_capture).await {
+        match self.gateway.capture(&gateway_order_ref, &gateway_payment_ref, to_capture, &intent.currency).await {
             Ok(capture_ref) => {
                 tracing::info!(
                     intent_id = %intent_id,
@@ -804,10 +882,8 @@ impl PaymentIntentService {
     /// swallowed; the retry is safe. NI voids are same-day only, so the
     /// retry must land the same day.
     ///
-    /// See `NetworkInternationalGateway::void`'s doc comment: the wire-level
-    /// endpoint this calls is NOT confirmed against NI's docs. Publishes
-    /// `logisticos.payments.intent.voided` on success (not on an idempotent
-    /// replay).
+    /// Publishes `logisticos.payments.intent.voided` on success (not on an
+    /// idempotent replay).
     pub async fn void_intent(&self, intent_id: Uuid) -> anyhow::Result<()> {
         let mut intent = self.repo.find_by_id(intent_id).await?
             .ok_or_else(|| anyhow::anyhow!("no payment_intent {intent_id}"))?;
@@ -1003,6 +1079,21 @@ mod tests {
             Ok(())
         }
 
+        async fn save_transition(&self, intent: &PaymentIntent, from: PaymentIntentStatus) -> anyhow::Result<bool> {
+            if *self.fail_save_for.lock().unwrap() == Some(intent.id) {
+                anyhow::bail!("simulated save failure for intent {}", intent.id);
+            }
+            let mut intents = self.intents.lock().unwrap();
+            match intents.get_mut(&intent.id) {
+                Some(stored) if stored.status == from => {
+                    *stored = intent.clone();
+                    *self.save_count.lock().unwrap() += 1;
+                    Ok(true)
+                }
+                _ => Ok(false),
+            }
+        }
+
         async fn list_expired(&self, before: chrono::DateTime<Utc>) -> anyhow::Result<Vec<PaymentIntent>> {
             if let Some(overridden) = self.expired_override.lock().unwrap().clone() {
                 return Ok(overridden);
@@ -1173,6 +1264,7 @@ mod tests {
         Captured { order_ref: String, payment_ref: String },
         Authorized { order_ref: String, payment_ref: String },
         Failed { order_ref: String },
+        Ignored,
     }
 
     struct FakeGateway {
@@ -1191,6 +1283,11 @@ mod tests {
         capture_amounts: Mutex<Vec<i64>>,
         void_should_fail: bool,
         void_calls: Mutex<u32>,
+        /// What `order_outcome` answers; `Err` is a failed lookup.
+        outcome: Result<OrderOutcome, String>,
+        lookups: Mutex<u32>,
+        /// `(order_ref, payment_ref, amount_cents, currency)` per refund.
+        refund_requests: Mutex<Vec<(String, String, i64, String)>>,
     }
 
     impl FakeGateway {
@@ -1206,11 +1303,19 @@ mod tests {
                 capture_amounts: Mutex::new(Vec::new()),
                 void_should_fail: false,
                 void_calls: Mutex::new(0),
+                outcome: Ok(OrderOutcome::NotPaid),
+                lookups: Mutex::new(0),
+                refund_requests: Mutex::new(Vec::new()),
             }
         }
 
         fn with_webhook(mut self, webhook: FakeWebhook) -> Self {
             self.webhook = Mutex::new(Some(webhook));
+            self
+        }
+
+        fn with_outcome(mut self, outcome: Result<OrderOutcome, String>) -> Self {
+            self.outcome = outcome;
             self
         }
 
@@ -1286,19 +1391,27 @@ mod tests {
                 Some(FakeWebhook::Failed { order_ref }) => Ok(WebhookEvent::Failed {
                     gateway_order_ref: order_ref.clone(),
                 }),
+                Some(FakeWebhook::Ignored) => Ok(WebhookEvent::Ignored { reason: "REFUNDED".into() }),
                 None => Err(anyhow::anyhow!("test did not configure a webhook event")),
             }
         }
 
-        async fn refund(&self, _gateway_payment_ref: &str, _amount_cents: i64) -> anyhow::Result<()> {
+        async fn order_outcome(&self, _gateway_order_ref: &str) -> anyhow::Result<OrderOutcome> {
+            *self.lookups.lock().unwrap() += 1;
+            self.outcome.clone().map_err(|e| anyhow::anyhow!(e))
+        }
+
+        async fn refund(&self, order_ref: &str, payment_ref: &str, amount_cents: i64, currency: &str) -> anyhow::Result<()> {
             *self.refund_calls.lock().unwrap() += 1;
+            self.refund_requests.lock().unwrap()
+                .push((order_ref.into(), payment_ref.into(), amount_cents, currency.into()));
             if self.refund_should_fail {
-                anyhow::bail!("gateway refund failed");
+                return Err(self.failure("gateway refund failed"));
             }
             Ok(())
         }
 
-        async fn capture(&self, _gateway_order_ref: &str, _gateway_payment_ref: &str, _amount_cents: i64) -> anyhow::Result<String> {
+        async fn capture(&self, _gateway_order_ref: &str, _gateway_payment_ref: &str, _amount_cents: i64, _currency: &str) -> anyhow::Result<String> {
             self.capture_amounts.lock().unwrap().push(_amount_cents);
             *self.capture_calls.lock().unwrap() += 1;
             if self.capture_should_fail {
@@ -1339,19 +1452,23 @@ mod tests {
             unreachable!("not exercised by sweep_pending_refunds tests")
         }
 
+        async fn order_outcome(&self, _gateway_order_ref: &str) -> anyhow::Result<OrderOutcome> {
+            unreachable!("not exercised by sweep_pending_refunds tests")
+        }
+
         fn verify_webhook(&self, _headers: &reqwest::header::HeaderMap, _raw_body: &[u8]) -> anyhow::Result<WebhookEvent> {
             unreachable!("not exercised by sweep_pending_refunds tests")
         }
 
-        async fn refund(&self, gateway_payment_ref: &str, _amount_cents: i64) -> anyhow::Result<()> {
+        async fn refund(&self, _order_ref: &str, gateway_payment_ref: &str, _amount_cents: i64, _currency: &str) -> anyhow::Result<()> {
             self.calls.lock().unwrap().push(gateway_payment_ref.to_string());
             if gateway_payment_ref == self.fail_ref {
-                anyhow::bail!("gateway refund failed for {gateway_payment_ref}");
+                return Err(GatewayError::Rejected(format!("gateway refund failed for {gateway_payment_ref}")).into());
             }
             Ok(())
         }
 
-        async fn capture(&self, _gateway_order_ref: &str, _gateway_payment_ref: &str, _amount_cents: i64) -> anyhow::Result<String> {
+        async fn capture(&self, _gateway_order_ref: &str, _gateway_payment_ref: &str, _amount_cents: i64, _currency: &str) -> anyhow::Result<String> {
             unreachable!("not exercised by sweep_pending_refunds tests")
         }
 
@@ -1363,7 +1480,7 @@ mod tests {
     // ── Test helpers ─────────────────────────────────────────────────────────
 
     fn make_intent(tenant_id: Uuid) -> PaymentIntent {
-        PaymentIntent::new(
+        let mut intent = PaymentIntent::new(
             tenant_id,
             "shipping_fee",
             "shipment",
@@ -1372,11 +1489,235 @@ mod tests {
             "AED",
             "network_international",
             INTENT_TTL,
-        )
+        );
+        intent.gateway_order_ref = Some(format!("order-{}", intent.id));
+        intent
     }
 
     fn service(repo: Arc<FakeRepo>, gateway: Arc<FakeGateway>) -> PaymentIntentService {
         PaymentIntentService::new(repo, gateway, test_kafka_producer())
+    }
+
+    // ── N-Genius confirmations and late payments ─────────────────────────────
+
+    use rdkafka::consumer::{BaseConsumer, Consumer};
+    use rdkafka::Message;
+
+    async fn deliver(svc: &PaymentIntentService) {
+        svc.handle_webhook(&reqwest::header::HeaderMap::new(), b"{}").await.expect("webhook must be accepted");
+    }
+
+    /// A service plus a reader of everything it publishes.
+    fn observed(repo: Arc<FakeRepo>, gateway: Arc<FakeGateway>) -> (PaymentIntentService, BaseConsumer) {
+        let cluster: &'static _ = Box::leak(Box::new(
+            rdkafka::mocking::MockCluster::new(1).expect("mock kafka cluster"),
+        ));
+        let brokers = cluster.bootstrap_servers();
+        let topics = [
+            topics::PAYMENT_INTENT_CAPTURED,
+            topics::PAYMENT_INTENT_AUTHORIZED,
+            topics::PAYMENT_INTENT_FAILED,
+            topics::PAYMENT_INTENT_VOIDED,
+        ];
+        for t in topics {
+            cluster.create_topic(t, 1, 1).expect("topic");
+        }
+        let consumer: BaseConsumer = rdkafka::ClientConfig::new()
+            .set("bootstrap.servers", &brokers)
+            .set("group.id", "observer")
+            .create()
+            .expect("consumer");
+        let mut partitions = rdkafka::TopicPartitionList::new();
+        for t in topics {
+            partitions.add_partition_offset(t, 0, rdkafka::Offset::Beginning).expect("offset");
+        }
+        consumer.assign(&partitions).expect("assign");
+        let kafka = Arc::new(KafkaProducer::new(&brokers).expect("producer"));
+        (PaymentIntentService::new(repo, gateway, kafka), consumer)
+    }
+
+    /// Topics of every event published so far.
+    fn published(consumer: &BaseConsumer) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut quiet = 0;
+        while quiet < 10 {
+            match consumer.poll(std::time::Duration::from_millis(100)) {
+                Some(Ok(m)) => {
+                    out.push(m.topic().to_string());
+                    quiet = 0;
+                }
+                _ => quiet += 1,
+            }
+        }
+        out.sort();
+        out
+    }
+
+    fn closed_intent(repo: &FakeRepo, status: PaymentIntentStatus) -> Uuid {
+        let mut intent = make_intent(Uuid::new_v4()).with_gateway_order_ref("order-late".into());
+        intent.status = status;
+        let id = intent.id;
+        repo.seed(intent);
+        id
+    }
+
+    fn overdue_intent(repo: &FakeRepo, hours_past: i64) -> Uuid {
+        let mut intent = make_intent(Uuid::new_v4()).with_gateway_order_ref("order-due".into());
+        intent.expires_at = Utc::now() - chrono::Duration::hours(hours_past);
+        let id = intent.id;
+        repo.seed(intent);
+        id
+    }
+
+    #[tokio::test]
+    async fn an_ignored_notification_changes_nothing() {
+        let repo = Arc::new(FakeRepo::default());
+        let gateway = Arc::new(FakeGateway::new().with_webhook(FakeWebhook::Ignored));
+        deliver(&service(repo.clone(), gateway)).await;
+        assert_eq!(repo.save_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn money_taken_for_a_closed_intent_is_recorded_as_owed_back_and_returned() {
+        for status in [PaymentIntentStatus::Expired, PaymentIntentStatus::Failed] {
+            let repo = Arc::new(FakeRepo::default());
+            let id = closed_intent(&repo, status);
+            let gateway = Arc::new(FakeGateway::new().with_webhook(FakeWebhook::Captured {
+                order_ref: "order-late".into(),
+                payment_ref: "pay-late".into(),
+            }));
+            let (svc, events) = observed(repo.clone(), gateway.clone());
+
+            deliver(&svc).await;
+            deliver(&svc).await; // replay
+
+            let stored = repo.get(id);
+            assert_eq!(stored.status, PaymentIntentStatus::Captured);
+            assert_eq!(stored.gateway_payment_ref.as_deref(), Some("pay-late"));
+            assert!(stored.refund_requested_at.is_some());
+            assert_eq!(repo.save_count(), 1, "payment and obligation are one write");
+            assert_eq!(published(&events), Vec::<String>::new());
+
+            assert_eq!(svc.sweep_pending_refunds().await.unwrap(), 1);
+            assert_eq!(repo.get(id).status, PaymentIntentStatus::Refunded);
+            assert_eq!(
+                *gateway.refund_requests.lock().unwrap(),
+                vec![("order-late".to_string(), "pay-late".to_string(), 5_000, "AED".to_string())]
+            );
+            deliver(&svc).await; // replay after the money went back
+            assert_eq!(repo.get(id).status, PaymentIntentStatus::Refunded);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_hold_placed_for_a_closed_intent_is_released() {
+        for status in [PaymentIntentStatus::Expired, PaymentIntentStatus::Failed] {
+            let repo = Arc::new(FakeRepo::default());
+            let id = closed_intent(&repo, status);
+            let gateway = Arc::new(FakeGateway::new().with_webhook(FakeWebhook::Authorized {
+                order_ref: "order-late".into(),
+                payment_ref: "pay-hold".into(),
+            }));
+            let (svc, events) = observed(repo.clone(), gateway.clone());
+
+            deliver(&svc).await;
+            deliver(&svc).await; // replay
+
+            assert_eq!(repo.get(id).status, PaymentIntentStatus::Voided);
+            assert_eq!(gateway.void_calls(), 1);
+            assert_eq!(published(&events), vec![topics::PAYMENT_INTENT_VOIDED.to_string()]);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_confirmation_of_our_own_capture_is_a_no_op_while_it_is_in_flight() {
+        let repo = Arc::new(FakeRepo::default());
+        let mut intent = make_authorized_intent(Uuid::new_v4());
+        intent.status = PaymentIntentStatus::Capturing;
+        let order = intent.gateway_order_ref.clone().unwrap();
+        let payment = intent.gateway_payment_ref.clone().unwrap();
+        let id = intent.id;
+        repo.seed(intent);
+        let gateway = Arc::new(FakeGateway::new()
+            .with_webhook(FakeWebhook::Captured { order_ref: order, payment_ref: payment }));
+        let (svc, events) = observed(repo.clone(), gateway);
+
+        deliver(&svc).await;
+
+        assert_eq!(repo.get(id).status, PaymentIntentStatus::Capturing);
+        assert_eq!(repo.save_count(), 0);
+        assert_eq!(published(&events), Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    async fn the_sweep_applies_a_payment_it_finds_on_an_overdue_order() {
+        for (outcome, status, topic) in [
+            (OrderOutcome::Captured { payment_ref: "pay-found".into() }, PaymentIntentStatus::Captured, topics::PAYMENT_INTENT_CAPTURED),
+            (OrderOutcome::Authorized { payment_ref: "pay-found".into() }, PaymentIntentStatus::Authorized, topics::PAYMENT_INTENT_AUTHORIZED),
+        ] {
+            let repo = Arc::new(FakeRepo::default());
+            let id = overdue_intent(&repo, 0);
+            let gateway = Arc::new(FakeGateway::new().with_outcome(Ok(outcome)));
+            let (svc, events) = observed(repo.clone(), gateway);
+
+            assert_eq!(svc.sweep_expired().await.unwrap(), 0);
+
+            let stored = repo.get(id);
+            assert_eq!(stored.status, status);
+            assert_eq!(stored.gateway_payment_ref.as_deref(), Some("pay-found"));
+            assert_eq!(stored.refund_requested_at, None);
+            assert_eq!(published(&events), vec![topic.to_string()]);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_sweep_expires_an_order_nobody_paid() {
+        let repo = Arc::new(FakeRepo::default());
+        let id = overdue_intent(&repo, 0);
+        let gateway = Arc::new(FakeGateway::new());
+        let (svc, events) = observed(repo.clone(), gateway.clone());
+
+        assert_eq!(svc.sweep_expired().await.unwrap(), 1);
+
+        assert_eq!(repo.get(id).status, PaymentIntentStatus::Expired);
+        assert_eq!(*gateway.lookups.lock().unwrap(), 1);
+        assert_eq!(published(&events), vec![topics::PAYMENT_INTENT_FAILED.to_string()]);
+    }
+
+    #[tokio::test]
+    async fn a_failed_lookup_is_retried_for_a_day_then_the_intent_expires() {
+        for (hours, expected, count) in [
+            (23, PaymentIntentStatus::Pending, 0),
+            (25, PaymentIntentStatus::Expired, 1),
+        ] {
+            let repo = Arc::new(FakeRepo::default());
+            let id = overdue_intent(&repo, hours);
+            let gateway = Arc::new(FakeGateway::new().with_outcome(Err("gateway unreachable".into())));
+
+            assert_eq!(service(repo.clone(), gateway).sweep_expired().await.unwrap(), count);
+            assert_eq!(repo.get(id).status, expected, "{hours}h past expiry");
+        }
+    }
+
+    /// A webhook lands between the sweep reading the row and writing it.
+    #[tokio::test]
+    async fn the_sweep_does_not_overwrite_a_payment_recorded_meanwhile() {
+        let repo = Arc::new(FakeRepo::default());
+        let id = overdue_intent(&repo, 0);
+        repo.set_expired_override(vec![repo.get(id)]);
+        let mut paid = repo.get(id);
+        paid.capture("pay-raced".into()).unwrap();
+        repo.seed(paid);
+
+        for outcome in [OrderOutcome::NotPaid, OrderOutcome::Captured { payment_ref: "pay-raced".into() }] {
+            let gateway = Arc::new(FakeGateway::new().with_outcome(Ok(outcome)));
+            let (svc, events) = observed(repo.clone(), gateway);
+            assert_eq!(svc.sweep_expired().await.unwrap(), 0);
+            let stored = repo.get(id);
+            assert_eq!(stored.status, PaymentIntentStatus::Captured);
+            assert_eq!(stored.gateway_payment_ref.as_deref(), Some("pay-raced"));
+            assert_eq!(published(&events), Vec::<String>::new());
+        }
     }
 
     // ── create_intent ────────────────────────────────────────────────────────
@@ -1475,74 +1816,48 @@ mod tests {
 
     // ── handle_webhook: Failed ───────────────────────────────────────────────
 
+    /// One order can take several attempts, so a declined one decides nothing:
+    /// the expiry sweep closes the intent if none of them succeeds.
     #[tokio::test]
-    async fn handle_webhook_failed_transitions_the_found_intent_to_failed() {
+    async fn a_declined_attempt_leaves_an_open_intent_open_and_a_later_success_is_paid() {
         let repo = Arc::new(FakeRepo::default());
-        let tenant_id = Uuid::new_v4();
-        let intent = make_intent(tenant_id).with_gateway_order_ref("order-ref-3".into());
-        let intent_id = intent.id;
+        let intent = make_intent(Uuid::new_v4()).with_gateway_order_ref("order-retry".into());
+        let id = intent.id;
         repo.seed(intent);
+        let gateway = Arc::new(FakeGateway::new().with_webhook(FakeWebhook::Failed { order_ref: "order-retry".into() }));
+        let svc = service(repo.clone(), gateway.clone());
 
-        let gateway = Arc::new(FakeGateway::new().with_webhook(FakeWebhook::Failed {
-            order_ref: intent_id.to_string(),
-        }));
-        let svc = service(repo.clone(), gateway);
-        let headers = reqwest::header::HeaderMap::new();
+        deliver(&svc).await;
+        assert_eq!(repo.get(id).status, PaymentIntentStatus::Pending);
 
-        svc.handle_webhook(&headers, b"{}").await.expect("failed webhook must apply");
-
-        let stored = repo.get(intent_id);
-        assert_eq!(stored.status, PaymentIntentStatus::Failed);
+        *gateway.webhook.lock().unwrap() =
+            Some(FakeWebhook::Captured { order_ref: "order-retry".into(), payment_ref: "pay-2".into() });
+        deliver(&svc).await;
+        let stored = repo.get(id);
+        assert_eq!(stored.status, PaymentIntentStatus::Captured);
+        assert_eq!(stored.refund_requested_at, None, "a paid retry is kept, not refunded");
     }
 
-    // Gap 3 (money-safety review): `PaymentIntent::fail()` used to fall
-    // through its `_ => {}` catch-all for `Expired`, so a "declined" webhook
-    // arriving after our own sweep had already expired the intent silently
-    // re-transitioned Expired -> Failed — and `apply_failed` would then
-    // publish a SECOND `payment.intent.failed` event for the same intent
-    // (it doesn't check whether `fail()` actually changed anything before
-    // publishing). `Expired` is now terminal, the same way `Captured` and
-    // `Refunded` already were, so this webhook is rejected before it ever
-    // reaches `repo.save`/`kafka.publish_event` — zero of either happen.
-    //
-    // This intentionally surfaces as `WebhookError::Internal` (5xx, NI
-    // retries) rather than `::Rejected` — see that type's doc comment: this
-    // service doesn't currently distinguish "permanently un-actionable
-    // failure classification" from "transient infra failure" beyond the one
-    // `UnknownIntentError` special case, and extending that is out of scope
-    // here. NI's retry policy is bounded, and the alternative (silently
-    // succeeding with a duplicate event) is the actual money-safety bug this
-    // closes; order-intake's own consumer (`payment_consumer.rs::handle_failed`)
-    // is separately idempotent via `shipment.can_cancel()`, so even a
-    // hypothetical redelivery of the ORIGINAL (pre-expiry) failed event can
-    // never cancel the same shipment twice.
     #[tokio::test]
-    async fn handle_webhook_failed_on_an_already_expired_intent_is_rejected() {
-        let repo = Arc::new(FakeRepo::default());
-        let tenant_id = Uuid::new_v4();
-        let mut intent = make_intent(tenant_id).with_gateway_order_ref("order-ref-4".into());
-        intent.expire().unwrap();
-        assert_eq!(intent.status, PaymentIntentStatus::Expired);
-        let intent_id = intent.id;
-        repo.seed(intent);
-        let saves_before = repo.save_count();
+    async fn a_declined_attempt_on_a_closed_or_paid_intent_changes_nothing() {
+        for status in [
+            PaymentIntentStatus::Expired,
+            PaymentIntentStatus::Failed,
+            PaymentIntentStatus::Captured,
+            PaymentIntentStatus::Authorized,
+        ] {
+            let repo = Arc::new(FakeRepo::default());
+            let mut intent = make_intent(Uuid::new_v4()).with_gateway_order_ref("order-ref-4".into());
+            intent.status = status;
+            let id = intent.id;
+            repo.seed(intent);
+            let gateway = Arc::new(FakeGateway::new().with_webhook(FakeWebhook::Failed { order_ref: "order-ref-4".into() }));
 
-        let gateway = Arc::new(FakeGateway::new().with_webhook(FakeWebhook::Failed {
-            order_ref: intent_id.to_string(),
-        }));
-        let svc = service(repo.clone(), gateway);
-        let headers = reqwest::header::HeaderMap::new();
+            deliver(&service(repo.clone(), gateway)).await;
 
-        let err = svc.handle_webhook(&headers, b"{}").await
-            .expect_err("fail() must now reject an already-Expired intent");
-        assert!(
-            matches!(err, WebhookError::Internal(_)),
-            "not UnknownIntentError, so this classifies Internal (retry) — see the test doc comment above"
-        );
-
-        let stored = repo.get(intent_id);
-        assert_eq!(stored.status, PaymentIntentStatus::Expired, "must remain Expired, not silently move to Failed");
-        assert_eq!(repo.save_count(), saves_before, "rejected before any save — and therefore before any event publish");
+            assert_eq!(repo.get(id).status, status);
+            assert_eq!(repo.save_count(), 0);
+        }
     }
 
     // ── handle_webhook: error classification (Rejected vs Internal) ────────
@@ -2014,7 +2329,7 @@ mod tests {
         intent.capture("ni-txn-down".into()).unwrap();
         let id = intent.id;
         repo.seed(intent);
-        let gateway = Arc::new(FakeGateway::new().with_refund_failure());
+        let gateway = Arc::new(FakeGateway::new().with_refund_failure().rejecting());
         let svc = service(repo.clone(), gateway.clone());
 
         let err = svc.refund_intent(id, None, "x").await.expect_err("gateway is down");
@@ -2051,7 +2366,7 @@ mod tests {
         let intent_id = intent.id;
         repo.seed(intent);
 
-        let gateway = Arc::new(FakeGateway::new().with_refund_failure());
+        let gateway = Arc::new(FakeGateway::new().with_refund_failure().rejecting());
         let svc = service(repo.clone(), gateway.clone());
 
         let saves_before = repo.save_count();
@@ -2066,6 +2381,56 @@ mod tests {
         let stored = repo.get(intent_id);
         assert_eq!(stored.status, PaymentIntentStatus::Captured, "must remain captured, not stuck in refunding, not silently refunded");
         assert!(stored.refund_requested_at.is_some(), "the refund obligation must survive the revert so the sweep can retry it");
+    }
+
+    fn refund_owed(repo: &FakeRepo) -> Uuid {
+        let mut intent = make_intent(Uuid::new_v4());
+        intent.capture(format!("ni-txn-{}", intent.id)).unwrap();
+        let id = intent.id;
+        repo.seed(intent);
+        id
+    }
+
+    #[tokio::test]
+    async fn a_refused_refund_gives_the_claim_back_and_can_be_retried_at_once() {
+        let repo = Arc::new(FakeRepo::default());
+        let id = refund_owed(&repo);
+        let refusing = Arc::new(FakeGateway::new().with_refund_failure().rejecting());
+        service(repo.clone(), refusing).refund_intent(id, None, "x").await.expect_err("refused");
+        assert_eq!(repo.get(id).status, PaymentIntentStatus::Captured);
+
+        let healthy = Arc::new(FakeGateway::new());
+        service(repo.clone(), healthy.clone()).refund_intent(id, None, "x").await.expect("retry");
+        assert_eq!(repo.get(id).status, PaymentIntentStatus::Refunded);
+        assert_eq!(healthy.refund_calls(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_unclear_refund_is_not_sent_again_until_the_lease_ends() {
+        let repo = Arc::new(FakeRepo::default());
+        let id = refund_owed(&repo);
+        let unclear = Arc::new(FakeGateway::new().with_refund_failure());
+        let svc = service(repo.clone(), unclear.clone());
+        svc.refund_intent(id, None, "x").await.expect_err("no clear answer");
+
+        let held = repo.get(id);
+        assert_eq!(held.status, PaymentIntentStatus::Refunding);
+        assert_eq!(held.refund_requested_cents, Some(5_000), "the obligation stays");
+        assert!(held.refund_requested_at.is_some());
+
+        let healthy = Arc::new(FakeGateway::new());
+        let svc = service(repo.clone(), healthy.clone());
+        assert!(is_conflict(&svc.refund_intent(id, None, "x").await.unwrap_err()));
+        assert!(is_conflict(&svc.refund(id).await.unwrap_err()));
+        assert_eq!(svc.sweep_pending_refunds().await.unwrap(), 0);
+        assert_eq!(healthy.refund_calls(), 0);
+
+        repo.intents.lock().unwrap().get_mut(&id).unwrap().updated_at =
+            Utc::now() - chrono::Duration::minutes(LEASE_MINUTES + 1);
+        assert_eq!(svc.sweep_pending_refunds().await.unwrap(), 1);
+        assert_eq!(svc.sweep_pending_refunds().await.unwrap(), 0);
+        assert_eq!(repo.get(id).status, PaymentIntentStatus::Refunded);
+        assert_eq!(healthy.refund_calls(), 1);
     }
 
     // ── refund: atomic claim (Gap 2) ────────────────────────────────────────
