@@ -28,7 +28,7 @@ import {
   Zap,
   Menu,
   X,
-  Container, Bike, QrCode, BadgePercent } from "lucide-react";
+  Container, Bike, QrCode, BadgePercent, PackageOpen } from "lucide-react";
 import { cn } from "@/lib/design-system/cn";
 import { DriverRosterProvider } from "@/context/driver-roster-context";
 import { usePermissions } from "@/hooks/usePermissions";
@@ -59,6 +59,7 @@ interface DashboardLayoutProps {
 const NAV_ITEMS: NavItem[] = [
   { label: "Dispatch Console", href: "/dispatch",    icon: Map,        requiredPermission: "dispatch:view"      },
   { label: "Shipments",        href: "/shipments",   icon: Package,    requiredPermission: "shipments:read"     },
+  { label: "Box Orders",       href: "/box-orders",  icon: PackageOpen, requiredPermission: "shipments:update" },
   { label: "Drivers",          href: "/drivers",     icon: Users,      requiredPermission: "drivers:read"       },
   // Separate from Drivers on purpose: those are driver-ops employees on
   // routes; these are field-ops gig couriers (ADR-0015). Two services, two
@@ -99,6 +100,7 @@ const PAGE_TITLE_MAP: Record<string, string> = {
   "/dispatch":   "Dispatch Console",
   "/shipments":  "Shipments",
   "/drivers":    "Drivers",
+  "/box-orders": "Box Orders",
   "/compliance": "Compliance",
   "/fleet":      "Fleet",
   "/hubs":       "Hubs",

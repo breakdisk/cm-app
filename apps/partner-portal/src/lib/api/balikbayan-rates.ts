@@ -102,6 +102,16 @@ export interface AddOnService {
   description: string;
 }
 
+// ── Packing (empty boxes delivered first) ─────────────────────────────────────
+
+/** Amounts in major units of `currency`, like the other prices on the card. */
+export interface PackingSettings {
+  currency: string;
+  box_prices: Record<string, number>;   // by BoxSize.id; absent = not sold
+  delivery_fee: number;
+  taken_off_shipping: boolean;
+}
+
 // ── Root document ──────────────────────────────────────────────────────────────
 
 export interface BalikbayanRates {
@@ -116,6 +126,8 @@ export interface BalikbayanRates {
   volumetric_groups: VolumetricGroup[];
   bundles: BoxBundle[];
   addons: AddOnService[];
+  /** Null or absent = this partner sells no packing. */
+  packing?: PackingSettings | null;
   updated_at: string;
   /** Version of the saved card; absent when nothing is saved. Sent back on save. */
   version?: number;
