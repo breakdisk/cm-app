@@ -1104,7 +1104,8 @@ async fn packing_cash_is_on_the_driver_once_with_a_receipt_and_nothing_for_a_mer
 
     // Handing it in clears the driver, together with a merchant's cash taken after.
     let finance = app.token(tenant, "finance", None);
-    let shipment = app.deliver(tenant, driver, 1_000).await;
+    let shop = app_sourced(app.pool.clone(), app.merchant, Arc::new(Intake(app.merchant, None)));
+    let shipment = shop.deliver(tenant, driver, 1_000).await;
     let (status, body) = app.hand_in(&finance, driver, 4_500, "packing").await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(!app.handed_in(shipment).await, "the older packing cash is paid first");
