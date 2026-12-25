@@ -3,74 +3,34 @@ Network International's wire format, checked against a real sandbox.
 
     python scripts/ni-sandbox-verify.py
 
-Everything in `services/payments/src/infrastructure/external/network_international.rs`
-follows N-Genius's *documented* hosted-order pattern. None of it has ever been
-run against NI. This script is the one step nothing in the repo can substitute
-for, reduced to a single command.
+It signs in and creates an order the way
+services/payments/src/infrastructure/external/network_international.rs does:
 
-The question that matters most:
+  1. POST /identity/auth/access-token with `Authorization: Basic <API key as
+     given>` and an empty body, which returns a short-lived access token.
+  2. POST /transactions/outlets/<outlet>/orders with that token as Bearer and
+     the vnd.ni-payment.v2+json media type.
 
-    When NI calls our webhook, is `orderReference` *our* merchant_order_reference
-    (the payment_intents.id we send) or *NI's own* order reference (what it
-    returns as `reference`)?
+It then prints NI's order `reference` next to the merchantOrderReference sent,
+and reports any field the adapter reads that is missing.
 
-The adapter originally assumed the former and parsed it as a UUID. If that
-assumption is wrong, every capture webhook fails while customers are charged.
-`find_by_order_ref` now resolves either convention, so the integration is safe
-regardless -- but which one NI actually uses is still unknown, and it decides
-whether `gateway_order_ref` is load-bearing or dead weight.
-
-What this does:
-  1. Creates a real sandbox order, exactly as `create_session` does.
-  2. Prints NI's `reference` next to the merchant reference we sent, so you can
-     see at a glance whether they differ.
-  3. Dumps the full response, so any field name that has drifted from what the
-     adapter deserializes (`_links.payment.href`, `reference`) shows up as a
-     mismatch rather than a runtime surprise.
-  4. Optionally verifies a captured webhook body piped in on stdin: recomputes
-     the HMAC the way `verify_webhook` does and reports whether the signature
-     scheme matches.
-
-NOTE on webhook verification mode: this script only ever checks the HMAC
-scheme (step 4). NI's own webhook configuration UI actually asks for a
-"Header Key" / "Header Value" pair as well as (separately) an "Encryption
-Key" -- if the sandbox's webhook config was set up with a Header Key/Value
-pair, NI will attach that pair as a static header to every call instead of
-(or possibly in addition to) signing the body, and step 4 here will report a
-mismatch even though the webhook is legitimate. Check what the portal's
-webhook config actually has configured before trusting a step-4 mismatch as
-proof the HMAC scheme is wrong. Either way, `services/payments` must be
-configured to match: NETWORK_INTERNATIONAL__WEBHOOK_SECRET for HMAC mode, or
-NETWORK_INTERNATIONAL__WEBHOOK_HEADER_KEY + ..._WEBHOOK_HEADER_VALUE for the
-static-header mode -- see `verify_webhook` in
-services/payments/src/infrastructure/external/network_international.rs.
+Webhooks are not body-signed, so there is nothing to recompute here: NI sends
+the header entered in its portal (Header Key `X-Webhook-Secret` in NI's guide,
+Header Value your secret). Give the service the same pair as
+NETWORK_INTERNATIONAL__WEBHOOK_HEADER_KEY / ..._HEADER_VALUE. With an
+"Encryption Key" set in the portal the body is also AES-256-CBC encrypted:
+NETWORK_INTERNATIONAL__WEBHOOK_ENCRYPTION_KEY.
 
 Creates one sandbox order. Charges nothing, captures nothing. Sandbox only --
 it refuses to run against a base URL that does not look like a sandbox unless
 you set NI_VERIFY_ALLOW_PROD=1.
 
 Configuration (the same names the service uses, so a working .env just works):
-    NETWORK_INTERNATIONAL__BASE_URL        e.g. https://api-gateway.sandbox.ngenius-payments.com
+    NETWORK_INTERNATIONAL__BASE_URL    e.g. https://api-gateway.sandbox.ngenius-payments.com
     NETWORK_INTERNATIONAL__API_KEY
     NETWORK_INTERNATIONAL__OUTLET_REF
-    NETWORK_INTERNATIONAL__WEBHOOK_SECRET  only needed for step 4
-
-NOTE on the webhook body itself: per NI's published docs (not yet checked
-against a live sandbox), the real webhook payload is *nested*
-(`order.reference`, `order._embedded.payment[0].state`, ...), not the flat
-`{status, orderReference, transactionReference}` shape step 4 above assumes --
-`verify_webhook` in network_international.rs now parses tolerantly with
-fallbacks for both shapes, and logs the payload's top-level JSON keys at INFO
-on every call, so a real webhook's true shape shows up in the payments logs
-regardless of what step 4 here prints. The body may also be AES-256-CBC
-encrypted if NI's portal has an "Encryption Key" configured -- set
-NETWORK_INTERNATIONAL__WEBHOOK_ENCRYPTION_KEY (32 characters) to match if so;
-this script does not attempt to decrypt.
 """
 
-import base64
-import hashlib
-import hmac
 import json
 import os
 import sys
@@ -81,7 +41,6 @@ import urllib.request
 BASE_URL = os.environ.get("NETWORK_INTERNATIONAL__BASE_URL", "").rstrip("/")
 API_KEY = os.environ.get("NETWORK_INTERNATIONAL__API_KEY", "")
 OUTLET_REF = os.environ.get("NETWORK_INTERNATIONAL__OUTLET_REF", "")
-WEBHOOK_SECRET = os.environ.get("NETWORK_INTERNATIONAL__WEBHOOK_SECRET", "")
 
 
 def die(msg):
@@ -89,21 +48,36 @@ def die(msg):
     sys.exit(1)
 
 
-def post_json(url, payload, api_key):
-    body = json.dumps(payload).encode()
-    req = urllib.request.Request(url, data=body, method="POST")
-    req.add_header("Content-Type", "application/json")
-    req.add_header("Accept", "application/json")
-    # Mirrors reqwest's `.bearer_auth(api_key)` in the adapter.
-    req.add_header("Authorization", "Bearer " + api_key)
+def send(url, data, headers):
+    req = urllib.request.Request(url, data=data, method="POST", headers=headers)
     try:
         with urllib.request.urlopen(req, timeout=30) as resp:
             return resp.status, json.loads(resp.read().decode())
     except urllib.error.HTTPError as e:
-        raw = e.read().decode(errors="replace")
-        # The adapter captures the error body too. If this comes back
-        # unreadable, production debugging of a declined charge is just as blind.
-        return e.code, raw
+        return e.code, e.read().decode(errors="replace")
+
+
+def sign_in():
+    status, resp = send(
+        BASE_URL + "/identity/auth/access-token",
+        b"",
+        {
+            "Authorization": "Basic " + API_KEY,
+            "Content-Type": "application/vnd.ni-identity.v1+json",
+        },
+    )
+    if status != 200 or not isinstance(resp, dict) or "access_token" not in resp:
+        die("Sign-in failed with status " + str(status) + ".")
+    return resp["access_token"]
+
+
+def post_payment(url, payload, token):
+    media = "application/vnd.ni-payment.v2+json"
+    return send(
+        url,
+        json.dumps(payload).encode(),
+        {"Authorization": "Bearer " + token, "Content-Type": media, "Accept": media},
+    )
 
 
 def main():
@@ -131,14 +105,14 @@ def main():
     payload = {
         "action": "SALE",
         "amount": {"currencyCode": "AED", "value": 2200},
-        "merchant_order_reference": merchant_ref,
-        "merchant_attributes": {"redirectUrl": "https://example.invalid/payment/return"},
+        "merchantOrderReference": merchant_ref,
+        "merchantAttributes": {"redirectUrl": "https://example.invalid/payment/return"},
     }
 
     print("POST " + url)
-    print("  merchant_order_reference we sent: " + merchant_ref + "\n")
+    print("  merchantOrderReference we sent: " + merchant_ref + "\n")
 
-    status, resp = post_json(url, payload, API_KEY)
+    status, resp = post_payment(url, payload, sign_in())
     if status >= 400 or not isinstance(resp, dict):
         die("NI returned " + str(status) + ":\n\n" + str(resp))
 
@@ -159,63 +133,14 @@ def main():
         print("            send the customer.")
 
     print("What to compare when the webhook arrives:")
-    print("  our merchant_order_reference : " + merchant_ref)
+    print("  our merchantOrderReference : " + merchant_ref)
     print("  NI's own `reference`         : " + str(ni_reference))
     print()
-    print("  If the webhook's `orderReference` equals the first, NI echoes our")
-    print("  reference and the UUID path in find_by_order_ref is the live one.")
-    print("  If it equals the second, the gateway_order_ref fallback is what")
-    print("  carries every capture -- load-bearing, not belt-and-braces.")
-    print()
-    print("  Either way payments logs which path resolved it, at INFO.")
-
     if checkout:
         print("\n  Pay the sandbox order here to fire a real webhook:\n    " + checkout)
 
-    if not WEBHOOK_SECRET:
-        print(
-            "\n  (Set NETWORK_INTERNATIONAL__WEBHOOK_SECRET and pipe a captured"
-            "\n   webhook body in on stdin to check the signature too.)"
-        )
-        return
 
-    if sys.stdin.isatty():
-        return
-
-    raw = sys.stdin.buffer.read()
-    if not raw.strip():
-        return
-
-    # Exactly what verify_webhook does: HMAC-SHA256 over the raw body, base64.
-    computed = base64.b64encode(
-        hmac.new(WEBHOOK_SECRET.encode(), raw, hashlib.sha256).digest()
-    ).decode()
-    print("\nWebhook body signature check")
-    print("  expected x-ni-signature: " + computed)
-    print("  Compare against the header NI actually sent. If the value matches")
-    print("  but the header name differs, fix the header name in verify_webhook.")
-    print("  If the value differs, NI signs something other than the raw body --")
-    print("  or, if the portal's webhook config has a Header Key/Value pair set,")
-    print("  NI may be sending that static header instead of signing the body at")
-    print("  all. Check the headers on the actual webhook request before assuming")
-    print("  the HMAC scheme itself is wrong.")
-
-    try:
-        parsed = json.loads(raw)
-    except json.JSONDecodeError:
-        return
-    order_ref = parsed.get("orderReference")
-    if order_ref:
-        print("\n  webhook orderReference: " + str(order_ref))
-        try:
-            uuid.UUID(str(order_ref))
-            print("  -> parses as a UUID: NI echoes our merchant reference.")
-        except ValueError:
-            print("  -> not a UUID: NI sends its own reference, so the")
-            print("     gateway_order_ref fallback is what makes capture work.")
-
-
-def verify_partial_capture(order_ref, payment_ref, authorized_value, api_key):
+def verify_partial_capture(order_ref, payment_ref, authorized_value):
     """Ask NI the one question ADR-0017's foodcourt case turns on.
 
     A foodcourt basket authorizes the whole table, then some stalls accept and
@@ -252,7 +177,9 @@ def verify_partial_capture(order_ref, payment_ref, authorized_value, api_key):
     print("  authorized: " + str(authorized_value))
     print("  capturing:  " + str(partial) + "  (deliberately less)")
 
-    status, body = post_json(url, {"amount": {"value": partial}}, api_key)
+    status, body = post_payment(
+        url, {"amount": {"currencyCode": "AED", "value": partial}}, sign_in()
+    )
     print("  HTTP " + str(status))
     print("  " + (json.dumps(body)[:900] if isinstance(body, dict) else str(body)[:900]))
 
@@ -284,4 +211,4 @@ if __name__ == "__main__":
         parts = probe.split(":")
         if len(parts) != 3 or not parts[2].isdigit():
             die("NI_VERIFY_CAPTURE must be <orderRef>:<paymentRef>:<authorizedValue>")
-        verify_partial_capture(parts[0], parts[1], int(parts[2]), API_KEY)
+        verify_partial_capture(parts[0], parts[1], int(parts[2]))

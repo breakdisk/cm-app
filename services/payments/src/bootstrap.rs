@@ -132,8 +132,7 @@ pub async fn run() -> anyhow::Result<()> {
         }
         None => {
             tracing::warn!(
-                "NETWORK_INTERNATIONAL__BASE_URL, NETWORK_INTERNATIONAL__API_KEY, \
-                 NETWORK_INTERNATIONAL__WEBHOOK_SECRET, NETWORK_INTERNATIONAL__OUTLET_REF \
+                "NETWORK_INTERNATIONAL__API_KEY and NETWORK_INTERNATIONAL__OUTLET_REF \
                  not set — online card payment is DISABLED (POST /v1/internal/payments/intents, \
                  POST /v1/internal/payments/intents/:id/capture, \
                  POST /v1/internal/payments/intents/:id/void, and \

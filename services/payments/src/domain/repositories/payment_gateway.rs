@@ -4,7 +4,7 @@
 
 use async_trait::async_trait;
 
-/// How a gateway `capture`/`void` failed, as far as the adapter can tell.
+/// How a gateway `capture`/`void`/`refund` failed, as far as the adapter can tell.
 /// Carried inside the `anyhow::Error` the gateway returns; see
 /// [`GatewayError::is_rejected`].
 ///
@@ -101,18 +101,44 @@ pub enum WebhookEvent {
     /// `network_international.rs::parse_webhook_body`.
     Authorized { gateway_order_ref: String, gateway_payment_ref: String },
     Failed { gateway_order_ref: String },
+    /// A genuine notification that changes nothing here (refunds, order
+    /// closed, event names we do not act on). Answered 200.
+    Ignored { reason: String },
+}
+
+/// Where a gateway order stands when we ask, rather than wait to be told.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OrderOutcome {
+    /// The money has been taken.
+    Captured { payment_ref: String },
+    /// A hold is in place on an `AUTH` order.
+    Authorized { payment_ref: String },
+    /// No attempt on the order has succeeded (or there is no such order).
+    NotPaid,
 }
 
 #[async_trait]
 pub trait PaymentGateway: Send + Sync {
     async fn create_session(&self, req: CreateSessionRequest<'_>) -> anyhow::Result<GatewaySession>;
 
-    /// Verifies the webhook's authenticity (signature check) and parses it.
-    /// Returns `Err` for a payload that fails signature verification — the
+    /// Verifies the webhook's authenticity (the secret header) and parses it.
+    /// Returns `Err` for a payload that fails verification — the
     /// caller must never act on an unverified webhook.
     fn verify_webhook(&self, headers: &reqwest::header::HeaderMap, raw_body: &[u8]) -> anyhow::Result<WebhookEvent>;
 
-    async fn refund(&self, gateway_payment_ref: &str, amount_cents: i64) -> anyhow::Result<()>;
+    /// Makes the total returned on a payment `amount_cents`: what the gateway
+    /// already shows is not sent again. A failure is [`GatewayError::Rejected`]
+    /// only when the gateway certainly did not act.
+    async fn refund(
+        &self,
+        gateway_order_ref: &str,
+        gateway_payment_ref: &str,
+        amount_cents: i64,
+        currency: &str,
+    ) -> anyhow::Result<()>;
+
+    /// Asks the gateway where an order stands.
+    async fn order_outcome(&self, gateway_order_ref: &str) -> anyhow::Result<OrderOutcome>;
 
     /// Captures funds previously ring-fenced by an `Authorize` session.
     /// Returns the gateway's own capture reference (logged for
@@ -125,13 +151,10 @@ pub trait PaymentGateway: Send + Sync {
         gateway_order_ref: &str,
         gateway_payment_ref: &str,
         amount_cents: i64,
+        currency: &str,
     ) -> anyhow::Result<String>;
 
-    /// Releases an authorization hold that was never captured. See
-    /// `network_international.rs`'s doc comment on its `void` implementation
-    /// for an explicit callout: the wire-level endpoint for this specific
-    /// operation (reversing an *authorization*, as opposed to voiding an
-    /// already-made *capture*) is NOT confirmed against NI's docs — treat a
-    /// failure here as requiring investigation, not routine retry noise.
+    /// Releases an authorization hold that was never captured. A failure
+    /// leaves the customer's funds held, so it needs looking at.
     async fn void(&self, gateway_order_ref: &str, gateway_payment_ref: &str) -> anyhow::Result<()>;
 }

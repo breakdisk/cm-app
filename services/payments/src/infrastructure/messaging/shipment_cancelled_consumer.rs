@@ -21,16 +21,15 @@
 //! and are retried: nothing has happened yet that a second run could repeat.
 //!
 //! `PaymentIntentService::refund` marks the intent `Refunded` locally only
-//! *after* the gateway call succeeds, so a failed refund leaves the intent
-//! `Captured`. Before this money-safety fix, that was the end of the story —
-//! nothing ever looked at the intent again, so the customer stayed charged
-//! for a cancelled shipment. The real backstop now exists:
+//! *after* the gateway call succeeds. A refused refund leaves the intent
+//! `Captured`; one with no clear answer leaves it `refunding` until the claim's
+//! lease ends. The backstop for both:
 //! `intent_repo.mark_refund_requested` (below) durably records the
 //! obligation, **before** the gateway call is attempted — so it survives a
 //! crash mid-call, not only a call that returns an error — and
 //! `PaymentIntentService::sweep_pending_refunds` (spawned in `bootstrap.rs`
-//! on an interval, symmetric to `sweep_expired`) retries every intent still
-//! `Captured` with that field set. The `error!` log below is what makes a
+//! on an interval, symmetric to `sweep_expired`) retries every such intent
+//! with that field set. The `error!` log below is what makes a
 //! given failure visible immediately; the sweep is what makes it eventually
 //! self-healing.
 
@@ -148,8 +147,7 @@ async fn handle(
             "refund failed after shipment cancellation — needs manual follow-up",
         );
         // Deliberately Ok(()) here — see the module doc comment. The obligation
-        // is recorded and the intent stays Captured, so the pending-refund
-        // sweep picks it up.
+        // is recorded, so the pending-refund sweep picks it up.
     } else {
         tracing::info!(shipment_id = %shipment_id, intent_id = %intent.id, "refunded captured shipping_fee intent for cancelled shipment");
     }
@@ -202,6 +200,17 @@ mod tests {
 
     #[async_trait]
     impl PaymentIntentRepository for FakeRepo {
+        async fn save_transition(&self, intent: &PaymentIntent, from: crate::domain::entities::PaymentIntentStatus) -> anyhow::Result<bool> {
+            let mut intents = self.intents.lock().unwrap();
+            match intents.get_mut(&intent.id) {
+                Some(stored) if stored.status == from => {
+                    *stored = intent.clone();
+                    Ok(true)
+                }
+                _ => Ok(false),
+            }
+        }
+
         async fn find_by_id(&self, id: Uuid) -> anyhow::Result<Option<PaymentIntent>> {
             Ok(self.intents.lock().unwrap().get(&id).cloned())
         }
@@ -320,6 +329,10 @@ mod tests {
 
     #[async_trait]
     impl PaymentGateway for FakeGateway {
+        async fn order_outcome(&self, _gateway_order_ref: &str) -> anyhow::Result<crate::domain::repositories::payment_gateway::OrderOutcome> {
+            unreachable!("not exercised by these tests")
+        }
+
         async fn create_session(&self, _req: CreateSessionRequest<'_>) -> anyhow::Result<GatewaySession> {
             unreachable!("not exercised by these tests")
         }
@@ -328,15 +341,19 @@ mod tests {
             unreachable!("not exercised by these tests")
         }
 
-        async fn refund(&self, gateway_payment_ref: &str, amount_cents: i64) -> anyhow::Result<()> {
+        async fn refund(&self, _order_ref: &str, gateway_payment_ref: &str, amount_cents: i64, _currency: &str) -> anyhow::Result<()> {
             self.refund_calls.lock().unwrap().push((gateway_payment_ref.to_string(), amount_cents));
             if self.refund_should_fail {
-                anyhow::bail!("gateway refund failed");
+                // A definite refusal: the claim is given back and the sweep retries.
+                return Err(crate::domain::repositories::payment_gateway::GatewayError::Rejected(
+                    "gateway refund failed".into(),
+                )
+                .into());
             }
             Ok(())
         }
 
-        async fn capture(&self, _gateway_order_ref: &str, _gateway_payment_ref: &str, _amount_cents: i64) -> anyhow::Result<String> {
+        async fn capture(&self, _gateway_order_ref: &str, _gateway_payment_ref: &str, _amount_cents: i64, _currency: &str) -> anyhow::Result<String> {
             unreachable!("not exercised by these tests")
         }
 
@@ -359,6 +376,7 @@ mod tests {
             INTENT_TTL,
         );
         intent.capture(format!("ni-txn-{}", intent.id)).unwrap();
+        intent.gateway_order_ref = Some(format!("order-{}", intent.id));
         intent
     }
 
