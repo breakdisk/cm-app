@@ -26,7 +26,7 @@ import {
 } from "react-native";
 import { LinearGradient } from "expo-linear-gradient";
 import { Ionicons } from "@expo/vector-icons";
-import * as Location from "expo-location";
+import { NoPlaceError, currentPlace, pinFits, type Place } from "../../lib/currentPlace";
 import * as priceService from "../../services/api/price";
 import { usePrice } from "./usePrice";
 import { PriceSummary } from "./PriceSummary";
@@ -327,7 +327,7 @@ export function BookingScreen({ route }: { route?: any }) {
   const [senderCity,    setSenderCity]    = useState("");
   const [senderZip,     setSenderZip]     = useState("");
   const [senderCountry, setSenderCountry] = useState("PH");
-  const [pickupCoords,  setPickupCoords]  = useState<{ lat: number; lng: number } | null>(null);
+  const [pickupPlace,   setPickupPlace]   = useState<Place | null>(null);
 
   // ── Step 2 — Receiver
   const [receiverName,    setReceiverName]    = useState("");
@@ -451,32 +451,24 @@ export function BookingScreen({ route }: { route?: any }) {
   const passport = usePassport(isIntl && step === 4, !!isConnected);
 
   // ── GPS ──────────────────────────────────────────────────────────────────
+  // Dropped once the address typed is another place.
+  const pickupCoords = pickupPlace
+    && pinFits(pickupPlace, { line1: senderAddress, city: senderCity, country: senderCountry }) ? pickupPlace : null;
 
   async function useMyLocation() {
     setLocLoading(true);
     try {
-      const { status } = await Location.requestForegroundPermissionsAsync();
-      if (status !== "granted") {
-        Alert.alert("Permission needed", "Allow location access so the driver can find you for pickup.");
-        return;
-      }
-      const pos = await Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.High });
-      const { latitude, longitude } = pos.coords;
-      setPickupCoords({ lat: latitude, lng: longitude });
-
-      const geo = await Location.reverseGeocodeAsync({ latitude, longitude });
-      if (geo.length > 0) {
-        const g = geo[0];
-        const street = [g.streetNumber, g.street].filter(Boolean).join(" ");
-        if (street)        setSenderAddress(street);
-        if (g.city)        setSenderCity(g.city);
-        if (g.postalCode)  setSenderZip(g.postalCode);
-        // Map expo's isoCountryCode to our country code
-        if (g.isoCountryCode) setSenderCountry(g.isoCountryCode);
-      }
+      const found = await currentPlace();
+      if (!found) return;
+      setPickupPlace(found);
+      if (found.line1)   setSenderAddress(found.line1);
+      if (found.city)    setSenderCity(found.city);
+      if (found.zip)     setSenderZip(found.zip);
+      if (found.country) setSenderCountry(found.country);
       showToast("📍 Location captured — driver will navigate to your pin", "success");
-    } catch {
-      Alert.alert("Location error", "Could not get your location. Please enter address manually.");
+    } catch (error) {
+      Alert.alert("Location error", error instanceof NoPlaceError ? error.message
+        : "Could not get your location. Please enter address manually.");
     } finally {
       setLocLoading(false);
     }
@@ -685,6 +677,7 @@ export function BookingScreen({ route }: { route?: any }) {
           province:     senderCity,
           postal_code:  senderZip || '0000',
           country_code: senderCountry || 'PH',
+          ...(pickupCoords ? { pin_lat: pickupCoords.lat, pin_lng: pickupCoords.lng } : {}),
         },
         destination: {
           line1:        receiverAddress,
@@ -829,7 +822,7 @@ export function BookingScreen({ route }: { route?: any }) {
 
   function handleBookAnother() {
     setConfirmedAwb(null); setConfirmedShipmentId(null); setStep(1);
-    setSenderName(""); setSenderPhone(""); setSenderAddress(""); setSenderCity(""); setSenderZip(""); setSenderCountry("PH"); setPickupCoords(null);
+    setSenderName(""); setSenderPhone(""); setSenderAddress(""); setSenderCity(""); setSenderZip(""); setSenderCountry("PH"); setPickupPlace(null);
     setReceiverName(""); setReceiverPhone(""); setReceiverAddress(""); setReceiverCity(""); setReceiverZip(""); setReceiverCountry("PH");
     setWeight(""); setDescription(""); setIsCOD(false); setCodAmount(""); setIsFragile(false);
     setPieces([{ weight: "", l: "", w: "", h: "", description: "" }]); setDeclaredValue(""); setFreightMode("sea");
@@ -995,7 +988,7 @@ export function BookingScreen({ route }: { route?: any }) {
                 {locLoading ? "Getting location…" : pickupCoords ? `📍 GPS pin saved (${pickupCoords.lat.toFixed(4)}, ${pickupCoords.lng.toFixed(4)})` : "Use My Current Location"}
               </Text>
               {pickupCoords && (
-                <Pressable onPress={() => setPickupCoords(null)} hitSlop={8}>
+                <Pressable onPress={() => setPickupPlace(null)} hitSlop={8}>
                   <Ionicons name="close-circle" size={15} color="rgba(255,255,255,0.3)" />
                 </Pressable>
               )}
