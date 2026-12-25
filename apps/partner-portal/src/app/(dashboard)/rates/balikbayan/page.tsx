@@ -28,6 +28,8 @@ import {
 import { buildDefaultRates } from "@/lib/data/balikbayan-defaults";
 import { exportBoxRatesCsv, parseBoxRatesCsv, tidyForSave, type BoxRates } from "@/lib/rates/box-rates-csv";
 import { csvFileName, downloadCsv } from "@/lib/rates/download";
+import { boxCurrencyWarning } from "@/lib/rates/box-currency";
+import { useCompanyCurrency } from "@/lib/rates/currency";
 import { useRatesCarrier } from "@/lib/rates/use-rates-carrier";
 import { ImportRatesDialog } from "@/components/rates/ImportRatesDialog";
 import { PartnerBar } from "@/components/rates/PartnerBar";
@@ -108,6 +110,7 @@ function BoxRatesEditor({ carrierId, carrierName }: { carrierId: string; carrier
   const [conflict, setConflict]   = useState(false);
   const [importing, setImporting] = useState(false);
   const latest = useRef(0);
+  const company = useCompanyCurrency().code;
 
   const load = useCallback(async () => {
     const n = ++latest.current;
@@ -134,6 +137,9 @@ function BoxRatesEditor({ carrierId, carrierName }: { carrierId: string; carrier
   // Example prices only when the server says nothing is saved, never after a failure.
   const display: BoxRates | null = editing ?? (ready ? committed ?? examples : null);
   const loading  = status === "loading";
+  // Not for the example prices: customers never see those.
+  const priced   = editing ?? (ready ? committed : null);
+  const currencyWarning = priced ? boxCurrencyWarning(priced, company) : null;
 
   function startEdit() {
     if (!display) return;
@@ -259,6 +265,14 @@ function BoxRatesEditor({ carrierId, carrierName }: { carrierId: string; carrier
             <p className="text-xs font-mono text-amber-signal">
               Example prices, not saved. Import or edit to set your own.
             </p>
+          </GlassCard>
+        </motion.div>
+      )}
+
+      {currencyWarning && (
+        <motion.div variants={variants.fadeInUp}>
+          <GlassCard glow="amber" accent size="sm">
+            <p role="alert" className="text-xs font-mono text-amber-signal">{currencyWarning}</p>
           </GlassCard>
         </motion.div>
       )}

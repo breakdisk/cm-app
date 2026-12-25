@@ -23,6 +23,7 @@ jest.mock('../../../services/api/shipments', () => ({
   getShipmentQuote: jest.fn(),
 }));
 jest.mock('../../../services/api/price', () => require('./flow').mockPriceApi());
+jest.mock('../useBoxOffers', () => require('./flow').mockNoOffers());
 jest.mock('../../../services/api/addresses', () => ({ lookupByCity: jest.fn(), lookupByPostalCode: jest.fn() }));
 jest.mock('../../../services/api/tenant', () => ({ getMyTenant: jest.fn(async () => ({ currency: null })) }));
 jest.mock('../../../services/api/auth', () => ({

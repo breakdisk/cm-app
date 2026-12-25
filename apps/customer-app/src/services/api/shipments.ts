@@ -47,6 +47,8 @@ export interface CreateShipmentRequest {
   freight_mode?: 'sea' | 'air';
   fragile?: boolean;
   redeem_points?: boolean;
+  /** A box's chosen partner; its saved rate is what is charged. */
+  partner?: { carrier_id: string; origin_name: string; currency: string };
   /** The total the customer was shown; a higher price is refused. */
   expected_fee_cents?: number;
   /** How the booking was described in the prompt box, for measuring the reader. */

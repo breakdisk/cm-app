@@ -1,12 +1,21 @@
 /** The server's price of a parcel or box: `POST /v1/shipments/price`. */
 import { getOrderClient } from './client';
 
+/** The partner offer a box is priced and booked with. */
+export interface PartnerChoice {
+  carrier_id: string;
+  origin_name: string;
+  currency: string;
+}
+
 export interface PriceRequest {
   service_type: 'standard' | 'express' | 'balikbayan';
   weight_grams: number;
-  pieces?: { weight_grams: number }[];
-  origin: { country_code: string };
-  destination: { country_code: string };
+  /** Sides are sent only where a partner's price depends on them. */
+  pieces?: { weight_grams: number; length_cm?: number; width_cm?: number; height_cm?: number }[];
+  partner?: PartnerChoice;
+  origin: { country_code: string; city?: string };
+  destination: { country_code: string; city?: string; province?: string };
   freight_mode?: 'sea' | 'air';
   fragile: boolean;
   redeem_points: boolean;

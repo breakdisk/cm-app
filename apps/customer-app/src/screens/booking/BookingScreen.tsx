@@ -8,6 +8,7 @@
  *   - isIntl = senderCountry !== receiverCountry (auto-detected)
  *   - If isIntl → show freight mode (Sea/Air), box dimensions, declared value, passport step
  *   - The price is the server's (usePrice), asked again when the form changes
+ *   - A box to the Philippines is booked with a partner's offer (useBoxOffers)
  *
  * Steps:
  *   Step 1 — Sender details (name, phone, address, city, zip, country, GPS)
@@ -30,6 +31,8 @@ import * as Location from "expo-location";
 import * as priceService from "../../services/api/price";
 import { usePrice } from "./usePrice";
 import { PriceSummary } from "./PriceSummary";
+import { useBoxOffers } from "./useBoxOffers";
+import { PartnerOffers, SizeChips, transitText } from "./PartnerOffers";
 import { usePoints } from "../../hooks/usePoints";
 import { makeIdempotencyKey } from "../../utils/idempotency";
 import { declaredValueCents } from "../../utils/validation";
@@ -69,6 +72,12 @@ interface PieceEntry { weight: string; l: string; w: string; h: string; descript
 
 const SEA_DAYS = "30–45 days";
 const AIR_DAYS = "5–10 days";
+
+/** A typed side in whole centimetres, rounded up so a box never counts as smaller. */
+function side(text: string): number | undefined {
+  const cm = Math.ceil(parseFloat(text.replace(',', '.')));
+  return cm > 0 ? cm : undefined;
+}
 
 interface Country { code: string; label: string; flag: string; }
 
@@ -323,6 +332,8 @@ export function BookingScreen({ route }: { route?: any }) {
   const [receiverCity,    setReceiverCity]    = useState("");
   const [receiverZip,     setReceiverZip]     = useState("");
   const [receiverCountry, setReceiverCountry] = useState("PH");
+  /** Optional: from the address lookup, or typed when partners need it. */
+  const [receiverProvince, setReceiverProvince] = useState("");
 
   // ── Address reference lookup (city/zip autofill + type-ahead) ────────────
   const [senderCitySuggestions,   setSenderCitySuggestions]   = React.useState<AddressCode[]>([]);
@@ -351,7 +362,10 @@ export function BookingScreen({ route }: { route?: any }) {
       const country = receiverCountry;
       receiverZipTimer.current = setTimeout(async () => {
         const hits = await lookupByPostalCode(country, text);
-        if (hits[0]) { setReceiverCity(hits[0].city); setReceiverCitySuggestions([]); }
+        if (hits[0]) {
+          setReceiverCity(hits[0].city); setReceiverProvince(hits[0].state_province ?? "");
+          setReceiverCitySuggestions([]);
+        }
       }, 500);
     }
   }
@@ -370,6 +384,7 @@ export function BookingScreen({ route }: { route?: any }) {
 
   function onReceiverCityChange(text: string) {
     setReceiverCity(text);
+    setReceiverProvince("");
     if (receiverCityTimer.current) clearTimeout(receiverCityTimer.current);
     if (text.length >= 2) {
       receiverCityTimer.current = setTimeout(async () => {
@@ -484,9 +499,9 @@ export function BookingScreen({ route }: { route?: any }) {
       weight_grams:  isIntl ? intlTotalGrams : Math.round((parseFloat(weight) || 1) * 1000),
       pieces:        isIntl ? pieces.map(p => ({
         weight_grams: Math.round(parseFloat(p.weight || '0') * 1000),
-        length_cm:    p.l ? Math.round(parseFloat(p.l)) : undefined,
-        width_cm:     p.w ? Math.round(parseFloat(p.w)) : undefined,
-        height_cm:    p.h ? Math.round(parseFloat(p.h)) : undefined,
+        length_cm:    side(p.l),
+        width_cm:     side(p.w),
+        height_cm:    side(p.h),
         description:  p.description || undefined,
       })) : undefined,
       freight_mode:  isIntl ? freightMode : undefined,
@@ -504,22 +519,53 @@ export function BookingScreen({ route }: { route?: any }) {
       origin:        { country_code: senderCountry || 'PH' },
       destination:   { country_code: receiverCountry || 'PH' },
       // A card quote is priced on its own and spends no points.
-      redeem_points: redeemPoints && !payOnline && !!isConnected,
+      redeem_points: redeemPoints && !!isConnected,
     };
   }
 
   const quoted = priceRequest();
-  const server = usePrice(!confirmedAwb && step >= 3 && isConnected !== false ? quoted : null);
+
+  // ── Partner offers: a box to the Philippines, online only ────────────────
+  const offerRequest: priceService.PriceRequest | null =
+    quoted && isIntl && receiverCountry === 'PH' && step >= 3 && !confirmedAwb && !isDemo && isConnected !== false
+      ? {
+          ...quoted,
+          redeem_points: false,
+          pieces: parcelInputs().pieces?.map(({ description: _, ...box }) => box),
+          origin: { ...quoted.origin, city: senderCity.trim() },
+          destination: {
+            ...quoted.destination,
+            city: receiverCity.trim(),
+            province: receiverProvince.trim() || receiverCity.trim(),
+          },
+        }
+      : null;
+  const offers = useBoxOffers(offerRequest);
+  const partner = offers.chosen;
+  const partnerChoice: priceService.PartnerChoice | undefined = partner
+    ? { carrier_id: partner.carrier_id, origin_name: partner.origin_name, currency: partner.currency }
+    : undefined;
+  // A partner's box is not paid by card.
+  const cardOn = payOnline && !partner;
+  React.useEffect(() => { if (partner) setPayOnline(false); }, [partner]);
+
+  // A card quote is priced on its own and spends no points.
+  const redeem = !!quoted?.redeem_points && !cardOn;
+  const priced: priceService.PriceRequest | null = !quoted || offers.blocked ? null
+    : partnerChoice ? { ...offerRequest!, redeem_points: redeem, partner: partnerChoice }
+    : { ...quoted, redeem_points: redeem };
+  const server = usePrice(!confirmedAwb && step >= 3 && isConnected !== false ? priced : null);
   const offlineCents = !isConnected && quoted
     ? priceService.offlineFullPriceCents(quoted, tenantCurrency)
     : null;
-  const card = payOnline ? onlineQuote : null;
+  const card = cardOn ? onlineQuote : null;
   // What the customer is looking at, sent as `expected_fee_cents`.
-  const shownCents = offlineCents ?? (payOnline ? card?.amountCents : server.price?.amount_cents);
-  const currency = payOnline ? 'AED' : server.price?.currency ?? (tenantCurrency || 'PHP');
+  const shownCents = offlineCents ?? (cardOn ? card?.amountCents : server.price?.amount_cents);
+  const currency = cardOn ? 'AED' : server.price?.currency ?? (tenantCurrency || 'PHP');
   const change = priceChange && priceChange.key === server.key ? priceChange : null;
-  const noPrice = payOnline ? quoteLoading || !onlineQuote : !!isConnected && !isDemo && !server.price;
-  const canRedeem = !!isConnected && !payOnline && !!points?.enabled && points.balance >= 100
+  const noPrice = offers.blocked
+    || (cardOn ? quoteLoading || !onlineQuote : !!isConnected && !isDemo && !server.price);
+  const canRedeem = !!isConnected && !cardOn && !!points?.enabled && points.balance >= 100
     && currency === 'PHP';
 
   // ── Pay Online eligibility (AE-region tenants only) ───────────────────────
@@ -604,7 +650,7 @@ export function BookingScreen({ route }: { route?: any }) {
   /** `accepted`: the higher price the customer has just confirmed. */
   async function handleBook(accepted?: priceService.Price) {
     const expected = accepted?.amount_cents ?? shownCents;
-    if (noPrice && !accepted) return;
+    if (offers.blocked || (noPrice && !accepted)) return;
     setPriceChange(null);
     setIsLoading(true);
     try {
@@ -651,18 +697,20 @@ export function BookingScreen({ route }: { route?: any }) {
         destination: {
           line1:        receiverAddress,
           city:         receiverCity,
-          province:     receiverCity,
+          province:     (partner && receiverProvince.trim()) || receiverCity,
           postal_code:  receiverZip || '0000',
           country_code: receiverCountry || 'PH',
         },
         ...parcelInputs(),
-        redeem_points: quoted?.redeem_points ?? false,
+        redeem_points: redeem,
+        // Never queued: a partner's price cannot be checked offline.
+        ...(isConnected && partnerChoice ? { partner: partnerChoice } : {}),
         description:   isIntl ? intlDesc : (description || 'Parcel'),
         cod_amount_cents:     isCOD && !isIntl ? Math.round(parseInt(codAmount || '0') * 100) : undefined,
         // Only a box declares one, and it is the sender's figure, never the fee:
         // the server insures it and caps cash on delivery with it.
         declared_value_cents: isIntl ? declaredValueCents(declaredValue) ?? undefined : undefined,
-        quote_token: payOnline && onlineQuote ? onlineQuote.token : undefined,
+        quote_token: card?.token,
       };
 
       // The same booking again (answer lost) keeps its key, so the server
@@ -719,7 +767,7 @@ export function BookingScreen({ route }: { route?: any }) {
       const now = new Date();
       const bookedAt = now.toLocaleDateString("en-PH", { month: "short", day: "numeric", year: "numeric", hour: "2-digit", minute: "2-digit" });
       const eta = isIntl
-        ? (freightMode === "sea" ? "30–45 days" : "5–10 days")
+        ? (partner ? transitText(partner.transit_days) : freightMode === "sea" ? SEA_DAYS : AIR_DAYS)
         : now.toLocaleDateString("en-PH", { month: "short", day: "numeric", year: "numeric" });
 
       const intlWeightStr = isIntl
@@ -750,12 +798,24 @@ export function BookingScreen({ route }: { route?: any }) {
       showToast(response.discounts_unavailable ? "Booked. Discounts are not available right now." : "Booked!", "success");
     } catch (error: any) {
       const price = priceService.changedPrice(error);
+      // Another currency than the offer's: the offers are out of date too.
+      if (price && partner && price.currency !== partner.currency) {
+        showToast("Prices changed. Please check the partner offers again.", "error");
+        offers.retry();
+        return;
+      }
       if (price) {
         setPriceChange({ was: expected ?? 0, now: price, key: server.key });
         server.accept(price);
         return;
       }
       const status = error?.status ?? error?.response?.status;
+      // Refused with a partner: the offer may be gone, so ask again.
+      if (status === 409 && partner) {
+        showToast(error?.message ?? "This partner can't take the booking. Please check the offers again.", "error");
+        offers.retry();
+        return;
+      }
       const apiMsg = error?.data?.error?.message
         ?? error?.data?.message
         ?? error?.response?.data?.error?.message
@@ -780,7 +840,7 @@ export function BookingScreen({ route }: { route?: any }) {
     setReceiverName(""); setReceiverPhone(""); setReceiverAddress(""); setReceiverCity(""); setReceiverZip(""); setReceiverCountry("PH");
     setWeight(""); setDescription(""); setIsCOD(false); setCodAmount(""); setIsFragile(false);
     setPieces([{ weight: "", l: "", w: "", h: "", description: "" }]); setDeclaredValue(""); setFreightMode("sea");
-    passport.reset(); setRedeemPoints(false); setPriceChange(null); setBookedFee(null);
+    passport.reset(); offers.reset(); setReceiverProvince(""); setRedeemPoints(false); setPriceChange(null); setBookedFee(null);
     sentBody.current = null;
     // payOnlineAvailable is session/tenant-scoped (from GET /v1/tenants/me),
     // not per-booking — leave it as-is so the toggle doesn't flicker away.
@@ -1024,7 +1084,7 @@ export function BookingScreen({ route }: { route?: any }) {
                 style={{ marginTop: -4, marginBottom: 4 }} keyboardShouldPersistTaps="handled">
                 {receiverCitySuggestions.map((item) => (
                   <Pressable key={`${item.postal_code}-${item.city}`}
-                    onPress={() => { setReceiverCity(item.city); setReceiverZip(item.postal_code); setReceiverCitySuggestions([]); }}
+                    onPress={() => { setReceiverProvince(item.state_province ?? ""); setReceiverCity(item.city); setReceiverZip(item.postal_code); setReceiverCitySuggestions([]); }}
                     style={{ backgroundColor: B.intlA(0.08), borderWidth: 1, borderColor: B.intlA(0.2), borderRadius: 20, paddingHorizontal: 12, paddingVertical: 6, marginRight: 6 }}>
                     <Text style={{ color: PURPLE, fontSize: 12, ...B.mono }}>
                       {item.city}  {item.postal_code}
@@ -1186,6 +1246,8 @@ export function BookingScreen({ route }: { route?: any }) {
                 </View>
 
                 <Text style={s.label}>Dimensions (cm) — Optional</Text>
+                <SizeChips box={idx + 1} sides={piece} onPick={({ dims_cm: [l, w, h] }) =>
+                  setPieces(pieces.map((p, i) => i === idx ? { ...p, l: String(l), w: String(w), h: String(h) } : p))} />
                 <View style={{ flexDirection: "row", gap: 8 }}>
                   {(["l", "w", "h"] as const).map((dim, di) => (
                     <View key={dim} style={[s.inputWrap, { flex: 1 }]}>
@@ -1251,14 +1313,17 @@ export function BookingScreen({ route }: { route?: any }) {
                   style={[s.freightOption, freightMode === opt.val && { borderColor: opt.color + "60", backgroundColor: opt.color + "0F" }]}>
                   <Ionicons name={opt.icon as never} size={20} color={freightMode === opt.val ? opt.color : "rgba(255,255,255,0.35)"} />
                   <Text style={[s.freightLabel, { color: freightMode === opt.val ? opt.color : "rgba(255,255,255,0.7)" }]}>{opt.label}</Text>
-                  <Text style={s.freightSub}>{opt.sub}</Text>
+                  {/* Partners have their own transit days. */}
+                  {(offers.status === 'none' || offers.status === 'off') && <Text style={s.freightSub}>{opt.sub}</Text>}
                   <Text style={[s.freightNote, { color: freightMode === opt.val ? opt.color + "AA" : "rgba(255,255,255,0.25)" }]}>{opt.note}</Text>
                 </Pressable>
               ))}
             </View>
 
+            <PartnerOffers offers={offers} province={receiverProvince} onProvince={setReceiverProvince} />
+
             {/* AE-region tenants only — see the tenant-currency effect above. */}
-            {payOnlineAvailable && (
+            {payOnlineAvailable && !partner && (
               <View style={[s.toggleRow, { backgroundColor: B.intlA(0.04), borderColor: B.intlA(0.2) }]}>
                 <View style={{ flex: 1 }}>
                   <Text style={s.toggleLabel}>Pay Online</Text>
@@ -1277,8 +1342,8 @@ export function BookingScreen({ route }: { route?: any }) {
 
             <View style={{ flexDirection: "row", gap: 10 }}>
               <BackBtn to={2} />
-              <Pressable onPress={() => setStep(passportStep)} disabled={!canStep3}
-                style={({ pressed }) => [s.btn, { flex: 1, opacity: pressed || !canStep3 ? 0.5 : 1 }]}>
+              <Pressable onPress={() => setStep(passportStep)} disabled={!canStep3 || offers.blocked}
+                style={({ pressed }) => [s.btn, { flex: 1, opacity: pressed || !canStep3 || offers.blocked ? 0.5 : 1 }]}>
                 <LinearGradient colors={BOOKING_GRAD.intl} start={{ x: 0, y: 0 }} end={{ x: 1, y: 0 }} style={s.btnGradient}>
                   <Text style={s.btnText}>Next →</Text>
                 </LinearGradient>
@@ -1461,7 +1526,9 @@ export function BookingScreen({ route }: { route?: any }) {
               { label: "Total Weight",   value: `${pieces.reduce((s, p) => s + parseFloat(p.weight || '0'), 0).toFixed(1)} kg` },
               { label: "Contents",       value: pieces.map(p => p.description).filter(Boolean).join(', ') || "—" },
               { label: "Declared Value", value: `₱${declaredValue}` },
-              { label: "Freight Mode",   value: freightMode === "sea" ? `Sea Freight (${SEA_DAYS})` : `Air Freight (${AIR_DAYS})` },
+              { label: "Freight Mode",   value: (freightMode === "sea" ? "Sea Freight" : "Air Freight")
+                + (partner ? "" : ` (${freightMode === "sea" ? SEA_DAYS : AIR_DAYS})`) },
+              ...(partner ? [{ label: "Partner", value: `${partner.carrier_name} · ${partner.origin_name}` }] : []),
               { label: "Sender ID",      value: passport.accepted ? "✓ Passport uploaded"
                 : passport.held ? "✓ Passport on file" : passport.queued ? "Sent when online" : "—" },
             ]).map(r => (
@@ -1484,14 +1551,18 @@ export function BookingScreen({ route }: { route?: any }) {
               </View>
             )}
 
-            {card ? (
+            {/* Reached with no partner, e.g. after reconnecting: choose it here. */}
+            {(offers.blocked || !!offers.notice) && (
+              <PartnerOffers offers={offers} province={receiverProvince} onProvince={setReceiverProvince} />
+            )}
+            {offers.blocked ? null : card ? (
               <View style={[s.reviewRow, s.totalRow]}>
                 <Text style={s.totalLabel}>Total</Text>
                 <Text style={[s.totalValue, { color: isIntl ? PURPLE : GREEN }]}>{priceService.money(card.amountCents, 'AED')}</Text>
               </View>
             ) : (
-              <PriceSummary price={payOnline ? null : server.price}
-                loading={payOnline ? quoteLoading : server.loading} failed={server.failed}
+              <PriceSummary price={cardOn ? null : server.price}
+                loading={cardOn ? quoteLoading : server.loading} failed={server.failed}
                 onRetry={server.retry} offlineCents={offlineCents} currency={currency}
                 accent={isIntl ? PURPLE : GREEN} />
             )}
@@ -1510,7 +1581,7 @@ export function BookingScreen({ route }: { route?: any }) {
               <View style={s.transitNote}>
                 <Ionicons name="time-outline" size={13} color={B.intlA(0.6)} />
                 <Text style={s.transitNoteText}>
-                  Estimated transit: {freightMode === "sea" ? SEA_DAYS : AIR_DAYS}. Customs clearance may add 3–7 days.
+                  Estimated transit: {partner ? transitText(partner.transit_days) : freightMode === "sea" ? SEA_DAYS : AIR_DAYS}. Customs clearance may add 3–7 days.
                 </Text>
               </View>
             )}
