@@ -2,39 +2,35 @@
 /**
  * /rates/balikbayan — Balikbayan Box Rate Cards
  *
- * Per-carrier editable rate tables covering:
- *   Box Sizes      — partner-configurable size catalogue (add / rename / remove)
- *   Sea Cargo      — origin country × box size → native currency (dynamic columns)
- *   Air Cargo      — zone rate/kg + distance surcharge + fixed charges
- *   PH Delivery    — province delivery zone surcharge (configurable currency)
- *   Volumetric     — per-group (Manila/Luzon/Visayas/Mindanao/Islands) pricing
- *   Add-Ons        — insurance, crate, packing, surcharges
- *   Bundles        — pre-packaged multi-box deals with fixed price
- *   Province Map   — maps province/city names → zone codes for quote resolution
- *   Quote Calc     — live simulator: origin + boxes/weight + recipient → itemized quote
+ * One partner's box rate card: box sizes, sea, air, PH delivery zones,
+ * volumetric, add-ons, bundles, province map, and a quote simulator.
  *
- * Data source: GET /v1/carriers/:id/balikbayan-rates
- * Falls back to built-in defaults on 404 (backend endpoint pending).
- * Saves via:  PUT /v1/carriers/:id/balikbayan-rates
+ * GET /v1/carriers/:id/balikbayan-rates — 404 means nothing saved, and the
+ * example prices are shown with a note. PUT sends the version that was loaded.
  */
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { motion } from "framer-motion";
 import * as Tabs from "@radix-ui/react-tabs";
 import {
   ArrowLeft, Package, Plane, MapPin, Box, Layers, Gift,
-  Pencil, Save, X, RefreshCw, Download, Map, Calculator,
+  Pencil, Save, X, RefreshCw, Download, Upload, Map, Calculator,
 } from "lucide-react";
 import { variants } from "@/lib/design-system/tokens";
 import { GlassCard } from "@/components/ui/glass-card";
 import { NeonBadge } from "@/components/ui/neon-badge";
-import { carriersApi } from "@/lib/api/carriers";
+import { carrierIdOf } from "@/lib/api/carriers";
 import {
   balikbayanRatesApi,
   type BalikbayanRates,
   type BoxSize,
 } from "@/lib/api/balikbayan-rates";
 import { buildDefaultRates } from "@/lib/data/balikbayan-defaults";
+import { exportBoxRatesCsv, parseBoxRatesCsv, tidyForSave, type BoxRates } from "@/lib/rates/box-rates-csv";
+import { csvFileName, downloadCsv } from "@/lib/rates/download";
+import { useRatesCarrier } from "@/lib/rates/use-rates-carrier";
+import { ImportRatesDialog } from "@/components/rates/ImportRatesDialog";
+import { PartnerBar } from "@/components/rates/PartnerBar";
 import { BoxSizesManager }      from "@/components/balikbayan/BoxSizesManager";
 import { SeaCargoTab }           from "@/components/balikbayan/SeaCargoTab";
 import { AirCargoTab }           from "@/components/balikbayan/AirCargoTab";
@@ -58,105 +54,104 @@ const TABS = [
 
 type TabId = typeof TABS[number]["id"];
 
-function exportAllCsv(rates: BalikbayanRates) {
-  const sizes = rates.box_sizes;
-  const sections: string[] = [
-    "=== BOX SIZES ===",
-    "id,name,dimensions,max_weight_kg,sort_order",
-    ...sizes.map((s) => [s.id, `"${s.name}"`, `"${s.dimensions}"`, s.max_weight_kg, s.sort_order].join(",")),
-    "",
-    "=== SEA CARGO RATES ===",
-    ["origin", "transit_days", ...sizes.map((s) => s.name)].join(","),
-    ...rates.sea_cargo.map((r) =>
-      [`"${r.origin}"`, r.transit_days, ...sizes.map((s) => r.prices[s.id] ?? 0)].join(",")
-    ),
-    "",
-    "=== AIR CARGO ZONES ===",
-    "zone_name,origins,rate_per_kg_usd,distance_surcharge_per_km,transit_days",
-    ...rates.air_cargo_zones.map((z) =>
-      [`"${z.zone_name}"`, `"${z.origins}"`, z.rate_per_kg_usd, z.distance_surcharge_per_km, z.transit_days].join(",")
-    ),
-    "",
-    "=== PH DELIVERY ZONES ===",
-    ["zone_code", "zone_name", "coverage", ...sizes.map((s) => s.name), "transit_days"].join(","),
-    ...rates.ph_delivery_zones.map((z) =>
-      [`"${z.zone_code}"`, `"${z.zone_name}"`, `"${z.coverage}"`, ...sizes.map((s) => z.prices[s.id] ?? 0), `"${z.transit_days}"`].join(",")
-    ),
-    "",
-    "=== VOLUMETRIC GROUPS ===",
-    "group,divisor,base_rate_usd,rate_per_cbm_usd,min_charge_usd,surcharge_pct",
-    ...rates.volumetric_groups.map((g) =>
-      [g.group, g.divisor, g.base_rate_usd, g.rate_per_cbm_usd, g.min_charge_usd, g.surcharge_pct].join(",")
-    ),
-    "",
-    "=== PH DELIVERY CURRENCY ===",
-    `ph_delivery_currency,${rates.ph_delivery_currency ?? "PHP"}`,
-    "",
-    "=== PROVINCE ZONE MAP ===",
-    "province,zone_code",
-    ...(rates.province_zone_map ?? []).map((e) => [`"${e.province}"`, `"${e.zone_code}"`].join(",")),
-    "",
-    "=== BUNDLES ===",
-    "id,name,description,items,price_usd,valid_for,notes",
-    ...rates.bundles.map((b) =>
-      [b.id, `"${b.name}"`, `"${b.description}"`, `"${b.items.map((i) => `${i.size_id}×${i.quantity}`).join("; ")}"`, b.price_usd, b.valid_for, `"${b.notes}"`].join(",")
-    ),
-    "",
-    "=== ADD-ONS ===",
-    "id,name,category,rate,rate_type,min_charge,description",
-    ...rates.addons.map((a) =>
-      [a.id, `"${a.name}"`, a.category, a.rate, a.rate_type, a.min_charge, `"${a.description}"`].join(",")
-    ),
-  ];
-  const blob = new Blob([sections.join("\n")], { type: "text/csv;charset=utf-8" });
-  const url  = URL.createObjectURL(blob);
-  const anchor = Object.assign(document.createElement("a"), {
-    href: url,
-    download: `balikbayan-rates-${new Date().toISOString().slice(0, 10)}.csv`,
-  });
-  document.body.appendChild(anchor); anchor.click(); document.body.removeChild(anchor); URL.revokeObjectURL(url);
+export default function BalikbayanRatesPage() {
+  const partner = useRatesCarrier();
+  const { carrier } = partner;
+
+  return (
+    <motion.div
+      variants={variants.staggerContainer}
+      initial="hidden"
+      animate="visible"
+      className="flex min-w-0 flex-col gap-5 p-4 sm:p-6 [&_button]:min-h-11 [&_button]:min-w-11 [&_input]:min-h-11 [&_select]:min-h-11"
+    >
+      <motion.div variants={variants.fadeInUp} className="flex flex-wrap items-center gap-3">
+        <Link
+          href={partner.withChoice("/rates")}
+          className="flex min-h-11 items-center gap-1.5 rounded-lg border border-glass-border px-3 text-xs text-white/50 hover:text-white transition-colors"
+        >
+          <ArrowLeft size={12} className="rtl:rotate-180" /> Rate Cards
+        </Link>
+        <div className="min-w-0">
+          <h1 className="font-heading text-2xl font-bold text-white flex items-center gap-2">
+            <Package size={20} className="shrink-0 text-cyan-neon" />
+            Balikbayan Box Rates
+          </h1>
+          <p className="text-xs font-mono text-white/40 mt-0.5">
+            {carrier ? `${carrier.name} (${carrier.code})` : "From anywhere to the Philippines"}
+          </p>
+        </div>
+      </motion.div>
+
+      <PartnerBar partner={partner} />
+
+      {/* Keyed by partner: changing it drops the rates and any edit. */}
+      {carrier && (
+        <BoxRatesEditor key={carrierIdOf(carrier)} carrierId={carrierIdOf(carrier)} carrierName={carrier.name} />
+      )}
+    </motion.div>
+  );
 }
 
-export default function BalikbayanRatesPage() {
+function BoxRatesEditor({ carrierId, carrierName }: { carrierId: string; carrierName: string }) {
   const [activeTab, setActiveTab] = useState<TabId>("sea");
 
-  // Server-committed state
-  const [rates, setRates]     = useState<BalikbayanRates | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError]     = useState<string | null>(null);
+  // Server-committed state; `committed` stays null when nothing is saved.
+  const [committed, setCommitted] = useState<BalikbayanRates | null>(null);
+  const [status, setStatus]       = useState<"loading" | "ready" | "failed">("loading");
+  const [error, setError]         = useState<string | null>(null);
 
   // Edit-mode working copy — null = read mode
-  const [editing, setEditing] = useState<BalikbayanRates | null>(null);
-  const [saving, setSaving]   = useState(false);
-  const [saved, setSaved]     = useState(false);
+  const [editing, setEditing]     = useState<BoxRates | null>(null);
+  const [saving, setSaving]       = useState(false);
+  const [saved, setSaved]         = useState(false);
+  const [conflict, setConflict]   = useState(false);
+  const [importing, setImporting] = useState(false);
+  const latest = useRef(0);
 
   const load = useCallback(async () => {
+    const n = ++latest.current;
     setError(null);
-    setLoading(true);
+    setConflict(false);
+    setStatus("loading");
     try {
-      const carrier = await carriersApi.me();
-      const data    = await balikbayanRatesApi.get(carrier);
-      setRates(data ?? buildDefaultRates(
-        typeof carrier.id === "string" ? carrier.id : carrier.id[0]
-      ));
+      const data = await balikbayanRatesApi.get(carrierId);
+      if (n !== latest.current) return;
+      setCommitted(data);
+      setStatus("ready");
     } catch (e) {
-      const err = e as { message?: string };
-      setError(err?.message ?? "Failed to load rates");
-    } finally {
-      setLoading(false);
+      if (n !== latest.current) return;
+      setCommitted(null);
+      setError((e as { message?: string }).message ?? "Failed to load rates");
+      setStatus("failed");
     }
-  }, []);
+  }, [carrierId]);
 
   useEffect(() => { load(); }, [load]);
 
+  const examples = useMemo(() => tidyForSave(buildDefaultRates(carrierId)), [carrierId]);
+  const ready    = status === "ready";
+  // Example prices only when the server says nothing is saved, never after a failure.
+  const display: BoxRates | null = editing ?? (ready ? committed ?? examples : null);
+  const loading  = status === "loading";
+
   function startEdit() {
-    if (!rates) return;
-    setEditing(JSON.parse(JSON.stringify(rates)) as BalikbayanRates);
+    if (!display) return;
+    setEditing(tidyForSave(display));
     setSaved(false);
     setError(null);
   }
 
-  function cancelEdit() { setEditing(null); setError(null); }
+  function cancelEdit() {
+    setEditing(null);
+    setError(null);
+    if (conflict) load();
+  }
+
+  function exportCsv() {
+    if (!display) return;
+    downloadCsv(csvFileName("balikbayan-rates", carrierName), exportBoxRatesCsv(tidyForSave(display)));
+  }
 
   function handleSizesChange(newSizes: BoxSize[], deletedIds: string[]) {
     if (!editing) return;
@@ -172,7 +167,8 @@ export default function BalikbayanRatesPage() {
       deletedIds.forEach((id) => delete prices[id]);
       return { ...zone, prices };
     });
-    setEditing({ ...editing, box_sizes: newSizes, sea_cargo: seaCargo, ph_delivery_zones: phZones });
+    const bundles = editing.bundles.map((b) => ({ ...b, items: b.items.filter((i) => !deletedIds.includes(i.size_id)) }));
+    setEditing({ ...editing, box_sizes: newSizes, sea_cargo: seaCargo, ph_delivery_zones: phZones, bundles });
   }
 
   async function handleSave() {
@@ -180,130 +176,99 @@ export default function BalikbayanRatesPage() {
     setSaving(true);
     setError(null);
     try {
-      const carrier = await carriersApi.me();
-      const saved_rates = await balikbayanRatesApi.save(carrier, {
-        box_sizes:            editing.box_sizes,
-        sea_cargo:            editing.sea_cargo,
-        air_cargo_zones:      editing.air_cargo_zones,
-        air_cargo_fixed:      editing.air_cargo_fixed,
-        ph_delivery_zones:    editing.ph_delivery_zones,
-        ph_delivery_currency: editing.ph_delivery_currency ?? "PHP",
-        province_zone_map:    editing.province_zone_map ?? [],
-        volumetric_groups:    editing.volumetric_groups,
-        bundles:              editing.bundles,
-        addons:               editing.addons,
-      });
-      setRates(saved_rates);
+      const result = await balikbayanRatesApi.save(carrierId, tidyForSave(editing), committed?.version ?? 0);
+      setCommitted(result);
       setEditing(null);
+      setConflict(false);
       setSaved(true);
       setTimeout(() => setSaved(false), 2500);
     } catch (e) {
-      // Backend endpoint may not exist yet — persist locally and show warning
-      const err = e as { response?: { status?: number }; message?: string };
-      if (err?.response?.status === 404 || err?.response?.status === 405) {
-        setRates({
-          ...editing,
-          ph_delivery_currency: editing.ph_delivery_currency ?? "PHP",
-          province_zone_map:    editing.province_zone_map    ?? [],
-          updated_at:           new Date().toISOString(),
-        });
-        setEditing(null);
-        setSaved(true);
-        setTimeout(() => setSaved(false), 2500);
-        setError("Saved locally — backend endpoint /v1/carriers/:id/balikbayan-rates not yet deployed.");
+      const err = e as { status?: number; message?: string };
+      // The edits stay on screen whatever went wrong.
+      if (err.status === 409) {
+        setConflict(true);
+        setError("Someone else changed these rates. Refresh and try again.");
       } else {
-        setError(err?.message ?? "Save failed");
+        setError(err.message ?? "Save failed");
       }
     } finally {
       setSaving(false);
     }
   }
 
-  const display   = editing ?? rates;
   const isEditing = editing !== null;
+  const button    = "flex items-center justify-center gap-1.5 rounded-lg border px-3 text-xs transition-colors disabled:opacity-40 disabled:cursor-not-allowed";
+  const plain     = `${button} border-glass-border text-white/60 hover:text-white`;
 
   return (
-    <motion.div
-      variants={variants.staggerContainer}
-      initial="hidden"
-      animate="visible"
-      className="flex flex-col gap-5 p-6"
-    >
-      {/* ── Header ─────────────────────────────────────────────────────────── */}
-      <motion.div variants={variants.fadeInUp} className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-3">
-          <Link
-            href="/rates"
-            className="flex items-center gap-1.5 rounded-lg border border-glass-border px-2.5 py-1.5 text-xs text-white/50 hover:text-white transition-colors"
-          >
-            <ArrowLeft size={12} className="rtl:rotate-180" /> Rate Cards
-          </Link>
-          <div>
-            <h1 className="font-heading text-2xl font-bold text-white flex items-center gap-2">
-              <Package size={20} className="text-cyan-neon" />
-              Balikbayan Box Rates
-            </h1>
-            <p className="text-xs font-mono text-white/40 mt-0.5">
-              From any country worldwide → to anywhere in the Philippines
+    <>
+      {/* ── Actions ────────────────────────────────────────────────────────── */}
+      <div className="flex flex-wrap items-center gap-2">
+        {saved && <span className="text-xs text-green-signal font-mono">✓ Saved</span>}
+
+        {isEditing ? (
+          <>
+            <button
+              onClick={handleSave}
+              disabled={saving}
+              className={`${button} border-green-signal/30 bg-green-surface font-medium text-green-signal hover:border-green-signal/60`}
+            >
+              <Save size={12} /> {saving ? "Saving…" : "Save All"}
+            </button>
+            <button onClick={cancelEdit} disabled={saving} className={plain}>
+              <X size={12} /> Cancel
+            </button>
+            <button onClick={exportCsv} className={plain}>
+              <Download size={12} /> Export CSV
+            </button>
+          </>
+        ) : (
+          <>
+            <button
+              onClick={startEdit}
+              disabled={!ready}
+              className={`${button} border-cyan-neon/30 bg-cyan-neon/10 font-medium text-cyan-neon hover:border-cyan-neon/60`}
+            >
+              <Pencil size={12} /> Edit Rates
+            </button>
+            <button onClick={() => setImporting(true)} disabled={!ready} className={plain}>
+              <Upload size={12} /> Import CSV
+            </button>
+            <button onClick={exportCsv} disabled={!display} className={plain}>
+              <Download size={12} /> Export CSV
+            </button>
+            <button onClick={load} className={plain} title="Refresh" aria-label="Refresh">
+              <RefreshCw size={12} />
+            </button>
+          </>
+        )}
+      </div>
+
+      {importing && (
+        <ImportRatesDialog
+          parse={(text) => parseBoxRatesCsv(text, committed ? tidyForSave(committed) : null)}
+          onTemplate={exportCsv}
+          onReview={(rates) => { setEditing(rates); setSaved(false); setError(null); }}
+          onClose={() => setImporting(false)}
+        />
+      )}
+
+      {ready && !committed && !isEditing && (
+        <motion.div variants={variants.fadeInUp}>
+          <GlassCard glow="amber" accent size="sm">
+            <p className="text-xs font-mono text-amber-signal">
+              Example prices, not saved. Import or edit to set your own.
             </p>
-          </div>
-        </div>
-
-        <div className="flex items-center gap-2">
-          {saved && <span className="text-xs text-green-signal font-mono">✓ Saved</span>}
-
-          {isEditing ? (
-            <>
-              <button
-                onClick={handleSave}
-                disabled={saving}
-                className="flex items-center gap-1.5 rounded-lg border border-green-signal/30 bg-green-surface px-3 py-2 text-xs font-medium text-green-signal hover:border-green-signal/60 transition-colors disabled:opacity-40"
-              >
-                <Save size={12} /> {saving ? "Saving…" : "Save All"}
-              </button>
-              <button
-                onClick={cancelEdit}
-                disabled={saving}
-                className="flex items-center gap-1.5 rounded-lg border border-glass-border px-3 py-2 text-xs text-white/60 hover:text-white transition-colors disabled:opacity-40"
-              >
-                <X size={12} /> Cancel
-              </button>
-            </>
-          ) : (
-            <>
-              {display && (
-                <button
-                  onClick={() => exportAllCsv(display)}
-                  className="flex items-center gap-1.5 rounded-lg border border-glass-border px-3 py-2 text-xs text-white/60 hover:text-white transition-colors"
-                >
-                  <Download size={12} /> Export All
-                </button>
-              )}
-              <button
-                onClick={load}
-                className="flex items-center gap-1.5 rounded-lg border border-glass-border px-3 py-2 text-xs text-white/60 hover:text-white transition-colors"
-                title="Refresh"
-              >
-                <RefreshCw size={12} />
-              </button>
-              <button
-                onClick={startEdit}
-                disabled={loading || !display}
-                className="flex items-center gap-1.5 rounded-lg border border-cyan-neon/30 bg-cyan-neon/10 px-3 py-2 text-xs font-medium text-cyan-neon hover:border-cyan-neon/60 transition-colors disabled:opacity-40"
-              >
-                <Pencil size={12} /> Edit Rates
-              </button>
-            </>
-          )}
-        </div>
-      </motion.div>
+          </GlassCard>
+        </motion.div>
+      )}
 
       {/* ── Edit-mode banner ───────────────────────────────────────────────── */}
       {isEditing && (
         <motion.div variants={variants.fadeInUp}>
           <GlassCard glow="amber" accent size="sm">
             <p className="text-xs font-mono text-amber-signal">
-              ✎ Editing mode — changes are local until you tap Save All. All tabs share one save action.
+              ✎ Editing mode — changes are local until you tap Save All. All tabs share one save action. A blank price means not offered.
               Box size changes cascade to Sea Cargo and PH Delivery pricing columns.
             </p>
           </GlassCard>
@@ -457,20 +422,20 @@ export default function BalikbayanRatesPage() {
             </Tabs.Content>
 
             <Tabs.Content value="quote" className="outline-none">
-              <QuoteCalculatorTab rates={display} />
+              <QuoteCalculatorTab rates={{ ...display, carrier_id: carrierId, updated_at: "" }} />
             </Tabs.Content>
           </Tabs.Root>
         </motion.div>
       )}
 
       {/* ── Last updated ──────────────────────────────────────────────────── */}
-      {display?.updated_at && !loading && (
+      {committed?.updated_at && !loading && (
         <motion.div variants={variants.fadeInUp}>
           <p className="text-2xs font-mono text-white/20 text-end">
-            Last updated: {new Date(display.updated_at).toLocaleString()}
+            Last updated: {new Date(committed.updated_at).toLocaleString()}
           </p>
         </motion.div>
       )}
-    </motion.div>
+    </>
   );
 }

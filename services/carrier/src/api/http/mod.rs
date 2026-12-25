@@ -25,7 +25,10 @@ use crate::domain::entities::{Carrier, SlaRecord};
 use crate::AppState;
 
 pub mod admin_marketplace;
+pub mod box_rates;
 pub mod internal_quote;
+#[cfg(test)]
+mod box_rates_tests;
 #[cfg(test)]
 mod partner_identity_tests;
 
@@ -129,6 +132,7 @@ pub fn router() -> Router<AppState> {
         .route("/v1/carriers/:id/api-key",                     post(generate_api_key))
         .route("/v1/carriers/:id/members",                     post(link_member))
         .route("/v1/carriers/:id/compliance-documents",        post(upload_compliance_document))
+        .route("/v1/carriers/:id/balikbayan-rates",            get(box_rates::get_box_rates).put(box_rates::put_box_rates))
         // SLA reporting
         .route("/v1/carriers/:id/sla-summary",                 get(sla_summary))
         .route("/v1/carriers/:id/sla-history",                 get(sla_history))

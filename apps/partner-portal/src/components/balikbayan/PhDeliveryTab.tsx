@@ -2,6 +2,9 @@
 import { useState } from "react";
 import { Plus, Trash2, Download } from "lucide-react";
 import { GlassCard } from "@/components/ui/glass-card";
+import { downloadCsv } from "@/lib/rates/download";
+import { exportBoxRatesCsv } from "@/lib/rates/box-rates-csv";
+import { phPrice, withPrice } from "@/lib/rates/prices";
 import { CurrencySelect } from "@/components/balikbayan/CurrencySelect";
 import { fmtCurrency } from "@/lib/data/currencies";
 import type { PhDeliveryZone, BoxSize } from "@/lib/api/balikbayan-rates";
@@ -25,10 +28,8 @@ const REGION_PREFIXES: Record<string, string> = {
   "Zone 7": "Remote Islands",
 };
 
-function emptyZone(boxSizes: BoxSize[]): PhDeliveryZone {
-  const prices: Record<string, number> = {};
-  boxSizes.forEach((s) => { prices[s.id] = 0; });
-  return { zone_code: "", zone_name: "", coverage: "", prices, transit_days: "" };
+function emptyZone(): PhDeliveryZone {
+  return { zone_code: "", zone_name: "", coverage: "", prices: {}, transit_days: "" };
 }
 
 function regionOf(code: string): string {
@@ -37,27 +38,23 @@ function regionOf(code: string): string {
 }
 
 function exportCsv(zones: PhDeliveryZone[], boxSizes: BoxSize[], currency: string) {
-  const header = ["zone_code", "zone_name", "coverage", "currency", ...boxSizes.map((s) => s.id), "transit_days"].join(",");
-  const rows   = zones.map((z) =>
-    [`"${z.zone_code}"`, `"${z.zone_name}"`, `"${z.coverage}"`, currency, ...boxSizes.map((s) => z.prices[s.id] ?? 0), `"${z.transit_days}"`].join(",")
-  );
-  const blob = new Blob([[header, ...rows].join("\n")], { type: "text/csv;charset=utf-8" });
-  const url  = URL.createObjectURL(blob);
-  const a    = Object.assign(document.createElement("a"), { href: url, download: "balikbayan-ph-delivery.csv" });
-  document.body.appendChild(a); a.click(); document.body.removeChild(a); URL.revokeObjectURL(url);
+  downloadCsv("balikbayan-ph-delivery.csv", exportBoxRatesCsv(
+    { box_sizes: boxSizes, ph_delivery_currency: currency, ph_delivery_zones: zones },
+    ["box_sizes", "ph_delivery_currency", "ph_delivery_zones"],
+  ));
 }
 
 export function PhDeliveryTab({ zones, boxSizes, currency, onCurrencyChange, editing, onChange }: Props) {
   const [search, setSearch] = useState("");
 
-  const colTemplate = `80px 160px 1fr ${boxSizes.map(() => "90px").join(" ")} 90px 36px`;
+  const colTemplate = `80px 160px 1fr ${boxSizes.map(() => "90px").join(" ")} 90px 44px`;
 
   function patchMeta(idx: number, key: "zone_code" | "zone_name" | "coverage" | "transit_days", value: string) {
     const next = zones.slice(); next[idx] = { ...next[idx], [key]: value }; onChange(next);
   }
-  function patchPrice(idx: number, sizeId: string, value: number) {
+  function patchPrice(idx: number, sizeId: string, raw: string) {
     const next = zones.slice();
-    next[idx] = { ...next[idx], prices: { ...next[idx].prices, [sizeId]: value } };
+    next[idx] = { ...next[idx], prices: withPrice(next[idx].prices, sizeId, raw) };
     onChange(next);
   }
   function remove(idx: number) { onChange(zones.filter((_, i) => i !== idx)); }
@@ -154,12 +151,12 @@ export function PhDeliveryTab({ zones, boxSizes, currency, onCurrencyChange, edi
                   )}
                   {boxSizes.map((s) =>
                     editing ? (
-                      <input key={s.id} type="number" min={0} step={50} value={z.prices[s.id] ?? 0}
-                        onChange={(e) => patchPrice(globalIdx, s.id, parseFloat(e.target.value || "0"))}
+                      <input key={s.id} type="number" min={0} step={50} value={z.prices[s.id] ?? ""} placeholder="—"
+                        onChange={(e) => patchPrice(globalIdx, s.id, e.target.value)}
                         className={inputCls + " text-center"} />
                     ) : (
                       <span key={s.id} className="text-xs font-bold font-mono text-green-signal text-center">
-                        {fmtCurrency(z.prices[s.id] ?? 0, currency)}
+                        {phPrice(z.prices, s.id) === null ? "—" : fmtCurrency(z.prices[s.id], currency)}
                       </span>
                     )
                   )}
@@ -181,7 +178,7 @@ export function PhDeliveryTab({ zones, boxSizes, currency, onCurrencyChange, edi
 
       {editing && !search.trim() && (
         <div className="px-5 py-3">
-          <button onClick={() => onChange([...zones, emptyZone(boxSizes)])}
+          <button onClick={() => onChange([...zones, emptyZone()])}
             className="flex items-center gap-1.5 rounded-lg border border-green-signal/30 bg-green-signal/5 px-3 py-1.5 text-xs font-medium text-green-signal hover:border-green-signal/60 transition-colors">
             <Plus size={12} /> Add zone
           </button>

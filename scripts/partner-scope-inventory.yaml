@@ -25,6 +25,8 @@ services/analytics/src/api/http/mod.rs::get_dashboard: denied  # tenant-wide das
 services/analytics/src/api/http/mod.rs::sla_trend: denied  # tenant-wide SLA trend; a partner reads its own from carrier
 
 # ── carrier: a partner operates exactly one carrier, named by the pid claim ──
+services/carrier/src/api/http/box_rates.rs::get_box_rates: scoped  # load_readable_carrier: own carrier only
+services/carrier/src/api/http/box_rates.rs::put_box_rates: scoped  # load_writable_carrier: own carrier only
 services/carrier/src/api/http/mod.rs::accept_booking: scoped  # acts only on the caller's own carrier's bookings
 services/carrier/src/api/http/mod.rs::activate_carrier: scoped  # tenant authority only (CarrierAuthority::allows_lifecycle); a partner cannot self-activate
 services/carrier/src/api/http/mod.rs::breach_reasons: scoped  # load_readable_carrier: own carrier only

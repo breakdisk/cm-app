@@ -28,6 +28,7 @@ import type {
   AddOnService,
 } from "@/lib/api/balikbayan-rates";
 import { buildDefaultRates } from "@/lib/data/balikbayan-defaults";
+import { phPrice, seaPrice } from "@/lib/rates/prices";
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 
@@ -70,7 +71,7 @@ function computeQuote(rates: BalikbayanRates, req: QuoteRequest): {
 } {
   const lines: QuoteLine[] = [];
   const warnings: string[] = [];
-  const items = req.items ?? [];
+  let items = req.items ?? [];
   const weightKg = req.weight_kg ?? 0;
   const dimL = req.dim_l ?? 0;
   const dimW = req.dim_w ?? 0;
@@ -82,20 +83,28 @@ function computeQuote(rates: BalikbayanRates, req: QuoteRequest): {
     if (!row) {
       warnings.push(`Sea cargo origin not found: "${req.origin}"`);
     } else {
+      const offered: typeof items = [];
       for (const item of items) {
         if (!item.size_id || item.quantity <= 0) continue;
-        const price = (row.prices[item.size_id] ?? 0) * item.quantity;
+        const price = seaPrice(row.prices, item.size_id);
+        if (price === null) {
+          warnings.push(`Size "${item.size_id}" is not offered by sea from "${req.origin}"`);
+          continue;
+        }
+        offered.push(item);
         const sizeName = rates.box_sizes.find((s) => s.id === item.size_id)?.name ?? item.size_id;
-        if (price === 0) warnings.push(`No sea price for size "${item.size_id}" on origin "${req.origin}"`);
         lines.push({
           label: `Sea Freight — ${sizeName} × ${item.quantity}`,
-          amount: price,
+          amount: price * item.quantity,
           currency: row.currency ?? "USD",
           note: row.origin,
           component: "sea",
         });
       }
+      items = offered;
     }
+    // No freight, no quote.
+    if (lines.length === 0) return { lines, warnings };
   }
 
   // ── Air ───────────────────────────────────────────────────────────────────────
@@ -164,7 +173,12 @@ function computeQuote(rates: BalikbayanRates, req: QuoteRequest): {
         // Air mode: use first box size as reference for PH delivery (if no items provided)
         const sizeId  = item.size_id || rates.box_sizes[0]?.id || "";
         const qty     = item.quantity || 1;
-        const price   = (zone.prices[sizeId] ?? 0) * qty;
+        const unit    = phPrice(zone.prices, sizeId);
+        if (unit === null) {
+          warnings.push(`No PH delivery price for size "${sizeId}" in zone "${zone.zone_code}"`);
+          continue;
+        }
+        const price   = unit * qty;
         const sizeName = rates.box_sizes.find((s) => s.id === sizeId)?.name ?? sizeId;
         lines.push({
           label: `PH Delivery (${resolved.zone_code}) — ${sizeName} × ${qty}`,

@@ -73,8 +73,9 @@ export function BoxSizesManager({ sizes, onSizesChange }: Props) {
 
       {open && (
         <>
+          <div className="overflow-x-auto"><div className="min-w-[560px]">
           {/* Column headers */}
-          <div className="grid grid-cols-[28px_1fr_140px_80px_36px_24px] gap-2 px-5 py-2 border-t border-glass-border bg-glass-100/20">
+          <div className="grid grid-cols-[44px_1fr_140px_80px_44px_24px] gap-2 px-5 py-2 border-t border-glass-border bg-glass-100/20">
             {["", "Size Name", "Dimensions (L×W×H)", "Max kg", "", "#"].map((h, i) => (
               <span key={i} className="text-2xs font-mono text-white/30 uppercase tracking-wider">{h}</span>
             ))}
@@ -83,7 +84,7 @@ export function BoxSizesManager({ sizes, onSizesChange }: Props) {
           {sizes.map((s, idx) => (
             <div
               key={s.id}
-              className="grid grid-cols-[28px_1fr_140px_80px_36px_24px] gap-2 items-center px-5 py-2 border-t border-glass-border/40 hover:bg-glass-100/20 transition-colors"
+              className="grid grid-cols-[44px_1fr_140px_80px_44px_24px] gap-2 items-center px-5 py-2 border-t border-glass-border/40 hover:bg-glass-100/20 transition-colors"
             >
               {/* Reorder arrows */}
               <div className="flex flex-col">
@@ -134,7 +135,9 @@ export function BoxSizesManager({ sizes, onSizesChange }: Props) {
             </div>
           ))}
 
-          <div className="px-5 py-3 border-t border-glass-border/40 flex items-center justify-between gap-3">
+          </div></div>
+
+          <div className="px-5 py-3 border-t border-glass-border/40 flex flex-wrap items-center justify-between gap-3">
             <button
               onClick={add}
               className="flex items-center gap-1.5 rounded-lg border border-purple-plasma/30 bg-purple-plasma/5 px-3 py-1.5 text-xs font-medium text-purple-plasma hover:border-purple-plasma/60 transition-colors"

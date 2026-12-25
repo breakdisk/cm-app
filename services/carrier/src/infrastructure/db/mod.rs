@@ -1,4 +1,6 @@
 pub mod booking_repo;
+pub mod box_rate_repo;
+pub use box_rate_repo::{BoxRateRepository, PgBoxRateRepository, StoredBoxRates};
 pub use booking_repo::{CarrierBookingRecord, CarrierBookingStore, PgCarrierBookingRepository};
 
 use async_trait::async_trait;

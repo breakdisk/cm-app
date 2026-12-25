@@ -9,6 +9,7 @@ import type {
   PhProvinceZoneEntry,
   AddOnService,
 } from "@/lib/api/balikbayan-rates";
+import { phPrice, seaPrice } from "@/lib/rates/prices";
 import { addressLookupApi, type AddressCode } from "@/lib/api/addresses";
 
 interface Props {
@@ -50,32 +51,45 @@ function computeQuote(
   dimL: number, dimW: number, dimH: number,
   province: string,
   addonIds: string[],
-): QuoteLine[] {
+): { lines: QuoteLine[]; notes: string[] } {
   const lines: QuoteLine[] = [];
+  const notes: string[] = [];   // what could not be quoted
+  const sizeOf = (id: string) => rates.box_sizes.find((s) => s.id === id)?.name ?? id;
+  let boxes = items.filter((i) => i.size_id && i.quantity > 0);
 
   // ── Sea cargo ────────────────────────────────────────────────────────────────
   if (mode === "sea") {
     const row = rates.sea_cargo.find((r) => r.origin === originKey);
+    const offered: BoxItem[] = [];
     if (row) {
-      for (const item of items) {
-        if (!item.size_id || item.quantity <= 0) continue;
-        const price = (row.prices[item.size_id] ?? 0) * item.quantity;
-        const sizeName = rates.box_sizes.find((s) => s.id === item.size_id)?.name ?? item.size_id;
+      for (const item of boxes) {
+        const price = seaPrice(row.prices, item.size_id);
+        if (price === null) {
+          notes.push(`${sizeOf(item.size_id)}: not offered by sea from ${row.origin}.`);
+          continue;
+        }
+        offered.push(item);
         lines.push({
-          label: `Sea Freight — ${sizeName} × ${item.quantity}`,
-          amount: price,
+          label: `Sea Freight — ${sizeOf(item.size_id)} × ${item.quantity}`,
+          amount: price * item.quantity,
           currency: row.currency ?? "USD",
           note: row.origin,
           component: "sea",
         });
       }
     }
+    // No freight, no quote: delivery and add-ons alone would look like a price.
+    boxes = offered;
+    if (boxes.length === 0) return { lines: [], notes };
   }
 
   // ── Air cargo ─────────────────────────────────────────────────────────────────
   if (mode === "air") {
     const zone = rates.air_cargo_zones.find((z) => z.zone_name === originKey);
     const fixed = rates.air_cargo_fixed;
+    if (zone && !(zone.rate_per_kg_usd > 0)) {
+      return { lines: [], notes: [`Air freight is not offered for ${zone.zone_name}.`] };
+    }
     if (zone && fixed) {
       const volumetricKg = (dimL > 0 && dimW > 0 && dimH > 0)
         ? (dimL * dimW * dimH) / fixed.volumetric_divisor
@@ -130,13 +144,15 @@ function computeQuote(
     const zone = rates.ph_delivery_zones.find((z) => z.zone_code === resolved.zone_code);
     if (zone) {
       const phCur = rates.ph_delivery_currency ?? "PHP";
-      for (const item of items) {
-        if (!item.size_id || item.quantity <= 0) continue;
-        const price = (zone.prices[item.size_id] ?? 0) * item.quantity;
-        const sizeName = rates.box_sizes.find((s) => s.id === item.size_id)?.name ?? item.size_id;
+      for (const item of boxes) {
+        const price = phPrice(zone.prices, item.size_id);
+        if (price === null) {
+          notes.push(`${sizeOf(item.size_id)}: no PH delivery price for ${zone.zone_name}. Not in the total.`);
+          continue;
+        }
         lines.push({
-          label: `PH Delivery (${zone.zone_code}) — ${sizeName} × ${item.quantity}`,
-          amount: price,
+          label: `PH Delivery (${zone.zone_code}) — ${sizeOf(item.size_id)} × ${item.quantity}`,
+          amount: price * item.quantity,
           currency: phCur,
           note: zone.zone_name,
           component: "ph_delivery",
@@ -179,7 +195,7 @@ function computeQuote(
     }
   }
 
-  return lines;
+  return { lines, notes };
 }
 
 // ── Component ─────────────────────────────────────────────────────────────────
@@ -248,7 +264,7 @@ export function QuoteCalculatorTab({ rates }: Props) {
     : null;
 
   // Compute quote
-  const lines = useMemo(
+  const { lines, notes } = useMemo(
     () => computeQuote(rates, mode, originKey, items, weightKg, dimL, dimW, dimH, province, addonIds),
     [rates, mode, originKey, items, weightKg, dimL, dimW, dimH, province, addonIds],
   );
@@ -565,6 +581,14 @@ export function QuoteCalculatorTab({ rates }: Props) {
               </>
             )}
           </GlassCard>
+
+          {notes.length > 0 && (
+            <GlassCard size="sm">
+              {notes.map((n, i) => (
+                <p key={i} className="text-2xs font-mono text-amber-signal">{n}</p>
+              ))}
+            </GlassCard>
+          )}
 
           {/* Multi-currency warning */}
           {currencies.length > 1 && (

@@ -1,6 +1,8 @@
 "use client";
 import { Plus, Trash2, Download } from "lucide-react";
 import { GlassCard } from "@/components/ui/glass-card";
+import { downloadCsv } from "@/lib/rates/download";
+import { exportBoxRatesCsv } from "@/lib/rates/box-rates-csv";
 import { CurrencySelect } from "@/components/balikbayan/CurrencySelect";
 import { fmtCurrency } from "@/lib/data/currencies";
 import type { AirCargoFixed, AirCargoZone } from "@/lib/api/balikbayan-rates";
@@ -18,24 +20,9 @@ function emptyZone(): AirCargoZone {
 }
 
 function exportCsv(zones: AirCargoZone[], fixed: AirCargoFixed) {
-  const zoneHeader = "zone_name,currency,origins,rate_per_kg,distance_surcharge_per_km,transit_days";
-  const zoneRows   = zones.map((z) =>
-    [`"${z.zone_name}"`, z.currency ?? "USD", `"${z.origins}"`, z.rate_per_kg_usd, z.distance_surcharge_per_km, z.transit_days].join(",")
-  );
-  const cur = fixed.currency ?? "USD";
-  const fixedBlock = [
-    "", "FIXED CHARGES", `currency,${cur}`,
-    `AWB Fee,${fmtCurrency(fixed.awb_fee_usd, cur)}`,
-    `Fuel Surcharge,${(fixed.fuel_surcharge_pct * 100).toFixed(0)}%`,
-    `THC,${fmtCurrency(fixed.thc_usd, cur)}`,
-    `PH Customs,${fmtCurrency(fixed.customs_clearance_usd, cur)}`,
-    `Min Weight,${fixed.min_weight_kg} kg`,
-    `Volumetric Divisor,${fixed.volumetric_divisor}`,
-  ];
-  const blob = new Blob([[zoneHeader, ...zoneRows, ...fixedBlock].join("\n")], { type: "text/csv;charset=utf-8" });
-  const url  = URL.createObjectURL(blob);
-  const a    = Object.assign(document.createElement("a"), { href: url, download: "balikbayan-air-cargo.csv" });
-  document.body.appendChild(a); a.click(); document.body.removeChild(a); URL.revokeObjectURL(url);
+  downloadCsv("balikbayan-air-cargo.csv", exportBoxRatesCsv(
+    { air_cargo_zones: zones, air_cargo_fixed: fixed }, ["air_cargo_zones", "air_cargo_fixed"],
+  ));
 }
 
 const inputCls = "rounded-md border border-glass-border bg-glass-100 px-2 py-1.5 text-xs text-white font-mono outline-none focus:border-purple-plasma/60 w-full";
@@ -81,8 +68,9 @@ export function AirCargoTab({ zones, fixed, editing, onZonesChange, onFixedChang
           )}
         </div>
 
+        <div className="overflow-x-auto"><div className="min-w-[760px]">
         {/* Headers: Zone | Origins | Currency | Rate/kg | Dist Surcharge | Transit | Delete */}
-        <div className="grid grid-cols-[150px_1fr_70px_110px_130px_90px_36px] gap-2 px-5 py-2.5 border-b border-glass-border">
+        <div className="grid grid-cols-[150px_1fr_70px_110px_130px_90px_44px] gap-2 px-5 py-2.5 border-b border-glass-border">
           {["Zone", "Origin Countries / Regions", "Currency", "Rate / kg", "Dist. Surcharge / km", "Transit", ""].map((h, i) => (
             <span key={i} className="text-2xs font-mono text-white/30 uppercase tracking-wider">{h}</span>
           ))}
@@ -91,7 +79,7 @@ export function AirCargoTab({ zones, fixed, editing, onZonesChange, onFixedChang
         {zones.map((z, idx) => {
           const cur = z.currency ?? "USD";
           return (
-            <div key={idx} className="grid grid-cols-[150px_1fr_70px_110px_130px_90px_36px] gap-2 items-center px-5 py-2.5 border-b border-glass-border/40 hover:bg-glass-100/40 transition-colors">
+            <div key={idx} className="grid grid-cols-[150px_1fr_70px_110px_130px_90px_44px] gap-2 items-center px-5 py-2.5 border-b border-glass-border/40 hover:bg-glass-100/40 transition-colors">
               {editing ? (
                 <input value={z.zone_name} onChange={(e) => patchZone(idx, "zone_name", e.target.value)} placeholder="Zone name" className={inputCls} />
               ) : (
@@ -139,6 +127,8 @@ export function AirCargoTab({ zones, fixed, editing, onZonesChange, onFixedChang
             </div>
           );
         })}
+
+        </div></div>
 
         {editing && (
           <div className="px-5 py-3">

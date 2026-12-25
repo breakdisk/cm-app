@@ -2,6 +2,8 @@
 import { useState } from "react";
 import { Plus, Trash2, Download } from "lucide-react";
 import { GlassCard } from "@/components/ui/glass-card";
+import { downloadCsv } from "@/lib/rates/download";
+import { exportBoxRatesCsv } from "@/lib/rates/box-rates-csv";
 import { NeonBadge } from "@/components/ui/neon-badge";
 import { CurrencySelect } from "@/components/balikbayan/CurrencySelect";
 import { fmtCurrency } from "@/lib/data/currencies";
@@ -43,18 +45,11 @@ function formatRate(addon: AddOnService): string {
 }
 
 function exportCsv(addons: AddOnService[]) {
-  const header = "id,name,category,currency,rate,rate_type,min_charge,description";
-  const rows = addons.map((a) =>
-    [a.id, `"${a.name}"`, a.category, a.currency ?? "USD", a.rate, a.rate_type, a.min_charge, `"${a.description}"`].join(",")
-  );
-  const blob = new Blob([[header, ...rows].join("\n")], { type: "text/csv;charset=utf-8" });
-  const url  = URL.createObjectURL(blob);
-  const a    = Object.assign(document.createElement("a"), { href: url, download: "balikbayan-addons.csv" });
-  document.body.appendChild(a); a.click(); document.body.removeChild(a); URL.revokeObjectURL(url);
+  downloadCsv("balikbayan-addons.csv", exportBoxRatesCsv({ addons }, ["addons"]));
 }
 
 // grid: Name | Category | Currency | Rate | Rate Type | Min Charge | Description | Delete
-const GRID = "1fr 90px 70px 80px 90px 90px 1fr 36px";
+const GRID = "1fr 90px 70px 80px 90px 90px 1fr 44px";
 const inputCls = "rounded-md border border-glass-border bg-glass-100 px-2 py-1.5 text-xs text-white outline-none focus:border-amber-signal/40 w-full";
 
 export function AddOnsTab({ addons, editing, onChange }: Props) {
@@ -105,8 +100,9 @@ export function AddOnsTab({ addons, editing, onChange }: Props) {
         ))}
       </div>
 
+      <div className="overflow-x-auto"><div className="min-w-[860px]">
       {/* Column headers */}
-      <div className={`grid grid-cols-[${GRID}] gap-2 px-5 py-2.5 border-b border-glass-border`}>
+      <div className="grid gap-2 px-5 py-2.5 border-b border-glass-border" style={{ gridTemplateColumns: GRID }}>
         {["Name", "Category", "Currency", "Rate", "Rate Type", "Min Charge", "Description", ""].map((h, i) => (
           <span key={i} className="text-2xs font-mono text-white/30 uppercase tracking-wider">{h}</span>
         ))}
@@ -121,7 +117,8 @@ export function AddOnsTab({ addons, editing, onChange }: Props) {
         const cur = a.currency ?? "USD";
         return (
           <div key={a.id}
-            className={`grid grid-cols-[${GRID}] gap-2 items-center px-5 py-2.5 border-b border-glass-border/40 hover:bg-glass-100/40 transition-colors`}>
+            className="grid gap-2 items-center px-5 py-2.5 border-b border-glass-border/40 hover:bg-glass-100/40 transition-colors"
+            style={{ gridTemplateColumns: GRID }}>
 
             {editing ? (
               <input value={a.name} onChange={(e) => patch(globalIdx, "name", e.target.value)} placeholder="Service name" className={inputCls} />
@@ -182,6 +179,8 @@ export function AddOnsTab({ addons, editing, onChange }: Props) {
           </div>
         );
       })}
+
+      </div></div>
 
       {editing && (
         <div className="px-5 py-3">

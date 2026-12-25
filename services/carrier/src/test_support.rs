@@ -20,7 +20,8 @@ use crate::domain::repositories::{
 use crate::infrastructure::adapters::AdapterRegistry;
 use crate::infrastructure::identity_client::IdentityClient;
 use crate::infrastructure::{external::ExternalCarrierClient, messaging::CarrierPublisher};
-use crate::infrastructure::db::{CarrierBookingRecord, CarrierBookingStore};
+use crate::domain::box_rates::BoxRates;
+use crate::infrastructure::db::{BoxRateRepository, CarrierBookingRecord, CarrierBookingStore, StoredBoxRates};
 use crate::AppState;
 
 #[derive(Default)]
@@ -457,6 +458,33 @@ impl CarrierBookingStore for Bookings {
     }
 }
 
+/// Saved rate cards, `(tenant, carrier, card)`, with the SQL's version rule.
+#[derive(Default)]
+pub struct BoxRateCards(pub Mutex<Vec<(Uuid, Uuid, StoredBoxRates)>>);
+
+#[async_trait]
+impl BoxRateRepository for BoxRateCards {
+    async fn latest(&self, t: Uuid, c: Uuid) -> anyhow::Result<Option<StoredBoxRates>> {
+        Ok(self.0.lock().unwrap().iter()
+            .filter(|(rt, rc, _)| *rt == t && *rc == c)
+            .max_by_key(|(_, _, s)| s.version)
+            .map(|(_, _, s)| s.clone()))
+    }
+    async fn append(
+        &self, t: Uuid, c: Uuid, expected: i32, rates: &BoxRates, _by: Uuid,
+    ) -> anyhow::Result<Option<StoredBoxRates>> {
+        let mut all = self.0.lock().unwrap();
+        let current = all.iter().filter(|(rt, rc, _)| *rt == t && *rc == c)
+            .map(|(_, _, s)| s.version).max().unwrap_or(0);
+        if current != expected {
+            return Ok(None);
+        }
+        let stored = StoredBoxRates { version: current + 1, rates: rates.clone(), saved_at: Utc::now() };
+        all.push((t, c, stored.clone()));
+        Ok(Some(stored))
+    }
+}
+
 pub fn noop_kafka() -> Arc<KafkaProducer> {
     let cluster = rdkafka::mocking::MockCluster::new(1).expect("mock kafka cluster");
     let brokers = cluster.bootstrap_servers();
@@ -489,6 +517,7 @@ pub fn app_state(
         adapter_registry: Arc::new(adapters),
         storage:          None,
         booking_repo:     bookings.map(|b| b as Arc<dyn CarrierBookingStore>),
+        box_rates:        Arc::new(BoxRateCards::default()),
         // Nothing listens here; tests that link a user replace it.
         identity:         Arc::new(IdentityClient::new("http://127.0.0.1:1", "test-internal")),
     }
