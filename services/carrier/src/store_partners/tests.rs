@@ -511,7 +511,7 @@ async fn activation_needs_a_rate_in_force_and_a_manager() {
     let other = w.store().await;
     w.add_rate(other, 4000, None).await;
     w.link(other, "store_clerk").await;
-    refused(w.status(other, "active").await, "store_manager");
+    refused(w.status(other, "active").await, "an active manager");
 
     // A link identity refuses leaves no record behind.
     w.peers.refuse_link.store(true, SeqCst);
@@ -535,13 +535,13 @@ async fn activation_reads_the_membership_and_never_links() {
         ("carrier_id", json!(Uuid::new_v4()), json!(store)),
     ] {
         w.peers.edit(manager, field, bad);
-        refused(w.status(store, "active").await, "store_manager");
+        refused(w.status(store, "active").await, "an active manager");
         w.peers.edit(manager, field, good);
     }
 
     // Membership removed: refused, and not given back.
     w.peers.members.lock().expect("lock").clear();
-    refused(w.status(store, "active").await, "store_manager");
+    refused(w.status(store, "active").await, "an active manager");
     assert!(w.peers.members.lock().expect("lock").is_empty());
     assert_eq!(w.peers.writes().len(), writes, "no link call");
 
