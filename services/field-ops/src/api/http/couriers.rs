@@ -121,6 +121,9 @@ struct MyOffersResponse {
     /// The job the caller holds. Always sent, `null` when none, so the app can
     /// tell that from an older server.
     claimed: Option<ClaimedJob>,
+    /// `awaiting_approval` or `suspended` when ops' lever keeps the list empty,
+    /// so the app does not say it is watching for offers that cannot come.
+    block_reason: Option<&'static str>,
 }
 
 #[derive(Debug, Serialize)]
@@ -629,7 +632,17 @@ async fn my_offers(
             StatusCode::INTERNAL_SERVER_ERROR
         })?;
 
+    let block = st
+        .dispatch
+        .activation_block(claims.tenant_id, claims.user_id)
+        .await
+        .map_err(|e| {
+            tracing::error!(err = %e, "reading the courier's activation failed");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
+
     Ok(Json(MyOffersResponse {
+        block_reason: block.map(|b| b.code()),
         claimed: claimed.map(|a| ClaimedJob {
             assignment_id: a.id,
             external_ref:  a.external_ref,
@@ -1565,6 +1578,36 @@ mod authorization_tests {
 
         let body = serde_json::to_value(&mine).expect("json");
         assert_eq!(body.get("claimed"), Some(&serde_json::Value::Null));
+    }
+
+    #[tokio::test]
+    async fn mine_says_why_no_offers_can_come() {
+        let store = Arc::new(Store::default());
+        let reason = |store: &Arc<Store>, user: Uuid| {
+            let store = store.clone();
+            async move {
+                let Json(mine) = my_offers(state(&store), caller(user, &[])).await.expect("mine");
+                serde_json::to_value(&mine).expect("json")["block_reason"].clone()
+            }
+        };
+        let signup = add_signup(&store, TENANT);
+        assert_eq!(reason(&store, signup.user_id).await, "awaiting_approval");
+
+        let manage = logisticos_auth::rbac::permissions::DRIVER_MANAGE;
+        approve(&store, caller(Uuid::new_v4(), &[manage]), signup.id).await.expect("approved");
+        // Approved and off duty: their own toggle is not a reason to report.
+        assert_eq!(reason(&store, signup.user_id).await, serde_json::Value::Null);
+
+        set_courier_active(
+            state(&store),
+            caller(Uuid::new_v4(), &[manage]),
+            Path(signup.id),
+            Json(SetActiveRequest { active: false }),
+        )
+        .await
+        .expect("suspended");
+        assert_eq!(reason(&store, signup.user_id).await, "suspended");
+        assert_eq!(reason(&store, Uuid::new_v4()).await, serde_json::Value::Null, "not a courier");
     }
 
     // ── Approval ─────────────────────────────────────────────────────────

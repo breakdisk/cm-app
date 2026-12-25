@@ -57,6 +57,8 @@ sealed interface ShiftState {
         val notice: String? = null,
         /** Why a job they hold is not being opened. Set afresh by every poll. */
         val heldNotice: String? = null,
+        /** Why no offer can come, whatever the toggle says. Set by every poll. */
+        val blocked: String? = null,
     ) : ShiftState
 
     /** A job was claimed. The host navigates to the manifest. */
@@ -83,6 +85,9 @@ class ShiftViewModel @Inject constructor(
      * second poller.
      */
     private var goingOnDuty = false
+
+    /** What the server last said keeps offers away. */
+    private var blocked: String? = null
 
     init {
         askForHeldJob()
@@ -111,14 +116,22 @@ class ShiftViewModel @Inject constructor(
                 )
                 return@launch
             }
+            blocked = blockNotice(body.blockReason)
             val held = ours(body.claimed)
             val notice = held?.let { whyNotOpened(it) }
             _state.value = if (held != null && notice == null) {
                 ShiftState.Claimed(held.externalRef, held.assignmentId)
             } else {
-                ShiftState.Offline(notice)
+                ShiftState.Offline(notice ?: blocked)
             }
         }
+    }
+
+    private fun blockNotice(reason: String?): String? = when (reason) {
+        "awaiting_approval" ->
+            "Your account is waiting for approval. Offers start once it is approved."
+        "suspended" -> "Your account is suspended, so no offers will come. Contact support."
+        else -> null
     }
 
     /** This app can only work omnideliv jobs. */
@@ -167,7 +180,7 @@ class ShiftViewModel @Inject constructor(
                 return@launch
             }
 
-            _state.value = ShiftState.Online()
+            _state.value = ShiftState.Online(blocked = blocked)
             poller = viewModelScope.launch {
                 while (coroutineContext.isActive) {
                     refresh()
@@ -188,7 +201,7 @@ class ShiftViewModel @Inject constructor(
      */
     fun goOffline() {
         stopPolling()
-        _state.value = ShiftState.Offline()
+        _state.value = ShiftState.Offline(blocked)
         viewModelScope.launch {
             runCatching { api.setStatus(SetStatusRequest(available = false)) }
         }
@@ -216,6 +229,7 @@ class ShiftViewModel @Inject constructor(
         val notice = held?.let { whyNotOpened(it) }
         // Read after the awaits: the courier may have gone off duty meanwhile.
         val current = _state.value as? ShiftState.Online ?: return
+        if (body != null) blocked = blockNotice(body.blockReason)
 
         when {
             // Keep whatever is on screen and mark it stale. Blanking the list on
@@ -230,6 +244,7 @@ class ShiftViewModel @Inject constructor(
                 offers = body.offers.map(::toRow),
                 stale = false,
                 heldNotice = notice,
+                blocked = blocked,
             )
         }
     }
