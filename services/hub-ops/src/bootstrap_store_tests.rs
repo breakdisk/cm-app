@@ -805,6 +805,78 @@ async fn a_parcel_that_belongs_to_a_store_is_not_dispatched_from_the_hub_as_usua
     w.db.drop_db().await;
 }
 
+/// A sealed pallet at the hub carrying one piece.
+async fn pallet_with(w: &World, piece: &str) -> Uuid {
+    let id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO hub_ops.pallets (id, tenant_id, origin_hub_id, status, total_weight_grams)
+         VALUES ($1, $2, $3, 'sealed', 100)")
+        .bind(id).bind(w.tenant).bind(w.hub).execute(&w.db.pool).await.expect("pallet");
+    sqlx::query("INSERT INTO hub_ops.pallet_pieces (pallet_id, tenant_id, piece_awb) VALUES ($1, $2, $3)")
+        .bind(id).bind(w.tenant).bind(piece).execute(&w.db.pool).await.expect("piece");
+    id
+}
+
+async fn planned_container(w: &World) -> Uuid {
+    let id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO hub_ops.containers (id, tenant_id, transport_mode, origin_hub_id, destination_hub_id, status)
+         VALUES ($1, $2, 'road', $3, $3, 'planning')")
+        .bind(id).bind(w.tenant).bind(w.hub).execute(&w.db.pool).await.expect("container");
+    id
+}
+
+#[tokio::test]
+async fn a_parcel_a_store_holds_is_not_loaded_or_shipped() {
+    use logisticos_types::awb::{Awb, ChildAwb, ServiceCode, TenantCode};
+    let Some(w) = world().await else { return };
+    let master = Awb::generate(&TenantCode::new("CAR").expect("code"), ServiceCode::Standard, 17);
+    let piece = ChildAwb::new(&master, 1).expect("piece");
+    let (master, piece) = (master.as_str(), piece.as_str());
+    w.induct(master).await;
+    let (st, body) = w.assign(master, "a1").await;
+    assert_eq!(st, StatusCode::CREATED, "{body}");
+
+    let pallet = pallet_with(&w, piece).await;
+    let container = planned_container(&w).await;
+    let loads = [
+        (format!("/v1/hubs/{}/pieces", w.hub), json!({"piece_awb": piece, "master_awb": master, "declared_weight_g": 100})),
+        // The pallet's real contents count, whatever the caller names.
+        (format!("/v1/containers/{container}/load-pallet"), json!({"pallet_id": pallet, "master_awbs": []})),
+        (format!("/v1/pallets/{pallet}/load"), json!({"container_id": container})),
+        (format!("/v1/containers/{container}/load-loose-piece"), json!({"piece_awb": piece, "master_awb": "OTHER"})),
+        (format!("/v1/containers/{container}/load-loose-piece"), json!({"piece_awb": "OTHER-001", "master_awb": master.to_lowercase()})),
+    ];
+    for (uri, load) in &loads {
+        let (st, body) = w.post(Who::Hub, uri, load.clone()).await;
+        assert_eq!((st, code(&body)), (StatusCode::CONFLICT, "parcel_with_store"), "{uri}: {body}");
+        assert_eq!(body["error"]["awbs"], json!([master]), "{uri}");
+    }
+    assert_eq!(w.count("SELECT count(*) FROM hub_ops.container_pallets").await, 0);
+    assert_eq!(w.count("SELECT count(*) FROM hub_ops.container_loose_pieces").await, 0);
+    assert_eq!(w.count("SELECT count(*) FROM hub_ops.pallet_pieces").await, 1);
+
+    // Loaded first and given to a store afterwards: it does not leave.
+    sqlx::query("INSERT INTO hub_ops.container_pallets (container_id, pallet_id, tenant_id) VALUES ($1, $2, $3)")
+        .bind(container).bind(pallet).bind(w.tenant).execute(&w.db.pool).await.expect("loaded");
+    let depart = format!("/v1/containers/{container}/depart");
+    let (st, body) = w.send(w.tenant, Who::Hub, "PUT", &depart, Some(json!({}))).await;
+    assert_eq!((st, code(&body)), (StatusCode::CONFLICT, "parcel_with_store"), "{body}");
+
+    // Another company's parcel with the same number holds nothing up here.
+    let elsewhere = Load { awbs: &[master], pallet: Some(pallet), container: Some(container) };
+    let ops = PgContainerRepository { pool: w.db.pool.clone() };
+    assert!(ops.store_held_awbs(Uuid::new_v4(), elsewhere).await.expect("held").is_empty());
+
+    // Back at the hub, it moves as usual.
+    w.job_event(master, "cancelled", 2, None).await;
+    let (st, body) = w.send(w.tenant, Who::Hub, "PUT", &depart, Some(json!({}))).await;
+    assert_ne!(code(&body), "parcel_with_store", "{st} {body}");
+    let (st, body) = w.post(Who::Hub, &loads[3].0, loads[3].1.clone()).await;
+    assert_ne!(code(&body), "parcel_with_store", "{st} {body}");
+    w.db.drop_db().await;
+}
+
 // ── consumers ────────────────────────────────────────────────────────────────
 
 #[tokio::test]
