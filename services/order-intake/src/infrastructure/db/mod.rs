@@ -8,6 +8,8 @@ pub mod home_waitlist;
 pub mod home_photos;
 /// Box orders and their boxes.
 pub mod box_orders;
+/// Shipments waiting for a card payment.
+pub mod card_payment;
 
 use std::pin::Pin;
 use std::future::Future;
@@ -741,7 +743,7 @@ impl ShipmentRepository for PgShipmentRepository {
                 "UPDATE order_intake.shipments
                     SET fragile = $2, fee_cents = $3, fee_currency = $4, fee_breakdown = $5, booking_kind = $6,
                         partner_carrier_id = $7, partner_rate_version = $8, partner_origin = $9,
-                        freight_mode = $10, visit_on = $11
+                        freight_mode = $10, visit_on = $11, checkout_url = $12
                   WHERE id = $1",
             )
             .bind(s.id.inner())
@@ -758,6 +760,7 @@ impl ShipmentRepository for PgShipmentRepository {
                 FreightMode::Air => "air",
             }))
             .bind(extras.visit_on)
+            .bind(extras.checkout_url.as_deref())
             .execute(&mut *tx)
             .await?;
             // The order is the partner's from the start.
@@ -855,6 +858,52 @@ impl ShipmentRepository for PgShipmentRepository {
                 .await?;
             row.map(|r| row_to_shipment_row(&r).into_shipment()).transpose()
         })
+    }
+
+    fn take_paid<'a>(
+        &'a self,
+        shipment_id: Uuid,
+        intent_id: Uuid,
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<Option<serde_json::Value>>> + Send + 'a>> {
+        Box::pin(card_payment::take_paid(&self.pool, shipment_id, intent_id))
+    }
+
+    fn mark_cancelled_paid<'a>(
+        &'a self,
+        shipment_id: Uuid,
+        intent_id: Uuid,
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>> {
+        Box::pin(card_payment::mark_cancelled_paid(&self.pool, shipment_id, intent_id))
+    }
+
+    fn to_cash<'a>(
+        &'a self,
+        tenant_id: Uuid,
+        shipment_id: Uuid,
+        intent_id: Uuid,
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<bool>> + Send + 'a>> {
+        Box::pin(card_payment::to_cash(&self.pool, tenant_id, shipment_id, intent_id))
+    }
+
+    fn held<'a>(
+        &'a self,
+        older_than: chrono::DateTime<chrono::Utc>,
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<Vec<Uuid>>> + Send + 'a>> {
+        Box::pin(card_payment::held(&self.pool, older_than))
+    }
+
+    fn clear_held<'a>(
+        &'a self,
+        shipment_id: Uuid,
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>> {
+        Box::pin(card_payment::clear_held(&self.pool, shipment_id))
+    }
+
+    fn checkout_url<'a>(
+        &'a self,
+        shipment_id: Uuid,
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<Option<String>>> + Send + 'a>> {
+        Box::pin(card_payment::checkout_url(&self.pool, shipment_id))
     }
 
     fn cancel_if_awaiting_payment<'a>(

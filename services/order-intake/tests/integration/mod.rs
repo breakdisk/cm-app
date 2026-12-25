@@ -2939,10 +2939,13 @@ mod payment_consumer_tests {
         })
     }
 
+    /// The payment the shipments below wait for.
+    const HELD_INTENT: uuid::Uuid = uuid::Uuid::from_u128(0x1d);
+
     fn awaiting_payment_shipment(tenant_id: uuid::Uuid, merchant_id: uuid::Uuid) -> Shipment {
         Shipment {
             payment_status:          PaymentRequirement::AwaitingPayment,
-            payment_intent_id:       Some(uuid::Uuid::new_v4()),
+            payment_intent_id:       Some(HELD_INTENT),
             pending_dispatch_events: Some(held_events()),
             ..make_shipment(tenant_id, merchant_id, ShipmentStatus::Pending)
         }
@@ -2954,7 +2957,7 @@ mod payment_consumer_tests {
             "payment.intent.captured",
             tenant,
             PaymentIntentCaptured {
-                intent_id: uuid::Uuid::new_v4(),
+                intent_id: HELD_INTENT,
                 purpose: purpose.to_string(),
                 reference_type: "shipment".to_string(),
                 reference_id,
@@ -2971,7 +2974,7 @@ mod payment_consumer_tests {
             "payment.intent.failed",
             tenant,
             PaymentIntentFailed {
-                intent_id: uuid::Uuid::new_v4(),
+                intent_id: HELD_INTENT,
                 purpose: purpose.to_string(),
                 reference_type: "shipment".to_string(),
                 reference_id,
@@ -3106,13 +3109,13 @@ mod payment_consumer_tests {
         repo.shipments.lock().unwrap().push(shipment);
 
         // First delivery: Kafka is partly down, so this fails and retains.
-        let first = handle_captured(shipment_id, tenant_id, &svc).await;
+        let first = handle_captured(shipment_id, HELD_INTENT, tenant_id, &svc).await;
         assert!(first.is_err());
         assert!(find(&repo, shipment_id).pending_dispatch_events.is_some());
 
         // Kafka recovers; the redelivered message completes the handoff.
         recorder.clear_failures();
-        let second = handle_captured(shipment_id, tenant_id, &svc).await;
+        let second = handle_captured(shipment_id, HELD_INTENT, tenant_id, &svc).await;
         assert!(second.is_ok(), "redelivery must resume, not skip: {second:?}");
 
         let stored = find(&repo, shipment_id);
@@ -3143,7 +3146,7 @@ mod payment_consumer_tests {
 
         // Exercises handle_captured directly (rather than via handle) since
         // this is specifically a redelivery-idempotency guard on that function.
-        let result = handle_captured(shipment_id, tenant_id, &svc).await;
+        let result = handle_captured(shipment_id, HELD_INTENT, tenant_id, &svc).await;
 
         assert!(result.is_ok(), "a redelivered captured event must not error: {result:?}");
         assert_eq!(
@@ -3208,6 +3211,28 @@ mod payment_consumer_tests {
             recorder.published.lock().unwrap().len(), 0,
             "must not re-publish shipment.cancelled for an already-cancelled shipment"
         );
+    }
+
+    /// Charged after it was cancelled: recorded as paid, nothing released. A
+    /// refund that could not be asked for leaves it to be tried again.
+    #[tokio::test]
+    async fn captured_on_a_cancelled_shipment_keeps_it_unpaid_until_the_refund_is_asked_for() {
+        let repo = Arc::new(InMemoryShipmentRepository::new());
+        let recorder = Arc::new(RecordingEventPublisher::new());
+        // The payments client here points at nothing.
+        let svc = build_service(Arc::clone(&repo), Arc::clone(&recorder) as Arc<dyn EventPublisher>);
+
+        let tenant_id = uuid::Uuid::new_v4();
+        let shipment = Shipment {
+            status: ShipmentStatus::Cancelled,
+            ..awaiting_payment_shipment(tenant_id, uuid::Uuid::new_v4())
+        };
+        let shipment_id = shipment.id.inner();
+        repo.shipments.lock().unwrap().push(shipment);
+
+        assert!(handle_captured(shipment_id, HELD_INTENT, tenant_id, &svc).await.is_err());
+        assert_eq!(find(&repo, shipment_id).payment_status, PaymentRequirement::AwaitingPayment);
+        assert_eq!(recorder.published.lock().unwrap().len(), 0);
     }
 
     /// An event stamped by another tenant must not release another tenant's

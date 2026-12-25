@@ -467,6 +467,9 @@ services:
       # Config::payment_config()) — order-intake still boots and takes
       # normal cash bookings without it.
       PAYMENTS__URL: http://payments:8012
+      # Companies (comma-separated tenant ids) whose customers may pay a box
+      # order by card. Empty: nobody.
+      BOX_CARD_TENANTS: "${BOX_CARD_TENANTS:-}"
       AUTH__JWT_SECRET: ${JWT_SECRET:-dev-jwt-secret-REPLACE-WITH-32CHAR-RANDOM-VALUE-123}
       AUTH__JWT_EXPIRY_SECONDS: "3600"
       AUTH__REFRESH_TOKEN_EXPIRY_SECONDS: "86400"

@@ -475,6 +475,7 @@ fn command(asker: &Asker, order: &BoxOrderRecord, visit: Visit) -> CreateShipmen
         quote_token: None,
         home_booking: None,
         box_job: Some(visit.job),
+        pay_by_card: false,
         visit_on: visit.visit_on,
         intake: None,
         idempotency_key: Some(visit.idempotency_key),

@@ -27,6 +27,7 @@ use crate::domain::entities::shipment::PaymentRequirement;
 use crate::application::services::box_order_service::{BoxOrderRepository, BoxOrderService};
 use crate::domain::value_objects::box_offer::partner_gone;
 use crate::domain::value_objects::box_order::{refusal_of, BAD_VISIT_DAY};
+use crate::domain::value_objects::box_order::CARD_NOT_AVAILABLE;
 use crate::domain::value_objects::customer_price::changed_price;
 use crate::domain::value_objects::cancel_authority::{is_tenant_wide, ActingAs, Actor};
 use crate::domain::value_objects::cancellation_policy::CancelTier;
@@ -137,6 +138,7 @@ fn refusal_response(e: AppError) -> Result<Response, AppError> {
     }
     match refusal_of(&e) {
         Some((BAD_VISIT_DAY, message)) => Ok(body(StatusCode::BAD_REQUEST, "VALIDATION_ERROR", message)),
+        Some((code @ CARD_NOT_AVAILABLE, message)) => Ok(body(StatusCode::UNPROCESSABLE_ENTITY, code, message)),
         Some((code, message)) => Ok(body(StatusCode::CONFLICT, code, message)),
         None => Err(e),
     }
@@ -636,6 +638,7 @@ async fn internal_create_shipment(
         quote_token:       None,
         home_booking:      None,
         box_job:           None,
+        pay_by_card:       false,
         visit_on:          None,
         intake:            None,
         idempotency_key:   None,

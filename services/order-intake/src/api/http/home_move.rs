@@ -561,6 +561,7 @@ pub async fn book(
         delivery_category: Some("large".into()),
         quote_token: Some(quote_token::sign(secret, &parcel)),
         box_job: None,
+        pay_by_card: false,
         visit_on: None,
         home_booking: Some(HomeBooking {
             move_at: req.move_at,

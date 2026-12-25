@@ -58,6 +58,10 @@ pub struct Config {
     /// with no payment config must still boot and take cash bookings.
     #[serde(default)]
     pub quote_token_secret: Option<String>,
+    /// `BOX_CARD_TENANTS`: comma-separated ids of the companies whose customers
+    /// may pay a box order by card. Empty means none.
+    #[serde(default)]
+    pub box_card_tenants: Option<String>,
     /// Delivery-deadline settings, `SLA__*`.
     #[serde(default)]
     pub sla: SlaConfig,
@@ -102,6 +106,11 @@ pub struct PaymentConfig {
 }
 
 impl Config {
+    /// The ids in `BOX_CARD_TENANTS`. One that is not an id is logged and left out.
+    pub fn box_card_tenant_ids(&self) -> std::collections::HashSet<uuid::Uuid> {
+        parse_tenant_ids(self.box_card_tenants.as_deref().unwrap_or_default())
+    }
+
     /// All three of `payments.url`, `quote_token_secret`, and
     /// `app.public_base_url` present ⇒ online payment is enabled; any one
     /// missing ⇒ disabled. Deliberately not "whichever are set, use those" —
@@ -129,6 +138,18 @@ impl Config {
             _ => Err(missing),
         }
     }
+}
+
+fn parse_tenant_ids(list: &str) -> std::collections::HashSet<uuid::Uuid> {
+    list.split(',')
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .filter_map(|id| {
+            uuid::Uuid::parse_str(id)
+                .map_err(|_| tracing::warn!(entry = %id, "BOX_CARD_TENANTS: not a tenant id, skipped"))
+                .ok()
+        })
+        .collect()
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -413,11 +434,19 @@ mod config_tests {
             payments: Some(PaymentsConfig { url: "http://payments:8012".into() }),
             // quote_token_secret deliberately missing — two of three set.
             quote_token_secret: None,
+            box_card_tenants: None,
             sla: Default::default(),
         };
 
         let missing = cfg.payment_config().expect_err("two of three set must still be disabled");
         assert_eq!(missing, vec!["QUOTE_TOKEN_SECRET"]);
+    }
+
+    #[test]
+    fn box_card_tenants_are_read_from_a_list_and_bad_entries_left_out() {
+        let (a, b) = (uuid::Uuid::from_u128(1), uuid::Uuid::from_u128(2));
+        assert_eq!(parse_tenant_ids(&format!(" {a}, nonsense,,{b} ")), [a, b].into());
+        assert!(parse_tenant_ids("").is_empty());
     }
 
     /// The enabled case: all three present yields a usable `PaymentConfig`.
@@ -442,6 +471,7 @@ mod config_tests {
             mapbox: MapboxConfig::default(),
             payments: Some(PaymentsConfig { url: "http://payments:8012".into() }),
             quote_token_secret: Some("shh".into()),
+            box_card_tenants: None,
             sla: Default::default(),
         };
 
