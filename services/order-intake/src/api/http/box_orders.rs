@@ -19,20 +19,21 @@ use crate::application::services::box_order_service::{
 };
 use crate::domain::value_objects::box_offer::{OfferFrom, PackingOffers};
 
-/// What the caller is doing: creating needs more than reading or acting.
+/// What the caller is doing: creating a shipment or order needs more than
+/// reading or acting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Doing {
     Creating,
     Acting,
 }
 
-/// Who may do this, and whose orders they see. A field-role driver token gets
-/// nothing; a partner is held to its own `pid` whether or not scoping is
+/// Who may do this, and whose orders they see. A token that only drives or
+/// scans gets nothing; a partner is held to its own `pid` whether or not scoping is
 /// enforced elsewhere.
 fn caller_of(claims: &AuthClaims, doing: Doing) -> Result<Caller, AppError> {
     let has = |role: &str| claims.roles.iter().any(|r| r == role);
     let refused = || AppError::Forbidden { resource: "box orders".into() };
-    if !claims.roles.is_empty() && claims.roles.iter().all(|r| matches!(r.as_str(), "driver" | "courier")) {
+    if !claims.roles.is_empty() && claims.roles.iter().all(|r| matches!(r.as_str(), "driver" | "courier" | "hub_scanner")) {
         return Err(refused());
     }
     let need = |permission: &str| claims.has_permission(permission).then_some(()).ok_or_else(refused);
@@ -145,7 +146,7 @@ pub async fn ready_price(
     Path(id): Path<Uuid>,
     Json(req): Json<ReadyRequest>,
 ) -> Result<Response, AppError> {
-    let asker = asker(&claims, Doing::Acting)?;
+    let asker = asker(&claims, Doing::Creating)?;
     match s.box_orders().ready_price(&asker, id, req).await {
         Ok(price) => Ok(Json(price).into_response()),
         Err(e) => refusal_response(e),
@@ -158,7 +159,7 @@ pub async fn ready(
     Path(id): Path<Uuid>,
     Json(req): Json<ReadyRequest>,
 ) -> Result<Response, AppError> {
-    let asker = asker(&claims, Doing::Acting)?;
+    let asker = asker(&claims, Doing::Creating)?;
     match s.box_orders().ready(&asker, id, req).await {
         Ok(result) => Ok(super::booked(result)),
         Err(e) => refusal_response(e),
@@ -206,7 +207,7 @@ mod tests {
             assert_eq!(caller_of(&claims("partner", Some(pid)), doing).unwrap(), Caller::Partner(pid));
             assert_eq!(caller_of(&claims("admin", None), doing).unwrap(), Caller::Staff);
             assert!(matches!(caller_of(&claims("partner", None), doing), Err(AppError::PartnerContextRequired)));
-            for (role, pid) in [("driver", None), ("driver", Some(pid)), ("merchant", None), ("readonly", None), ("store_manager", Some(pid))] {
+            for (role, pid) in [("driver", None), ("driver", Some(pid)), ("merchant", None), ("hub_scanner", None), ("hub_scanner", Some(pid)), ("readonly", None), ("store_manager", Some(pid))] {
                 assert!(caller_of(&claims(role, pid), doing).is_err(), "{role}");
             }
         }

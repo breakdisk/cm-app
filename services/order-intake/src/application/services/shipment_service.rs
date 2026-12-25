@@ -656,6 +656,13 @@ impl ShipmentService {
         // money already being collected. No checkout_url: a replay by definition
         // already went through the checkout flow (or never needed to) the first
         // time around.
+        // `pack:` and `box:` are a box order's own keys; no caller may name them.
+        if cmd.box_job.is_none()
+            && cmd.idempotency_key.as_deref().is_some_and(|k| k.starts_with("pack:") || k.starts_with("box:"))
+        {
+            return Err(AppError::Validation("An idempotency_key may not start with pack: or box:".into()));
+        }
+
         if let Some(key) = cmd.idempotency_key.as_deref() {
             if let Some(existing) = self.repo.find_by_idempotency_key(cmd.tenant_id, key).await
                 .map_err(AppError::Internal)?

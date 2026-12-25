@@ -376,3 +376,18 @@ async fn a_new_size_is_stored_with_its_timeline_row_once() {
     let (status, answer) = send(&c, &t, "POST", &price, &body).await;
     assert_eq!((status, &answer["error"]["code"]), (409, &json!("NOT_REPRICEABLE")), "{answer}");
 }
+
+#[tokio::test]
+async fn one_key_is_for_one_set_of_boxes() {
+    let Some(c) = ctx().await else { return };
+    let t = token(&c, "customer", Uuid::new_v4(), None);
+    let order = ordered(&c, &t, "k1").await;
+    set_status(&c, &order["packing"]["shipment_id"], "delivered").await;
+    let uri = url(&order, "/ready");
+    let (a, b) = (ready_body(&order, &[0], "r"), ready_body(&order, &[1], "r"));
+    let (first, second) = tokio::join!(send(&c, &t, "POST", &uri, &a), send(&c, &t, "POST", &uri, &b));
+    assert_eq!(box_shipments(&c).await, 1, "{first:?} {second:?}");
+    let (_, after) = send(&c, &t, "GET", &url(&order, ""), &Value::Null).await;
+    let sent = after["boxes"].as_array().expect("boxes").iter().filter(|b| !b["shipment_id"].is_null()).count();
+    assert_eq!((sent, &after["state"]), (1, &json!("with_customer")), "{after}");
+}

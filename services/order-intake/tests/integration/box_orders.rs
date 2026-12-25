@@ -133,6 +133,12 @@ impl BoxOrderRepository for Orders {
             if taken || order.cancelled_at.is_some() || order.closed_at.is_some() {
                 return Ok(Claim::Taken);
             }
+            let elsewhere = claims.iter().any(|(id, (k, _))| {
+                k == key && !ids.contains(id) && order.boxes.iter().any(|b| b.id == *id)
+            });
+            if elsewhere {
+                return Ok(Claim::Taken);
+            }
             let fresh = ids.iter().all(|id| !claims.contains_key(id));
             for id in ids {
                 claims.insert(*id, (key.to_owned(), Utc::now()));
@@ -140,27 +146,37 @@ impl BoxOrderRepository for Orders {
             Ok(if fresh { Claim::Fresh } else { Claim::Resumed })
         })
     }
-    fn stale_claims<'a>(&'a self, _: Uuid, _: Uuid, ids: &'a [Uuid], before: DateTime<Utc>) -> Fut<'a, Vec<String>> {
+    fn stale_claims<'a>(&'a self, _: Uuid, _: Uuid, ids: &'a [Uuid], before: DateTime<Utc>) -> Fut<'a, Vec<(String, Vec<Uuid>)>> {
         Box::pin(async move {
             let claims = self.claims.lock().unwrap();
-            Ok(ids.iter().filter_map(|id| claims.get(id)).filter(|(_, at)| *at < before).map(|(k, _)| k.clone()).collect())
+            let stale: std::collections::HashSet<&String> =
+                ids.iter().filter_map(|id| claims.get(id)).filter(|(_, at)| *at < before).map(|(k, _)| k).collect();
+            Ok(stale.into_iter()
+                .map(|key| (key.clone(), claims.iter().filter(|(_, (k, _))| k == key).map(|(id, _)| *id).collect()))
+                .collect())
         })
     }
-    fn release<'a>(&'a self, _: Uuid, _: Uuid, key: &'a str) -> Fut<'a, ()> {
+    fn release<'a>(&'a self, _: Uuid, _: Uuid, key: &'a str, ids: &'a [Uuid]) -> Fut<'a, ()> {
         Box::pin(async move {
-            self.claims.lock().unwrap().retain(|_, (k, _)| k != key);
+            self.claims.lock().unwrap().retain(|id, (k, _)| k != key || !ids.contains(id));
             Ok(())
         })
     }
-    fn attach<'a>(&'a self, _: Uuid, order_id: Uuid, key: &'a str, shipment: Uuid) -> Fut<'a, ()> {
+    fn attach<'a>(&'a self, _: Uuid, order_id: Uuid, key: &'a str, ids: &'a [Uuid], shipment: Uuid) -> Fut<'a, u64> {
         Box::pin(async move {
-            let held: Vec<Uuid> = self.claims.lock().unwrap().iter().filter(|(_, (k, _))| k == key).map(|(id, _)| *id).collect();
+            let held: Vec<Uuid> = self.claims.lock().unwrap().iter()
+                .filter(|(id, (k, _))| k == key && ids.contains(id))
+                .map(|(id, _)| *id)
+                .collect();
+            let mut rows = 0;
             self.edit(order_id, |o| {
-                for b in o.boxes.iter_mut().filter(|b| held.contains(&b.id) && b.shipment_id.is_none()) {
-                    b.shipment_id = Some(shipment);
+                for b in o.boxes.iter_mut().filter(|b| held.contains(&b.id)) {
+                    if *b.shipment_id.get_or_insert(shipment) == shipment {
+                        rows += 1;
+                    }
                 }
             });
-            Ok(())
+            Ok(rows)
         })
     }
     fn mark_cancelled<'a>(&'a self, _: Uuid, id: Uuid) -> Fut<'a, ()> {
@@ -712,4 +728,83 @@ async fn an_email_is_optional() {
     body["customer_email"] = json!("not-an-email");
     let (status, answer) = send(&c, &admin, "POST", "/v1/box-orders", &body).await;
     assert_eq!(status, 422, "{answer}");
+}
+
+#[tokio::test]
+async fn one_key_is_for_one_set_of_boxes() {
+    let c = ctx();
+    let t = token(&c, "customer", Uuid::new_v4(), None);
+    let order = ordered(&c, &t, "k1").await;
+    set_status(&c, &order, ShipmentStatus::Delivered);
+    let (uri, a, b) = (url(&order, "/ready"), ready_body(&order, &[0], "r"), ready_body(&order, &[1], "r"));
+    let (first, second) = tokio::join!(send(&c, &t, "POST", &uri, &a), send(&c, &t, "POST", &uri, &b));
+    // The loser is refused, or gets the winner's shipment; never a second one.
+    assert_eq!(saved(&c), 2, "{first:?} {second:?}");
+    let (_, after) = send(&c, &t, "GET", &url(&order, ""), &Value::Null).await;
+    let sent = after["boxes"].as_array().expect("boxes").iter().filter(|b| !b["shipment_id"].is_null()).count();
+    assert_eq!((sent, &after["state"]), (1, &json!("with_customer")), "{after}");
+}
+
+#[tokio::test]
+async fn a_caller_cannot_name_an_internal_key() {
+    let c = ctx();
+    let customer = token(&c, "customer", Uuid::new_v4(), None);
+    let merchant = token(&c, "merchant", Uuid::new_v4(), None);
+    for key in ["pack:x", "box:x:y"] {
+        let mut body = valid_shipment_body();
+        body["idempotency_key"] = json!(key);
+        for t in [&customer, &merchant] {
+            let (status, answer) = send(&c, t, "POST", "/v1/shipments", &body).await;
+            assert_eq!(status, 422, "{key} {answer}");
+        }
+        let (_, bulk) = send(&c, &merchant, "POST", "/v1/shipments/bulk", &json!({ "rows": [body] })).await;
+        assert_eq!(bulk["created"], json!([]), "{bulk}");
+    }
+    assert_eq!(saved(&c), 0);
+}
+
+#[tokio::test]
+async fn a_shipment_that_is_not_the_orders_own_is_never_linked() {
+    let c = ctx();
+    let t = token(&c, "customer", Uuid::new_v4(), None);
+    let order = ordered(&c, &t, "k1").await;
+    set_status(&c, &order, ShipmentStatus::Delivered);
+
+    // Someone else's shipment sits under the key `ready` would use.
+    let stranger = token(&c, "customer", Uuid::new_v4(), None);
+    let (status, other) = send(&c, &stranger, "POST", "/v1/shipments", &valid_shipment_body()).await;
+    assert_eq!(status, 201, "{other}");
+    let other_id: Uuid = other["id"].as_str().expect("id").parse().expect("uuid");
+    let key = format!("box:{}:r", order["id"].as_str().expect("id"));
+    c.repo.shipments.lock().unwrap().iter_mut().find(|s| s.id.inner() == other_id).expect("other")
+        .idempotency_key = Some(key);
+    let (status, answer) = send(&c, &t, "POST", &url(&order, "/ready"), &ready_body(&order, &[0], "r")).await;
+    assert_eq!(status, 500, "{answer}");
+    let (_, after) = send(&c, &t, "GET", &url(&order, ""), &Value::Null).await;
+    assert!(after["boxes"][0]["shipment_id"].is_null(), "{after}");
+
+    // And under the packing key, with another price: the order is not linked.
+    let id: Uuid = order["id"].as_str().expect("id").parse().expect("uuid");
+    let visit: Uuid = order["packing"]["shipment_id"].as_str().expect("id").parse().expect("uuid");
+    c.orders.edit(id, |o| o.packing_shipment_id = None);
+    c.repo.fees.lock().unwrap().insert(visit, (1, "PHP".into()));
+    let (status, answer) = send(&c, &t, "POST", "/v1/box-orders", &order_body("k1")).await;
+    assert_eq!(status, 500, "{answer}");
+    assert_eq!(c.orders.orders.lock().unwrap()[0].packing_shipment_id, None);
+}
+
+#[tokio::test]
+async fn sending_needs_the_permission_to_book() {
+    let c = ctx();
+    let customer = token(&c, "customer", Uuid::new_v4(), None);
+    let order = ordered(&c, &customer, "k1").await;
+    set_status(&c, &order, ShipmentStatus::Delivered);
+    for role in ["dispatcher", "hub_scanner"] {
+        let t = token(&c, role, Uuid::new_v4(), None);
+        for tail in ["/ready", "/ready/price"] {
+            let (status, answer) = send(&c, &t, "POST", &url(&order, tail), &ready_body(&order, &[0], "r")).await;
+            assert_eq!(status, 403, "{role} {tail} {answer}");
+        }
+    }
+    assert_eq!(saved(&c), 1);
 }

@@ -93,7 +93,8 @@ paths:
         "422":
           description: >-
             Validation failed: an invalid or half-given customer pin, or an
-            address part that exceeds its length limit (`VALIDATION_ERROR`).
+            address part that exceeds its length limit, or an idempotency_key
+            starting with `pack:` or `box:` (`VALIDATION_ERROR`).
             Never 400.
           content:
             application/json:
@@ -526,6 +527,8 @@ paths:
           application/json:
             schema: { $ref: "#/components/schemas/ReadyRequest" }
       responses:
+        "403":
+          description: "Needs the permission to book shipments"
         "200":
           description: OK
           content:
@@ -547,6 +550,8 @@ paths:
           application/json:
             schema: { $ref: "#/components/schemas/ReadyRequest" }
       responses:
+        "403":
+          description: "Needs the permission to book shipments"
         "201":
           description: OK
           content:

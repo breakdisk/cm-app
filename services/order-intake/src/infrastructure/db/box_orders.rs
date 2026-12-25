@@ -274,6 +274,20 @@ impl BoxOrderRepository for PgBoxOrderRepository {
             if open != Some(true) || boxes.len() != box_ids.len() || !free {
                 return Ok(Claim::Taken);
             }
+            // One key, one set of boxes.
+            let elsewhere: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM order_intake.box_order_boxes
+                  WHERE tenant_id = $1 AND order_id = $2 AND claimed_by = $3 AND NOT (id = ANY($4)))",
+            )
+            .bind(tenant_id)
+            .bind(order_id)
+            .bind(key)
+            .bind(box_ids)
+            .fetch_one(&mut *tx)
+            .await?;
+            if elsewhere {
+                return Ok(Claim::Taken);
+            }
             let fresh = boxes.iter().all(|(claimed, _)| claimed.is_none());
             sqlx::query(
                 "UPDATE order_intake.box_order_boxes SET claimed_by = $4, claimed_at = NOW(), shipment_id = NULL
@@ -296,12 +310,15 @@ impl BoxOrderRepository for PgBoxOrderRepository {
         order_id: Uuid,
         box_ids: &'a [Uuid],
         before: DateTime<Utc>,
-    ) -> Fut<'a, Vec<String>> {
+    ) -> Fut<'a, Vec<(String, Vec<Uuid>)>> {
         Box::pin(async move {
-            Ok(sqlx::query_scalar(
-                "SELECT DISTINCT claimed_by FROM order_intake.box_order_boxes
-                  WHERE tenant_id = $1 AND order_id = $2 AND id = ANY($3)
-                    AND shipment_id IS NULL AND claimed_by IS NOT NULL AND claimed_at < $4",
+            Ok(sqlx::query_as(
+                "SELECT claimed_by, array_agg(id) FROM order_intake.box_order_boxes
+                  WHERE tenant_id = $1 AND order_id = $2 AND shipment_id IS NULL
+                    AND claimed_by IN (SELECT claimed_by FROM order_intake.box_order_boxes
+                          WHERE tenant_id = $1 AND order_id = $2 AND id = ANY($3)
+                            AND shipment_id IS NULL AND claimed_at < $4)
+                  GROUP BY claimed_by",
             )
             .bind(tenant_id)
             .bind(order_id)
@@ -312,34 +329,45 @@ impl BoxOrderRepository for PgBoxOrderRepository {
         })
     }
 
-    fn release<'a>(&'a self, tenant_id: Uuid, order_id: Uuid, key: &'a str) -> Fut<'a, ()> {
+    fn release<'a>(&'a self, tenant_id: Uuid, order_id: Uuid, key: &'a str, box_ids: &'a [Uuid]) -> Fut<'a, ()> {
         Box::pin(async move {
             sqlx::query(
                 "UPDATE order_intake.box_order_boxes SET claimed_by = NULL, claimed_at = NULL
-                  WHERE tenant_id = $1 AND order_id = $2 AND claimed_by = $3 AND shipment_id IS NULL",
+                  WHERE tenant_id = $1 AND order_id = $2 AND claimed_by = $3 AND id = ANY($4)
+                    AND shipment_id IS NULL",
             )
             .bind(tenant_id)
             .bind(order_id)
             .bind(key)
+            .bind(box_ids)
             .execute(&self.pool)
             .await?;
             Ok(())
         })
     }
 
-    fn attach<'a>(&'a self, tenant_id: Uuid, order_id: Uuid, key: &'a str, shipment_id: Uuid) -> Fut<'a, ()> {
+    fn attach<'a>(
+        &'a self,
+        tenant_id: Uuid,
+        order_id: Uuid,
+        key: &'a str,
+        box_ids: &'a [Uuid],
+        shipment_id: Uuid,
+    ) -> Fut<'a, u64> {
         Box::pin(async move {
-            sqlx::query(
+            let done = sqlx::query(
                 "UPDATE order_intake.box_order_boxes SET shipment_id = $4
-                  WHERE tenant_id = $1 AND order_id = $2 AND claimed_by = $3 AND shipment_id IS NULL",
+                  WHERE tenant_id = $1 AND order_id = $2 AND claimed_by = $3 AND id = ANY($5)
+                    AND (shipment_id IS NULL OR shipment_id = $4)",
             )
             .bind(tenant_id)
             .bind(order_id)
             .bind(key)
             .bind(shipment_id)
+            .bind(box_ids)
             .execute(&self.pool)
             .await?;
-            Ok(())
+            Ok(done.rows_affected())
         })
     }
 

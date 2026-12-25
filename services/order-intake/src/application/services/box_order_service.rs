@@ -10,6 +10,7 @@ use uuid::Uuid;
 use validator::Validate;
 
 use logisticos_errors::{AppError, AppResult};
+use logisticos_types::ShipmentStatus;
 
 use crate::application::commands::{
     normalize_phone, phone_in_range, AddressInput, BoxBooking, BoxOrderJob, CancelShipmentCommand,
@@ -26,6 +27,7 @@ use crate::domain::value_objects::box_order::{
     price_holds_until, split_credit, with_credit, OrderState, PackingLine, StateSigns,
     BOX_ALREADY_SENT, MAX_BOXES, MAX_EXTRA_QTY, NOT_READY, NOT_REPRICEABLE, PACKING_SERVICE,
 };
+use crate::domain::value_objects::ServiceType;
 use crate::domain::value_objects::cancel_authority::{ActingAs, Actor};
 use crate::domain::value_objects::customer_price::{
     price_changed, DiscountRequest, Discounts, FreightMode, Price, PriceRow,
@@ -188,14 +190,17 @@ pub trait BoxOrderRepository: Send + Sync {
     fn list<'a>(&'a self, filter: &'a OrderFilter) -> Fut<'a, (Vec<BoxOrderRecord>, i64)>;
     fn set_packing_shipment<'a>(&'a self, tenant_id: Uuid, id: Uuid, shipment_id: Uuid) -> Fut<'a, ()>;
     fn delete<'a>(&'a self, tenant_id: Uuid, id: Uuid) -> Fut<'a, ()>;
-    /// All of the boxes for `key`, or none. Nothing of a cancelled or closed order.
+    /// All of the boxes for `key`, or none: a key is for one set of boxes.
+    /// Nothing of a cancelled or closed order.
     fn claim<'a>(&'a self, tenant_id: Uuid, order_id: Uuid, box_ids: &'a [Uuid], key: &'a str) -> Fut<'a, Claim>;
-    /// Keys holding one of these boxes since before `before` with nothing sent.
-    fn stale_claims<'a>(&'a self, tenant_id: Uuid, order_id: Uuid, box_ids: &'a [Uuid], before: DateTime<Utc>) -> Fut<'a, Vec<String>>;
-    /// Free the boxes `key` holds and has not sent.
-    fn release<'a>(&'a self, tenant_id: Uuid, order_id: Uuid, key: &'a str) -> Fut<'a, ()>;
-    /// The boxes `key` holds went into this shipment.
-    fn attach<'a>(&'a self, tenant_id: Uuid, order_id: Uuid, key: &'a str, shipment_id: Uuid) -> Fut<'a, ()>;
+    /// Keys holding one of these boxes since before `before` with nothing sent,
+    /// each with every unsent box it holds.
+    fn stale_claims<'a>(&'a self, tenant_id: Uuid, order_id: Uuid, box_ids: &'a [Uuid], before: DateTime<Utc>) -> Fut<'a, Vec<(String, Vec<Uuid>)>>;
+    /// Free those of these boxes that `key` holds and has not sent.
+    fn release<'a>(&'a self, tenant_id: Uuid, order_id: Uuid, key: &'a str, box_ids: &'a [Uuid]) -> Fut<'a, ()>;
+    /// Those of these boxes that `key` holds went into this shipment. Returns
+    /// how many are on it now.
+    fn attach<'a>(&'a self, tenant_id: Uuid, order_id: Uuid, key: &'a str, box_ids: &'a [Uuid], shipment_id: Uuid) -> Fut<'a, u64>;
     fn mark_cancelled<'a>(&'a self, tenant_id: Uuid, id: Uuid) -> Fut<'a, ()>;
     fn mark_closed<'a>(&'a self, tenant_id: Uuid, id: Uuid) -> Fut<'a, ()>;
     fn reprice_facts<'a>(&'a self, shipment_id: Uuid) -> Fut<'a, Option<RepriceFacts>>;
@@ -414,6 +419,11 @@ fn check_address(address: &AddressInput) -> AppResult<()> {
 
 fn filled(value: Option<&str>) -> Option<&str> {
     value.map(str::trim).filter(|v| !v.is_empty())
+}
+
+fn not_own(order: &BoxOrderRecord, s: &Shipment) -> AppError {
+    tracing::error!(order_id = %order.id, shipment_id = %s.id, "box order: the shipment under its key is not its own");
+    AppError::Internal(anyhow::anyhow!("shipment {} is not box order {}'s own", s.id, order.id))
 }
 
 /// The shipment command of a box order; `job` and the addresses decide what it is.
@@ -768,18 +778,26 @@ impl BoxOrderService {
             });
             cmd.piece_count = Some(count as u16);
             cmd.special_instructions = Some(bring_list(&order));
-            let shipment_id = match self.shipments.create(cmd).await {
-                Ok(done) => done.shipment.id.inner(),
+            let found = match self.shipments.create(cmd).await {
+                Ok(done) => Ok(done.shipment),
                 Err(e) => match self.shipment_of(order.tenant_id, &key).await? {
-                    Some(s) => s.id.inner(),
-                    None => {
-                        // No visit, no order.
-                        if fresh {
-                            self.repo.delete(order.tenant_id, order.id).await.map_err(AppError::Internal)?;
-                        }
-                        return Err(e);
-                    }
+                    Some(s) => Ok(s),
+                    None => Err(e),
                 },
+            };
+            let visit = match found {
+                Ok(s) => self.check_own_packing(&order, &s).await.map(|()| s),
+                Err(e) => Err(e),
+            };
+            let shipment_id = match visit {
+                Ok(s) => s.id.inner(),
+                Err(e) => {
+                    // No visit, no order.
+                    if fresh {
+                        self.repo.delete(order.tenant_id, order.id).await.map_err(AppError::Internal)?;
+                    }
+                    return Err(e);
+                }
             };
             self.repo
                 .set_packing_shipment(order.tenant_id, order.id, shipment_id)
@@ -791,6 +809,24 @@ impl BoxOrderService {
 
     async fn shipment_of(&self, tenant_id: Uuid, key: &str) -> AppResult<Option<Shipment>> {
         self.shipments.repo.find_by_idempotency_key(tenant_id, key).await.map_err(AppError::Internal)
+    }
+
+    /// A shipment found under an order's internal key is linked only if it is
+    /// that order's own.
+    fn check_own(order: &BoxOrderRecord, s: &Shipment, packing: bool) -> AppResult<()> {
+        if s.merchant_id.inner() == order.account_id && (s.service_type == ServiceType::PackingDelivery) == packing {
+            return Ok(());
+        }
+        Err(not_own(order, s))
+    }
+
+    async fn check_own_packing(&self, order: &BoxOrderRecord, s: &Shipment) -> AppResult<()> {
+        Self::check_own(order, s, true)?;
+        let fee = self.shipments.repo.booking_fee(s.id.inner()).await.map_err(AppError::Internal)?;
+        if fee.is_some_and(|(cents, _)| cents == order.packing_total_cents) {
+            return Ok(());
+        }
+        Err(not_own(order, s))
     }
 
     /// The order, if it is the caller's to see; anything else is not found.
@@ -933,9 +969,7 @@ impl BoxOrderService {
             .ok_or_else(|| invalid("An idempotency_key of up to 200 characters is needed"))?;
         let key = format!("box:{}:{client_key}", order.id);
         if let Some(sent) = self.shipment_of(order.tenant_id, &key).await? {
-            if sent.merchant_id.inner() == order.account_id {
-                return self.sent(&order, &key, sent).await;
-            }
+            return self.sent(&order, &req.box_ids, &key, sent).await;
         }
 
         let boxes = Self::chosen(&order, &req)?;
@@ -996,20 +1030,31 @@ impl BoxOrderService {
         let claim = self.claim(&order, &req.box_ids, &key).await?;
         match self.shipments.create(cmd).await {
             Ok(done) => {
-                self.attach(&order, &key, done.shipment.id.inner()).await;
+                // A replay can answer here too.
+                if let Err(e) = Self::check_own(&order, &done.shipment, false) {
+                    self.give_back(&order, claim, &key, &req.box_ids).await?;
+                    return Err(e);
+                }
+                self.attach(&order, &key, &req.box_ids, done.shipment.id.inner()).await;
                 Ok(done)
             }
             Err(e) => match self.shipment_of(order.tenant_id, &key).await? {
-                Some(sent) => self.sent(&order, &key, sent).await,
+                Some(sent) => self.sent(&order, &req.box_ids, &key, sent).await,
                 None => {
-                    // A resumed claim may belong to a request still running.
-                    if claim == Claim::Fresh {
-                        self.repo.release(order.tenant_id, order.id, &key).await.map_err(AppError::Internal)?;
-                    }
+                    self.give_back(&order, claim, &key, &req.box_ids).await?;
                     Err(e)
                 }
             },
         }
+    }
+
+    /// Frees what this request claimed. A resumed claim may belong to a request
+    /// still running.
+    async fn give_back(&self, order: &BoxOrderRecord, claim: Claim, key: &str, ids: &[Uuid]) -> AppResult<()> {
+        if claim != Claim::Fresh {
+            return Ok(());
+        }
+        self.repo.release(order.tenant_id, order.id, key, ids).await.map_err(AppError::Internal)
     }
 
     async fn claim(&self, order: &BoxOrderRecord, ids: &[Uuid], key: &str) -> AppResult<Claim> {
@@ -1020,10 +1065,13 @@ impl BoxOrderService {
         }
         // A request that died with a box held: finish or free it.
         let before = Utc::now() - Duration::minutes(STALE_CLAIM_MINUTES);
-        for old in self.repo.stale_claims(tenant, id, ids, before).await.map_err(AppError::Internal)? {
+        for (old, held) in self.repo.stale_claims(tenant, id, ids, before).await.map_err(AppError::Internal)? {
             match self.shipment_of(tenant, &old).await? {
-                Some(sent) => self.attach(order, &old, sent.id.inner()).await,
-                None => self.repo.release(tenant, id, &old).await.map_err(AppError::Internal)?,
+                Some(sent) => {
+                    Self::check_own(order, &sent, false)?;
+                    self.attach(order, &old, &held, sent.id.inner()).await;
+                }
+                None => self.repo.release(tenant, id, &old, &held).await.map_err(AppError::Internal)?,
             }
         }
         match self.repo.claim(tenant, id, ids, key).await.map_err(AppError::Internal)? {
@@ -1033,14 +1081,25 @@ impl BoxOrderService {
     }
 
     /// The shipment exists whatever happens here; a retry or a later claim attaches it.
-    async fn attach(&self, order: &BoxOrderRecord, key: &str, shipment_id: Uuid) {
-        if let Err(e) = self.repo.attach(order.tenant_id, order.id, key, shipment_id).await {
-            tracing::error!(order_id = %order.id, %shipment_id, error = %e, "box order: shipment not attached to its boxes");
+    async fn attach(&self, order: &BoxOrderRecord, key: &str, ids: &[Uuid], shipment_id: Uuid) {
+        match self.repo.attach(order.tenant_id, order.id, key, ids, shipment_id).await {
+            Ok(rows) if rows >= ids.len() as u64 => {}
+            Ok(rows) => {
+                tracing::error!(order_id = %order.id, %shipment_id, rows, boxes = ids.len(), "box order: not every box is on the shipment");
+            }
+            Err(e) => {
+                tracing::error!(order_id = %order.id, %shipment_id, error = %e, "box order: shipment not attached to its boxes");
+            }
         }
     }
 
-    async fn sent(&self, order: &BoxOrderRecord, key: &str, shipment: Shipment) -> AppResult<CreateShipmentResult> {
-        self.attach(order, key, shipment.id.inner()).await;
+    /// Answers with the shipment a key already has.
+    async fn sent(&self, order: &BoxOrderRecord, ids: &[Uuid], key: &str, shipment: Shipment) -> AppResult<CreateShipmentResult> {
+        Self::check_own(order, &shipment, false)?;
+        // A cancelled shipment sent nothing: its boxes stay free.
+        if shipment.status != ShipmentStatus::Cancelled {
+            self.attach(order, key, ids, shipment.id.inner()).await;
+        }
         let fee = self.shipments.repo.booking_fee(shipment.id.inner()).await.map_err(AppError::Internal)?;
         Ok(CreateShipmentResult { shipment, checkout_url: None, fee, discounts_unavailable: false })
     }
