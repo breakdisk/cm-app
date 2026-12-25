@@ -27,7 +27,8 @@ impl DispatchQueueRow {
         let split = self.cross_border
             && self.service_type != "home_move"
             && self.marketplace_booking_id.is_none();
-        if self.at_hub || (split && (collected || !has_origin)) {
+        // Packing is only delivered: the driver starts from the partner's own premises.
+        if self.is_packing() || self.at_hub || (split && (collected || !has_origin)) {
             OwedLegs { pickup: false, delivery: true }
         } else if split {
             OwedLegs { pickup: true, delivery: false }
@@ -37,15 +38,23 @@ impl DispatchQueueRow {
     }
 
     /// The partner whose drivers alone may be picked: the one the box was
-    /// booked with, while it is still to be collected.
+    /// booked with, while it is still to be collected, or whose packing this is.
     pub fn partner_limit(&self, legs: OwedLegs) -> Option<Uuid> {
-        self.partner_carrier_id.filter(|_| legs.pickup)
+        self.partner_carrier_id.filter(|_| legs.pickup || self.is_packing())
+    }
+
+    fn is_packing(&self) -> bool {
+        self.service_type == "packing_delivery"
     }
 
     /// Whether a driver may be picked automatically for these legs. Every
     /// automatic path asks here; a dispatcher naming a driver does not.
+    /// A partner's own driver gets that partner's shipments and no others.
     pub fn may_take(&self, legs: OwedLegs, driver_carrier: Option<Uuid>) -> bool {
-        self.partner_limit(legs).is_none_or(|partner| driver_carrier == Some(partner))
+        match driver_carrier {
+            Some(_) => driver_carrier == self.partner_carrier_id,
+            None => self.partner_limit(legs).is_none(),
+        }
     }
 
     /// Where to look for a driver: where their first leg starts. In one country
@@ -1171,8 +1180,8 @@ impl DispatchQueueRepository for PgDispatchQueueRepository {
                 origin_address_line1, origin_city, origin_province, origin_postal_code,
                 origin_lat, origin_lng,
                 cod_amount_cents, special_instructions, service_type, status,
-                merchant_name, delivery_category, weight_grams, cross_border, partner_carrier_id
-            ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29)
+                merchant_name, delivery_category, weight_grams, cross_border, partner_carrier_id, not_before
+            ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30)
             ON CONFLICT (shipment_id) DO NOTHING -- a held row stays held with its booking
             "#,
         )
@@ -1205,6 +1214,7 @@ impl DispatchQueueRepository for PgDispatchQueueRepository {
         .bind(row.weight_grams)
         .bind(row.cross_border)
         .bind(row.partner_carrier_id)
+        .bind(row.not_before)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -1678,11 +1688,33 @@ mod partner_rule_tests {
     }
 
     #[test]
-    fn anybody_on_the_last_mile_or_without_a_partner() {
+    fn packing_is_only_delivered_and_only_by_the_partners_drivers() {
         let partner = Uuid::new_v4();
-        for carrier in [None, Some(Uuid::new_v4()), Some(partner)] {
-            assert!(row(Some(partner)).may_take(LAST_MILE, carrier));
-            assert!(row(None).may_take(BOTH, carrier));
+        let mut r = row(Some(partner));
+        r.service_type = "packing_delivery".into();
+        r.cross_border = false;
+        let legs = r.owed_legs(false);
+        assert_eq!(legs, LAST_MILE);
+        assert_eq!(r.partner_limit(legs), Some(partner));
+        assert!(!r.may_take(legs, None));
+        r.partner_carrier_id = None;
+        assert!(r.may_take(legs, None));
+    }
+
+    #[test]
+    fn the_last_mile_is_for_the_company_and_the_boxs_own_partner() {
+        let partner = Uuid::new_v4();
+        let r = row(Some(partner));
+        assert!(r.may_take(LAST_MILE, None));
+        assert!(r.may_take(LAST_MILE, Some(partner)));
+        assert!(!r.may_take(LAST_MILE, Some(Uuid::new_v4())));
+    }
+
+    #[test]
+    fn a_partners_driver_gets_no_ordinary_shipment() {
+        for legs in [PICKUP, BOTH, LAST_MILE] {
+            assert!(row(None).may_take(legs, None));
+            assert!(!row(None).may_take(legs, Some(Uuid::new_v4())));
         }
     }
 }

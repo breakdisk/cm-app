@@ -585,9 +585,13 @@ impl OfferService {
             queue_item.weight_grams,
             &queue_item.delivery_category,
         ));
+        let found = !pool.is_empty();
         pool.retain(|c| queue_item.may_take(legs, c.carrier_id));
         if pool.is_empty() && queue_item.partner_limit(legs).is_some() {
             return Err(AppError::BusinessRule(super::driver_assignment_service::NO_PARTNER_DRIVER.into()));
+        }
+        if found && pool.is_empty() {
+            return Err(AppError::BusinessRule(super::driver_assignment_service::ONLY_PARTNER_DRIVERS.into()));
         }
 
         // Rank exactly like quick_dispatch's auto-selection, then cap the wave.

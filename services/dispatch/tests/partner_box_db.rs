@@ -64,14 +64,26 @@ fn env(pool: &PgPool) -> Env {
 
 impl Env {
     async fn created(&self, shipment: Uuid, partner: Option<Uuid>) {
+        self.event(shipment, partner, "balikbayan", None, false).await;
+    }
+
+    async fn event(
+        &self,
+        shipment: Uuid,
+        partner: Option<Uuid>,
+        service_type: &str,
+        visit_on: Option<chrono::NaiveDate>,
+        auto_dispatch: bool,
+    ) {
         let data: ShipmentCreated = serde_json::from_value(serde_json::json!({
             "shipment_id": shipment, "merchant_id": Uuid::new_v4(), "customer_id": Uuid::new_v4(),
             "customer_name": "c", "customer_phone": "p",
             "origin_address": "o", "origin_city": "o", "origin_lat": 25.2, "origin_lng": 55.3,
             "destination_address": "d", "destination_city": "m",
-            "origin_country": "AE", "destination_country": "PH",
-            "service_type": "balikbayan", "cod_amount_cents": null,
-            "partner_carrier_id": partner,
+            "destination_lat": 25.2, "destination_lng": 55.3,
+            "origin_country": "AE", "destination_country": if service_type == "packing_delivery" { "AE" } else { "PH" },
+            "service_type": service_type, "cod_amount_cents": null,
+            "partner_carrier_id": partner, "visit_on": visit_on, "auto_dispatch": auto_dispatch,
         }))
         .expect("payload");
         let json = serde_json::to_value(Event::new("order-intake", "shipment.created", self.tenant, data))
@@ -151,5 +163,38 @@ async fn only_the_partners_drivers_are_offered_or_assigned_the_pickup() {
             .await
             .expect("candidates");
     assert_eq!(candidates, vec![theirs]);
+    s.drop_db().await;
+}
+
+#[tokio::test]
+async fn packing_waits_for_its_day_then_the_sweep_assigns_the_partners_driver() {
+    let Some(url) = database_url() else { return };
+    let s = Scratch::create(&url).await;
+    let e = env(&s.pool);
+    let (shipment, partner) = (Uuid::new_v4(), Uuid::new_v4());
+    e.driver(None).await;
+    let theirs = e.driver(Some(partner)).await;
+    let day = chrono::Utc::now().date_naive() + chrono::Duration::days(3);
+    let tenant = || TenantId::from_uuid(e.tenant);
+
+    e.event(shipment, Some(partner), "packing_delivery", Some(day), true).await;
+    // Delivered again: nothing is reset and still nobody is sent.
+    e.event(shipment, Some(partner), "packing_delivery", None, true).await;
+
+    let row = e.repo.find_by_shipment(shipment).await.expect("read").expect("row");
+    assert_eq!(row.not_before, Some(day.and_time(chrono::NaiveTime::MIN).and_utc()));
+    assert_eq!(row.status, "pending");
+    assert!(e.repo.list_all_pending().await.expect("sweep").is_empty());
+    assert!(e.offers.broadcast(tenant(), shipment).await.is_err());
+    assert!(e.dispatch.auto_dispatch(tenant(), shipment).await.is_err());
+
+    // The day has come.
+    sqlx::query("UPDATE dispatch.dispatch_queue SET not_before = NOW() - INTERVAL '1 minute'")
+        .execute(&s.pool)
+        .await
+        .expect("due");
+    assert_eq!(e.repo.list_all_pending().await.expect("sweep").len(), 1);
+    let assigned = e.dispatch.auto_dispatch(tenant(), shipment).await.expect("assigned");
+    assert_eq!(assigned.driver_id.inner(), theirs);
     s.drop_db().await;
 }
