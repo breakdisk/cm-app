@@ -9,7 +9,7 @@ import { useNavigation } from '@react-navigation/native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { keyboardOpen, useKeyboardHeight } from '../../hooks/useKeyboardHeight';
 import { money } from '../../services/api/price';
-import type { BoxOrderState } from '../../services/api/boxOrders';
+import type { BoxOrder, BoxOrderState } from '../../services/api/boxOrders';
 import { B, BOOKING_GRAD } from '../booking/bookingTheme';
 
 export const STATE_LABEL: Record<BoxOrderState, string> = {
@@ -21,9 +21,11 @@ export const STATE_LABEL: Record<BoxOrderState, string> = {
   closed: 'Closed',
 };
 
-/** An order booked without packing has none "with you". */
-export const stateLabel = (order: { state: BoxOrderState; has_packing: boolean }) =>
-  !order.has_packing && order.state === 'with_customer' ? 'Box with you' : STATE_LABEL[order.state] ?? order.state;
+/** An order booked without packing has none "with you"; unpaid packing is not on its way. */
+export const stateLabel = (order: Pick<BoxOrder, 'state' | 'has_packing' | 'packing'>) => {
+  if (order.state === 'packing_ordered' && order.packing?.payment?.status === 'waiting') return 'Waiting for payment';
+  return !order.has_packing && order.state === 'with_customer' ? 'Box with you' : STATE_LABEL[order.state] ?? order.state;
+};
 
 export function Screen({ title, sub, children }: { title: string; sub?: string; children: React.ReactNode }) {
   const navigation = useNavigation<any>();

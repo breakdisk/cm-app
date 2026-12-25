@@ -1,4 +1,4 @@
-/** "My box is ready": which boxes, where to, the price now, cash at pickup. */
+/** "My box is ready": which boxes, where to, the price now, card or cash at pickup. */
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Pressable, ScrollView, Text, View } from 'react-native';
 import { useNavigation } from '@react-navigation/native';
@@ -13,7 +13,7 @@ import { AwbQRCode } from '../../components/AwbQRCode';
 import { DeliveryPinCard } from '../../components/DeliveryPinCard';
 import {
   getBoxOrder, priceReady, refusalCode, sendReady,
-  type BoxOrder, type BoxOrderBox, type ReadyPrice, type ReadyPriceRequest,
+  type BoxOrder, type BoxOrderBox, type PaymentMethod, type ReadyPrice, type ReadyPriceRequest,
 } from '../../services/api/boxOrders';
 import { changedPrice, money } from '../../services/api/price';
 import { lookupByCity, type AddressCode } from '../../services/api/addresses';
@@ -21,6 +21,7 @@ import { hasPostalCodes } from '../move/intakeDetails';
 import { makeIdempotencyKey } from '../../utils/idempotency';
 import { declaredValueCents } from '../../utils/validation';
 import { dayKey, formatDay } from '../../utils/localDate';
+import { PayChoice, bankPage, isWaiting } from './PayChoice';
 import { Button, Card, Choice, Failed, Line, Loading, Notice, Rows, Screen, s } from './ui';
 
 const REFUSALS: Record<string, string> = {
@@ -127,12 +128,14 @@ export function BoxReadyScreen({ route }: { route?: any }) {
   }, [priceKey, attempt, id, load]);
   const current = priceKey && quote?.key === priceKey ? quote : null;
   const price = current?.price ?? null;
+  const [method, setMethod] = useState<PaymentMethod>('cash');
+  const byCard = !!price?.card_available && method === 'card';
 
   // ── Confirm ────────────────────────────────────────────────────────────────
   const [sending, setSending] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const sentBody = useRef<string | null>(null);
-  const [done, setDone] = useState<{ boxes: BoxOrderBox[]; total: string } | null>(null);
+  const [done, setDone] = useState<{ boxes: BoxOrderBox[]; total: string; byCard: boolean } | null>(null);
 
   const missing = !order?.can_ready ? 'This order has no box to send now.'
     : !chosen.length ? 'Choose at least one box.'
@@ -154,6 +157,7 @@ export function BoxReadyScreen({ route }: { route?: any }) {
       recipient_phone: phone.trim(),
       description: contents.trim() || 'Balikbayan Box',
       expected_fee_cents: price.amount_cents,
+      ...(price.card_available ? { payment_method: method } : {}),
     };
     // The same booking again (answer lost) keeps its key.
     const text = JSON.stringify(body);
@@ -163,13 +167,30 @@ export function BoxReadyScreen({ route }: { route?: any }) {
       await sendReady(id, { ...body, idempotency_key: idempotency.current });
       reloadPoints();
       const sent = await getBoxOrder(id).catch(() => null);
-      setDone({
-        boxes: sent?.boxes.filter((b) => body.box_ids.includes(b.id)) ?? [],
-        total: money(price.amount_cents, price.currency),
-      });
+      const booked = sent?.boxes.filter((b) => body.box_ids.includes(b.id)) ?? [];
+      if (byCard) {
+        const due = booked.find((b) => b.shipment_id && isWaiting(b.payment) && bankPage(b.payment));
+        if (due) {
+          navigation.replace('PaymentWebView', {
+            checkoutUrl: bankPage(due.payment), shipmentId: due.shipment_id, orderId: id,
+          });
+          return;
+        }
+        // Not known to be paid: the order says where it stands.
+        if (!booked.some((b) => b.payment?.status === 'paid')) {
+          navigation.goBack();
+          return;
+        }
+      }
+      setDone({ boxes: booked, total: money(price.amount_cents, price.currency), byCard });
     } catch (error: any) {
       const code = refusalCode(error);
-      if (code === 'PRICE_CHANGED') {
+      if (code === 'CARD_NOT_AVAILABLE') {
+        setMethod('cash');
+        setQuote(null);
+        setAttempt((a) => a + 1);
+        setNotice('Card is not available right now. Nothing is booked yet. You can pay in cash.');
+      } else if (code === 'PRICE_CHANGED') {
         const now = changedPrice(error);
         if (now) {
           setQuote({ key: priceKey, price: { ...price, ...now } });
@@ -203,7 +224,7 @@ export function BoxReadyScreen({ route }: { route?: any }) {
         ))}
         <Card>
           <Line label="Pickup day" value={formatDay(day)} />
-          <Line total label="Pay cash at pickup" value={done.total} />
+          <Line total label={done.byCard ? 'Paid by card' : 'Pay cash at pickup'} value={done.total} />
         </Card>
         <Button label="Back to my box order" onPress={() => navigation.goBack()} />
       </Screen>
@@ -307,13 +328,17 @@ export function BoxReadyScreen({ route }: { route?: any }) {
                 { label: 'Points discount', amount_cents: -price.points_discount_cents },
               ]} />
               {!price.price_held && <Text style={s.warning}>The earlier price hold has ended. This is the current price.</Text>}
-              <Text style={s.muted}>Pay cash at pickup.</Text>
+              <Text style={s.muted}>{byCard ? 'Pay by card now.' : 'Pay cash at pickup.'}</Text>
             </>
           )}
       </Card>
 
       <Notice text={notice} />
       {!!missing && <Text style={s.muted}>{missing}</Text>}
+      {!!price && (
+        <PayChoice cashLabel="Cash at pickup" available={price.card_available} value={method}
+          onChange={setMethod} total={money(price.amount_cents, price.currency)} />
+      )}
       <Button label={price ? `Confirm · ${money(price.amount_cents, price.currency)}` : 'Confirm'}
         onPress={confirm} disabled={!!missing || !price} busy={sending} />
     </Screen>

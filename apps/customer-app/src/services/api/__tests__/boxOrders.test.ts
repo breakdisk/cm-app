@@ -1,5 +1,5 @@
 import { getOrderClient } from '../client';
-import { getPackingOffers, listBoxOrders, sendReady } from '../boxOrders';
+import { getPackingOffers, listBoxOrders, payWithCash, sendReady } from '../boxOrders';
 
 jest.mock('../client', () => {
   const client = { get: jest.fn(), post: jest.fn() };
@@ -35,4 +35,10 @@ test('ready posts to the order', async () => {
   client.post.mockResolvedValue({ data: { id: 'o1' } });
   await sendReady('o1', { box_ids: ['b1'] } as never);
   expect(client.post).toHaveBeenCalledWith('/v1/box-orders/o1/ready', { box_ids: ['b1'] });
+});
+
+test('changing to cash names the shipment', async () => {
+  client.post.mockResolvedValue({ data: { id: 'o1', boxes: [] } });
+  await expect(payWithCash('o1', 's1')).resolves.toMatchObject({ id: 'o1' });
+  expect(client.post).toHaveBeenCalledWith('/v1/box-orders/o1/pay-cash', { shipment_id: 's1' });
 });
