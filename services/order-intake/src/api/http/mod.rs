@@ -287,7 +287,6 @@ async fn reschedule_shipment(
 #[derive(serde::Deserialize)]
 struct OverrideStatusBody {
     status: String,
-    #[allow(dead_code)]
     reason: Option<String>,
 }
 
@@ -320,44 +319,7 @@ async fn admin_override_status(
     };
     let actor = claims.user_id.to_string();
 
-    // Capture the prior status before the override so the timeline event records
-    // an accurate from → to transition. Best-effort: a lookup miss just yields a
-    // NULL from_status (manual override is authoritative regardless).
-    let from_status: Option<String> = sqlx::query_scalar(
-        "SELECT status FROM order_intake.shipments WHERE id = $1 AND tenant_id = $2",
-    )
-    .bind(id)
-    .bind(claims.tenant_id)
-    .fetch_optional(&s.pool)
-    .await
-    .map_err(|e| AppError::Internal(anyhow::anyhow!(e)))?;
-
-    s.svc.override_status(id, new_status, &actor, &acting_as(&claims)).await?;
-
-    // Stamp the manual transition into the immutable timeline (date/time/location).
-    let _ = sqlx::query(
-        r#"INSERT INTO order_intake.shipment_events
-               (tenant_id, shipment_id, event_type, from_status, to_status, actor_id, actor_type, metadata)
-           SELECT $1, $2, 'status_changed', $3, $4, $5, 'user',
-                  jsonb_build_object(
-                      'location',
-                      CASE WHEN $4 IN ('pending','confirmed','pickup_assigned','picked_up')
-                           THEN s.origin_city ELSE s.dest_city END,
-                      'reason', $6::text,
-                      'override', true
-                  )
-           FROM order_intake.shipments s
-           WHERE s.id = $2 AND s.tenant_id = $1"#,
-    )
-    .bind(claims.tenant_id)
-    .bind(id)
-    .bind(from_status)
-    .bind(body.status)
-    .bind(claims.user_id)
-    .bind(body.reason)
-    .execute(&s.pool)
-    .await
-    .map_err(|e| tracing::warn!(error = %e, shipment_id = %id, "override status event insert failed (status updated)"));
+    s.svc.override_status(id, new_status, &actor, &acting_as(&claims), body.reason).await?;
 
     Ok::<_, AppError>((StatusCode::NO_CONTENT, ()))
 }
@@ -398,39 +360,20 @@ async fn internal_override_status(
         other => return Err(AppError::Validation(format!("Unknown status: {other}"))),
     };
 
-    let from_status: Option<String> = sqlx::query_scalar(
-        "SELECT status FROM order_intake.shipments WHERE id = $1 AND tenant_id = $2",
+    // The caller names the tenant its rule belongs to; it may not reach another's shipment.
+    let own: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM order_intake.shipments WHERE id = $1 AND tenant_id = $2)",
     )
     .bind(id)
     .bind(body.tenant_id)
-    .fetch_optional(&s.pool)
+    .fetch_one(&s.pool)
     .await
     .map_err(|e| AppError::Internal(anyhow::anyhow!(e)))?;
+    if !own {
+        return Err(AppError::NotFound { resource: "Shipment", id: id.to_string() });
+    }
 
-    s.svc.override_status(id, new_status, "automation_rule", &ActingAs::System).await?;
-
-    let _ = sqlx::query(
-        r#"INSERT INTO order_intake.shipment_events
-               (tenant_id, shipment_id, event_type, from_status, to_status, actor_id, actor_type, metadata)
-           SELECT $1, $2, 'status_changed', $3, $4, NULL, 'system',
-                  jsonb_build_object(
-                      'location',
-                      CASE WHEN $4 IN ('pending','confirmed','pickup_assigned','picked_up')
-                           THEN s.origin_city ELSE s.dest_city END,
-                      'reason', $5::text,
-                      'override', true
-                  )
-           FROM order_intake.shipments s
-           WHERE s.id = $2 AND s.tenant_id = $1"#,
-    )
-    .bind(body.tenant_id)
-    .bind(id)
-    .bind(from_status)
-    .bind(&body.status)
-    .bind(body.reason)
-    .execute(&s.pool)
-    .await
-    .map_err(|e| tracing::warn!(error = %e, shipment_id = %id, "internal override status event insert failed (status updated)"));
+    s.svc.override_status(id, new_status, "automation_rule", &ActingAs::System, body.reason).await?;
 
     Ok::<_, AppError>((StatusCode::NO_CONTENT, ()))
 }
@@ -480,8 +423,12 @@ fn event_row_to_json(r: &sqlx::postgres::PgRow) -> serde_json::Value {
         "to_status":   to_status,
         "event_type":  &event_type,
         "actor_type":  actor_type,
-        // A request noted on the timeline moves no status, so it names itself.
-        "description": if event_type == "return_requested" { "Return requested" } else { status_description(&to_status) },
+        // These name themselves: the status reached does not say what happened.
+        "description": match event_type.as_str() {
+            "return_requested" => "Return requested",
+            "rescheduled" => "Delivery rescheduled",
+            _ => status_description(&to_status),
+        },
         "location":    location,
         "occurred_at": occurred_at,
         "metadata":    metadata,

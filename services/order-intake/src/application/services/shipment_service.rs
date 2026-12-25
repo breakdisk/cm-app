@@ -89,6 +89,30 @@ pub struct NewShipmentEvent {
     pub location:    Option<String>,
 }
 
+/// What the timeline records about a status change, beside the two statuses.
+pub struct StatusChange {
+    pub event_type:  &'static str,
+    pub actor_type:  &'static str,
+    pub actor_id:    Option<uuid::Uuid>,
+    /// Read by customers and merchants. Never what a customer typed.
+    pub reason:      Option<String>,
+    pub is_override: bool,
+    /// The status the caller's rule was checked against. The change is refused
+    /// when the shipment has left it since. `None` for an override.
+    pub only_from:   Option<ShipmentStatus>,
+}
+
+impl StatusChange {
+    /// A change made through this service, by whoever is acting.
+    fn by(event_type: &'static str, acting_as: &ActingAs) -> Self {
+        let (actor_type, actor_id) = match acting_as {
+            ActingAs::User(actor) => ("user", Some(actor.user_id)),
+            ActingAs::System | ActingAs::Unset => ("system", None),
+        };
+        Self { event_type, actor_type, actor_id, reason: None, is_override: false, only_from: None }
+    }
+}
+
 /// The tenant an event about this shipment belongs to.
 fn cmd_tenant_of(s: &Shipment) -> uuid::Uuid {
     s.tenant_id.inner()
@@ -174,10 +198,23 @@ pub trait ShipmentRepository: Send + Sync {
         id: &'a ShipmentId,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<Option<Shipment>>> + Send + 'a>>;
 
+    /// Stores a shipment. It never changes the status of one already stored:
+    /// that is `save_status`.
     fn save<'a>(
         &'a self,
         shipment: &'a Shipment,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<()>> + Send + 'a>>;
+
+    /// Stores the shipment's new status with its timeline row, and nothing
+    /// else of it. `false`: it has left `only_from`, and nothing was written.
+    /// The default is for test doubles, which keep no timeline.
+    fn save_status<'a>(
+        &'a self,
+        shipment: &'a Shipment,
+        _change: StatusChange,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<bool>> + Send + 'a>> {
+        Box::pin(async move { self.save(shipment).await.map(|()| true) })
+    }
 
     /// Idempotent re-submission lookup, scoped per tenant.
     fn find_by_idempotency_key<'a>(
@@ -1307,6 +1344,13 @@ impl ShipmentService {
         Ok((quote, kept))
     }
 
+    async fn move_status(&self, shipment: &Shipment, change: StatusChange) -> AppResult<()> {
+        if self.repo.save_status(shipment, change).await.map_err(AppError::Internal)? {
+            return Ok(());
+        }
+        Err(AppError::Conflict("The shipment's status has just changed. Check it and try again.".into()))
+    }
+
     pub async fn cancel(&self, cmd: CancelShipmentCommand) -> AppResult<()> {
         let id = ShipmentId::from_uuid(cmd.shipment_id);
         let mut shipment = self.repo.find_by_id(&id).await.map_err(AppError::Internal)?
@@ -1339,9 +1383,11 @@ impl ShipmentService {
                 .unwrap_or(&self.cancellation_policy.version));
         }
 
+        let only_from = Some(shipment.status);
         shipment.status     = ShipmentStatus::Cancelled;
         shipment.updated_at = Utc::now();
-        self.repo.save(&shipment).await.map_err(AppError::Internal)?;
+        self.move_status(&shipment, StatusChange { only_from, ..StatusChange::by("status_changed", &cmd.acting_as) })
+            .await?;
 
         let event = Event::new(
             "logisticos/order-intake",
@@ -1450,9 +1496,11 @@ impl ShipmentService {
         }
 
         // Reset status to Confirmed so dispatch can re-assign
+        let only_from = Some(shipment.status);
         shipment.status     = ShipmentStatus::Confirmed;
         shipment.updated_at = Utc::now();
-        self.repo.save(&shipment).await.map_err(AppError::Internal)?;
+        self.move_status(&shipment, StatusChange { only_from, ..StatusChange::by("rescheduled", &cmd.acting_as) })
+            .await?;
 
         let event = Event::new(
             "logisticos/order-intake",
@@ -1483,6 +1531,7 @@ impl ShipmentService {
         new_status: ShipmentStatus,
         actor: &str,
         acting_as: &ActingAs,
+        reason: Option<String>,
     ) -> AppResult<()> {
         let id = ShipmentId::from_uuid(shipment_id);
         let mut shipment = self.repo.find_by_id(&id).await.map_err(AppError::Internal)?
@@ -1492,7 +1541,8 @@ impl ShipmentService {
         let old_status = shipment.status;
         shipment.status     = new_status;
         shipment.updated_at = Utc::now();
-        self.repo.save(&shipment).await.map_err(AppError::Internal)?;
+        let change = StatusChange { reason, is_override: true, ..StatusChange::by("status_changed", acting_as) };
+        self.move_status(&shipment, change).await?;
 
         tracing::info!(
             shipment_id = %shipment_id,

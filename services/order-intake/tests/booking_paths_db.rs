@@ -527,3 +527,33 @@ async fn the_billing_facts_name_the_price_the_kind_and_the_customer() {
     // Not a customer's booking: nothing is known of who booked it.
     assert!(body["booker_email"].is_null(), "{body}");
 }
+
+/// An automation rule moves its own company's shipments and no other's.
+#[tokio::test]
+async fn an_internal_status_change_stays_inside_the_named_tenant() {
+    let Some(pool) = pool().await else { return };
+    std::env::set_var(logisticos_auth::internal::SECRET_ENV, "billing-facts-test");
+    let (app, jwt) = app(&pool).await;
+    let t = token(&jwt, "customer");
+    let (status, created) = call(&app, &t, "POST", "/v1/shipments", Some(&air_box("PH", "AE"))).await;
+    assert_eq!(status, 201, "{created}");
+    let id = Uuid::parse_str(created["id"].as_str().expect("id")).expect("uuid");
+
+    for (tenant, answer, stored) in [(Uuid::new_v4(), 404, "pending"), (tenant_of(&jwt, &t), 204, "at_hub")] {
+        let req = Request::builder()
+            .method("PUT")
+            .uri(format!("/v1/internal/shipments/{id}/status"))
+            .header(logisticos_auth::internal::HEADER, logisticos_auth::internal::secret())
+            .header("content-type", "application/json")
+            .body(Body::from(json!({ "tenant_id": tenant, "status": "at_hub", "reason": "rule" }).to_string()))
+            .expect("request");
+        let resp = app.clone().oneshot(req).await.expect("response");
+        assert_eq!(resp.status().as_u16(), answer);
+        let now: String = sqlx::query_scalar("SELECT status FROM order_intake.shipments WHERE id = $1")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .expect("status");
+        assert_eq!(now, stored);
+    }
+}

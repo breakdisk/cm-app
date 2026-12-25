@@ -200,6 +200,7 @@ pub async fn run() -> anyhow::Result<()> {
     };
 
     let publisher_for_sla: Arc<dyn crate::application::services::shipment_service::EventPublisher> = publisher.clone();
+    let publisher_for_relay: Arc<dyn crate::application::services::shipment_service::EventPublisher> = publisher.clone();
     let svc = Arc::new(
         ShipmentService::new(
             repo.clone(),
@@ -232,6 +233,8 @@ pub async fn run() -> anyhow::Result<()> {
     let query = Arc::new(ShipmentQueryService::new(repo.clone()));
     // Delivery-deadline breaches: mark and publish so SlaBreach rules can fire.
     tokio::spawn(crate::infrastructure::sla_sweep::run(pool.clone(), publisher_for_sla, cfg.sla.sweep_secs));
+    // Announces each status change from the timeline.
+    tokio::spawn(crate::infrastructure::status_relay::run(pool.clone(), publisher_for_relay));
     let pool_for_dims = pool.clone();
 
     // Spawn Kafka payment consumer — closes the loop `create()` opens when a

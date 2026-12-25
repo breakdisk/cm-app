@@ -1253,6 +1253,23 @@ pub struct StoreParcelChanged {
     pub occurred_at:              chrono::DateTime<chrono::Utc>,
 }
 
+/// order-intake's word on a shipment's status. The envelope id is the id of the
+/// timeline row, the same each time the event is sent.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ShipmentStatusChanged {
+    pub shipment_id: Uuid,
+    pub awb:         String,
+    #[serde(default)]
+    pub from_status: Option<String>,
+    pub to_status:   String,
+    /// One of order-intake's fixed codes, never what somebody typed.
+    #[serde(default)]
+    pub reason:      Option<String>,
+    /// Grows with every change to the shipment, not by one.
+    pub version:     i64,
+    pub occurred_at: chrono::DateTime<chrono::Utc>,
+}
+
 #[cfg(test)]
 mod cross_border_tests {
     use super::*;

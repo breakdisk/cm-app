@@ -38,6 +38,9 @@ pub const SHIPMENT_CREATED:          &str = "logisticos.order.shipment.created";
 pub const SHIPMENT_CONFIRMED:        &str = "logisticos.order.shipment.confirmed";
 pub const SHIPMENT_CANCELLED:        &str = "logisticos.order.shipment.cancelled";
 pub const SHIPMENT_RESCHEDULED:      &str = "logisticos.order.shipment.rescheduled";
+/// A shipment's status changed: one event per change, in order. Keyed by
+/// shipment id. Payload: `payloads::ShipmentStatusChanged`. See ADR-0023.
+pub const SHIPMENT_STATUS_CHANGED:   &str = "logisticos.order.shipment.status_changed";
 
 // AWB / Piece
 pub const AWB_ISSUED:                &str = "logisticos.order.awb.issued";
@@ -278,7 +281,7 @@ mod tests {
             WHATSAPP_INBOUND,
             TIER_CHANGED,
             HOME_NOTICE,
-            INVOICE_OVERDUE, HUB_LOAD_CHANGED, SHIPMENT_SLA_BREACHED,
+            INVOICE_OVERDUE, HUB_LOAD_CHANGED, SHIPMENT_SLA_BREACHED, SHIPMENT_STATUS_CHANGED,
         ];
         for t in topics {
             assert!(t.chars().all(|c: char| c.is_ascii_lowercase() || c == '.' || c == '_'),

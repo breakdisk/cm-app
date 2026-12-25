@@ -47,6 +47,27 @@ describe('mapPublicTracking', () => {
   });
 });
 
+describe('a status the app has no words for', () => {
+  test.each([
+    ['assigned_to_driver', 'confirmed'],
+    ['out_for_pickup', 'confirmed'],
+    ['delivery_failed', 'delivery_attempted'],
+    ['return_initiated', 'in_transit'],
+    ['something_new', 'in_transit'],
+    ['toString', 'in_transit'],
+  ])('%s is shown as %s, on the card and on its line', (sent, shown) => {
+    const r = mapPublicTracking({ data: { status: sent, history: [{ status: sent, description: 'x' }] } }, 'A');
+    expect(r.status).toBe(shown);
+    expect(r.timeline[0].status).toBe(shown);
+  });
+
+  test('the known ones are left alone', () => {
+    for (const s of ['pending', 'confirmed', 'picked_up', 'in_transit', 'out_for_delivery', 'delivery_attempted', 'delivered', 'returned', 'cancelled']) {
+      expect(mapPublicTracking({ status: s }, 'A').status).toBe(s);
+    }
+  });
+});
+
 describe('live refresh', () => {
   test('polls every 5 seconds', () => {
     expect(LIVE_TRACKING_POLL_MS).toBe(5_000);

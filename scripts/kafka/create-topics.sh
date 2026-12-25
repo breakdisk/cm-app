@@ -187,6 +187,7 @@ create_topic "logisticos.carrier.shipment.allocated"   3 "$DEFAULT_RF" "$RETENTI
 create_topic "logisticos.hub.load.changed"             3 "$DEFAULT_RF" "$RETENTION_7D"
 create_topic "logisticos.payments.invoice.overdue"     3 "$DEFAULT_RF" "$RETENTION_7D"
 create_topic "logisticos.order.shipment.sla_breached"  3 "$DEFAULT_RF" "$RETENTION_7D"
+create_topic "logisticos.order.shipment.status_changed" 3 "$DEFAULT_RF" "$RETENTION_7D"
 create_topic "logisticos.partner.store.updated"        3 "$DEFAULT_RF" "$RETENTION_7D"
 create_topic "logisticos.partner.job.changed"          3 "$DEFAULT_RF" "$RETENTION_7D"
 create_topic "logisticos.hub.store_parcel.changed"     3 "$DEFAULT_RF" "$RETENTION_7D"

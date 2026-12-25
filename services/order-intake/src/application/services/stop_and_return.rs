@@ -121,7 +121,7 @@ async fn record(pool: &PgPool, cmd: &StopCommand, held_by: HeldBy) -> AppResult<
     .await?;
 
     // At the hub the parcel is back now. A store's is when the hub scans it in,
-    // so that only notes the request.
+    // so that only notes the request, once. A move is always written.
     let (event_type, to) = match held_by {
         HeldBy::Hub if matches!(status.as_str(), "delivered" | "cancelled" | "returned") => return Ok(status),
         HeldBy::Hub => ("status_changed", "returned".to_string()),
@@ -135,8 +135,9 @@ async fn record(pool: &PgPool, cmd: &StopCommand, held_by: HeldBy) -> AppResult<
                                    'held_by', $8::text, 'source', $9::text)
            FROM order_intake.shipments s
           WHERE s.id = $2 AND s.tenant_id = $1
-            AND NOT EXISTS (SELECT 1 FROM order_intake.shipment_events e
-                             WHERE e.shipment_id = $2 AND e.tenant_id = $1 AND e.metadata->>'source' = $9)",
+            AND ($4 <> $5 OR NOT EXISTS (
+                    SELECT 1 FROM order_intake.shipment_events e
+                     WHERE e.shipment_id = $2 AND e.tenant_id = $1 AND e.metadata->>'source' = $9))",
     )
     .bind(cmd.tenant_id)
     .bind(cmd.shipment_id)

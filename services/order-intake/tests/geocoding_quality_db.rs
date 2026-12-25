@@ -10,7 +10,7 @@ use sqlx::{postgres::PgPoolOptions, PgPool};
 use uuid::Uuid;
 
 use logisticos_order_intake::{
-    application::services::shipment_service::ShipmentRepository,
+    application::services::shipment_service::{ShipmentRepository, StatusChange},
     domain::{
         entities::shipment::{PaymentRequirement, Shipment},
         value_objects::{GeocodingRecord, ServiceType, ShipmentWeight},
@@ -157,9 +157,12 @@ async fn pin_survives_a_later_save_and_address_parts_round_trip() {
     // A later save of the loaded shipment (a status change, say) keeps the pin.
     let mut back = repo.find_by_id(&s.id).await.expect("find").expect("row");
     back.status = ShipmentStatus::Confirmed;
+    let change = StatusChange { event_type: "status_changed", actor_type: "system", actor_id: None, reason: None, is_override: false, only_from: None };
     repo.save(&back).await.expect("second save");
+    assert!(repo.save_status(&back, change).await.expect("status"));
 
     let back = repo.find_by_id(&s.id).await.expect("find").expect("row");
+    assert_eq!(back.status, ShipmentStatus::Confirmed);
     assert_eq!(back.dest_geocoding.source.as_deref(), Some("customer_pin"));
     assert_eq!(back.destination.coordinates, Some(logisticos_types::Coordinates { lat: 25.0803, lng: 55.1403 }));
     assert_eq!(back.dest_parts.building.as_deref(), Some("Marina Tower"));

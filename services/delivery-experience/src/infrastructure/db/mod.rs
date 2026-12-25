@@ -1,7 +1,8 @@
 use async_trait::async_trait;
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
+use logisticos_events::payloads::ShipmentStatusChanged;
 use logisticos_types::TenantId;
 
 use crate::domain::{entities::TrackingRecord, repositories::{NewFeedback, TrackingRepository}};
@@ -29,6 +30,24 @@ struct TrackingRow {
     created_at:          chrono::DateTime<chrono::Utc>,
     updated_at:          chrono::DateTime<chrono::Utc>,
     owner_id:            Option<Uuid>,
+    status_version:      i64,
+    failure_reason:      Option<String>,
+}
+
+macro_rules! select_tracking {
+    ($tail:literal) => {
+        concat!(
+            "SELECT shipment_id, tenant_id, tracking_number, current_status, \
+                    status_history, origin_address, destination_address, \
+                    driver_id, driver_name, driver_phone, \
+                    driver_position, estimated_delivery, delivered_at, \
+                    pod_id, recipient_name, attempt_number, next_attempt_at, \
+                    reschedule_count, created_at, updated_at, owner_id, \
+                    status_version, failure_reason \
+             FROM tracking.shipment_tracking ",
+            $tail
+        )
+    };
 }
 
 impl TryFrom<TrackingRow> for TrackingRecord {
@@ -60,6 +79,8 @@ impl TryFrom<TrackingRow> for TrackingRecord {
             attempt_number:      r.attempt_number as u8,
             next_attempt_at:     r.next_attempt_at,
             reschedule_count:    r.reschedule_count,
+            status_version:      r.status_version,
+            failure_reason:      r.failure_reason,
             created_at:          r.created_at,
             updated_at:          r.updated_at,
         })
@@ -74,20 +95,131 @@ impl PgTrackingRepository {
     pub fn new(pool: PgPool) -> Self { Self { pool } }
 }
 
+/// Orders `create` and `announce` for a shipment, whose row may not exist yet.
+async fn lock_shipment(conn: &mut PgConnection, shipment_id: Uuid) -> anyhow::Result<()> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('tracking.shipment:' || $1::text))")
+        .bind(shipment_id)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+async fn lock_record(conn: &mut PgConnection, shipment_id: Uuid) -> anyhow::Result<Option<TrackingRecord>> {
+    let row = sqlx::query_as::<_, TrackingRow>(select_tracking!("WHERE shipment_id = $1 FOR UPDATE"))
+        .bind(shipment_id)
+        .fetch_optional(conn)
+        .await?;
+    row.map(TrackingRecord::try_from).transpose()
+}
+
+fn status_text(record: &TrackingRecord) -> anyhow::Result<String> {
+    match serde_json::to_value(&record.current_status)? {
+        serde_json::Value::String(s) => Ok(s),
+        other => anyhow::bail!("tracking status is not a string: {other}"),
+    }
+}
+
+async fn insert(conn: &mut PgConnection, r: &TrackingRecord) -> anyhow::Result<()> {
+    sqlx::query(
+        r#"
+        INSERT INTO tracking.shipment_tracking (
+            shipment_id, tenant_id, tracking_number, current_status,
+            status_history, origin_address, destination_address,
+            driver_id, driver_name, driver_phone,
+            driver_position, estimated_delivery, delivered_at,
+            pod_id, recipient_name, attempt_number, next_attempt_at,
+            reschedule_count, created_at, updated_at, owner_id,
+            status_version, failure_reason
+        ) VALUES (
+            $1, $2, $3, $4,
+            $5, $6, $7,
+            $8, $9, $10,
+            $11, $12, $13,
+            $14, $15, $16, $17,
+            $18, $19, $20, $21,
+            $22, $23
+        )
+        ON CONFLICT (shipment_id) DO NOTHING
+        "#,
+    )
+    .bind(r.shipment_id)
+    .bind(r.tenant_id.inner())
+    .bind(&r.tracking_number)
+    .bind(status_text(r)?)
+    .bind(serde_json::to_value(&r.status_history)?)
+    .bind(&r.origin_address)
+    .bind(&r.destination_address)
+    .bind(r.driver_id)
+    .bind(&r.driver_name)
+    .bind(&r.driver_phone)
+    .bind(r.driver_position.as_ref().map(serde_json::to_value).transpose()?)
+    .bind(r.estimated_delivery)
+    .bind(r.delivered_at)
+    .bind(r.pod_id)
+    .bind(&r.recipient_name)
+    .bind(i16::from(r.attempt_number))
+    .bind(r.next_attempt_at)
+    .bind(r.reschedule_count)
+    .bind(r.created_at)
+    .bind(r.updated_at)
+    .bind(r.owner_id)
+    .bind(r.status_version)
+    .bind(&r.failure_reason)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Write what events change. The caller holds the row lock. `reschedule_count`
+/// is the customer's alone.
+async fn write_back(conn: &mut PgConnection, r: &TrackingRecord) -> anyhow::Result<()> {
+    sqlx::query(
+        r#"
+        UPDATE tracking.shipment_tracking SET
+            current_status     = $2,
+            status_history     = $3,
+            driver_id          = $4,
+            driver_name        = $5,
+            driver_phone       = $6,
+            driver_position    = $7,
+            estimated_delivery = $8,
+            delivered_at       = $9,
+            pod_id             = $10,
+            recipient_name     = $11,
+            attempt_number     = $12,
+            next_attempt_at    = $13,
+            status_version     = $14,
+            failure_reason     = $15,
+            updated_at         = $16
+        WHERE shipment_id = $1
+        "#,
+    )
+    .bind(r.shipment_id)
+    .bind(status_text(r)?)
+    .bind(serde_json::to_value(&r.status_history)?)
+    .bind(r.driver_id)
+    .bind(&r.driver_name)
+    .bind(&r.driver_phone)
+    .bind(r.driver_position.as_ref().map(serde_json::to_value).transpose()?)
+    .bind(r.estimated_delivery)
+    .bind(r.delivered_at)
+    .bind(r.pod_id)
+    .bind(&r.recipient_name)
+    .bind(i16::from(r.attempt_number))
+    .bind(r.next_attempt_at)
+    .bind(r.status_version)
+    .bind(&r.failure_reason)
+    .bind(r.updated_at)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
 #[async_trait]
 impl TrackingRepository for PgTrackingRepository {
     async fn find_by_shipment_id(&self, shipment_id: Uuid) -> anyhow::Result<Option<TrackingRecord>> {
         let row = sqlx::query_as::<_, TrackingRow>(
-            r#"
-            SELECT shipment_id, tenant_id, tracking_number, current_status,
-                   status_history, origin_address, destination_address,
-                   driver_id, driver_name, driver_phone,
-                   driver_position, estimated_delivery, delivered_at,
-                   pod_id, recipient_name, attempt_number, next_attempt_at,
-                   reschedule_count, created_at, updated_at, owner_id
-            FROM tracking.shipment_tracking
-            WHERE shipment_id = $1
-            "#
+            select_tracking!("WHERE shipment_id = $1")
         )
         .bind(shipment_id)
         .fetch_optional(&self.pool)
@@ -97,16 +229,7 @@ impl TrackingRepository for PgTrackingRepository {
 
     async fn find_by_tracking_number(&self, tracking_number: &str) -> anyhow::Result<Option<TrackingRecord>> {
         let row = sqlx::query_as::<_, TrackingRow>(
-            r#"
-            SELECT shipment_id, tenant_id, tracking_number, current_status,
-                   status_history, origin_address, destination_address,
-                   driver_id, driver_name, driver_phone,
-                   driver_position, estimated_delivery, delivered_at,
-                   pod_id, recipient_name, attempt_number, next_attempt_at,
-                   reschedule_count, created_at, updated_at, owner_id
-            FROM tracking.shipment_tracking
-            WHERE tracking_number = $1
-            "#
+            select_tracking!("WHERE tracking_number = $1")
         )
         .bind(tracking_number)
         .fetch_optional(&self.pool)
@@ -122,19 +245,12 @@ impl TrackingRepository for PgTrackingRepository {
         offset: i64,
     ) -> anyhow::Result<Vec<TrackingRecord>> {
         let rows = sqlx::query_as::<_, TrackingRow>(
-            r#"
-            SELECT shipment_id, tenant_id, tracking_number, current_status,
-                   status_history, origin_address, destination_address,
-                   driver_id, driver_name, driver_phone,
-                   driver_position, estimated_delivery, delivered_at,
-                   pod_id, recipient_name, attempt_number, next_attempt_at,
-                   reschedule_count, created_at, updated_at, owner_id
-            FROM tracking.shipment_tracking
-            WHERE tenant_id = $1
-              AND ($4::uuid IS NULL OR owner_id = $4)
-            ORDER BY created_at DESC
-            LIMIT $2 OFFSET $3
-            "#
+            select_tracking!(
+                "WHERE tenant_id = $1 \
+                   AND ($4::uuid IS NULL OR owner_id = $4) \
+                 ORDER BY created_at DESC \
+                 LIMIT $2 OFFSET $3"
+            )
         )
         .bind(tenant_id.inner())
         .bind(limit)
@@ -145,75 +261,108 @@ impl TrackingRepository for PgTrackingRepository {
         rows.into_iter().map(TrackingRecord::try_from).collect()
     }
 
-    async fn save(&self, r: &TrackingRecord) -> anyhow::Result<()> {
-        let status_str = serde_json::to_value(&r.current_status)?
-            .as_str().unwrap_or("pending").to_owned();
-        let history_json  = serde_json::to_value(&r.status_history)?;
-        let position_json = r.driver_position
-            .as_ref()
-            .map(serde_json::to_value)
-            .transpose()?;
+    async fn create(&self, record: &TrackingRecord) -> anyhow::Result<()> {
+        let mut tx = self.pool.begin().await?;
+        lock_shipment(&mut tx, record.shipment_id).await?;
+        insert(&mut tx, record).await?;
 
-        sqlx::query(
-            r#"
-            INSERT INTO tracking.shipment_tracking (
-                shipment_id, tenant_id, tracking_number, current_status,
-                status_history, origin_address, destination_address,
-                driver_id, driver_name, driver_phone,
-                driver_position, estimated_delivery, delivered_at,
-                pod_id, recipient_name, attempt_number, next_attempt_at,
-                reschedule_count, created_at, updated_at, owner_id
-            ) VALUES (
-                $1, $2, $3, $4,
-                $5, $6, $7,
-                $8, $9, $10,
-                $11, $12, $13,
-                $14, $15, $16, $17,
-                $18, $19, $20, $21
+        if let Some(mut stored) = lock_record(&mut tx, record.shipment_id).await? {
+            let tenant_id = stored.tenant_id.inner();
+            let early = sqlx::query_scalar::<_, serde_json::Value>(
+                "SELECT change FROM tracking.early_status_changes \
+                 WHERE shipment_id = $1 AND tenant_id = $2 ORDER BY version",
             )
-            ON CONFLICT (shipment_id) DO UPDATE SET
-                -- Set once. A later save never moves or clears the owner.
-                owner_id           = COALESCE(tracking.shipment_tracking.owner_id, EXCLUDED.owner_id),
-                current_status     = EXCLUDED.current_status,
-                status_history     = EXCLUDED.status_history,
-                driver_id          = EXCLUDED.driver_id,
-                driver_name        = EXCLUDED.driver_name,
-                driver_phone       = EXCLUDED.driver_phone,
-                driver_position    = EXCLUDED.driver_position,
-                estimated_delivery = EXCLUDED.estimated_delivery,
-                delivered_at       = EXCLUDED.delivered_at,
-                pod_id             = EXCLUDED.pod_id,
-                recipient_name     = EXCLUDED.recipient_name,
-                attempt_number     = EXCLUDED.attempt_number,
-                next_attempt_at    = EXCLUDED.next_attempt_at,
-                reschedule_count   = EXCLUDED.reschedule_count,
-                updated_at         = EXCLUDED.updated_at
-            "#
-        )
-        .bind(r.shipment_id)
-        .bind(r.tenant_id.inner())
-        .bind(&r.tracking_number)
-        .bind(&status_str)
-        .bind(history_json)
-        .bind(&r.origin_address)
-        .bind(&r.destination_address)
-        .bind(r.driver_id)
-        .bind(&r.driver_name)
-        .bind(&r.driver_phone)
-        .bind(position_json)
-        .bind(r.estimated_delivery)
-        .bind(r.delivered_at)
-        .bind(r.pod_id)
-        .bind(&r.recipient_name)
-        .bind(r.attempt_number as i16)
-        .bind(r.next_attempt_at)
-        .bind(r.reschedule_count)
-        .bind(r.created_at)
-        .bind(r.updated_at)
-        .bind(r.owner_id)
-        .execute(&self.pool)
-        .await?;
+            .bind(stored.shipment_id)
+            .bind(tenant_id)
+            .fetch_all(&mut *tx)
+            .await?;
+
+            if !early.is_empty() {
+                for change in early {
+                    let change: ShipmentStatusChanged = serde_json::from_value(change)?;
+                    // The record was made after this happened; "Order placed"
+                    // must not read as the later of the two.
+                    if let Some(first) = stored.status_history.first_mut() {
+                        first.occurred_at = first.occurred_at.min(change.occurred_at);
+                    }
+                    stored.announce(&change);
+                }
+                write_back(&mut tx, &stored).await?;
+                sqlx::query(
+                    "DELETE FROM tracking.early_status_changes \
+                     WHERE shipment_id = $1 AND tenant_id = $2",
+                )
+                .bind(stored.shipment_id)
+                .bind(tenant_id)
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
+
+        tx.commit().await?;
         Ok(())
+    }
+
+    async fn announce(&self, tenant_id: Uuid, change: &ShipmentStatusChanged) -> anyhow::Result<()> {
+        let mut tx = self.pool.begin().await?;
+        lock_shipment(&mut tx, change.shipment_id).await?;
+
+        match lock_record(&mut tx, change.shipment_id).await? {
+            Some(record) if record.tenant_id.inner() != tenant_id => {
+                tracing::warn!(
+                    shipment_id = %change.shipment_id, %tenant_id,
+                    "status change announced for another tenant's shipment, ignored"
+                );
+            }
+            Some(mut record) => {
+                let before = record.status_version;
+                record.announce(change);
+                if record.status_version != before {
+                    write_back(&mut tx, &record).await?;
+                }
+            }
+            None => {
+                sqlx::query(
+                    "DELETE FROM tracking.early_status_changes \
+                     WHERE received_at < NOW() - INTERVAL '30 days'",
+                )
+                .execute(&mut *tx)
+                .await?;
+                sqlx::query(
+                    "INSERT INTO tracking.early_status_changes \
+                         (tenant_id, shipment_id, version, change) \
+                     VALUES ($1, $2, $3, $4) \
+                     ON CONFLICT (shipment_id, version) DO NOTHING",
+                )
+                .bind(tenant_id)
+                .bind(change.shipment_id)
+                .bind(change.version)
+                .bind(serde_json::to_value(change)?)
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
+
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn update(
+        &self,
+        shipment_id: Uuid,
+        change: &mut (dyn for<'r> FnMut(&'r mut TrackingRecord) + Send),
+    ) -> anyhow::Result<bool> {
+        let mut tx = self.pool.begin().await?;
+        let Some(mut record) = lock_record(&mut tx, shipment_id).await? else {
+            return Ok(false);
+        };
+        let before = record.clone();
+        change(&mut record);
+        if record != before {
+            write_back(&mut tx, &record).await?;
+        }
+        tx.commit().await?;
+        Ok(true)
     }
 
     async fn reschedule(

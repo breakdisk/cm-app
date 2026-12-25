@@ -5,7 +5,8 @@
  */
 import { useState, useTransition, useEffect } from "react";
 import { motion, AnimatePresence } from "framer-motion";
-import { Package, Search, MapPin, Clock, CheckCircle2, XCircle, AlertCircle, Truck } from "lucide-react";
+import { Package, Search, MapPin, CheckCircle2, XCircle } from "lucide-react";
+import { getStatus } from "@/lib/tracking-status";
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 
@@ -84,25 +85,6 @@ async function fetchTracking(tn: string): Promise<TrackingResult | null> {
   }
 }
 
-// ── Status config ─────────────────────────────────────────────────────────────
-
-const STATUS_CONFIG: Record<string, { label: string; color: string; icon: React.ElementType }> = {
-  pending:            { label: "Pending",           color: "#FFAB00", icon: Clock },
-  confirmed:          { label: "Confirmed",         color: "#00E5FF", icon: CheckCircle2 },
-  picked_up:          { label: "Picked Up",         color: "#00E5FF", icon: Package },
-  in_transit:         { label: "In Transit",        color: "#A855F7", icon: Truck },
-  at_hub:             { label: "At Hub",            color: "#A855F7", icon: MapPin },
-  out_for_delivery:   { label: "Out for Delivery",  color: "#00FF88", icon: Truck },
-  delivered:          { label: "Delivered",         color: "#00FF88", icon: CheckCircle2 },
-  failed:             { label: "Delivery Failed",   color: "#FF3B5C", icon: XCircle },
-  cancelled:          { label: "Cancelled",         color: "#6B7280", icon: XCircle },
-  returned:           { label: "Returned",          color: "#FFAB00", icon: AlertCircle },
-};
-
-function getStatus(key: string) {
-  return STATUS_CONFIG[key] ?? { label: key, color: "#00E5FF", icon: Package };
-}
-
 // ── Components ────────────────────────────────────────────────────────────────
 
 function TimelineStep({ event, isLast }: { event: StatusEvent; isLast: boolean }) {
@@ -126,7 +108,7 @@ function TimelineStep({ event, isLast }: { event: StatusEvent; isLast: boolean }
       </div>
       {/* Content */}
       <div className="pb-6 min-w-0">
-        <p className="text-sm font-medium text-white">{event.description}</p>
+        <p className="text-sm font-medium text-white break-words">{event.description}</p>
         {event.location && (
           <p className="text-xs text-white/40 flex items-center gap-1 mt-0.5">
             <MapPin size={10} /> {event.location}
@@ -179,15 +161,15 @@ function TrackingCard({ result }: { result: TrackingResult }) {
       </div>
 
       {/* Tracking number + route */}
-      <div className="px-6 py-4 flex items-center gap-4 border-b border-white/06">
+      <div className="px-6 py-4 flex flex-wrap items-center gap-4 border-b border-white/06">
         <div>
           <p className="text-xs font-mono text-white/30">Tracking Number</p>
           <p className="font-mono text-cyan-neon font-bold tracking-widest">{result.tracking_number}</p>
         </div>
-        <div className="flex-1 flex items-center gap-2 justify-center">
-          <span className="text-xs text-white/40">{result.origin_city}</span>
+        <div className="flex-1 min-w-[12rem] flex items-center gap-2 justify-center">
+          <span className="text-xs text-white/40 min-w-0 break-words">{result.origin_city}</span>
           <div className="flex-1 h-px bg-gradient-to-r from-white/10 via-cyan-neon/30 to-white/10" />
-          <span className="text-xs text-white/40">{result.destination_city}</span>
+          <span className="text-xs text-white/40 min-w-0 break-words">{result.destination_city}</span>
         </div>
         {result.driver_name && (
           <div className="text-right">

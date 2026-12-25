@@ -317,6 +317,9 @@ create_topic "logisticos.hub.load.changed"
 create_topic "logisticos.payments.invoice.overdue"
 create_topic "logisticos.order.shipment.sla_breached"
 
+# Every status change of a shipment (ADR-0023). order-intake to tracking.
+create_topic "logisticos.order.shipment.status_changed"
+
 # Neighborhood store deliveries. Published by carrier, dispatch and hub-ops.
 create_topic "logisticos.partner.store.updated"
 create_topic "logisticos.partner.job.changed"
@@ -347,8 +350,10 @@ create_dlq_topic "logisticos.identity.user.created"
 create_dlq_topic "logisticos.order.shipment.cancelled"
 create_dlq_topic "logisticos.partner.job.changed"
 create_dlq_topic "logisticos.partner.store.updated"
+create_dlq_topic "logisticos.order.shipment.confirmed"
 create_dlq_topic "logisticos.order.shipment.created"
 create_dlq_topic "logisticos.order.shipment.rescheduled"
+create_dlq_topic "logisticos.order.shipment.status_changed"
 create_dlq_topic "logisticos.payments.intent.authorized"
 create_dlq_topic "logisticos.payments.intent.captured"
 create_dlq_topic "logisticos.payments.intent.failed"

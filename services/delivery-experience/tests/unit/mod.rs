@@ -840,3 +840,216 @@ mod unassign_driver_tests {
         assert_eq!(record.current_status, TrackingStatus::Cancelled);
     }
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Announced status (ADR-0023), and what driver events add to it
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod announced_tests {
+    use super::*;
+    use logisticos_events::payloads::ShipmentStatusChanged;
+
+    fn change(record: &TrackingRecord, from: Option<&str>, to: &str, version: i64) -> ShipmentStatusChanged {
+        ShipmentStatusChanged {
+            shipment_id: record.shipment_id,
+            awb: record.tracking_number.clone(),
+            from_status: from.map(str::to_owned),
+            to_status: to.to_owned(),
+            reason: None,
+            version,
+            occurred_at: Utc::now() - Duration::minutes(1),
+        }
+    }
+
+    fn announce(record: &mut TrackingRecord, from: Option<&str>, to: &str) {
+        let c = change(record, from, to, record.status_version + 1);
+        record.announce(&c);
+    }
+
+    fn last(record: &TrackingRecord) -> &str {
+        record.status_history.last().map_or("", |e| e.description.as_str())
+    }
+
+    #[test]
+    fn every_status_has_its_shown_status_and_line() {
+        use TrackingStatus::*;
+        let table: &[(Option<&str>, &str, TrackingStatus, &str)] = &[
+            (Some("pending"), "confirmed", Confirmed, "Shipment confirmed"),
+            (Some("delivery_attempted"), "confirmed", Confirmed, "Delivery rescheduled"),
+            (Some("confirmed"), "pickup_assigned", AssignedToDriver, "Driver assigned to your shipment"),
+            (Some("out_for_delivery"), "pickup_assigned", OutForDelivery, "A driver is assigned to your delivery"),
+            (Some("pickup_assigned"), "picked_up", PickedUp, "Package picked up by driver"),
+            (Some("picked_up"), "at_hub", InTransit, "Arrived at the hub"),
+            (Some("customs_hold"), "in_transit", InTransit, "Cleared customs"),
+            (Some("at_hub"), "in_transit", InTransit, "Left the hub"),
+            (Some("picked_up"), "in_transit", InTransit, "On its way"),
+            (Some("in_transit"), "customs_hold", InTransit, "Held at customs"),
+            (Some("in_transit"), "piece_exception", InTransit, "A piece of your shipment is being checked"),
+            (Some("at_hub"), "out_for_delivery", OutForDelivery, "Out for delivery"),
+            (Some("out_for_delivery"), "partial_delivery", OutForDelivery, "Part of your shipment was delivered"),
+            (Some("out_for_delivery"), "delivery_attempted", DeliveryAttempted, "Delivery attempt #1 failed"),
+            (Some("out_for_delivery"), "failed", DeliveryFailed, "Delivery attempt #1 failed"),
+            (Some("delivery_attempted"), "failed", DeliveryFailed, "Delivery failed"),
+            (Some("out_for_delivery"), "delivered", Delivered, "Package delivered"),
+            (Some("confirmed"), "cancelled", Cancelled, "Cancelled"),
+            (Some("failed"), "returned", Returned, "Returned to the sender"),
+        ];
+        for (from, to, shown, line) in table {
+            let mut record = make_record();
+            announce(&mut record, *from, to);
+            assert_eq!(&record.current_status, shown, "{to}");
+            assert_eq!(last(&record), *line, "{to}");
+        }
+    }
+
+    #[test]
+    fn only_a_newer_version_applies_also_over_a_finished_status() {
+        let mut record = make_record();
+        let delivered = change(&record, None, "delivered", 5);
+        record.announce(&delivered);
+        let before = record.clone();
+        record.announce(&delivered);
+        record.announce(&change(&before, None, "out_for_delivery", 4));
+        assert_eq!(record, before);
+
+        record.announce(&change(&before, Some("delivered"), "returned", 6));
+        assert_eq!(record.current_status, TrackingStatus::Returned);
+    }
+
+    #[test]
+    fn the_line_keeps_the_time_it_happened() {
+        let mut record = make_record();
+        let c = change(&record, None, "delivered", 1);
+        record.announce(&c);
+        assert_eq!(record.status_history.last().map(|e| e.occurred_at), Some(c.occurred_at));
+        assert_eq!(record.delivered_at, Some(c.occurred_at));
+    }
+
+    #[test]
+    fn an_unknown_status_changes_nothing_shown() {
+        let mut record = make_record();
+        announce(&mut record, None, "teleported");
+        assert_eq!(record.current_status, TrackingStatus::Pending);
+        assert_eq!(record.status_history.len(), 1);
+        assert_eq!(record.status_version, 1);
+    }
+
+    #[test]
+    fn a_status_already_shown_gets_no_second_line() {
+        let mut record = make_record();
+        announce(&mut record, None, "pending");
+        record.confirm();
+        record.status_version = 0;
+        announce(&mut record, Some("pending"), "confirmed");
+        assert_eq!(record.status_history.len(), 2);
+    }
+
+    #[test]
+    fn before_the_first_announcement_driver_events_move_the_status() {
+        let mut record = make_record();
+        record.mark_failed("CUSTOMER_ABSENT".into(), 0, None);
+        assert_eq!(record.current_status, TrackingStatus::DeliveryFailed);
+        assert_eq!(last(&record), "Delivery attempt failed: customer absent");
+    }
+
+    #[test]
+    fn after_it_they_do_not() {
+        let mut record = make_record();
+        announce(&mut record, None, "at_hub");
+        let history = record.status_history.clone();
+        record.picked_up();
+        record.confirm();
+        record.assign_driver(Uuid::new_v4(), "Your driver".into(), String::new(), None);
+        record.delivery_completed(None, None, None);
+        assert_eq!(record.current_status, TrackingStatus::InTransit);
+        assert_eq!(record.status_history, history);
+        assert!(record.driver_id.is_some());
+        assert!(record.pod_id.is_none() && record.recipient_name.is_none() && record.delivered_at.is_none());
+    }
+
+    #[test]
+    fn an_assigned_driver_moves_a_confirmed_shipment() {
+        let mut record = make_record();
+        announce(&mut record, Some("pending"), "confirmed");
+        record.assign_driver(Uuid::new_v4(), "Your driver".into(), String::new(), None);
+        assert_eq!(record.current_status, TrackingStatus::AssignedToDriver);
+    }
+
+    #[test]
+    fn the_recipient_is_added_to_the_delivered_line() {
+        let mut record = make_record();
+        announce(&mut record, Some("out_for_delivery"), "delivered");
+        record.delivery_completed(Some(Uuid::new_v4()), Some("Ana".into()), Some(Utc::now()));
+        assert_eq!(last(&record), "Package delivered. Received by: Ana");
+        assert!(record.pod_id.is_some());
+
+        let mut early = make_record();
+        announce(&mut early, None, "out_for_delivery");
+        early.delivery_completed(None, Some("Ben".into()), None);
+        announce(&mut early, Some("out_for_delivery"), "delivered");
+        assert_eq!(last(&early), "Package delivered. Received by: Ben");
+    }
+
+    #[test]
+    fn a_reason_arriving_after_the_attempt_completes_its_line() {
+        let mut record = make_record();
+        announce(&mut record, None, "delivery_attempted");
+        let next = Utc::now() + Duration::days(1);
+        record.mark_failed("CUSTOMER_ABSENT".into(), 0, Some(next));
+        record.mark_failed("CUSTOMER_ABSENT".into(), 0, None);
+        assert_eq!(last(&record), "Delivery attempt #1 failed: customer absent");
+        assert_eq!(record.next_attempt_at, Some(next));
+        assert_eq!(record.failure_reason, None);
+    }
+
+    #[test]
+    fn a_reason_arriving_first_waits_for_its_announcement() {
+        let mut record = make_record();
+        announce(&mut record, None, "out_for_delivery");
+        record.mark_failed("Gate was locked".into(), 0, None);
+        assert_eq!(record.current_status, TrackingStatus::OutForDelivery);
+        announce(&mut record, Some("out_for_delivery"), "delivery_attempted");
+        assert_eq!(last(&record), "Delivery attempt #1 failed: Gate was locked");
+
+        record.mark_failed("Another".into(), 0, None);
+        announce(&mut record, Some("delivery_attempted"), "out_for_delivery");
+        assert_eq!(record.failure_reason, None);
+        announce(&mut record, Some("out_for_delivery"), "delivery_attempted");
+        assert_eq!(last(&record), "Delivery attempt #2 failed");
+    }
+
+    #[test]
+    fn a_reason_is_not_put_on_an_earlier_attempt() {
+        let mut record = make_record();
+        announce(&mut record, None, "delivery_attempted");
+        announce(&mut record, Some("delivery_attempted"), "out_for_delivery");
+        record.mark_failed("Gate was locked".into(), 0, None);
+        announce(&mut record, Some("out_for_delivery"), "delivery_attempted");
+        let attempts: Vec<_> = record
+            .status_history
+            .iter()
+            .map(|e| e.description.as_str())
+            .filter(|d| d.starts_with("Delivery attempt"))
+            .collect();
+        assert_eq!(attempts, ["Delivery attempt #1 failed", "Delivery attempt #2 failed: Gate was locked"]);
+    }
+
+    #[test]
+    fn a_delivery_taken_back_has_no_delivery_time() {
+        let mut record = make_record();
+        announce(&mut record, Some("out_for_delivery"), "delivered");
+        assert!(record.delivered_at.is_some());
+        announce(&mut record, Some("delivered"), "at_hub");
+        assert_eq!(record.delivered_at, None);
+    }
+
+    #[test]
+    fn the_cancel_reason_replaces_the_plain_line() {
+        let mut record = make_record();
+        announce(&mut record, Some("pending"), "cancelled");
+        record.cancel(Some("payment_expired".into()));
+        assert_eq!(last(&record), "payment expired");
+        assert_eq!(record.status_history.len(), 2);
+    }
+}

@@ -20,7 +20,7 @@ use logisticos_types::{
 };
 
 use crate::{
-    application::services::shipment_service::{BookingExtras, NewShipmentEvent, ShipmentListFilter, ShipmentRepository},
+    application::services::shipment_service::{BookingExtras, NewShipmentEvent, ShipmentListFilter, ShipmentRepository, StatusChange},
     domain::{
         entities::{shipment::{PaymentRequirement, Shipment}, piece::Piece},
         value_objects::{GeocodingRecord, ServiceType, ShipmentDimensions, ShipmentWeight},
@@ -365,7 +365,8 @@ fn row_to_shipment_row(r: &sqlx::postgres::PgRow) -> ShipmentRow {
     }
 }
 
-/// The one write of a shipment row, on the pool or inside a transaction.
+/// The one write of a shipment row, on the pool or inside a transaction. The
+/// status is set on insert only: a change needs its timeline row with it.
 async fn upsert<'e>(executor: impl sqlx::PgExecutor<'e>, s: &Shipment) -> anyhow::Result<()> {
     let status = status_str(&s.status);
     let service_type = s.service_type.as_str();
@@ -400,7 +401,6 @@ async fn upsert<'e>(executor: impl sqlx::PgExecutor<'e>, s: &Shipment) -> anyhow
             $58,$59,$60,$61
         )
         ON CONFLICT (id) DO UPDATE SET
-            status               = EXCLUDED.status,
             customer_name        = EXCLUDED.customer_name,
             customer_phone       = EXCLUDED.customer_phone,
             customer_email       = EXCLUDED.customer_email,
@@ -673,6 +673,56 @@ impl ShipmentRepository for PgShipmentRepository {
         Box::pin(upsert(&self.pool, s))
     }
 
+    fn save_status<'a>(
+        &'a self,
+        s: &'a Shipment,
+        change: StatusChange,
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<bool>> + Send + 'a>> {
+        Box::pin(async move {
+            let status = status_str(&s.status);
+            let mut tx = self.pool.begin().await?;
+            // Locked first: the row's `seq` must be taken in the order the changes happen.
+            let from: Option<String> =
+                sqlx::query_scalar("SELECT status FROM order_intake.shipments WHERE id = $1 FOR UPDATE")
+                    .bind(s.id.inner())
+                    .fetch_optional(&mut *tx)
+                    .await?;
+            let Some(from) = from else { return Ok(false) };
+            if change.only_from.is_some_and(|only| status_str(&only) != from) {
+                return Ok(false);
+            }
+            sqlx::query("UPDATE order_intake.shipments SET status = $2, updated_at = $3 WHERE id = $1")
+                .bind(s.id.inner())
+                .bind(status)
+                .bind(s.updated_at)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query(
+                r#"INSERT INTO order_intake.shipment_events
+                       (tenant_id, shipment_id, event_type, from_status, to_status, actor_id, actor_type, metadata)
+                   SELECT tenant_id, id, $2, $3, $4, $5, $6,
+                          jsonb_strip_nulls(jsonb_build_object(
+                              'location', CASE WHEN $4 IN ('pending','confirmed','pickup_assigned','picked_up')
+                                               THEN origin_city ELSE dest_city END,
+                              'reason', $7::text,
+                              'override', CASE WHEN $8::boolean THEN true END))
+                     FROM order_intake.shipments WHERE id = $1"#,
+            )
+            .bind(s.id.inner())
+            .bind(change.event_type)
+            .bind(from)
+            .bind(status)
+            .bind(change.actor_id)
+            .bind(change.actor_type)
+            .bind(change.reason)
+            .bind(change.is_override)
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            Ok(true)
+        })
+    }
+
     fn save_booking<'a>(
         &'a self,
         s: &'a Shipment,
@@ -777,7 +827,22 @@ impl ShipmentRepository for PgShipmentRepository {
             // payment_status = 'paid') makes this match zero rows rather than
             // being clobbered by a stale in-memory copy.
             let result = sqlx::query(
-                "UPDATE order_intake.shipments                     SET status = 'cancelled', updated_at = NOW()                   WHERE id = $1                     AND payment_status = 'awaiting_payment'                     AND status IN ('pending', 'confirmed')",
+                r#"WITH cur AS (
+                       SELECT id, status AS from_status FROM order_intake.shipments
+                        WHERE id = $1
+                          AND payment_status = 'awaiting_payment'
+                          AND status IN ('pending', 'confirmed')
+                          FOR UPDATE
+                   ), upd AS (
+                       UPDATE order_intake.shipments s SET status = 'cancelled', updated_at = NOW()
+                         FROM cur WHERE s.id = cur.id
+                       RETURNING s.id, s.tenant_id, s.dest_city, cur.from_status
+                   )
+                   INSERT INTO order_intake.shipment_events
+                       (tenant_id, shipment_id, event_type, from_status, to_status, actor_type, metadata)
+                   SELECT tenant_id, id, 'status_changed', from_status, 'cancelled', 'system',
+                          jsonb_build_object('location', dest_city, 'reason_code', 'payment_expired')
+                     FROM upd"#,
             )
             .bind(shipment_id)
             .execute(&self.pool)
@@ -807,11 +872,13 @@ impl ShipmentRepository for PgShipmentRepository {
         event: NewShipmentEvent,
     ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>> {
         Box::pin(async move {
+            // Booking milestones: `shipment.created` and `shipment.confirmed`
+            // announce these, so they are born published.
             sqlx::query(
                 r#"INSERT INTO order_intake.shipment_events
-                       (tenant_id, shipment_id, event_type, from_status, to_status, actor_type, metadata)
+                       (tenant_id, shipment_id, event_type, from_status, to_status, actor_type, metadata, published_at)
                    VALUES ($1, $2, $3, $4, $5, $6,
-                           jsonb_build_object('location', $7::text))"#,
+                           jsonb_build_object('location', $7::text), NOW())"#,
             )
             .bind(event.tenant_id)
             .bind(event.shipment_id.inner())
