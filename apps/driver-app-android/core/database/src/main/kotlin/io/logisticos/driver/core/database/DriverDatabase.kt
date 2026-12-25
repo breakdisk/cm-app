@@ -94,6 +94,13 @@ val MIGRATION_9_10 = object : Migration(9, 10) {
     }
 }
 
+/** What kind of job a task is, so "deliver packing" is known offline. */
+val MIGRATION_10_11 = object : Migration(10, 11) {
+    override fun migrate(database: SupportSQLiteDatabase) {
+        database.execSQL("ALTER TABLE tasks ADD COLUMN delivery_category TEXT NOT NULL DEFAULT 'parcel'")
+    }
+}
+
 @TypeConverters(Converters::class)
 @Database(
     entities = [
@@ -106,7 +113,7 @@ val MIGRATION_9_10 = object : Migration(9, 10) {
         SyncQueueEntity::class,
         NotificationEntity::class,
     ],
-    version = 10,
+    version = 11,
     exportSchema = true
 )
 abstract class DriverDatabase : RoomDatabase() {

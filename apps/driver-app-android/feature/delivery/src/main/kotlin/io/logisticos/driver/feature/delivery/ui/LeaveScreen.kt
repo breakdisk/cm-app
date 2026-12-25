@@ -18,6 +18,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.hilt.navigation.compose.hiltViewModel
 import io.logisticos.driver.core.common.TaskSyncBus
+import io.logisticos.driver.core.common.formatMoney
 import io.logisticos.driver.core.designsystem.*
 import io.logisticos.driver.core.network.service.LeaveQuoteData
 import io.logisticos.driver.feature.delivery.presentation.LeaveViewModel
@@ -152,6 +153,7 @@ fun LeaveScreen(
 
 @Composable
 private fun CostsPanel(quote: LeaveQuoteData, release: Boolean, tone: MoveTone) {
+    val currency = LocalJobCurrency.current
     val c = LocalMoveColors.current
     MovePanel(tone = tone) {
         Text("WHAT THIS COSTS YOU", color = c.tone(tone), fontSize = 12.sp, letterSpacing = 2.4.sp)
@@ -163,16 +165,16 @@ private fun CostsPanel(quote: LeaveQuoteData, release: Boolean, tone: MoveTone) 
             if (quote.waitingFeeCentsPerHour > 0) {
                 CostRow(
                     "Waiting pay to you",
-                    pesos(quote.waitingFeeCents),
-                    "${quote.minutesPastGrace} min past the free time at ${pesos(quote.waitingFeeCentsPerHour)}/h",
+                    formatMoney(quote.waitingFeeCents, currency, trimWhole = true),
+                    "${quote.minutesPastGrace} min past the free time at ${formatMoney(quote.waitingFeeCentsPerHour, currency, trimWhole = true)}/h",
                     c.accent,
                 )
             }
         } else {
             CostRow(
                 "Dispatch penalty",
-                if (quote.feeCents > 0) pesos(quote.feeCents) else "None",
-                if (quote.feeCents > 0) "${quote.feePct}% of ${pesos(quote.payoutCents)} · taken from your earnings"
+                if (quote.feeCents > 0) formatMoney(quote.feeCents, currency, trimWhole = true) else "None",
+                if (quote.feeCents > 0) "${quote.feePct}% of ${formatMoney(quote.payoutCents, currency, trimWhole = true)} · taken from your earnings"
                 else "No fee is set for dropping a job",
                 if (quote.feeCents > 0) c.penalty else c.accent,
             )

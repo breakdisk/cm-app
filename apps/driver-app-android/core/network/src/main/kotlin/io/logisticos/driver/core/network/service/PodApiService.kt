@@ -2,6 +2,7 @@ package io.logisticos.driver.core.network.service
 
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonElement
 import retrofit2.http.*
 
 // ─── Request / Response models ────────────────────────────────────────────────
@@ -202,6 +203,55 @@ data class PickupPaymentData(
     val required: Boolean = false,
 )
 
+// ─── New price at the door (a box of a different size) ────────────────────────
+
+@Serializable
+data class BoxSizesResponse(val data: BoxSizesData)
+
+@Serializable
+data class BoxSizesData(
+    val sizes: List<BoxSize> = emptyList(),
+    /** How many boxes the booking has: one size is chosen for each. */
+    val boxes: Int = 1,
+    val currency: String,
+    /** The price as it stands. */
+    @SerialName("total_cents") val totalCents: Long,
+)
+
+@Serializable
+data class BoxSize(
+    val id: String,
+    val name: String,
+    /** Text on a rate card; kept as sent in case it is ever structured. */
+    val dimensions: JsonElement? = null,
+    @SerialName("max_weight_kg") val maxWeightKg: Double? = null,
+)
+
+@Serializable
+data class BoxPriceRequest(
+    @SerialName("size_ids") val sizeIds: List<String>,
+    /** Absent: only quote. Present: the customer agreed to this total. */
+    @SerialName("agreed_total_cents") val agreedTotalCents: Long? = null,
+)
+
+@Serializable
+data class BoxPriceResponse(val data: BoxPriceData)
+
+@Serializable
+data class BoxPriceData(
+    @SerialName("total_cents") val totalCents: Long,
+    val currency: String,
+    val rows: List<BoxPriceRow> = emptyList(),
+    val changed: Boolean = false,
+)
+
+@Serializable
+data class BoxPriceRow(
+    val label: String,
+    val note: String? = null,
+    @SerialName("amount_cents") val amountCents: Long = 0L,
+)
+
 @Serializable
 data class GetPodResponse(
     val data: GetPodData
@@ -278,6 +328,13 @@ interface PodApiService {
     /** GET /v1/pod/pickup-payment — what the driver must collect at this pickup. */
     @GET("v1/pod/pickup-payment")
     suspend fun getPickupPayment(@Query("shipment_id") shipmentId: String): PickupPaymentResponse
+
+    /** The sizes to choose from at this pickup. 404 on a server without it. */
+    @GET("v1/pod/pickups/{id}/box-sizes")
+    suspend fun getBoxSizes(@Path("id") popId: String): BoxSizesResponse
+
+    @POST("v1/pod/pickups/{id}/box-price")
+    suspend fun boxPrice(@Path("id") popId: String, @Body body: BoxPriceRequest): BoxPriceResponse
 
     /** POST /v1/pod/pops — initiate a Proof of Pickup, returns pop_id + geofence result */
     @POST("v1/pod/pops")

@@ -17,6 +17,9 @@ import io.logisticos.driver.core.database.worker.PickupRejection
 import io.logisticos.driver.core.database.worker.reopenRefusedPickup
 import io.logisticos.driver.core.database.worker.OutboundSyncWorker
 import io.logisticos.driver.core.network.auth.SessionManager
+import io.logisticos.driver.core.network.service.BoxPriceData
+import io.logisticos.driver.core.network.service.BoxPriceRequest
+import io.logisticos.driver.core.network.service.BoxSizesData
 import io.logisticos.driver.core.network.service.CompleteTaskRequest
 import io.logisticos.driver.core.network.service.DriverOpsApiService
 import io.logisticos.driver.core.network.service.GetUploadUrlRequest
@@ -25,6 +28,7 @@ import io.logisticos.driver.core.network.service.PodApiService
 import io.logisticos.driver.core.network.service.SubmitPopRequest
 import io.logisticos.driver.feature.delivery.domain.TaskStateMachine
 import java.io.File
+import java.io.IOException
 import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
@@ -44,6 +48,22 @@ import javax.inject.Named
 
 /** The pickup cannot be completed as it stands; the message is for the driver. */
 class PickupBlockedException(message: String) : Exception(message)
+
+/** The server's answer about another box size. */
+sealed interface BoxPricing<out T> {
+    data class Ok<T>(val data: T) : BoxPricing<T>
+    /** An older server: the action is not offered. */
+    data object Unsupported : BoxPricing<Nothing>
+    /** This booking is not one that can be priced again. */
+    data object NotRepriceable : BoxPricing<Nothing>
+    /** The price moved since it was shown: ask for it again. */
+    data object PriceChanged : BoxPricing<Nothing>
+    data object Offline : BoxPricing<Nothing>
+    data class Failed(val message: String) : BoxPricing<Nothing>
+}
+
+/** The sizes of one pickup, with the proof they are asked under. */
+data class BoxChoices(val popId: String, val sizes: BoxSizesData)
 
 class PickupRepository @Inject constructor(
     @ApplicationContext private val context: Context,
@@ -66,6 +86,80 @@ class PickupRepository @Inject constructor(
         val task = taskDao.getById(taskId) ?: return false
         if (task.taskType != TaskType.PICKUP) return true
         return paymentSync.refresh(taskId, task.shipmentId)
+    }
+
+    /**
+     * The sizes on offer at this pickup. The proof of pickup is opened first
+     * (pod keeps one draft per driver, so confirming later finds the same one).
+     */
+    suspend fun boxSizes(taskId: String, captureLat: Double, captureLng: Double, deviceTimestamp: String): BoxPricing<BoxChoices> {
+        val task = taskDao.getById(taskId) ?: return BoxPricing.Failed("This job is no longer on your list.")
+        return pricing {
+            val popId = podApi.initiatePop(
+                InitiatePopRequest(
+                    shipmentId      = task.shipmentId,
+                    taskId          = taskId,
+                    captureLat      = captureLat,
+                    captureLng      = captureLng,
+                    pickupLat       = task.lat,
+                    pickupLng       = task.lng,
+                    deviceTimestamp = deviceTimestamp,
+                    serviceCode     = AwbServiceCode.wireValueFor(task.awb),
+                )
+            ).data.popId
+            // Only this call's 404 says the server has no repricing.
+            try {
+                BoxChoices(popId, podApi.getBoxSizes(popId).data)
+            } catch (e: HttpException) {
+                if (e.code() == 404) throw NoBoxPricing() else throw e
+            }
+        }
+    }
+
+    suspend fun quoteBoxPrice(popId: String, sizeIds: List<String>): BoxPricing<BoxPriceData> =
+        pricing { podApi.boxPrice(popId, BoxPriceRequest(sizeIds)).data }
+
+    /**
+     * Stores the price the customer agreed to, on the server and then where the
+     * amount due is kept, so it is what gets collected and submitted.
+     */
+    suspend fun agreeBoxPrice(taskId: String, popId: String, sizeIds: List<String>, totalCents: Long): BoxPricing<BoxPriceData> =
+        pricing {
+            // Once the server has it, leaving the screen must not lose it here.
+            withContext(NonCancellable) {
+                val price = podApi.boxPrice(popId, BoxPriceRequest(sizeIds, totalCents)).data
+                taskDao.setPickupPayment(taskId, price.totalCents, price.currency, false)
+                price
+            }
+        }
+
+    private class NoBoxPricing : Exception()
+
+    private suspend fun <T> pricing(call: suspend () -> T): BoxPricing<T> = try {
+        BoxPricing.Ok(call())
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: NoBoxPricing) {
+        BoxPricing.Unsupported
+    } catch (e: HttpException) {
+        val error = runCatching {
+            Json.parseToJsonElement(e.response()!!.errorBody()!!.string()).jsonObject.getValue("error").jsonObject
+        }.getOrNull()
+        val code = error?.get("code")?.jsonPrimitive?.content
+        val message = error?.get("message")?.jsonPrimitive?.content
+        when {
+            // The code is in the message where pod wraps a refusal of its own.
+            e.code() == 409 && (code == "NOT_REPRICEABLE" || message?.contains("NOT_REPRICEABLE") == true) ->
+                BoxPricing.NotRepriceable
+            e.code() == 409 && (code == "PRICE_CHANGED" || message?.contains("PRICE_CHANGED") == true) ->
+                BoxPricing.PriceChanged
+            else -> BoxPricing.Failed(message ?: "The price could not be worked out. Try again.")
+        }
+    } catch (e: IOException) {
+        BoxPricing.Offline
+    } catch (e: Exception) {
+        android.util.Log.w("PickupRepository", "box price: ${e.message}")
+        BoxPricing.Failed("The price could not be worked out. Try again.")
     }
 
     private suspend fun leaveToWorker(rowId: Long) = withContext(NonCancellable) {

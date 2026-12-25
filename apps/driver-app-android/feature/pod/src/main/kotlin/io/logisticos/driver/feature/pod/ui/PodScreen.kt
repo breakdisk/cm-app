@@ -43,6 +43,7 @@ import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.hilt.navigation.compose.hiltViewModel
 import io.logisticos.driver.core.common.ImageCompressor
+import io.logisticos.driver.core.common.formatMoney
 import io.logisticos.driver.core.designsystem.*
 import io.logisticos.driver.feature.pod.presentation.FailureReason
 import io.logisticos.driver.feature.pod.presentation.PodViewModel
@@ -51,6 +52,7 @@ import java.io.FileOutputStream
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlin.math.roundToLong
 
 /** pod issues 6-digit delivery PINs. */
 private const val PIN_LENGTH = 6
@@ -79,6 +81,7 @@ fun PodScreen(
     val state by viewModel.uiState.collectAsState()
     val context = LocalContext.current
     val c = LocalMoveColors.current
+    val currency = LocalJobCurrency.current
 
     LaunchedEffect(taskId) {
         viewModel.setRequirements(
@@ -98,9 +101,10 @@ fun PodScreen(
 
     // Success state
     if (state.isSubmitted) {
-        val collected = state.partialCodAmountInput.toDoubleOrNull()?.takeIf { it > 0 } ?: codAmount
+        val collected = state.partialCodAmountInput.toDoubleOrNull()?.takeIf { it > 0 }
+            ?.let { (it * 100).roundToLong() } ?: state.codCents
         SubmittedPane(
-            codLine = if (isCod && state.codCollected) "COD ₱${"%,.2f".format(collected)} collected" else null,
+            codLine = if (state.isCod && state.codCollected) "Cash ${formatMoney(collected, currency)} collected" else null,
             onContinue = onCompleted,
         )
         return
@@ -120,7 +124,7 @@ fun PodScreen(
     // The proofs this stop needs, in the order the driver does them. When both
     // apply the tabs are two required steps, not alternatives.
     val steps = buildList {
-        if (requiresOtp) add(PodStep.Pin)
+        if (requiresOtp && !state.isPacking) add(PodStep.Pin)
         if (requiresPhoto) add(PodStep.Photo)
     }
     var tabIndex by rememberSaveable { mutableIntStateOf(0) }
@@ -136,11 +140,12 @@ fun PodScreen(
     // What is still missing, in the order the driver is told about it.
     val idleLabel = when {
         state.isSubmitting                                  -> "CLOSING THE STOP…"
-        requiresOtp && state.otpToken == null               -> "ENTER THE PIN FIRST"
+        state.requiresOtp && state.otpToken == null         -> "ENTER THE PIN FIRST"
         requiresPhoto && state.photoPath == null            -> "TAKE THE PHOTO FIRST"
         requiresSignature && state.signaturePath == null    -> "SIGNATURE FIRST"
-        // Cash is deliberately not a gate: the submit rule (PodUiState.canSubmit)
-        // never required the COD toggle, and a redesign is not where that changes.
+        // Cash gates only a packing delivery, which is handed over for its exact
+        // fee; elsewhere the submit rule never required the toggle.
+        state.isPacking && state.isCod && !state.codCollected -> "TAKE THE CASH FIRST"
         else                                                -> null
     }
     val ready = idleLabel == null && state.canSubmit
@@ -156,7 +161,11 @@ fun PodScreen(
                 .fillMaxWidth()
                 .verticalScroll(rememberScrollState())
         ) {
-            MoveScreenHeader(label = "Proof of delivery", title = "Hand it over", onBack = onBack)
+            MoveScreenHeader(
+                label = if (state.isPacking) "Deliver packing" else "Proof of delivery",
+                title = if (state.isPacking) "Empty boxes" else "Hand it over",
+                onBack = onBack,
+            )
 
             Column(
                 modifier = Modifier.padding(horizontal = 16.dp),
@@ -201,7 +210,8 @@ fun PodScreen(
                     PodStep.Photo -> {
                         TabHeading(
                             title = if (state.photoPath != null) "Photo taken" else "Photograph the drop",
-                            hint = "Frame the parcel at the door so it can be seen where it was left.",
+                            hint = if (state.isPacking) "Frame the empty boxes at the door."
+                                   else "Frame the parcel at the door so it can be seen where it was left.",
                         )
                         PhotoSection(
                             photoPath = state.photoPath,
@@ -213,9 +223,11 @@ fun PodScreen(
                     null -> Unit
                 }
 
-                if (isCod) {
+                if (state.isCod) {
                     CodSection(
-                        amount = codAmount,
+                        amount = state.codAmount,
+                        currency = currency,
+                        exact = state.isPacking,
                         collected = state.codCollected,
                         onToggle = viewModel::onCodToggled,
                         partialAmountInput = state.partialCodAmountInput,
@@ -367,6 +379,9 @@ private fun SubmittedPane(codLine: String?, onContinue: () -> Unit) {
 @Composable
 private fun CodSection(
     amount: Double,
+    currency: String?,
+    /** The exact amount or nothing: no partial collection to record. */
+    exact: Boolean,
     collected: Boolean,
     onToggle: (Boolean) -> Unit,
     partialAmountInput: String,
@@ -385,8 +400,14 @@ private fun CodSection(
         ) {
             Column(Modifier.weight(1f)) {
                 Text("CASH ON DELIVERY", color = c.amber, fontSize = 12.sp, letterSpacing = 2.4.sp)
-                Text("₱${"%,.2f".format(amount)}", color = c.ink, fontFamily = Condensed, fontWeight = FontWeight.Bold, fontSize = 34.sp)
-                Text(if (collected) "Collected" else "Switch on once the cash is in hand", color = c.muted, fontSize = 13.sp)
+                Text(formatMoney((amount * 100).roundToLong(), currency), color = c.ink, fontFamily = Condensed, fontWeight = FontWeight.Bold, fontSize = 34.sp)
+                Text(
+                    when {
+                        collected -> "Collected"
+                        exact -> "Collect exactly this, then switch on"
+                        else -> "Switch on once the cash is in hand"
+                    },
+                    color = c.muted, fontSize = 13.sp)
             }
             Switch(
                 checked = collected,
@@ -404,12 +425,12 @@ private fun CodSection(
         // Partial amount input — shown when the toggle is ON so the driver can
         // record a partial collection (customer only had partial cash).
         // Blank = full amount collected; any positive value overrides the total.
-        if (collected) {
+        if (collected && !exact) {
             Spacer(Modifier.height(12.dp))
             MoveTextField(
                 value = partialAmountInput,
                 onValueChange = onPartialAmountChanged,
-                label = "Amount collected (₱)",
+                label = "Amount collected (${currency ?: "cash"})",
                 placeholder = "%,.2f".format(amount),
                 keyboardType = KeyboardType.Decimal,
             )
@@ -417,7 +438,7 @@ private fun CodSection(
                 val partial = partialAmountInput.toDoubleOrNull()
                 if (partial != null && partial < amount) {
                     Text(
-                        "Partial collection — shortfall ₱${"%,.2f".format(amount - partial)}",
+                        "Partial collection — shortfall ${formatMoney(((amount - partial) * 100).roundToLong(), currency)}",
                         color = c.amber,
                         fontSize = 13.sp,
                         modifier = Modifier.padding(top = 8.dp),

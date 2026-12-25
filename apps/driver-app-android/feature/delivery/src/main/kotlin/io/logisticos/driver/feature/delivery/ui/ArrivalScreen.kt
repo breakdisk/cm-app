@@ -24,7 +24,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.hilt.navigation.compose.hiltViewModel
 import android.os.SystemClock
+import io.logisticos.driver.core.common.JobKind
+import io.logisticos.driver.core.common.formatMoney
 import io.logisticos.driver.core.database.entity.TaskType
+import kotlin.math.roundToLong
 import io.logisticos.driver.core.designsystem.*
 import io.logisticos.driver.core.network.service.LeaveQuoteData
 import io.logisticos.driver.feature.delivery.presentation.ArrivalViewModel
@@ -57,6 +60,7 @@ fun ArrivalScreen(
     val state by viewModel.uiState.collectAsState()
     val context = LocalContext.current
     val c = LocalMoveColors.current
+    val currency = LocalJobCurrency.current
 
     LaunchedEffect(taskId) { viewModel.load(taskId) }
 
@@ -71,6 +75,7 @@ fun ArrivalScreen(
     }
 
     val task = state.task
+    val packing = task != null && task.taskType == TaskType.DELIVERY && JobKind.isPacking(task.deliveryCategory)
 
     Column(
         modifier = Modifier
@@ -91,7 +96,7 @@ fun ArrivalScreen(
                 TaskType.PICKUP   -> "Arrived · pickup"
                 TaskType.RETURN,
                 TaskType.HUB_DROP -> "Arrived · hub"
-                else              -> "Arrived · stop"
+                else              -> if (packing) "Arrived · deliver packing" else "Arrived · stop"
             },
             title = task?.recipientName ?: "Loading the stop",
             onBack = onBack,
@@ -114,7 +119,7 @@ fun ArrivalScreen(
             TaskType.PICKUP   -> "Pickup"
             TaskType.RETURN   -> "Return"
             TaskType.HUB_DROP -> "Hub drop"
-            else              -> "Delivery"
+            else              -> if (packing) "Empty boxes" else "Delivery"
         }
         val address = remember(task.address) { splitAddress(task.address) }
 
@@ -130,7 +135,7 @@ fun ArrivalScreen(
                         TaskType.PICKUP   -> "STOP · PICKUP"
                         TaskType.RETURN,
                         TaskType.HUB_DROP -> "STOP · HUB DROP"
-                        else              -> "STOP · DROP-OFF"
+                        else              -> if (packing) "STOP · DELIVER PACKING" else "STOP · DROP-OFF"
                     },
                     color = c.tone(tone), fontSize = 13.sp, fontWeight = FontWeight.Bold, letterSpacing = 2.4.sp,
                 )
@@ -161,13 +166,13 @@ fun ArrivalScreen(
             val tiles = buildList<@Composable (Modifier) -> Unit> {
                 if (task.taskType == TaskType.DELIVERY) {
                     add { m ->
-                        if (task.isCod) MoveStatTile("Collect", "₱${"%,.2f".format(task.codAmount)}", m, valueColor = c.amber)
+                        if (task.isCod) MoveStatTile("Collect", formatMoney((task.codAmount * 100).roundToLong(), currency), m, valueColor = c.amber)
                         else MoveStatTile("Collect", "None", m)
                     }
                 }
                 add { m -> MoveStatTile("Type", typeLabel, m) }
                 val proof = buildList {
-                    if (task.requiresOtp) add("PIN")
+                    if (task.requiresOtp && !packing) add("PIN")
                     if (task.requiresPhoto) add("Photo")
                     if (task.requiresSignature) add("Signature")
                 }

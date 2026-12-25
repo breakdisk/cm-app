@@ -130,6 +130,11 @@ fun ShiftScaffold(rootNavController: NavHostController) {
     val sunMode = LocalSunMode.current
     val moveColors = LocalMoveColors.current
 
+    val jobCurrency = hiltViewModel<JobCurrencyViewModel>().currency
+
+    androidx.compose.runtime.CompositionLocalProvider(
+        io.logisticos.driver.core.designsystem.LocalJobCurrency provides jobCurrency,
+    ) {
     Scaffold(
         containerColor = if (BuildConfig.MOVE_UI) moveColors.ground else NavCanvas,
         bottomBar = {
@@ -569,6 +574,7 @@ fun ShiftScaffold(rootNavController: NavHostController) {
                 )
             }
         }
+    }
     }
 }
 

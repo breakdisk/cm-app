@@ -1,5 +1,8 @@
 package io.logisticos.driver.feature.assignment.ui
 
+import io.logisticos.driver.core.common.JobKind
+import io.logisticos.driver.core.common.formatMoney
+import io.logisticos.driver.core.designsystem.LocalJobCurrency
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -41,7 +44,6 @@ import io.logisticos.driver.core.designsystem.MoveScreenHeader
 import io.logisticos.driver.core.designsystem.MoveStatTile
 import io.logisticos.driver.core.designsystem.MoveTone
 import io.logisticos.driver.feature.assignment.presentation.AssignmentViewModel
-import java.util.Locale
 
 private val REJECT_REASONS = listOf(
     "ALREADY_BUSY"       to "Already on another delivery",
@@ -87,6 +89,7 @@ fun AssignmentScreen(
     }
 
     val isPickup = state.taskType == "pickup"
+    val packing = !isPickup && JobKind.isPacking(state.deliveryCategory)
     val busy = state.isAccepting || state.isRejecting
     val collects = state.codAmountCents > 0 && !isPickup
 
@@ -101,7 +104,7 @@ fun AssignmentScreen(
                 .verticalScroll(rememberScrollState())
                 .padding(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 16.dp),
         ) {
-            MoveLabel(if (isPickup) "Pickup" else "Delivery", dot = if (isPickup) c.amber else c.accent)
+            MoveLabel(if (isPickup) "Pickup" else if (packing) "Deliver packing" else "Delivery", dot = if (isPickup) c.amber else c.accent)
             Spacer(Modifier.height(10.dp))
             Text(
                 state.address.ifBlank { "Address not provided" },
@@ -111,12 +114,12 @@ fun AssignmentScreen(
             Spacer(Modifier.height(20.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
                 MoveStatTile(
-                    "Task", if (isPickup) "Pickup" else "Delivery",
+                    "Task", if (isPickup) "Pickup" else if (packing) "Empty boxes" else "Delivery",
                     Modifier.weight(1f), meta = "type",
                 )
                 MoveStatTile(
                     "Collect",
-                    if (collects) money(state.codAmountCents) else "None",
+                    if (collects) formatMoney(state.codAmountCents, LocalJobCurrency.current, trimWhole = true) else "None",
                     Modifier.weight(1f), meta = "cash at door",
                     valueColor = if (collects) c.amber else null,
                 )
@@ -208,8 +211,3 @@ private fun RejectReasonSheet(
         }
     }
 }
-
-/** Driver payouts are pesos across the app; kept consistent with the board. */
-private fun money(cents: Long): String =
-    if (cents % 100 == 0L) "₱" + String.format(Locale.US, "%,d", cents / 100)
-    else "₱" + String.format(Locale.US, "%,.2f", cents / 100.0)

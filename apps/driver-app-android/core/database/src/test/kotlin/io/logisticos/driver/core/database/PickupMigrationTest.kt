@@ -39,4 +39,18 @@ class PickupMigrationTest {
         }
         assertEquals(taskColumns(10) - taskColumns(9).keys, added)
     }
+
+    @Test
+    fun `10 to 11 adds the delivery category`() {
+        val sql = mutableListOf<String>()
+        val db = mockk<SupportSQLiteDatabase>()
+        every { db.execSQL(capture(sql)) } returns Unit
+        MIGRATION_10_11.migrate(db)
+
+        assertEquals(
+            listOf("ALTER TABLE tasks ADD COLUMN delivery_category TEXT NOT NULL DEFAULT 'parcel'"),
+            sql,
+        )
+        assertEquals(mapOf("delivery_category" to "TEXT NOT NULL"), taskColumns(11) - taskColumns(10).keys)
+    }
 }

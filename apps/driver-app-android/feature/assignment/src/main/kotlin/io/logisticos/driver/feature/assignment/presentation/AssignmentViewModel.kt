@@ -23,6 +23,7 @@ data class AssignmentUiState(
     val taskType:        String  = "delivery",  // "pickup" | "delivery"
     val trackingNumber:  String  = "",
     val codAmountCents:  Long    = 0L,
+    val deliveryCategory: String = "parcel",
     val isAccepting:     Boolean = false,
     val isRejecting:     Boolean = false,
     val showRejectSheet: Boolean = false,
@@ -51,6 +52,7 @@ class AssignmentViewModel @AssistedInject constructor(
             taskType       = payload.taskType,
             trackingNumber = payload.trackingNumber,
             codAmountCents = payload.codAmountCents,
+            deliveryCategory = payload.deliveryCategory,
         )
     )
     val uiState: StateFlow<AssignmentUiState> = _uiState.asStateFlow()

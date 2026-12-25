@@ -3,6 +3,7 @@ package io.logisticos.driver.feature.pod.presentation
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import dagger.hilt.android.lifecycle.HiltViewModel
+import io.logisticos.driver.core.common.JobKind
 import io.logisticos.driver.core.database.entity.TaskStatus
 import io.logisticos.driver.core.location.LocationRepository
 import io.logisticos.driver.feature.delivery.data.DeliveryRepository
@@ -17,6 +18,7 @@ import kotlinx.coroutines.launch
 import java.time.Instant
 import java.time.format.DateTimeFormatter
 import javax.inject.Inject
+import kotlin.math.roundToLong
 
 enum class FailureReason(val displayName: String) {
     CUSTOMER_ABSENT("Customer not home"),
@@ -38,6 +40,8 @@ data class PodUiState(
     val requiresOtp: Boolean = false,
     val isCod: Boolean = false,
     val codAmount: Double = 0.0,
+    /** Empty boxes being delivered: exact cash, and no PIN. */
+    val isPacking: Boolean = false,
     val photoPath: String? = null,
     val signaturePath: String? = null,
     val otpToken: String? = null,
@@ -66,7 +70,11 @@ data class PodUiState(
     val canSubmit: Boolean
         get() = (!requiresPhoto || photoPath != null) &&
                 (!requiresSignature || signaturePath != null) &&
-                (!requiresOtp || otpToken != null)
+                (!requiresOtp || otpToken != null) &&
+                (!isPacking || !isCod || codCollected)
+
+    /** What the recipient pays, in exact cents. */
+    val codCents: Long get() = (codAmount * 100).roundToLong()
 }
 
 @HiltViewModel
@@ -95,7 +103,7 @@ class PodViewModel @Inject constructor(
                 recipientName = recipientName,
                 requiresPhoto = requiresPhoto,
                 requiresSignature = requiresSignature,
-                requiresOtp = requiresOtp,
+                requiresOtp = requiresOtp && !it.isPacking,
                 isCod = isCod,
                 codAmount = codAmount
             )
@@ -110,8 +118,15 @@ class PodViewModel @Inject constructor(
     fun loadTaskMeta(taskId: String) {
         viewModelScope.launch {
             val task = repo.observeTask(taskId).filterNotNull().first()
+            val packing = JobKind.isPacking(task.deliveryCategory)
             _uiState.update { prev ->
                 prev.copy(
+                    isPacking = packing,
+                    // Packing is collected as booked, whatever the screen was opened with.
+                    requiresOtp = prev.requiresOtp && !packing,
+                    isCod = if (packing) task.isCod else prev.isCod,
+                    codAmount = if (packing) task.codAmount else prev.codAmount,
+                    partialCodAmountInput = if (packing) "" else prev.partialCodAmountInput,
                     shipmentId = if (prev.shipmentId.isBlank()) task.shipmentId else prev.shipmentId,
                     recipientName = if (prev.recipientName.isBlank()) task.recipientName else prev.recipientName,
                     recipientPhone = if (prev.recipientPhone.isBlank()) task.recipientPhone else prev.recipientPhone,
@@ -127,6 +142,7 @@ class PodViewModel @Inject constructor(
     fun onCodToggled(collected: Boolean) { _uiState.update { it.copy(codCollected = collected, partialCodAmountInput = "") } }
     fun onPartialCodAmountChanged(input: String) {
         // Accept only valid decimal input — reject anything that can't parse as a number
+        if (_uiState.value.isPacking) return
         if (input.isEmpty() || input.toDoubleOrNull() != null) {
             _uiState.update { it.copy(partialCodAmountInput = input) }
         }
@@ -257,8 +273,8 @@ class PodViewModel @Inject constructor(
                     customerPhone = state.recipientPhone,
                     codCollectedCents = if (state.isCod && state.codCollected) {
                         val partial = state.partialCodAmountInput.toDoubleOrNull()
-                        if (partial != null && partial > 0.0) (partial * 100).toLong()
-                        else (state.codAmount * 100).toLong()
+                        if (!state.isPacking && partial != null && partial > 0.0) (partial * 100).roundToLong()
+                        else state.codCents
                     } else null,
                     requiresPhoto = state.requiresPhoto,
                     requiresSignature = state.requiresSignature,
@@ -272,7 +288,9 @@ class PodViewModel @Inject constructor(
                     it.copy(
                         isSubmitting = false,
                         isSubmitted = false,
-                        error = "${e.javaClass.simpleName}: ${e.message ?: "submit failed"}"
+                        // The server's own words where it refused (the exact cash, say).
+                        error = if (e is HttpException) e.httpMessage()
+                                else "${e.javaClass.simpleName}: ${e.message ?: "submit failed"}"
                     )
                 }
             }

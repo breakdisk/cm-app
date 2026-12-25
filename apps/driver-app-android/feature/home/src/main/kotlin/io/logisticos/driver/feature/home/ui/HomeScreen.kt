@@ -708,7 +708,7 @@ fun HomeScreen(
                         StatItem(label = "Failed", value = s.failedStops.toString(),    color = Color(0xFFFF3B5C))
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(24.dp)) {
-                        StatItem(label = "COD", value = "₱${s.totalCodCollected.toInt()}", color = Cyan)
+                        StatItem(label = "COD", value = io.logisticos.driver.core.common.formatMoney(Math.round(s.totalCodCollected * 100), io.logisticos.driver.core.designsystem.LocalJobCurrency.current, trimWhole = true), color = Cyan)
                         val rate = if (s.totalStops > 0)
                             (s.completedStops * 100 / s.totalStops) else 0
                         StatItem(label = "Success rate", value = "${rate}%", color = Green)
