@@ -19,6 +19,7 @@ import {
 } from "lucide-react";
 import { authFetch } from "@/lib/auth/auth-fetch";
 import { CourierPayouts } from "@/components/finance/courier-payouts";
+import { PartnerCardSales } from "@/components/card-sales/PartnerCardSales";
 import { StoreSettlements } from "@/components/stores/StoreSettlements";
 import { usePermissions } from "@/hooks/usePermissions";
 import { storeAccess } from "@/lib/stores/access";
@@ -328,6 +329,12 @@ export default function FinancePage() {
       <motion.div variants={variants.fadeInUp}>
         <CourierPayouts />
       </motion.div>
+
+      {storeAccess(hasPermission).settlements && (
+        <motion.div variants={variants.fadeInUp}>
+          <PartnerCardSales />
+        </motion.div>
+      )}
 
       {storeAccess(hasPermission).settlements && (
         <motion.div variants={variants.fadeInUp}>

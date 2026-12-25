@@ -259,5 +259,32 @@
       "since": "In force since",
       "noRate": "No rate is in force."
     }
+  },
+  "cardSales": {
+    "title": "Card sales",
+    "date": "Date",
+    "tracking": "Tracking number",
+    "paid": "Customer paid",
+    "commission": "Commission",
+    "share": "Your share",
+    "balance": "Balance ({currency})",
+    "empty": "No card sales yet.",
+    "loading": "Loading…",
+    "loadFailed": "Card sales could not be loaded.",
+    "retry": "Try again",
+    "halfNote": "A dash means the other part of that sale is on another page.",
+    "pages": "Card sales pages",
+    "previous": "Previous",
+    "next": "Next",
+    "pageOf": "Page {page} of {pages}",
+    "type": {
+      "card_sale": "Card sale",
+      "commission": "Commission",
+      "refund": "Refund",
+      "commission_returned": "Commission returned",
+      "adjustment": "Adjustment",
+      "payout": "Payout",
+      "commission_paid_in": "Commission paid in"
+    }
   }
 }

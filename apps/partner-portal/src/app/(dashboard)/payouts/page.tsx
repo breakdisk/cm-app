@@ -1,6 +1,7 @@
 import { CreditCard } from "lucide-react";
 import { getTranslations } from "next-intl/server";
 import { GlassCard } from "@/components/ui/glass-card";
+import { MyCardSales } from "@/components/card-sales/MyCardSales";
 
 /**
  * Payouts.
@@ -35,6 +36,8 @@ export default async function PayoutsPage() {
           </p>
         </div>
       </GlassCard>
+
+      <MyCardSales />
     </div>
   );
 }
