@@ -714,7 +714,8 @@ impl PodService {
             let (Some(total), Some(currency)) = (price["total_cents"].as_i64(), price["currency"].as_str()) else {
                 return Err(pricing_down(anyhow::anyhow!("order-intake's price names no total")));
             };
-            pop.due_cents = Some(total);
+            // Less than the total when part is paid by card.
+            pop.due_cents = Some(price["due_cents"].as_i64().unwrap_or(total));
             pop.due_currency = Some(currency.to_owned());
             self.pickup_repo.save(&pop).await.map_err(save_error)?;
         }
@@ -849,10 +850,12 @@ impl PodService {
 
         // A price agreed at the door may be in order-intake and not stored here,
         // so cash is compared with what the booking says now.
+        let mut paid_in_full = false;
         if let (Some(cents), Some(stored)) = (cmd.cash_collected_cents, pop.due_cents) {
             match self.verified_booking(tenant_id.inner(), pop.shipment_id).await {
                 Ok(ctx) => {
                     if let Some(due) = ctx.due {
+                        paid_in_full = due.paid_online && due.cents == 0;
                         pop.due_cents = Some(due.cents);
                         pop.due_currency = Some(due.currency);
                     }
@@ -867,6 +870,10 @@ impl PodService {
         // An air box is booked as `express`, so an amount due takes cash whatever
         // the service; it must be exactly that amount.
         match (cmd.cash_collected_cents, pop.due_cents.filter(|d| *d > 0)) {
+            (Some(0), _) if paid_in_full => {}
+            (Some(_), _) if paid_in_full => {
+                return Err(AppError::Validation("Paid by card. Collect nothing.".into()));
+            }
             (Some(cents), Some(due)) if cents != due => {
                 return Err(AppError::Validation(format!("cash_collected_cents must be {due}, the amount due")));
             }

@@ -151,6 +151,8 @@ struct BookingSource {
     packing: Option<i64>,
     /// Set: what a box pickup has to collect.
     box_due: Arc<Mutex<Option<i64>>>,
+    /// The customer paid by card.
+    card: bool,
     down: Arc<Mutex<bool>>,
 }
 
@@ -163,7 +165,7 @@ impl ShipmentBillingContextSource for BookingSource {
         let due = self.packing.or(*self.box_due.lock().unwrap()).map(|cents| PickupDue {
             cents,
             currency: "AED".into(),
-            paid_online: false,
+            paid_online: self.card && cents == 0,
         });
         Ok(ShipmentBillingContext {
             service_code:         if self.packing.is_some() { "packing_delivery" } else { "standard" }.into(),
@@ -1015,6 +1017,8 @@ async fn a_draft_from_before_waits_for_order_intake() {
 struct Pricing {
     refuse: Option<(u16, &'static str)>,
     asked: Arc<Mutex<Vec<BoxPriceRequest>>>,
+    /// What order-intake says is left to collect, when part is paid by card.
+    due: Option<i64>,
 }
 
 #[async_trait]
@@ -1024,7 +1028,12 @@ impl BoxPricing for Pricing {
     }
     async fn box_price(&self, _shipment_id: Uuid, request: &BoxPriceRequest) -> anyhow::Result<BoxPriceAnswer> {
         self.asked.lock().unwrap().push(request.clone());
-        Ok(self.answer(serde_json::json!({ "total_cents": 12_000, "currency": "AED", "rows": [], "changed": true })))
+        let mut price = serde_json::json!({ "total_cents": 12_000, "currency": "AED", "rows": [], "changed": true });
+        if let Some(due) = self.due {
+            price["due_cents"] = due.into();
+            price["paid_cents"] = (12_000 - due).into();
+        }
+        Ok(self.answer(price))
     }
 }
 
@@ -1119,6 +1128,66 @@ async fn only_the_holder_of_an_open_pickup_may_reprice() {
     let (s, _) = on(&h, &pickups, price(&h, pop, None)).await;
     assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
     assert!(h.pricing.asked.lock().unwrap().is_empty());
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Paid by card
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn a_packing_delivery_paid_by_card_takes_no_cash() {
+    let mut h = packing(0);
+    h.booking.card = true;
+    let pod = open_delivery(&h, true).await;
+    let (s, b) = deliver(&h, pod, Some(4_500)).await;
+    assert_eq!((s, b["error"]["code"].as_str()), (StatusCode::BAD_REQUEST, Some("VALIDATION_ERROR")), "{b}");
+    let (s, b) = deliver(&h, pod, None).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+}
+
+#[tokio::test]
+async fn a_box_paid_in_full_owes_nothing_with_payment_required() {
+    for (service, cash, want) in [
+        ("express", None, StatusCode::OK),
+        ("express", Some(0), StatusCode::OK),
+        ("express", Some(9_000), StatusCode::UNPROCESSABLE_ENTITY),
+        ("balikbayan", None, StatusCode::OK),
+        ("balikbayan", Some(0), StatusCode::OK),
+        ("balikbayan", Some(9_000), StatusCode::UNPROCESSABLE_ENTITY),
+    ] {
+        let mut h = TestHarness::new();
+        h.booking.card = true;
+        let pickups = InMemoryPickupRepo::default();
+        *h.booking.box_due.lock().unwrap() = Some(0);
+        let mut pop = ProofOfPickup::new(
+            h.tenant_id, Uuid::new_v4(), Uuid::new_v4(), h.driver_id,
+            14.5995, 120.9842, true, false, None, service.into(), None, None,
+        );
+        pop.due_cents = Some(0);
+        pop.due_currency = Some("AED".into());
+        pickups.save(&pop).await.unwrap();
+        let id = pop.id;
+        let body = serde_json::json!({ "pop_id": id, "scanned_barcode": "CM-1", "cash_collected_cents": cash });
+        let (s, b) = on(&h, &pickups, put(&h, format!("/v1/pops/{id}/submit"), body)).await;
+        assert_eq!(s, want, "{service} {cash:?} {b}");
+        if want != StatusCode::OK {
+            assert!(b["error"]["message"].as_str().unwrap().contains("Paid by card. Collect nothing."), "{b}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_new_price_sets_what_is_due_not_the_total() {
+    for due in [3_000, 0] {
+        let mut h = TestHarness::new();
+        h.pricing.due = Some(due);
+        let pickups = InMemoryPickupRepo::default();
+        let pop = open_pickup(&h, &pickups).await;
+        let (s, b) = on(&h, &pickups, price(&h, pop, Some(12_000))).await;
+        assert_eq!(s, StatusCode::OK, "{b}");
+        assert_eq!((b["data"]["due_cents"].as_i64(), b["data"]["paid_cents"].as_i64()), (Some(due), Some(12_000 - due)));
+        assert_eq!(due_of(&pickups, &h, pop).await, Some(due));
+    }
 }
 
 /// order-intake stored the new price and pod did not: the amount is read again.
