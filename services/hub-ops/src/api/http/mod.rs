@@ -266,7 +266,7 @@ async fn dispatch_induction(
         .hub_svc
         .dispatch_parcel(&tenant_id, id)
         .await?
-        .ok_or_else(|| AppError::Conflict("This parcel belongs to a store".to_owned()))?;
+        .ok_or_else(|| AppError::Conflict("This parcel belongs to a MicroHub".to_owned()))?;
 
     Ok::<_, AppError>((StatusCode::OK, Json(induction)))
 }

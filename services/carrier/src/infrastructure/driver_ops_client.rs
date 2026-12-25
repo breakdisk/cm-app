@@ -63,11 +63,11 @@ impl DriverOpsClient {
 fn refusal(body: &Value) -> String {
     let text = body.to_string();
     if text.contains("other_partner") {
-        "other_partner: this driver already rides for another carrier or store".into()
+        "other_partner: this driver already rides for another carrier or MicroHub".into()
     } else if text.contains("driver_busy") {
         "driver_busy: this driver has an open assignment; try again when it is finished".into()
     } else {
-        "this driver cannot be made the store's rider".into()
+        "this driver cannot be made the MicroHub's rider".into()
     }
 }
 

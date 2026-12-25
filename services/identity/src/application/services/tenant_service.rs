@@ -21,7 +21,7 @@ const ASSIGNABLE_ROLES: &[&str] = &[
 const EMAIL_TAKEN: &str = "This email address is already in use. Use a different one.";
 
 const MIXED_ROLES: &str =
-    "A store login holds store roles only. Use a separate email address for other roles.";
+    "A MicroHub login holds MicroHub roles only. Use a separate email address for other roles.";
 
 pub struct TenantService {
     tenant_repo: Arc<dyn TenantRepository>,

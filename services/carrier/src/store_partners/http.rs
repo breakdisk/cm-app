@@ -42,7 +42,7 @@ where
 
 fn admin(claims: &AuthClaims) -> AppResult<()> {
     claims.require_permission(permissions::CARRIERS_MANAGE)?;
-    require_unscoped_when(&claims.0, true, "store administration")
+    require_unscoped_when(&claims.0, true, "MicroHub administration")
 }
 
 #[derive(Debug, Deserialize)]
@@ -97,9 +97,9 @@ async fn directory(State(svc): Svc, claims: AuthClaims, Query(q): Query<Director
         permissions::SHIPMENT_UPDATE,
         permissions::PAYMENTS_RECONCILE,
     ])?;
-    require_unscoped(&claims.0, "the store directory")?;
+    require_unscoped(&claims.0, "the MicroHub directory")?;
     // Also with the rollout switch off: a partner-role token without a pid.
-    require_unscoped_when(&claims.0, true, "the store directory")?;
+    require_unscoped_when(&claims.0, true, "the MicroHub directory")?;
     Ok(data(svc.directory(claims.0.tenant_id, q.q.as_deref(), q.status).await?))
 }
 
