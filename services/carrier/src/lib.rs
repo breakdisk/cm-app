@@ -13,7 +13,7 @@ use std::sync::Arc;
 use application::services::{CarrierService, MarketplaceService};
 use infrastructure::{
     adapters::AdapterRegistry,
-    db::CarrierBookingStore,
+    db::{BoxRateRepository, CarrierBookingStore},
     storage::StorageAdapter,
 };
 use logisticos_auth::jwt::JwtService;
@@ -35,6 +35,8 @@ pub struct AppState {
     pub storage:          Option<Arc<dyn StorageAdapter>>,
     /// Append-only audit log for all 3PL carrier API bookings.
     pub booking_repo:     Option<Arc<dyn CarrierBookingStore>>,
+    /// Saved Balikbayan box rate cards.
+    pub box_rates:        Arc<dyn BoxRateRepository>,
     /// Records which carrier a portal user acts for.
     pub identity:         Arc<infrastructure::identity_client::IdentityClient>,
 }

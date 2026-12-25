@@ -21,7 +21,7 @@ use logisticos_carrier::{
     },
     infrastructure::{
         adapters::AdapterRegistry,
-        db::{PgMarketplaceRepository, PgSlaRecordRepository},
+        db::{PgBoxRateRepository, PgMarketplaceRepository, PgSlaRecordRepository},
         external::ExternalCarrierClient,
         messaging::CarrierPublisher,
     },
@@ -101,7 +101,7 @@ fn make_app(repo: InMemoryCarrierRepo) -> Router {
         Arc::new(ExternalCarrierClient::new(None).expect("client")),
     ));
     let marketplace_svc = Arc::new(MarketplaceService::new(
-        Arc::new(PgMarketplaceRepository::new(pool)) as Arc<dyn MarketplaceRepository>,
+        Arc::new(PgMarketplaceRepository::new(pool.clone())) as Arc<dyn MarketplaceRepository>,
         kafka,
     ));
     let jwt = Arc::new(JwtService::new(JWT_SECRET, 3600, 86400));
@@ -112,6 +112,7 @@ fn make_app(repo: InMemoryCarrierRepo) -> Router {
         adapter_registry: Arc::new(AdapterRegistry::new()),
         storage: None,
         booking_repo: None,
+        box_rates: Arc::new(PgBoxRateRepository::new(pool)),
         identity: Arc::new(logisticos_carrier::infrastructure::identity_client::IdentityClient::new(
             "http://127.0.0.1:1", "test-internal",
         )),
