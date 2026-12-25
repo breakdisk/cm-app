@@ -49,6 +49,7 @@ use async_trait::async_trait;
 use chrono::Utc;
 
 use logisticos_auth::{claims::Claims, jwt::JwtService};
+use logisticos_events::payloads::ShipmentStatusChanged;
 use logisticos_types::TenantId;
 
 use logisticos_delivery_experience::{
@@ -192,12 +193,32 @@ impl TrackingRepository for MockTrackingRepo {
         Ok(records.into_iter().skip(offset).take(limit).collect())
     }
 
-    async fn save(&self, record: &TrackingRecord) -> anyhow::Result<()> {
-        let tn = record.tracking_number.clone();
-        let sid = record.shipment_id;
-        self.by_number.lock().unwrap().insert(tn.clone(), record.clone());
-        self.by_shipment.lock().unwrap().insert(sid, tn);
+    async fn create(&self, record: &TrackingRecord) -> anyhow::Result<()> {
+        if self.find_by_shipment_id(record.shipment_id).await?.is_none() {
+            self.seed(record.clone());
+        }
         Ok(())
+    }
+
+    async fn announce(&self, tenant_id: Uuid, change: &ShipmentStatusChanged) -> anyhow::Result<()> {
+        self.update(change.shipment_id, &mut |record| {
+            if record.tenant_id.inner() == tenant_id {
+                record.announce(change);
+            }
+        })
+        .await?;
+        Ok(())
+    }
+
+    async fn update(
+        &self,
+        shipment_id: Uuid,
+        change: &mut (dyn for<'r> FnMut(&'r mut TrackingRecord) + Send),
+    ) -> anyhow::Result<bool> {
+        let Some(tn) = self.by_shipment.lock().unwrap().get(&shipment_id).cloned() else {
+            return Ok(false);
+        };
+        Ok(self.by_number.lock().unwrap().get_mut(&tn).map(change).is_some())
     }
 
     async fn reschedule(
@@ -2032,5 +2053,48 @@ mod delivery_preferences_tests {
             stored["contact_preference"].as_str(),
             Some("push_notification")
         );
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Event handler: what is never worth retrying
+// ─────────────────────────────────────────────────────────────────────────────
+
+mod event_errors {
+    use super::*;
+    use logisticos_delivery_experience::application::handlers::handle;
+    use logisticos_events::{retry::Permanent, topics};
+
+    async fn is_permanent(topic: &str, envelope: Value) -> bool {
+        handle(topic, &envelope, &MockTrackingRepo::new())
+            .await
+            .is_err_and(|e| Permanent::is(&e))
+    }
+
+    #[tokio::test]
+    async fn a_bad_payload_no_tenant_or_unknown_shipment() {
+        let tenant = Uuid::new_v4();
+        assert!(is_permanent(topics::SHIPMENT_STATUS_CHANGED, json!({"tenant_id": tenant, "data": {}})).await);
+        assert!(is_permanent(topics::SHIPMENT_CONFIRMED, json!({"data": {"shipment_id": Uuid::new_v4()}})).await);
+        assert!(is_permanent(
+            topics::SHIPMENT_CONFIRMED,
+            json!({"tenant_id": tenant, "data": {"shipment_id": Uuid::new_v4()}}),
+        )
+        .await);
+    }
+
+    #[tokio::test]
+    async fn a_driver_event_leaves_another_tenants_record_alone() {
+        let repo = MockTrackingRepo::new();
+        let record = make_tracking_record("TN-OTHER-TENANT", fixed_tenant_id());
+        let id = record.shipment_id;
+        repo.seed(record);
+        let envelope = json!({"tenant_id": Uuid::new_v4(), "data": {"shipment_id": id}});
+
+        let result = handle(topics::SHIPMENT_CONFIRMED, &envelope, &repo).await;
+
+        assert!(result.is_err_and(|e| Permanent::is(&e)));
+        let stored = repo.get_by_number("TN-OTHER-TENANT").unwrap();
+        assert_eq!(stored.current_status, TrackingStatus::Pending);
     }
 }

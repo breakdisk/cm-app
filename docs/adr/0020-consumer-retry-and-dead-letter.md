@@ -163,6 +163,16 @@ Limits:
 - A hub request for a shipment dispatched after the hub asked books nothing. One dispatched before is an earlier leg, and Auto routing still books a carrier for the last one.
 - `driver.available` and `compliance` read from the latest offset before. A partition with no committed offset is now read from the earliest.
 
+### Tracking (2026-12-25)
+
+delivery-experience now uses the shared consumer, with retries on. Its group id did not change, and it also reads `shipment.status_changed` (ADR-0023). It no longer reads `driver.location.updated`. `scripts/create-kafka-topics.sh` must be run again before the image.
+
+| Consumer | What makes a repeat safe |
+|---|---|
+| delivery-experience tracking | Each event is one locked read-modify-write that sets the same values again; `shipment.created` inserts once; an announced change applies only if its version is newer |
+
+An event for a shipment tracking does not have is dead-lettered at once: the same consumer reads `shipment.created`, so waiting on the event cannot help. An announced change is the exception, and is kept until the shipment arrives.
+
 ## Alternatives considered
 
 | Alternative | Why not |
@@ -178,6 +188,6 @@ Limits:
 
 ## Not covered
 
-- **The other hand-written `StreamConsumer` loops** (analytics, cdp, engagement, driver-ops, delivery-experience, carrier, compliance, field-ops, marketing, webhooks, ai-layer, business-logic, promotions, parts of payments and order-intake) log the error and commit anyway. They lose the event just as surely. `order-intake` `partner_link` retries in place. The ones that carry money were moved first, then dispatch's (see above).
+- **The other hand-written `StreamConsumer` loops** (analytics, cdp, engagement, driver-ops, carrier, compliance, field-ops, marketing, webhooks, ai-layer, business-logic, promotions, parts of payments and order-intake) log the error and commit anyway. They lose the event just as surely. `order-intake` `partner_link` retries in place. The ones that carry money were moved first, then dispatch's (see above).
 - **Panics.** A handler that panics still kills its consumer task until the process restarts.
 - **Replay tooling and a dead-letter metric**, as above.

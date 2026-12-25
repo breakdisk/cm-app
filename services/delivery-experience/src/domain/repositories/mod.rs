@@ -1,6 +1,7 @@
 use async_trait::async_trait;
 use uuid::Uuid;
 
+use logisticos_events::payloads::ShipmentStatusChanged;
 use logisticos_types::TenantId;
 
 use crate::domain::entities::TrackingRecord;
@@ -21,7 +22,20 @@ pub trait TrackingRepository: Send + Sync {
         offset: i64,
     ) -> anyhow::Result<Vec<TrackingRecord>>;
 
-    async fn save(&self, record: &TrackingRecord) -> anyhow::Result<()>;
+    /// Insert the record if it is not there, then apply the changes announced
+    /// before it was. A repeat changes nothing.
+    async fn create(&self, record: &TrackingRecord) -> anyhow::Result<()>;
+
+    /// Apply an announced status change, or keep it until the record exists.
+    async fn announce(&self, tenant_id: Uuid, change: &ShipmentStatusChanged) -> anyhow::Result<()>;
+
+    /// Read, change and write one record under its lock. `false` when there
+    /// is none.
+    async fn update(
+        &self,
+        shipment_id: Uuid,
+        change: &mut (dyn for<'r> FnMut(&'r mut TrackingRecord) + Send),
+    ) -> anyhow::Result<bool>;
 
     async fn reschedule(
         &self,

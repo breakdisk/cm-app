@@ -1,7 +1,6 @@
 use std::{net::SocketAddr, sync::Arc};
 
 use anyhow::Context as _;
-use rdkafka::{consumer::StreamConsumer, ClientConfig};
 use sqlx::postgres::PgPoolOptions;
 
 use crate::{
@@ -53,18 +52,12 @@ pub async fn run() -> anyhow::Result<()> {
     );
 
     // Kafka consumer for shipment lifecycle projections.
-    let consumer: Arc<StreamConsumer> = Arc::new(
-        ClientConfig::new()
-            .set("bootstrap.servers", &cfg.kafka.brokers)
-            .set("group.id", &cfg.kafka.group_id)
-            .set("auto.offset.reset", "earliest")
-            .set("enable.auto.commit", "false")
-            .create()?,
-    );
-
+    let consumer = handlers::consumer(&cfg.kafka.brokers, &cfg.kafka.group_id)?;
     let consumer_repo = tracking_repo.clone() as Arc<dyn crate::domain::repositories::TrackingRepository>;
     tokio::spawn(async move {
-        handlers::run_consumer(consumer, consumer_repo).await;
+        if let Err(e) = handlers::run_consumer(consumer, consumer_repo).await {
+            tracing::error!(err = %e, "tracking consumer stopped");
+        }
     });
 
     let pod_client = Arc::new(
