@@ -381,6 +381,7 @@ async fn a_change_is_refused_once_the_shipment_has_moved_on() {
         reason: None,
         is_override: false,
         only_from: Some(ShipmentStatus::Pending),
+        cancel_event: None,
     };
     assert!(!repo(&pool).save_status(&s, change).await.expect("refused"));
     assert_eq!(status_of(&pool, s.id.inner()).await, "picked_up");

@@ -32,7 +32,10 @@ use logisticos_order_intake::{
         customer_price::PriceRow,
         AwbGenerator, AwbGeneratorError,
     },
-    infrastructure::{db::PgShipmentRepository, http::PaymentsClient, messaging::payment_consumer::handle},
+    infrastructure::{
+        db::PgShipmentRepository, http::PaymentsClient, messaging::payment_consumer::handle,
+        status_relay::relay,
+    },
 };
 use logisticos_types::awb::{Awb, ServiceCode, TenantCode};
 
@@ -422,17 +425,82 @@ async fn a_failed_notice_of_another_payment_is_ignored() {
     assert!(c.events.topics_for(o.id).is_empty());
 }
 
+/// The relay sends every unannounced row in the database, so these take turns.
+static RELAY: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+async fn drain(c: &Ctx) {
+    while matches!(relay(&c.pool, c.events.as_ref()).await, Ok(n) if n > 0) {}
+}
+
+fn cancellations(c: &Ctx, id: Uuid) -> Vec<Value> {
+    c.events
+        .published
+        .lock()
+        .expect("published")
+        .iter()
+        .filter(|(t, e)| t == topics::SHIPMENT_CANCELLED && e["data"]["shipment_id"] == json!(id))
+        .map(|(_, e)| e.clone())
+        .collect()
+}
+
 #[tokio::test]
-async fn a_cancellation_that_could_not_be_announced_is_announced_by_the_next_notice_once() {
+async fn a_cancellation_is_announced_once_however_long_the_broker_is_down() {
     let Some(c) = ctx().await else { return };
-    let o = order(&c).await;
+    let _relay = RELAY.lock().await;
+    // A paid order cancelled on the day, which keeps a fee.
+    let paid = order(&c).await;
+    captured(&c, &paid).await.expect("captured");
+    sqlx::query("UPDATE order_intake.shipments SET scheduled_pickup_at = NOW() WHERE id = $1")
+        .bind(paid.id)
+        .execute(&c.pool)
+        .await
+        .expect("scheduled");
+    let unpaid = order(&c).await;
+
     c.events.down.store(true, Ordering::SeqCst);
-    assert!(failed(&c, o.id, o.intent).await.is_err());
-    assert_eq!(stored(&c, o.id).await.status, "cancelled");
+    cancel(&c, paid.id).await;
+    failed(&c, unpaid.id, unpaid.intent).await.expect("failed notice");
+    drain(&c).await;
+    assert!(cancellations(&c, paid.id).is_empty());
     c.events.down.store(false, Ordering::SeqCst);
-    failed(&c, o.id, o.intent).await.expect("again");
-    failed(&c, o.id, o.intent).await.expect("and again");
-    assert_eq!(c.events.topics_for(o.id), [topics::SHIPMENT_CANCELLED]);
+    drain(&c).await;
+    drain(&c).await;
+    failed(&c, unpaid.id, unpaid.intent).await.expect("again");
+
+    let sent = cancellations(&c, paid.id);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0]["tenant_id"], json!(c.tenant));
+    assert!(sent[0]["data"]["retention_bps"].is_number(), "{sent:?}");
+    assert_eq!(cancellations(&c, unpaid.id).len(), 1);
+}
+
+#[tokio::test]
+async fn old_held_events_are_reported_and_not_sent() {
+    let Some(c) = ctx().await else { return };
+    let old = order(&c).await;
+    let moved_on = order(&c).await;
+    // Both left paid with their events held, as a failed publish leaves them.
+    for (id, age, status) in [(old.id, "2 days", "pending"), (moved_on.id, "1 hour", "delivered")] {
+        sqlx::query(
+            "UPDATE order_intake.shipments
+                SET payment_status = 'paid', status = $3,
+                    created_at = NOW() - $2::interval, updated_at = NOW() - INTERVAL '1 hour'
+              WHERE id = $1",
+        )
+        .bind(id)
+        .bind(age)
+        .bind(status)
+        .execute(&c.pool)
+        .await
+        .expect("seed");
+    }
+    c.svc.sweep_held_events(chrono::Duration::minutes(2)).await.expect("sweep");
+    c.svc.release_held(moved_on.id).await.expect("release");
+    assert_eq!(announced(&c, moved_on.id), 0);
+    assert_eq!(announced(&c, old.id), 0);
+    let (count, ids) = c.svc.repo.stale_held().await.expect("stale");
+    assert!(count >= 1 && !ids.is_empty());
+    assert!(stored(&c, old.id).await.held);
 }
 
 #[tokio::test]
@@ -450,10 +518,10 @@ async fn changing_to_cash_announces_the_order_with_the_cash_to_collect() {
     );
     assert_eq!(c.bank.closes.load(Ordering::SeqCst), 1);
 
-    // A payment that got through all the same goes back.
+    // A late notice changes nothing: payments owes that money back itself.
     captured(&c, &o).await.expect("late payment");
     assert_eq!(announced(&c, o.id), 3);
-    assert_eq!(c.bank.refunds.lock().expect("refunds").len(), 1);
+    assert!(c.bank.refunds.lock().expect("refunds").is_empty());
 }
 
 #[tokio::test]

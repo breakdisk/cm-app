@@ -9,7 +9,7 @@
 //! `pending_dispatch_events` and opens a payment intent.
 //!
 //! * On **captured**: publish the held events and mark the shipment `Paid`, or
-//!   send the money back if the order no longer wants it.
+//!   send the money back if a card order was cancelled meanwhile.
 //! * On **failed** (declined webhook, or the payments-service sweep's expiry):
 //!   cancel the shipment if it still waits for that payment.
 //!
@@ -21,7 +21,7 @@ use anyhow::Context;
 use logisticos_events::{
     consumer::KafkaConsumer,
     envelope::Event,
-    retry::RetryPolicy,
+    retry::{Permanent, RetryPolicy},
     payloads::{PaymentIntentCaptured, PaymentIntentFailed},
     topics,
 };
@@ -53,8 +53,9 @@ impl PaymentConsumer {
             &[topics::PAYMENT_INTENT_CAPTURED, topics::PAYMENT_INTENT_FAILED],
         )
         .context("Failed to create PaymentConsumer Kafka client")?
-        // Each step is guarded by the shipment's state, and what did not get
-        // published is still held, so a second run finishes the first.
+        // Each step is guarded by the shipment's state. Held events stay until
+        // published, and a cancellation is stored with its announcement, so a
+        // second run finishes the first.
         .with_retry(RetryPolicy::idempotent());
         Ok(Self { inner, svc })
     }
@@ -125,12 +126,12 @@ fn event_owns(event_tenant: Uuid, shipment: &crate::domain::entities::shipment::
 }
 
 /// Releases the dispatch events a shipment held for this payment and marks it
-/// `Paid`. A repeated notice sends nothing once they are out. Money for an order
-/// that no longer wants it (cancelled, or changed to cash) is sent back.
+/// `Paid`. A repeated notice sends nothing once they are out. Money for a card
+/// order cancelled before it was paid is sent back.
 pub async fn handle_captured(shipment_id: Uuid, intent_id: Uuid, event_tenant: Uuid, svc: &ShipmentService) -> anyhow::Result<()> {
     let id = ShipmentId::from_uuid(shipment_id);
     let shipment = svc.repo.find_by_id(&id).await?
-        .ok_or_else(|| anyhow::anyhow!("no shipment {shipment_id} for captured payment"))?;
+        .ok_or_else(|| Permanent(anyhow::anyhow!("no shipment {shipment_id} for captured payment")))?;
     if !event_owns(event_tenant, &shipment, "payment.intent.captured") {
         return Ok(());
     }
@@ -138,13 +139,21 @@ pub async fn handle_captured(shipment_id: Uuid, intent_id: Uuid, event_tenant: U
     let paid = shipment.payment_status == PaymentRequirement::Paid;
     let awaiting = shipment.payment_status == PaymentRequirement::AwaitingPayment;
     let cancelled = shipment.status == ShipmentStatus::Cancelled;
+    // Changed to cash (or never paid online): payments records money that
+    // arrives after its page was closed as owed back, so nothing is asked here.
+    if !(paid || awaiting) {
+        tracing::warn!(shipment_id = %shipment_id, "payment.intent.captured: the order is not paid online, ignored");
+        return Ok(());
+    }
     // Paid before it was cancelled: payments returns that on `shipment.cancelled`,
     // less whatever the cancellation keeps.
-    if (cancelled && !paid) || !(paid || awaiting) {
-        tracing::warn!(shipment_id = %shipment_id, "payment taken for an order that does not want it: refunding");
-        svc.refund_card(shipment_id).await.map_err(|e| anyhow::anyhow!("{e}"))?;
-        // Only after the refund is asked for: once `paid`, a repeat asks no more.
-        if cancelled {
+    if cancelled && !paid {
+        // A box order paid by card goes back in full. For a quoted booking or a
+        // move, payments decides what the cancellation keeps.
+        if svc.repo.checkout_url(shipment_id).await?.is_some() {
+            tracing::warn!(shipment_id = %shipment_id, "payment taken for a cancelled order: refunding");
+            svc.refund_card(shipment_id).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+            // Only after the refund is asked for: once `paid`, a repeat asks no more.
             svc.repo.mark_cancelled_paid(shipment_id, intent_id).await?;
         }
         return Ok(());
@@ -176,32 +185,24 @@ pub async fn handle_captured(shipment_id: Uuid, intent_id: Uuid, event_tenant: U
 }
 
 /// Cancels a shipment whose payment failed or expired, only while it still waits
-/// for that very payment. A notice that could not announce the cancellation
-/// announces it when run again: the events are held until it is out.
+/// for that very payment. The cancellation and its announcement are stored
+/// together, so a repeat finds nothing left to do.
 async fn handle_failed(shipment_id: Uuid, intent_id: Uuid, event_tenant: Uuid, reason: &str, svc: &ShipmentService) -> anyhow::Result<()> {
     let id = ShipmentId::from_uuid(shipment_id);
     let shipment = svc.repo.find_by_id(&id).await?
-        .ok_or_else(|| anyhow::anyhow!("no shipment {shipment_id} for failed payment"))?;
+        .ok_or_else(|| Permanent(anyhow::anyhow!("no shipment {shipment_id} for failed payment")))?;
     if !event_owns(event_tenant, &shipment, "payment.intent.failed") {
         return Ok(());
     }
     if shipment.payment_status != PaymentRequirement::AwaitingPayment
         || shipment.payment_intent_id != Some(intent_id)
+        || shipment.status == ShipmentStatus::Cancelled
     {
         tracing::info!(shipment_id = %shipment_id, "payment.intent.failed: the order no longer waits for it, ignored");
         return Ok(());
     }
-
-    if shipment.status == ShipmentStatus::Cancelled {
-        if shipment.pending_dispatch_events.is_none() {
-            return Ok(());
-        }
-    } else if !svc.repo.cancel_if_awaiting_payment(shipment_id).await? {
-        // Paid, changed to cash or moved on since it was read.
-        return Ok(());
-    }
-
-    svc.announce_unpaid_cancel(&shipment, reason).await
+    svc.cancel_unpaid(&shipment, reason).await?;
+    Ok(())
 }
 
 /// A paid addendum that needs more trucks than were booked (a major

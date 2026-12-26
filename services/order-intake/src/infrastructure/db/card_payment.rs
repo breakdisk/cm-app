@@ -64,7 +64,8 @@ pub(super) async fn to_cash(
                  ELSE pending_dispatch_events END,
              updated_at = NOW()
           WHERE tenant_id = $1 AND id = $2 AND payment_intent_id = $3
-            AND payment_status = 'awaiting_payment' AND status <> 'cancelled'",
+            AND payment_status = 'awaiting_payment' AND status <> 'cancelled'
+            AND checkout_url IS NOT NULL",
     )
     .bind(tenant_id)
     .bind(shipment_id)
@@ -75,13 +76,15 @@ pub(super) async fn to_cash(
 }
 
 /// Shipments released for dispatch before `older_than` whose events are still
-/// held: whoever released them did not get to publish.
+/// held: whoever released them did not get to publish. Booked in the last day
+/// only: an older one is not sent to a driver unasked.
 pub(super) async fn held(pool: &PgPool, older_than: DateTime<Utc>) -> anyhow::Result<Vec<Uuid>> {
     Ok(sqlx::query_scalar(
         "SELECT id FROM order_intake.shipments
           WHERE pending_dispatch_events IS NOT NULL
             AND payment_status IN ('paid', 'not_required')
-            AND status <> 'cancelled'
+            AND status IN ('pending', 'confirmed')
+            AND created_at > NOW() - INTERVAL '1 day'
             AND updated_at < $1
           ORDER BY updated_at
           LIMIT 100",
@@ -89,6 +92,23 @@ pub(super) async fn held(pool: &PgPool, older_than: DateTime<Utc>) -> anyhow::Re
     .bind(older_than)
     .fetch_all(pool)
     .await?)
+}
+
+/// Those [`held`] leaves behind for their age: how many, and up to 20 ids.
+pub(super) async fn stale_held(pool: &PgPool) -> anyhow::Result<(i64, Vec<Uuid>)> {
+    let rows: Vec<(Uuid, i64)> = sqlx::query_as(
+        "SELECT id, COUNT(*) OVER () FROM order_intake.shipments
+          WHERE pending_dispatch_events IS NOT NULL
+            AND payment_status IN ('paid', 'not_required')
+            AND status IN ('pending', 'confirmed')
+            AND created_at <= NOW() - INTERVAL '1 day'
+          ORDER BY created_at DESC
+          LIMIT 20",
+    )
+    .fetch_all(pool)
+    .await?;
+    let count = rows.first().map_or(0, |r| r.1);
+    Ok((count, rows.into_iter().map(|r| r.0).collect()))
 }
 
 pub(super) async fn clear_held(pool: &PgPool, shipment_id: Uuid) -> anyhow::Result<()> {

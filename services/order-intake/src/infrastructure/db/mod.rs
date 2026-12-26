@@ -723,6 +723,17 @@ impl ShipmentRepository for PgShipmentRepository {
             .bind(change.is_override)
             .execute(&mut *tx)
             .await?;
+            if let Some(event) = &change.cancel_event {
+                // The row just written: the shipment is locked, so no other is newer.
+                sqlx::query(
+                    "UPDATE order_intake.shipment_events SET cancel_event = $2
+                      WHERE seq = (SELECT MAX(seq) FROM order_intake.shipment_events WHERE shipment_id = $1)",
+                )
+                .bind(s.id.inner())
+                .bind(event)
+                .execute(&mut *tx)
+                .await?;
+            }
             tx.commit().await?;
             Ok(true)
         })
@@ -906,9 +917,27 @@ impl ShipmentRepository for PgShipmentRepository {
         Box::pin(card_payment::checkout_url(&self.pool, shipment_id))
     }
 
+    fn outboxes_cancellations(&self) -> bool {
+        true
+    }
+
+    fn stale_held<'a>(
+        &'a self,
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<(i64, Vec<Uuid>)>> + Send + 'a>> {
+        Box::pin(card_payment::stale_held(&self.pool))
+    }
+
     fn cancel_if_awaiting_payment<'a>(
         &'a self,
         shipment_id: Uuid,
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<bool>> + Send + 'a>> {
+        self.cancel_unpaid(shipment_id, serde_json::Value::Null)
+    }
+
+    fn cancel_unpaid<'a>(
+        &'a self,
+        shipment_id: Uuid,
+        event: serde_json::Value,
     ) -> Pin<Box<dyn Future<Output = anyhow::Result<bool>> + Send + 'a>> {
         Box::pin(async move {
             // The whole condition is evaluated by Postgres as part of the
@@ -928,12 +957,13 @@ impl ShipmentRepository for PgShipmentRepository {
                        RETURNING s.id, s.tenant_id, s.dest_city, cur.from_status
                    )
                    INSERT INTO order_intake.shipment_events
-                       (tenant_id, shipment_id, event_type, from_status, to_status, actor_type, metadata)
+                       (tenant_id, shipment_id, event_type, from_status, to_status, actor_type, metadata, cancel_event)
                    SELECT tenant_id, id, 'status_changed', from_status, 'cancelled', 'system',
-                          jsonb_build_object('location', dest_city, 'reason_code', 'payment_expired')
+                          jsonb_build_object('location', dest_city, 'reason_code', 'payment_expired'), $2
                      FROM upd"#,
             )
             .bind(shipment_id)
+            .bind(Some(event).filter(|e| !e.is_null()))
             .execute(&self.pool)
             .await?;
             Ok(result.rows_affected() > 0)

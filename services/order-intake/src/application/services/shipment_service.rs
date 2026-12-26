@@ -108,6 +108,9 @@ pub struct StatusChange {
     /// The status the caller's rule was checked against. The change is refused
     /// when the shipment has left it since. `None` for an override.
     pub only_from:   Option<ShipmentStatus>,
+    /// `shipment.cancelled`, to be sent with this change by a repository that
+    /// stores it (`outboxes_cancellations`).
+    pub cancel_event: Option<serde_json::Value>,
 }
 
 impl StatusChange {
@@ -117,13 +120,17 @@ impl StatusChange {
             ActingAs::User(actor) => ("user", Some(actor.user_id)),
             ActingAs::System | ActingAs::Unset => ("system", None),
         };
-        Self { event_type, actor_type, actor_id, reason: None, is_override: false, only_from: None }
+        Self { event_type, actor_type, actor_id, reason: None, is_override: false, only_from: None, cancel_event: None }
     }
 }
 
 /// The tenant an event about this shipment belongs to.
 fn cmd_tenant_of(s: &Shipment) -> uuid::Uuid {
     s.tenant_id.inner()
+}
+
+fn cancelled_event(shipment: &Shipment, data: serde_json::Value) -> Event<serde_json::Value> {
+    Event::new("logisticos/order-intake", "shipment.cancelled", cmd_tenant_of(shipment), data)
 }
 
 /// A survey addendum just paid: what it did to the move.
@@ -349,6 +356,29 @@ pub trait ShipmentRepository: Send + Sync {
         _shipment_id: uuid::Uuid,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<Option<String>>> + Send + 'a>> {
         Box::pin(async { Ok(None) })
+    }
+
+    /// Whether a cancellation's event is stored with the change and sent later.
+    /// `false` (test doubles): the service publishes it itself.
+    fn outboxes_cancellations(&self) -> bool {
+        false
+    }
+
+    /// `cancel_if_awaiting_payment` that stores the cancellation's event.
+    fn cancel_unpaid<'a>(
+        &'a self,
+        shipment_id: uuid::Uuid,
+        _event: serde_json::Value,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<bool>> + Send + 'a>> {
+        self.cancel_if_awaiting_payment(shipment_id)
+    }
+
+    /// Dispatch events held for over a day: how many, and some of their ids.
+    #[allow(clippy::type_complexity)]
+    fn stale_held<'a>(
+        &'a self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<(i64, Vec<uuid::Uuid>)>> + Send + 'a>> {
+        Box::pin(async { Ok((0, Vec::new())) })
     }
 
     /// Is this shipment linked to this partner? The partner-scoped read gate:
@@ -1706,64 +1736,52 @@ impl ShipmentService {
                 .unwrap_or(&self.cancellation_policy.version));
         }
 
+        let event = cancelled_event(&shipment, data);
+        let payload = serde_json::to_value(&event).map_err(|e| AppError::Internal(e.into()))?;
+
         let only_from = Some(shipment.status);
         shipment.status     = ShipmentStatus::Cancelled;
         shipment.updated_at = Utc::now();
-        self.move_status(&shipment, StatusChange { only_from, ..StatusChange::by("status_changed", &cmd.acting_as) })
-            .await?;
-
-        let event = Event::new(
-            "logisticos/order-intake",
-            "shipment.cancelled",
-            // Was Uuid::nil(), so every tenant-scoped consumer saw a cancellation
-            // that belonged to no tenant.
-            shipment.tenant_id.inner(),
-            data,
-        );
-        let payload = serde_json::to_string(&event).map_err(|e| AppError::Internal(e.into()))?;
-        self.publisher
-            .publish(topics::SHIPMENT_CANCELLED, &shipment.id.to_string(), &payload)
-            .await
-            .map_err(AppError::Internal)?;
-        if shipment.payment_status == PaymentRequirement::AwaitingPayment {
-            self.drop_held(shipment.id.inner()).await;
+        let change = StatusChange {
+            only_from,
+            cancel_event: Some(payload.clone()),
+            ..StatusChange::by("status_changed", &cmd.acting_as)
+        };
+        self.move_status(&shipment, change).await?;
+        if !self.repo.outboxes_cancellations() {
+            self.publisher
+                .publish(topics::SHIPMENT_CANCELLED, &shipment.id.to_string(), &payload.to_string())
+                .await
+                .map_err(AppError::Internal)?;
         }
 
         Ok(())
     }
 
-    /// An unpaid order that is cancelled keeps its held events until the
-    /// cancellation is out, so a later payment notice knows to announce it.
-    async fn drop_held(&self, shipment_id: uuid::Uuid) {
-        if let Err(e) = self.repo.clear_held(shipment_id).await {
-            tracing::warn!(shipment_id = %shipment_id, error = %e, "held dispatch events not cleared");
+    /// Cancels an order still waiting for its payment and announces it. `false`:
+    /// it was paid, changed to cash or moved on first.
+    pub(crate) async fn cancel_unpaid(&self, shipment: &Shipment, reason: &str) -> anyhow::Result<bool> {
+        let data = serde_json::json!({ "shipment_id": shipment.id.inner(), "reason": reason });
+        let payload = serde_json::to_value(cancelled_event(shipment, data))?;
+        if !self.repo.cancel_unpaid(shipment.id.inner(), payload.clone()).await? {
+            return Ok(false);
         }
-    }
-
-    /// Publishes `shipment.cancelled` for an order that ended unpaid.
-    pub(crate) async fn announce_unpaid_cancel(&self, shipment: &Shipment, reason: &str) -> anyhow::Result<()> {
-        let event = Event::new(
-            "logisticos/order-intake",
-            "shipment.cancelled",
-            cmd_tenant_of(shipment),
-            serde_json::json!({ "shipment_id": shipment.id.inner(), "reason": reason }),
-        );
-        let payload = serde_json::to_string(&event)?;
-        self.publisher
-            .publish(topics::SHIPMENT_CANCELLED, &shipment.id.to_string(), &payload)
-            .await?;
-        self.drop_held(shipment.id.inner()).await;
-        Ok(())
+        if !self.repo.outboxes_cancellations() {
+            self.publisher
+                .publish(topics::SHIPMENT_CANCELLED, &shipment.id.to_string(), &payload.to_string())
+                .await?;
+        }
+        Ok(true)
     }
 
     /// Publishes the dispatch events a shipment held for its payment, then
-    /// drops them. Nothing is sent for one cancelled or still unpaid. Sending
-    /// twice sends the same events.
+    /// drops them. Nothing is sent for one still unpaid, or no longer waiting to
+    /// be picked up. Sending twice sends the same events.
     pub async fn release_held(&self, shipment_id: uuid::Uuid) -> anyhow::Result<()> {
         let Some(shipment) = self.repo.find_by_id(&ShipmentId::from_uuid(shipment_id)).await? else {
             return Ok(());
         };
-        if shipment.status == ShipmentStatus::Cancelled
+        if !matches!(shipment.status, ShipmentStatus::Pending | ShipmentStatus::Confirmed)
             || shipment.payment_status == PaymentRequirement::AwaitingPayment
         {
             return Ok(());
@@ -1799,8 +1817,13 @@ impl ShipmentService {
     }
 
     /// Sends the events of shipments released before `older_than` ago whose
-    /// publish did not happen. Returns how many were sent.
+    /// publish did not happen. Returns how many were sent. Those booked over a
+    /// day ago are only reported.
     pub async fn sweep_held_events(&self, older_than: chrono::Duration) -> AppResult<usize> {
+        let (stale, ids) = self.repo.stale_held().await.map_err(AppError::Internal)?;
+        if stale > 0 {
+            tracing::error!(count = stale, shipment_ids = ?ids, "held dispatch events over a day old are not sent");
+        }
         let held = self.repo.held(Utc::now() - older_than).await.map_err(AppError::Internal)?;
         let mut sent = 0;
         for shipment_id in held {
@@ -1833,6 +1856,10 @@ impl ShipmentService {
                 let intent = shipment.payment_intent_id.ok_or_else(|| {
                     AppError::Internal(anyhow::anyhow!("shipment {shipment_id} awaits payment with no intent"))
                 })?;
+                // Only a box order the customer chose to pay by card has a page.
+                if self.repo.checkout_url(shipment_id).await.map_err(AppError::Internal)?.is_none() {
+                    return Err(AppError::BusinessRule("This order cannot be changed to cash".into()));
+                }
                 let unavailable = || AppError::ServiceUnavailable(
                     "The card payment could not be checked. Try again".into(),
                 );
@@ -1904,27 +1931,12 @@ impl ShipmentService {
             // Conditional at the database, not here: a capture that lands
             // between the query above and this write must win, and the row
             // read a moment ago cannot tell us whether that happened.
-            let did_cancel = match self.repo.cancel_if_awaiting_payment(shipment.id.inner()).await {
-                Ok(v) => v,
-                Err(e) => {
-                    tracing::error!(shipment_id = %shipment.id, error = ?e, "sweep: failed to cancel expired-payment shipment");
-                    continue;
-                }
-            };
-
-            if !did_cancel {
-                // Paid, already cancelled, or moved on — all benign races.
-                tracing::info!(shipment_id = %shipment.id, "sweep: shipment no longer awaiting payment, skipping");
-                continue;
+            match self.cancel_unpaid(&shipment, "payment_expired").await {
+                Ok(true) => cancelled += 1,
+                // Paid, already cancelled, or moved on: all benign races.
+                Ok(false) => tracing::info!(shipment_id = %shipment.id, "sweep: shipment no longer awaiting payment, skipping"),
+                Err(e) => tracing::error!(shipment_id = %shipment.id, error = ?e, "sweep: failed to cancel expired-payment shipment"),
             }
-
-            // The cancellation is already durable; a lost notification must
-            // not undo it or stop the sweep.
-            if let Err(e) = self.announce_unpaid_cancel(&shipment, "payment_expired").await {
-                tracing::error!(shipment_id = %shipment.id, error = %e, "sweep: cancelled but failed to publish shipment.cancelled");
-            }
-
-            cancelled += 1;
         }
 
         Ok(cancelled)

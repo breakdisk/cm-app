@@ -1,4 +1,5 @@
-//! Announces status changes from the timeline (ADR-0023).
+//! Announces status changes from the timeline (ADR-0023), and with a
+//! cancellation its `shipment.cancelled`.
 //!
 //! A row is marked only once the broker has it, so delivery is at least once:
 //! a crash in between sends it again under the same id and version.
@@ -25,6 +26,8 @@ struct Row {
     to_status:   String,
     reason:      Option<String>,
     created_at:  DateTime<Utc>,
+    /// The `shipment.cancelled` envelope of a cancellation.
+    cancel_event: Option<serde_json::Value>,
 }
 
 /// Sends what is waiting, oldest first, and stops at the first failure so one
@@ -42,7 +45,7 @@ pub async fn relay(pool: &PgPool, publisher: &dyn EventPublisher) -> anyhow::Res
         }
         let row: Option<Row> = sqlx::query_as(
             "SELECT e.id, e.seq, e.tenant_id, e.shipment_id, s.awb, e.from_status, e.to_status,
-                    e.metadata->>'reason_code' AS reason, e.created_at
+                    e.metadata->>'reason_code' AS reason, e.created_at, e.cancel_event
                FROM order_intake.shipment_events e
                JOIN order_intake.shipments s ON s.id = e.shipment_id
               WHERE e.published_at IS NULL AND e.from_status IS DISTINCT FROM e.to_status
@@ -54,6 +57,17 @@ pub async fn relay(pool: &PgPool, publisher: &dyn EventPublisher) -> anyhow::Res
         .await?;
         let Some(row) = row else { break };
 
+        // Stored whole, so a repeat has the same event id. Sent first: money
+        // and drivers act on it.
+        if let Some(cancelled) = &row.cancel_event {
+            if let Err(e) = publisher
+                .publish(topics::SHIPMENT_CANCELLED, &row.shipment_id.to_string(), &cancelled.to_string())
+                .await
+            {
+                tracing::warn!(seq = row.seq, shipment_id = %row.shipment_id, err = %e, "status relay: publish failed, will retry");
+                break;
+            }
+        }
         let event = Event::with_id(
             row.id,
             "logisticos/order-intake",

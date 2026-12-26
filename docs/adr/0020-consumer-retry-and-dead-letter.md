@@ -81,7 +81,7 @@ Retries were enabled only on the rows marked **On**.
 | omnideliv `fieldops.courier` | **On** | Repeated money when first audited. Safe since: the ledger refuses a second credit for a leg (PR 187), and the order is saved before anything is published or put on the timeline. (`order.delivered` was published before the save, and engagement does not deduplicate it.) Payments does a repeated capture, void or refund once. Remaining repeat: a second `refund_requested` timeline entry |
 | omnideliv `intent.authorized/failed/refunded` | Off | **Repeats an effect.** `authorized` offers the job in field-ops, then saves the order. If that save fails, a second run offers it again (no unique key on offers). `failed` and `refunded` are safe |
 | payments `pod.captured` | **On** (2026-12-24) | Receipt id is derived from the shipment, and COD row and driver debit are written once. `invoices.announced_at` and `cod_collections.announced` record each publish, so a repeat finishes it under the same event id. Was off: it repeated the receipt and lost `cod.collected` |
-| order-intake `intent.captured/failed` | Off | **Does not finish.** `failed` saves `Cancelled`, then publishes `shipment.cancelled`; a second run sees it cancelled and reports success. An addendum settled by `captured` has the same shape for a crash before its trucks are offered. Main `captured` path resumes correctly, but republishes all three events if one failed |
+| order-intake `intent.captured/failed` | **On** (2026-12-26) | Each step is guarded by the shipment's state. Dispatch events stay on the shipment until published, so a repeat finishes them (the same events may be sent twice). A cancellation stores `shipment.cancelled` with its timeline row and the status relay sends it. Addendum settlement is one idempotent step |
 
 What these already risk is not changed: a restart between the effect and the commit re-runs them today.
 
@@ -90,9 +90,6 @@ What these already risk is not changed: a restart between the effect and the com
 | Consumer | Needs |
 |---|---|
 | omnideliv intents | An idempotent offer in field-ops for a (product, external_ref) already on offer |
-| order-intake | Publish `shipment.cancelled` when the shipment is cancelled but unannounced, for example by an outbox row written with the save |
-
-For order-intake the fix is an outbox: it writes, then publishes outside the transaction.
 
 ---
 
