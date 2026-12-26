@@ -122,6 +122,7 @@ export default function Storefront() {
   const [busy, setBusy] = useState<string | null>(null);
   const [noStore, setNoStore] = useState(false);
   const [rejected, setRejected] = useState<string | null>(null);
+  const [underReview, setUnderReview] = useState(false);
   const [editing, setEditing] = useState<Item | null>(null);
   const [adding, setAdding] = useState(false);
   const [rowErrors, setRowErrors] = useState<CsvRowError[]>([]);
@@ -129,8 +130,10 @@ export default function Storefront() {
 
   const load = useCallback(async () => {
     try {
-      const reason = rejectionReason(await storefrontApi.myStore());
+      const store = await storefrontApi.myStore();
+      const reason = rejectionReason(store);
       setRejected(reason);
+      setUnderReview(store?.status === "onboarding");
       if (reason) return;
       const c = await storefrontApi.catalog();
       if (c === null) {
@@ -291,7 +294,7 @@ export default function Storefront() {
       animate="visible"
       className="space-y-5 p-4 sm:p-6"
     >
-      <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
+      <div className="flex flex-col gap-3 xl:flex-row xl:items-end xl:justify-between">
         <div className="min-w-0">
           <h1 className="truncate text-xl font-bold text-white sm:text-2xl">
             {catalog?.vendor_name ?? "Storefront"}
@@ -359,6 +362,14 @@ export default function Storefront() {
         </div>
       </div>
 
+      {underReview && (
+        <GlassCard className="border-l-2 border-l-[#FFAB00] p-4">
+          <p role="status" className="text-sm font-medium text-[#FFAB00]">Your store is under review</p>
+          <p className="mt-1 text-sm text-white/60">
+            Customers see it once it is approved. You can add your items now.
+          </p>
+        </GlassCard>
+      )}
       {error && (
         <GlassCard className="border-l-2 border-l-[#FF3B5C] p-4">
           <p role="alert" className="text-sm text-[#FF3B5C]">
@@ -978,8 +989,8 @@ function ApplyToSell({ onApplied }: { onApplied: () => void }) {
   }
 
   const field =
-    "w-full rounded-lg border border-white/10 bg-white/5 px-3 py-2 text-sm text-white " +
-    "placeholder:text-white/30 focus:border-cyan-400/50 focus:outline-none";
+    "min-h-11 w-full rounded-lg border border-white/10 bg-white/5 px-3 py-2 text-sm text-white " +
+    "placeholder:text-white/30 focus:border-cyan-400/50 focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400/50";
 
   return (
     <div className="p-4 sm:p-6">
@@ -1028,7 +1039,7 @@ function ApplyToSell({ onApplied }: { onApplied: () => void }) {
               type="button"
               onClick={fillFromDeviceLocation}
               disabled={locating}
-              className="mt-2 rounded-lg border border-white/10 px-3 py-1.5 text-xs text-white/70 hover:bg-white/5 disabled:opacity-40"
+              className="mt-2 min-h-11 rounded-lg border border-white/10 px-3 text-xs text-white/70 hover:bg-white/5 disabled:opacity-40"
             >
               {locating ? "Locating…" : "Use my current location"}
             </button>
@@ -1049,7 +1060,7 @@ function ApplyToSell({ onApplied }: { onApplied: () => void }) {
             type="button"
             onClick={() => void submit()}
             disabled={!ready}
-            className="w-full rounded-lg bg-cyan-500/90 px-4 py-2.5 text-sm font-medium text-[#04121a] hover:bg-cyan-400 disabled:cursor-not-allowed disabled:opacity-40"
+            className="min-h-11 w-full rounded-lg bg-cyan-500/90 px-4 py-2.5 text-sm font-medium text-[#04121a] hover:bg-cyan-400 disabled:cursor-not-allowed disabled:opacity-40"
           >
             {saving ? "Sending…" : "Open store"}
           </button>
