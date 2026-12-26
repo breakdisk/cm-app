@@ -265,14 +265,9 @@ async fn cancel_shipment(
     Path(id): Path<Uuid>,
     Json(mut cmd): Json<CancelShipmentCommand>,
 ) -> impl IntoResponse {
-    // Customers and merchants hold SHIPMENT_CANCEL, not SHIPMENT_UPDATE, so
-    // requiring UPDATE made cancel a guaranteed 403 in both the customer app and
-    // the merchant portal, while operators could cancel across tenants.
-    if !(claims.has_permission(permissions::SHIPMENT_CANCEL)
-        || claims.has_permission(permissions::SHIPMENT_UPDATE))
-    {
-        return Err(AppError::Forbidden { resource: permissions::SHIPMENT_CANCEL.to_owned() });
-    }
+    // Customers, merchants and administrators hold it. A dispatcher or a hub
+    // scanner, who only update, do not cancel: here or by setting the status.
+    claims.require_permission(permissions::SHIPMENT_CANCEL)?;
     cmd.shipment_id = id;
     cmd.acting_as = acting_as(&claims);
     s.svc.cancel(cmd).await?;
@@ -355,6 +350,10 @@ async fn admin_override_status(
         "returned"           => ShipmentStatus::Returned,
         other => return Err(AppError::Validation(format!("Unknown status: {other}"))),
     };
+    // It stops the driver and may return money, like the cancel route.
+    if new_status == ShipmentStatus::Cancelled {
+        claims.require_permission(permissions::SHIPMENT_CANCEL)?;
+    }
     let actor = claims.user_id.to_string();
 
     s.svc.override_status(id, new_status, &actor, &acting_as(&claims), body.reason).await?;

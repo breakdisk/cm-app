@@ -50,6 +50,10 @@ impl TestClient {
     fn get(&self, uri: &str) -> RequestBuilder {
         RequestBuilder::new(self.app.clone(), "GET", uri)
     }
+
+    fn put(&self, uri: &str) -> RequestBuilder {
+        RequestBuilder::new(self.app.clone(), "PUT", uri)
+    }
 }
 
 struct RequestBuilder {
@@ -194,6 +198,8 @@ pub struct InMemoryShipmentRepository {
     links: Mutex<Vec<(uuid::Uuid, uuid::Uuid, uuid::Uuid)>>,
     fees: Mutex<std::collections::HashMap<uuid::Uuid, (i64, String)>>,
     partners: Mutex<std::collections::HashMap<uuid::Uuid, BookedPartner>>,
+    /// Statuses the timeline shows a shipment has had.
+    timeline: Mutex<std::collections::HashSet<(uuid::Uuid, String)>>,
 }
 
 impl Default for InMemoryShipmentRepository {
@@ -204,12 +210,12 @@ impl Default for InMemoryShipmentRepository {
 
 impl InMemoryShipmentRepository {
     pub fn new() -> Self {
-        Self { shipments: Mutex::new(Vec::new()), fail_save: false, links: Mutex::new(Vec::new()), fees: Default::default(), partners: Default::default() }
+        Self { shipments: Mutex::new(Vec::new()), fail_save: false, links: Mutex::new(Vec::new()), fees: Default::default(), partners: Default::default(), timeline: Default::default() }
     }
 
     /// A repo whose `save` always fails.
     pub fn failing_save() -> Self {
-        Self { shipments: Mutex::new(Vec::new()), fail_save: true, links: Mutex::new(Vec::new()), fees: Default::default(), partners: Default::default() }
+        Self { shipments: Mutex::new(Vec::new()), fail_save: true, links: Mutex::new(Vec::new()), fees: Default::default(), partners: Default::default(), timeline: Default::default() }
     }
 
     /// Record that `carrier` handles `shipment`.
@@ -223,6 +229,17 @@ impl InMemoryShipmentRepository {
 }
 
 impl ShipmentRepository for InMemoryShipmentRepository {
+    fn reached<'a>(
+        &'a self,
+        shipment_id: uuid::Uuid,
+        statuses: &'a [&'a str],
+    ) -> Pin<Box<dyn std::future::Future<Output = anyhow::Result<bool>> + Send + 'a>> {
+        Box::pin(async move {
+            let timeline = self.timeline.lock().unwrap();
+            Ok(statuses.iter().any(|s| timeline.contains(&(shipment_id, (*s).to_owned()))))
+        })
+    }
+
     fn save_booking<'a>(
         &'a self,
         shipment: &'a Shipment,
@@ -1179,6 +1196,48 @@ mod list_shipments {
 
 mod cancel_shipment {
     use super::*;
+
+    /// Setting "cancelled" by hand stops the driver and may return money, so it
+    /// takes the right to cancel. Other statuses do not.
+    #[tokio::test]
+    async fn only_a_role_that_may_cancel_can_set_cancelled_by_hand() {
+        for (role, status, answer) in [
+            ("dispatcher", "cancelled", 403),
+            ("hub_scanner", "cancelled", 403),
+            ("dispatcher", "at_hub", 204),
+            ("admin", "cancelled", 204),
+            // The cancel route itself.
+            ("dispatcher", "", 403),
+            ("hub_scanner", "", 403),
+            // Allowed to cancel, but this one is not theirs.
+            ("merchant", "", 404),
+        ] {
+            let repo = Arc::new(InMemoryShipmentRepository::new());
+            let tenant_id = uuid::Uuid::new_v4();
+            let shipment = make_shipment(tenant_id, uuid::Uuid::new_v4(), ShipmentStatus::PickupAssigned);
+            let id = shipment.id.inner();
+            repo.shipments.lock().unwrap().push(shipment);
+            let (server, jwt) = build_test_server(Arc::clone(&repo));
+            let permissions = default_permissions_for_role(role).iter().map(|p| p.to_string()).collect();
+            let claims = Claims::new(
+                uuid::Uuid::new_v4(), tenant_id, "test".into(), "starter".into(),
+                format!("{role}@test.local"), vec![role.to_string()], permissions, 3600,
+            );
+            let token = jwt.issue_access_token(claims).expect("token");
+            let request = match status {
+                "" => server.post(&format!("/v1/shipments/{id}/cancel")),
+                _ => server.put(&format!("/v1/shipments/{id}/status")),
+            };
+            let resp = request
+                .add_header(
+                    axum::http::header::AUTHORIZATION,
+                    format!("Bearer {token}").parse::<axum::http::HeaderValue>().unwrap(),
+                )
+                .json(&json!({ "status": status, "reason": "test" }))
+                .await;
+            assert_eq!(resp.status_code(), answer, "{role} {status}");
+        }
+    }
 
     #[tokio::test]
     async fn returns_204_when_cancelling_a_pending_shipment() {
@@ -3461,6 +3520,143 @@ mod payment_consumer_tests {
             Some(chrono::Duration::hours(3)),
         ).await;
         result.expect("a scheduled job past assignment is cancellable");
+    }
+
+    /// Staff set `from`, then `to`, on one shipment.
+    async fn set_by_staff(
+        from: ShipmentStatus,
+        to: ShipmentStatus,
+        scheduled_in: Option<chrono::Duration>,
+    ) -> (Result<(), AppError>, ShipmentStatus, Arc<RecordingEventPublisher>) {
+        let repo = Arc::new(InMemoryShipmentRepository::new());
+        let recorder = Arc::new(RecordingEventPublisher::new());
+        let svc = build_service_with_policy(
+            Arc::clone(&repo),
+            Arc::clone(&recorder) as Arc<dyn EventPublisher>,
+            live_policy(),
+        );
+        let shipment = Shipment {
+            scheduled_pickup_at: scheduled_in.map(|d| chrono::Utc::now() + d),
+            payment_status: PaymentRequirement::Paid,
+            ..make_shipment(uuid::Uuid::new_v4(), uuid::Uuid::new_v4(), from)
+        };
+        let id = shipment.id.inner();
+        repo.shipments.lock().unwrap().push(shipment);
+        let result = svc.override_status(id, to, "staff", &ActingAs::System, None).await;
+        (result, find(&repo, id).status, recorder)
+    }
+
+    fn cancellations(recorder: &RecordingEventPublisher) -> usize {
+        recorder.published.lock().unwrap().iter().filter(|t| *t == topics::SHIPMENT_CANCELLED).count()
+    }
+
+    /// Dispatch and the driver app only stop for this event.
+    #[tokio::test]
+    async fn staff_setting_cancelled_announces_it_once_with_the_policys_rate() {
+        for from in [
+            ShipmentStatus::Pending,
+            ShipmentStatus::Confirmed,
+            ShipmentStatus::PickupAssigned,
+            // The pickup failed: nothing was ever collected.
+            ShipmentStatus::Failed,
+        ] {
+            let (result, now, recorder) = set_by_staff(from, ShipmentStatus::Cancelled, None).await;
+            result.expect("cancelled");
+            assert_eq!((now, cancellations(&recorder)), (ShipmentStatus::Cancelled, 1), "{from:?}");
+            let data = cancelled_data(&recorder);
+            assert!(data.get("retention_bps").is_none(), "{from:?}: {data}");
+        }
+        let in_19_hours = Some(chrono::Duration::hours(19));
+        let (result, _, recorder) =
+            set_by_staff(ShipmentStatus::PickupAssigned, ShipmentStatus::Cancelled, in_19_hours).await;
+        result.expect("cancelled");
+        assert_eq!(cancelled_data(&recorder)["retention_bps"], 1_500);
+    }
+
+    /// The driver stops, but no money goes back by itself.
+    #[tokio::test]
+    async fn staff_cancelling_after_a_driver_was_out_returns_nothing_by_itself() {
+        for from in [
+            ShipmentStatus::PickedUp,
+            ShipmentStatus::AtHub,
+            ShipmentStatus::InTransit,
+            ShipmentStatus::OutForDelivery,
+            ShipmentStatus::DeliveryAttempted,
+            ShipmentStatus::PieceException,
+            ShipmentStatus::CustomsHold,
+        ] {
+            let (result, now, recorder) = set_by_staff(from, ShipmentStatus::Cancelled, None).await;
+            result.expect("cancelled");
+            assert_eq!((now, cancellations(&recorder)), (ShipmentStatus::Cancelled, 1), "{from:?}");
+            assert_eq!(cancelled_data(&recorder)["retention_bps"], 10_000, "{from:?}");
+        }
+    }
+
+    /// Setting it back does not make a collected parcel refundable, nor a
+    /// cancelled one bookable.
+    #[tokio::test]
+    async fn an_earlier_status_does_not_undo_a_pickup_or_a_cancellation() {
+        let repo = Arc::new(InMemoryShipmentRepository::new());
+        let recorder = Arc::new(RecordingEventPublisher::new());
+        let svc = build_service_with_policy(
+            Arc::clone(&repo),
+            Arc::clone(&recorder) as Arc<dyn EventPublisher>,
+            live_policy(),
+        );
+        let collected = Shipment {
+            booking_amount_cents: Some(5_000),
+            payment_status: PaymentRequirement::Paid,
+            ..make_shipment(uuid::Uuid::new_v4(), uuid::Uuid::new_v4(), ShipmentStatus::Confirmed)
+        };
+        let returned = make_shipment(uuid::Uuid::new_v4(), uuid::Uuid::new_v4(), ShipmentStatus::Returned);
+        let (id, returned_id) = (collected.id.inner(), returned.id.inner());
+        // Without the pickup step, which can be missing.
+        repo.timeline.lock().unwrap().insert((id, "at_hub".into()));
+        repo.timeline.lock().unwrap().insert((returned_id, "cancelled".into()));
+
+        // What the customer is told first is what then happens.
+        let (quote, _) = svc.cancellation_quote(&collected, chrono::Utc::now()).await.expect("quote");
+        assert_eq!((quote.fee_cents, quote.refund_cents), (Some(5_000), Some(0)));
+        // No fee is shown to someone who pays cash.
+        let cash = Shipment { payment_status: PaymentRequirement::NotRequired, ..collected.clone() };
+        assert_eq!(svc.cancellation_quote(&cash, chrono::Utc::now()).await.expect("quote").0.retention_bps, 0);
+        repo.shipments.lock().unwrap().extend([collected, returned]);
+        svc.cancel(cancel_as(id, ActingAs::System)).await.expect("cancel");
+        assert_eq!(cancelled_data(&recorder)["retention_bps"], 10_000);
+
+        let refused = svc.override_status(returned_id, ShipmentStatus::Pending, "staff", &ActingAs::System, None).await;
+        assert!(matches!(refused, Err(AppError::BusinessRule(_))), "{refused:?}");
+        assert_eq!(find(&repo, returned_id).status, ShipmentStatus::Returned);
+    }
+
+    #[tokio::test]
+    async fn staff_correcting_an_ended_shipment_announces_no_cancellation() {
+        for from in [
+            ShipmentStatus::Delivered,
+            ShipmentStatus::PartialDelivery,
+            ShipmentStatus::Returned,
+            ShipmentStatus::Cancelled,
+        ] {
+            let (result, now, recorder) = set_by_staff(from, ShipmentStatus::Cancelled, None).await;
+            result.expect("corrected");
+            assert_eq!((now, cancellations(&recorder)), (ShipmentStatus::Cancelled, 0), "{from:?}");
+        }
+        let (result, _, recorder) = set_by_staff(ShipmentStatus::Pending, ShipmentStatus::AtHub, None).await;
+        result.expect("any other status");
+        assert_eq!(cancellations(&recorder), 0);
+    }
+
+    /// No driver would ever be sent for it again.
+    #[tokio::test]
+    async fn a_cancelled_shipment_is_not_reopened_by_staff_but_can_be_returned() {
+        for to in [ShipmentStatus::Pending, ShipmentStatus::Confirmed, ShipmentStatus::OutForDelivery] {
+            let (result, now, _) = set_by_staff(ShipmentStatus::Cancelled, to, None).await;
+            assert!(matches!(result, Err(AppError::BusinessRule(_))), "{to:?}: {result:?}");
+            assert_eq!(now, ShipmentStatus::Cancelled);
+        }
+        let (result, now, _) = set_by_staff(ShipmentStatus::Cancelled, ShipmentStatus::Returned, None).await;
+        result.expect("returned");
+        assert_eq!(now, ShipmentStatus::Returned);
     }
 
     /// Decided 2026-09-14: an unscheduled shipment keeps the old rule.
