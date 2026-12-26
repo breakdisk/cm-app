@@ -22,6 +22,9 @@ export interface AddressInput {
   province: string;
   postal_code: string;
   country_code: string; // "PH", "AE", etc.
+  /** Where the customer put the pin: the driver goes there. Both or neither. */
+  pin_lat?: number;
+  pin_lng?: number;
 }
 
 export interface CreateShipmentRequest {

@@ -156,6 +156,7 @@ export const s = StyleSheet.create({
   card:       { backgroundColor: B.glass, borderWidth: 1, borderColor: B.border, borderRadius: 16, padding: 16, gap: 10, ...B.card },
   cardTitle:  { fontSize: 14, fontWeight: '700', color: B.ink, ...B.headingSemi },
   text:       { fontSize: 14, color: B.ink },
+  link:       { fontSize: 14, fontWeight: '700', color: B.intl },
   muted:      { fontSize: 12, lineHeight: 17, color: 'rgba(255,255,255,0.55)' },
   total:      { fontSize: 20, fontWeight: '700', color: B.ink, ...B.heading },
   warning:    { fontSize: 12, lineHeight: 18, color: B.amber },

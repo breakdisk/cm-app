@@ -182,7 +182,9 @@ async fn packing_waits_for_its_day_then_the_sweep_assigns_the_partners_driver() 
     e.event(shipment, Some(partner), "packing_delivery", None, true).await;
 
     let row = e.repo.find_by_shipment(shipment).await.expect("read").expect("row");
-    assert_eq!(row.not_before, Some(day.and_time(chrono::NaiveTime::MIN).and_utc()));
+    // Midnight in the Emirates, four hours ahead of UTC.
+    let midnight = day.and_time(chrono::NaiveTime::MIN).and_utc() - chrono::Duration::hours(4);
+    assert_eq!(row.not_before, Some(midnight));
     assert_eq!(row.status, "pending");
     assert!(e.repo.list_all_pending().await.expect("sweep").is_empty());
     assert!(e.offers.broadcast(tenant(), shipment).await.is_err());

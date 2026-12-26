@@ -1,6 +1,6 @@
 /** Order packing: where and when, which partner, how many boxes, what it costs. */
 import React, { useEffect, useRef, useState } from 'react';
-import { Text, View } from 'react-native';
+import { Pressable, Text, View } from 'react-native';
 import { useNavigation } from '@react-navigation/native';
 import { useSelector } from 'react-redux';
 import * as SecureStore from 'expo-secure-store';
@@ -13,6 +13,7 @@ import { money } from '../../services/api/price';
 import { getMyTenant } from '../../services/api/tenant';
 import { COUNTRY_FOR_CURRENCY } from '../../services/api/move';
 import { hasPostalCodes } from '../move/intakeDetails';
+import { NoPlaceError, currentPlace, pinFits, type Place } from '../../lib/currentPlace';
 import { makeIdempotencyKey } from '../../utils/idempotency';
 import { addDays, dayKey, dayLabel } from '../../utils/localDate';
 import { Button, Card, Choice, Failed, Loading, Notice, Rows, Screen, Stepper, s } from './ui';
@@ -34,6 +35,39 @@ export function BoxOrderScreen({ route }: { route?: any }) {
   const [zip, setZip] = useState<string>(prefill.from_zip ?? '');
   const [country, setCountry] = useState<string>(prefill.from_country ?? '');
   const [visitOn, setVisitOn] = useState<string | null>(null);
+
+  // ── The pin: where the customer is now ─────────────────────────────────────
+  const [place, setPlace] = useState<Place | null>(null);
+  const [locating, setLocating] = useState(false);
+  const [placeError, setPlaceError] = useState<string | null>(null);
+  const pin = place && pinFits(place, { line1: street, city, country }) ? place : null;
+  // Typed while the phone was still looking: what was typed stays.
+  const typed = useRef(false);
+  typed.current = !!(street.trim() || city.trim());
+
+  async function locate(quiet: boolean) {
+    setLocating(true);
+    setPlaceError(null);
+    try {
+      const found = await currentPlace(quiet);
+      if (!found || (quiet && typed.current)) return;
+      setPlace(found);
+      if (found.line1) setStreet(found.line1);
+      if (found.city) setCity(found.city);
+      if (found.zip) setZip(found.zip);
+      if (found.country) setCountry(found.country);
+    } catch (error) {
+      if (!quiet) {
+        setPlaceError(error instanceof NoPlaceError ? error.message
+          : "We couldn't get your location. Check that it is turned on, or type the address.");
+      }
+    } finally {
+      setLocating(false);
+    }
+  }
+
+  // Found by itself where the app may already see the location.
+  useEffect(() => { if (!typed.current) void locate(true); }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     if (!prefill.from_phone) {
@@ -113,6 +147,7 @@ export function BoxOrderScreen({ route }: { route?: any }) {
       address: {
         line1: street.trim(), city: city.trim(), province: city.trim(),
         postal_code: zip.trim() || '0000', country_code: country,
+        ...(pin ? { pin_lat: pin.lat, pin_lng: pin.lng } : {}),
       },
       customer_name: name.trim(),
       customer_phone: phone.trim(),
@@ -147,6 +182,20 @@ export function BoxOrderScreen({ route }: { route?: any }) {
       <Card title="Where to bring it">
         <AddressInput label="Your name" value={name} onChange={setName} />
         <AddressInput label="Your phone" value={phone} onChange={setPhone} keyboardType="phone-pad" />
+        {pin ? (
+          <View style={s.line}>
+            <Text style={[s.text, s.grow]} accessibilityLiveRegion="polite">
+              📍 Pinned where you are now. The driver comes to this pin.
+            </Text>
+            <Pressable onPress={() => setPlace(null)} hitSlop={12} accessibilityRole="button" accessibilityLabel="Remove the pin">
+              <Text style={s.link}>Remove</Text>
+            </Pressable>
+          </View>
+        ) : (
+          <Button label={locating ? 'Finding where you are…' : 'Use my current location'} secondary
+            disabled={locating} onPress={() => locate(false)} />
+        )}
+        <Notice text={placeError} />
         <AddressInput label="Street address" value={street} onChange={setStreet} />
         <AddressInput label="City" value={city} onChange={setCity} />
         <AddressInput label="ZIP" value={zip} onChange={setZip} />

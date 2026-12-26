@@ -203,6 +203,14 @@ test('a failed check blocks, and is not replaced by the usual price', async () =
   await ui.findByRole('radio', { name: /Atlas/ }, WAIT);
 });
 
+test('an account that may not book is told so, not asked to try again', async () => {
+  offersMock.mockRejectedValue(Object.assign(new Error('no'), { status: 403 }));
+  const ui = boxStep();
+  await ui.findByText(/This account cannot book boxes/, {}, WAIT);
+  expect(ui.queryByText('Try again')).toBeNull();
+  expectHeld(ui);
+});
+
 test('a choice that is no longer offered is dropped and the customer is told', async () => {
   offersMock.mockResolvedValue(answer([ATLAS, BORA]));
   const ui = boxStep();
