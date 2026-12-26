@@ -355,6 +355,10 @@ async fn admin_override_status(
         "returned"           => ShipmentStatus::Returned,
         other => return Err(AppError::Validation(format!("Unknown status: {other}"))),
     };
+    // It stops the driver and may return money, like the cancel route.
+    if new_status == ShipmentStatus::Cancelled {
+        claims.require_permission(permissions::SHIPMENT_CANCEL)?;
+    }
     let actor = claims.user_id.to_string();
 
     s.svc.override_status(id, new_status, &actor, &acting_as(&claims), body.reason).await?;

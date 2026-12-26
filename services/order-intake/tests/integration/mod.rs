@@ -50,6 +50,10 @@ impl TestClient {
     fn get(&self, uri: &str) -> RequestBuilder {
         RequestBuilder::new(self.app.clone(), "GET", uri)
     }
+
+    fn put(&self, uri: &str) -> RequestBuilder {
+        RequestBuilder::new(self.app.clone(), "PUT", uri)
+    }
 }
 
 struct RequestBuilder {
@@ -1179,6 +1183,40 @@ mod list_shipments {
 
 mod cancel_shipment {
     use super::*;
+
+    /// Setting "cancelled" by hand stops the driver and may return money, so it
+    /// takes the right to cancel. Other statuses do not.
+    #[tokio::test]
+    async fn only_a_role_that_may_cancel_can_set_cancelled_by_hand() {
+        for (role, status, answer) in [
+            ("dispatcher", "cancelled", 403),
+            ("hub_scanner", "cancelled", 403),
+            ("dispatcher", "at_hub", 204),
+            ("admin", "cancelled", 204),
+        ] {
+            let repo = Arc::new(InMemoryShipmentRepository::new());
+            let tenant_id = uuid::Uuid::new_v4();
+            let shipment = make_shipment(tenant_id, uuid::Uuid::new_v4(), ShipmentStatus::PickupAssigned);
+            let id = shipment.id.inner();
+            repo.shipments.lock().unwrap().push(shipment);
+            let (server, jwt) = build_test_server(Arc::clone(&repo));
+            let permissions = default_permissions_for_role(role).iter().map(|p| p.to_string()).collect();
+            let claims = Claims::new(
+                uuid::Uuid::new_v4(), tenant_id, "test".into(), "starter".into(),
+                format!("{role}@test.local"), vec![role.to_string()], permissions, 3600,
+            );
+            let token = jwt.issue_access_token(claims).expect("token");
+            let resp = server
+                .put(&format!("/v1/shipments/{id}/status"))
+                .add_header(
+                    axum::http::header::AUTHORIZATION,
+                    format!("Bearer {token}").parse::<axum::http::HeaderValue>().unwrap(),
+                )
+                .json(&json!({ "status": status }))
+                .await;
+            assert_eq!(resp.status_code(), answer, "{role} {status}");
+        }
+    }
 
     #[tokio::test]
     async fn returns_204_when_cancelling_a_pending_shipment() {
@@ -3461,6 +3499,100 @@ mod payment_consumer_tests {
             Some(chrono::Duration::hours(3)),
         ).await;
         result.expect("a scheduled job past assignment is cancellable");
+    }
+
+    /// Staff set `from`, then `to`, on one shipment.
+    async fn set_by_staff(
+        from: ShipmentStatus,
+        to: ShipmentStatus,
+        scheduled_in: Option<chrono::Duration>,
+    ) -> (Result<(), AppError>, ShipmentStatus, Arc<RecordingEventPublisher>) {
+        let repo = Arc::new(InMemoryShipmentRepository::new());
+        let recorder = Arc::new(RecordingEventPublisher::new());
+        let svc = build_service_with_policy(
+            Arc::clone(&repo),
+            Arc::clone(&recorder) as Arc<dyn EventPublisher>,
+            live_policy(),
+        );
+        let shipment = Shipment {
+            scheduled_pickup_at: scheduled_in.map(|d| chrono::Utc::now() + d),
+            ..make_shipment(uuid::Uuid::new_v4(), uuid::Uuid::new_v4(), from)
+        };
+        let id = shipment.id.inner();
+        repo.shipments.lock().unwrap().push(shipment);
+        let result = svc.override_status(id, to, "staff", &ActingAs::System, None).await;
+        (result, find(&repo, id).status, recorder)
+    }
+
+    fn cancellations(recorder: &RecordingEventPublisher) -> usize {
+        recorder.published.lock().unwrap().iter().filter(|t| *t == topics::SHIPMENT_CANCELLED).count()
+    }
+
+    /// Dispatch and the driver app only stop for this event.
+    #[tokio::test]
+    async fn staff_setting_cancelled_announces_it_once_with_the_policys_rate() {
+        for from in [ShipmentStatus::Pending, ShipmentStatus::Confirmed, ShipmentStatus::PickupAssigned] {
+            let (result, now, recorder) = set_by_staff(from, ShipmentStatus::Cancelled, None).await;
+            result.expect("cancelled");
+            assert_eq!((now, cancellations(&recorder)), (ShipmentStatus::Cancelled, 1), "{from:?}");
+            let data = cancelled_data(&recorder);
+            assert!(data.get("retention_bps").is_none(), "{from:?}: {data}");
+        }
+        let in_19_hours = Some(chrono::Duration::hours(19));
+        let (result, _, recorder) =
+            set_by_staff(ShipmentStatus::PickupAssigned, ShipmentStatus::Cancelled, in_19_hours).await;
+        result.expect("cancelled");
+        assert_eq!(cancelled_data(&recorder)["retention_bps"], 1_500);
+    }
+
+    /// The driver stops, but no money goes back by itself.
+    #[tokio::test]
+    async fn staff_cancelling_after_a_driver_was_out_returns_nothing_by_itself() {
+        for from in [
+            ShipmentStatus::PickedUp,
+            ShipmentStatus::AtHub,
+            ShipmentStatus::InTransit,
+            ShipmentStatus::OutForDelivery,
+            ShipmentStatus::DeliveryAttempted,
+            ShipmentStatus::PieceException,
+            ShipmentStatus::CustomsHold,
+            ShipmentStatus::Failed,
+        ] {
+            let (result, now, recorder) = set_by_staff(from, ShipmentStatus::Cancelled, None).await;
+            result.expect("cancelled");
+            assert_eq!((now, cancellations(&recorder)), (ShipmentStatus::Cancelled, 1), "{from:?}");
+            assert_eq!(cancelled_data(&recorder)["retention_bps"], 10_000, "{from:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn staff_correcting_an_ended_shipment_announces_no_cancellation() {
+        for from in [
+            ShipmentStatus::Delivered,
+            ShipmentStatus::PartialDelivery,
+            ShipmentStatus::Returned,
+            ShipmentStatus::Cancelled,
+        ] {
+            let (result, now, recorder) = set_by_staff(from, ShipmentStatus::Cancelled, None).await;
+            result.expect("corrected");
+            assert_eq!((now, cancellations(&recorder)), (ShipmentStatus::Cancelled, 0), "{from:?}");
+        }
+        let (result, _, recorder) = set_by_staff(ShipmentStatus::Pending, ShipmentStatus::AtHub, None).await;
+        result.expect("any other status");
+        assert_eq!(cancellations(&recorder), 0);
+    }
+
+    /// No driver would ever be sent for it again.
+    #[tokio::test]
+    async fn a_cancelled_shipment_is_not_reopened_by_staff_but_can_be_returned() {
+        for to in [ShipmentStatus::Pending, ShipmentStatus::Confirmed, ShipmentStatus::OutForDelivery] {
+            let (result, now, _) = set_by_staff(ShipmentStatus::Cancelled, to, None).await;
+            assert!(matches!(result, Err(AppError::BusinessRule(_))), "{to:?}: {result:?}");
+            assert_eq!(now, ShipmentStatus::Cancelled);
+        }
+        let (result, now, _) = set_by_staff(ShipmentStatus::Cancelled, ShipmentStatus::Returned, None).await;
+        result.expect("returned");
+        assert_eq!(now, ShipmentStatus::Returned);
     }
 
     /// Decided 2026-09-14: an unscheduled shipment keeps the old rule.
