@@ -42,7 +42,7 @@ function paymentNote(payment: BoxPayment | null | undefined, order: BoxOrder, pa
   if (payment.status === 'refunded' || (cancelled && payment.status === 'paid')) {
     return 'Paid by card, the money goes back to your card';
   }
-  if (payment.status === 'not_paid') return 'Not paid in time';
+  if (payment.status === 'not_paid') return 'Not paid. If your bank took the money, it goes back to your card by itself.';
   // The packing's total already says it.
   return payment.status === 'paid' && !packing ? 'Paid by card' : null;
 }

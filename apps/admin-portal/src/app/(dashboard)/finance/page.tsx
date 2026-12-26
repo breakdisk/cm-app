@@ -330,7 +330,8 @@ export default function FinancePage() {
         <CourierPayouts />
       </motion.div>
 
-      {storeAccess(hasPermission).settlements && (
+      {/* The partner list it starts with needs carriers:read. */}
+      {storeAccess(hasPermission).settlements && hasPermission("carriers:read") && (
         <motion.div variants={variants.fadeInUp}>
           <PartnerCardSales />
         </motion.div>

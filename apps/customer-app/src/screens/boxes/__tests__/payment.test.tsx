@@ -400,7 +400,7 @@ test.each([
   ['a box not yet picked up', oneBox(cashDue), 'Cash at pickup: AED 125.00'],
   ['a box picked up', oneBox(payment({ method: 'cash', status: 'paid' })), 'Paid in cash'],
   ['packing delivered', packed(payment({ method: 'cash', status: 'paid' }), { state: 'with_customer' }), 'Paid in cash'],
-  ['a payment that ran out', oneBox(payment({ status: 'not_paid' })), 'Not paid in time'],
+  ['a payment that ran out', oneBox(payment({ status: 'not_paid' })), 'Not paid. If your bank took the money, it goes back to your card by itself.'],
 ])('%s is said on the order', async (_, order, words) => {
   const ui = await detail(order);
   expect(ui.getByText(words)).toBeTruthy();
@@ -489,7 +489,7 @@ test('an unpaid order that ended offers Order again, filled in', async () => {
   first.unmount();
 
   const ui = await detail(UNPAID);
-  expect(ui.getByText('Not paid in time')).toBeTruthy();
+  expect(ui.getByText('Not paid. If your bank took the money, it goes back to your card by itself.')).toBeTruthy();
   fireEvent.press(ui.getByRole('button', { name: 'Order again' }));
   const [name, params] = mockNav.replace.mock.calls[mockNav.replace.mock.calls.length - 1];
   expect(name).toBe('BoxOrder');
