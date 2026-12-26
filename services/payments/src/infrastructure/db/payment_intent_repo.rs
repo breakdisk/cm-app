@@ -219,26 +219,25 @@ impl PaymentIntentRepository for PgPaymentIntentRepository {
         row.map(PaymentIntent::try_from).transpose()
     }
 
-    async fn find_money_taken_by_reference(
+    async fn list_money_taken_by_reference(
         &self,
         purpose: &str,
         reference_type: &str,
         reference_id: Uuid,
-    ) -> anyhow::Result<Option<PaymentIntent>> {
+    ) -> anyhow::Result<Vec<PaymentIntent>> {
         let query = format!(
             "SELECT {INTENT_COLS} FROM payments.payment_intents \
              WHERE purpose = $1 AND reference_type = $2 AND reference_id = $3 \
                AND status IN ('captured','refunding','refunded') \
-             ORDER BY (status = 'captured' AND refund_requested_at IS NULL) DESC, created_at DESC \
-             LIMIT 1"
+             ORDER BY created_at"
         );
-        let row = sqlx::query_as::<_, PaymentIntentRow>(&query)
+        let rows = sqlx::query_as::<_, PaymentIntentRow>(&query)
             .bind(purpose)
             .bind(reference_type)
             .bind(reference_id)
-            .fetch_optional(&self.pool)
+            .fetch_all(&self.pool)
             .await?;
-        row.map(PaymentIntent::try_from).transpose()
+        rows.into_iter().map(PaymentIntent::try_from).collect()
     }
 
     async fn mark_refund_requested(&self, id: Uuid, amount_cents: Option<i64>) -> anyhow::Result<()> {
@@ -446,16 +445,16 @@ mod db_tests {
 
         let open = repo.find_open_by_reference("shipping_fee", "shipment", order).await.expect("query");
         assert_eq!(open.map(|i| i.id), Some(intent.id));
-        let taken = repo.find_money_taken_by_reference("shipping_fee", "shipment", order).await.expect("query");
-        assert!(taken.is_none());
+        let taken = repo.list_money_taken_by_reference("shipping_fee", "shipment", order).await.expect("query");
+        assert!(taken.is_empty());
 
         let mut paid = intent.clone();
         paid.capture(format!("pay-{}", intent.id)).expect("open");
         repo.save(&paid).await.expect("save");
         let open = repo.find_open_by_reference("shipping_fee", "shipment", order).await.expect("query");
         assert!(open.is_none());
-        let taken = repo.find_money_taken_by_reference("shipping_fee", "shipment", order).await.expect("query");
-        assert_eq!(taken.map(|i| i.id), Some(intent.id));
+        let taken = repo.list_money_taken_by_reference("shipping_fee", "shipment", order).await.expect("query");
+        assert_eq!(taken.iter().map(|i| i.id).collect::<Vec<_>>(), vec![intent.id]);
     }
 
     #[tokio::test]

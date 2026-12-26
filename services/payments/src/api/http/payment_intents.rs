@@ -181,6 +181,18 @@ pub async fn refund_intent(
     }))))
 }
 
+/// `intent_error`, plus what closing a page can fail with.
+fn page_error(id: Uuid, e: anyhow::Error) -> AppError {
+    if e.downcast_ref::<UnknownIntentError>().is_some() {
+        AppError::NotFound { resource: "payment intent", id: id.to_string() }
+    } else if e.downcast_ref::<BankUnreachable>().is_some() {
+        tracing::warn!(id = %id, error = ?e, "the bank could not be asked about a payment");
+        AppError::ServiceUnavailable("The payment could not be checked with the bank. Try again.".into())
+    } else {
+        intent_error(e)
+    }
+}
+
 /// `POST /v1/internal/payments/intents/:id/close` — ends a payment page that
 /// may still be open. `"paid"` means the money was already taken.
 pub async fn close_intent(
@@ -194,16 +206,7 @@ pub async fn close_intent(
                 .into(),
         )
     })?;
-    let outcome = payment_intent_service.close_unpaid(id).await.map_err(|e| {
-        if e.downcast_ref::<UnknownIntentError>().is_some() {
-            AppError::NotFound { resource: "payment intent", id: id.to_string() }
-        } else if e.downcast_ref::<BankUnreachable>().is_some() {
-            tracing::warn!(intent_id = %id, error = ?e, "close: the bank could not be asked");
-            AppError::ServiceUnavailable("The payment could not be checked with the bank. Try again.".into())
-        } else {
-            intent_error(e)
-        }
-    })?;
+    let outcome = payment_intent_service.close_unpaid(id).await.map_err(|e| page_error(id, e))?;
     let outcome = match outcome {
         CloseOutcome::Closed => "closed",
         CloseOutcome::Paid => "paid",
@@ -233,7 +236,8 @@ pub async fn refund_by_reference(
     })?;
     let owed = payment_intent_service
         .refund_by_reference(&req.purpose, &req.reference_type, req.reference_id)
-        .await?;
+        .await
+        .map_err(|e| page_error(req.reference_id, e))?;
     Ok(Json(serde_json::json!({ "refund": if owed { "owed" } else { "nothing_paid" } })))
 }
 
@@ -499,6 +503,23 @@ mod tests {
 
         let resp = app.oneshot(req).await.expect("oneshot request");
         assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[test]
+    fn closing_failures_map_to_404_409_and_503() {
+        use axum::response::IntoResponse;
+        use crate::application::services::payment_intent_service::{
+            BankUnreachable, IntentConflict, UnknownIntentError,
+        };
+        for (error, status) in [
+            (anyhow::Error::from(UnknownIntentError("none".into())), StatusCode::NOT_FOUND),
+            (IntentConflict("held".into()).into(), StatusCode::CONFLICT),
+            (BankUnreachable(anyhow::anyhow!("timeout")).into(), StatusCode::SERVICE_UNAVAILABLE),
+            (anyhow::anyhow!("db down"), StatusCode::INTERNAL_SERVER_ERROR),
+        ] {
+            let mapped = super::page_error(uuid::Uuid::new_v4(), error);
+            assert_eq!(mapped.into_response().status(), status);
+        }
     }
 
     #[test]

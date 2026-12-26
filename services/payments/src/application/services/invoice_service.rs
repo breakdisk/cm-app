@@ -52,6 +52,12 @@ pub trait InvoiceSequenceSource: Send + Sync {
     ) -> anyhow::Result<u32>;
 }
 
+/// One receipt per shipment: its id is derived from it.
+fn receipt_id(tenant_id: &TenantId, shipment_id: uuid::Uuid) -> InvoiceId {
+    let name = format!("receipt:{}:{}", tenant_id.inner(), shipment_id);
+    InvoiceId::from_uuid(uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, name.as_bytes()))
+}
+
 impl InvoiceService {
     pub fn new(
         invoice_repo:    Arc<dyn InvoiceRepository>,
@@ -285,6 +291,12 @@ impl InvoiceService {
         Ok(Some(invoice))
     }
 
+    /// Whether the shipment's receipt is saved but not yet published.
+    pub async fn receipt_unannounced(&self, tenant_id: &TenantId, shipment_id: uuid::Uuid) -> anyhow::Result<bool> {
+        let id = receipt_id(tenant_id, shipment_id);
+        Ok(self.invoice_repo.find_by_id(&id).await?.is_some() && !self.invoice_repo.is_announced(&id).await?)
+    }
+
     /// The receipt of a box paid in cash at pickup, or of packing paid at the door.
     /// Same derived id as at delivery, so whichever is second does nothing.
     pub async fn issue_pickup_receipt(
@@ -326,8 +338,7 @@ impl InvoiceService {
         tenant_id: &TenantId,
         mut cmd:   IssuePaymentReceiptCommand,
     ) -> AppResult<Option<Invoice>> {
-        let name = format!("receipt:{}:{}", tenant_id.inner(), cmd.shipment_id);
-        let invoice_id = InvoiceId::from_uuid(uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, name.as_bytes()));
+        let invoice_id = receipt_id(tenant_id, cmd.shipment_id);
         let existing = self.invoice_repo.find_by_id(&invoice_id).await.map_err(AppError::Internal)?;
         if existing.is_some()
             && self.invoice_repo.is_announced(&invoice_id).await.map_err(AppError::Internal)?

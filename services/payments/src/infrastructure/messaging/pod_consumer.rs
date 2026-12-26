@@ -137,7 +137,8 @@ pub(crate) async fn handle_pod_captured(
             let tenant_code = Some(payload.tenant_code.clone())
                 .filter(|c| !c.is_empty())
                 .unwrap_or_else(|| "PH1".to_owned());
-            if sales.settle(tenant, payload.shipment_id, tenant_code, delivered_at).await? {
+            // A box's cash was taken at pickup, so this event cannot say it.
+            if sales.settle(tenant, payload.shipment_id, tenant_code, delivered_at, None).await? {
                 return Ok(());
             }
         }

@@ -22,8 +22,8 @@ struct Paid {
     intent_id:     Uuid,
     cents:         i64,
     currency:      String,
-    /// A refund of everything is already owed, so this is no sale.
-    returning_all: bool,
+    /// A refund already recorded on the payment.
+    owed:          Option<i64>,
 }
 
 /// The outside calls of `settle`, in the order it makes them.
@@ -43,15 +43,30 @@ fn commission_on(price_cents: i64) -> i64 {
     i64::try_from(commission).unwrap_or(i64::MAX)
 }
 
-/// Each step is safe to repeat, so a retried event runs from the top.
-async fn run(steps: &impl SaleSteps) -> anyhow::Result<bool> {
-    let Some(paid) = steps.paid().await?.filter(|p| !p.returning_all) else {
+/// Each step is safe to repeat, so a retried event runs from the top. `cash` is
+/// what the driver reported taking, when the event can say.
+async fn run(steps: &impl SaleSteps, cash: Option<i64>) -> anyhow::Result<bool> {
+    let Some(paid) = steps.paid().await? else {
         return Ok(false);
     };
+    // All of it is already going back, so there is no sale.
+    if paid.owed.is_some_and(|owed| owed >= paid.cents) {
+        return Ok(false);
+    }
     let billing = steps.billing().await?;
     let Some(carrier_id) = billing.partner_carrier_id else {
+        tracing::info!(shipment_id = %billing.shipment_id, intent_id = %paid.intent_id, "card payment on an order with no partner, nothing to book");
         return Ok(false);
     };
+    if billing.paid_online_cents.is_some_and(|cents| cents != paid.cents) {
+        tracing::warn!(
+            shipment_id = %billing.shipment_id,
+            intent_id = %paid.intent_id,
+            booking_cents = ?billing.paid_online_cents,
+            captured_cents = paid.cents,
+            "the booking and the card payment disagree on the amount paid"
+        );
+    }
     let price = billing
         .fee_cents
         .filter(|p| *p > 0)
@@ -65,14 +80,35 @@ async fn run(steps: &impl SaleSteps) -> anyhow::Result<bool> {
         ))
         .into());
     }
+    if let Some(cash) = cash.filter(|c| price > paid.cents.saturating_add(*c)) {
+        tracing::warn!(
+            shipment_id = %billing.shipment_id,
+            intent_id = %paid.intent_id,
+            price_cents = price,
+            card_cents = paid.cents,
+            cash_cents = cash,
+            "card and cash together are less than the final price"
+        );
+    }
     // A bigger box is paid partly in cash, so the card sale is what the card paid.
+    let currency = paid.currency.to_ascii_uppercase();
     let booked = steps
-        .book(carrier_id, &billing.awb, &paid.currency, paid.cents.min(price), commission_on(price))
+        .book(carrier_id, &billing.awb, &currency, paid.cents.min(price), commission_on(price))
         .await?;
     steps.receipt().await?;
-    // Last: once refunded, the payment is no longer found as captured.
-    if paid.cents > booked {
-        steps.give_back(paid.intent_id, paid.cents - booked).await?;
+    let difference = paid.cents - booked;
+    match paid.owed {
+        // The first refund recorded is the one sent, so this one cannot be.
+        Some(owed) if owed != difference => tracing::error!(
+            shipment_id = %billing.shipment_id,
+            intent_id = %paid.intent_id,
+            owed_cents = owed,
+            difference_cents = difference,
+            "another refund is already recorded on this payment: the office must check what the customer gets back"
+        ),
+        // Last: once refunded, the payment is no longer found as captured.
+        _ if difference > 0 => steps.give_back(paid.intent_id, difference).await?,
+        _ => {}
     }
     Ok(true)
 }
@@ -99,15 +135,17 @@ impl MarketplaceSaleService {
 
     /// Books the sale of a finished job paid by card to a partner: entries,
     /// receipt, and the refund of anything paid above the final price. `false`
-    /// when there is no such sale.
+    /// when there is no such sale. `cash_cents` is `None` when the event cannot
+    /// say what was collected.
     pub async fn settle(
         &self,
         tenant_id:   Uuid,
         shipment_id: Uuid,
         tenant_code: String,
         at:          DateTime<Utc>,
+        cash_cents:  Option<i64>,
     ) -> anyhow::Result<bool> {
-        run(&Job { svc: self, tenant_id, shipment_id, tenant_code, at }).await
+        run(&Job { svc: self, tenant_id, shipment_id, tenant_code, at }, cash_cents).await
     }
 }
 
@@ -130,7 +168,7 @@ impl SaleSteps for Job<'_> {
         Ok(intent.filter(|i| i.tenant_id == self.tenant_id).map(|i| Paid {
             intent_id:     i.id,
             cents:         i.captured_or_full(),
-            returning_all: i.refund_requested_at.is_some() && i.refund_requested_cents.is_none(),
+            owed:          i.refund_requested_at.map(|_| i.refund_requested_cents.unwrap_or_else(|| i.captured_or_full())),
             currency:      i.currency,
         }))
     }
@@ -159,16 +197,20 @@ impl SaleSteps for Job<'_> {
     }
 
     async fn receipt(&self) -> anyhow::Result<()> {
-        self.svc
+        let tenant = TenantId::from_uuid(self.tenant_id);
+        let issued = self
+            .svc
             .invoices
-            .issue_pickup_receipt(
-                &TenantId::from_uuid(self.tenant_id),
-                self.shipment_id,
-                self.tenant_code.clone(),
-                self.at,
-            )
+            .issue_pickup_receipt(&tenant, self.shipment_id, self.tenant_code.clone(), self.at)
             .await
             .map_err(|e| anyhow::anyhow!("Payment receipt for a card sale failed: {e:?}"))?;
+        // Another call may be raising it and not have published it yet. If this
+        // one went on to refund, a retry of that one would never get back here.
+        anyhow::ensure!(
+            issued.is_some() || !self.svc.invoices.receipt_unannounced(&tenant, self.shipment_id).await?,
+            "the receipt of shipment {} is not announced yet",
+            self.shipment_id
+        );
         Ok(())
     }
 
@@ -206,7 +248,7 @@ mod tests {
                     intent_id:     Uuid::new_v4(),
                     cents:         paid_cents,
                     currency:      "AED".into(),
-                    returning_all: false,
+                    owed:          None,
                 }),
                 partner: Some(Uuid::new_v4()),
                 price:   Some(price),
@@ -223,7 +265,7 @@ mod tests {
         }
 
         async fn run(&self) -> (anyhow::Result<bool>, Vec<String>) {
-            let done = run(self).await;
+            let done = run(self, None).await;
             (done, std::mem::take(&mut *self.calls.lock().expect("calls")))
         }
     }
@@ -255,10 +297,10 @@ mod tests {
                 paid_online_cents:    None,
             })
         }
-        async fn book(&self, _carrier: Uuid, _awb: &str, _currency: &str, sale: i64, commission: i64)
+        async fn book(&self, _carrier: Uuid, _awb: &str, currency: &str, sale: i64, commission: i64)
             -> anyhow::Result<i64>
         {
-            self.call("book", format!(" {sale} {commission}"))?;
+            self.call("book", format!(" {currency} {sale} {commission}"))?;
             Ok(self.booked.unwrap_or(sale))
         }
         async fn receipt(&self) -> anyhow::Result<()> {
@@ -273,19 +315,19 @@ mod tests {
     async fn the_price_is_booked_less_ten_percent_then_receipted() {
         let (done, calls) = Fake::new(48_500, 48_500).run().await;
         assert!(done.expect("settled"));
-        assert_eq!(calls, ["paid", "billing", "book 48500 4850", "receipt"]);
+        assert_eq!(calls, ["paid", "billing", "book AED 48500 4850", "receipt"]);
     }
 
     #[tokio::test]
     async fn a_bigger_box_books_the_card_money_and_commission_on_the_final_price() {
         let (_, calls) = Fake::new(48_500, 60_000).run().await;
-        assert_eq!(calls, ["paid", "billing", "book 48500 6000", "receipt"]);
+        assert_eq!(calls, ["paid", "billing", "book AED 48500 6000", "receipt"]);
     }
 
     #[tokio::test]
     async fn a_smaller_box_returns_the_difference_last() {
         let (_, calls) = Fake::new(48_500, 40_000).run().await;
-        assert_eq!(calls, ["paid", "billing", "book 40000 4000", "receipt", "give_back 8500"]);
+        assert_eq!(calls, ["paid", "billing", "book AED 40000 4000", "receipt", "give_back 8500"]);
     }
 
     #[tokio::test]
@@ -311,12 +353,6 @@ mod tests {
         assert!(!done.expect("cash"));
         assert_eq!(calls, ["paid"]);
 
-        let mut returned = Fake::new(48_500, 48_500);
-        returned.paid.as_mut().expect("paid").returning_all = true;
-        let (done, calls) = returned.run().await;
-        assert!(!done.expect("returned"));
-        assert_eq!(calls, ["paid"]);
-
         let mut own = Fake::new(48_500, 48_500);
         own.partner = None;
         let (done, calls) = own.run().await;
@@ -335,6 +371,46 @@ mod tests {
             assert!(Permanent::is(&done.expect_err("refused")));
             assert_eq!(calls, ["paid", "billing"]);
         }
+    }
+
+    fn owing(paid: i64, price: i64, owed: i64) -> Fake {
+        let mut fake = Fake::new(paid, price);
+        fake.paid.as_mut().expect("paid").owed = Some(owed);
+        fake
+    }
+
+    #[tokio::test]
+    async fn a_refund_of_everything_already_owed_is_no_sale() {
+        for owed in [48_500, 50_000] {
+            let (done, calls) = owing(48_500, 40_000, owed).run().await;
+            assert!(!done.expect("returned"));
+            assert_eq!(calls, ["paid"], "{owed}");
+        }
+    }
+
+    #[tokio::test]
+    async fn another_amount_already_owed_is_left_as_it_is() {
+        // Smaller and larger than the difference, and with no difference at all.
+        for (price, owed) in [(40_000, 1_000), (40_000, 9_000), (48_500, 1_000)] {
+            let (done, calls) = owing(48_500, price, owed).run().await;
+            assert!(done.expect("booked"));
+            assert_eq!(calls.len(), 4, "{calls:?}");
+            assert_eq!(calls.last().map(String::as_str), Some("receipt"));
+        }
+    }
+
+    #[tokio::test]
+    async fn the_same_amount_already_owed_is_the_ordinary_retry() {
+        let (_, calls) = owing(48_500, 40_000, 8_500).run().await;
+        assert_eq!(calls.last().map(String::as_str), Some("give_back 8500"));
+    }
+
+    #[tokio::test]
+    async fn the_currency_is_booked_in_capitals() {
+        let mut fake = Fake::new(48_500, 48_500);
+        fake.paid.as_mut().expect("paid").currency = "aed".into();
+        let (_, calls) = fake.run().await;
+        assert_eq!(calls[2], "book AED 48500 4850");
     }
 
     /// A failed step is an error, so the event is retried, and nothing after it

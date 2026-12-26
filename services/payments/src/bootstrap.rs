@@ -569,12 +569,10 @@ pub async fn run() -> anyhow::Result<()> {
     if let Some(intent_svc_for_cancel) = payment_intent_service.clone() {
         let brokers_for_cancel = cfg.kafka.brokers.clone();
         let group_for_cancel = cfg.kafka.group_id.clone();
-        let intent_repo_for_cancel = Arc::new(PgPaymentIntentRepository::new(pool.clone()));
         tokio::spawn(async move {
             match ShipmentCancelledConsumer::new(
                 &brokers_for_cancel,
                 &group_for_cancel,
-                intent_repo_for_cancel as Arc<dyn crate::domain::repositories::PaymentIntentRepository>,
                 intent_svc_for_cancel,
             ) {
                 Ok(consumer) => consumer.run().await,

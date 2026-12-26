@@ -1,7 +1,7 @@
 //! Card sales from the captured payment to the partner's statement, against a
 //! real database. Skipped locally when DATABASE_URL is unset; fatal in CI.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use axum::{body::Body, http::Request, http::StatusCode};
 use chrono::{Duration, Utc};
@@ -12,8 +12,11 @@ use sqlx::PgPool;
 use tower::ServiceExt;
 
 use super::*;
-use crate::application::services::{CodService, InvoiceService, MarketplaceSaleService};
+use crate::application::services::{CodService, InvoiceService, MarketplaceSaleService, PaymentIntentService};
 use crate::domain::entities::PaymentIntent;
+use crate::domain::repositories::payment_gateway::{
+    CreateSessionRequest, GatewaySession, OrderOutcome, PaymentGateway, WebhookEvent,
+};
 use crate::domain::repositories::{PaymentIntentRepository, ShipmentBillingDto, ShipmentBillingSource};
 use crate::infrastructure::db::{
     PgCodRepository, PgDriverLedgerRepository, PgPaymentIntentRepository,
@@ -66,7 +69,8 @@ struct World {
     sales:    Arc<MarketplaceSaleService>,
     cod:      Arc<CodService>,
     ledger:   MarketplaceLedgerRepo,
-    _broker:  Broker,
+    intake:   Arc<Intake>,
+    broker:   Broker,
 }
 
 async fn world(price: i64, currency: &'static str, has_partner: bool) -> Option<World> {
@@ -90,7 +94,7 @@ async fn world(price: i64, currency: &'static str, has_partner: bool) -> Option<
     ));
     let cod = Arc::new(CodService::new(
         Arc::new(PgCodRepository::new(pool.clone())),
-        intake,
+        intake.clone(),
         Arc::new(KafkaProducer::new(&broker.addr).expect("producer")),
     ));
     Some(World {
@@ -102,7 +106,8 @@ async fn world(price: i64, currency: &'static str, has_partner: bool) -> Option<
         sales,
         cod,
         ledger,
-        _broker: broker,
+        intake,
+        broker,
     })
 }
 
@@ -230,6 +235,87 @@ async fn a_smaller_box_at_the_door() {
     w.picked_up().await.expect("again");
     assert_eq!(w.books().await, (rows(40_000, 4_000), 36_000));
     assert_eq!(w.refund_owed(intent).await, Some(8_500));
+}
+
+#[tokio::test]
+async fn two_calls_at_the_same_time_book_once() {
+    let Some(w) = world(40_000, "AED", true).await else { return };
+    let intent = w.paid_by_card(48_500).await;
+    let (a, b) = tokio::join!(w.picked_up(), w.picked_up());
+    // One may find the other's receipt still unpublished, and is retried.
+    assert!(a.is_ok() || b.is_ok(), "{a:?} {b:?}");
+    w.picked_up().await.expect("retry");
+    assert_eq!(w.books().await, (rows(40_000, 4_000), 36_000));
+    assert_eq!(w.receipts().await, 1);
+    assert_eq!(w.refund_owed(intent).await, Some(8_500));
+}
+
+/// Counts what it is asked to return.
+#[derive(Default)]
+struct Bank(Mutex<Vec<i64>>);
+
+#[async_trait::async_trait]
+impl PaymentGateway for Bank {
+    async fn create_session(&self, _req: CreateSessionRequest<'_>) -> anyhow::Result<GatewaySession> {
+        anyhow::bail!("not used")
+    }
+    fn verify_webhook(&self, _h: &reqwest::header::HeaderMap, _b: &[u8]) -> anyhow::Result<WebhookEvent> {
+        anyhow::bail!("not used")
+    }
+    async fn refund(&self, _order: &str, _payment: &str, cents: i64, _currency: &str) -> anyhow::Result<()> {
+        self.0.lock().expect("bank").push(cents);
+        Ok(())
+    }
+    async fn order_outcome(&self, _order: &str) -> anyhow::Result<OrderOutcome> {
+        anyhow::bail!("not used")
+    }
+    async fn capture(&self, _o: &str, _p: &str, _a: i64, _c: &str) -> anyhow::Result<String> {
+        anyhow::bail!("not used")
+    }
+    async fn void(&self, _order: &str, _payment: &str) -> anyhow::Result<()> {
+        anyhow::bail!("not used")
+    }
+}
+
+#[tokio::test]
+async fn a_repeat_after_the_refund_changes_nothing() {
+    let Some(mut w) = world(40_000, "AED", true).await else { return };
+    let bank = Arc::new(Bank::default());
+    let intents = Arc::new(PgPaymentIntentRepository::new(w.pool.clone()));
+    let refunds = Arc::new(PaymentIntentService::new(
+        intents.clone(),
+        bank.clone(),
+        Arc::new(KafkaProducer::new(&w.broker.addr).expect("producer")),
+    ));
+    w.sales = Arc::new(MarketplaceSaleService::new(
+        intents,
+        Some(refunds),
+        w.intake.clone(),
+        w.ledger.clone(),
+        w.invoices.clone(),
+    ));
+    w.paid_by_card(48_500).await;
+    w.picked_up().await.expect("pickup");
+    w.picked_up().await.expect("again");
+    w.delivered().await.expect("delivered");
+    assert_eq!(*bank.0.lock().expect("bank"), [8_500]);
+    assert_eq!(w.books().await, (rows(40_000, 4_000), 36_000));
+    assert_eq!(w.receipts().await, 1);
+}
+
+#[tokio::test]
+async fn the_books_cannot_be_changed_or_removed() {
+    let Some(w) = world(48_500, "AED", true).await else { return };
+    w.paid_by_card(48_500).await;
+    w.picked_up().await.expect("pickup");
+    for sql in [
+        "UPDATE payments.marketplace_ledger_entries SET amount_cents = 1 WHERE tenant_id = $1",
+        "DELETE FROM payments.marketplace_ledger_entries WHERE tenant_id = $1",
+    ] {
+        let refused = sqlx::query(sql).bind(w.tenant).execute(&w.pool).await.expect_err("refused");
+        assert!(refused.to_string().contains("append-only"), "{refused}");
+    }
+    assert_eq!(w.books().await, (rows(48_500, 4_850), 43_650));
 }
 
 #[tokio::test]

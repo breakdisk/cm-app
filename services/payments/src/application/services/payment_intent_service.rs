@@ -13,6 +13,7 @@ use crate::domain::repositories::{
     payment_gateway::{CreateSessionRequest, GatewayError, OrderOutcome, PaymentAction, PaymentGateway, WebhookEvent},
     PaymentIntentRepository,
 };
+use crate::domain::value_objects::refund_decision::RefundDecision;
 
 /// Hosted-checkout sessions must be completed within this window before the
 /// sweep expires them — matches the design spec's stated 30-minute figure.
@@ -75,12 +76,12 @@ pub enum WebhookError {
 /// condition: retrying the same webhook will never make the row appear.
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
-pub(crate) struct UnknownIntentError(String);
+pub(crate) struct UnknownIntentError(pub(crate) String);
 
 /// The bank could not be asked about an order, so nothing was changed.
 #[derive(Debug, thiserror::Error)]
 #[error("the bank could not be asked about this payment: {0}")]
-pub struct BankUnreachable(anyhow::Error);
+pub struct BankUnreachable(pub(crate) anyhow::Error);
 
 /// How `close_unpaid` left a payment page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -417,7 +418,9 @@ impl PaymentIntentService {
     /// Ends a payment page the customer may still have open. The bank is asked
     /// first, so a payment it already holds is recorded instead of closed over.
     /// One made after this returns `Closed` is recorded as owed back by
-    /// `apply_captured`. Publishes nothing for the close itself.
+    /// `apply_captured`. Publishes nothing for the close itself. A payment
+    /// that stays taken is announced again under the same event id, in case
+    /// the first publish was lost.
     pub async fn close_unpaid(&self, intent_id: Uuid) -> anyhow::Result<CloseOutcome> {
         // A third read, so that a lost race can be seen after two tries.
         for _ in 0..3 {
@@ -426,6 +429,7 @@ impl PaymentIntentService {
             let from = intent.status;
             match from {
                 PaymentIntentStatus::Captured if intent.refund_requested_at.is_none() => {
+                    self.publish_captured(&intent).await?;
                     return Ok(CloseOutcome::Paid);
                 }
                 PaymentIntentStatus::Captured
@@ -466,29 +470,76 @@ impl PaymentIntentService {
         anyhow::bail!("payment intent changed while its page was being closed")
     }
 
-    /// Returns everything paid for an order. `false` means nothing was paid.
-    /// The obligation is recorded before the bank is asked, so a refund that
-    /// does not go through is retried by `sweep_pending_refunds`.
+    /// Returns everything paid for an order and closes its open pages. `false`
+    /// only when nothing was ever paid. Errors with [`BankUnreachable`] while an
+    /// open page cannot be checked; refunds already known are recorded by then.
     pub async fn refund_by_reference(
         &self,
         purpose: &str,
         reference_type: &str,
         reference_id: Uuid,
     ) -> anyhow::Result<bool> {
-        let Some(intent) = self.repo
-            .find_money_taken_by_reference(purpose, reference_type, reference_id)
+        self.return_order_money(purpose, reference_type, reference_id, |_| Ok(RefundDecision::Full))
+            .await
+    }
+
+    /// `refund_by_reference` with the caller deciding how much of each capture
+    /// goes back. Known captures are dealt with before the bank is asked about
+    /// open pages, then whatever closing them found paid.
+    pub async fn return_order_money(
+        &self,
+        purpose: &str,
+        reference_type: &str,
+        reference_id: Uuid,
+        decide: impl Fn(i64) -> anyhow::Result<RefundDecision> + Send + Sync,
+    ) -> anyhow::Result<bool> {
+        let paid_before = self.refund_captures(purpose, reference_type, reference_id, &decide).await?;
+        // Ends because a close that succeeds always leaves the page not open.
+        while let Some(open) = self.repo
+            .find_open_by_reference(purpose, reference_type, reference_id)
             .await?
-        else {
-            return Ok(false);
-        };
-        // Already owed, refunding or refunded: nothing more to ask for.
-        if intent.status == PaymentIntentStatus::Captured && intent.refund_requested_at.is_none() {
-            self.repo.mark_refund_requested(intent.id, None).await?;
-            if let Err(e) = self.refund(intent.id).await {
-                tracing::error!(intent_id = %intent.id, error = %e, "refund by order failed, the sweep retries it");
+        {
+            self.close_unpaid(open.id).await?;
+        }
+        let paid_after = self.refund_captures(purpose, reference_type, reference_id, &decide).await?;
+        Ok(paid_before || paid_after)
+    }
+
+    /// Records a refund for each capture that has none, then asks the bank for
+    /// each. A bank failure is logged: `sweep_pending_refunds` retries it.
+    /// Returns whether anything was ever paid.
+    async fn refund_captures(
+        &self,
+        purpose: &str,
+        reference_type: &str,
+        reference_id: Uuid,
+        decide: &(impl Fn(i64) -> anyhow::Result<RefundDecision> + Send + Sync),
+    ) -> anyhow::Result<bool> {
+        let taken = self.repo
+            .list_money_taken_by_reference(purpose, reference_type, reference_id)
+            .await?;
+        let mut owed = Vec::new();
+        for intent in &taken {
+            if intent.status != PaymentIntentStatus::Captured || intent.refund_requested_at.is_some() {
+                continue;
+            }
+            let cents = match decide(intent.captured_or_full())? {
+                RefundDecision::None => {
+                    tracing::info!(intent_id = %intent.id, "the full amount is retained, nothing to refund");
+                    continue;
+                }
+                RefundDecision::Full => None,
+                RefundDecision::Partial(cents) => Some(cents),
+            };
+            self.repo.mark_refund_requested(intent.id, cents).await?;
+            owed.push(intent.id);
+        }
+        for intent_id in owed {
+            if let Err(e) = self.refund(intent_id).await {
+                tracing::error!(intent_id = %intent_id, error = %e, "refund by order failed, the sweep retries it");
             }
         }
-        Ok(true)
+        Ok(!taken.is_empty())
     }
 
     /// Refunds a captured intent. Two layers guard against ever calling the
@@ -1119,6 +1170,9 @@ mod tests {
         fail_save_for: Mutex<Option<Uuid>>,
         /// `last_gateway_error` per intent, as recorded by `record_claim_error`.
         claim_errors: Mutex<HashMap<Uuid, String>>,
+        /// Written over its row just before the next `save_transition`, as a
+        /// webhook landing between the read and the write would.
+        before_transition: Mutex<Option<PaymentIntent>>,
     }
 
     impl FakeRepo {
@@ -1175,6 +1229,9 @@ mod tests {
                 anyhow::bail!("simulated save failure for intent {}", intent.id);
             }
             let mut intents = self.intents.lock().unwrap();
+            if let Some(changed) = self.before_transition.lock().unwrap().take() {
+                intents.insert(changed.id, changed);
+            }
             match intents.get_mut(&intent.id) {
                 Some(stored) if stored.status == from => {
                     *stored = intent.clone();
@@ -1225,9 +1282,9 @@ mod tests {
                 .cloned())
         }
 
-        async fn find_money_taken_by_reference(&self, purpose: &str, reference_type: &str, reference_id: Uuid) -> anyhow::Result<Option<PaymentIntent>> {
+        async fn list_money_taken_by_reference(&self, purpose: &str, reference_type: &str, reference_id: Uuid) -> anyhow::Result<Vec<PaymentIntent>> {
             Ok(self.intents.lock().unwrap().values()
-                .find(|i| {
+                .filter(|i| {
                     i.purpose == purpose
                         && i.reference_type == reference_type
                         && i.reference_id == reference_id
@@ -1236,7 +1293,8 @@ mod tests {
                             PaymentIntentStatus::Captured | PaymentIntentStatus::Refunding | PaymentIntentStatus::Refunded
                         )
                 })
-                .cloned())
+                .cloned()
+                .collect())
         }
 
         async fn mark_refund_requested(&self, id: Uuid, amount_cents: Option<i64>) -> anyhow::Result<()> {
@@ -1669,6 +1727,24 @@ mod tests {
         out
     }
 
+    /// Envelope ids of every event published so far.
+    fn published_ids(consumer: &BaseConsumer) -> Vec<Uuid> {
+        let mut out = Vec::new();
+        let mut quiet = 0;
+        while quiet < 10 {
+            match consumer.poll(std::time::Duration::from_millis(100)) {
+                Some(Ok(m)) => {
+                    let event: serde_json::Value =
+                        serde_json::from_slice(m.payload().expect("payload")).expect("json");
+                    out.push(event["id"].as_str().expect("id").parse().expect("uuid"));
+                    quiet = 0;
+                }
+                _ => quiet += 1,
+            }
+        }
+        out
+    }
+
     fn closed_intent(repo: &FakeRepo, status: PaymentIntentStatus) -> Uuid {
         let mut intent = make_intent(Uuid::new_v4()).with_gateway_order_ref("order-late".into());
         intent.status = status;
@@ -1871,7 +1947,10 @@ mod tests {
         assert_eq!(svc.close_unpaid(id).await.unwrap(), CloseOutcome::Paid);
 
         assert_eq!(repo.get(id).status, PaymentIntentStatus::Captured);
-        assert_eq!(published(&events), vec![topics::PAYMENT_INTENT_CAPTURED.to_string()]);
+        // Announced more than once, always as the same event.
+        let ids = published_ids(&events);
+        assert!(!ids.is_empty());
+        assert!(ids.iter().all(|e| *e == PaymentIntentService::event_id(id, "captured")), "{ids:?}");
     }
 
     #[tokio::test]
@@ -1974,9 +2053,6 @@ mod tests {
         let gateway = Arc::new(FakeGateway::new());
         let svc = service(repo.clone(), gateway.clone());
 
-        // Still unpaid.
-        assert!(!svc.refund_by_reference("shipping_fee", "shipment", order).await.unwrap());
-
         let mut paid = repo.get(id);
         paid.capture("pay-1".into()).unwrap();
         repo.seed(paid);
@@ -1994,6 +2070,93 @@ mod tests {
             assert!(svc.refund_by_reference("shipping_fee", "shipment", order).await.unwrap());
         }
         assert_eq!(gateway.refund_calls(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_refund_by_order_closes_the_open_page_of_an_unpaid_order() {
+        let repo = Arc::new(FakeRepo::default());
+        let (id, order) = open_intent(&repo);
+        let svc = service(repo.clone(), Arc::new(FakeGateway::new()));
+
+        assert!(!svc.refund_by_reference("shipping_fee", "shipment", order).await.unwrap());
+
+        assert_eq!(repo.get(id).status, PaymentIntentStatus::Expired);
+    }
+
+    #[tokio::test]
+    async fn every_payment_of_an_order_is_refunded() {
+        let repo = Arc::new(FakeRepo::default());
+        let order = Uuid::new_v4();
+        let ids: Vec<Uuid> = ["pay-1", "pay-2"]
+            .into_iter()
+            .map(|payment| {
+                let mut intent = make_intent(Uuid::new_v4());
+                intent.reference_id = order;
+                intent.capture(payment.into()).unwrap();
+                let id = intent.id;
+                repo.seed(intent);
+                id
+            })
+            .collect();
+        let gateway = Arc::new(FakeGateway::new());
+
+        assert!(service(repo.clone(), gateway.clone())
+            .refund_by_reference("shipping_fee", "shipment", order)
+            .await
+            .unwrap());
+
+        assert_eq!(gateway.refund_calls(), 2);
+        for id in ids {
+            assert_eq!(repo.get(id).status, PaymentIntentStatus::Refunded);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_known_payment_is_refunded_even_when_an_open_page_cannot_be_checked() {
+        let repo = Arc::new(FakeRepo::default());
+        let (_, order) = open_intent(&repo);
+        let mut paid = make_intent(Uuid::new_v4());
+        paid.reference_id = order;
+        paid.capture("pay-1".into()).unwrap();
+        let paid_id = paid.id;
+        repo.seed(paid);
+        let gateway = Arc::new(FakeGateway::new().with_outcome(Err("gateway unreachable".into())));
+
+        let err = service(repo.clone(), gateway)
+            .refund_by_reference("shipping_fee", "shipment", order)
+            .await
+            .unwrap_err();
+
+        assert!(err.downcast_ref::<BankUnreachable>().is_some());
+        assert!(repo.get(paid_id).refund_requested_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_close_that_loses_the_race_reads_the_row_again() {
+        for turned_paid in [true, false] {
+            let repo = Arc::new(FakeRepo::default());
+            let (id, _) = open_intent(&repo);
+            let mut changed = repo.get(id);
+            if turned_paid {
+                changed.capture("pay-raced".into()).unwrap();
+            } else {
+                changed.expire().unwrap();
+            }
+            *repo.before_transition.lock().unwrap() = Some(changed);
+            let (svc, events) = observed(repo.clone(), Arc::new(FakeGateway::new()));
+
+            let outcome = svc.close_unpaid(id).await.unwrap();
+
+            if turned_paid {
+                assert_eq!(outcome, CloseOutcome::Paid);
+                assert_eq!(repo.get(id).status, PaymentIntentStatus::Captured);
+                assert_eq!(published(&events), vec![topics::PAYMENT_INTENT_CAPTURED.to_string()]);
+            } else {
+                assert_eq!(outcome, CloseOutcome::Closed);
+                assert_eq!(repo.get(id).status, PaymentIntentStatus::Expired);
+                assert_eq!(published(&events), Vec::<String>::new());
+            }
+        }
     }
 
     // ── create_intent ────────────────────────────────────────────────────────

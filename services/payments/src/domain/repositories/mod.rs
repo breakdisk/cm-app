@@ -366,15 +366,15 @@ pub trait PaymentIntentRepository: Send + Sync {
         reference_id: Uuid,
     ) -> anyhow::Result<Option<PaymentIntent>>;
 
-    /// The intent for a (purpose, reference) on which money was taken:
-    /// `captured`, `refunding` or `refunded`. One with no refund recorded
-    /// comes first. One query, so a refund in progress cannot slip between two.
-    async fn find_money_taken_by_reference(
+    /// Every intent for a (purpose, reference) on which money was taken:
+    /// `captured`, `refunding` or `refunded`. Empty means nothing was ever
+    /// paid. One query, so a refund in progress cannot slip between two.
+    async fn list_money_taken_by_reference(
         &self,
         purpose: &str,
         reference_type: &str,
         reference_id: Uuid,
-    ) -> anyhow::Result<Option<PaymentIntent>>;
+    ) -> anyhow::Result<Vec<PaymentIntent>>;
 
     /// Durably records that a refund is owed for this intent — written
     /// BEFORE the gateway call is attempted (`ShipmentCancelledConsumer`

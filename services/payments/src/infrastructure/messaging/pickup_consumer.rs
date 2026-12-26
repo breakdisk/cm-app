@@ -112,7 +112,8 @@ pub(crate) async fn handle_pickup_captured(
         tracing::debug!(pop_id = %payload.pop_id, "pickup.captured — no cash reported");
     }
 
-    sales.settle(payload.tenant_id, payload.shipment_id, tenant_code, paid_at).await?;
+    let cash = payload.cash_collected_cents.unwrap_or(0).max(0);
+    sales.settle(payload.tenant_id, payload.shipment_id, tenant_code, paid_at, Some(cash)).await?;
     Ok(())
 }
 
