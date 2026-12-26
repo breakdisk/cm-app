@@ -1500,6 +1500,18 @@ async fn staff_cancelling_a_card_order_before_it_is_done_refunds_it_once() {
 }
 
 #[tokio::test]
+async fn a_card_order_cancelled_before_it_was_paid_is_not_reopened() {
+    let (c, _) = card_ctx().await;
+    let t = token(&c, "customer", Uuid::new_v4(), None);
+    let order = card_ordered(&c, &t, "k1").await;
+    let visit = uuid_of(&order["packing"]["shipment_id"]);
+    set_by_staff(&c, visit, ShipmentStatus::Cancelled).await.expect("cancelled");
+    let refused = set_by_staff(&c, visit, ShipmentStatus::Confirmed).await;
+    assert!(matches!(refused, Err(AppError::BusinessRule(_))), "{refused:?}");
+    assert_eq!(status_of(&c, visit), ShipmentStatus::Cancelled);
+}
+
+#[tokio::test]
 async fn staff_cannot_cancel_a_card_order_already_booked_for_the_partner() {
     let (c, _) = card_ctx().await;
     let t = token(&c, "customer", Uuid::new_v4(), None);
@@ -1510,9 +1522,9 @@ async fn staff_cannot_cancel_a_card_order_already_booked_for_the_partner() {
     pay(&c, &sent["id"]).await;
     let id = uuid_of(&sent["id"]);
 
-    // Picked up once, then failed: only the timeline says so.
+    // Collected once, then failed: only the timeline says so, here without the pickup step.
     edit_shipment(&c, id, |s| s.status = ShipmentStatus::Failed);
-    c.repo.timeline.lock().unwrap().insert((id, "picked_up".into()));
+    c.repo.timeline.lock().unwrap().insert((id, "at_hub".into()));
     for (shipment, now) in [(visit, ShipmentStatus::Delivered), (id, ShipmentStatus::Failed)] {
         let refused = set_by_staff(&c, shipment, ShipmentStatus::Cancelled).await;
         assert!(matches!(refused, Err(AppError::BusinessRule(_))), "{refused:?}");

@@ -18,7 +18,8 @@ pub struct PgBoxOrderRepository {
 const SELECT: &str = "SELECT b.*, s.awb AS packing_awb, s.status AS packing_status,
         s.payment_status, s.fee_cents, s.booking_amount_cents, s.checkout_url, s.created_at AS booked_at,
         EXISTS (SELECT 1 FROM order_intake.shipment_events e
-                 WHERE e.shipment_id = s.id AND e.to_status = 'picked_up') AS picked_up
+                 WHERE e.shipment_id = s.id AND e.to_status IN ('picked_up', 'in_transit', 'at_hub', 'out_for_delivery',
+                       'delivery_attempted', 'delivered', 'partial_delivery', 'piece_exception', 'customs_hold')) AS picked_up
    FROM order_intake.box_orders b
    LEFT JOIN order_intake.shipments s ON s.id = b.packing_shipment_id AND s.tenant_id = b.tenant_id";
 
@@ -104,7 +105,8 @@ impl PgBoxOrderRepository {
                     s.status, s.payment_status, s.fee_cents, s.booking_amount_cents, s.checkout_url,
                     s.created_at AS booked_at,
                     EXISTS (SELECT 1 FROM order_intake.shipment_events e
-                             WHERE e.shipment_id = s.id AND e.to_status = 'picked_up') AS picked_up
+                             WHERE e.shipment_id = s.id AND e.to_status IN ('picked_up', 'in_transit', 'at_hub', 'out_for_delivery',
+                       'delivery_attempted', 'delivered', 'partial_delivery', 'piece_exception', 'customs_hold')) AS picked_up
                FROM order_intake.box_order_boxes x
                LEFT JOIN order_intake.shipments s ON s.id = x.shipment_id AND s.tenant_id = x.tenant_id
               WHERE x.tenant_id = $1 AND x.order_id = ANY($2)

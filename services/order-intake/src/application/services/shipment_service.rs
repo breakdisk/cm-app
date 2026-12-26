@@ -113,6 +113,13 @@ pub struct StatusChange {
     pub cancel_event: Option<serde_json::Value>,
 }
 
+/// The statuses a shipment has only once the driver has collected it. A step
+/// can be missing from the timeline, so any of them counts.
+pub const COLLECTED: [&str; 9] = [
+    "picked_up", "in_transit", "at_hub", "out_for_delivery", "delivery_attempted",
+    "delivered", "partial_delivery", "piece_exception", "customs_hold",
+];
+
 impl StatusChange {
     /// A change made through this service, by whoever is acting.
     fn by(event_type: &'static str, acting_as: &ActingAs) -> Self {
@@ -2101,9 +2108,10 @@ impl ShipmentService {
     ) -> AppResult<()> {
         let paid = shipment.payment_status == PaymentRequirement::Paid;
         let old_status = shipment.status;
-        if paid && old_status == ShipmentStatus::Cancelled && new_status != ShipmentStatus::Cancelled {
+        // Paid or not yet: its cancellation closed the bank page and returns the money.
+        if old_status == ShipmentStatus::Cancelled && new_status != ShipmentStatus::Cancelled {
             return Err(AppError::BusinessRule(
-                "This order was cancelled and its card payment returned, so it cannot be reopened".into(),
+                "This card order was cancelled, so it cannot be reopened. The customer must order again.".into(),
             ));
         }
         if new_status == ShipmentStatus::Cancelled && old_status != ShipmentStatus::Cancelled {
@@ -2121,7 +2129,7 @@ impl ShipmentService {
                         | ShipmentStatus::Failed
                         | ShipmentStatus::Returned
                 );
-                (&["picked_up"], now)
+                (&COLLECTED, now)
             };
             let done = now || self.repo.reached(shipment.id.inner(), done).await.map_err(AppError::Internal)?;
             if done && paid {
