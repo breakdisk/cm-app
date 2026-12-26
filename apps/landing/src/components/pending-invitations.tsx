@@ -38,7 +38,7 @@ export function PendingInvitations({ idToken, invitations, onCancel }: Pending &
           <span className="min-w-0">Join {i.company} as {roleLabel(i.role)}?</span>
         </button>
       ))}
-      <button type="button" onClick={onCancel} className="text-xs text-white/50 underline hover:text-white focus-visible:outline focus-visible:outline-2 focus-visible:outline-cyan-neon">
+      <button type="button" onClick={onCancel} className="min-h-11 text-xs text-white/50 underline hover:text-white focus-visible:outline focus-visible:outline-2 focus-visible:outline-cyan-neon">
         Use a different account
       </button>
     </div>

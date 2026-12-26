@@ -67,7 +67,7 @@ function JoinInner() {
       <>
         <h1 className="mb-3 text-2xl font-bold text-white font-heading">Invitation</h1>
         <Alert>{page.sentence}</Alert>
-        <a href="/login" className="text-sm text-cyan-neon underline">Already joined? Sign in</a>
+        <a href="/login" className="inline-flex min-h-11 items-center text-sm text-cyan-neon underline focus-visible:outline focus-visible:outline-2 focus-visible:outline-cyan-neon">Already joined? Sign in</a>
       </>
     );
   }
