@@ -6,6 +6,7 @@ use logisticos_events::{Event, payloads::{AwbIssued, ShipmentCreated}, topics};
 use logisticos_errors::{AppError, AppResult};
 use logisticos_types::{
     awb::ServiceCode,
+    local_day::day_start,
     ShipmentId, MerchantId, CustomerId, Money, Currency, ShipmentStatus, TenantId,
 };
 use crate::domain::value_objects::cancel_authority::{may_act_on, ActingAs};
@@ -53,7 +54,7 @@ use crate::{
                 DiscountRequest, Discounter, KindSigns, NoDiscount, Price, PriceInput, PriceRow,
                 FreightMode, PIECES_NOT_ALLOWED,
             },
-            box_order::{check_visit_day, offset_for, with_credit},
+            box_order::{check_visit_day, with_credit},
             box_offer::{
                 boxes_of, chosen_offer, BookedPartner, BoxOfferQuery, BoxPricer, BoxSpec, NoBoxPricer, OfferFrom,
                 OfferTo,
@@ -395,13 +396,13 @@ pub(crate) fn check_address_parts(
     Ok(())
 }
 
-/// The destination as it will be stored. Without a pin, the geocoder's answer
+/// An address as it will be stored. Without a pin, the geocoder's answer
 /// stands (and its failure is the booking's failure, as before). With one, the
 /// coordinates are the customer's and the source says so; the geocoder still
 /// supplies the normalised text and the quality. The pin does not make the
 /// address text more precise, so quality is not raised. If the geocoder fails
 /// the pin still applies, with quality UNKNOWN.
-pub(crate) fn resolve_destination(
+pub(crate) fn resolve_pinned(
     input: &crate::application::commands::AddressInput,
     pin: Option<logisticos_types::Coordinates>,
     geocoded: anyhow::Result<crate::domain::value_objects::GeocodedAddress>,
@@ -790,10 +791,15 @@ impl ShipmentService {
         // ── Normalize and geocode addresses ──────────────────────────────────
         // Checked before any network call.
         let pin = customer_pin(&cmd.destination).map_err(AppError::Validation)?;
+        let origin_pin = customer_pin(&cmd.origin).map_err(AppError::Validation)?;
         check_address_parts(&cmd.destination).map_err(AppError::Validation)?;
-        let origin      = self.normalizer.normalize(&cmd.origin).await.map_err(AppError::Internal)?;
+        // A pin on the sender's address is where the driver goes too.
+        let origin_geocoded = self.normalizer.normalize_detailed(&cmd.origin).await;
+        let origin = resolve_pinned(&cmd.origin, origin_pin, origin_geocoded, Utc::now())
+            .map_err(AppError::Internal)?
+            .address;
         let geocoded = self.normalizer.normalize_detailed(&cmd.destination).await;
-        let destination_geocoded = resolve_destination(&cmd.destination, pin, geocoded, Utc::now())
+        let destination_geocoded = resolve_pinned(&cmd.destination, pin, geocoded, Utc::now())
             .map_err(AppError::Internal)?;
         let dest_parts = crate::domain::value_objects::AddressParts {
             building: cmd.destination.building.clone(),
@@ -1131,12 +1137,7 @@ impl ShipmentService {
         };
         // A chosen day is where the delivery promise starts. It is not a
         // schedule: that would switch on the cancellation fees of a move.
-        let visit_start = cmd.visit_on.and_then(|day| {
-            use chrono::TimeZone;
-            let midnight = day.and_hms_opt(0, 0, 0)?;
-            let local = offset_for(&cmd.origin.country_code).from_local_datetime(&midnight).single();
-            local.map(|t| t.with_timezone(&Utc))
-        });
+        let visit_start = cmd.visit_on.map(|day| day_start(day, &cmd.origin.country_code));
 
         // ── Build shipment record ─────────────────────────────────────────────
         let mut shipment = Shipment {
@@ -1771,7 +1772,7 @@ mod pin_tests {
     fn pin_overrides_geocoder_and_marks_customer_pin() {
         let i = input(Some(25.0803), Some(55.1403));
         let pin = customer_pin(&i).expect("valid");
-        let out = resolve_destination(&i, pin, geocoded(), Utc::now()).expect("ok");
+        let out = resolve_pinned(&i, pin, geocoded(), Utc::now()).expect("ok");
         assert_eq!(out.address.coordinates, Some(Coordinates { lat: 25.0803, lng: 55.1403 }));
         assert_eq!(out.address.line1, "Marina Tower, Dubai", "the geocoder still supplies the text");
         assert_eq!(out.geocoding.source.as_deref(), Some("customer_pin"));
@@ -1786,7 +1787,7 @@ mod pin_tests {
     fn pin_survives_a_geocoder_failure() {
         let i = input(Some(25.0803), Some(55.1403));
         let pin = customer_pin(&i).expect("valid");
-        let out = resolve_destination(&i, pin, Err(anyhow::anyhow!("down")), Utc::now()).expect("ok");
+        let out = resolve_pinned(&i, pin, Err(anyhow::anyhow!("down")), Utc::now()).expect("ok");
         assert_eq!(out.address.coordinates, Some(Coordinates { lat: 25.0803, lng: 55.1403 }));
         assert_eq!(out.geocoding.quality, GeocodeQuality::Unknown);
         assert_eq!(out.geocoding.source.as_deref(), Some("customer_pin"));
@@ -1815,12 +1816,12 @@ mod pin_tests {
     fn booking_without_a_pin_is_unchanged() {
         let i = input(None, None);
         assert_eq!(customer_pin(&i), Ok(None));
-        let out = resolve_destination(&i, None, geocoded(), Utc::now()).expect("ok");
+        let out = resolve_pinned(&i, None, geocoded(), Utc::now()).expect("ok");
         assert_eq!(out.address.coordinates, Some(Coordinates { lat: 25.0, lng: 55.0 }));
         assert_eq!(out.geocoding.source.as_deref(), Some("provider"));
         assert_eq!(out.geocoding.place_id.as_deref(), Some("p1"));
         // and a geocoder failure is still the booking's failure
-        assert!(resolve_destination(&i, None, Err(anyhow::anyhow!("down")), Utc::now()).is_err());
+        assert!(resolve_pinned(&i, None, Err(anyhow::anyhow!("down")), Utc::now()).is_err());
     }
 
     #[test]

@@ -1,6 +1,7 @@
 pub mod awb;
 pub mod geocode_quality;
 pub mod invoice;
+pub mod local_day;
 
 pub use geocode_quality::GeocodeQuality;
 pub use awb::{Awb, ChildAwb, AwbError, ServiceCode, TenantCode};
