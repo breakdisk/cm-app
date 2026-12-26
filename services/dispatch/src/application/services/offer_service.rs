@@ -322,8 +322,8 @@ impl OfferService {
         }
         if let Some(t) = queue_item.not_before.filter(|t| *t > Utc::now()) {
             return Err(AppError::BusinessRule(format!(
-                "Shipment {shipment_id} is rescheduled for {} — it cannot be offered before then",
-                t.date_naive()
+                "Shipment {shipment_id} is planned for {} — it cannot be offered before then",
+                logisticos_types::local_day::day_begun_at(t)
             )));
         }
 

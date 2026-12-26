@@ -580,9 +580,9 @@ impl DriverAssignmentService {
         }
         if let Some(t) = queue_item.not_before.filter(|t| *t > chrono::Utc::now()) {
             return Err(AppError::BusinessRule(format!(
-                "Shipment {} is rescheduled for {} — it cannot be dispatched before then",
+                "Shipment {} is planned for {} — it cannot be dispatched before then",
                 cmd.shipment_id,
-                t.date_naive()
+                logisticos_types::local_day::day_begun_at(t)
             )));
         }
         // A home move is a named lead's: the one who claimed it, or one ops
