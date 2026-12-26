@@ -290,7 +290,7 @@ export function ShipmentDetailPanel({ shipment, onClose, onActionComplete, onShi
       setShowOverride(false);
       onActionComplete?.();
     } catch (e: unknown) {
-      setActionError(e instanceof Error ? e.message : "Override failed");
+      setActionError(failureMessage(e, "Override failed"));
     } finally {
       setActionBusy(false);
     }
@@ -854,12 +854,17 @@ export function ShipmentDetailPanel({ shipment, onClose, onActionComplete, onShi
                         className="w-full rounded-lg border border-glass-border bg-glass-100 px-3 py-1.5 text-xs font-mono text-white outline-none focus:border-purple-500/50 transition-colors"
                       >
                         <option value="" disabled className="bg-canvas">Select status…</option>
-                        {ALL_STATUSES.map((s) => (
+                        {ALL_STATUSES.filter((s) => s !== "cancelled" || canCancel).map((s) => (
                           <option key={s} value={s} className="bg-canvas capitalize">
                             {s.replace(/_/g, " ")}
                           </option>
                         ))}
                       </select>
+                      {overrideStatus === "cancelled" && (
+                        <p className="mt-2 text-xs text-amber-400">
+                          The driver&apos;s job is cancelled too. This cannot be undone.
+                        </p>
+                      )}
                     </div>
                     <div className="flex gap-2">
                       <button

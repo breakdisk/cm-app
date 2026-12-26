@@ -1539,7 +1539,7 @@ async fn staff_cannot_cancel_a_card_order_already_booked_for_the_partner() {
 }
 
 #[tokio::test]
-async fn staff_cancelling_a_cash_order_is_as_before() {
+async fn staff_cancelling_a_cash_order_stops_the_driver_and_it_stays_cancelled() {
     let (c, _) = card_ctx().await;
     let t = token(&c, "customer", Uuid::new_v4(), None);
     let mut body = card_body("k1");
@@ -1547,9 +1547,11 @@ async fn staff_cancelling_a_cash_order_is_as_before() {
     let (status, order) = send(&c, &t, "POST", "/v1/box-orders", &body).await;
     assert_eq!(status, 201, "{order}");
     let visit = uuid_of(&order["packing"]["shipment_id"]);
-    for status in [ShipmentStatus::Cancelled, ShipmentStatus::Pending, ShipmentStatus::Delivered, ShipmentStatus::Cancelled] {
-        set_by_staff(&c, visit, status).await.expect("override");
-        assert_eq!(status_of(&c, visit), status);
+    for _ in 0..2 {
+        set_by_staff(&c, visit, ShipmentStatus::Cancelled).await.expect("cancelled");
     }
-    assert!(cancellations(&c).is_empty());
+    assert_eq!(cancellations(&c).len(), 1);
+    let refused = set_by_staff(&c, visit, ShipmentStatus::Pending).await;
+    assert!(matches!(refused, Err(AppError::BusinessRule(_))), "{refused:?}");
+    assert_eq!(status_of(&c, visit), ShipmentStatus::Cancelled);
 }

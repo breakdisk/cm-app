@@ -739,6 +739,23 @@ impl ShipmentRepository for PgShipmentRepository {
         })
     }
 
+    fn reached<'a>(
+        &'a self,
+        shipment_id: Uuid,
+        statuses: &'a [&'a str],
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<bool>> + Send + 'a>> {
+        Box::pin(async move {
+            Ok(sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM order_intake.shipment_events
+                  WHERE shipment_id = $1 AND to_status = ANY($2))",
+            )
+            .bind(shipment_id)
+            .bind(statuses)
+            .fetch_one(&self.pool)
+            .await?)
+        })
+    }
+
     fn save_booking<'a>(
         &'a self,
         s: &'a Shipment,
@@ -908,23 +925,6 @@ impl ShipmentRepository for PgShipmentRepository {
         shipment_id: Uuid,
     ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>> {
         Box::pin(card_payment::clear_held(&self.pool, shipment_id))
-    }
-
-    fn reached<'a>(
-        &'a self,
-        shipment_id: Uuid,
-        statuses: &'a [&'a str],
-    ) -> Pin<Box<dyn Future<Output = anyhow::Result<bool>> + Send + 'a>> {
-        Box::pin(async move {
-            Ok(sqlx::query_scalar(
-                "SELECT EXISTS (SELECT 1 FROM order_intake.shipment_events
-                  WHERE shipment_id = $1 AND to_status = ANY($2))",
-            )
-            .bind(shipment_id)
-            .bind(statuses)
-            .fetch_one(&self.pool)
-            .await?)
-        })
     }
 
     fn checkout_url<'a>(

@@ -11,7 +11,7 @@ use logisticos_types::{
 };
 use crate::domain::value_objects::cancel_authority::{may_act_on, ActingAs};
 use crate::infrastructure::http::CloseOutcome;
-use crate::domain::value_objects::cancellation_policy::{quote_cancellation, CancelTier, CancellationPolicy};
+use crate::domain::value_objects::cancellation_policy::{quote_cancellation, quote_collected, CancelTier, CancellationPolicy};
 
 /// Refuse a by-id action the caller has no authority over.
 ///
@@ -106,7 +106,7 @@ pub struct StatusChange {
     pub reason:      Option<String>,
     pub is_override: bool,
     /// The status the caller's rule was checked against. The change is refused
-    /// when the shipment has left it since. `None` for an override.
+    /// when the shipment has left it since.
     pub only_from:   Option<ShipmentStatus>,
     /// `shipment.cancelled`, to be sent with this change by a repository that
     /// stores it (`outboxes_cancellations`).
@@ -119,6 +119,18 @@ pub const COLLECTED: [&str; 9] = [
     "picked_up", "in_transit", "at_hub", "out_for_delivery", "delivery_attempted",
     "delivered", "partial_delivery", "piece_exception", "customs_hold",
 ];
+
+fn was_collected(status: ShipmentStatus) -> bool {
+    !matches!(
+        status,
+        ShipmentStatus::Pending
+            | ShipmentStatus::Confirmed
+            | ShipmentStatus::PickupAssigned
+            | ShipmentStatus::Failed
+            | ShipmentStatus::Cancelled
+            | ShipmentStatus::Returned
+    )
+}
 
 impl StatusChange {
     /// A change made through this service, by whoever is acting.
@@ -134,6 +146,10 @@ impl StatusChange {
 /// The tenant an event about this shipment belongs to.
 fn cmd_tenant_of(s: &Shipment) -> uuid::Uuid {
     s.tenant_id.inner()
+}
+
+fn just_changed() -> AppError {
+    AppError::Conflict("The shipment's status has just changed. Check it and try again.".into())
 }
 
 fn cancelled_event(shipment: &Shipment, data: serde_json::Value) -> Event<serde_json::Value> {
@@ -174,6 +190,15 @@ pub trait ShipmentRepository: Send + Sync {
         &'a self,
         _tenant_id: uuid::Uuid,
         _shipment_id: uuid::Uuid,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<bool>> + Send + 'a>> {
+        Box::pin(async { Ok(false) })
+    }
+
+    /// Whether the timeline shows the shipment ever had one of these statuses.
+    fn reached<'a>(
+        &'a self,
+        _shipment_id: uuid::Uuid,
+        _statuses: &'a [&'a str],
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<bool>> + Send + 'a>> {
         Box::pin(async { Ok(false) })
     }
@@ -355,15 +380,6 @@ pub trait ShipmentRepository: Send + Sync {
             }
             Ok(())
         })
-    }
-
-    /// Whether the timeline shows the shipment ever had one of these statuses.
-    fn reached<'a>(
-        &'a self,
-        _shipment_id: uuid::Uuid,
-        _statuses: &'a [&'a str],
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<bool>> + Send + 'a>> {
-        Box::pin(async { Ok(false) })
     }
 
     /// The bank page stored at booking.
@@ -1679,7 +1695,8 @@ impl ShipmentService {
         Ok(CreateShipmentResult { shipment, checkout_url, fee, discounts_unavailable })
     }
 
-    /// What cancelling now would cost: the policy's tier on the booked total,
+    /// What cancelling now would cost: all that was paid online once the
+    /// parcel was collected, before that the policy's tier on the booked total,
     /// and on a whole-home move the survey deposit it keeps on top. One
     /// calculation for the preview and the cancellation both.
     pub async fn cancellation_quote(
@@ -1688,6 +1705,15 @@ impl ShipmentService {
         now: chrono::DateTime<Utc>,
     ) -> AppResult<(crate::domain::value_objects::cancellation_policy::CancellationQuote, i64)> {
         use crate::domain::value_objects::home_move::{home_retention_bps, survey_retained_cents};
+        let id = shipment.id.inner();
+        // Only what was paid online can be kept. By its timeline too: it may
+        // have been given another status since the pickup.
+        if shipment.payment_status == PaymentRequirement::Paid
+            && (was_collected(shipment.status)
+                || self.repo.reached(id, &COLLECTED).await.map_err(AppError::Internal)?)
+        {
+            return Ok((quote_collected(shipment.booking_amount_cents), 0));
+        }
         let mut quote = quote_cancellation(&self.cancellation_policy, shipment.scheduled_pickup_at, now, shipment.booking_amount_cents);
         if shipment.service_type != ServiceType::HomeMove {
             return Ok((quote, 0));
@@ -1717,7 +1743,7 @@ impl ShipmentService {
         if self.repo.save_status(shipment, change).await.map_err(AppError::Internal)? {
             return Ok(());
         }
-        Err(AppError::Conflict("The shipment's status has just changed. Check it and try again.".into()))
+        Err(just_changed())
     }
 
     pub async fn cancel(&self, cmd: CancelShipmentCommand) -> AppResult<()> {
@@ -1734,11 +1760,22 @@ impl ShipmentService {
         }
         self.refuse_if_booked(&shipment).await?;
 
-        // Every cancellation is priced, even when the price is nothing. An
-        // unscheduled one carries no retention, which payments reads as a full
-        // refund: exactly what every cancellation was before the policy existed.
-        let (quote, survey_kept) = self.cancellation_quote(&shipment, Utc::now()).await?;
-        let mut data = serde_json::json!({ "shipment_id": shipment.id.inner(), "reason": cmd.reason });
+        let data = self.priced_cancellation(&shipment, &cmd.reason).await?;
+        let change = StatusChange::by("status_changed", &cmd.acting_as);
+        if !self.save_cancelled(&mut shipment, change, data).await? {
+            return Err(just_changed());
+        }
+        Ok(())
+    }
+
+    /// What `shipment.cancelled` says about the money.
+    ///
+    /// Every cancellation is priced, even when the price is nothing. An
+    /// unscheduled one carries no retention, which payments reads as a full
+    /// refund: exactly what every cancellation was before the policy existed.
+    async fn priced_cancellation(&self, shipment: &Shipment, reason: &str) -> AppResult<serde_json::Value> {
+        let mut data = serde_json::json!({ "shipment_id": shipment.id.inner(), "reason": reason });
+        let (quote, survey_kept) = self.cancellation_quote(shipment, Utc::now()).await?;
         if survey_kept > 0 {
             // Inside the retention above; stated apart so the lead's survey
             // pay can be traced to it.
@@ -1752,27 +1789,7 @@ impl ShipmentService {
                 .as_deref()
                 .unwrap_or(&self.cancellation_policy.version));
         }
-
-        let event = cancelled_event(&shipment, data);
-        let payload = serde_json::to_value(&event).map_err(|e| AppError::Internal(e.into()))?;
-
-        let only_from = Some(shipment.status);
-        shipment.status     = ShipmentStatus::Cancelled;
-        shipment.updated_at = Utc::now();
-        let change = StatusChange {
-            only_from,
-            cancel_event: Some(payload.clone()),
-            ..StatusChange::by("status_changed", &cmd.acting_as)
-        };
-        self.move_status(&shipment, change).await?;
-        if !self.repo.outboxes_cancellations() {
-            self.publisher
-                .publish(topics::SHIPMENT_CANCELLED, &shipment.id.to_string(), &payload.to_string())
-                .await
-                .map_err(AppError::Internal)?;
-        }
-
-        Ok(())
+        Ok(data)
     }
 
     /// Whether the driver did what a card order paid for: a packing visit
@@ -1788,16 +1805,7 @@ impl ShipmentService {
             let now = matches!(shipment.status, ShipmentStatus::Delivered | ShipmentStatus::PartialDelivery);
             (&["delivered", "partial_delivery"], now)
         } else {
-            let now = !matches!(
-                shipment.status,
-                ShipmentStatus::Pending
-                    | ShipmentStatus::Confirmed
-                    | ShipmentStatus::PickupAssigned
-                    | ShipmentStatus::Failed
-                    | ShipmentStatus::Returned
-                    | ShipmentStatus::Cancelled
-            );
-            (&COLLECTED, now)
+            (&COLLECTED, was_collected(shipment.status))
         };
         Ok(now || self.repo.reached(id, steps).await.map_err(AppError::Internal)?)
     }
@@ -1837,22 +1845,23 @@ impl ShipmentService {
         }
         self.refuse_if_booked(&shipment).await?;
         let change = StatusChange::by("status_changed", acting_as);
-        if !self.save_cancelled(&mut shipment, change, reason).await? {
+        // No retention: all of it goes back.
+        let data = serde_json::json!({ "shipment_id": shipment_id, "reason": reason });
+        if !self.save_cancelled(&mut shipment, change, data).await? {
             return Err(planned());
         }
         Ok(())
     }
 
-    /// Cancels a shipment from the status it was read in, with a
-    /// `shipment.cancelled` that states no retention: payments returns all of
-    /// it. `false`: it has left that status, and nothing was written.
+    /// Cancels a shipment from the status it was read in and tells dispatch, the
+    /// driver, payments and promotions, with `data` as `shipment.cancelled`.
+    /// `false`: it has left that status, and nothing was written.
     async fn save_cancelled(
         &self,
         shipment: &mut Shipment,
         change: StatusChange,
-        reason: &str,
+        data: serde_json::Value,
     ) -> AppResult<bool> {
-        let data = serde_json::json!({ "shipment_id": shipment.id.inner(), "reason": reason });
         let payload = serde_json::to_value(cancelled_event(shipment, data))
             .map_err(|e| AppError::Internal(e.into()))?;
         let only_from = Some(shipment.status);
@@ -2114,7 +2123,7 @@ impl ShipmentService {
         reason: Option<String>,
     ) -> AppResult<()> {
         let id = ShipmentId::from_uuid(shipment_id);
-        let mut shipment = self.repo.find_by_id(&id).await.map_err(AppError::Internal)?
+        let shipment = self.repo.find_by_id(&id).await.map_err(AppError::Internal)?
             .ok_or(AppError::NotFound { resource: "Shipment", id: shipment_id.to_string() })?;
         authorize_shipment(acting_as, &shipment)?;
 
@@ -2124,9 +2133,7 @@ impl ShipmentService {
         if self.repo.checkout_url(shipment_id).await.map_err(AppError::Internal)?.is_some() {
             self.override_card_order(shipment, new_status, change).await?;
         } else {
-            shipment.status     = new_status;
-            shipment.updated_at = Utc::now();
-            self.move_status(&shipment, change).await?;
+            self.override_ordinary(shipment, new_status, change).await?;
         }
 
         tracing::info!(
@@ -2137,6 +2144,45 @@ impl ShipmentService {
             "Admin status override"
         );
         Ok(())
+    }
+
+    /// A status set by staff on any other shipment.
+    async fn override_ordinary(
+        &self,
+        mut shipment: Shipment,
+        new_status: ShipmentStatus,
+        change: StatusChange,
+    ) -> AppResult<()> {
+        let old_status = shipment.status;
+        // Dispatch and the driver app never take a cancelled shipment back, so
+        // reopened it would wait for a driver for ever. A parcel the driver
+        // still had can come back, and is then still a cancelled one.
+        if !matches!(new_status, ShipmentStatus::Cancelled | ShipmentStatus::Returned)
+            && (old_status == ShipmentStatus::Cancelled
+                || self.repo.reached(shipment.id.inner(), &["cancelled"]).await.map_err(AppError::Internal)?)
+        {
+            return Err(AppError::BusinessRule(
+                "A cancelled shipment cannot be reopened. Book it again.".into(),
+            ));
+        }
+        // One that has ended has no driver to stop.
+        let ended = matches!(
+            old_status,
+            ShipmentStatus::Delivered
+                | ShipmentStatus::PartialDelivery
+                | ShipmentStatus::Returned
+                | ShipmentStatus::Cancelled
+        );
+        if new_status == ShipmentStatus::Cancelled && !ended {
+            let data = self.priced_cancellation(&shipment, "Cancelled by staff").await?;
+            return match self.save_cancelled(&mut shipment, change, data).await? {
+                true => Ok(()),
+                false => Err(just_changed()),
+            };
+        }
+        shipment.status     = new_status;
+        shipment.updated_at = Utc::now();
+        self.move_status(&shipment, StatusChange { only_from: Some(old_status), ..change }).await
     }
 
     /// A status set by staff on a card order, which must not leave money taken
@@ -2157,12 +2203,12 @@ impl ShipmentService {
         if new_status == ShipmentStatus::Cancelled && old_status != ShipmentStatus::Cancelled {
             self.refuse_if_booked(&shipment).await?;
             if !self.card_job_done(&shipment).await? {
-                if self.save_cancelled(&mut shipment, change, "Cancelled by staff").await? {
+                // No retention: all of it goes back.
+                let data = serde_json::json!({ "shipment_id": shipment.id.inner(), "reason": "Cancelled by staff" });
+                if self.save_cancelled(&mut shipment, change, data).await? {
                     return Ok(());
                 }
-                return Err(AppError::Conflict(
-                    "The shipment's status has just changed. Check it and try again.".into(),
-                ));
+                return Err(just_changed());
             }
         }
         shipment.status     = new_status;

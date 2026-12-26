@@ -311,6 +311,21 @@ async fn cancel_reschedule_override_stop_and_expiry_are_each_announced_once() {
         .expect("override");
     let data = only_announcement(&pool, &s, "pending", "at_hub").await;
     assert!(data["reason"].is_null(), "typed text stays here: {data}");
+    let timeline = repo(&pool);
+    assert!(timeline.reached(s.id.inner(), &["picked_up", "at_hub"]).await.expect("reached"));
+    assert!(!timeline.reached(s.id.inner(), &["cancelled"]).await.expect("reached"));
+
+    // Cancelled by hand: `shipment.cancelled` is stored with the change.
+    let hand = seed(&pool, "at_hub").await;
+    svc.override_status(hand.id.inner(), ShipmentStatus::Cancelled, "staff", &ActingAs::System, None).await.expect("cancel");
+    let stored: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM order_intake.shipment_events WHERE shipment_id = $1 AND cancel_event IS NOT NULL",
+    )
+    .bind(hand.id.inner())
+    .fetch_one(&pool)
+    .await
+    .expect("stored");
+    assert_eq!(stored, 1);
     let (actor_id, actor_type, metadata): (Option<Uuid>, String, Value) = sqlx::query_as(
         "SELECT actor_id, actor_type, metadata FROM order_intake.shipment_events WHERE shipment_id = $1",
     )
