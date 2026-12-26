@@ -11,10 +11,10 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::api::http::AppState;
-use crate::application::services::OwnVendorError;
+use crate::application::services::{OwnVendorError, RejectError};
 use crate::domain::entities::{current_period, LedgerStatus};
 use crate::domain::entities::{check_contact_phone, Vendor, Vertical};
-use logisticos_auth::rbac::permissions::VENDORS_MANAGE;
+use logisticos_auth::rbac::permissions::{VENDORS_MANAGE, VENDOR_OPERATE_OWN};
 
 /// A vendor as the operator review queue sees it.
 #[derive(Debug, Serialize)]
@@ -25,6 +25,9 @@ pub struct VendorAdminRow {
     pub vertical: String,
     pub status: String,
     pub has_owner: bool,
+    /// The login that runs the store, to switch off after a rejection.
+    pub owner_user_id: Option<Uuid>,
+    pub rejected_reason: Option<String>,
     /// What the operator rings before marking it verified.
     pub contact_phone: Option<String>,
     pub contact_phone_verified: bool,
@@ -65,6 +68,7 @@ pub struct VendorProfile {
     pub contact_phone: Option<String>,
     /// Order alerts by WhatsApp/SMS are sent only once this is true.
     pub contact_phone_verified: bool,
+    pub rejected_reason: Option<String>,
 }
 
 impl From<Vendor> for VendorProfile {
@@ -72,6 +76,7 @@ impl From<Vendor> for VendorProfile {
         Self {
             id: v.id,
             status: v.status.as_str().to_string(),
+            rejected_reason: v.rejection().map(str::to_owned),
             contact_phone_verified: v.verified_contact_phone().is_some(),
             contact_phone: v.contact_phone,
             name: v.name,
@@ -124,6 +129,7 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/v1/omnideliv/vendors/apply", post(apply))
         .route("/v1/omnideliv/admin/vendors", get(list_all))
         .route("/v1/omnideliv/admin/vendors/:id/approve", post(approve))
+        .route("/v1/omnideliv/admin/vendors/:id/reject", post(reject))
         .route(
             "/v1/omnideliv/admin/vendors/:id/contact-phone/verify",
             post(verify_contact_phone),
@@ -273,12 +279,14 @@ async fn apply(
             claims.tenant_id, claims.user_id, vertical,
             req.name.trim().to_owned(), req.address.trim().to_owned(),
             req.lat, req.lng,
+            claims.has_permission(VENDOR_OPERATE_OWN),
         )
         .await
         .map_err(|e| {
             tracing::error!(err = %e, "vendor application failed");
             StatusCode::INTERNAL_SERVER_ERROR
-        })?;
+        })?
+        .ok_or(StatusCode::FORBIDDEN)?;
 
     Ok(Json(v.into()))
 }
@@ -306,6 +314,7 @@ async fn list_all(
     })?;
     Ok(Json(vendors.into_iter().map(|v| VendorAdminRow {
         id: v.id,
+        rejected_reason: v.rejection().map(str::to_owned),
         contact_phone_verified: v.verified_contact_phone().is_some(),
         name: v.name,
         address: v.address,
@@ -315,6 +324,7 @@ async fn list_all(
         // its catalog, because /vendors/me resolves by user_id. Seeded rows
         // land this way, so the operator needs to see it.
         has_owner: v.user_id.is_some(),
+        owner_user_id: v.user_id,
         contact_phone: v.contact_phone,
         web_ordering_enabled: v.web_ordering_enabled,
         created_at: v.created_at.to_rfc3339(),
@@ -338,6 +348,48 @@ async fn approve(
         StatusCode::INTERNAL_SERVER_ERROR
     })?;
     if ok { Ok(StatusCode::NO_CONTENT) } else { Err(StatusCode::NOT_FOUND) }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RejectRequest {
+    pub reason: String,
+}
+
+/// The reason as stored, or `None` outside 1 to 500 characters.
+fn parse_reason(raw: &str) -> Option<String> {
+    let reason = raw.trim();
+    (1..=500).contains(&reason.chars().count()).then(|| reason.to_owned())
+}
+
+/// `POST /v1/omnideliv/admin/vendors/:id/reject`
+///
+/// 204 on success; 400 for a missing or long reason; 403 without
+/// `vendors:manage`; 404 when the vendor is not this tenant's; 409 when the
+/// store is not waiting for review.
+async fn reject(
+    State(st): State<Arc<AppState>>,
+    claims: AuthClaims,
+    Path(id): Path<Uuid>,
+    Json(req): Json<RejectRequest>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    if !claims.has_permission(VENDORS_MANAGE) {
+        return Err((StatusCode::FORBIDDEN, "vendors:manage is required".into()));
+    }
+    let reason = parse_reason(&req.reason)
+        .ok_or((StatusCode::BAD_REQUEST, "give a reason of 1 to 500 characters".to_string()))?;
+    st.catalog
+        .reject_vendor(claims.tenant_id, id, &reason)
+        .await
+        .map_err(|e| match e {
+            RejectError::NotFound => (StatusCode::NOT_FOUND, e.to_string()),
+            RejectError::NotOnboarding(_) => (StatusCode::CONFLICT, e.to_string()),
+            RejectError::Other(err) => {
+                tracing::error!(err = %err, vendor_id = %id, "vendor rejection failed");
+                (StatusCode::INTERNAL_SERVER_ERROR, "could not save".to_string())
+            }
+        })?;
+    tracing::info!(vendor_id = %id, tenant_id = %claims.tenant_id, actor = %claims.user_id, "vendor rejected");
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// `POST /v1/omnideliv/admin/vendors/:id/contact-phone/verify`
@@ -932,5 +984,28 @@ mod web_ordering_switch_tests {
         assert!(web_ordering_blocker(&unpublished, "acme").is_some());
 
         assert!(web_ordering_blocker(&a_ready_vendor(), "").is_some());
+    }
+}
+
+#[cfg(test)]
+mod rejection_tests {
+    use super::*;
+
+    #[test]
+    fn a_reason_is_one_to_five_hundred_characters() {
+        assert_eq!(parse_reason("  No permit ").as_deref(), Some("No permit"));
+        assert!(parse_reason(&"é".repeat(500)).is_some());
+        for bad in ["", "   ", &"a".repeat(501)] {
+            assert!(parse_reason(bad).is_none(), "{}", bad.len());
+        }
+    }
+
+    #[test]
+    fn the_vendors_own_profile_carries_the_reason() {
+        let mut v = Vendor::new(Uuid::new_v4(), Vertical::Grocery, "A".into(), "addr".into(), 14.6, 121.0);
+        v.status = crate::domain::entities::VendorStatus::Offboarded;
+        v.rejected_reason = Some("No permit".into());
+        let json = serde_json::to_value(VendorProfile::from(v)).unwrap();
+        assert_eq!((json["status"].as_str(), json["rejected_reason"].as_str()), (Some("offboarded"), Some("No permit")));
     }
 }

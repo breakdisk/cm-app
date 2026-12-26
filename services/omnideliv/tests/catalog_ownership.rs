@@ -13,7 +13,7 @@ use async_trait::async_trait;
 use chrono::Utc;
 use uuid::Uuid;
 
-use logisticos_omnideliv::application::services::{CatalogService, ItemDraft, ItemPatch};
+use logisticos_omnideliv::application::services::{CatalogService, ItemDraft, ItemPatch, RejectError};
 use logisticos_omnideliv::domain::entities::{
     Availability, CatalogItem, CatalogSource, IngestedItem, Vendor, VendorStatus, Vertical,
 };
@@ -81,9 +81,20 @@ impl VendorRepository for FakeVendors {
     async fn is_verified_domain(&self, _d: &str) -> anyhow::Result<bool> { Ok(false) }
 
     async fn find_by_id(&self, tenant_id: Uuid, id: Uuid) -> anyhow::Result<Option<Vendor>> {
+        let saved = self.saved.lock().unwrap();
         Ok(self.by_user.iter()
             .find(|(_, v)| v.id == id && v.tenant_id == tenant_id)
-            .map(|(_, v)| v.clone()))
+            .map(|(_, v)| saved.iter().rev().find(|s| s.id == v.id).unwrap_or(v).clone()))
+    }
+    async fn reject(&self, tenant_id: Uuid, id: Uuid, reason: &str) -> anyhow::Result<bool> {
+        let Some(mut v) = self.find_by_id(tenant_id, id).await? else { return Ok(false) };
+        if v.status != VendorStatus::Onboarding {
+            return Ok(false);
+        }
+        v.status = VendorStatus::Offboarded;
+        v.rejected_reason = Some(reason.to_owned());
+        self.saved.lock().unwrap().push(v);
+        Ok(true)
     }
     async fn save(&self, v: &Vendor) -> anyhow::Result<()> {
         self.saved.lock().unwrap().push(v.clone());
@@ -529,4 +540,61 @@ async fn repeating_the_current_status_is_not_an_error() {
         assert!(s.patch(None, Some(same)).await, "{same:?}");
         assert_eq!(s.stored().await.status, status);
     }
+}
+
+// ---- applying and rejection ------------------------------------------------
+
+#[tokio::test]
+async fn only_someone_who_may_run_a_store_opens_one_and_an_owner_keeps_theirs() {
+    let s = OwnStore::in_status(VendorStatus::Active);
+    let apply = |user: Uuid, may_open: bool| {
+        s.svc.apply_as_vendor(s.tenant, user, Vertical::Grocery, "B".into(), "addr".into(), 14.6, 121.0, may_open)
+    };
+    let stranger = Uuid::new_v4();
+    assert!(apply(stranger, false).await.unwrap().is_none());
+    assert_eq!(apply(stranger, true).await.unwrap().expect("opened").user_id, Some(stranger));
+    assert_eq!(apply(s.user, false).await.unwrap().expect("their own").name, "A");
+}
+
+#[tokio::test]
+async fn a_rejected_vendor_stays_rejected() {
+    let s = OwnStore::in_status(VendorStatus::Onboarding);
+    let id = s.stored().await.id;
+    s.svc.reject_vendor(s.tenant, id, "No permit").await.expect("rejected");
+
+    for wanted in ["active", "paused"] {
+        assert!(!s.patch(None, Some(wanted)).await, "{wanted}");
+    }
+    let v = s.stored().await;
+    assert_eq!((v.status, v.rejection()), (VendorStatus::Offboarded, Some("No permit")));
+    let again = s.svc
+        .apply_as_vendor(s.tenant, s.user, Vertical::Grocery, "B".into(), "addr".into(), 14.6, 121.0, true)
+        .await.unwrap().expect("the same store");
+    assert_eq!((again.id, again.status), (id, VendorStatus::Offboarded));
+}
+
+#[tokio::test]
+async fn only_a_store_waiting_for_review_of_this_company_can_be_rejected() {
+    for status in [VendorStatus::Active, VendorStatus::Paused, VendorStatus::Offboarded] {
+        let s = OwnStore::in_status(status);
+        let id = s.stored().await.id;
+        let r = s.svc.reject_vendor(s.tenant, id, "no").await;
+        assert!(matches!(r, Err(RejectError::NotOnboarding(got)) if got == status), "{r:?}");
+        assert_eq!(s.stored().await.status, status);
+    }
+    let s = OwnStore::in_status(VendorStatus::Onboarding);
+    let id = s.stored().await.id;
+    let r = s.svc.reject_vendor(Uuid::new_v4(), id, "no").await;
+    assert!(matches!(r, Err(RejectError::NotFound)), "{r:?}");
+    assert_eq!(s.stored().await.status, VendorStatus::Onboarding);
+}
+
+/// The reason belongs to the rejection: a store approved afterwards shows none.
+#[tokio::test]
+async fn a_later_approval_hides_the_reason() {
+    let s = OwnStore::in_status(VendorStatus::Onboarding);
+    let id = s.stored().await.id;
+    s.svc.reject_vendor(s.tenant, id, "No permit").await.expect("rejected");
+    assert!(s.svc.approve_vendor(s.tenant, id).await.unwrap());
+    assert_eq!(s.stored().await.rejection(), None);
 }

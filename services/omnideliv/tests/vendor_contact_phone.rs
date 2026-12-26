@@ -275,3 +275,23 @@ async fn the_database_refuses_a_malformed_or_half_verified_phone() {
         assert!(r.is_err(), "the database accepted: {why}");
     }
 }
+
+// ---- rejection (migration 0040) --------------------------------------------
+
+#[tokio::test]
+async fn rejecting_is_only_for_a_waiting_store_of_this_company() {
+    let Some(url) = database_url() else { return };
+    let pool = connect(&url).await;
+    let tenant = Uuid::new_v4();
+    let (repo, v) = a_saved_vendor(&pool, tenant).await;
+
+    assert!(!repo.reject(Uuid::new_v4(), v.id, "no").await.expect("another company"));
+    assert!(repo.reject(tenant, v.id, "No permit").await.expect("reject"));
+    assert!(!repo.reject(tenant, v.id, "again").await.expect("already"));
+    let stored = reload(&repo, &v).await;
+    assert_eq!(stored.rejection(), Some("No permit"));
+
+    // Saving the whole vendor leaves the reason where it is.
+    repo.save(&stored).await.expect("save");
+    assert_eq!(reload(&repo, &v).await.rejection(), Some("No permit"));
+}

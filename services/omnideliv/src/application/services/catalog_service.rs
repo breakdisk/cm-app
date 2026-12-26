@@ -19,6 +19,17 @@ pub enum OwnVendorError {
     Other(#[from] anyhow::Error),
 }
 
+/// Why an application was not turned down.
+#[derive(Debug, thiserror::Error)]
+pub enum RejectError {
+    #[error("no such vendor")]
+    NotFound,
+    #[error("only a store waiting for review can be rejected; this one is {}", .0.as_str())]
+    NotOnboarding(VendorStatus),
+    #[error(transparent)]
+    Other(#[from] anyhow::Error),
+}
+
 /// An item plus the agent-facing judgement about it.
 #[derive(Debug, Clone)]
 pub struct ScoredItem {
@@ -245,8 +256,11 @@ impl CatalogService {
     /// Idempotent on the applicant: a user who applies twice gets their
     /// existing store back rather than a second one, because a double-tap on a
     /// signup button must not fork a merchant's identity.
-    // Eight arguments because a store application has eight facts and all are
-    // required. A params struct would move the arity, not remove it, and would
+    ///
+    /// `may_open` says the applicant may run a store. Without it only an
+    /// existing store is returned, else `None`.
+    // Eight facts about the application, all required, and who is asking. A
+    // params struct would move the arity, not remove it, and would
     // let a caller submit a half-described store.
     #[allow(clippy::too_many_arguments)]
     pub async fn apply_as_vendor(
@@ -258,14 +272,18 @@ impl CatalogService {
         address: String,
         lat: f64,
         lng: f64,
-    ) -> anyhow::Result<Vendor> {
+        may_open: bool,
+    ) -> anyhow::Result<Option<Vendor>> {
         if let Some(existing) = self.vendors.find_by_user(tenant_id, user_id).await? {
-            return Ok(existing);
+            return Ok(Some(existing));
+        }
+        if !may_open {
+            return Ok(None);
         }
         let mut v = Vendor::new(tenant_id, vertical, name, address, lat, lng);
         v.user_id = Some(user_id);
         self.vendors.save(&v).await?;
-        Ok(v)
+        Ok(Some(v))
     }
 
     /// The operator review queue: every vendor in the tenant, any status.
@@ -285,6 +303,25 @@ impl CatalogService {
         v.activate();
         self.vendors.save(&v).await?;
         Ok(true)
+    }
+
+    /// An operator turns an application down. Only from `Onboarding`.
+    pub async fn reject_vendor(
+        &self,
+        tenant_id: Uuid,
+        vendor_id: Uuid,
+        reason: &str,
+    ) -> Result<(), RejectError> {
+        let vendor = self.vendors.find_by_id(tenant_id, vendor_id).await?.ok_or(RejectError::NotFound)?;
+        if vendor.status != VendorStatus::Onboarding {
+            return Err(RejectError::NotOnboarding(vendor.status));
+        }
+        if self.vendors.reject(tenant_id, vendor_id, reason).await? {
+            return Ok(());
+        }
+        // Changed since it was read.
+        let now = self.vendors.find_by_id(tenant_id, vendor_id).await?.ok_or(RejectError::NotFound)?;
+        Err(RejectError::NotOnboarding(now.status))
     }
 
     /// A vendor declares what is in one of their own items.
