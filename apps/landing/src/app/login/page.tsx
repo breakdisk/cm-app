@@ -15,6 +15,8 @@ import {
 } from "firebase/auth";
 import { Building2, ShieldCheck, Handshake, User, Loader2, Mail, Zap } from "lucide-react";
 import { asPortal, returnPath } from "@/lib/return-path";
+import { PendingInvitations } from "@/components/pending-invitations";
+import type { Pending } from "@/lib/invitations";
 
 const ROLES = [
   {
@@ -92,6 +94,9 @@ function LoginPageInner() {
   const [needsEmailConfirm, setNeedsEmailConfirm] = useState(false);
   const [pendingMagicLinkHref, setPendingMagicLinkHref] = useState<string | null>(null);
 
+  // An invited address signing in without the link: ask before anything is created.
+  const [pending, setPending] = useState<Pending | null>(null);
+
   const auth = getAuth(getFirebaseApp());
 
   useEffect(() => {
@@ -122,8 +127,14 @@ function LoginPageInner() {
       body:    JSON.stringify({ idToken, role }),
     });
     if (!res.ok) {
-      const body = await res.json().catch(() => ({})) as { error?: string; code?: string };
+      const body = await res.json().catch(() => ({})) as { error?: string; code?: string; invitations?: Pending["invitations"] };
       const status = res.status;
+
+      if (body.code === "INVITATION_PENDING") {
+        setError(null);
+        setPending({ idToken, invitations: body.invitations ?? [] });
+        return;
+      }
 
       if (status === 403) {
         if (body.code === "STORE_NOT_LINKED") {
@@ -294,7 +305,9 @@ function LoginPageInner() {
             </div>
           )}
 
-          {needsEmailConfirm ? (
+          {pending ? (
+            <PendingInvitations {...pending} onCancel={() => setPending(null)} />
+          ) : needsEmailConfirm ? (
             <div className="flex flex-col gap-4">
               <div className="rounded-xl border border-cyan-neon/20 bg-cyan-neon/5 px-4 py-3 text-sm text-white/60">
                 It looks like you opened this link on a different device. Enter your email to complete sign-in.
