@@ -82,7 +82,7 @@ export async function rejectVendor(id: string, reason: string): Promise<void> {
  * staff is left alone, and `false` says so.
  */
 export async function switchOffVendorLogin(userId: string): Promise<boolean> {
-  const staff = await teamApi.members().catch(() => []);
+  const staff = await teamApi.members();
   if (staff.some((m) => m.id === userId)) return false;
   await teamApi.setActive(userId, false);
   return true;
