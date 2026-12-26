@@ -584,3 +584,51 @@ async fn a_failed_packing_order_is_cancelled_with_its_visit_once() {
     let (status, answer) = send(&c, &admin, "POST", &format!("/v1/shipments/{visit}/reschedule"), &body).await;
     assert_eq!(status, 422, "{answer}");
 }
+
+#[tokio::test]
+async fn staff_cancelling_a_card_order_stores_one_cancellation() {
+    let Some(c) = ctx().await else { return };
+    let t = token(&c, "customer", Uuid::new_v4(), None);
+    let order = ordered(&c, &t, "k1").await;
+    let visit: Uuid = order["packing"]["shipment_id"].as_str().expect("id").parse().expect("uuid");
+    sqlx::query("UPDATE order_intake.shipments SET payment_status = 'paid', checkout_url = 'https://pay.test/v' WHERE id = $1")
+        .bind(visit)
+        .execute(&c.pool)
+        .await
+        .expect("paid by card");
+    let admin = token(&c, "admin", Uuid::new_v4(), None);
+    let uri = format!("/v1/shipments/{visit}/status");
+    let (status, answer) = send(&c, &admin, "PUT", &uri, &json!({ "status": "cancelled" })).await;
+    assert!(status < 300, "{status} {answer}");
+    let stored: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM order_intake.shipment_events WHERE shipment_id = $1 AND cancel_event IS NOT NULL",
+    )
+    .bind(visit)
+    .fetch_one(&c.pool)
+    .await
+    .expect("events");
+    assert_eq!(stored, 1);
+    let (status, answer) = send(&c, &admin, "PUT", &uri, &json!({ "status": "pending" })).await;
+    assert_eq!(status, 422, "{answer}");
+
+    // Delivered once, by the timeline alone.
+    let second = ordered(&c, &t, "k2").await;
+    let visit: Uuid = second["packing"]["shipment_id"].as_str().expect("id").parse().expect("uuid");
+    sqlx::query("UPDATE order_intake.shipments SET payment_status = 'paid', checkout_url = 'https://pay.test/w' WHERE id = $1")
+        .bind(visit)
+        .execute(&c.pool)
+        .await
+        .expect("paid by card");
+    sqlx::query(
+        "INSERT INTO order_intake.shipment_events (tenant_id, shipment_id, event_type, to_status, actor_type)
+         VALUES ($1, $2, 'status_changed', 'delivered', 'system')",
+    )
+    .bind(c.tenant)
+    .bind(visit)
+    .execute(&c.pool)
+    .await
+    .expect("delivered");
+    let uri = format!("/v1/shipments/{visit}/status");
+    let (status, answer) = send(&c, &admin, "PUT", &uri, &json!({ "status": "cancelled" })).await;
+    assert_eq!(status, 422, "{answer}");
+}

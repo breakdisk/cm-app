@@ -196,6 +196,8 @@ pub struct InMemoryShipmentRepository {
     partners: Mutex<std::collections::HashMap<uuid::Uuid, BookedPartner>>,
     /// Bank pages of card bookings.
     pages: Mutex<std::collections::HashMap<uuid::Uuid, String>>,
+    /// Statuses the timeline shows a shipment has had.
+    timeline: Mutex<std::collections::HashSet<(uuid::Uuid, String)>>,
 }
 
 impl Default for InMemoryShipmentRepository {
@@ -206,12 +208,12 @@ impl Default for InMemoryShipmentRepository {
 
 impl InMemoryShipmentRepository {
     pub fn new() -> Self {
-        Self { shipments: Mutex::new(Vec::new()), fail_save: false, links: Mutex::new(Vec::new()), fees: Default::default(), partners: Default::default(), pages: Default::default() }
+        Self { shipments: Mutex::new(Vec::new()), fail_save: false, links: Mutex::new(Vec::new()), fees: Default::default(), partners: Default::default(), pages: Default::default(), timeline: Default::default() }
     }
 
     /// A repo whose `save` always fails.
     pub fn failing_save() -> Self {
-        Self { shipments: Mutex::new(Vec::new()), fail_save: true, links: Mutex::new(Vec::new()), fees: Default::default(), partners: Default::default(), pages: Default::default() }
+        Self { shipments: Mutex::new(Vec::new()), fail_save: true, links: Mutex::new(Vec::new()), fees: Default::default(), partners: Default::default(), pages: Default::default(), timeline: Default::default() }
     }
 
     /// Record that `carrier` handles `shipment`.
@@ -243,6 +245,17 @@ impl ShipmentRepository for InMemoryShipmentRepository {
                 self.pages.lock().unwrap().insert(shipment.id.inner(), page.clone());
             }
             Ok(())
+        })
+    }
+
+    fn reached<'a>(
+        &'a self,
+        shipment_id: uuid::Uuid,
+        statuses: &'a [&'a str],
+    ) -> Pin<Box<dyn std::future::Future<Output = anyhow::Result<bool>> + Send + 'a>> {
+        Box::pin(async move {
+            let timeline = self.timeline.lock().unwrap();
+            Ok(statuses.iter().any(|s| timeline.contains(&(shipment_id, (*s).to_owned()))))
         })
     }
 

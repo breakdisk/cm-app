@@ -350,6 +350,15 @@ pub trait ShipmentRepository: Send + Sync {
         })
     }
 
+    /// Whether the timeline shows the shipment ever had one of these statuses.
+    fn reached<'a>(
+        &'a self,
+        _shipment_id: uuid::Uuid,
+        _statuses: &'a [&'a str],
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<bool>> + Send + 'a>> {
+        Box::pin(async { Ok(false) })
+    }
+
     /// The bank page stored at booking.
     fn checkout_url<'a>(
         &'a self,
@@ -1779,19 +1788,31 @@ impl ShipmentService {
             ShipmentStatus::Failed | ShipmentStatus::Returned => {}
             _ => return Err(planned()),
         }
-        let data = serde_json::json!({ "shipment_id": shipment_id, "reason": reason });
-        let payload = serde_json::to_value(cancelled_event(&shipment, data))
+        let change = StatusChange::by("status_changed", acting_as);
+        if !self.save_cancelled(&mut shipment, change, reason).await? {
+            return Err(planned());
+        }
+        Ok(())
+    }
+
+    /// Cancels a shipment from the status it was read in, with a
+    /// `shipment.cancelled` that states no retention: payments returns all of
+    /// it. `false`: it has left that status, and nothing was written.
+    async fn save_cancelled(
+        &self,
+        shipment: &mut Shipment,
+        change: StatusChange,
+        reason: &str,
+    ) -> AppResult<bool> {
+        let data = serde_json::json!({ "shipment_id": shipment.id.inner(), "reason": reason });
+        let payload = serde_json::to_value(cancelled_event(shipment, data))
             .map_err(|e| AppError::Internal(e.into()))?;
         let only_from = Some(shipment.status);
         shipment.status     = ShipmentStatus::Cancelled;
         shipment.updated_at = Utc::now();
-        let change = StatusChange {
-            only_from,
-            cancel_event: Some(payload.clone()),
-            ..StatusChange::by("status_changed", acting_as)
-        };
-        if !self.repo.save_status(&shipment, change).await.map_err(AppError::Internal)? {
-            return Err(planned());
+        let change = StatusChange { only_from, cancel_event: Some(payload.clone()), ..change };
+        if !self.repo.save_status(shipment, change).await.map_err(AppError::Internal)? {
+            return Ok(false);
         }
         if !self.repo.outboxes_cancellations() {
             self.publisher
@@ -1799,7 +1820,7 @@ impl ShipmentService {
                 .await
                 .map_err(AppError::Internal)?;
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Cancels an order still waiting for its payment and announces it. `false`:
@@ -2050,10 +2071,15 @@ impl ShipmentService {
         authorize_shipment(acting_as, &shipment)?;
 
         let old_status = shipment.status;
-        shipment.status     = new_status;
-        shipment.updated_at = Utc::now();
         let change = StatusChange { reason, is_override: true, ..StatusChange::by("status_changed", acting_as) };
-        self.move_status(&shipment, change).await?;
+        // Only a box order to be paid by card has a bank page.
+        if self.repo.checkout_url(shipment_id).await.map_err(AppError::Internal)?.is_some() {
+            self.override_card_order(shipment, new_status, change).await?;
+        } else {
+            shipment.status     = new_status;
+            shipment.updated_at = Utc::now();
+            self.move_status(&shipment, change).await?;
+        }
 
         tracing::info!(
             shipment_id = %shipment_id,
@@ -2063,6 +2089,59 @@ impl ShipmentService {
             "Admin status override"
         );
         Ok(())
+    }
+
+    /// A status set by staff on a card order, which must not leave money taken
+    /// for a cancelled order, or returned for a live one.
+    async fn override_card_order(
+        &self,
+        mut shipment: Shipment,
+        new_status: ShipmentStatus,
+        change: StatusChange,
+    ) -> AppResult<()> {
+        let paid = shipment.payment_status == PaymentRequirement::Paid;
+        let old_status = shipment.status;
+        if paid && old_status == ShipmentStatus::Cancelled && new_status != ShipmentStatus::Cancelled {
+            return Err(AppError::BusinessRule(
+                "This order was cancelled and its card payment returned, so it cannot be reopened".into(),
+            ));
+        }
+        if new_status == ShipmentStatus::Cancelled && old_status != ShipmentStatus::Cancelled {
+            // The partner is owed once the job is done: a packing visit when
+            // delivered, a box when picked up.
+            let (done, now): (&[&str], bool) = if shipment.service_type == ServiceType::PackingDelivery {
+                let now = matches!(old_status, ShipmentStatus::Delivered | ShipmentStatus::PartialDelivery);
+                (&["delivered", "partial_delivery"], now)
+            } else {
+                let now = !matches!(
+                    old_status,
+                    ShipmentStatus::Pending
+                        | ShipmentStatus::Confirmed
+                        | ShipmentStatus::PickupAssigned
+                        | ShipmentStatus::Failed
+                        | ShipmentStatus::Returned
+                );
+                (&["picked_up"], now)
+            };
+            let done = now || self.repo.reached(shipment.id.inner(), done).await.map_err(AppError::Internal)?;
+            if done && paid {
+                return Err(AppError::BusinessRule(
+                    "The card payment is already booked for the partner, so the refund must be handled by the office"
+                        .into(),
+                ));
+            }
+            if !done {
+                if self.save_cancelled(&mut shipment, change, "Cancelled by staff").await? {
+                    return Ok(());
+                }
+                return Err(AppError::Conflict(
+                    "The shipment's status has just changed. Check it and try again.".into(),
+                ));
+            }
+        }
+        shipment.status     = new_status;
+        shipment.updated_at = Utc::now();
+        self.move_status(&shipment, StatusChange { only_from: Some(old_status), ..change }).await
     }
 
     pub async fn bulk_create(&self, cmd: BulkCreateShipmentCommand) -> AppResult<BulkCreateResult> {

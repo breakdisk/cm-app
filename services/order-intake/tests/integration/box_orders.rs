@@ -1464,3 +1464,75 @@ async fn a_box_paid_by_card_that_is_bigger_owes_the_difference() {
     assert_eq!(answer["due_cents"], 8_500);
     assert!(answer.get("paid_cents").is_none(), "{answer}");
 }
+
+// ── A status set by staff ────────────────────────────────────────────────────
+
+async fn set_by_staff(c: &Ctx, shipment: Uuid, status: ShipmentStatus) -> Result<(), AppError> {
+    c.svc.override_status(shipment, status, "staff", &ActingAs::System, None).await
+}
+
+fn status_of(c: &Ctx, id: Uuid) -> ShipmentStatus {
+    c.repo.shipments.lock().unwrap().iter().find(|s| s.id.inner() == id).expect("shipment").status
+}
+
+#[tokio::test]
+async fn staff_cancelling_a_card_order_before_it_is_done_refunds_it_once() {
+    for from in [ShipmentStatus::Pending, ShipmentStatus::PickupAssigned, ShipmentStatus::Failed] {
+        let (c, _) = card_ctx().await;
+        let t = token(&c, "customer", Uuid::new_v4(), None);
+        let order = card_ordered(&c, &t, "k1").await;
+        pay(&c, &order["packing"]["shipment_id"]).await;
+        set_status(&c, &order, from);
+        let visit = uuid_of(&order["packing"]["shipment_id"]);
+
+        set_by_staff(&c, visit, ShipmentStatus::Cancelled).await.expect("cancelled");
+        set_by_staff(&c, visit, ShipmentStatus::Cancelled).await.expect("again");
+        let sent = cancellations(&c);
+        assert_eq!(sent.len(), 1, "{from:?}");
+        assert!(sent[0].get("retention_bps").is_none(), "{sent:?}");
+        assert_eq!(read(&c, &t, &order).await["packing"]["payment"]["status"], "refunded");
+
+        // The money went back: the order cannot be brought to life.
+        let refused = set_by_staff(&c, visit, ShipmentStatus::Pending).await;
+        assert!(matches!(refused, Err(AppError::BusinessRule(_))), "{refused:?}");
+        assert_eq!(status_of(&c, visit), ShipmentStatus::Cancelled);
+    }
+}
+
+#[tokio::test]
+async fn staff_cannot_cancel_a_card_order_already_booked_for_the_partner() {
+    let (c, _) = card_ctx().await;
+    let t = token(&c, "customer", Uuid::new_v4(), None);
+    let order = paid_and_delivered(&c, &t).await;
+    let visit = uuid_of(&order["packing"]["shipment_id"]);
+    let (status, sent) = send(&c, &t, "POST", &url(&order, "/ready"), &card_ready(&order, &[0], "a")).await;
+    assert_eq!(status, 201, "{sent}");
+    pay(&c, &sent["id"]).await;
+    let id = uuid_of(&sent["id"]);
+
+    // Picked up once, then failed: only the timeline says so.
+    edit_shipment(&c, id, |s| s.status = ShipmentStatus::Failed);
+    c.repo.timeline.lock().unwrap().insert((id, "picked_up".into()));
+    for (shipment, now) in [(visit, ShipmentStatus::Delivered), (id, ShipmentStatus::Failed)] {
+        let refused = set_by_staff(&c, shipment, ShipmentStatus::Cancelled).await;
+        assert!(matches!(refused, Err(AppError::BusinessRule(_))), "{refused:?}");
+        assert_eq!(status_of(&c, shipment), now);
+    }
+    assert!(cancellations(&c).is_empty());
+}
+
+#[tokio::test]
+async fn staff_cancelling_a_cash_order_is_as_before() {
+    let (c, _) = card_ctx().await;
+    let t = token(&c, "customer", Uuid::new_v4(), None);
+    let mut body = card_body("k1");
+    body["payment_method"] = json!("cash");
+    let (status, order) = send(&c, &t, "POST", "/v1/box-orders", &body).await;
+    assert_eq!(status, 201, "{order}");
+    let visit = uuid_of(&order["packing"]["shipment_id"]);
+    for status in [ShipmentStatus::Cancelled, ShipmentStatus::Pending, ShipmentStatus::Delivered, ShipmentStatus::Cancelled] {
+        set_by_staff(&c, visit, status).await.expect("override");
+        assert_eq!(status_of(&c, visit), status);
+    }
+    assert!(cancellations(&c).is_empty());
+}
