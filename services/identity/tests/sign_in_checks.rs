@@ -7,6 +7,7 @@ use std::time::Duration;
 use logisticos_auth::{claims::RefreshClaims, jwt::JwtService, password::hash_password};
 use logisticos_errors::AppError;
 use logisticos_events::producer::KafkaProducer;
+use logisticos_identity::application::services::InvitationService;
 use logisticos_identity::application::commands::{
     LoginCommand, OtpVerifyCommand, RefreshTokenCommand, ResetPasswordCommand,
 };
@@ -58,6 +59,11 @@ async fn world() -> Option<World> {
         Arc::new(LogEmailAdapter),
         "http://localhost".into(),
         Arc::new(KafkaProducer::new("localhost:1").expect("producer")),
+        Arc::new(InvitationService::new(
+            Arc::new(PgInvitationRepository::new(pool.clone())),
+            Arc::new(PgTenantRepository::new(pool.clone())),
+            Arc::new(PgAuditLogRepository::new(pool.clone())),
+        )),
     );
     let tenant = Uuid::new_v4();
     let slug = format!("t-{}", tenant.simple());

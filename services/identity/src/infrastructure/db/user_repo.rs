@@ -1,9 +1,13 @@
 use async_trait::async_trait;
 use sqlx::{PgPool, Row};
+use super::auth_identity_repo::insert_row;
 use logisticos_types::{TenantId, UserId};
 use crate::domain::{
-    entities::{User, STORE_ROLES},
-    repositories::{apply_role_change, invite_conflict, InviteOutcome, RoleChange, UserRepository},
+    entities::{AuthIdentity, User, STORE_ROLES, VENDOR_ROLE},
+    repositories::{
+        apply_role_change, apply_team_edit, invite_conflict, InviteOutcome, RoleChange, TeamChange,
+        TeamEdit, TeamReach, UserRepository, VendorOutcome,
+    },
 };
 
 pub struct PgUserRepository {
@@ -73,7 +77,7 @@ pub(super) async fn holders_of(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, e
     Ok(rows.into_iter().map(User::from).collect())
 }
 
-async fn upsert<'e>(db: impl sqlx::PgExecutor<'e>, user: &User) -> anyhow::Result<()> {
+pub(super) async fn upsert<'e>(db: impl sqlx::PgExecutor<'e>, user: &User) -> anyhow::Result<()> {
     sqlx::query(
         r#"INSERT INTO identity.users
                (id, tenant_id, email, password_hash, first_name, last_name,
@@ -109,19 +113,23 @@ async fn upsert<'e>(db: impl sqlx::PgExecutor<'e>, user: &User) -> anyhow::Resul
     Ok(())
 }
 
+pub(super) async fn user_by_id<'e>(db: impl sqlx::PgExecutor<'e>, id: uuid::Uuid) -> anyhow::Result<Option<User>> {
+    let row = sqlx::query_as::<_, UserRow>(
+        r#"SELECT id, tenant_id, email, password_hash, first_name, last_name,
+                  roles, is_active, email_verified, phone_number,
+                  last_login_at, created_at, updated_at
+           FROM identity.users WHERE id = $1"#
+    )
+    .bind(id)
+    .fetch_optional(db)
+    .await?;
+    Ok(row.map(User::from))
+}
+
 #[async_trait]
 impl UserRepository for PgUserRepository {
     async fn find_by_id(&self, id: &UserId) -> anyhow::Result<Option<User>> {
-        let row = sqlx::query_as::<_, UserRow>(
-            r#"SELECT id, tenant_id, email, password_hash, first_name, last_name,
-                      roles, is_active, email_verified, phone_number,
-                      last_login_at, created_at, updated_at
-               FROM identity.users WHERE id = $1"#
-        )
-        .bind(id.inner())
-        .fetch_optional(&self.pool)
-        .await?;
-        Ok(row.map(User::from))
+        user_by_id(&self.pool, id.inner()).await
     }
 
     async fn find_by_email(&self, tenant_id: &TenantId, email: &str) -> anyhow::Result<Option<User>> {
@@ -202,6 +210,59 @@ impl UserRepository for PgUserRepository {
         Ok(row.map(User::from))
     }
 
+    async fn email_is_held(&self, email: &str) -> anyhow::Result<bool> {
+        let held: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM identity.users WHERE lower(email) = lower($1))")
+            .bind(email)
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(held)
+    }
+
+    async fn insert_vendor(&self, user: &User, identity: &AuthIdentity, limit: i64) -> anyhow::Result<VendorOutcome> {
+        let mut tx = self.pool.begin().await?;
+        // Address first, then company: the same order everywhere.
+        lock_email(&mut tx, &user.email).await?;
+
+        let linked: Option<uuid::Uuid> = sqlx::query_scalar(
+            "SELECT user_id FROM identity.auth_identities WHERE provider = $1 AND provider_subject = $2",
+        )
+        .bind(identity.provider.as_str())
+        .bind(&identity.provider_subject)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some(id) = linked {
+            // A second click arrives here after the first committed.
+            let again = user_by_id(&mut *tx, id)
+                .await?
+                .filter(|u| u.tenant_id == user.tenant_id && u.roles == user.roles);
+            return Ok(again.map_or(VendorOutcome::EmailTaken, |u| VendorOutcome::Joined(Box::new(u))));
+        }
+        if !holders_of(&mut tx, &user.email).await?.is_empty() {
+            return Ok(VendorOutcome::EmailTaken);
+        }
+
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('identity.vendor_signup:' || $1, 0))")
+            .bind(user.tenant_id.inner().to_string())
+            .execute(&mut *tx)
+            .await?;
+        let recent: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM identity.users
+              WHERE tenant_id = $1 AND $2 = ANY(roles) AND created_at > now() - interval '1 hour'",
+        )
+        .bind(user.tenant_id.inner())
+        .bind(VENDOR_ROLE)
+        .fetch_one(&mut *tx)
+        .await?;
+        if recent >= limit {
+            return Ok(VendorOutcome::Busy);
+        }
+
+        upsert(&mut *tx, user).await?;
+        insert_row(&mut *tx, identity).await?;
+        tx.commit().await?;
+        Ok(VendorOutcome::Joined(Box::new(user.clone())))
+    }
+
     async fn insert_invited(&self, user: &User) -> anyhow::Result<InviteOutcome> {
         let mut tx = self.pool.begin().await?;
         lock_email(&mut tx, &user.email).await?;
@@ -257,6 +318,73 @@ impl UserRepository for PgUserRepository {
         .fetch_all(&self.pool)
         .await?;
         Ok(rows.into_iter().map(User::from).collect())
+    }
+
+    async fn edit_team_user(
+        &self,
+        tenant_id: &TenantId,
+        id: &UserId,
+        edit: &TeamEdit,
+        reach: TeamReach,
+    ) -> anyhow::Result<TeamChange> {
+        let mut tx = self.pool.begin().await?;
+        // Every admin row first, in id order: two changes at once then take
+        // turns, and the second sees what the first did.
+        let admins: Vec<(uuid::Uuid, bool)> = sqlx::query_as(
+            "SELECT id, is_active FROM identity.users
+              WHERE tenant_id = $1 AND roles && ARRAY['admin','tenant_admin']::text[]
+              ORDER BY id FOR UPDATE",
+        )
+        .bind(tenant_id.inner())
+        .fetch_all(&mut *tx)
+        .await?;
+        let other_admin = admins.iter().any(|(other, active)| *active && *other != id.inner());
+
+        let row = sqlx::query_as::<_, UserRow>(
+            r#"SELECT id, tenant_id, email, password_hash, first_name, last_name,
+                      roles, is_active, email_verified, phone_number,
+                      last_login_at, created_at, updated_at
+               FROM identity.users WHERE id = $1 AND tenant_id = $2 FOR UPDATE"#
+        )
+        .bind(id.inner())
+        .bind(tenant_id.inner())
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(user) = row.map(User::from) else { return Ok(TeamChange::NotFound) };
+
+        let change = apply_team_edit(user, edit, reach, other_admin);
+        if let TeamChange::Changed(u) = &change {
+            // Taken only now that the row is held: see `sessions_valid_from`.
+            let now = chrono::Utc::now();
+            let ended = (!u.is_active && matches!(edit, TeamEdit::Active(_))).then_some(now);
+            sqlx::query(
+                "UPDATE identity.users
+                    SET roles = $2, is_active = $3, updated_at = $4,
+                        sessions_valid_from = COALESCE($5, sessions_valid_from)
+                  WHERE id = $1",
+            )
+            .bind(id.inner())
+            .bind(&u.roles)
+            .bind(u.is_active)
+            .bind(now)
+            .bind(ended)
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
+        }
+        Ok(change)
+    }
+
+    async fn signed_in_ids(&self, tenant_id: &TenantId) -> anyhow::Result<Vec<UserId>> {
+        let ids: Vec<uuid::Uuid> = sqlx::query_scalar(
+            "SELECT DISTINCT a.user_id FROM identity.auth_identities a
+               JOIN identity.users u ON u.id = a.user_id
+              WHERE u.tenant_id = $1",
+        )
+        .bind(tenant_id.inner())
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(ids.into_iter().map(UserId::from_uuid).collect())
     }
 
     async fn set_password(&self, id: &UserId, password_hash: &str) -> anyhow::Result<()> {

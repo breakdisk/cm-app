@@ -2,8 +2,8 @@ use std::sync::Arc;
 use sqlx::postgres::PgPoolOptions;
 use anyhow::Context;
 use crate::config::Config;
-use crate::application::services::{AuthService, TenantService, ApiKeyService};
-use crate::infrastructure::db::{PgTenantRepository, PgBrandingRepository, PgUserRepository, PgApiKeyRepository, PgPasswordResetTokenRepository, PgEmailVerificationTokenRepository, PgAuthIdentityRepository, PgAuditLogRepository, PgPickupAddressRepository, PgDriverInviteTokenRepository, PgPricingFeatureRepository, PgPartnerMembershipRepository};
+use crate::application::services::{AuthService, TenantService, ApiKeyService, InvitationService};
+use crate::infrastructure::db::{PgTenantRepository, PgBrandingRepository, PgUserRepository, PgApiKeyRepository, PgPasswordResetTokenRepository, PgEmailVerificationTokenRepository, PgAuthIdentityRepository, PgAuditLogRepository, PgPickupAddressRepository, PgDriverInviteTokenRepository, PgPricingFeatureRepository, PgPartnerMembershipRepository, PgInvitationRepository};
 use crate::infrastructure::external::{SesEmailAdapter, LogEmailAdapter};
 use crate::api::http::{router, AppState};
 use logisticos_auth::jwt::JwtService;
@@ -100,6 +100,12 @@ pub async fn run() -> anyhow::Result<()> {
             Arc::new(LogEmailAdapter)
         };
 
+    let invitation_service = Arc::new(InvitationService::new(
+        Arc::new(PgInvitationRepository::new(pool.clone())),
+        Arc::clone(&tenant_repo) as _,
+        Arc::clone(&audit_log),
+    ));
+
     // 9. Application services — depend only on repository traits, not DB types
     let auth_service = Arc::new(AuthService::new(
         Arc::clone(&tenant_repo) as _,
@@ -114,6 +120,7 @@ pub async fn run() -> anyhow::Result<()> {
         email,
         app_base_url,
         Arc::clone(&kafka),
+        Arc::clone(&invitation_service),
     ));
 
     let tenant_service = Arc::new(TenantService::new(
@@ -132,6 +139,7 @@ pub async fn run() -> anyhow::Result<()> {
         auth_service,
         tenant_service,
         api_key_service,
+        invitation_service,
         jwt: Arc::clone(&jwt),
         reset_token_repo,
         email_verification_token_repo,

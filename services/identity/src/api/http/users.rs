@@ -136,6 +136,7 @@ pub async fn get_user(
     let user_id = logisticos_types::UserId::from_uuid(id);
     let user = state.tenant_service.user_repo_ref().find_by_id(&user_id).await
         .map_err(AppError::Internal)?
+        .filter(|u| u.tenant_id.inner() == claims.tenant_id)
         .ok_or(AppError::NotFound { resource: "User", id: id.to_string() })?;
     Ok(Json(serde_json::json!({ "data": user })))
 }

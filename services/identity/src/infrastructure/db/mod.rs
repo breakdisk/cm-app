@@ -8,6 +8,7 @@ pub mod audit_log_repo;
 pub mod pickup_address_repo;
 pub mod pricing_feature_repo;
 pub mod partner_membership_repo;
+pub mod invitation_repo;
 
 pub use tenant_repo::PgTenantRepository;
 pub use branding_repo::PgBrandingRepository;
@@ -22,3 +23,4 @@ pub use audit_log_repo::{PgAuditLogRepository, NewAuditEntry};
 pub use pickup_address_repo::PgPickupAddressRepository;
 pub use pricing_feature_repo::PgPricingFeatureRepository;
 pub use partner_membership_repo::PgPartnerMembershipRepository;
+pub use invitation_repo::PgInvitationRepository;

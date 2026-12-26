@@ -1,20 +1,6 @@
 use serde::{Deserialize, Serialize};
 use validator::Validate;
 
-#[derive(Debug, Deserialize, Validate)]
-pub struct CreateTenantCommand {
-    #[validate(length(min = 2, max = 100))]
-    pub name: String,
-    #[validate(length(min = 3, max = 50))]
-    pub slug: String,
-    #[validate(email)]
-    pub owner_email: String,
-    #[validate(length(min = 8))]
-    pub owner_password: String,
-    pub owner_first_name: String,
-    pub owner_last_name: String,
-}
-
 /// Partial update of a tenant's white-label branding. All fields optional —
 /// `None` leaves the existing value untouched (or default on first write).
 /// `display_name` is required on first creation; enforced in the service layer.
@@ -54,6 +40,26 @@ pub struct LoginResult {
     pub refresh_token: String,
     pub expires_in: i64,
     pub token_type: String,
+}
+
+/// An invitation for one address. The company and the inviter come from the
+/// caller's token.
+#[derive(Debug, Deserialize, Validate)]
+pub struct CreateInvitationCommand {
+    #[validate(email)]
+    pub email: String,
+    pub role: String,
+    #[serde(default)]
+    #[validate(length(max = 100))]
+    pub first_name: String,
+    #[serde(default)]
+    #[validate(length(max = 100))]
+    pub last_name: String,
+    #[validate(length(max = 30))]
+    pub phone: Option<String>,
+    /// Kept for vendor invitations only.
+    #[validate(length(max = 100))]
+    pub store_name: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Validate)]
@@ -225,6 +231,12 @@ pub struct ExchangeFirebaseCommand {
     /// `partner_sig` = HMAC-SHA256(LOGISTICOS_PARTNER_HMAC_SECRET, partner_slug + ":" + firebase_uid)
     pub partner_slug: Option<String>,
     pub partner_sig: Option<String>,
+    /// Join the company of this invitation.
+    #[serde(default)]
+    pub accept_invitation_id: Option<uuid::Uuid>,
+    /// Slug of the company to sign up with as a vendor.
+    #[serde(default)]
+    pub vendor_company: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
