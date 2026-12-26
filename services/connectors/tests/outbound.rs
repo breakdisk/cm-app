@@ -61,7 +61,7 @@ async fn save(saved: Arc<Saved>, platform: &str, config: Value) -> u16 {
             "business".into(),
             "owner@example.com".into(),
             Vec::new(),
-            Vec::new(),
+            vec!["shipments:bulk".into()],
             3600,
         ))
         .unwrap();

@@ -1,7 +1,9 @@
 use std::sync::Arc;
+use super::invitation_service::InvitationService;
+use super::tenant_service::{company_taking_vendors, generate_temp_password, publish_user_created};
 use std::fmt::Write;
 use std::time::Duration;
-use logisticos_auth::{jwt::JwtService, password::verify_password, claims::Claims, rbac::default_permissions_for_role};
+use logisticos_auth::{jwt::JwtService, password::{hash_password, verify_password}, claims::Claims, rbac::default_permissions_for_role};
 use logisticos_errors::{AppError, AppResult};
 use logisticos_events::{envelope::Event, topics, producer::KafkaProducer, payloads::OtpRequested};
 use crate::{
@@ -10,8 +12,11 @@ use crate::{
         ExchangeFirebaseCommand, ExchangeFirebaseResult, ExchangedUser,
     },
     domain::{
-        entities::{is_store_user, AuthIdentity, AuthProvider, Tenant, User},
-        repositories::{TenantRepository, UserRepository, AuthIdentityRepository, PricingFeatureRepository, PartnerBinding, PartnerMembershipRepository},
+        entities::{is_store_user, portal_allows, AuthIdentity, AuthProvider, Tenant, User, STAFF_ROLES, VENDOR_ROLE},
+        repositories::{
+            AcceptOutcome, AuthIdentityRepository, PartnerBinding, PartnerMembershipRepository,
+            PricingFeatureRepository, TenantRepository, UserRepository, VendorOutcome,
+        },
     },
     infrastructure::db::user_repo::{PgPasswordResetTokenRepository, PgEmailVerificationTokenRepository},
     infrastructure::db::push_token_repo::PgPushTokenRepository,
@@ -78,6 +83,13 @@ fn dev_otp_enabled() -> bool {
     explicitly_allowed && !is_production
 }
 
+/// New vendors a company takes in an hour.
+const VENDOR_SIGNUPS_PER_HOUR: i64 = 20;
+
+fn refused(reason: &str) -> AppError {
+    AppError::Forbidden { resource: reason.into() }
+}
+
 /// Accounts a one-time code may open. An allow-list, so a role added later is
 /// refused until someone decides otherwise. Everyone else signs in with a
 /// password or Firebase.
@@ -115,6 +127,7 @@ pub struct AuthService {
     email: Arc<dyn EmailAdapter>,
     app_base_url: String,
     kafka: Arc<KafkaProducer>,
+    invitations: Arc<InvitationService>,
 }
 
 impl AuthService {
@@ -132,8 +145,9 @@ impl AuthService {
         email: Arc<dyn EmailAdapter>,
         app_base_url: String,
         kafka: Arc<KafkaProducer>,
+        invitations: Arc<InvitationService>,
     ) -> Self {
-        Self { tenant_repo, user_repo, auth_identity_repo, pricing_feature_repo, partner_membership_repo, jwt, reset_token_repo, email_verification_token_repo, redis_cache, email, app_base_url, kafka }
+        Self { tenant_repo, user_repo, auth_identity_repo, pricing_feature_repo, partner_membership_repo, jwt, reset_token_repo, email_verification_token_repo, redis_cache, email, app_base_url, kafka, invitations }
     }
 
     /// The partner this user acts for, from their active membership, or `None`
@@ -508,74 +522,6 @@ impl AuthService {
         Ok(())
     }
 
-    pub async fn register(&self, cmd: crate::application::commands::RegisterCommand) -> AppResult<()> {
-        use validator::Validate;
-        cmd.validate().map_err(|e| AppError::Validation(e.to_string()))?;
-
-        // The phone-derived namespace is not claimable with a password.
-        //
-        // `<digits>@customer.logisticos.app` / `@driver…` are minted by the OTP
-        // path from a verified phone number. This endpoint is public, so
-        // without this check someone could register one of those addresses
-        // with a password of their choosing and take the identity that phone
-        // number resolves to within the tenant. Nobody owns these addresses —
-        // no mail is deliverable to them — so there is no legitimate reason to
-        // register one.
-        if is_synthesized_login_email(&cmd.email) {
-            return Err(AppError::Validation(
-                "That email domain is reserved for phone sign-in. Use the OTP flow instead.".into(),
-            ));
-        }
-
-        let tenant = self.tenant_repo.find_by_slug(&cmd.tenant_slug).await
-            .map_err(AppError::Internal)?
-            .ok_or_else(|| AppError::NotFound { resource: "Tenant", id: cmd.tenant_slug.clone() })?;
-
-        // Check if email already registered for this tenant.
-        let existing = self.user_repo.find_by_email(&tenant.id, &cmd.email).await
-            .map_err(AppError::Internal)?;
-        if existing.is_some() {
-            return Err(AppError::Conflict("Email already registered".into()));
-        }
-
-        let password_hash = logisticos_auth::password::hash_password(&cmd.password)
-            .map_err(|e| AppError::Internal(anyhow::anyhow!(e.to_string())))?;
-
-        // Assign role based on email convention:
-        // - *@customer.logisticos.app → customer
-        // - everything else defaults to driver (invite flow assigns explicit roles)
-        let role = if cmd.email.ends_with("@customer.logisticos.app") {
-            "customer"
-        } else {
-            "driver"
-        };
-        let user = crate::domain::entities::User::new(
-            tenant.id.clone(),
-            cmd.email.clone(),
-            password_hash,
-            cmd.first_name,
-            cmd.last_name,
-            vec![role.to_owned()],
-        );
-
-        // Deliberately no auto-verification here. The OTP sign-in path creates
-        // its own users and sets email_verified itself ("OTP-verified phone =
-        // verified identity"); nothing phone-derived reaches this function.
-
-        self.user_repo.save(&user).await.map_err(AppError::Internal)?;
-
-        // Send verification email (skipped in dev for customer accounts).
-        if !user.email_verified {
-            self.send_verification_email(crate::application::commands::SendVerificationEmailCommand {
-                tenant_slug: cmd.tenant_slug,
-                email: cmd.email,
-            }).await?;
-        }
-
-        tracing::info!(user_id = %user.id, tenant_id = %tenant.id, "User registered");
-        Ok(())
-    }
-
     pub async fn verify_email(&self, cmd: crate::application::commands::VerifyEmailCommand) -> AppResult<()> {
         let token_hash = sha2_hash(cmd.token.as_bytes());
 
@@ -853,10 +799,6 @@ impl AuthService {
         use validator::Validate;
         cmd.validate().map_err(|e| AppError::Validation(e.to_string()))?;
 
-        if !cmd.email_verified {
-            return Err(AppError::Unauthorized("Firebase email not verified".into()));
-        }
-
         // 1. Existing identity → mint directly for the linked user.
         if let Some(identity) = self
             .auth_identity_repo
@@ -864,7 +806,15 @@ impl AuthService {
             .await
             .map_err(AppError::Internal)?
         {
+            if let Some(slug) = cmd.vendor_company.as_deref() {
+                self.require_vendor_of(&identity.user_id, slug).await?;
+            }
             return self.mint_for_existing_user(identity.user_id, &cmd.role).await;
+        }
+
+        // A first link, invitation, application or new account needs a proven address.
+        if !cmd.email_verified {
+            return Err(AppError::Unauthorized("Firebase email not verified".into()));
         }
 
         // 2. A store login that has signed in owns its address: nothing else is
@@ -877,6 +827,22 @@ impl AuthService {
             }
         }
 
+        if let Some(invitation_id) = cmd.accept_invitation_id {
+            return self.join_by_invitation(&cmd, invitation_id).await;
+        }
+
+        // Someone invited is asked to join before anything is created for them.
+        if matches!(cmd.role.as_str(), "merchant" | "admin" | "partner" | "tenant_admin")
+            && !self.user_repo.email_is_held(&cmd.email).await.map_err(AppError::Internal)?
+            && !self.invitations.for_email(&cmd.email).await?.is_empty()
+        {
+            return Err(refused("invitation_pending"));
+        }
+
+        if let Some(slug) = cmd.vendor_company.as_deref() {
+            return self.sign_up_vendor(&cmd, slug).await;
+        }
+
         // 3. No identity yet → lazy onboarding by role.
         match cmd.role.as_str() {
             "merchant" => self.provision_draft_merchant(&cmd).await,
@@ -887,6 +853,80 @@ impl AuthService {
             // matches, create the link, then mint tokens normally.
             "admin" | "partner" | "tenant_admin" => self.link_invited_user(&cmd).await,
             other => Err(AppError::Validation(format!("unknown role: {other}"))),
+        }
+    }
+
+    async fn require_vendor_of(&self, user_id: &logisticos_types::UserId, slug: &str) -> AppResult<()> {
+        let user = self.user_repo.find_by_id(user_id).await.map_err(AppError::Internal)?;
+        let company = self.tenant_repo.find_by_slug(slug).await.map_err(AppError::Internal)?;
+        match (user, company) {
+            (Some(u), Some(c)) if u.tenant_id == c.id && u.roles.iter().any(|r| r == VENDOR_ROLE) => Ok(()),
+            _ => Err(refused("email_in_use")),
+        }
+    }
+
+    async fn join_by_invitation(
+        &self,
+        cmd: &ExchangeFirebaseCommand,
+        invitation_id: uuid::Uuid,
+    ) -> AppResult<ExchangeFirebaseResult> {
+        let outcome = self
+            .invitations
+            .accept(invitation_id, &cmd.email, AuthProvider::Firebase, &cmd.firebase_uid)
+            .await?;
+        match outcome {
+            AcceptOutcome::Joined(user) => {
+                publish_user_created(&self.kafka, &user).await;
+                self.mint_for_existing_user(user.id.clone(), &cmd.role).await
+            }
+            AcceptOutcome::Gone => Err(refused("invitation_gone")),
+            AcceptOutcome::EmailTaken => Err(refused("email_in_use")),
+        }
+    }
+
+    async fn sign_up_vendor(
+        &self,
+        cmd: &ExchangeFirebaseCommand,
+        slug: &str,
+    ) -> AppResult<ExchangeFirebaseResult> {
+        let tenant = company_taking_vendors(self.tenant_repo.as_ref(), slug)
+            .await?
+            .ok_or_else(|| refused("signup_closed"))?;
+        let roles = vec![VENDOR_ROLE.to_owned()];
+        if !portal_allows(&roles, &cmd.role) {
+            return Err(refused("role_mismatch"));
+        }
+
+        let email = cmd.email.trim().to_lowercase();
+        let name = cmd.display_name.as_deref().map(str::trim).unwrap_or_default();
+        let (first_name, last_name) = name.split_once(' ').unwrap_or((name, ""));
+        // As for any invited user: a password nobody knows.
+        let password_hash = hash_password(&generate_temp_password())
+            .map_err(|e| AppError::Internal(anyhow::anyhow!(e.to_string())))?;
+        let mut user = User::new(
+            tenant.id.clone(),
+            email.clone(),
+            password_hash,
+            first_name.to_owned(),
+            last_name.trim().to_owned(),
+            roles,
+        );
+        user.email_verified = true;
+        let identity = AuthIdentity::new(user.id.clone(), AuthProvider::Firebase, cmd.firebase_uid.clone(), email);
+
+        let outcome = self
+            .user_repo
+            .insert_vendor(&user, &identity, VENDOR_SIGNUPS_PER_HOUR)
+            .await
+            .map_err(AppError::Internal)?;
+        match outcome {
+            VendorOutcome::Joined(joined) => {
+                publish_user_created(&self.kafka, &joined).await;
+                tracing::info!(tenant_id = %tenant.id, user_id = %joined.id, "Vendor signed up");
+                self.mint_for_existing_user(joined.id.clone(), &cmd.role).await
+            }
+            VendorOutcome::Busy => Err(refused("signup_busy")),
+            VendorOutcome::EmailTaken => Err(refused("email_in_use")),
         }
     }
 
@@ -924,12 +964,12 @@ impl AuthService {
 
         // Ensure the user actually holds the role the portal is requesting.
         let requested_role = &cmd.role;
-        let allowed = match requested_role.as_str() {
-            other if is_store_user(&user.roles) => other == "partner",
-            "admin" => user.roles.iter().any(|r| r == "admin" || r == "tenant_admin"),
-            other   => user.roles.iter().any(|r| r == other),
+        let holds = match requested_role.as_str() {
+            _ if is_store_user(&user.roles) => true,
+            "admin" | "tenant_admin" => user.roles.iter().any(|r| STAFF_ROLES.contains(&r.as_str())),
+            other => user.roles.iter().any(|r| r == other),
         };
-        if !allowed {
+        if !holds || !portal_allows(&user.roles, requested_role) {
             return Err(AppError::Forbidden { resource: "role_mismatch".into() });
         }
 
@@ -997,8 +1037,8 @@ impl AuthService {
             return Err(AppError::Unauthorized("Account inactive".into()));
         }
 
-        if is_store_user(&user.roles) && requested_role != "partner" {
-            return Err(AppError::Forbidden { resource: "role_mismatch".into() });
+        if !portal_allows(&user.roles, requested_role) {
+            return Err(refused("role_mismatch"));
         }
 
         let tenant = self
@@ -1115,6 +1155,8 @@ impl AuthService {
             Some(u) if is_store_user(&u.roles) => {
                 return Err(AppError::Forbidden { resource: "role_mismatch".into() });
             }
+            Some(u) if !u.is_active => return Err(AppError::Unauthorized("Account inactive".into())),
+            Some(u) if !portal_allows(&u.roles, &cmd.role) => return Err(refused("role_mismatch")),
             Some(u) => u,
             None => {
                 let (first_name, last_name) = split_display_name(cmd.display_name.as_deref(), &cmd.email);
@@ -1164,6 +1206,9 @@ impl AuthService {
         permissions: Vec<String>,
         onboarding_required: bool,
     ) -> AppResult<ExchangeFirebaseResult> {
+        if !user.is_active {
+            return Err(AppError::Unauthorized("Account inactive".into()));
+        }
         let tier_str = format!("{:?}", tenant.subscription_tier).to_lowercase();
         let enabled_features = if onboarding_required {
             Vec::new()
@@ -1196,6 +1241,10 @@ impl AuthService {
             .map_err(|e| AppError::Internal(anyhow::anyhow!(e.to_string())))?;
         let refresh_token = self.jwt.issue_refresh_token(refresh_claims)
             .map_err(|e| AppError::Internal(anyhow::anyhow!(e.to_string())))?;
+
+        if let Err(e) = self.user_repo.record_login(&user.id, &user.password_hash, chrono::Utc::now()).await {
+            tracing::warn!(err = %e, user_id = %user.id, "could not record the sign-in time");
+        }
 
         Ok(ExchangeFirebaseResult {
             access_token,
@@ -1268,7 +1317,7 @@ fn split_display_name(display_name: Option<&str>, email: &str) -> (String, Strin
     (local.to_owned(), String::new())
 }
 
-fn sha2_hash(data: &[u8]) -> String {
+pub(crate) fn sha2_hash(data: &[u8]) -> String {
     use sha2::{Sha256, Digest};
     let mut hasher = Sha256::new();
     hasher.update(data);

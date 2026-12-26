@@ -314,6 +314,19 @@ async fn delete_credentials(
     Ok::<_, AppError>(StatusCode::NO_CONTENT)
 }
 
+/// A shop connection belongs to the whole company, so it takes a role that
+/// ships for the company. A vendor runs one store and has none.
+async fn require_shop_permission(
+    claims: AuthClaims,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    if !claims.has_permission(logisticos_auth::rbac::permissions::SHIPMENT_BULK) {
+        return AppError::Forbidden { resource: "shop connections".into() }.into_response();
+    }
+    next.run(request).await
+}
+
 // ── Router assembly ───────────────────────────────────────────────────────────
 
 pub fn router(state: AppState) -> Router {
@@ -332,6 +345,7 @@ pub fn router(state: AppState) -> Router {
         .route("/credentials",           post(upsert_credentials).get(list_credentials))
         .route("/credentials/:platform", delete(delete_credentials))
         .route("/catalog/sync",          post(sync_catalog))
+        .layer(axum::middleware::from_fn(require_shop_permission))
         .layer(auth_layer);
 
     Router::new()

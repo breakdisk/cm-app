@@ -32,7 +32,6 @@ BROKERS = f"127.0.0.1:{KAFKA_PORT}"
 # Local, throwaway values.
 JWT_SECRET = "e2e-not-a-secret-jwt-0000000000000000000000"
 INTERNAL_SECRET = "e2e-not-a-secret-internal-000000000000000000"
-PASSWORD = "e2e-not-a-password"
 
 PORTS = {"identity": 19001, "carrier": 19002, "dispatch": 19003, "hub_ops": 19004,
          "driver_ops": 19005, "payments": 19006, "order_intake": 19007}
@@ -318,12 +317,16 @@ def exchange(email, role):
 
 def new_tenant(slug):
     owner = f"owner@{slug}.example.test"
-    tenant = ok("identity", "POST", "/v1/tenants",
-                {"name": slug, "slug": slug, "owner_email": owner, "owner_password": PASSWORD,
-                 "owner_first_name": "Owner", "owner_last_name": "Example"})
+    tenant_id = str(uuid.uuid4())
+    # No route creates a company: write it and its owner directly.
+    psql(DATABASES["identity"],
+         "INSERT INTO identity.tenants (id, name, slug, owner_email) "
+         f"VALUES ('{tenant_id}', '{slug}', '{slug}', '{owner}'); "
+         "INSERT INTO identity.users (id, tenant_id, email, password_hash, first_name, last_name, roles, email_verified) "
+         f"VALUES ('{uuid.uuid4()}', '{tenant_id}', '{owner}', 'unused', 'Owner', 'Example', '{{tenant_admin}}', TRUE)")
     ok("identity", "POST", "/v1/tenants/me/finalize",
        {"business_name": slug, "currency": "PHP", "region": "PH"}, exchange(owner, "admin"))
-    return {"id": tenant["tenant_id"], "slug": slug, "admin": exchange(owner, "admin")}
+    return {"id": tenant_id, "slug": slug, "admin": exchange(owner, "admin")}
 
 
 def invite(tenant, email, role, phone=None):

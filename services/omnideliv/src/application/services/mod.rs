@@ -23,6 +23,6 @@ pub use recovery_service::{Recovery, RecoveryService};
 pub use refused_delivery::{decide_refused_delivery, RefusedDelivery};
 pub use table_settlement::{decide_table_payment, TablePayment, TableSettlementService};
 pub use catalog_service::{
-    CatalogService, IngestReport, ItemDraft, ItemPatch, OwnVendorError, ScoredItem,
+    CatalogService, RejectError, IngestReport, ItemDraft, ItemPatch, OwnVendorError, ScoredItem,
 };
 pub use telemetry::{CourierFix, CourierTelemetry, NoopCourierTelemetry};

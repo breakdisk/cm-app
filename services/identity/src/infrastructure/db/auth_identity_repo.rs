@@ -101,7 +101,7 @@ impl AuthIdentityRepository for PgAuthIdentityRepository {
     }
 }
 
-async fn insert_row<'e>(db: impl sqlx::PgExecutor<'e>, identity: &AuthIdentity) -> anyhow::Result<()> {
+pub(super) async fn insert_row<'e>(db: impl sqlx::PgExecutor<'e>, identity: &AuthIdentity) -> anyhow::Result<()> {
     sqlx::query(
         r#"INSERT INTO identity.auth_identities
                (id, user_id, provider, provider_subject, email_at_link, linked_at)

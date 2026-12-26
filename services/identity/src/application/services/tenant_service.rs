@@ -1,12 +1,12 @@
 use std::sync::Arc;
 use logisticos_auth::password::hash_password;
 use logisticos_errors::{AppError, AppResult};
-use logisticos_events::{producer::KafkaProducer, topics, payloads::{TenantCreated, TenantFinalized, UserCreated}, envelope::Event};
+use logisticos_events::{producer::KafkaProducer, topics, payloads::{TenantFinalized, UserCreated}, envelope::Event};
 use crate::{
-    application::commands::{CreateTenantCommand, FinalizeTenantCommand, GenerateDriverInviteLinkResult, InviteUserCommand},
+    application::commands::{FinalizeTenantCommand, GenerateDriverInviteLinkResult, InviteUserCommand},
     domain::{
-        entities::{is_store_user, mixes_store_and_other_roles, Tenant, User},
-        repositories::{InviteOutcome, RoleChange, TenantRepository, UserRepository},
+        entities::{is_store_user, mixes_store_and_other_roles, team_role, Tenant, User, INVITABLE_ROLES, VENDOR_ROLE},
+        repositories::{InviteOutcome, RoleChange, TeamChange, TeamEdit, TeamReach, TenantRepository, UserRepository},
     },
     infrastructure::db::PgDriverInviteTokenRepository,
 };
@@ -18,10 +18,45 @@ const ASSIGNABLE_ROLES: &[&str] = &[
 ];
 
 /// Says nothing about which company holds the address.
-const EMAIL_TAKEN: &str = "This email address is already in use. Use a different one.";
+pub(crate) const EMAIL_TAKEN: &str = "This email address is already in use. Use a different one.";
 
 const MIXED_ROLES: &str =
     "A MicroHub login holds MicroHub roles only. Use a separate email address for other roles.";
+
+/// The company behind `slug`, if anyone may sign up as its vendor now.
+pub(crate) async fn company_taking_vendors(
+    tenants: &dyn TenantRepository,
+    slug: &str,
+) -> AppResult<Option<Tenant>> {
+    let Some(tenant) = tenants.find_by_slug(slug).await.map_err(AppError::Internal)? else {
+        return Ok(None);
+    };
+    let open = tenant.is_active
+        && !tenant.is_draft()
+        && tenants.vendor_signup_enabled(&tenant.id).await.map_err(AppError::Internal)?;
+    Ok(open.then_some(tenant))
+}
+
+/// Tell downstream services about a new user. The account is already saved, so
+/// a failure to publish is only logged.
+pub(crate) async fn publish_user_created(kafka: &KafkaProducer, user: &User) {
+    let tenant_id = user.tenant_id.inner();
+    let event = Event::new(
+        "identity",
+        "user.created",
+        tenant_id,
+        UserCreated {
+            user_id:   user.id.inner(),
+            tenant_id,
+            email:     user.email.clone(),
+            roles:     user.roles.clone(),
+        },
+    );
+    if let Err(e) = kafka.publish_event(topics::USER_CREATED, &event).await {
+        tracing::warn!(user_id = %user.id, error = %e,
+            "Failed to publish USER_CREATED event — user saved, downstream consumers may miss this");
+    }
+}
 
 pub struct TenantService {
     tenant_repo: Arc<dyn TenantRepository>,
@@ -38,60 +73,6 @@ impl TenantService {
         driver_invite_token_repo: Arc<PgDriverInviteTokenRepository>,
     ) -> Self {
         Self { tenant_repo, user_repo, kafka, driver_invite_token_repo }
-    }
-
-    pub async fn create_tenant(&self, cmd: CreateTenantCommand) -> AppResult<Tenant> {
-        // Validate slug format (domain rule enforced in entity)
-        Tenant::validate_slug(&cmd.slug)
-            .map_err(|e| AppError::Validation(e.to_string()))?;
-
-        // Uniqueness check
-        if self.tenant_repo.slug_exists(&cmd.slug).await.map_err(AppError::Internal)? {
-            return Err(AppError::BusinessRule(format!("Slug '{}' is already taken", cmd.slug)));
-        }
-
-        let tenant = Tenant::new(cmd.name, cmd.slug, cmd.owner_email.clone());
-
-        // Hash owner password — Argon2id, never store plaintext
-        let password_hash = hash_password(&cmd.owner_password)
-            .map_err(|e| AppError::Internal(anyhow::anyhow!(e.to_string())))?;
-
-        // Create the owning user with tenant_admin role
-        let owner = User::new(
-            tenant.id.clone(),
-            cmd.owner_email,
-            password_hash,
-            cmd.owner_first_name,
-            cmd.owner_last_name,
-            vec!["tenant_admin".to_string()],
-        );
-
-        // Persist both in sequence — tenant first (FK constraint)
-        self.tenant_repo.save(&tenant).await.map_err(AppError::Internal)?;
-        self.user_repo.save(&owner).await.map_err(AppError::Internal)?;
-
-        // Publish event — other services react to this (engagement sends welcome email, etc.)
-        // Fire-and-forget: a missing Kafka topic must not roll back tenant creation.
-        let event = Event::new(
-            "identity",
-            "tenant.created",
-            tenant.id.inner(),
-            TenantCreated {
-                tenant_id: tenant.id.inner(),
-                name: tenant.name.clone(),
-                slug: tenant.slug.clone(),
-                owner_email: tenant.owner_email.clone(),
-                owner_user_id: owner.id.inner(),
-                subscription_tier: format!("{:?}", tenant.subscription_tier).to_lowercase(),
-            },
-        );
-        if let Err(e) = self.kafka.publish_event(topics::TENANT_CREATED, &event).await {
-            tracing::warn!(tenant_id = %tenant.id, error = %e,
-                "Failed to publish TENANT_CREATED event — tenant saved, downstream consumers may miss this");
-        }
-
-        tracing::info!(tenant_id = %tenant.id, slug = %tenant.slug, "Tenant created");
-        Ok(tenant)
     }
 
     /// Expose the user repo for read operations from HTTP handlers.
@@ -164,6 +145,23 @@ impl TenantService {
         }
 
         Ok(tenant)
+    }
+
+    pub async fn vendor_signup_enabled(&self, tenant_id: &logisticos_types::TenantId) -> AppResult<bool> {
+        self.tenant_repo.vendor_signup_enabled(tenant_id).await.map_err(AppError::Internal)
+    }
+
+    pub async fn set_vendor_signup_enabled(
+        &self,
+        tenant_id: &logisticos_types::TenantId,
+        enabled: bool,
+    ) -> AppResult<()> {
+        self.tenant_repo.set_vendor_signup_enabled(tenant_id, enabled).await.map_err(AppError::Internal)
+    }
+
+    /// The name of the company behind `slug`, while it takes new vendors.
+    pub async fn company_open_to_vendors(&self, slug: &str) -> AppResult<Option<String>> {
+        Ok(company_taking_vendors(self.tenant_repo.as_ref(), slug).await?.map(|t| t.name))
     }
 
     /// Tenant self-edit — partial update of name + owner_email. Subscription
@@ -367,23 +365,7 @@ impl TenantService {
             InviteOutcome::EmailTaken => return Err(AppError::Conflict(EMAIL_TAKEN.into())),
         }
 
-        // Emit USER_CREATED so downstream services (e.g. dispatch) can populate caches.
-        // Fire-and-forget: a missing Kafka topic must not roll back user creation.
-        let event = Event::new(
-            "identity",
-            "user.created",
-            tenant_id.inner(),
-            UserCreated {
-                user_id:   user.id.inner(),
-                tenant_id: tenant_id.inner(),
-                email:     user.email.clone(),
-                roles:     user.roles.clone(),
-            },
-        );
-        if let Err(e) = self.kafka.publish_event(topics::USER_CREATED, &event).await {
-            tracing::warn!(user_id = %user.id, error = %e,
-                "Failed to publish USER_CREATED event — user saved, downstream consumers may miss this");
-        }
+        publish_user_created(&self.kafka, &user).await;
         tracing::info!(user_id = %user.id, roles = ?user.roles, "User invited");
 
         Ok(user)
@@ -406,6 +388,49 @@ impl TenantService {
             RoleChange::NotFound => Err(AppError::NotFound { resource: "User", id: user_id.to_string() }),
             RoleChange::MixedRoles => Err(AppError::Conflict(MIXED_ROLES.into())),
             RoleChange::EmailTaken => Err(AppError::Conflict(EMAIL_TAKEN.into())),
+        }
+    }
+
+    /// The office staff of a company, each with their role and whether they
+    /// have ever signed in.
+    pub async fn team(&self, tenant_id: &logisticos_types::TenantId) -> AppResult<Vec<(User, &'static str, bool)>> {
+        let users = self.user_repo.list_by_tenant(tenant_id).await.map_err(AppError::Internal)?;
+        let linked = self.user_repo.signed_in_ids(tenant_id).await.map_err(AppError::Internal)?;
+        Ok(users
+            .into_iter()
+            .filter_map(|user| {
+                let role = team_role(&user.roles)?;
+                let signed_in = user.last_login_at.is_some() || linked.contains(&user.id);
+                Some((user, role, signed_in))
+            })
+            .collect())
+    }
+
+    /// Change a team member's role, or switch a team member or vendor on or off.
+    pub async fn edit_team_user(
+        &self,
+        tenant_id: &logisticos_types::TenantId,
+        actor_id: uuid::Uuid,
+        user_id: uuid::Uuid,
+        edit: TeamEdit,
+        reach: TeamReach,
+    ) -> AppResult<User> {
+        if actor_id == user_id {
+            return Err(AppError::Conflict("You cannot change your own account.".into()));
+        }
+        if let TeamEdit::Role(role) = &edit {
+            // The invitable roles, without the vendor's: that is not a staff role.
+            if role == VENDOR_ROLE || !INVITABLE_ROLES.contains(&role.as_str()) {
+                return Err(AppError::Validation(format!("The role '{role}' cannot be given here")));
+            }
+        }
+        let id = logisticos_types::UserId::from_uuid(user_id);
+        match self.user_repo.edit_team_user(tenant_id, &id, &edit, reach).await.map_err(AppError::Internal)? {
+            TeamChange::Changed(user) => Ok(*user),
+            TeamChange::NotFound => Err(AppError::NotFound { resource: "User", id: user_id.to_string() }),
+            TeamChange::LastAdmin => Err(AppError::Conflict(
+                "This is the only admin. Make someone else an admin first.".into(),
+            )),
         }
     }
 
@@ -506,7 +531,7 @@ impl TenantService {
 }
 
 /// Generate a cryptographically secure 16-character alphanumeric temporary password.
-fn generate_temp_password() -> String {
+pub(crate) fn generate_temp_password() -> String {
     use rand::Rng;
     rand::thread_rng()
         .sample_iter(&rand::distributions::Alphanumeric)

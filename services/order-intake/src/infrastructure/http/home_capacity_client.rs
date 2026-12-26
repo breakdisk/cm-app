@@ -48,6 +48,13 @@ pub struct Reservation {
     pub slots: Vec<SlotLead>,
 }
 
+impl Reservation {
+    /// Whether this driver leads the move or brings another truck to it.
+    pub fn holds(&self, driver_id: Uuid) -> bool {
+        self.driver_id == driver_id || self.slots.iter().any(|slot| slot.driver_id == driver_id)
+    }
+}
+
 fn sole() -> String {
     "sole".into()
 }
@@ -151,5 +158,25 @@ impl HomeTeamsClient {
             anyhow::bail!("dispatch reservation returned {}", resp.status());
         }
         Ok(Some(resp.json::<Envelope<Reservation>>().await?.data))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_move_is_held_by_its_lead_and_by_every_other_truck() {
+        let (lead, support) = (Uuid::new_v4(), Uuid::new_v4());
+        let r: Reservation = serde_json::from_value(serde_json::json!({
+            "driver_id": lead, "lead_name": "A", "move_date": "2027-01-04", "role": "captain",
+            "slots": [
+                { "driver_id": lead, "lead_name": "A", "role": "captain", "payout_cents": null },
+                { "driver_id": support, "lead_name": "B", "role": "support", "payout_cents": null },
+            ],
+        }))
+        .expect("reservation");
+        assert!(r.holds(lead) && r.holds(support));
+        assert!(!r.holds(Uuid::new_v4()));
     }
 }

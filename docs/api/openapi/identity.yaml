@@ -11,8 +11,7 @@ info:
     2. Use `Authorization: Bearer <access_token>` on all protected endpoints
     3. `POST /v1/auth/refresh` when access token expires
 
-    Tenant onboarding is self-service (`POST /v1/tenants`). All other tenant mutations
-    require an admin JWT.
+    No route creates a tenant for an anonymous caller. Tenant mutations require a JWT.
   contact:
     name: LogisticOS Engineering
     email: engineering@logisticos.io
@@ -39,6 +38,8 @@ tags:
     description: Which partner (carrier or store) a user acts for; source of the `pid` token claim
   - name: API Keys
     description: Machine-to-machine API key management
+  - name: Invitations
+    description: Invite one email address into one company with one role
 
 paths:
   /auth/login:
@@ -155,51 +156,290 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
 
-  /tenants:
+  /invitations:
     post:
-      operationId: createTenant
-      tags: [Tenants]
-      summary: Register a new tenant (self-service onboarding)
-      security: []
-      description: |
-        Creates a new tenant (logistics company) and the initial admin user. This endpoint
-        is public — no authentication required. The admin user receives an email to set
-        their password. Returns an initial token pair for immediate use.
+      operationId: createInvitation
+      tags: [Invitations]
+      summary: Invite one email address (users:manage, or vendors:manage for vendor)
       requestBody:
         required: true
         content:
           application/json:
             schema:
-              $ref: "#/components/schemas/CreateTenantRequest"
-            examples:
-              standard:
-                summary: Register a logistics company
-                value:
-                  company_name: "FastShip Logistics"
-                  slug: "fastship"
-                  admin_email: "admin@fastship.com.ph"
-                  admin_name: "Pedro Reyes"
-                  phone: "+63291234567"
-                  country: "PH"
-                  timezone: "Asia/Manila"
+              type: object
+              required: [email, role]
+              properties:
+                email: { type: string, format: email }
+                role: { $ref: "#/components/schemas/InvitableRole" }
+                first_name: { type: string, maxLength: 100 }
+                last_name: { type: string, maxLength: 100 }
+                phone: { type: string, maxLength: 30 }
+                store_name: { type: string, maxLength: 100, description: Vendor invitations only }
       responses:
         "201":
-          description: Tenant created
+          description: Invited; lasts 7 days
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/InvitationWithToken" }
+        "400": { description: The role cannot be invited }
+        "403": { description: Missing permission }
+        "409": { description: The address is already in use, or already invited by this company }
+        "422": { description: Invalid input, or the company is suspended }
+    get:
+      operationId: listInvitations
+      tags: [Invitations]
+      summary: Open and expired invitations, without tokens
+      parameters:
+        - { name: kind, in: query, schema: { type: string, enum: [staff, vendor], default: staff } }
+      responses:
+        "200":
+          description: The invitations
           content:
             application/json:
               schema:
                 type: object
                 properties:
-                  tenant:
-                    $ref: "#/components/schemas/Tenant"
-                  tokens:
-                    $ref: "#/components/schemas/TokenPair"
-        "422":
-          description: Slug already taken or validation error
+                  data: { type: array, items: { $ref: "#/components/schemas/Invitation" } }
+
+  /invitations/{id}/renew:
+    post:
+      operationId: renewInvitation
+      tags: [Invitations]
+      summary: New link and seven more days; the old link stops working
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200":
+          description: Renewed
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/InvitationWithToken" }
+        "404": { description: No such pending invitation in the caller's company }
+
+  /invitations/{id}:
+    delete:
+      operationId: cancelInvitation
+      tags: [Invitations]
+      summary: Cancel an invitation
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "204": { description: Cancelled }
+        "404": { description: No such pending invitation in the caller's company }
+
+  /internal/invitations/preview:
+    post:
+      operationId: previewInvitation
+      tags: [Invitations]
+      summary: What a link is for (internal secret required)
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, required: [token], properties: { token: { type: string } } }
+      responses:
+        "200":
+          description: The invitation behind the link
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/ErrorResponse"
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      id: { type: string, format: uuid }
+                      company: { type: string }
+                      role: { $ref: "#/components/schemas/InvitableRole" }
+                      email_hint: { type: string, example: "j***@example.com" }
+                      store_name: { type: [string, "null"] }
+                      state: { $ref: "#/components/schemas/InvitationState" }
+        "404": { description: Unknown link }
+
+  /internal/invitations/for-email:
+    post:
+      operationId: invitationsForEmail
+      tags: [Invitations]
+      summary: Open invitations for a verified address (internal secret required)
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, required: [email], properties: { email: { type: string, format: email } } }
+      responses:
+        "200":
+          description: Open invitations in every company
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        id: { type: string, format: uuid }
+                        company: { type: string }
+                        role: { $ref: "#/components/schemas/InvitableRole" }
+
+  /team:
+    get:
+      operationId: listTeam
+      tags: [Team]
+      summary: Office staff of the caller's company (users:manage); drivers are left out
+      responses:
+        "200":
+          description: The team
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { type: array, items: { $ref: "#/components/schemas/TeamMember" } }
+        "403": { description: Missing permission }
+
+  /team/{id}/role:
+    put:
+      operationId: setTeamRole
+      tags: [Team]
+      summary: Replace a team member's staff role (users:manage); other roles are kept
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [role]
+              properties:
+                role: { type: string, enum: [tenant_admin, dispatcher, finance, readonly, hub_scanner] }
+      responses:
+        "200":
+          description: The member after the change
+          content:
+            application/json:
+              schema: { type: object, properties: { data: { $ref: "#/components/schemas/TeamMember" } } }
+        "403": { description: Missing permission }
+        "404": { description: No such team member in the caller's company }
+        "409": { description: Your own account, or the only active admin }
+        "422": { description: That role cannot be given here }
+
+  /team/{id}/active:
+    put:
+      operationId: setTeamActive
+      tags: [Team]
+      summary: Switch a login off or on; earlier sign-ins end when switched off
+      description: users:manage for team members; vendors:manage for a vendor who holds no staff role.
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, required: [active], properties: { active: { type: boolean } } }
+      responses:
+        "200":
+          description: The user after the change (role is "vendor" for a vendor)
+          content:
+            application/json:
+              schema: { type: object, properties: { data: { $ref: "#/components/schemas/TeamMember" } } }
+        "403": { description: Missing permission }
+        "404": { description: No such user within the caller's reach }
+        "409": { description: Your own account, or the only active admin }
+
+  /tenants/me/vendor-signup:
+    get:
+      operationId: getVendorSignup
+      tags: [Vendor sign-up]
+      summary: Whether anyone may apply to sell with the company (vendors:manage)
+      responses:
+        "200":
+          description: The setting
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { type: object, properties: { enabled: { type: boolean } } }
+        "403": { description: Missing permission }
+    put:
+      operationId: setVendorSignup
+      tags: [Vendor sign-up]
+      summary: Open or close vendor sign-up (vendors:manage)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, required: [enabled], properties: { enabled: { type: boolean } } }
+      responses:
+        "200":
+          description: The setting
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { type: object, properties: { enabled: { type: boolean } } }
+        "403": { description: Missing permission }
+
+  /internal/vendor-signup/{slug}:
+    get:
+      operationId: openVendorSignup
+      tags: [Vendor sign-up]
+      summary: The company behind a sell page (internal secret required)
+      security: []
+      parameters:
+        - { name: slug, in: path, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: The company takes new vendors
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { type: object, properties: { company: { type: string } } }
+        "404": { description: Unknown company, or not taking vendors }
+
+  /internal/auth/exchange-firebase:
+    post:
+      operationId: exchangeFirebase
+      tags: [Auth]
+      summary: Tokens for a sign-in the identity provider has checked (internal secret required)
+      description: |
+        A sign-in already linked to an account gets tokens. Any first link, invitation,
+        application or new account needs a verified address.
+
+        403 words in `error.message`: `invitation_pending` (merchant, admin or partner
+        sign-in on an invited address), `invitation_gone`, `email_in_use`,
+        `signup_closed`, `signup_busy` (20 new vendors in a company within an hour),
+        `role_mismatch`, `user_not_invited`, `store_not_linked`, `tenant_required`.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [firebase_uid, email, email_verified, role]
+              properties:
+                firebase_uid: { type: string }
+                email: { type: string, format: email }
+                email_verified: { type: boolean }
+                role: { type: string, enum: [merchant, admin, partner, customer] }
+                display_name: { type: string }
+                partner_slug: { type: string }
+                partner_sig: { type: string }
+                accept_invitation_id: { type: string, format: uuid, description: Join the company of this invitation; ignored for a linked sign-in }
+                vendor_company: { type: string, description: Company slug to sign up with as a vendor }
+      responses:
+        "200": { description: Access and refresh tokens with the user }
+        "401": { description: Address not verified, or the account is switched off }
+        "403": { description: Refused, see above }
 
   /users:
     get:
@@ -573,6 +813,51 @@ components:
             $ref: "#/components/schemas/ErrorResponse"
 
   schemas:
+    TeamMember:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        email: { type: string }
+        role: { type: string, enum: [tenant_admin, admin, dispatcher, finance, readonly, hub_scanner, vendor] }
+        active: { type: boolean }
+        signed_in: { type: boolean }
+        last_login_at: { type: [string, "null"], format: date-time }
+        is_me: { type: boolean }
+
+    Invitation:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        email: { type: string, format: email }
+        role: { $ref: "#/components/schemas/InvitableRole" }
+        first_name: { type: string }
+        last_name: { type: string }
+        phone: { type: [string, "null"] }
+        store_name: { type: [string, "null"] }
+        expires_at: { type: string, format: date-time }
+        created_at: { type: string, format: date-time }
+        state: { $ref: "#/components/schemas/InvitationState" }
+
+    InvitableRole:
+      type: string
+      enum: [tenant_admin, dispatcher, finance, readonly, hub_scanner, vendor]
+
+    InvitationState:
+      type: string
+      enum: [open, expired, accepted, cancelled]
+
+    InvitationWithToken:
+      type: object
+      properties:
+        data:
+          type: object
+          properties:
+            invitation: { $ref: "#/components/schemas/Invitation" }
+            token:
+              type: string
+              description: For the link. Answered only here; only its hash is stored.
+
     TokenPair:
       type: object
       properties:
@@ -681,35 +966,6 @@ components:
           type: string
           format: date-time
       required: [id, name, key_prefix, scopes, is_active, created_at]
-
-    CreateTenantRequest:
-      type: object
-      properties:
-        company_name:
-          type: string
-          example: FastShip Logistics
-        slug:
-          type: string
-          description: URL-safe unique identifier for the tenant
-          pattern: "^[a-z0-9-]+$"
-          example: fastship
-        admin_email:
-          type: string
-          format: email
-          example: admin@fastship.com.ph
-        admin_name:
-          type: string
-          example: Pedro Reyes
-        phone:
-          type: string
-          example: "+63291234567"
-        country:
-          type: string
-          default: PH
-        timezone:
-          type: string
-          default: Asia/Manila
-      required: [company_name, slug, admin_email, admin_name]
 
     InviteUserRequest:
       type: object

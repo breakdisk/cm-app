@@ -43,6 +43,12 @@ upstream = "identity"
 prefix = "/v1/api-keys"
 upstream = "identity"
 [[routes]]
+prefix = "/v1/invitations"
+upstream = "identity"
+[[routes]]
+prefix = "/v1/team"
+upstream = "identity"
+[[routes]]
 prefix = "/v1/audit-log"
 upstream = "identity"
 [[routes]]

@@ -51,6 +51,7 @@ fn map_row(r: &sqlx::postgres::PgRow) -> anyhow::Result<Vendor> {
         payout_account:    r.get("payout_account"),
         hours:             r.get("hours"),
         status,
+        rejected_reason:   r.get("rejected_reason"),
         slug:              r.get("slug"),
         custom_domain:     r.get("custom_domain"),
         custom_domain_verified_at: r.get("custom_domain_verified_at"),
@@ -95,6 +96,24 @@ impl VendorRepository for PgVendorRepository {
         .await?;
 
         row.as_ref().map(map_row).transpose()
+    }
+
+    async fn reject(&self, tenant_id: Uuid, vendor_id: Uuid, reason: &str) -> anyhow::Result<bool> {
+        let n = sqlx::query(
+            r#"
+            UPDATE omnideliv.vendors
+               SET status = 'offboarded', rejected_reason = $3, rejected_at = NOW(),
+                   updated_at = NOW()
+             WHERE id = $1 AND tenant_id = $2 AND status = 'onboarding'
+            "#,
+        )
+        .bind(vendor_id)
+        .bind(tenant_id)
+        .bind(reason)
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+        Ok(n == 1)
     }
 
     async fn set_public_handle(&self, tenant_id: Uuid, v: &Vendor) -> anyhow::Result<bool> {
