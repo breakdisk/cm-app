@@ -108,7 +108,7 @@ async fn the_booked_price_survives_every_later_write() {
         vec![PriceRow { label: "Boxes".into(), note: "1".into(), amount_cents: 50_000 }],
         Discounts::default(),
     );
-    repo.save_booking(&s, &BookingExtras { fragile: true, kind: Some(BookingKind::Box), price: Some(price), partner: None, freight_mode: None, visit_on: None }, &[]).await.expect("book");
+    repo.save_booking(&s, &BookingExtras { fragile: true, kind: Some(BookingKind::Box), price: Some(price), partner: None, freight_mode: None, visit_on: None, checkout_url: None }, &[]).await.expect("book");
     let booked = stored(&pool, &s).await;
     assert_eq!((booked.0, booked.1.as_deref(), booked.3), (Some(50_000), Some("PHP"), true));
     assert_eq!(booked.2.as_ref().expect("breakdown")["gross_cents"], 50_000);
@@ -124,7 +124,7 @@ async fn the_booked_price_survives_every_later_write() {
     s.status = ShipmentStatus::Delivered;
     s.booking_amount_cents = Some(1);
     repo.save(&s).await.expect("save");
-    let change = StatusChange { event_type: "status_changed", actor_type: "system", actor_id: None, reason: None, is_override: true, only_from: None };
+    let change = StatusChange { event_type: "status_changed", actor_type: "system", actor_id: None, reason: None, is_override: true, only_from: None, cancel_event: None };
     assert!(repo.save_status(&s, change).await.expect("save status"));
     assert_eq!(stored(&pool, &s).await, booked);
     assert_eq!(repo.booking_fee(s.id.inner()).await.expect("fee"), Some((50_000, "PHP".into())));

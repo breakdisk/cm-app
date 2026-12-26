@@ -17,9 +17,11 @@ use rdkafka::{
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::application::services::{invoice_service::InvoiceSequenceSource, InvoiceService};
+use crate::application::services::{
+    invoice_service::InvoiceSequenceSource, InvoiceService, MarketplaceSaleService,
+};
 use crate::domain::repositories::{ShipmentBillingDto, ShipmentBillingSource};
-use crate::infrastructure::db::PgInvoiceRepository;
+use crate::infrastructure::db::{MarketplaceLedgerRepo, PgInvoiceRepository, PgPaymentIntentRepository};
 
 pub async fn pool() -> Option<PgPool> {
     let Ok(url) = std::env::var("DATABASE_URL") else {
@@ -79,11 +81,30 @@ impl Broker {
 }
 
 pub fn invoice_service(pool: &PgPool, brokers: &str) -> Arc<InvoiceService> {
+    invoice_service_billed(pool, brokers, Arc::new(NoBilling))
+}
+
+pub fn invoice_service_billed(
+    pool: &PgPool,
+    brokers: &str,
+    billing: Arc<dyn ShipmentBillingSource>,
+) -> Arc<InvoiceService> {
     Arc::new(InvoiceService::new(
         Arc::new(PgInvoiceRepository::new(pool.clone())),
         Arc::new(KafkaProducer::new(brokers).expect("producer")),
         Arc::new(RandomSequence),
+        billing,
+    ))
+}
+
+/// For events of shipments nobody paid by card, so nothing else is asked.
+pub fn no_card_sales(pool: &PgPool, invoices: Arc<InvoiceService>) -> Arc<MarketplaceSaleService> {
+    Arc::new(MarketplaceSaleService::new(
+        Arc::new(PgPaymentIntentRepository::new(pool.clone())),
+        None,
         Arc::new(NoBilling),
+        MarketplaceLedgerRepo::new(pool.clone()),
+        invoices,
     ))
 }
 

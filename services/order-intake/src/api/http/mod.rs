@@ -27,6 +27,7 @@ use crate::domain::entities::shipment::PaymentRequirement;
 use crate::application::services::box_order_service::{BoxOrderRepository, BoxOrderService};
 use crate::domain::value_objects::box_offer::partner_gone;
 use crate::domain::value_objects::box_order::{refusal_of, BAD_VISIT_DAY};
+use crate::domain::value_objects::box_order::CARD_NOT_AVAILABLE;
 use crate::domain::value_objects::customer_price::changed_price;
 use crate::domain::value_objects::cancel_authority::{is_tenant_wide, ActingAs, Actor};
 use crate::domain::value_objects::cancellation_policy::CancelTier;
@@ -137,6 +138,7 @@ fn refusal_response(e: AppError) -> Result<Response, AppError> {
     }
     match refusal_of(&e) {
         Some((BAD_VISIT_DAY, message)) => Ok(body(StatusCode::BAD_REQUEST, "VALIDATION_ERROR", message)),
+        Some((code @ CARD_NOT_AVAILABLE, message)) => Ok(body(StatusCode::UNPROCESSABLE_ENTITY, code, message)),
         Some((code, message)) => Ok(body(StatusCode::CONFLICT, code, message)),
         None => Err(e),
     }
@@ -536,6 +538,7 @@ pub fn router(state: AppState) -> Router {
         .route("/box-orders/:id/ready/price", post(box_orders::ready_price))
         .route("/box-orders/:id/cancel",      post(box_orders::cancel))
         .route("/box-orders/:id/close",       post(box_orders::close))
+        .route("/box-orders/:id/pay-cash",    post(box_orders::pay_cash))
         .route("/accessorials",     get(accessorials::list_accessorials))
         .route("/shipments/:id",    get(get_shipment))
         .route("/shipments/:id/events",     get(list_shipment_events))
@@ -635,6 +638,7 @@ async fn internal_create_shipment(
         quote_token:       None,
         home_booking:      None,
         box_job:           None,
+        pay_by_card:       false,
         visit_on:          None,
         intake:            None,
         idempotency_key:   None,
@@ -679,6 +683,9 @@ async fn get_shipment_billing(
     // A customer's booking is billed the price fixed then, nothing on top.
     let stored = s.svc.repo.booking_fee(id).await.map_err(AppError::Internal)?;
     let booking_kind = s.svc.repo.booking_kind(id).await.map_err(AppError::Internal)?;
+    let partner_carrier_id = s.svc.repo.partner_carrier_id(id).await.map_err(AppError::Internal)?;
+    let paid_online = shipment.payment_status == PaymentRequirement::Paid;
+    let paid_online_cents = shipment.booking_amount_cents.filter(|_| paid_online);
     let fee_cents = stored.as_ref().map(|f| f.0);
     let fee_currency = stored.as_ref().map(|f| f.1.clone());
     let (base_freight, fuel_surcharge, insurance, currency) = match stored {
@@ -718,7 +725,10 @@ async fn get_shipment_billing(
         "booking_kind":         booking_kind,
         "fee_cents":            fee_cents,
         "fee_currency":         fee_currency,
-        "paid_online":          shipment.payment_status == PaymentRequirement::Paid,
+        "paid_online":          paid_online,
+        // Payments books the partner's share of a card sale from these two.
+        "paid_online_cents":    paid_online_cents,
+        "partner_carrier_id":   partner_carrier_id,
         "booked_by_customer":   shipment.booked_by_customer,
         // Who booked, and so pays. `customer_name`/`customer_phone` on a
         // shipment are the recipient's; the sender's contact is not stored.

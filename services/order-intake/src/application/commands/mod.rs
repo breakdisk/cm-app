@@ -159,6 +159,10 @@ pub struct CreateShipmentCommand {
     /// Set only by the box-order path: a packing visit, or boxes sent from one.
     #[serde(skip)]
     pub box_job: Option<BoxOrderJob>,
+    /// The customer pays this box order by card. Set only by the box-order
+    /// path, never from a request body.
+    #[serde(skip)]
+    pub pay_by_card: bool,
     /// The day the driver is to come; today to 60 days on. For a customer's box.
     #[serde(default)]
     pub visit_on: Option<chrono::NaiveDate>,

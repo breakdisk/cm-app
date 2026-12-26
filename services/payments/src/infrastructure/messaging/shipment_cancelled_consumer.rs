@@ -3,9 +3,10 @@
 //! order-intake publishes this event for every cancellation reason —
 //! merchant/customer-initiated cancel (`ShipmentService::cancel`) and the
 //! payment-expiry sweep (`ShipmentService::sweep_expired_payments`) alike.
-//! If the cancelled shipment had a captured `shipping_fee` payment intent,
-//! refund it. A shipment that was never paid online (the common case — cash
-//! at pickup) has no captured intent and this handler is a no-op.
+//! Every captured `shipping_fee` intent of the shipment is refunded, and every
+//! card page still open is closed so a later payment is returned. A shipment
+//! that was never paid online (the common case — cash at pickup) has neither
+//! and this handler is a no-op.
 //!
 //! # Refund-failure handling
 //!
@@ -21,16 +22,15 @@
 //! and are retried: nothing has happened yet that a second run could repeat.
 //!
 //! `PaymentIntentService::refund` marks the intent `Refunded` locally only
-//! *after* the gateway call succeeds, so a failed refund leaves the intent
-//! `Captured`. Before this money-safety fix, that was the end of the story —
-//! nothing ever looked at the intent again, so the customer stayed charged
-//! for a cancelled shipment. The real backstop now exists:
-//! `intent_repo.mark_refund_requested` (below) durably records the
+//! *after* the gateway call succeeds. A refused refund leaves the intent
+//! `Captured`; one with no clear answer leaves it `refunding` until the claim's
+//! lease ends. The backstop for both:
+//! `mark_refund_requested` durably records the
 //! obligation, **before** the gateway call is attempted — so it survives a
 //! crash mid-call, not only a call that returns an error — and
 //! `PaymentIntentService::sweep_pending_refunds` (spawned in `bootstrap.rs`
-//! on an interval, symmetric to `sweep_expired`) retries every intent still
-//! `Captured` with that field set. The `error!` log below is what makes a
+//! on an interval, symmetric to `sweep_expired`) retries every such intent
+//! with that field set. The `error!` log below is what makes a
 //! given failure visible immediately; the sweep is what makes it eventually
 //! self-healing.
 
@@ -44,12 +44,10 @@ use logisticos_events::{
 use uuid::Uuid;
 
 use crate::application::services::PaymentIntentService;
-use crate::domain::repositories::PaymentIntentRepository;
 use crate::domain::value_objects::refund_decision::{refund_decision, RefundDecision};
 
 pub struct ShipmentCancelledConsumer {
     inner: KafkaConsumer,
-    intent_repo: Arc<dyn PaymentIntentRepository>,
     intent_service: Arc<PaymentIntentService>,
 }
 
@@ -57,7 +55,6 @@ impl ShipmentCancelledConsumer {
     pub fn new(
         brokers: &str,
         group_id: &str,
-        intent_repo: Arc<dyn PaymentIntentRepository>,
         intent_service: Arc<PaymentIntentService>,
     ) -> anyhow::Result<Self> {
         let inner = KafkaConsumer::new(
@@ -67,17 +64,15 @@ impl ShipmentCancelledConsumer {
         )
         .context("Failed to create ShipmentCancelledConsumer Kafka client")?
         .with_retry(RetryPolicy::idempotent());
-        Ok(Self { inner, intent_repo, intent_service })
+        Ok(Self { inner, intent_service })
     }
 
     pub async fn run(self) {
-        let intent_repo = self.intent_repo;
         let intent_service = self.intent_service;
 
         let result = self.inner.run(move |_topic, json| {
-            let intent_repo = Arc::clone(&intent_repo);
             let intent_service = Arc::clone(&intent_service);
-            async move { handle(json, &*intent_repo, &intent_service).await }
+            async move { handle(json, &intent_service).await }
         }).await;
 
         if let Err(e) = result {
@@ -88,7 +83,6 @@ impl ShipmentCancelledConsumer {
 
 async fn handle(
     json: serde_json::Value,
-    intent_repo: &dyn PaymentIntentRepository,
     intent_service: &PaymentIntentService,
 ) -> anyhow::Result<()> {
     let data = json.get("data").cloned().unwrap_or_else(|| json.clone());
@@ -98,60 +92,30 @@ async fn handle(
         .and_then(|s| s.parse().ok())
         .ok_or_else(|| Permanent(anyhow::anyhow!("shipment.cancelled event missing/invalid shipment_id")))?;
 
-    let Some(intent) = intent_repo
-        .find_captured_by_reference("shipping_fee", "shipment", shipment_id)
-        .await?
-    else {
-        tracing::debug!(shipment_id = %shipment_id, "shipment cancelled — no captured shipping_fee intent, nothing to refund");
-        return Ok(());
-    };
-
     // How much is kept. order-intake sends a rate, never an amount: it cannot
     // reliably know what was captured, and this service can. An event from an
     // order-intake that predates the penalty policy carries no `retention_bps`,
     // and those were always full refunds. A field that is present but not an
     // integer is an error, never a silent fall-through to a full refund.
-    let retention_bps = match data.get("retention_bps") {
-        None | Some(serde_json::Value::Null) => None,
-        Some(v) => Some(v.as_i64().ok_or_else(|| {
-            Permanent(anyhow::anyhow!("shipment.cancelled for {shipment_id} has a non-integer retention_bps: {v}"))
-        })?),
+    let decide = |captured_cents: i64| -> anyhow::Result<RefundDecision> {
+        let retention_bps = match data.get("retention_bps") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(v) => Some(v.as_i64().ok_or_else(|| {
+                Permanent(anyhow::anyhow!("shipment.cancelled for {shipment_id} has a non-integer retention_bps: {v}"))
+            })?),
+        };
+        refund_decision(captured_cents, retention_bps)
+            .map_err(|e| Permanent(anyhow::anyhow!("shipment.cancelled for {shipment_id}: {e}")).into())
     };
 
-    let owed = match refund_decision(intent.captured_or_full(), retention_bps)
-        .map_err(|e| Permanent(anyhow::anyhow!("shipment.cancelled for {shipment_id}: {e}")))?
+    // Records what is owed, closes open card pages, then records what closing
+    // them found paid. A bank that cannot be asked about a page is an error,
+    // and the event is retried.
+    if !intent_service
+        .return_order_money("shipping_fee", "shipment", shipment_id, decide)
+        .await?
     {
-        RefundDecision::None => {
-            tracing::info!(
-                shipment_id = %shipment_id,
-                intent_id = %intent.id,
-                "shipment cancelled with the full amount retained — nothing to refund",
-            );
-            return Ok(());
-        }
-        RefundDecision::Full => None,
-        RefundDecision::Partial(cents) => Some(cents),
-    };
-
-    // Durably record the obligation, with its amount, BEFORE attempting the
-    // gateway call, so a crash between this line and `refund()` completing still
-    // leaves it discoverable by `sweep_pending_refunds` on the next tick — and
-    // the sweep retries that same amount, never a full refund. See the module
-    // doc comment above.
-    intent_repo.mark_refund_requested(intent.id, owed).await?;
-
-    if let Err(e) = intent_service.refund(intent.id).await {
-        tracing::error!(
-            shipment_id = %shipment_id,
-            intent_id = %intent.id,
-            error = %e,
-            "refund failed after shipment cancellation — needs manual follow-up",
-        );
-        // Deliberately Ok(()) here — see the module doc comment. The obligation
-        // is recorded and the intent stays Captured, so the pending-refund
-        // sweep picks it up.
-    } else {
-        tracing::info!(shipment_id = %shipment_id, intent_id = %intent.id, "refunded captured shipping_fee intent for cancelled shipment");
+        tracing::debug!(shipment_id = %shipment_id, "shipment cancelled, nothing was paid online");
     }
 
     Ok(())
@@ -175,7 +139,8 @@ mod tests {
     use super::*;
     use crate::application::services::payment_intent_service::INTENT_TTL;
     use crate::domain::entities::{PaymentIntent, PaymentIntentStatus};
-    use crate::domain::repositories::payment_gateway::{CreateSessionRequest, GatewaySession, PaymentGateway, WebhookEvent};
+    use crate::domain::repositories::PaymentIntentRepository;
+    use crate::domain::repositories::payment_gateway::{CreateSessionRequest, GatewaySession, OrderOutcome, PaymentGateway, WebhookEvent};
 
     fn test_kafka_producer() -> Arc<KafkaProducer> {
         use rdkafka::mocking::MockCluster;
@@ -202,6 +167,17 @@ mod tests {
 
     #[async_trait]
     impl PaymentIntentRepository for FakeRepo {
+        async fn save_transition(&self, intent: &PaymentIntent, from: crate::domain::entities::PaymentIntentStatus) -> anyhow::Result<bool> {
+            let mut intents = self.intents.lock().unwrap();
+            match intents.get_mut(&intent.id) {
+                Some(stored) if stored.status == from => {
+                    *stored = intent.clone();
+                    Ok(true)
+                }
+                _ => Ok(false),
+            }
+        }
+
         async fn find_by_id(&self, id: Uuid) -> anyhow::Result<Option<PaymentIntent>> {
             Ok(self.intents.lock().unwrap().get(&id).cloned())
         }
@@ -241,6 +217,32 @@ mod tests {
                         && i.status == PaymentIntentStatus::Captured
                 })
                 .cloned())
+        }
+
+        async fn find_open_by_reference(&self, purpose: &str, reference_type: &str, reference_id: Uuid) -> anyhow::Result<Option<PaymentIntent>> {
+            Ok(self.intents.lock().unwrap().values()
+                .find(|i| {
+                    i.purpose == purpose
+                        && i.reference_type == reference_type
+                        && i.reference_id == reference_id
+                        && matches!(i.status, PaymentIntentStatus::Created | PaymentIntentStatus::Pending)
+                })
+                .cloned())
+        }
+
+        async fn list_money_taken_by_reference(&self, purpose: &str, reference_type: &str, reference_id: Uuid) -> anyhow::Result<Vec<PaymentIntent>> {
+            Ok(self.intents.lock().unwrap().values()
+                .filter(|i| {
+                    i.purpose == purpose
+                        && i.reference_type == reference_type
+                        && i.reference_id == reference_id
+                        && matches!(
+                            i.status,
+                            PaymentIntentStatus::Captured | PaymentIntentStatus::Refunding | PaymentIntentStatus::Refunded
+                        )
+                })
+                .cloned()
+                .collect())
         }
 
         async fn mark_refund_requested(&self, id: Uuid, amount_cents: Option<i64>) -> anyhow::Result<()> {
@@ -306,6 +308,8 @@ mod tests {
     struct FakeGateway {
         refund_calls: Mutex<Vec<(String, i64)>>,
         refund_should_fail: bool,
+        /// What `order_outcome` answers; `None` means the lookup is not expected.
+        outcome: Option<Result<OrderOutcome, String>>,
     }
 
     impl FakeGateway {
@@ -320,6 +324,10 @@ mod tests {
 
     #[async_trait]
     impl PaymentGateway for FakeGateway {
+        async fn order_outcome(&self, _gateway_order_ref: &str) -> anyhow::Result<OrderOutcome> {
+            self.outcome.clone().expect("no lookup expected").map_err(|e| anyhow::anyhow!(e))
+        }
+
         async fn create_session(&self, _req: CreateSessionRequest<'_>) -> anyhow::Result<GatewaySession> {
             unreachable!("not exercised by these tests")
         }
@@ -328,15 +336,19 @@ mod tests {
             unreachable!("not exercised by these tests")
         }
 
-        async fn refund(&self, gateway_payment_ref: &str, amount_cents: i64) -> anyhow::Result<()> {
+        async fn refund(&self, _order_ref: &str, gateway_payment_ref: &str, amount_cents: i64, _currency: &str) -> anyhow::Result<()> {
             self.refund_calls.lock().unwrap().push((gateway_payment_ref.to_string(), amount_cents));
             if self.refund_should_fail {
-                anyhow::bail!("gateway refund failed");
+                // A definite refusal: the claim is given back and the sweep retries.
+                return Err(crate::domain::repositories::payment_gateway::GatewayError::Rejected(
+                    "gateway refund failed".into(),
+                )
+                .into());
             }
             Ok(())
         }
 
-        async fn capture(&self, _gateway_order_ref: &str, _gateway_payment_ref: &str, _amount_cents: i64) -> anyhow::Result<String> {
+        async fn capture(&self, _gateway_order_ref: &str, _gateway_payment_ref: &str, _amount_cents: i64, _currency: &str) -> anyhow::Result<String> {
             unreachable!("not exercised by these tests")
         }
 
@@ -359,6 +371,7 @@ mod tests {
             INTENT_TTL,
         );
         intent.capture(format!("ni-txn-{}", intent.id)).unwrap();
+        intent.gateway_order_ref = Some(format!("order-{}", intent.id));
         intent
     }
 
@@ -387,7 +400,7 @@ mod tests {
 
         let shipment_id = Uuid::new_v4();
         // repo has no intent seeded for this shipment at all — cash-at-pickup case.
-        handle(cancelled_event(shipment_id), &*repo, &svc).await.expect("no-op must succeed");
+        handle(cancelled_event(shipment_id), &svc).await.expect("no-op must succeed");
 
         assert_eq!(gateway.refund_calls(), Vec::new(), "gateway must not be called when there is nothing to refund");
     }
@@ -410,7 +423,7 @@ mod tests {
         let expected_ref = intent.gateway_payment_ref.clone().unwrap();
         repo.seed(intent);
 
-        handle(cancelled_event(shipment_id), &*repo, &svc).await.expect("refund path must succeed");
+        handle(cancelled_event(shipment_id), &svc).await.expect("refund path must succeed");
 
         let calls = gateway.refund_calls();
         assert_eq!(calls.len(), 1, "gateway refund must be called exactly once");
@@ -438,7 +451,7 @@ mod tests {
             "data": { "reason": "merchant_requested" },
         });
 
-        let err = handle(malformed, &*repo, &svc).await.expect_err("missing shipment_id must error, not silently no-op");
+        let err = handle(malformed, &svc).await.expect_err("missing shipment_id must error, not silently no-op");
         assert!(err.to_string().contains("shipment_id"));
         assert_eq!(gateway.refund_calls(), Vec::new());
     }
@@ -467,7 +480,7 @@ mod tests {
         let intent_id = intent.id;
         repo.seed(intent);
 
-        handle(cancelled_event(shipment_id), &*repo, &svc).await
+        handle(cancelled_event(shipment_id), &svc).await
             .expect("handle() must still return Ok even though the refund itself failed");
 
         assert_eq!(gateway.refund_calls().len(), 1, "the gateway must have been attempted exactly once");
@@ -478,6 +491,83 @@ mod tests {
             stored.refund_requested_at.is_some(),
             "the obligation must be durably recorded regardless of the gateway outcome"
         );
+    }
+
+    // ── open card pages ──────────────────────────────────────────────────────
+
+    fn open_intent(reference_id: Uuid) -> PaymentIntent {
+        PaymentIntent::new(
+            Uuid::new_v4(), "shipping_fee", "shipment", reference_id, 7_500, "AED",
+            "network_international", INTENT_TTL,
+        )
+        .with_gateway_order_ref("order-open".into())
+    }
+
+    fn answering(outcome: Result<OrderOutcome, String>) -> Arc<FakeGateway> {
+        Arc::new(FakeGateway { outcome: Some(outcome), ..FakeGateway::default() })
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_shipment_closes_its_open_card_page() {
+        let repo = Arc::new(FakeRepo::default());
+        let gateway = answering(Ok(OrderOutcome::NotPaid));
+        let shipment_id = Uuid::new_v4();
+        let intent = open_intent(shipment_id);
+        let id = intent.id;
+        repo.seed(intent);
+
+        handle(cancelled_event(shipment_id), &service(&repo, &gateway)).await.expect("close");
+
+        assert_eq!(repo.find_by_id(id).await.unwrap().unwrap().status, PaymentIntentStatus::Expired);
+        assert_eq!(gateway.refund_calls(), Vec::new());
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_shipment_paid_a_moment_ago_is_refunded() {
+        let repo = Arc::new(FakeRepo::default());
+        let gateway = answering(Ok(OrderOutcome::Captured { payment_ref: "pay-just".into() }));
+        let shipment_id = Uuid::new_v4();
+        let intent = open_intent(shipment_id);
+        let id = intent.id;
+        repo.seed(intent);
+
+        handle(cancelled_event(shipment_id), &service(&repo, &gateway)).await.expect("refund");
+
+        assert_eq!(repo.find_by_id(id).await.unwrap().unwrap().status, PaymentIntentStatus::Refunded);
+        assert_eq!(gateway.refund_calls(), vec![("pay-just".to_string(), 7_500)]);
+    }
+
+    #[tokio::test]
+    async fn an_open_page_is_retried_when_the_bank_cannot_be_asked() {
+        let repo = Arc::new(FakeRepo::default());
+        let gateway = answering(Err("gateway unreachable".into()));
+        let shipment_id = Uuid::new_v4();
+        let intent = open_intent(shipment_id);
+        let id = intent.id;
+        repo.seed(intent);
+
+        handle(cancelled_event(shipment_id), &service(&repo, &gateway)).await.expect_err("retried");
+
+        assert_eq!(repo.find_by_id(id).await.unwrap().unwrap().status, PaymentIntentStatus::Pending);
+    }
+
+    #[tokio::test]
+    async fn a_known_refund_is_recorded_before_the_bank_is_asked_about_a_page() {
+        let repo = Arc::new(FakeRepo::default());
+        let gateway = Arc::new(FakeGateway {
+            outcome: Some(Err("gateway unreachable".into())),
+            refund_should_fail: true,
+            ..FakeGateway::default()
+        });
+        let shipment_id = Uuid::new_v4();
+        let paid = captured_intent(Uuid::new_v4(), shipment_id, 7_500);
+        let paid_id = paid.id;
+        repo.seed(paid);
+        repo.seed(open_intent(shipment_id));
+
+        handle(cancelled_event(shipment_id), &service(&repo, &gateway)).await.expect_err("retried");
+
+        assert!(repo.find_by_id(paid_id).await.unwrap().unwrap().refund_requested_at.is_some());
     }
 
     // ── 5–9: the penalty policy — refund only what a cancellation returns ────
@@ -518,7 +608,7 @@ mod tests {
         let (intent_id, expected_ref) = (intent.id, intent.gateway_payment_ref.clone().unwrap());
         repo.seed(intent);
 
-        handle(cancelled_event_retaining(shipment_id, serde_json::json!(1_500)), &*repo, &svc).await
+        handle(cancelled_event_retaining(shipment_id, serde_json::json!(1_500)), &svc).await
             .expect("a partial refund must succeed");
 
         assert_eq!(gateway.refund_calls(), vec![(expected_ref, 18_190)]);
@@ -540,7 +630,7 @@ mod tests {
         let intent_id = intent.id;
         repo.seed(intent);
 
-        handle(cancelled_event_retaining(shipment_id, serde_json::json!(10_000)), &*repo, &svc).await
+        handle(cancelled_event_retaining(shipment_id, serde_json::json!(10_000)), &svc).await
             .expect("a fully retained cancellation is not an error");
 
         assert_eq!(gateway.refund_calls(), Vec::new());
@@ -561,7 +651,7 @@ mod tests {
         let (intent_id, expected_ref) = (intent.id, intent.gateway_payment_ref.clone().unwrap());
         repo.seed(intent);
 
-        handle(cancelled_event_retaining(shipment_id, serde_json::json!(1_500)), &*repo, &service(&repo, &failing)).await
+        handle(cancelled_event_retaining(shipment_id, serde_json::json!(1_500)), &service(&repo, &failing)).await
             .expect("handle returns Ok even when the gateway fails");
         let owed = repo.find_by_id(intent_id).await.unwrap().unwrap();
         assert_eq!(owed.refund_requested_cents, Some(18_190), "the owed amount must be durable");
@@ -585,7 +675,7 @@ mod tests {
         let intent_id = intent.id;
         repo.seed(intent);
 
-        handle(cancelled_event_retaining(shipment_id, serde_json::json!(10_001)), &*repo, &svc).await
+        handle(cancelled_event_retaining(shipment_id, serde_json::json!(10_001)), &svc).await
             .expect_err("a rate above 100% must be refused");
 
         assert_eq!(gateway.refund_calls(), Vec::new());
@@ -604,7 +694,7 @@ mod tests {
         let shipment_id = Uuid::new_v4();
         repo.seed(captured_intent(Uuid::new_v4(), shipment_id, 21_400));
 
-        handle(cancelled_event_retaining(shipment_id, serde_json::json!("1500")), &*repo, &svc).await
+        handle(cancelled_event_retaining(shipment_id, serde_json::json!("1500")), &svc).await
             .expect_err("a string rate must be refused");
         assert_eq!(gateway.refund_calls(), Vec::new(), "must not refund in full on a malformed rate");
     }

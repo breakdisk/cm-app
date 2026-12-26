@@ -8,6 +8,7 @@
 //!    the driver's ledger. The declared value of the goods is never charged.
 //! 2. That cash equals `due_cents`, the booked price of a box: issues the
 //!    customer's receipt now instead of at delivery.
+//! 3. A box paid by card to a partner: books the sale (`MarketplaceSaleService`).
 //!
 //! # Idempotency
 //!
@@ -28,12 +29,16 @@ use logisticos_events::{
 };
 use logisticos_types::TenantId;
 
-use crate::{application::services::InvoiceService, domain::repositories::DriverLedgerRepository};
+use crate::{
+    application::services::{InvoiceService, MarketplaceSaleService},
+    domain::repositories::DriverLedgerRepository,
+};
 
 pub struct PickupCapturedConsumer {
     inner:          KafkaConsumer,
     ledger_repo:    Arc<dyn DriverLedgerRepository>,
     invoices:       Arc<InvoiceService>,
+    sales:          Arc<MarketplaceSaleService>,
 }
 
 impl PickupCapturedConsumer {
@@ -42,24 +47,28 @@ impl PickupCapturedConsumer {
         group_id:     &str,
         ledger_repo:  Arc<dyn DriverLedgerRepository>,
         invoices:     Arc<InvoiceService>,
+        sales:        Arc<MarketplaceSaleService>,
     ) -> anyhow::Result<Self> {
         let inner = KafkaConsumer::new(brokers, group_id, &[PICKUP_CAPTURED])
             .context("Failed to create PickupCapturedConsumer Kafka client")?
             // Safe to run again: the debit is one transaction, version-guarded,
             // and skipped when an entry for the pop_id exists; the receipt id is
-            // derived and republished until marked announced.
+            // derived and republished until marked announced; each step of a
+            // card sale is written once.
             .with_retry(RetryPolicy::idempotent());
-        Ok(Self { inner, ledger_repo, invoices })
+        Ok(Self { inner, ledger_repo, invoices, sales })
     }
 
     pub async fn run(self) {
         let ledger_repo = self.ledger_repo;
         let invoices = self.invoices;
+        let sales = self.sales;
 
         let result = self.inner.run(move |_topic, json| {
             let repo = Arc::clone(&ledger_repo);
             let invoices = Arc::clone(&invoices);
-            async move { handle_pickup_captured(repo, invoices, json).await }
+            let sales = Arc::clone(&sales);
+            async move { handle_pickup_captured(repo, invoices, sales, json).await }
         }).await;
 
         if let Err(e) = result {
@@ -71,6 +80,7 @@ impl PickupCapturedConsumer {
 pub(crate) async fn handle_pickup_captured(
     ledger_repo: Arc<dyn DriverLedgerRepository>,
     invoices:    Arc<InvoiceService>,
+    sales:       Arc<MarketplaceSaleService>,
     json:        serde_json::Value,
 ) -> anyhow::Result<()> {
     let payload: PickupCaptured = serde_json::from_value(
@@ -79,28 +89,31 @@ pub(crate) async fn handle_pickup_captured(
     .context("Failed to deserialise PickupCaptured payload")
     .map_err(Permanent)?;
 
+    let paid_at = paid_at(payload.device_timestamp.as_deref(), &payload.captured_at);
+    let tenant_code = Some(payload.tenant_code.clone())
+        .filter(|c| !c.is_empty())
+        .unwrap_or_else(|| "PH1".to_owned());
+
     // The cash the driver reported is what the driver owes, whatever the
     // service: pod has checked it (an air box is booked as express).
-    let Some(cash) = payload.cash_collected_cents.filter(|c| *c > 0) else {
+    if let Some(cash) = payload.cash_collected_cents.filter(|c| *c > 0) {
+        // Debit first: a receipt that fails is retried and must not cost the debit.
+        debit_driver(ledger_repo, &payload, cash).await?;
+
+        // Cash equal to the price due pays for the box: the receipt is issued
+        // now, under the id delivery would use, so delivery raises no second one.
+        if payload.due_cents == Some(cash) {
+            invoices
+                .issue_pickup_receipt(&TenantId::from_uuid(payload.tenant_id), payload.shipment_id, tenant_code.clone(), paid_at)
+                .await
+                .map_err(|e| anyhow::anyhow!("Payment receipt at pickup failed: {e:?}"))?;
+        }
+    } else {
         tracing::debug!(pop_id = %payload.pop_id, "pickup.captured — no cash reported");
-        return Ok(());
-    };
-
-    // Debit first: a receipt that fails is retried and must not cost the debit.
-    debit_driver(ledger_repo, &payload, cash).await?;
-
-    // Cash equal to the price due pays for the box: the receipt is issued now,
-    // under the id delivery would use, so delivery raises no second one.
-    if payload.due_cents == Some(cash) {
-        let paid_at = paid_at(payload.device_timestamp.as_deref(), &payload.captured_at);
-        let tenant_code = Some(payload.tenant_code.clone())
-            .filter(|c| !c.is_empty())
-            .unwrap_or_else(|| "PH1".to_owned());
-        invoices
-            .issue_pickup_receipt(&TenantId::from_uuid(payload.tenant_id), payload.shipment_id, tenant_code, paid_at)
-            .await
-            .map_err(|e| anyhow::anyhow!("Payment receipt at pickup failed: {e:?}"))?;
     }
+
+    let cash = payload.cash_collected_cents.unwrap_or(0).max(0);
+    sales.settle(payload.tenant_id, payload.shipment_id, tenant_code, paid_at, Some(cash)).await?;
     Ok(())
 }
 
@@ -242,8 +255,9 @@ mod tests {
         let pool = crate::infrastructure::messaging::test_support::pool().await.expect("pool");
         // No event here names an amount due, so no receipt is asked for.
         let invoices = crate::infrastructure::messaging::test_support::invoice_service(&pool, "127.0.0.1:1");
+        let sales = crate::infrastructure::messaging::test_support::no_card_sales(&pool, invoices.clone());
         for e in events {
-            handle_pickup_captured(repo.clone(), invoices.clone(), e.clone()).await.expect("handled");
+            handle_pickup_captured(repo.clone(), invoices.clone(), sales.clone(), e.clone()).await.expect("handled");
         }
         match repo
             .find_active_for_driver(&TenantId::from_uuid(tenant), driver)

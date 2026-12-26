@@ -21,6 +21,8 @@ pub const BOX_ALREADY_SENT: &str = "BOX_ALREADY_SENT";
 pub const NOT_READY: &str = "NOT_READY";
 pub const NOT_REPRICEABLE: &str = "NOT_REPRICEABLE";
 pub const BAD_VISIT_DAY: &str = "BAD_VISIT_DAY";
+pub const CARD_NOT_AVAILABLE: &str = "CARD_NOT_AVAILABLE";
+pub const ALREADY_PAID: &str = "ALREADY_PAID";
 
 pub fn coded(code: &str, message: &str) -> AppError {
     AppError::Conflict(format!("{code}: {message}"))
@@ -29,7 +31,7 @@ pub fn coded(code: &str, message: &str) -> AppError {
 /// The code and message of a [`coded`] refusal.
 pub fn refusal_of(error: &AppError) -> Option<(&'static str, &str)> {
     let AppError::Conflict(m) = error else { return None };
-    [BOX_ALREADY_SENT, NOT_READY, NOT_REPRICEABLE, BAD_VISIT_DAY]
+    [BOX_ALREADY_SENT, NOT_READY, NOT_REPRICEABLE, BAD_VISIT_DAY, CARD_NOT_AVAILABLE, ALREADY_PAID]
         .into_iter()
         .find_map(|code| Some((code, m.strip_prefix(code)?.strip_prefix(": ")?)))
 }

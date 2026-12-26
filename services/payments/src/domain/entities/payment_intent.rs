@@ -250,6 +250,34 @@ impl PaymentIntent {
         Ok(())
     }
 
+    /// Money taken for an intent already closed (`Expired`/`Failed`, so its
+    /// order is cancelled): recorded as captured with the refund owed, in one
+    /// value so one write stores both.
+    pub fn capture_after_close(&mut self, gateway_payment_ref: String) -> Result<(), &'static str> {
+        if !matches!(self.status, PaymentIntentStatus::Expired | PaymentIntentStatus::Failed) {
+            return Err("Only a closed intent can take a late capture");
+        }
+        let now = Utc::now();
+        self.status = PaymentIntentStatus::Captured;
+        self.gateway_payment_ref = Some(gateway_payment_ref);
+        self.refund_requested_at = Some(now);
+        self.refund_requested_cents = None;
+        self.updated_at = now;
+        Ok(())
+    }
+
+    /// A hold placed for an intent already closed: recorded so it can be
+    /// voided.
+    pub fn authorize_after_close(&mut self, gateway_payment_ref: String) -> Result<(), &'static str> {
+        if !matches!(self.status, PaymentIntentStatus::Expired | PaymentIntentStatus::Failed) {
+            return Err("Only a closed intent can take a late authorization");
+        }
+        self.status = PaymentIntentStatus::Authorized;
+        self.gateway_payment_ref = Some(gateway_payment_ref);
+        self.updated_at = Utc::now();
+        Ok(())
+    }
+
     pub fn expire(&mut self) -> Result<(), &'static str> {
         match self.status {
             PaymentIntentStatus::Created | PaymentIntentStatus::Pending => {
@@ -591,5 +619,36 @@ mod tests {
         intent.void().unwrap();
         assert!(intent.fail().is_err());
         assert_eq!(intent.status, PaymentIntentStatus::Voided);
+    }
+
+    #[test]
+    fn only_a_closed_intent_takes_the_late_payment_paths() {
+        use PaymentIntentStatus as S;
+        let all = [
+            S::Created, S::Pending, S::Captured, S::Failed, S::Refunded, S::Expired,
+            S::Refunding, S::Authorized, S::Voided, S::Capturing, S::Voiding,
+        ];
+        for status in all {
+            let mut intent = PaymentIntent::new(
+                Uuid::new_v4(), "p", "shipment", Uuid::new_v4(), 100, "AED", "g", chrono::Duration::minutes(1),
+            );
+            intent.status = status;
+            let closed = matches!(status, S::Expired | S::Failed);
+
+            let mut taken = intent.clone();
+            assert_eq!(taken.capture_after_close("pay".into()).is_ok(), closed, "{status:?}");
+            let mut held = intent.clone();
+            assert_eq!(held.authorize_after_close("pay".into()).is_ok(), closed, "{status:?}");
+
+            if closed {
+                assert_eq!(taken.status, S::Captured);
+                assert!(taken.refund_requested_at.is_some(), "owed back from the same write");
+                assert_eq!(taken.gateway_payment_ref.as_deref(), Some("pay"));
+                assert_eq!(held.status, S::Authorized);
+                // the ordinary transitions stay as strict as before
+                assert!(intent.clone().capture("pay".into()).is_err());
+                assert!(intent.clone().authorize("pay".into()).is_err());
+            }
+        }
     }
 }

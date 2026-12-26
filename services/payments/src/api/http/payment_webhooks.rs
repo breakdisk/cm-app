@@ -1,6 +1,6 @@
 //! POST /v1/payments/webhooks/network-international — public, no JWT (the
-//! gateway cannot hold a LogisticOS session). Authenticated instead by NI's
-//! own webhook signature, verified inside `PaymentIntentService::handle_webhook`.
+//! gateway cannot hold a LogisticOS session). Authenticated instead by the
+//! secret header configured in NI's portal, verified inside `PaymentIntentService::handle_webhook`.
 //! State changes only happen after that verification succeeds.
 
 use axum::{body::Bytes, extract::State, http::{HeaderMap, StatusCode}};
@@ -28,14 +28,14 @@ pub async fn network_international_webhook(
     };
     match payment_intent_service.handle_webhook(&headers, &body).await {
         Ok(()) => StatusCode::OK,
-        // Rejected = permanent (bad signature, unknown intent) — 4xx tells NI
+        // Rejected = permanent (bad header, unknown intent) — 4xx tells NI
         // to stop retrying.
         Err(e @ WebhookError::Rejected(_)) => {
             tracing::warn!(error = ?e, "network_international_webhook rejected — will not be retried");
             StatusCode::BAD_REQUEST
         }
         // Internal = transient (DB save / Kafka publish failed) AFTER the
-        // signature already verified — NI genuinely captured money, so a
+        // header already verified — NI genuinely captured money, so a
         // 5xx tells it to retry rather than risk the capture being silently
         // lost (the expiry sweep only ever revisits created/pending intents,
         // never one stuck mid-capture).

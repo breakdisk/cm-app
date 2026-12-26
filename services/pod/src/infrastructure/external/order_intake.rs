@@ -71,6 +71,10 @@ struct BillingContextResponse {
     /// Absent from an order-intake that predates the box payment fields.
     #[serde(default)]
     paid_online:          Option<bool>,
+    /// How much was paid by card; absent when nothing was, or from an older
+    /// order-intake.
+    #[serde(default)]
+    paid_online_cents:    Option<i64>,
 }
 
 #[async_trait]
@@ -163,18 +167,24 @@ fn context_from_response(
     })?;
 
     let currency = resp.fee_currency.or(resp.currency).unwrap_or_else(|| "PHP".into());
+    // `paid_online` in the answer means nothing is left to collect, so an app
+    // that only reads it still takes the difference in cash.
+    let by_card = resp.paid_online_cents;
+    let left = |fee: i64| fee.saturating_sub(by_card.unwrap_or(0)).max(0);
     let due = if service_code == PACKING_DELIVERY {
-        // Cash at the door, always the booked fee. No fee: not known.
-        resp.fee_cents.map(|fee| PickupDue { cents: fee.max(0), currency, paid_online: false })
+        // Cash at the door: the booked fee less any card payment. No fee: not known.
+        resp.fee_cents.map(|fee| {
+            let cents = left(fee);
+            PickupDue { cents, currency, paid_online: by_card.is_some() && cents == 0 }
+        })
     } else {
-        // A box with a stored price not paid online is collected at pickup.
-        resp.paid_online.map(|paid_online| PickupDue {
-            cents: match (resp.booking_kind.as_deref(), resp.fee_cents) {
-                (Some("box"), Some(fee)) if !paid_online => fee.max(0),
+        // A box with a stored price is collected at pickup, less any card payment.
+        resp.paid_online.map(|paid_online| {
+            let cents = match (resp.booking_kind.as_deref(), resp.fee_cents) {
+                (Some("box"), Some(fee)) if by_card.is_some() || !paid_online => left(fee),
                 _ => 0,
-            },
-            currency,
-            paid_online,
+            };
+            PickupDue { cents, currency, paid_online: paid_online && cents == 0 }
         })
     };
 
@@ -203,7 +213,47 @@ mod tests {
             fee_currency: None,
             currency: Some("PHP".into()),
             paid_online: None,
+            paid_online_cents: None,
         }
+    }
+
+    /// (cents, paid_online) for a booking with this fee and this much paid by card.
+    fn owed(service: &str, fee: i64, paid_online: Option<bool>, by_card: Option<i64>) -> Option<(i64, bool)> {
+        let t = Uuid::new_v4();
+        let r = BillingContextResponse {
+            service_code: Some(service.into()),
+            booking_kind: (service != PACKING_DELIVERY).then(|| "box".into()),
+            fee_cents: Some(fee),
+            fee_currency: Some("AED".into()),
+            paid_online,
+            paid_online_cents: by_card,
+            ..resp(Some(t))
+        };
+        context_from_response(t, Uuid::new_v4(), r).expect("owned").due.map(|d| (d.cents, d.paid_online))
+    }
+
+    #[test]
+    fn packing_paid_by_card_owes_nothing() {
+        assert_eq!(owed(PACKING_DELIVERY, 4_500, Some(true), Some(4_500)), Some((0, true)));
+    }
+
+    #[test]
+    fn a_box_paid_by_card_owes_only_the_difference() {
+        assert_eq!(owed("balikbayan", 60_000, Some(true), Some(48_500)), Some((11_500, false)));
+        // Repriced smaller: payments returns the difference.
+        assert_eq!(owed("balikbayan", 40_000, Some(true), Some(48_500)), Some((0, true)));
+        assert_eq!(owed("express", 48_500, Some(true), Some(48_500)), Some((0, true)));
+    }
+
+    #[test]
+    fn an_older_order_intake_reads_as_before() {
+        assert_eq!(owed("balikbayan", 50_000, Some(true), None), Some((0, true)));
+        assert_eq!(owed("balikbayan", 50_000, Some(false), None), Some((50_000, false)));
+        assert_eq!(owed(PACKING_DELIVERY, 4_500, None, None), Some((4_500, false)));
+        assert_eq!(owed(PACKING_DELIVERY, 4_500, Some(false), None), Some((4_500, false)));
+        let json = serde_json::json!({ "service_code": "balikbayan", "paid_online": true });
+        let parsed: BillingContextResponse = serde_json::from_value(json).expect("parses");
+        assert_eq!(parsed.paid_online_cents, None);
     }
 
     #[test]
@@ -246,7 +296,7 @@ mod tests {
         use axum::{http::StatusCode, routing::{get, post}, Json};
         let router = axum::Router::new()
             .route("/v1/internal/shipments/:id/box-sizes", get(|| async {
-                (StatusCode::OK, Json(serde_json::json!({ "boxes": 1 })))
+                (StatusCode::OK, Json(serde_json::json!({ "boxes": 1, "due_cents": 11_500, "paid_cents": 48_500 })))
             }))
             .route("/v1/internal/shipments/:id/box-price", post(|| async {
                 (StatusCode::CONFLICT, Json(serde_json::json!({ "error": { "code": "PRICE_CHANGED", "message": "changed" } })))
@@ -257,7 +307,8 @@ mod tests {
         let client = OrderIntakeClient::new(url);
 
         let sizes = client.box_sizes(Uuid::new_v4()).await.expect("answered");
-        assert_eq!(sizes, BoxPriceAnswer::Ok(serde_json::json!({ "boxes": 1 })));
+        // The driver app gets the whole answer, what is due and paid included.
+        assert_eq!(sizes, BoxPriceAnswer::Ok(serde_json::json!({ "boxes": 1, "due_cents": 11_500, "paid_cents": 48_500 })));
         let request = BoxPriceRequest { size_ids: vec!["xl".into()], agreed_total_cents: None, actor_id: Uuid::new_v4() };
         let price = client.box_price(Uuid::new_v4(), &request).await.expect("answered");
         assert_eq!(price, BoxPriceAnswer::Refused {

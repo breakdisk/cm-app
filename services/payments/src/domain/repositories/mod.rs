@@ -2,7 +2,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use logisticos_types::{CustomerId, InvoiceId, MerchantId, TenantId};
 use uuid::Uuid;
-use crate::domain::entities::{Invoice, InvoiceAdjustment, CodCollection, CodRemittanceBatch, Wallet, WalletTransaction, DriverLedger, PaymentIntent};
+use crate::domain::entities::{Invoice, InvoiceAdjustment, CodCollection, CodRemittanceBatch, Wallet, WalletTransaction, DriverLedger, PaymentIntent, PaymentIntentStatus};
 use crate::domain::entities::{BillingInterval, Subscription, SubscriptionPlan};
 
 pub mod payment_gateway;
@@ -202,6 +202,10 @@ pub struct ShipmentBillingDto {
     pub booker_name:          Option<String>,
     pub booker_phone:         Option<String>,
     pub booker_email:         Option<String>,
+    /// The partner whose rate the order was booked at, if any.
+    pub partner_carrier_id:   Option<Uuid>,
+    /// Taken by card, while the booking counts it as paid.
+    pub paid_online_cents:    Option<i64>,
 }
 
 /// Driven port — fetches per-shipment billing breakdown from order-intake.
@@ -334,6 +338,11 @@ pub trait PaymentIntentRepository: Send + Sync {
     /// `PaymentIntentService::find_by_order_ref` for the two-way lookup.
     async fn find_by_gateway_order_ref(&self, gateway_order_ref: &str) -> anyhow::Result<Option<PaymentIntent>>;
     async fn save(&self, intent: &PaymentIntent) -> anyhow::Result<()>;
+    /// Writes `intent`'s payment state in one statement, only while the stored
+    /// row is still `from`. Returns whether it wrote. This is what lets a
+    /// webhook and the expiry sweep race: one of them moves the row, the other
+    /// reads it again.
+    async fn save_transition(&self, intent: &PaymentIntent, from: PaymentIntentStatus) -> anyhow::Result<bool>;
     /// Intents past `expires_at` still in `created`/`pending` — the sweep target.
     async fn list_expired(&self, before: DateTime<Utc>) -> anyhow::Result<Vec<PaymentIntent>>;
 
@@ -347,6 +356,25 @@ pub trait PaymentIntentRepository: Send + Sync {
         reference_type: &str,
         reference_id: Uuid,
     ) -> anyhow::Result<Option<PaymentIntent>>;
+
+    /// The intent for a (purpose, reference) whose hosted page may still be
+    /// paid (`created`/`pending`), newest first.
+    async fn find_open_by_reference(
+        &self,
+        purpose: &str,
+        reference_type: &str,
+        reference_id: Uuid,
+    ) -> anyhow::Result<Option<PaymentIntent>>;
+
+    /// Every intent for a (purpose, reference) on which money was taken:
+    /// `captured`, `refunding` or `refunded`. Empty means nothing was ever
+    /// paid. One query, so a refund in progress cannot slip between two.
+    async fn list_money_taken_by_reference(
+        &self,
+        purpose: &str,
+        reference_type: &str,
+        reference_id: Uuid,
+    ) -> anyhow::Result<Vec<PaymentIntent>>;
 
     /// Durably records that a refund is owed for this intent — written
     /// BEFORE the gateway call is attempted (`ShipmentCancelledConsumer`

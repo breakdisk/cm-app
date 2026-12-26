@@ -6,6 +6,9 @@
 //!  2. If the shipment was booked by a customer (`booked_by_customer == true`),
 //!     calls `InvoiceService::issue_payment_receipt` to issue and capture a
 //!     per-shipment payment receipt (Draft → Issued → Paid in one step).
+//!
+//! With no COD, an order paid by card to a partner is booked first
+//! (`MarketplaceSaleService`), which issues the receipt itself.
 
 use std::sync::Arc;
 use anyhow::Context;
@@ -19,13 +22,14 @@ use logisticos_types::TenantId;
 
 use crate::application::{
     commands::{IssuePaymentReceiptCommand, ReconcileCodCommand},
-    services::{CodService, InvoiceService},
+    services::{CodService, InvoiceService, MarketplaceSaleService},
 };
 
 pub struct PodConsumer {
     inner:           KafkaConsumer,
     cod_service:     Arc<CodService>,
     invoice_service: Arc<InvoiceService>,
+    sales:           Arc<MarketplaceSaleService>,
 }
 
 impl PodConsumer {
@@ -34,24 +38,27 @@ impl PodConsumer {
         group_id:        &str,
         cod_service:     Arc<CodService>,
         invoice_service: Arc<InvoiceService>,
+        sales:           Arc<MarketplaceSaleService>,
     ) -> anyhow::Result<Self> {
         // Safe to retry (ADR-0020): the COD row and its debit are written once,
         // the receipt id is derived, and both events are republished until
-        // marked announced.
+        // marked announced; each step of a card sale is written once.
         let inner = KafkaConsumer::new(brokers, group_id, &[POD_CAPTURED])
             .context("Failed to create PodConsumer Kafka client")?
             .with_retry(RetryPolicy::idempotent());
-        Ok(Self { inner, cod_service, invoice_service })
+        Ok(Self { inner, cod_service, invoice_service, sales })
     }
 
     pub async fn run(self) {
         let cod_service     = self.cod_service;
         let invoice_service = self.invoice_service;
+        let sales           = self.sales;
 
         let result = self.inner.run(move |_topic, json| {
             let cod = Arc::clone(&cod_service);
             let inv = Arc::clone(&invoice_service);
-            async move { handle_pod_captured(cod, inv, json).await }
+            let sales = Arc::clone(&sales);
+            async move { handle_pod_captured(cod, inv, sales, json).await }
         }).await;
 
         if let Err(e) = result {
@@ -63,6 +70,7 @@ impl PodConsumer {
 pub(crate) async fn handle_pod_captured(
     cod_service:     Arc<CodService>,
     invoice_service: Arc<InvoiceService>,
+    sales:           Arc<MarketplaceSaleService>,
     json:            serde_json::Value,
 ) -> anyhow::Result<()> {
     // Deserialise from envelope: payload lives under "data" key.
@@ -121,6 +129,19 @@ pub(crate) async fn handle_pod_captured(
         }
     } else {
         tracing::debug!(pod_id = %payload.pod_id, "POD captured — no COD");
+        // A card order always names its tenant; a settled sale has its receipt.
+        if let Some(Ok(tenant)) = tenant_id_raw.map(str::parse::<uuid::Uuid>) {
+            let delivered_at = chrono::DateTime::parse_from_rfc3339(&payload.captured_at)
+                .map(|t| t.with_timezone(&chrono::Utc))
+                .unwrap_or_else(|_| chrono::Utc::now());
+            let tenant_code = Some(payload.tenant_code.clone())
+                .filter(|c| !c.is_empty())
+                .unwrap_or_else(|| "PH1".to_owned());
+            // A box's cash was taken at pickup, so this event cannot say it.
+            if sales.settle(tenant, payload.shipment_id, tenant_code, delivered_at, None).await? {
+                return Ok(());
+            }
+        }
     }
 
     // ── Payment receipt for customer-booked shipments ─────────────────────────

@@ -213,6 +213,7 @@ pub async fn run() -> anyhow::Result<()> {
             cfg.cancellation_policy.clone(),
         )
         .with_promotions(promotions)
+        .with_box_card_tenants(cfg.box_card_tenant_ids())
         .with_router(road_router(cfg.geocoder.mapbox_access_token.as_deref()))
         .with_home_rates(cfg.home_move.clone())
         .with_dispatch_stop(cfg.services.dispatch_url.clone().filter(|u| !u.trim().is_empty()))
@@ -275,10 +276,18 @@ pub async fn run() -> anyhow::Result<()> {
             let mut tick = tokio::time::interval(std::time::Duration::from_secs(5 * 60));
             loop {
                 tick.tick().await;
-                match svc_for_sweep.sweep_expired_payments(30).await {
+                match svc_for_sweep.sweep_expired_payments(crate::application::services::box_order_payment::PAY_MINUTES).await {
                     Ok(count) if count > 0 => tracing::info!(count, "Shipment payment sweep: cancelled stale bookings"),
                     Ok(_) => {}
                     Err(e) => tracing::error!(err = ?e, "Shipment payment sweep failed"),
+                }
+                // Orders paid or changed to cash whose events never went out.
+                // Left alone for two minutes, so one being released now is not
+                // sent twice.
+                match svc_for_sweep.sweep_held_events(chrono::Duration::minutes(2)).await {
+                    Ok(count) if count > 0 => tracing::info!(count, "Shipment payment sweep: sent held events"),
+                    Ok(_) => {}
+                    Err(e) => tracing::error!(err = ?e, "Held dispatch event sweep failed"),
                 }
             }
         });

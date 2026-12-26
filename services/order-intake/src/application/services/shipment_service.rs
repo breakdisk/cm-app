@@ -10,6 +10,7 @@ use logisticos_types::{
     ShipmentId, MerchantId, CustomerId, Money, Currency, ShipmentStatus, TenantId,
 };
 use crate::domain::value_objects::cancel_authority::{may_act_on, ActingAs};
+use crate::infrastructure::http::CloseOutcome;
 use crate::domain::value_objects::cancellation_policy::{quote_cancellation, quote_collected, CancelTier, CancellationPolicy};
 
 /// Refuse a by-id action the caller has no authority over.
@@ -54,7 +55,7 @@ use crate::{
                 DiscountRequest, Discounter, KindSigns, NoDiscount, Price, PriceInput, PriceRow,
                 FreightMode, PIECES_NOT_ALLOWED,
             },
-            box_order::{check_visit_day, with_credit},
+            box_order::{check_visit_day, coded, with_credit, ALREADY_PAID, CARD_NOT_AVAILABLE},
             box_offer::{
                 boxes_of, chosen_offer, BookedPartner, BoxOfferQuery, BoxPricer, BoxSpec, NoBoxPricer, OfferFrom,
                 OfferTo,
@@ -107,6 +108,9 @@ pub struct StatusChange {
     /// The status the caller's rule was checked against. The change is refused
     /// when the shipment has left it since.
     pub only_from:   Option<ShipmentStatus>,
+    /// `shipment.cancelled`, to be sent with this change by a repository that
+    /// stores it (`outboxes_cancellations`).
+    pub cancel_event: Option<serde_json::Value>,
 }
 
 /// The statuses a shipment has only once the driver has collected it. A step
@@ -135,13 +139,21 @@ impl StatusChange {
             ActingAs::User(actor) => ("user", Some(actor.user_id)),
             ActingAs::System | ActingAs::Unset => ("system", None),
         };
-        Self { event_type, actor_type, actor_id, reason: None, is_override: false, only_from: None }
+        Self { event_type, actor_type, actor_id, reason: None, is_override: false, only_from: None, cancel_event: None }
     }
 }
 
 /// The tenant an event about this shipment belongs to.
 fn cmd_tenant_of(s: &Shipment) -> uuid::Uuid {
     s.tenant_id.inner()
+}
+
+fn just_changed() -> AppError {
+    AppError::Conflict("The shipment's status has just changed. Check it and try again.".into())
+}
+
+fn cancelled_event(shipment: &Shipment, data: serde_json::Value) -> Event<serde_json::Value> {
+    Event::new("logisticos/order-intake", "shipment.cancelled", cmd_tenant_of(shipment), data)
 }
 
 /// A survey addendum just paid: what it did to the move.
@@ -168,6 +180,8 @@ pub struct BookingExtras {
     pub freight_mode: Option<FreightMode>,
     /// The day the driver is to come.
     pub visit_on: Option<chrono::NaiveDate>,
+    /// The bank page of a booking to be paid by card.
+    pub checkout_url: Option<String>,
 }
 
 pub trait ShipmentRepository: Send + Sync {
@@ -214,6 +228,14 @@ pub trait ShipmentRepository: Send + Sync {
         &'a self,
         _shipment_id: uuid::Uuid,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<Option<String>>> + Send + 'a>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    /// The partner whose saved rate the shipment was booked at.
+    fn partner_carrier_id<'a>(
+        &'a self,
+        _shipment_id: uuid::Uuid,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<Option<uuid::Uuid>>> + Send + 'a>> {
         Box::pin(async { Ok(None) })
     }
 
@@ -282,6 +304,114 @@ pub trait ShipmentRepository: Send + Sync {
         &'a self,
         shipment_id: uuid::Uuid,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<bool>> + Send + 'a>>;
+
+    /// Marks a shipment waiting for this payment as paid, unless it was
+    /// cancelled, and returns the events it held. The defaults here and
+    /// below are for test doubles.
+    fn take_paid<'a>(
+        &'a self,
+        shipment_id: uuid::Uuid,
+        intent_id: uuid::Uuid,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<Option<serde_json::Value>>> + Send + 'a>> {
+        Box::pin(async move {
+            let Some(mut s) = self.find_by_id(&ShipmentId::from_uuid(shipment_id)).await? else { return Ok(None) };
+            if s.payment_status != PaymentRequirement::AwaitingPayment
+                || s.payment_intent_id != Some(intent_id)
+                || s.status == ShipmentStatus::Cancelled
+            {
+                return Ok(None);
+            }
+            s.payment_status = PaymentRequirement::Paid;
+            self.save(&s).await?;
+            Ok(s.pending_dispatch_events)
+        })
+    }
+
+    /// Marks an order cancelled while waiting for this payment as paid, and
+    /// releases nothing.
+    fn mark_cancelled_paid<'a>(
+        &'a self,
+        shipment_id: uuid::Uuid,
+        intent_id: uuid::Uuid,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<()>> + Send + 'a>> {
+        Box::pin(async move {
+            let Some(mut s) = self.find_by_id(&ShipmentId::from_uuid(shipment_id)).await? else { return Ok(()) };
+            if s.payment_status == PaymentRequirement::AwaitingPayment
+                && s.payment_intent_id == Some(intent_id)
+                && s.status == ShipmentStatus::Cancelled
+            {
+                s.payment_status = PaymentRequirement::Paid;
+                s.pending_dispatch_events = None;
+                self.save(&s).await?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Turns an unpaid card order into a cash one. `false`: it was no longer
+    /// waiting for this payment, or was cancelled.
+    fn to_cash<'a>(
+        &'a self,
+        _tenant_id: uuid::Uuid,
+        _shipment_id: uuid::Uuid,
+        _intent_id: uuid::Uuid,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<bool>> + Send + 'a>> {
+        Box::pin(async { Ok(false) })
+    }
+
+    /// Shipments free to be dispatched since before `older_than` that still hold
+    /// their events.
+    fn held<'a>(
+        &'a self,
+        _older_than: chrono::DateTime<chrono::Utc>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<Vec<uuid::Uuid>>> + Send + 'a>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    /// The held events have gone out, or must never.
+    fn clear_held<'a>(
+        &'a self,
+        shipment_id: uuid::Uuid,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<()>> + Send + 'a>> {
+        Box::pin(async move {
+            if let Some(mut s) = self.find_by_id(&ShipmentId::from_uuid(shipment_id)).await? {
+                s.pending_dispatch_events = None;
+                self.save(&s).await?;
+            }
+            Ok(())
+        })
+    }
+
+    /// The bank page stored at booking.
+    fn checkout_url<'a>(
+        &'a self,
+        _shipment_id: uuid::Uuid,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<Option<String>>> + Send + 'a>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    /// Whether a cancellation's event is stored with the change and sent later.
+    /// `false` (test doubles): the service publishes it itself.
+    fn outboxes_cancellations(&self) -> bool {
+        false
+    }
+
+    /// `cancel_if_awaiting_payment` that stores the cancellation's event.
+    fn cancel_unpaid<'a>(
+        &'a self,
+        shipment_id: uuid::Uuid,
+        _event: serde_json::Value,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<bool>> + Send + 'a>> {
+        self.cancel_if_awaiting_payment(shipment_id)
+    }
+
+    /// Dispatch events held for over a day: how many, and some of their ids.
+    #[allow(clippy::type_complexity)]
+    fn stale_held<'a>(
+        &'a self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<(i64, Vec<uuid::Uuid>)>> + Send + 'a>> {
+        Box::pin(async { Ok((0, Vec::new())) })
+    }
 
     /// Is this shipment linked to this partner? The partner-scoped read gate:
     /// a partner token may read a shipment only if some link names its carrier.
@@ -558,6 +688,24 @@ pub struct ShipmentService {
     pub discounter: Arc<dyn Discounter>,
     /// Partners' box rates; carrier, when configured.
     pub box_pricer: Arc<dyn BoxPricer>,
+    /// The companies whose customers may pay a box order by card.
+    pub box_card_tenants: std::collections::HashSet<uuid::Uuid>,
+}
+
+/// What a card is charged for a booking: the server's price, or a packing
+/// visit's total. `None` when there is nothing in AED to charge.
+fn card_charge(price: Option<&Price>, packing_total: Option<i64>) -> Option<(i64, String)> {
+    let price = price?;
+    let amount = packing_total.unwrap_or(price.amount_cents);
+    (price.currency == "AED" && amount > 0).then(|| (amount, price.currency.clone()))
+}
+
+fn card_refused() -> AppError {
+    coded(CARD_NOT_AVAILABLE, "Card payment is not available for this order")
+}
+
+fn already_paid() -> AppError {
+    coded(ALREADY_PAID, "This order has already been paid by card")
 }
 
 /// Only a customer's own box to the Philippines, booked at a price they were
@@ -631,7 +779,21 @@ impl ShipmentService {
             router: Arc::new(crate::infrastructure::external::DirectRouter),
             sla_offset: crate::config::SlaConfig::default().offset(),
             discounter: Arc::new(NoDiscount),
+            box_card_tenants: Default::default(),
         }
+    }
+
+    #[must_use]
+    pub fn with_box_card_tenants(mut self, tenants: std::collections::HashSet<uuid::Uuid>) -> Self {
+        self.box_card_tenants = tenants;
+        self
+    }
+
+    /// Whether this company's customer may pay a box order by card.
+    pub fn card_available(&self, tenant_id: uuid::Uuid, currency: &str) -> bool {
+        currency == "AED"
+            && self.box_card_tenants.contains(&tenant_id)
+            && self.payment.as_ref().is_some_and(|p| !p.shipment_return_url_base.is_empty())
     }
 
     #[must_use]
@@ -684,7 +846,8 @@ impl ShipmentService {
         // payment-aware path, instead of opening a second payment intent for
         // money already being collected. No checkout_url: a replay by definition
         // already went through the checkout flow (or never needed to) the first
-        // time around.
+        // time around. A card order still unpaid is the exception: its page is
+        // the only way to pay, so it is given again.
         // `pack:` and `box:` are a box order's own keys; no caller may name them.
         if cmd.box_job.is_none()
             && cmd.idempotency_key.as_deref().is_some_and(|k| k.starts_with("pack:") || k.starts_with("box:"))
@@ -698,11 +861,25 @@ impl ShipmentService {
             {
                 tracing::info!(shipment_id = %existing.id, "create: idempotent replay — returning existing shipment");
                 let fee = self.repo.booking_fee(existing.id.inner()).await.map_err(AppError::Internal)?;
-                return Ok(CreateShipmentResult { shipment: existing, checkout_url: None, fee, discounts_unavailable: false });
+                let unpaid = existing.payment_status == PaymentRequirement::AwaitingPayment
+                    && existing.status != ShipmentStatus::Cancelled;
+                let checkout_url = if unpaid {
+                    self.repo.checkout_url(existing.id.inner()).await.map_err(AppError::Internal)?
+                } else {
+                    None
+                };
+                return Ok(CreateShipmentResult { shipment: existing, checkout_url, fee, discounts_unavailable: false });
             }
         }
 
         check_partner_booking(&cmd)?;
+
+        if cmd.pay_by_card
+            && (cmd.quote_token.is_some()
+                || !self.card_available(cmd.tenant_id, cmd.tenant_currency.as_deref().unwrap_or_default()))
+        {
+            return Err(card_refused());
+        }
 
         // ── Reject a quote_token when online payment isn't configured ────────
         // Checked immediately after the idempotency replay and before any real
@@ -965,6 +1142,8 @@ impl ShipmentService {
         // Whether the quote, if any, was a vehicle move's.
         let mut move_quote = None;
         let (payment_status, verified_amount_cents, verified_currency) = match &cmd.quote_token {
+            // The amount is the price worked out below.
+            None if cmd.pay_by_card => (PaymentRequirement::AwaitingPayment, None, None),
             None => (PaymentRequirement::NotRequired, None, None),
             Some(token) => {
                 // `.expect` is safe: the guard immediately after the
@@ -1152,7 +1331,18 @@ impl ShipmentService {
         let fee = price.as_ref().map(|p| (p.amount_cents, p.currency.clone()));
         let discounts_unavailable = price.as_ref().is_some_and(|p| p.discounts_unavailable);
         let partner_carrier_id = booked_partner.as_ref().map(|p| p.carrier_id);
-        let extras = BookingExtras {
+        let (verified_amount_cents, verified_currency) = if cmd.pay_by_card {
+            let Some((amount, currency)) = card_charge(price.as_ref(), packing.as_ref().map(|p| p.total_cents)) else {
+                if spent_points {
+                    self.discounter.release(shipment_id.inner()).await;
+                }
+                return Err(card_refused());
+            };
+            (Some(amount), Some(currency))
+        } else {
+            (verified_amount_cents, verified_currency)
+        };
+        let mut extras = BookingExtras {
             fragile: cmd.fragile,
             kind,
             price,
@@ -1162,6 +1352,7 @@ impl ShipmentService {
                 .map(|_| freight_mode_of(service_type, cmd.freight_mode)),
             partner: booked_partner,
             visit_on: cmd.visit_on,
+            checkout_url: None,
         };
         // A chosen day is where the delivery promise starts. It is not a
         // schedule: that would switch on the cancellation fees of a move.
@@ -1187,10 +1378,12 @@ impl ShipmentService {
             weight: ShipmentWeight::from_grams(billable_grams),
             dimensions,
             declared_value: cmd.declared_value_cents.map(|v| Money::new(v, Currency::PHP)),
+            // Paid by card, the driver collects nothing.
             cod_amount: packing
                 .as_ref()
                 .map(|p| p.total_cents)
                 .or(cmd.cod_amount_cents)
+                .filter(|_| !cmd.pay_by_card)
                 .map(|v| Money::new(v, Currency::PHP)),
             special_instructions: cmd.special_instructions,
             merchant_reference: cmd.merchant_reference.clone(),
@@ -1361,11 +1554,11 @@ impl ShipmentService {
             }));
 
             let amount_cents = verified_amount_cents
-                .expect("AwaitingPayment always comes from a verified quote token carrying an amount");
+                .expect("AwaitingPayment always comes with an amount: a verified quote's or the card charge");
             let currency = verified_currency
-                .expect("AwaitingPayment always comes from a verified quote token carrying a currency");
-            // Same invariant as above: AwaitingPayment only happens once the
-            // quote_token branch confirmed `self.payment` is Some.
+                .expect("AwaitingPayment always comes with a currency: a verified quote's or the card charge");
+            // Same invariant as above: both a quote_token and a card choice
+            // were refused earlier without `self.payment`.
             let payment = self.payment.as_ref().expect(
                 "payment_status AwaitingPayment implies self.payment is Some — enforced \
                  by the early guard in create()"
@@ -1378,8 +1571,19 @@ impl ShipmentService {
             let intent = payment.client
                 .create_shipping_fee_intent(cmd.tenant_id, shipment.id.inner(), amount_cents, &currency, &return_url)
                 .await
-                .map_err(AppError::Internal)?;
+                .map_err(|e| {
+                    if !cmd.pay_by_card {
+                        return AppError::Internal(e);
+                    }
+                    tracing::warn!(error = %e, shipment_id = %shipment.id, "card page could not be opened");
+                    AppError::ServiceUnavailable(
+                        "Card payment is not available right now. Try again or choose cash".into(),
+                    )
+                })?;
             shipment.payment_intent_id = Some(intent.intent_id);
+            if cmd.pay_by_card {
+                extras.checkout_url = Some(intent.checkout_url.clone());
+            }
             checkout_url = Some(intent.checkout_url);
         }
 
@@ -1539,7 +1743,7 @@ impl ShipmentService {
         if self.repo.save_status(shipment, change).await.map_err(AppError::Internal)? {
             return Ok(());
         }
-        Err(AppError::Conflict("The shipment's status has just changed. Check it and try again.".into()))
+        Err(just_changed())
     }
 
     pub async fn cancel(&self, cmd: CancelShipmentCommand) -> AppResult<()> {
@@ -1554,14 +1758,14 @@ impl ShipmentService {
                 format!("Cannot cancel shipment in status {:?}", shipment.status),
             ));
         }
+        self.refuse_if_booked(&shipment).await?;
 
         let data = self.priced_cancellation(&shipment, &cmd.reason).await?;
-        let only_from = Some(shipment.status);
-        shipment.status     = ShipmentStatus::Cancelled;
-        shipment.updated_at = Utc::now();
-        self.move_status(&shipment, StatusChange { only_from, ..StatusChange::by("status_changed", &cmd.acting_as) })
-            .await?;
-        self.announce_cancelled(&shipment, data).await
+        let change = StatusChange::by("status_changed", &cmd.acting_as);
+        if !self.save_cancelled(&mut shipment, change, data).await? {
+            return Err(just_changed());
+        }
+        Ok(())
     }
 
     /// What `shipment.cancelled` says about the money.
@@ -1588,23 +1792,236 @@ impl ShipmentService {
         Ok(data)
     }
 
-    /// Tells dispatch, the driver, payments and promotions.
-    async fn announce_cancelled(&self, shipment: &Shipment, data: serde_json::Value) -> AppResult<()> {
-        let event = Event::new(
-            "logisticos/order-intake",
-            "shipment.cancelled",
-            // Was Uuid::nil(), so every tenant-scoped consumer saw a cancellation
-            // that belonged to no tenant.
-            shipment.tenant_id.inner(),
-            data,
-        );
-        let payload = serde_json::to_string(&event).map_err(|e| AppError::Internal(e.into()))?;
-        self.publisher
-            .publish(topics::SHIPMENT_CANCELLED, &shipment.id.to_string(), &payload)
-            .await
-            .map_err(AppError::Internal)?;
+    /// Whether the driver did what a card order paid for: a packing visit
+    /// delivered, a box collected. The partner is owed for it from then on, even
+    /// if a later visit fails or is planned again.
+    async fn card_job_done(&self, shipment: &Shipment) -> AppResult<bool> {
+        let id = shipment.id.inner();
+        // Only a box order to be paid by card has a bank page.
+        if self.repo.checkout_url(id).await.map_err(AppError::Internal)?.is_none() {
+            return Ok(false);
+        }
+        let (steps, now): (&[&str], bool) = if shipment.service_type == ServiceType::PackingDelivery {
+            let now = matches!(shipment.status, ShipmentStatus::Delivered | ShipmentStatus::PartialDelivery);
+            (&["delivered", "partial_delivery"], now)
+        } else {
+            (&COLLECTED, was_collected(shipment.status))
+        };
+        Ok(now || self.repo.reached(id, steps).await.map_err(AppError::Internal)?)
+    }
 
+    /// A cancellation returns the card money, which must not happen once the
+    /// partner is owed its share.
+    async fn refuse_if_booked(&self, shipment: &Shipment) -> AppResult<()> {
+        if shipment.payment_status == PaymentRequirement::Paid && self.card_job_done(shipment).await? {
+            return Err(AppError::BusinessRule(
+                "This card order was already carried out, so it cannot be cancelled. The office must handle a refund."
+                    .into(),
+            ));
+        }
         Ok(())
+    }
+
+    /// Ends a visit that failed, so that it cannot be planned again. Its
+    /// `shipment.cancelled` states no retention: payments returns all of it.
+    /// Nothing happens to one already cancelled.
+    pub async fn cancel_failed_visit(
+        &self,
+        shipment_id: uuid::Uuid,
+        reason: &str,
+        acting_as: &ActingAs,
+    ) -> AppResult<()> {
+        let id = ShipmentId::from_uuid(shipment_id);
+        let mut shipment = self.repo.find_by_id(&id).await.map_err(AppError::Internal)?
+            .ok_or_else(|| AppError::NotFound { resource: "Shipment", id: shipment_id.to_string() })?;
+        authorize_shipment(acting_as, &shipment)?;
+        let planned = || AppError::BusinessRule(
+            "A visit is already planned for this order, so it cannot be cancelled now".into(),
+        );
+        match shipment.status {
+            ShipmentStatus::Cancelled => return Ok(()),
+            ShipmentStatus::Failed | ShipmentStatus::Returned => {}
+            _ => return Err(planned()),
+        }
+        self.refuse_if_booked(&shipment).await?;
+        let change = StatusChange::by("status_changed", acting_as);
+        // No retention: all of it goes back.
+        let data = serde_json::json!({ "shipment_id": shipment_id, "reason": reason });
+        if !self.save_cancelled(&mut shipment, change, data).await? {
+            return Err(planned());
+        }
+        Ok(())
+    }
+
+    /// Cancels a shipment from the status it was read in and tells dispatch, the
+    /// driver, payments and promotions, with `data` as `shipment.cancelled`.
+    /// `false`: it has left that status, and nothing was written.
+    async fn save_cancelled(
+        &self,
+        shipment: &mut Shipment,
+        change: StatusChange,
+        data: serde_json::Value,
+    ) -> AppResult<bool> {
+        let payload = serde_json::to_value(cancelled_event(shipment, data))
+            .map_err(|e| AppError::Internal(e.into()))?;
+        let only_from = Some(shipment.status);
+        shipment.status     = ShipmentStatus::Cancelled;
+        shipment.updated_at = Utc::now();
+        let change = StatusChange { only_from, cancel_event: Some(payload.clone()), ..change };
+        if !self.repo.save_status(shipment, change).await.map_err(AppError::Internal)? {
+            return Ok(false);
+        }
+        if !self.repo.outboxes_cancellations() {
+            self.publisher
+                .publish(topics::SHIPMENT_CANCELLED, &shipment.id.to_string(), &payload.to_string())
+                .await
+                .map_err(AppError::Internal)?;
+        }
+        Ok(true)
+    }
+
+    /// Cancels an order still waiting for its payment and announces it. `false`:
+    /// it was paid, changed to cash or moved on first.
+    pub(crate) async fn cancel_unpaid(&self, shipment: &Shipment, reason: &str) -> anyhow::Result<bool> {
+        let data = serde_json::json!({ "shipment_id": shipment.id.inner(), "reason": reason });
+        let payload = serde_json::to_value(cancelled_event(shipment, data))?;
+        if !self.repo.cancel_unpaid(shipment.id.inner(), payload.clone()).await? {
+            return Ok(false);
+        }
+        if !self.repo.outboxes_cancellations() {
+            self.publisher
+                .publish(topics::SHIPMENT_CANCELLED, &shipment.id.to_string(), &payload.to_string())
+                .await?;
+        }
+        Ok(true)
+    }
+
+    /// Publishes the dispatch events a shipment held for its payment, then
+    /// drops them. Nothing is sent for one still unpaid, or no longer waiting to
+    /// be picked up. Sending twice sends the same events.
+    pub async fn release_held(&self, shipment_id: uuid::Uuid) -> anyhow::Result<()> {
+        let Some(shipment) = self.repo.find_by_id(&ShipmentId::from_uuid(shipment_id)).await? else {
+            return Ok(());
+        };
+        if !matches!(shipment.status, ShipmentStatus::Pending | ShipmentStatus::Confirmed)
+            || shipment.payment_status == PaymentRequirement::AwaitingPayment
+        {
+            return Ok(());
+        }
+        let Some(events) = shipment.pending_dispatch_events.as_ref() else {
+            return Ok(());
+        };
+
+        let awb_key = shipment.awb.as_str().to_string();
+        let shipment_key = shipment_id.to_string();
+        let mut failures = Vec::new();
+        for (topic, key, data_key) in [
+            (topics::AWB_ISSUED, &awb_key, "awb_issued"),
+            (topics::SHIPMENT_CREATED, &shipment_key, "shipment_created"),
+            (topics::SHIPMENT_CONFIRMED, &shipment_key, "shipment_confirmed"),
+        ] {
+            // A missing key is a malformed record: nothing to send, and no
+            // retry would help.
+            let Some(payload) = events.get(data_key) else {
+                tracing::error!(shipment_id = %shipment_id, topic, "held dispatch event is missing");
+                continue;
+            };
+            if let Err(e) = self.publisher.publish(topic, key, &payload.to_string()).await {
+                tracing::error!(shipment_id = %shipment_id, topic, error = %e, "held dispatch event not published");
+                failures.push(topic);
+            }
+        }
+        anyhow::ensure!(
+            failures.is_empty(),
+            "shipment {shipment_id}: held dispatch events not published ({failures:?}), kept to be sent again"
+        );
+        self.repo.clear_held(shipment_id).await
+    }
+
+    /// Sends the events of shipments released before `older_than` ago whose
+    /// publish did not happen. Returns how many were sent. Those booked over a
+    /// day ago are only reported.
+    pub async fn sweep_held_events(&self, older_than: chrono::Duration) -> AppResult<usize> {
+        let (stale, ids) = self.repo.stale_held().await.map_err(AppError::Internal)?;
+        if stale > 0 {
+            tracing::error!(count = stale, shipment_ids = ?ids, "held dispatch events over a day old are not sent");
+        }
+        let held = self.repo.held(Utc::now() - older_than).await.map_err(AppError::Internal)?;
+        let mut sent = 0;
+        for shipment_id in held {
+            match self.release_held(shipment_id).await {
+                Ok(()) => sent += 1,
+                Err(e) => tracing::error!(shipment_id = %shipment_id, error = %e, "sweep: held events still not sent"),
+            }
+        }
+        Ok(sent)
+    }
+
+    /// The customer of an unpaid card order pays cash instead. The bank page is
+    /// closed first, so it cannot be paid afterwards.
+    pub async fn switch_to_cash(&self, tenant_id: uuid::Uuid, shipment_id: uuid::Uuid) -> AppResult<()> {
+        let not_found = || AppError::NotFound { resource: "Shipment", id: shipment_id.to_string() };
+        let id = ShipmentId::from_uuid(shipment_id);
+        let shipment = self.repo.find_by_id(&id).await.map_err(AppError::Internal)?
+            .filter(|s| s.tenant_id.inner() == tenant_id)
+            .ok_or_else(not_found)?;
+        if shipment.status == ShipmentStatus::Cancelled {
+            return Err(AppError::BusinessRule("This order is cancelled".into()));
+        }
+        match shipment.payment_status {
+            PaymentRequirement::Paid => return Err(already_paid()),
+            PaymentRequirement::NotRequired => {}
+            PaymentRequirement::PaymentFailed => {
+                return Err(AppError::BusinessRule("This order cannot be changed to cash".into()))
+            }
+            PaymentRequirement::AwaitingPayment => {
+                let intent = shipment.payment_intent_id.ok_or_else(|| {
+                    AppError::Internal(anyhow::anyhow!("shipment {shipment_id} awaits payment with no intent"))
+                })?;
+                // Only a box order the customer chose to pay by card has a page.
+                if self.repo.checkout_url(shipment_id).await.map_err(AppError::Internal)?.is_none() {
+                    return Err(AppError::BusinessRule("This order cannot be changed to cash".into()));
+                }
+                let unavailable = || AppError::ServiceUnavailable(
+                    "The card payment could not be checked. Try again".into(),
+                );
+                let payment = self.payment.as_ref().ok_or_else(unavailable)?;
+                match payment.client.close_intent(intent).await {
+                    Ok(CloseOutcome::Closed) => {}
+                    Ok(CloseOutcome::Paid) => return Err(already_paid()),
+                    Err(e) => {
+                        tracing::warn!(shipment_id = %shipment_id, error = %e, "change to cash: page not closed");
+                        return Err(unavailable());
+                    }
+                }
+                if !self.repo.to_cash(tenant_id, shipment_id, intent).await.map_err(AppError::Internal)? {
+                    // Something else moved the order meanwhile.
+                    let now = self.repo.find_by_id(&id).await.map_err(AppError::Internal)?.ok_or_else(not_found)?;
+                    match now.payment_status {
+                        PaymentRequirement::Paid => return Err(already_paid()),
+                        PaymentRequirement::NotRequired => {}
+                        _ => return Err(AppError::Conflict("The order has just changed. Check it and try again".into())),
+                    }
+                }
+            }
+        }
+        // The order is cash now whatever happens here: the sweep sends what
+        // does not go out.
+        if let Err(e) = self.release_held(shipment_id).await {
+            tracing::warn!(shipment_id = %shipment_id, error = %e, "change to cash: not yet announced");
+        }
+        Ok(())
+    }
+
+    /// Asks payments to return whatever was paid by card for a shipment. Safe to
+    /// ask again, and when nothing was paid.
+    pub async fn refund_card(&self, shipment_id: uuid::Uuid) -> AppResult<()> {
+        let unavailable = || AppError::ServiceUnavailable("The card refund could not be requested. Try again".into());
+        let payment = self.payment.as_ref().ok_or_else(unavailable)?;
+        payment.client.refund_shipment(shipment_id).await.map_err(|e| {
+            tracing::error!(shipment_id = %shipment_id, error = %e, "card refund request failed");
+            unavailable()
+        })
     }
 
     /// Cancels every shipment still `awaiting_payment` past `ttl_minutes`.
@@ -1636,41 +2053,12 @@ impl ShipmentService {
             // Conditional at the database, not here: a capture that lands
             // between the query above and this write must win, and the row
             // read a moment ago cannot tell us whether that happened.
-            let did_cancel = match self.repo.cancel_if_awaiting_payment(shipment.id.inner()).await {
-                Ok(v) => v,
-                Err(e) => {
-                    tracing::error!(shipment_id = %shipment.id, error = ?e, "sweep: failed to cancel expired-payment shipment");
-                    continue;
-                }
-            };
-
-            if !did_cancel {
-                // Paid, already cancelled, or moved on — all benign races.
-                tracing::info!(shipment_id = %shipment.id, "sweep: shipment no longer awaiting payment, skipping");
-                continue;
+            match self.cancel_unpaid(&shipment, "payment_expired").await {
+                Ok(true) => cancelled += 1,
+                // Paid, already cancelled, or moved on: all benign races.
+                Ok(false) => tracing::info!(shipment_id = %shipment.id, "sweep: shipment no longer awaiting payment, skipping"),
+                Err(e) => tracing::error!(shipment_id = %shipment.id, error = ?e, "sweep: failed to cancel expired-payment shipment"),
             }
-
-            let event = Event::new(
-                "logisticos/order-intake",
-                "shipment.cancelled",
-                cmd_tenant_of(&shipment),
-                serde_json::json!({ "shipment_id": shipment.id.inner(), "reason": "payment_expired" }),
-            );
-            match serde_json::to_string(&event) {
-                Ok(payload) => {
-                    if let Err(e) = self.publisher
-                        .publish(topics::SHIPMENT_CANCELLED, &shipment.id.to_string(), &payload)
-                        .await
-                    {
-                        // The cancellation is already durable; a lost
-                        // notification must not undo it or stop the sweep.
-                        tracing::error!(shipment_id = %shipment.id, error = %e, "sweep: cancelled but failed to publish shipment.cancelled");
-                    }
-                }
-                Err(e) => tracing::error!(shipment_id = %shipment.id, error = %e, "sweep: could not serialize shipment.cancelled"),
-            }
-
-            cancelled += 1;
         }
 
         Ok(cancelled)
@@ -1735,17 +2123,43 @@ impl ShipmentService {
         reason: Option<String>,
     ) -> AppResult<()> {
         let id = ShipmentId::from_uuid(shipment_id);
-        let mut shipment = self.repo.find_by_id(&id).await.map_err(AppError::Internal)?
+        let shipment = self.repo.find_by_id(&id).await.map_err(AppError::Internal)?
             .ok_or(AppError::NotFound { resource: "Shipment", id: shipment_id.to_string() })?;
         authorize_shipment(acting_as, &shipment)?;
 
+        let old_status = shipment.status;
+        let change = StatusChange { reason, is_override: true, ..StatusChange::by("status_changed", acting_as) };
+        // Only a box order to be paid by card has a bank page.
+        if self.repo.checkout_url(shipment_id).await.map_err(AppError::Internal)?.is_some() {
+            self.override_card_order(shipment, new_status, change).await?;
+        } else {
+            self.override_ordinary(shipment, new_status, change).await?;
+        }
+
+        tracing::info!(
+            shipment_id = %shipment_id,
+            old_status  = ?old_status,
+            new_status  = ?new_status,
+            actor,
+            "Admin status override"
+        );
+        Ok(())
+    }
+
+    /// A status set by staff on any other shipment.
+    async fn override_ordinary(
+        &self,
+        mut shipment: Shipment,
+        new_status: ShipmentStatus,
+        change: StatusChange,
+    ) -> AppResult<()> {
         let old_status = shipment.status;
         // Dispatch and the driver app never take a cancelled shipment back, so
         // reopened it would wait for a driver for ever. A parcel the driver
         // still had can come back, and is then still a cancelled one.
         if !matches!(new_status, ShipmentStatus::Cancelled | ShipmentStatus::Returned)
             && (old_status == ShipmentStatus::Cancelled
-                || self.repo.reached(shipment_id, &["cancelled"]).await.map_err(AppError::Internal)?)
+                || self.repo.reached(shipment.id.inner(), &["cancelled"]).await.map_err(AppError::Internal)?)
         {
             return Err(AppError::BusinessRule(
                 "A cancelled shipment cannot be reopened. Book it again.".into(),
@@ -1759,28 +2173,47 @@ impl ShipmentService {
                 | ShipmentStatus::Returned
                 | ShipmentStatus::Cancelled
         );
-        let cancellation = if new_status == ShipmentStatus::Cancelled && !ended {
-            Some(self.priced_cancellation(&shipment, "Cancelled by staff").await?)
-        } else {
-            None
-        };
+        if new_status == ShipmentStatus::Cancelled && !ended {
+            let data = self.priced_cancellation(&shipment, "Cancelled by staff").await?;
+            return match self.save_cancelled(&mut shipment, change, data).await? {
+                true => Ok(()),
+                false => Err(just_changed()),
+            };
+        }
         shipment.status     = new_status;
         shipment.updated_at = Utc::now();
-        let only_from = Some(old_status);
-        let change = StatusChange { reason, is_override: true, only_from, ..StatusChange::by("status_changed", acting_as) };
-        self.move_status(&shipment, change).await?;
-        if let Some(data) = cancellation {
-            self.announce_cancelled(&shipment, data).await?;
-        }
+        self.move_status(&shipment, StatusChange { only_from: Some(old_status), ..change }).await
+    }
 
-        tracing::info!(
-            shipment_id = %shipment_id,
-            old_status  = ?old_status,
-            new_status  = ?new_status,
-            actor,
-            "Admin status override"
-        );
-        Ok(())
+    /// A status set by staff on a card order, which must not leave money taken
+    /// for a cancelled order, or returned for a live one.
+    async fn override_card_order(
+        &self,
+        mut shipment: Shipment,
+        new_status: ShipmentStatus,
+        change: StatusChange,
+    ) -> AppResult<()> {
+        let old_status = shipment.status;
+        // Paid or not yet: its cancellation closed the bank page and returns the money.
+        if old_status == ShipmentStatus::Cancelled && new_status != ShipmentStatus::Cancelled {
+            return Err(AppError::BusinessRule(
+                "This card order was cancelled, so it cannot be reopened. The customer must order again.".into(),
+            ));
+        }
+        if new_status == ShipmentStatus::Cancelled && old_status != ShipmentStatus::Cancelled {
+            self.refuse_if_booked(&shipment).await?;
+            if !self.card_job_done(&shipment).await? {
+                // No retention: all of it goes back.
+                let data = serde_json::json!({ "shipment_id": shipment.id.inner(), "reason": "Cancelled by staff" });
+                if self.save_cancelled(&mut shipment, change, data).await? {
+                    return Ok(());
+                }
+                return Err(just_changed());
+            }
+        }
+        shipment.status     = new_status;
+        shipment.updated_at = Utc::now();
+        self.move_status(&shipment, StatusChange { only_from: Some(old_status), ..change }).await
     }
 
     pub async fn bulk_create(&self, cmd: BulkCreateShipmentCommand) -> AppResult<BulkCreateResult> {
@@ -1807,6 +2240,30 @@ impl ShipmentService {
 
         tracing::info!(created = created.len(), failed = failed.len(), "Bulk shipment creation complete");
         Ok(BulkCreateResult { created, failed })
+    }
+}
+
+#[cfg(test)]
+mod card_charge_tests {
+    use super::*;
+
+    fn price(currency: &str, amount_cents: i64) -> Price {
+        let row = PriceRow { label: "Box".into(), note: String::new(), amount_cents };
+        Price::new(currency, vec![row], Default::default())
+    }
+
+    #[test]
+    fn a_card_is_charged_the_servers_price_or_the_packing_total() {
+        let p = price("AED", 48_500);
+        assert_eq!(card_charge(Some(&p), None), Some((48_500, "AED".into())));
+        assert_eq!(card_charge(Some(&p), Some(12_500)), Some((12_500, "AED".into())));
+    }
+
+    #[test]
+    fn nothing_to_charge_in_aed_is_no_card_payment() {
+        assert_eq!(card_charge(None, None), None);
+        assert_eq!(card_charge(Some(&price("AED", 0)), None), None);
+        assert_eq!(card_charge(Some(&price("PHP", 48_500)), None), None);
     }
 }
 

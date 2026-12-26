@@ -16,7 +16,11 @@ use crate::application::commands::{
     normalize_phone, phone_in_range, AddressInput, BoxBooking, BoxOrderJob, CancelShipmentCommand,
     CreateShipmentCommand, PackingJob, PieceInput,
 };
+use crate::application::services::box_order_payment::{
+    due_cents, payment_state, payment_view, PaymentFacts, PaymentMethod, PaymentState, PaymentView,
+};
 use crate::application::services::shipment_service::{CreateShipmentResult, ShipmentService};
+use crate::domain::entities::shipment::PaymentRequirement;
 use crate::domain::entities::shipment::Shipment;
 use crate::domain::value_objects::box_offer::{
     chosen_offer, partner_is_gone, pricer_error, BookedPartner, BoxOfferQuery, BoxSizeInfo, BoxSpec,
@@ -25,7 +29,7 @@ use crate::domain::value_objects::box_offer::{
 use crate::domain::value_objects::box_order::{
     account_for_phone, check_visit_day, coded, derive_state, packing_total, price_held,
     price_holds_until, split_credit, with_credit, OrderState, PackingLine, StateSigns,
-    BOX_ALREADY_SENT, MAX_BOXES, MAX_EXTRA_QTY, NOT_READY, NOT_REPRICEABLE, PACKING_SERVICE,
+    BOX_ALREADY_SENT, CARD_NOT_AVAILABLE, MAX_BOXES, MAX_EXTRA_QTY, NOT_READY, NOT_REPRICEABLE, PACKING_SERVICE,
 };
 use crate::domain::value_objects::ServiceType;
 use crate::domain::value_objects::cancel_authority::{ActingAs, Actor};
@@ -78,12 +82,16 @@ pub struct BoxRow {
     pub shipment_id: Option<Uuid>,
     /// Read from the shipment; not stored.
     pub tracking_number: Option<String>,
+    /// Of the shipment the box is on; of a cancelled one only if it was to be
+    /// paid by card.
+    pub payment: Option<PaymentFacts>,
 }
 
 #[derive(Debug, Clone)]
 pub struct PackingShipment {
     pub tracking_number: String,
     pub status: String,
+    pub payment: PaymentFacts,
 }
 
 #[derive(Debug, Clone)]
@@ -116,6 +124,13 @@ pub struct BoxOrderRecord {
 }
 
 impl BoxOrderRecord {
+    /// The bank has yet to answer for a sent box, which may then come back.
+    fn box_payment_waiting(&self) -> bool {
+        self.boxes.iter().filter_map(|b| b.payment.as_ref()).any(|p| {
+            payment_state(p, false, false) == PaymentState::Waiting
+        })
+    }
+
     pub fn state(&self) -> OrderState {
         derive_state(StateSigns {
             cancelled: self.cancelled_at.is_some(),
@@ -157,7 +172,8 @@ pub struct RepriceFacts {
     pub service_type: String,
     pub freight_mode: Option<String>,
     pub status: String,
-    pub unpaid_online: bool,
+    /// Paid by card; `None` while a card payment is not settled.
+    pub paid_cents: Option<i64>,
     pub fee_cents: Option<i64>,
     pub fee_currency: Option<String>,
     /// The stored `Price`, plus `size_ids` once re-priced.
@@ -247,6 +263,9 @@ pub struct CreateBoxOrder {
     pub customer_email: Option<String>,
     pub expected_total_cents: i64,
     pub idempotency_key: String,
+    /// Absent is cash.
+    #[serde(default)]
+    pub payment_method: Option<PaymentMethod>,
 }
 
 /// The body of `ready` and of `ready/price`, which needs less of it.
@@ -274,6 +293,9 @@ pub struct ReadyRequest {
     pub redeem_points: bool,
     #[serde(default)]
     pub idempotency_key: Option<String>,
+    /// Absent is cash.
+    #[serde(default)]
+    pub payment_method: Option<PaymentMethod>,
 }
 
 #[derive(Debug, Serialize)]
@@ -282,6 +304,7 @@ pub struct ReadyPrice {
     pub price: Price,
     pub price_held: bool,
     pub transit_days: String,
+    pub card_available: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -291,6 +314,7 @@ pub struct PackingView {
     pub shipment_id: Option<Uuid>,
     pub tracking_number: Option<String>,
     pub status: Option<String>,
+    pub payment: Option<PaymentView>,
 }
 
 #[derive(Debug, Serialize)]
@@ -301,6 +325,7 @@ pub struct BoxView {
     pub credit_cents: i64,
     pub shipment_id: Option<Uuid>,
     pub tracking_number: Option<String>,
+    pub payment: Option<PaymentView>,
 }
 
 #[derive(Debug, Serialize)]
@@ -326,8 +351,11 @@ pub struct BoxOrderView {
     pub can_close: bool,
 }
 
-impl From<BoxOrderRecord> for BoxOrderView {
-    fn from(o: BoxOrderRecord) -> Self {
+impl BoxOrderView {
+    /// `owner`: the order is read by its own customer.
+    fn of(o: BoxOrderRecord, owner: bool) -> Self {
+        let cancelled = o.cancelled_at.is_some();
+        let waiting = o.box_payment_waiting();
         let state = o.state();
         let status = o.packing_shipment.as_ref().map(|s| s.status.clone());
         let cancellable = match state {
@@ -354,6 +382,7 @@ impl From<BoxOrderRecord> for BoxOrderView {
                 total_cents: o.packing_total_cents,
                 rows: o.packing_rows,
                 shipment_id: o.packing_shipment_id,
+                payment: o.packing_shipment.as_ref().and_then(|s| payment_view(&s.payment, true, cancelled, owner)),
                 tracking_number: o.packing_shipment.map(|s| s.tracking_number),
                 status,
             }),
@@ -361,6 +390,7 @@ impl From<BoxOrderRecord> for BoxOrderView {
                 .boxes
                 .into_iter()
                 .map(|b| BoxView {
+                    payment: b.payment.as_ref().and_then(|p| payment_view(p, false, false, owner)),
                     id: b.id,
                     size_id: b.size_id,
                     size_name: b.size_name,
@@ -371,7 +401,7 @@ impl From<BoxOrderRecord> for BoxOrderView {
                 .collect(),
             can_ready: state == OrderState::WithCustomer,
             can_cancel: cancellable,
-            can_close: state == OrderState::WithCustomer,
+            can_close: state == OrderState::WithCustomer && !waiting,
         }
     }
 }
@@ -398,6 +428,10 @@ pub struct Repriced {
     pub currency: String,
     pub rows: Vec<PriceRow>,
     pub changed: bool,
+    /// What the driver collects.
+    pub due_cents: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub paid_cents: Option<i64>,
 }
 
 // ── Service ──────────────────────────────────────────────────────────────────
@@ -426,6 +460,10 @@ fn filled(value: Option<&str>) -> Option<&str> {
 fn not_own(order: &BoxOrderRecord, s: &Shipment) -> AppError {
     tracing::error!(order_id = %order.id, shipment_id = %s.id, "box order: the shipment under its key is not its own");
     AppError::Internal(anyhow::anyhow!("shipment {} is not box order {}'s own", s.id, order.id))
+}
+
+fn card_refused() -> AppError {
+    coded(CARD_NOT_AVAILABLE, "Card payment is not available for this order")
 }
 
 /// The shipment command of a box order; `job` and the addresses decide what it is.
@@ -475,6 +513,7 @@ fn command(asker: &Asker, order: &BoxOrderRecord, visit: Visit) -> CreateShipmen
         quote_token: None,
         home_booking: None,
         box_job: Some(visit.job),
+        pay_by_card: false,
         visit_on: visit.visit_on,
         intake: None,
         idempotency_key: Some(visit.idempotency_key),
@@ -562,7 +601,25 @@ impl BoxOrderService {
         offers
             .partners
             .retain(|p| p.currency == asker.currency && carrier_id.is_none_or(|id| id == p.carrier_id));
+        let card = self.card_offered(asker, asker.currency);
+        for p in &mut offers.partners {
+            p.card_available = card;
+        }
         Ok(offers)
+    }
+
+    /// Only a customer ordering for themselves may pay by card.
+    fn card_offered(&self, asker: &Asker, currency: &str) -> bool {
+        asker.caller == Caller::Customer && self.shipments.card_available(asker.tenant_id, currency)
+    }
+
+    /// Whether card was chosen; refused from anyone but the customer.
+    fn by_card(asker: &Asker, method: Option<PaymentMethod>) -> AppResult<bool> {
+        let card = method == Some(PaymentMethod::Card);
+        if card && asker.caller != Caller::Customer {
+            return Err(card_refused());
+        }
+        Ok(card)
     }
 
     /// Who the order is for: the caller's own account, or one named by phone.
@@ -698,6 +755,7 @@ impl BoxOrderService {
                 credit_cents,
                 shipment_id: None,
                 tracking_number: None,
+                payment: None,
             })
             .collect();
 
@@ -734,19 +792,24 @@ impl BoxOrderService {
         if key.is_empty() || key.len() > 200 {
             return Err(invalid("An idempotency_key of up to 200 characters is needed"));
         }
+        let card = Self::by_card(asker, body.payment_method)?;
         if let Some(existing) = self.replay(asker, &body).await? {
-            return self.finish(asker, existing, false).await;
+            return self.finish(asker, existing, false, card).await;
         }
         let order = self.quote_order(asker, &body).await?;
+        // With the customer's own boxes there is nothing to charge yet.
+        if card && !order.has_packing {
+            return Err(card_refused());
+        }
         if self.repo.insert(&order).await.map_err(AppError::Internal)? {
-            return self.finish(asker, order, true).await;
+            return self.finish(asker, order, true, card).await;
         }
         // Someone with the same key got there first.
         let existing = self
             .replay(asker, &body)
             .await?
             .ok_or_else(|| AppError::Conflict("This request is already being made".into()))?;
-        self.finish(asker, existing, false).await
+        self.finish(asker, existing, false, card).await
     }
 
     async fn replay(&self, asker: &Asker, body: &CreateBoxOrder) -> AppResult<Option<BoxOrderRecord>> {
@@ -764,7 +827,7 @@ impl BoxOrderService {
     }
 
     /// The packing visit of an order that does not have it yet.
-    async fn finish(&self, asker: &Asker, order: BoxOrderRecord, fresh: bool) -> AppResult<BoxOrderView> {
+    async fn finish(&self, asker: &Asker, order: BoxOrderRecord, fresh: bool, card: bool) -> AppResult<BoxOrderView> {
         if order.has_packing && order.packing_shipment_id.is_none() && order.cancelled_at.is_none() {
             let key = format!("pack:{}", order.id);
             let count = order.boxes.len() as u32;
@@ -790,6 +853,7 @@ impl BoxOrderService {
             });
             cmd.piece_count = Some(count as u16);
             cmd.special_instructions = Some(bring_list(&order));
+            cmd.pay_by_card = card;
             let visit = match self.shipments.create(cmd).await {
                 Ok(done) => done.shipment,
                 Err(e) => match self.shipment_of(order.tenant_id, &key).await? {
@@ -847,7 +911,7 @@ impl BoxOrderService {
     }
 
     pub async fn view(&self, asker: &Asker, id: Uuid) -> AppResult<BoxOrderView> {
-        Ok(self.owned(asker, id).await?.into())
+        Ok(BoxOrderView::of(self.owned(asker, id).await?, asker.caller == Caller::Customer))
     }
 
     pub async fn list(
@@ -871,7 +935,8 @@ impl BoxOrderService {
             offset: offset.max(0),
         };
         let (orders, total) = self.repo.list(&filter).await.map_err(AppError::Internal)?;
-        Ok((orders.into_iter().map(BoxOrderView::from).collect(), total))
+        let owner = asker.caller == Caller::Customer;
+        Ok((orders.into_iter().map(|o| BoxOrderView::of(o, owner)).collect(), total))
     }
 
     // ── Ready ────────────────────────────────────────────────────────────────
@@ -962,8 +1027,10 @@ impl BoxOrderService {
                 redeem_points: req.redeem_points && asker.caller == Caller::Customer,
             })
             .await;
+        let price = Price::discounted(&order.currency, rows, off);
         Ok(ReadyPrice {
-            price: Price::discounted(&order.currency, rows, off),
+            card_available: price.amount_cents > 0 && self.card_offered(asker, &order.currency),
+            price,
             price_held,
             transit_days: offer.transit_days,
         })
@@ -971,13 +1038,14 @@ impl BoxOrderService {
 
     /// Sends boxes: one shipment for the boxes named, whatever is pressed twice.
     pub async fn ready(&self, asker: &Asker, id: Uuid, req: ReadyRequest) -> AppResult<CreateShipmentResult> {
+        let card = Self::by_card(asker, req.payment_method)?;
         let order = self.owned(asker, id).await?;
         let client_key = filled(req.idempotency_key.as_deref())
             .filter(|k| k.len() <= 200)
             .ok_or_else(|| invalid("An idempotency_key of up to 200 characters is needed"))?;
         let key = format!("box:{}:{client_key}", order.id);
         if let Some(sent) = self.shipment_of(order.tenant_id, &key).await? {
-            return self.sent(&order, &req.box_ids, &key, sent).await;
+            return self.sent(asker, &order, &req.box_ids, &key, sent).await;
         }
 
         let boxes = Self::chosen(&order, &req)?;
@@ -1023,6 +1091,7 @@ impl BoxOrderService {
             visit_on: req.visit_on,
         });
         cmd.pieces = Some(pieces);
+        cmd.pay_by_card = card;
         cmd.description = req.description.clone();
         cmd.declared_value_cents = req.declared_value_cents;
         cmd.freight_mode = Some(req.freight_mode);
@@ -1037,8 +1106,11 @@ impl BoxOrderService {
 
         let claim = self.claim(&order, &req.box_ids, &key).await?;
         match self.shipments.create(cmd).await {
-            Ok(done) => {
+            Ok(mut done) => {
                 // A replay can answer here too.
+                if asker.caller != Caller::Customer {
+                    done.checkout_url = None;
+                }
                 if let Err(e) = Self::check_own(&order, &done.shipment, false) {
                     self.give_back(&order, claim, &key, &req.box_ids).await?;
                     return Err(e);
@@ -1047,7 +1119,7 @@ impl BoxOrderService {
                 Ok(done)
             }
             Err(e) => match self.shipment_of(order.tenant_id, &key).await? {
-                Some(sent) => self.sent(&order, &req.box_ids, &key, sent).await,
+                Some(sent) => self.sent(asker, &order, &req.box_ids, &key, sent).await,
                 None => {
                     self.give_back(&order, claim, &key, &req.box_ids).await?;
                     Err(e)
@@ -1102,14 +1174,28 @@ impl BoxOrderService {
     }
 
     /// Answers with the shipment a key already has.
-    async fn sent(&self, order: &BoxOrderRecord, ids: &[Uuid], key: &str, shipment: Shipment) -> AppResult<CreateShipmentResult> {
+    async fn sent(
+        &self,
+        asker: &Asker,
+        order: &BoxOrderRecord,
+        ids: &[Uuid],
+        key: &str,
+        shipment: Shipment,
+    ) -> AppResult<CreateShipmentResult> {
         Self::check_own(order, &shipment, false)?;
         // A cancelled shipment sent nothing: its boxes stay free.
         if shipment.status != ShipmentStatus::Cancelled {
             self.attach(order, key, ids, shipment.id.inner()).await;
         }
         let fee = self.shipments.repo.booking_fee(shipment.id.inner()).await.map_err(AppError::Internal)?;
-        Ok(CreateShipmentResult { shipment, checkout_url: None, fee, discounts_unavailable: false })
+        let unpaid = shipment.payment_status == PaymentRequirement::AwaitingPayment
+            && shipment.status != ShipmentStatus::Cancelled;
+        let checkout_url = if unpaid && asker.caller == Caller::Customer {
+            self.shipments.repo.checkout_url(shipment.id.inner()).await.map_err(AppError::Internal)?
+        } else {
+            None
+        };
+        Ok(CreateShipmentResult { shipment, checkout_url, fee, discounts_unavailable: false })
     }
 
     // ── Cancel and close ─────────────────────────────────────────────────────
@@ -1134,7 +1220,20 @@ impl BoxOrderService {
                         .await?;
                 }
             }
-            OrderState::PackingFailed => {}
+            // The visit ends with the order, or it could be planned again and
+            // delivered with nothing to collect.
+            OrderState::PackingFailed => {
+                if let Some(shipment_id) = shipment_id {
+                    let by = ActingAs::User(Actor {
+                        tenant_id: asker.tenant_id,
+                        user_id: asker.user_id,
+                        tenant_wide: true,
+                    });
+                    self.shipments.cancel_failed_visit(shipment_id, "Box order cancelled", &by).await?;
+                }
+            }
+            // The visit was cancelled and the order not yet marked.
+            OrderState::Cancelled if order.cancelled_at.is_none() => {}
             _ => {
                 return Err(AppError::BusinessRule(
                     "An order can be cancelled only before the packing is delivered".into(),
@@ -1145,10 +1244,32 @@ impl BoxOrderService {
         self.view(asker, id).await
     }
 
+    /// The customer of an unpaid card order pays cash instead.
+    pub async fn pay_cash(&self, asker: &Asker, id: Uuid, shipment_id: Uuid) -> AppResult<BoxOrderView> {
+        if asker.caller != Caller::Customer {
+            return Err(AppError::Forbidden { resource: "box orders".into() });
+        }
+        let order = self.owned(asker, id).await?;
+        // A cancelled shipment is still the order's: the refusal then says so.
+        let own = order.packing_shipment_id == Some(shipment_id)
+            || order.boxes.iter().any(|b| {
+                b.shipment_id == Some(shipment_id)
+                    || b.payment.as_ref().is_some_and(|p| p.shipment_id == shipment_id)
+            });
+        if !own {
+            return Err(AppError::NotFound { resource: "Shipment", id: shipment_id.to_string() });
+        }
+        self.shipments.switch_to_cash(asker.tenant_id, shipment_id).await?;
+        self.view(asker, id).await
+    }
+
     pub async fn close(&self, asker: &Asker, id: Uuid) -> AppResult<BoxOrderView> {
         let order = self.owned(asker, id).await?;
         if order.state() != OrderState::WithCustomer {
             return Err(AppError::BusinessRule("Only an order with boxes at the customer can be closed".into()));
+        }
+        if order.box_payment_waiting() {
+            return Err(AppError::BusinessRule("A card payment for a box is still waiting".into()));
         }
         self.repo.mark_closed(asker.tenant_id, id).await.map_err(AppError::Internal)?;
         self.view(asker, id).await
@@ -1157,7 +1278,7 @@ impl BoxOrderService {
     // ── A new size at the door (internal) ────────────────────────────────────
 
     /// The shipment's facts, if it is a partner's sea box still to be collected
-    /// and paid for at the door.
+    /// with no card payment open.
     async fn repriceable(&self, shipment_id: Uuid) -> AppResult<(RepriceFacts, BookedPartner, i64, String)> {
         let facts = self
             .repo
@@ -1177,7 +1298,7 @@ impl BoxOrderService {
             }
         };
         let waiting = matches!(facts.status.as_str(), "pending" | "confirmed" | "pickup_assigned");
-        if !by_sea || !waiting || !facts.unpaid_online || facts.service_type == PACKING_SERVICE {
+        if !by_sea || !waiting || facts.paid_cents.is_none() || facts.service_type == PACKING_SERVICE {
             return Err(refused());
         }
         let (Some(carrier_id), Some(rate_version), Some(origin_name), Some(total), Some(currency)) = (
@@ -1266,6 +1387,8 @@ impl BoxOrderService {
         Ok(Repriced {
             changed: price.amount_cents != old_total,
             total_cents: price.amount_cents,
+            due_cents: due_cents(price.amount_cents, facts.paid_cents.unwrap_or(0)),
+            paid_cents: facts.paid_cents.filter(|c| *c > 0),
             currency,
             rows: price.rows,
         })

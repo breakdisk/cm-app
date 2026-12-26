@@ -5,7 +5,7 @@ use chrono::Datelike as _;
 use crate::config::Config;
 use crate::application::services::{
     BillingAggregationService, CodRemittanceService, CodService, InvoiceService,
-    PaymentIntentService, WalletService, WithdrawalService,
+    MarketplaceSaleService, PaymentIntentService, WalletService, WithdrawalService,
 };
 use crate::infrastructure::cache::RedisSequenceSource;
 use crate::infrastructure::db::{
@@ -132,8 +132,7 @@ pub async fn run() -> anyhow::Result<()> {
         }
         None => {
             tracing::warn!(
-                "NETWORK_INTERNATIONAL__BASE_URL, NETWORK_INTERNATIONAL__API_KEY, \
-                 NETWORK_INTERNATIONAL__WEBHOOK_SECRET, NETWORK_INTERNATIONAL__OUTLET_REF \
+                "NETWORK_INTERNATIONAL__API_KEY and NETWORK_INTERNATIONAL__OUTLET_REF \
                  not set — online card payment is DISABLED (POST /v1/internal/payments/intents, \
                  POST /v1/internal/payments/intents/:id/capture, \
                  POST /v1/internal/payments/intents/:id/void, and \
@@ -208,6 +207,16 @@ pub async fn run() -> anyhow::Result<()> {
         payment_intent_service:            payment_intent_service.clone(),
         subscription_service:              Arc::clone(&subscription_service),
     });
+
+    // What partners are owed for card sales, written when the job is done.
+    let marketplace_ledger = crate::infrastructure::db::MarketplaceLedgerRepo::new(pool.clone());
+    let marketplace_sales = Arc::new(MarketplaceSaleService::new(
+        Arc::new(PgPaymentIntentRepository::new(pool.clone())) as _,
+        payment_intent_service.clone(),
+        Arc::clone(&order_intake_client) as _,
+        marketplace_ledger.clone(),
+        Arc::clone(&invoice_service),
+    ));
 
     // Captured subscription payments -> a paid period and a granted tier.
     // Without this a tenant pays for a plan and nothing happens: the intent
@@ -287,10 +296,12 @@ pub async fn run() -> anyhow::Result<()> {
     }
     // Neighborhood store earnings and settlements: their own routes and state.
     let partner_ledger = crate::infrastructure::db::PartnerLedgerRepo::new(pool.clone());
-    let app = router(state).merge(crate::api::http::partner_ledger::router(
-        partner_ledger.clone(),
-        Arc::clone(&jwt),
-    ));
+    let app = router(state)
+        .merge(crate::api::http::partner_ledger::router(
+            partner_ledger.clone(),
+            Arc::clone(&jwt),
+        ))
+        .merge(crate::api::http::card_sales::router(marketplace_ledger, Arc::clone(&jwt)));
 
     // Fees a store earns from dispatch's job events. Constructed inside the
     // spawn — see the PodConsumer comment below for why.
@@ -466,12 +477,14 @@ pub async fn run() -> anyhow::Result<()> {
     let group_for_pod = cfg.kafka.group_id.clone();
     let cod_service_for_pod = Arc::clone(&cod_service);
     let invoice_service_for_pod = Arc::clone(&invoice_service);
+    let sales_for_pod = Arc::clone(&marketplace_sales);
     tokio::spawn(async move {
         match PodConsumer::new(
             &brokers_for_pod,
             &group_for_pod,
             cod_service_for_pod,
             invoice_service_for_pod,
+            sales_for_pod,
         ) {
             Ok(consumer) => consumer.run().await,
             Err(e) => tracing::error!("PodConsumer could not start: {e}"),
@@ -509,12 +522,14 @@ pub async fn run() -> anyhow::Result<()> {
     let group_for_pickup = cfg.kafka.group_id.clone();
     let driver_ledger_repo_for_pickup = Arc::clone(&driver_ledger_repo) as Arc<dyn crate::domain::repositories::DriverLedgerRepository>;
     let invoice_service_for_pickup = Arc::clone(&invoice_service);
+    let sales_for_pickup = Arc::clone(&marketplace_sales);
     tokio::spawn(async move {
         match PickupCapturedConsumer::new(
             &brokers_for_pickup,
             &group_for_pickup,
             driver_ledger_repo_for_pickup,
             invoice_service_for_pickup,
+            sales_for_pickup,
         ) {
             Ok(consumer) => consumer.run().await,
             Err(e) => tracing::error!("PickupCapturedConsumer could not start: {e}"),
@@ -554,12 +569,10 @@ pub async fn run() -> anyhow::Result<()> {
     if let Some(intent_svc_for_cancel) = payment_intent_service.clone() {
         let brokers_for_cancel = cfg.kafka.brokers.clone();
         let group_for_cancel = cfg.kafka.group_id.clone();
-        let intent_repo_for_cancel = Arc::new(PgPaymentIntentRepository::new(pool.clone()));
         tokio::spawn(async move {
             match ShipmentCancelledConsumer::new(
                 &brokers_for_cancel,
                 &group_for_cancel,
-                intent_repo_for_cancel as Arc<dyn crate::domain::repositories::PaymentIntentRepository>,
                 intent_svc_for_cancel,
             ) {
                 Ok(consumer) => consumer.run().await,

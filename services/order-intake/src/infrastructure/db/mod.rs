@@ -8,6 +8,8 @@ pub mod home_waitlist;
 pub mod home_photos;
 /// Box orders and their boxes.
 pub mod box_orders;
+/// Shipments waiting for a card payment.
+pub mod card_payment;
 
 use std::pin::Pin;
 use std::future::Future;
@@ -721,6 +723,17 @@ impl ShipmentRepository for PgShipmentRepository {
             .bind(change.is_override)
             .execute(&mut *tx)
             .await?;
+            if let Some(event) = &change.cancel_event {
+                // The row just written: the shipment is locked, so no other is newer.
+                sqlx::query(
+                    "UPDATE order_intake.shipment_events SET cancel_event = $2
+                      WHERE seq = (SELECT MAX(seq) FROM order_intake.shipment_events WHERE shipment_id = $1)",
+                )
+                .bind(s.id.inner())
+                .bind(event)
+                .execute(&mut *tx)
+                .await?;
+            }
             tx.commit().await?;
             Ok(true)
         })
@@ -758,7 +771,7 @@ impl ShipmentRepository for PgShipmentRepository {
                 "UPDATE order_intake.shipments
                     SET fragile = $2, fee_cents = $3, fee_currency = $4, fee_breakdown = $5, booking_kind = $6,
                         partner_carrier_id = $7, partner_rate_version = $8, partner_origin = $9,
-                        freight_mode = $10, visit_on = $11
+                        freight_mode = $10, visit_on = $11, checkout_url = $12
                   WHERE id = $1",
             )
             .bind(s.id.inner())
@@ -775,6 +788,7 @@ impl ShipmentRepository for PgShipmentRepository {
                 FreightMode::Air => "air",
             }))
             .bind(extras.visit_on)
+            .bind(extras.checkout_url.as_deref())
             .execute(&mut *tx)
             .await?;
             // The order is the partner's from the start.
@@ -825,6 +839,21 @@ impl ShipmentRepository for PgShipmentRepository {
         })
     }
 
+    fn partner_carrier_id<'a>(
+        &'a self,
+        shipment_id: Uuid,
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<Option<Uuid>>> + Send + 'a>> {
+        Box::pin(async move {
+            let partner: Option<Option<Uuid>> = sqlx::query_scalar(
+                "SELECT partner_carrier_id FROM order_intake.shipments WHERE id = $1",
+            )
+            .bind(shipment_id)
+            .fetch_optional(&self.pool)
+            .await?;
+            Ok(partner.flatten())
+        })
+    }
+
     fn booking_fees<'a>(
         &'a self,
         shipment_ids: &'a [Uuid],
@@ -859,9 +888,73 @@ impl ShipmentRepository for PgShipmentRepository {
         })
     }
 
+    fn take_paid<'a>(
+        &'a self,
+        shipment_id: Uuid,
+        intent_id: Uuid,
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<Option<serde_json::Value>>> + Send + 'a>> {
+        Box::pin(card_payment::take_paid(&self.pool, shipment_id, intent_id))
+    }
+
+    fn mark_cancelled_paid<'a>(
+        &'a self,
+        shipment_id: Uuid,
+        intent_id: Uuid,
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>> {
+        Box::pin(card_payment::mark_cancelled_paid(&self.pool, shipment_id, intent_id))
+    }
+
+    fn to_cash<'a>(
+        &'a self,
+        tenant_id: Uuid,
+        shipment_id: Uuid,
+        intent_id: Uuid,
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<bool>> + Send + 'a>> {
+        Box::pin(card_payment::to_cash(&self.pool, tenant_id, shipment_id, intent_id))
+    }
+
+    fn held<'a>(
+        &'a self,
+        older_than: chrono::DateTime<chrono::Utc>,
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<Vec<Uuid>>> + Send + 'a>> {
+        Box::pin(card_payment::held(&self.pool, older_than))
+    }
+
+    fn clear_held<'a>(
+        &'a self,
+        shipment_id: Uuid,
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>> {
+        Box::pin(card_payment::clear_held(&self.pool, shipment_id))
+    }
+
+    fn checkout_url<'a>(
+        &'a self,
+        shipment_id: Uuid,
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<Option<String>>> + Send + 'a>> {
+        Box::pin(card_payment::checkout_url(&self.pool, shipment_id))
+    }
+
+    fn outboxes_cancellations(&self) -> bool {
+        true
+    }
+
+    fn stale_held<'a>(
+        &'a self,
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<(i64, Vec<Uuid>)>> + Send + 'a>> {
+        Box::pin(card_payment::stale_held(&self.pool))
+    }
+
     fn cancel_if_awaiting_payment<'a>(
         &'a self,
         shipment_id: Uuid,
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<bool>> + Send + 'a>> {
+        self.cancel_unpaid(shipment_id, serde_json::Value::Null)
+    }
+
+    fn cancel_unpaid<'a>(
+        &'a self,
+        shipment_id: Uuid,
+        event: serde_json::Value,
     ) -> Pin<Box<dyn Future<Output = anyhow::Result<bool>> + Send + 'a>> {
         Box::pin(async move {
             // The whole condition is evaluated by Postgres as part of the
@@ -881,12 +974,13 @@ impl ShipmentRepository for PgShipmentRepository {
                        RETURNING s.id, s.tenant_id, s.dest_city, cur.from_status
                    )
                    INSERT INTO order_intake.shipment_events
-                       (tenant_id, shipment_id, event_type, from_status, to_status, actor_type, metadata)
+                       (tenant_id, shipment_id, event_type, from_status, to_status, actor_type, metadata, cancel_event)
                    SELECT tenant_id, id, 'status_changed', from_status, 'cancelled', 'system',
-                          jsonb_build_object('location', dest_city, 'reason_code', 'payment_expired')
+                          jsonb_build_object('location', dest_city, 'reason_code', 'payment_expired'), $2
                      FROM upd"#,
             )
             .bind(shipment_id)
+            .bind(Some(event).filter(|e| !e.is_null()))
             .execute(&self.pool)
             .await?;
             Ok(result.rows_affected() > 0)

@@ -166,6 +166,7 @@ services/payments/src/api/http/wallet.rs::get_wallet: denied  # the tenant's wal
 services/payments/src/api/http/wallet.rs::list_transactions: denied  # the tenant's wallet transactions
 services/payments/src/api/http/wallet.rs::list_withdrawal_requests: denied  # the tenant's withdrawal requests
 services/payments/src/api/http/wallet.rs::request_withdrawal: denied  # moves the tenant's money
+services/payments/src/api/http/card_sales.rs::own_partner: scoped  # a partner's own card sales, pinned to the token's pid
 services/payments/src/api/http/partner_ledger.rs::own_store: scoped  # a store's own ledger and settlements, pinned to the token's pid
 services/driver-ops/src/api/http/hub_drop.rs::get_fee: denied  # tenant billing setting; a partner-bound token is refused
 services/driver-ops/src/api/http/hub_drop.rs::add_fee: denied  # tenant billing setting; a partner-bound token is refused

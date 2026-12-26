@@ -10,6 +10,7 @@ pub mod driver_cash_repo;
 pub mod driver_ledger_repo;
 pub mod payment_intent_repo;
 pub mod subscription_repo;
+pub mod marketplace_ledger_repo;
 pub mod partner_ledger_repo;
 
 pub use invoice_repo::PgInvoiceRepository;
@@ -24,4 +25,5 @@ pub use driver_cash_repo::PgDriverCashRepository;
 pub use driver_ledger_repo::PgDriverLedgerRepository;
 pub use payment_intent_repo::PgPaymentIntentRepository;
 pub use subscription_repo::PgSubscriptionRepository;
+pub use marketplace_ledger_repo::MarketplaceLedgerRepo;
 pub use partner_ledger_repo::PartnerLedgerRepo;

@@ -108,7 +108,7 @@ fn piece(s: &Shipment, description: &str) -> Piece {
 }
 
 fn extras(partner: Option<BookedPartner>) -> BookingExtras {
-    BookingExtras { fragile: false, kind: Some(BookingKind::Box), price: None, partner, freight_mode: None, visit_on: None }
+    BookingExtras { fragile: false, kind: Some(BookingKind::Box), price: None, partner, freight_mode: None, visit_on: None, checkout_url: None }
 }
 
 fn partner() -> BookedPartner {

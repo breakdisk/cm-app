@@ -532,6 +532,49 @@ async fn the_billing_facts_name_the_price_the_kind_and_the_customer() {
     assert!(body["booker_email"].is_null(), "{body}");
 }
 
+#[tokio::test]
+async fn billing_names_the_partner_and_what_was_paid_by_card() {
+    let Some(pool) = pool().await else { return };
+    std::env::set_var(logisticos_auth::internal::SECRET_ENV, "billing-facts-test");
+    let (app, jwt) = app(&pool).await;
+    let t = token(&jwt, "customer");
+    let (status, created) = call(&app, &t, "POST", "/v1/shipments", Some(&air_box("PH", "AE"))).await;
+    assert_eq!(status, 201, "{created}");
+    let id = Uuid::parse_str(created["id"].as_str().expect("id")).expect("uuid");
+
+    let facts = || async {
+        let req = Request::builder()
+            .uri(format!("/v1/internal/shipments/{id}/billing"))
+            .header(logisticos_auth::internal::HEADER, logisticos_auth::internal::secret())
+            .body(Body::empty())
+            .expect("request");
+        let resp = app.clone().oneshot(req).await.expect("response");
+        let bytes = resp.into_body().collect().await.expect("body").to_bytes();
+        serde_json::from_slice::<Value>(&bytes).expect("json")
+    };
+    let body = facts().await;
+    assert!(body["partner_carrier_id"].is_null() && body["paid_online_cents"].is_null(), "{body}");
+
+    // An amount is only paid once the payment is.
+    let partner = Uuid::new_v4();
+    for (payment, paid) in [("awaiting_payment", Value::Null), ("paid", json!(48_500))] {
+        sqlx::query(
+            "UPDATE order_intake.shipments
+                SET partner_carrier_id = $2, booking_amount_cents = 48500, payment_status = $3
+              WHERE id = $1",
+        )
+        .bind(id)
+        .bind(partner)
+        .bind(payment)
+        .execute(&pool)
+        .await
+        .expect("update");
+        let body = facts().await;
+        assert_eq!(body["partner_carrier_id"], json!(partner), "{body}");
+        assert_eq!(body["paid_online_cents"], paid, "{payment}: {body}");
+    }
+}
+
 /// An automation rule moves its own company's shipments and no other's.
 #[tokio::test]
 async fn an_internal_status_change_stays_inside_the_named_tenant() {
