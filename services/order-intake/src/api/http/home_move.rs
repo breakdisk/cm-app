@@ -664,6 +664,8 @@ async fn party_of(s: &AppState, claims: &AuthClaims, record: &HomeMoveRecord) ->
 }
 
 pub(crate) async fn record_for(s: &AppState, claims: &AuthClaims, id: Uuid) -> Result<(HomeMoveRecord, Party), AppError> {
+    // `party_of` takes whoever is not a merchant or customer for staff.
+    claims.require_permission(permissions::SHIPMENT_READ)?;
     let not_found = || AppError::NotFound { resource: "Home move", id: id.to_string() };
     let record = home_moves::get(&s.pool, claims.tenant_id, id).await.map_err(AppError::Internal)?.ok_or_else(not_found)?;
     let party = party_of(s, claims, &record).await.ok_or_else(not_found)?;
