@@ -474,17 +474,34 @@ async fn a_cancellation_is_announced_once_however_long_the_broker_is_down() {
     assert_eq!(cancellations(&c, unpaid.id).len(), 1);
 }
 
+/// A sweep takes every company's orders, so two tests that sweep would take
+/// each other's.
+static SWEEPING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Last changed an hour ago. The table's trigger resets `updated_at` on every
+/// change, so it is off for this one.
+async fn untouched_for_an_hour(c: &Ctx, ids: &[Uuid]) {
+    let mut tx = c.pool.begin().await.expect("begin");
+    sqlx::query("SET LOCAL session_replication_role = replica").execute(&mut *tx).await.expect("trigger off");
+    sqlx::query("UPDATE order_intake.shipments SET updated_at = NOW() - INTERVAL '1 hour' WHERE id = ANY($1)")
+        .bind(ids)
+        .execute(&mut *tx)
+        .await
+        .expect("age");
+    tx.commit().await.expect("commit");
+}
+
 #[tokio::test]
 async fn old_held_events_are_reported_and_not_sent() {
     let Some(c) = ctx().await else { return };
+    let _alone = SWEEPING.lock().await;
     let old = order(&c).await;
     let moved_on = order(&c).await;
     // Both left paid with their events held, as a failed publish leaves them.
     for (id, age, status) in [(old.id, "2 days", "pending"), (moved_on.id, "1 hour", "delivered")] {
         sqlx::query(
             "UPDATE order_intake.shipments
-                SET payment_status = 'paid', status = $3,
-                    created_at = NOW() - $2::interval, updated_at = NOW() - INTERVAL '1 hour'
+                SET payment_status = 'paid', status = $3, created_at = NOW() - $2::interval
               WHERE id = $1",
         )
         .bind(id)
@@ -494,6 +511,7 @@ async fn old_held_events_are_reported_and_not_sent() {
         .await
         .expect("seed");
     }
+    untouched_for_an_hour(&c, &[old.id, moved_on.id]).await;
     c.svc.sweep_held_events(chrono::Duration::minutes(2)).await.expect("sweep");
     c.svc.release_held(moved_on.id).await.expect("release");
     assert_eq!(announced(&c, moved_on.id), 0);
@@ -552,6 +570,7 @@ async fn changing_to_cash_when_already_paid_is_refused() {
 #[tokio::test]
 async fn an_order_left_half_way_to_cash_is_announced_by_the_sweep() {
     let Some(c) = ctx().await else { return };
+    let _alone = SWEEPING.lock().await;
     let waiting = order(&c).await;
     let o = order(&c).await;
     c.events.down.store(true, Ordering::SeqCst);
@@ -562,11 +581,7 @@ async fn an_order_left_half_way_to_cash_is_announced_by_the_sweep() {
     // Not yet: whoever moved it may still be publishing.
     c.svc.sweep_held_events(chrono::Duration::minutes(2)).await.expect("sweep");
     assert_eq!(announced(&c, o.id), 0);
-    sqlx::query("UPDATE order_intake.shipments SET updated_at = NOW() - INTERVAL '5 minutes' WHERE id = ANY($1)")
-        .bind(vec![o.id, waiting.id])
-        .execute(&c.pool)
-        .await
-        .expect("age");
+    untouched_for_an_hour(&c, &[o.id, waiting.id]).await;
     c.svc.sweep_held_events(chrono::Duration::minutes(2)).await.expect("sweep");
     c.svc.sweep_held_events(chrono::Duration::minutes(2)).await.expect("sweep again");
     assert_eq!(c.events.topics_for(o.id), ALL_THREE);
