@@ -17,7 +17,7 @@ use crate::application::commands::{
     CreateShipmentCommand, PackingJob, PieceInput,
 };
 use crate::application::services::box_order_payment::{
-    due_cents, payment_view, PaymentFacts, PaymentMethod, PaymentView,
+    due_cents, payment_state, payment_view, PaymentFacts, PaymentMethod, PaymentState, PaymentView,
 };
 use crate::application::services::shipment_service::{CreateShipmentResult, ShipmentService};
 use crate::domain::entities::shipment::PaymentRequirement;
@@ -124,6 +124,13 @@ pub struct BoxOrderRecord {
 }
 
 impl BoxOrderRecord {
+    /// The bank has yet to answer for a sent box, which may then come back.
+    fn box_payment_waiting(&self) -> bool {
+        self.boxes.iter().filter_map(|b| b.payment.as_ref()).any(|p| {
+            payment_state(p, false, false) == PaymentState::Waiting
+        })
+    }
+
     pub fn state(&self) -> OrderState {
         derive_state(StateSigns {
             cancelled: self.cancelled_at.is_some(),
@@ -348,6 +355,7 @@ impl BoxOrderView {
     /// `owner`: the order is read by its own customer.
     fn of(o: BoxOrderRecord, owner: bool) -> Self {
         let cancelled = o.cancelled_at.is_some();
+        let waiting = o.box_payment_waiting();
         let state = o.state();
         let status = o.packing_shipment.as_ref().map(|s| s.status.clone());
         let cancellable = match state {
@@ -393,7 +401,7 @@ impl BoxOrderView {
                 .collect(),
             can_ready: state == OrderState::WithCustomer,
             can_cancel: cancellable,
-            can_close: state == OrderState::WithCustomer,
+            can_close: state == OrderState::WithCustomer && !waiting,
         }
     }
 }
@@ -1212,17 +1220,20 @@ impl BoxOrderService {
                         .await?;
                 }
             }
-            // Nothing is cancelled that would refund a card, so ask. The order
-            // stays open if that fails.
+            // The visit ends with the order, or it could be planned again and
+            // delivered with nothing to collect.
             OrderState::PackingFailed => {
-                if let Some(paid) = order
-                    .packing_shipment
-                    .as_ref()
-                    .filter(|s| s.payment.requirement == PaymentRequirement::Paid)
-                {
-                    self.shipments.refund_card(paid.payment.shipment_id).await?;
+                if let Some(shipment_id) = shipment_id {
+                    let by = ActingAs::User(Actor {
+                        tenant_id: asker.tenant_id,
+                        user_id: asker.user_id,
+                        tenant_wide: true,
+                    });
+                    self.shipments.cancel_failed_visit(shipment_id, "Box order cancelled", &by).await?;
                 }
             }
+            // The visit was cancelled and the order not yet marked.
+            OrderState::Cancelled if order.cancelled_at.is_none() => {}
             _ => {
                 return Err(AppError::BusinessRule(
                     "An order can be cancelled only before the packing is delivered".into(),
@@ -1256,6 +1267,9 @@ impl BoxOrderService {
         let order = self.owned(asker, id).await?;
         if order.state() != OrderState::WithCustomer {
             return Err(AppError::BusinessRule("Only an order with boxes at the customer can be closed".into()));
+        }
+        if order.box_payment_waiting() {
+            return Err(AppError::BusinessRule("A card payment for a box is still waiting".into()));
         }
         self.repo.mark_closed(asker.tenant_id, id).await.map_err(AppError::Internal)?;
         self.view(asker, id).await

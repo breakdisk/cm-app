@@ -5,7 +5,10 @@ use std::collections::HashMap;
 
 use chrono::{DateTime, Duration, Utc};
 use logisticos_events::{payloads::PaymentIntentCaptured, topics, Event};
+use logisticos_errors::AppError;
 use logisticos_order_intake::{
+    application::commands::RescheduleShipmentCommand,
+    domain::value_objects::cancel_authority::ActingAs,
     application::services::{
         box_order_payment::PaymentFacts,
         box_order_service::{
@@ -42,6 +45,10 @@ struct Orders {
     claims: Mutex<HashMap<Uuid, (String, DateTime<Utc>)>>,
     facts: Mutex<HashMap<Uuid, RepriceFacts>>,
     stored: Mutex<Vec<NewBoxPrice>>,
+    /// Shipments the timeline shows as picked up.
+    picked_up: Mutex<std::collections::HashSet<Uuid>>,
+    /// Set: the next `mark_cancelled` fails.
+    mark_fails: std::sync::atomic::AtomicBool,
 }
 
 impl Orders {
@@ -55,6 +62,7 @@ impl Orders {
             charge_cents: s.booking_amount_cents,
             checkout_url: self.shipments.pages.lock().unwrap().get(&id).cloned(),
             booked_at: s.created_at,
+            picked_up: self.picked_up.lock().unwrap().contains(&id),
         }
     }
 
@@ -208,6 +216,7 @@ impl BoxOrderRepository for Orders {
     }
     fn mark_cancelled<'a>(&'a self, _: Uuid, id: Uuid) -> Fut<'a, ()> {
         Box::pin(async move {
+            anyhow::ensure!(!self.mark_fails.swap(false, std::sync::atomic::Ordering::SeqCst), "database down");
             self.edit(id, |o| o.cancelled_at = Some(Utc::now()));
             Ok(())
         })
@@ -956,6 +965,8 @@ async fn a_new_size_at_the_door_keeps_the_booked_refund() {
 struct Bank {
     down: std::sync::atomic::AtomicBool,
     charged: Mutex<Vec<i64>>,
+    /// Set: a page asked to close was already paid.
+    paid: std::sync::atomic::AtomicBool,
     closed: Mutex<Vec<String>>,
     refunds: Mutex<Vec<Value>>,
 }
@@ -989,7 +1000,8 @@ async fn card_ctx() -> (Ctx, Arc<Bank>) {
             "/v1/internal/payments/intents/:id/close",
             post(move |Path(id): Path<String>| async move {
                 b.closed.lock().unwrap().push(id);
-                b.answer((axum::http::StatusCode::OK, json!({ "outcome": "closed" })))
+                let outcome = if b.paid.load(std::sync::atomic::Ordering::SeqCst) { "paid" } else { "closed" };
+                b.answer((axum::http::StatusCode::OK, json!({ "outcome": outcome })))
             }),
         )
         .route(
@@ -1158,25 +1170,132 @@ async fn cancelling_a_paid_order_refunds_it() {
     assert!(c.events.payload_for(topics::SHIPMENT_CANCELLED).is_some());
 }
 
+/// The data of every `shipment.cancelled` sent.
+fn cancellations(c: &Ctx) -> Vec<Value> {
+    c.events
+        .records
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(topic, _, _)| topic == topics::SHIPMENT_CANCELLED)
+        .map(|(_, _, payload)| serde_json::from_str::<Value>(payload).expect("json")["data"].clone())
+        .collect()
+}
+
+async fn reschedule(c: &Ctx, shipment: Uuid) -> Result<(), AppError> {
+    c.svc
+        .reschedule(RescheduleShipmentCommand {
+            shipment_id: shipment,
+            preferred_date: Utc::now().date_naive(),
+            preferred_time_slot: None,
+            reason: "try again".into(),
+            acting_as: ActingAs::System,
+        })
+        .await
+}
+
 #[tokio::test]
-async fn cancelling_after_a_failed_visit_refunds_it() {
+async fn cancelling_after_a_failed_visit_ends_the_visit_and_refunds_it() {
     let (c, bank) = card_ctx().await;
     let t = token(&c, "customer", Uuid::new_v4(), None);
     let order = card_ordered(&c, &t, "k1").await;
     pay(&c, &order["packing"]["shipment_id"]).await;
     set_status(&c, &order, ShipmentStatus::Failed);
+    let visit = uuid_of(&order["packing"]["shipment_id"]);
 
+    // Nothing to ask of payments here: it refunds on the event.
     bank.set_down(true);
-    let (status, answer) = send(&c, &t, "POST", &url(&order, "/cancel"), &json!({})).await;
-    assert_eq!(status, 503, "{answer}");
-    assert_eq!(read(&c, &t, &order).await["state"], "packing_failed");
-
-    bank.set_down(false);
     let (status, cancelled) = send(&c, &t, "POST", &url(&order, "/cancel"), &json!({})).await;
-    assert_eq!((status, &cancelled["packing"]["payment"]["status"]), (200, &json!("refunded")), "{cancelled}");
-    let refunds = bank.refunds.lock().unwrap();
-    assert_eq!(refunds.len(), 1);
-    assert_eq!(refunds[0]["reference_id"], order["packing"]["shipment_id"]);
+    assert_eq!(status, 200, "{cancelled}");
+    assert_eq!((&cancelled["state"], &cancelled["packing"]["status"]), (&json!("cancelled"), &json!("cancelled")), "{cancelled}");
+    assert_eq!(cancelled["packing"]["payment"]["status"], "refunded", "{cancelled}");
+    let sent = cancellations(&c);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0]["shipment_id"], order["packing"]["shipment_id"]);
+    assert!(sent[0].get("retention_bps").is_none(), "{sent:?}");
+    assert!(matches!(reschedule(&c, visit).await, Err(AppError::BusinessRule(_))));
+}
+
+#[tokio::test]
+async fn a_cancel_that_stopped_half_way_is_finished_by_the_next() {
+    let c = ctx();
+    let t = token(&c, "customer", Uuid::new_v4(), None);
+    let order = ordered(&c, &t, "k1").await;
+    set_status(&c, &order, ShipmentStatus::Returned);
+    c.orders.mark_fails.store(true, std::sync::atomic::Ordering::SeqCst);
+    let (status, answer) = send(&c, &t, "POST", &url(&order, "/cancel"), &json!({})).await;
+    assert_eq!(status, 500, "{answer}");
+    assert!(c.orders.orders.lock().unwrap()[0].cancelled_at.is_none());
+
+    let (status, cancelled) = send(&c, &t, "POST", &url(&order, "/cancel"), &json!({})).await;
+    assert_eq!((status, &cancelled["state"]), (200, &json!("cancelled")), "{cancelled}");
+    assert!(c.orders.orders.lock().unwrap()[0].cancelled_at.is_some());
+    assert_eq!(cancellations(&c).len(), 1);
+}
+
+#[tokio::test]
+async fn a_visit_planned_again_is_not_cancelled_as_a_failed_one() {
+    let c = ctx();
+    let t = token(&c, "customer", Uuid::new_v4(), None);
+    let order = ordered(&c, &t, "k1").await;
+    let visit = uuid_of(&order["packing"]["shipment_id"]);
+    let refused = c.svc.cancel_failed_visit(visit, "Box order cancelled", &ActingAs::System).await;
+    assert!(matches!(refused, Err(AppError::BusinessRule(_))), "{refused:?}");
+    assert!(cancellations(&c).is_empty());
+}
+
+#[tokio::test]
+async fn nobody_else_repeating_ready_gets_the_bank_page() {
+    let (c, _) = card_ctx().await;
+    let t = token(&c, "customer", Uuid::new_v4(), None);
+    let order = paid_and_delivered(&c, &t).await;
+    let body = card_ready(&order, &[0], "r");
+    let (status, sent) = send(&c, &t, "POST", &url(&order, "/ready"), &body).await;
+    assert_eq!(status, 201, "{sent}");
+    assert!(sent["checkout_url"].is_string(), "{sent}");
+    let mut repeat = body.clone();
+    repeat.as_object_mut().expect("object").remove("payment_method");
+    for other in [token(&c, "admin", Uuid::new_v4(), None), token(&c, "partner", Uuid::new_v4(), Some(CARRIER))] {
+        let (status, answer) = send(&c, &other, "POST", &url(&order, "/ready"), &repeat).await;
+        assert_eq!((status, &answer["id"]), (201, &sent["id"]), "{answer}");
+        assert!(!answer.to_string().contains("pay.test"), "{answer}");
+    }
+}
+
+#[tokio::test]
+async fn a_box_is_changed_to_cash_and_one_already_paid_is_not() {
+    let (c, bank) = card_ctx().await;
+    let t = token(&c, "customer", Uuid::new_v4(), None);
+    let order = paid_and_delivered(&c, &t).await;
+    let (_, first) = send(&c, &t, "POST", &url(&order, "/ready"), &card_ready(&order, &[0], "a")).await;
+    let (status, cash) = send(&c, &t, "POST", &url(&order, "/pay-cash"), &json!({ "shipment_id": first["id"] })).await;
+    assert_eq!(status, 200, "{cash}");
+    let payment = &cash["boxes"][0]["payment"];
+    assert_eq!((&payment["method"], &payment["status"]), (&json!("cash"), &json!("due")), "{cash}");
+
+    let (status, second) = send(&c, &t, "POST", &url(&order, "/ready"), &card_ready(&order, &[1], "b")).await;
+    assert_eq!(status, 201, "{second}");
+    bank.paid.store(true, std::sync::atomic::Ordering::SeqCst);
+    let (status, answer) = send(&c, &t, "POST", &url(&order, "/pay-cash"), &json!({ "shipment_id": second["id"] })).await;
+    assert_eq!((status, &answer["error"]["code"]), (409, &json!("ALREADY_PAID")), "{answer}");
+}
+
+#[tokio::test]
+async fn an_order_is_not_closed_while_a_box_waits_for_its_payment() {
+    let (c, _) = card_ctx().await;
+    let t = token(&c, "customer", Uuid::new_v4(), None);
+    let order = paid_and_delivered(&c, &t).await;
+    let (status, sent) = send(&c, &t, "POST", &url(&order, "/ready"), &card_ready(&order, &[0], "a")).await;
+    assert_eq!(status, 201, "{sent}");
+    let waiting = read(&c, &t, &order).await;
+    assert_eq!((&waiting["state"], &waiting["can_close"]), (&json!("with_customer"), &json!(false)), "{waiting}");
+    let (status, answer) = send(&c, &t, "POST", &url(&order, "/close"), &json!({})).await;
+    assert_eq!(status, 422, "{answer}");
+
+    pay(&c, &sent["id"]).await;
+    assert_eq!(read(&c, &t, &order).await["can_close"], true);
+    let (status, closed) = send(&c, &t, "POST", &url(&order, "/close"), &json!({})).await;
+    assert_eq!((status, &closed["state"]), (200, &json!("closed")), "{closed}");
 }
 
 #[tokio::test]

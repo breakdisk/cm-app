@@ -508,8 +508,79 @@ async fn payment_is_read_from_the_shipment() {
     let first = &open["boxes"][0];
     assert_eq!((&first["shipment_id"], &first["payment"]["status"]), (&Value::Null, &json!("not_paid")), "{open}");
 
+    // Paid 50.00, and the box turns out to cost 69.49.
+    sqlx::query("UPDATE order_intake.shipments SET payment_status = 'paid', status = 'pending', booking_amount_cents = 5000 WHERE id = $1")
+        .bind(id)
+        .execute(&c.pool)
+        .await
+        .expect("paid less");
+    let dry = json!({ "size_ids": ["xl"], "actor_id": Uuid::new_v4() });
+    let (status, answer) = send(&c, &t, "POST", &price, &dry).await;
+    assert_eq!((status, &answer["due_cents"], &answer["paid_cents"]), (200, &json!(1_949), &json!(5_000)), "{answer}");
+
     set("paid", "pending").await.expect("paid");
     let body = json!({ "size_ids": ["xl"], "agreed_total_cents": 6_949, "actor_id": Uuid::new_v4() });
     let (status, answer) = send(&c, &t, "POST", &price, &body).await;
     assert_eq!((status, &answer["due_cents"], &answer["paid_cents"]), (200, &json!(0), &json!(8_949)), "{answer}");
+}
+
+#[tokio::test]
+async fn a_cash_box_once_picked_up_is_not_due_again() {
+    let Some(c) = ctx().await else { return };
+    let t = token(&c, "customer", Uuid::new_v4(), None);
+    let order = ordered(&c, &t, "k1").await;
+    set_status(&c, &order["packing"]["shipment_id"], "delivered").await;
+    let (status, sent) = send(&c, &t, "POST", &url(&order, "/ready"), &ready_body(&order, &[0], "a")).await;
+    assert_eq!(status, 201, "{sent}");
+    set_status(&c, &sent["id"], "failed").await;
+    let (_, failed) = send(&c, &t, "GET", &url(&order, ""), &Value::Null).await;
+    assert_eq!(failed["boxes"][0]["payment"]["status"], "due", "{failed}");
+
+    sqlx::query(
+        "INSERT INTO order_intake.shipment_events (tenant_id, shipment_id, event_type, to_status, actor_type)
+         VALUES ($1, $2, 'status_changed', 'picked_up', 'system')",
+    )
+    .bind(c.tenant)
+    .bind(sent["id"].as_str().expect("id").parse::<Uuid>().expect("uuid"))
+    .execute(&c.pool)
+    .await
+    .expect("picked up");
+    let (_, after) = send(&c, &t, "GET", &url(&order, ""), &Value::Null).await;
+    assert_eq!(after["boxes"][0]["payment"]["status"], "paid", "{after}");
+}
+
+#[tokio::test]
+async fn a_failed_packing_order_is_cancelled_with_its_visit_once() {
+    let Some(c) = ctx().await else { return };
+    let t = token(&c, "customer", Uuid::new_v4(), None);
+    let order = ordered(&c, &t, "k1").await;
+    set_status(&c, &order["packing"]["shipment_id"], "failed").await;
+    let visit: Uuid = order["packing"]["shipment_id"].as_str().expect("id").parse().expect("uuid");
+    let order_id: Uuid = order["id"].as_str().expect("id").parse().expect("uuid");
+
+    let (status, cancelled) = send(&c, &t, "POST", &url(&order, "/cancel"), &json!({})).await;
+    assert_eq!((status, &cancelled["packing"]["status"]), (200, &json!("cancelled")), "{cancelled}");
+    // As if marking the order had failed.
+    sqlx::query("UPDATE order_intake.box_orders SET cancelled_at = NULL WHERE id = $1")
+        .bind(order_id)
+        .execute(&c.pool)
+        .await
+        .expect("unmarked");
+    let (status, again) = send(&c, &t, "POST", &url(&order, "/cancel"), &json!({})).await;
+    assert_eq!((status, &again["state"]), (200, &json!("cancelled")), "{again}");
+
+    let events: Vec<Value> = sqlx::query_scalar(
+        "SELECT cancel_event FROM order_intake.shipment_events WHERE shipment_id = $1 AND cancel_event IS NOT NULL",
+    )
+    .bind(visit)
+    .fetch_all(&c.pool)
+    .await
+    .expect("events");
+    assert_eq!(events.len(), 1);
+    assert!(events[0]["data"].get("retention_bps").is_none(), "{events:?}");
+
+    let admin = token(&c, "admin", Uuid::new_v4(), None);
+    let body = json!({ "preferred_date": today(3), "reason": "try again" });
+    let (status, answer) = send(&c, &admin, "POST", &format!("/v1/shipments/{visit}/reschedule"), &body).await;
+    assert_eq!(status, 422, "{answer}");
 }

@@ -1758,6 +1758,50 @@ impl ShipmentService {
         Ok(())
     }
 
+    /// Ends a visit that failed, so that it cannot be planned again. Its
+    /// `shipment.cancelled` states no retention: payments returns all of it.
+    /// Nothing happens to one already cancelled.
+    pub async fn cancel_failed_visit(
+        &self,
+        shipment_id: uuid::Uuid,
+        reason: &str,
+        acting_as: &ActingAs,
+    ) -> AppResult<()> {
+        let id = ShipmentId::from_uuid(shipment_id);
+        let mut shipment = self.repo.find_by_id(&id).await.map_err(AppError::Internal)?
+            .ok_or_else(|| AppError::NotFound { resource: "Shipment", id: shipment_id.to_string() })?;
+        authorize_shipment(acting_as, &shipment)?;
+        let planned = || AppError::BusinessRule(
+            "A visit is already planned for this order, so it cannot be cancelled now".into(),
+        );
+        match shipment.status {
+            ShipmentStatus::Cancelled => return Ok(()),
+            ShipmentStatus::Failed | ShipmentStatus::Returned => {}
+            _ => return Err(planned()),
+        }
+        let data = serde_json::json!({ "shipment_id": shipment_id, "reason": reason });
+        let payload = serde_json::to_value(cancelled_event(&shipment, data))
+            .map_err(|e| AppError::Internal(e.into()))?;
+        let only_from = Some(shipment.status);
+        shipment.status     = ShipmentStatus::Cancelled;
+        shipment.updated_at = Utc::now();
+        let change = StatusChange {
+            only_from,
+            cancel_event: Some(payload.clone()),
+            ..StatusChange::by("status_changed", acting_as)
+        };
+        if !self.repo.save_status(&shipment, change).await.map_err(AppError::Internal)? {
+            return Err(planned());
+        }
+        if !self.repo.outboxes_cancellations() {
+            self.publisher
+                .publish(topics::SHIPMENT_CANCELLED, &shipment.id.to_string(), &payload.to_string())
+                .await
+                .map_err(AppError::Internal)?;
+        }
+        Ok(())
+    }
+
     /// Cancels an order still waiting for its payment and announces it. `false`:
     /// it was paid, changed to cash or moved on first.
     pub(crate) async fn cancel_unpaid(&self, shipment: &Shipment, reason: &str) -> anyhow::Result<bool> {

@@ -16,7 +16,9 @@ pub struct PgBoxOrderRepository {
 }
 
 const SELECT: &str = "SELECT b.*, s.awb AS packing_awb, s.status AS packing_status,
-        s.payment_status, s.fee_cents, s.booking_amount_cents, s.checkout_url, s.created_at AS booked_at
+        s.payment_status, s.fee_cents, s.booking_amount_cents, s.checkout_url, s.created_at AS booked_at,
+        EXISTS (SELECT 1 FROM order_intake.shipment_events e
+                 WHERE e.shipment_id = s.id AND e.to_status = 'picked_up') AS picked_up
    FROM order_intake.box_orders b
    LEFT JOIN order_intake.shipments s ON s.id = b.packing_shipment_id AND s.tenant_id = b.tenant_id";
 
@@ -47,6 +49,7 @@ fn payment(r: &PgRow, shipment_id: Uuid, status: String) -> anyhow::Result<Payme
         charge_cents: r.try_get("booking_amount_cents")?,
         checkout_url: r.try_get("checkout_url")?,
         booked_at: r.try_get("booked_at")?,
+        picked_up: r.try_get("picked_up")?,
     })
 }
 
@@ -99,7 +102,9 @@ impl PgBoxOrderRepository {
         let boxes = sqlx::query(
             "SELECT x.id, x.order_id, x.size_id, x.size_name, x.credit_cents, s.id AS shipment_id, s.awb,
                     s.status, s.payment_status, s.fee_cents, s.booking_amount_cents, s.checkout_url,
-                    s.created_at AS booked_at
+                    s.created_at AS booked_at,
+                    EXISTS (SELECT 1 FROM order_intake.shipment_events e
+                             WHERE e.shipment_id = s.id AND e.to_status = 'picked_up') AS picked_up
                FROM order_intake.box_order_boxes x
                LEFT JOIN order_intake.shipments s ON s.id = x.shipment_id AND s.tenant_id = x.tenant_id
               WHERE x.tenant_id = $1 AND x.order_id = ANY($2)

@@ -39,6 +39,8 @@ pub struct PaymentFacts {
     pub charge_cents: Option<i64>,
     pub checkout_url: Option<String>,
     pub booked_at: DateTime<Utc>,
+    /// The timeline shows the shipment was picked up at some point.
+    pub picked_up: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -52,18 +54,23 @@ pub struct PaymentView {
 
 /// Whether the driver has had what a cash order was owed: at delivery for a
 /// packing visit, at pickup for a box.
-fn collected(status: &str, packing: bool) -> bool {
+fn collected(facts: &PaymentFacts, packing: bool) -> bool {
+    let status = facts.status.as_str();
     if packing {
         return matches!(status, "delivered" | "partial_delivery");
     }
-    // A failed visit does not say whether the box was ever picked up.
-    !matches!(status, "pending" | "confirmed" | "pickup_assigned" | "cancelled" | "failed")
+    match status {
+        "pending" | "confirmed" | "pickup_assigned" | "cancelled" => false,
+        // The visit that failed may be the pickup or the final delivery.
+        "failed" | "returned" => facts.picked_up,
+        _ => true,
+    }
 }
 
 pub fn payment_state(facts: &PaymentFacts, packing: bool, order_cancelled: bool) -> PaymentState {
     let ended = order_cancelled || facts.status == "cancelled";
     match facts.requirement {
-        PaymentRequirement::NotRequired if collected(&facts.status, packing) => PaymentState::Paid,
+        PaymentRequirement::NotRequired if collected(facts, packing) => PaymentState::Paid,
         PaymentRequirement::NotRequired => PaymentState::Due,
         PaymentRequirement::AwaitingPayment if ended => PaymentState::NotPaid,
         PaymentRequirement::AwaitingPayment => PaymentState::Waiting,
@@ -83,10 +90,14 @@ pub fn payment_view(facts: &PaymentFacts, packing: bool, order_cancelled: bool, 
     } else {
         PaymentMethod::Card
     };
+    // A price changed after the card was charged is settled apart.
+    let charged = facts
+        .charge_cents
+        .filter(|_| method == PaymentMethod::Card && matches!(status, PaymentState::Paid | PaymentState::Refunded));
     Some(PaymentView {
         method,
         status,
-        amount_cents: facts.fee_cents.or(facts.charge_cents)?,
+        amount_cents: charged.or(facts.fee_cents).or(facts.charge_cents)?,
         checkout_url: facts.checkout_url.clone().filter(|_| waiting && owner),
         pay_until: waiting.then(|| facts.booked_at + Duration::minutes(PAY_MINUTES)),
     })
@@ -121,6 +132,7 @@ mod tests {
             charge_cents: None,
             checkout_url: Some("https://pay.test/1".into()),
             booked_at: DateTime::UNIX_EPOCH,
+            picked_up: false,
         }
     }
 
@@ -135,6 +147,7 @@ mod tests {
             (NotRequired, "cancelled", true, false, Due),
             (NotRequired, "pickup_assigned", false, false, Due),
             (NotRequired, "failed", false, false, Due),
+            (NotRequired, "returned", false, false, Due),
             (NotRequired, "picked_up", false, false, paid),
             (NotRequired, "out_for_delivery", false, false, paid),
             (AwaitingPayment, "pending", true, false, Waiting),
@@ -148,6 +161,29 @@ mod tests {
             let got = payment_state(&facts(requirement, status), packing, cancelled);
             assert_eq!(got, want, "{requirement:?} {status} packing={packing} cancelled={cancelled}");
         }
+    }
+
+    #[test]
+    fn a_failed_visit_after_the_pickup_does_not_ask_for_the_cash_again() {
+        for (status, packing, want) in [
+            ("failed", false, PaymentState::Paid),
+            ("returned", false, PaymentState::Paid),
+            // Packing is paid for at its delivery, not when the driver takes it.
+            ("failed", true, PaymentState::Due),
+            ("returned", true, PaymentState::Due),
+        ] {
+            let collected = PaymentFacts { picked_up: true, ..facts(NotRequired, status) };
+            assert_eq!(payment_state(&collected, packing, false), want, "{status} packing={packing}");
+        }
+    }
+
+    #[test]
+    fn a_card_payment_shows_what_was_charged_and_cash_the_current_price() {
+        let repriced = |requirement| PaymentFacts { charge_cents: Some(9_000), ..facts(requirement, "pending") };
+        let amount = |facts: PaymentFacts| payment_view(&facts, false, false, true).unwrap().amount_cents;
+        assert_eq!(amount(repriced(Paid)), 9_000);
+        assert_eq!(amount(PaymentFacts { status: "cancelled".into(), ..repriced(Paid) }), 9_000);
+        assert_eq!(amount(repriced(NotRequired)), 12_500);
     }
 
     #[test]
