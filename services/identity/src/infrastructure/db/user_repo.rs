@@ -77,6 +77,8 @@ pub(super) async fn holders_of(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, e
     Ok(rows.into_iter().map(User::from).collect())
 }
 
+/// Roles and `is_active` are written for a new user only: a copy read earlier
+/// must not undo `change_role` or `edit_team_user`.
 pub(super) async fn upsert<'e>(db: impl sqlx::PgExecutor<'e>, user: &User) -> anyhow::Result<()> {
     sqlx::query(
         r#"INSERT INTO identity.users
@@ -88,8 +90,6 @@ pub(super) async fn upsert<'e>(db: impl sqlx::PgExecutor<'e>, user: &User) -> an
                email          = EXCLUDED.email,
                first_name     = EXCLUDED.first_name,
                last_name      = EXCLUDED.last_name,
-               roles          = EXCLUDED.roles,
-               is_active      = EXCLUDED.is_active,
                email_verified = EXCLUDED.email_verified,
                phone_number   = EXCLUDED.phone_number,
                last_login_at  = EXCLUDED.last_login_at,
@@ -301,7 +301,12 @@ impl UserRepository for PgUserRepository {
         let shared = holders_of(&mut tx, &user.email).await?.iter().any(|h| h.id != user.id);
         let change = apply_role_change(user, role, assign, shared);
         if let RoleChange::Changed(u) = &change {
-            upsert(&mut *tx, u).await?;
+            sqlx::query("UPDATE identity.users SET roles = $2, updated_at = $3 WHERE id = $1")
+                .bind(id.inner())
+                .bind(&u.roles)
+                .bind(u.updated_at)
+                .execute(&mut *tx)
+                .await?;
             tx.commit().await?;
         }
         Ok(change)

@@ -281,7 +281,8 @@ pub trait UserRepository: Send + Sync {
     /// Used by `otp_verify` to resolve a pre-registered driver without relying
     /// on the synthetic-email fallback.
     async fn find_by_phone(&self, tenant_id: &TenantId, phone: &str) -> anyhow::Result<Option<User>>;
-    /// The password hash is written for a new user only: see `set_password`.
+    /// The password hash, the roles and `is_active` are written for a new user
+    /// only: see `set_password`, `change_role` and `edit_team_user`.
     async fn save(&self, user: &User) -> anyhow::Result<()>;
 
     // The three below have plain defaults; the database versions are atomic and

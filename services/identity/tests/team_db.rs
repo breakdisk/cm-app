@@ -92,6 +92,22 @@ async fn a_change_is_stored_and_switching_off_ends_earlier_sign_ins() {
 }
 
 #[tokio::test]
+async fn saving_an_older_copy_undoes_no_team_change() {
+    let Some(w) = world().await else { return };
+    let t = w.tenant().await;
+    let staff = w.user(&t, "tenant_admin").await;
+    w.user(&t, "admin").await;
+    let mut older = w.users.find_by_id(&staff).await.expect("find").expect("user");
+    w.edit(&t, &staff, TeamEdit::Role("readonly".into())).await;
+    w.edit(&t, &staff, TeamEdit::Active(false)).await;
+
+    older.first_name = "New".into();
+    w.users.save(&older).await.expect("save");
+    let user = w.users.find_by_id(&staff).await.expect("find").expect("user");
+    assert_eq!((user.first_name.as_str(), user.roles, user.is_active), ("New", vec!["readonly".to_owned()], false));
+}
+
+#[tokio::test]
 async fn another_companys_user_is_not_found() {
     let Some(w) = world().await else { return };
     let (a, b) = (w.tenant().await, w.tenant().await);
