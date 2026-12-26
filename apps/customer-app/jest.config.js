@@ -1,6 +1,8 @@
 module.exports = {
   preset: 'jest-expo',
   testEnvironment: 'node',
+  // The first test of a suite loads its screen; on a cold cache that passes 5 s.
+  testTimeout: 30_000,
   testPathIgnorePatterns: ['/node_modules/', '/dist/', '/.expo/'],
   moduleFileExtensions: ['ts', 'tsx', 'js', 'jsx', 'json'],
   setupFilesAfterEnv: ['<rootDir>/jest.setup.js'],

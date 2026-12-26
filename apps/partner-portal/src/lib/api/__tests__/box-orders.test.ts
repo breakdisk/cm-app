@@ -5,10 +5,11 @@ type Api = typeof import("../box-orders");
 const get = jest.fn<(url: string, config?: unknown) => Promise<{ data: unknown }>>();
 const post = jest.fn<(url: string, body?: unknown) => Promise<{ data: unknown }>>();
 let api: Api["boxOrdersApi"];
+let paymentLabel: Api["paymentLabel"];
 
 beforeAll(async () => {
   jest.doMock("../client", () => ({ createApiClient: () => ({ get, post }) }));
-  ({ boxOrdersApi: api } = await import("../box-orders"));
+  ({ boxOrdersApi: api, paymentLabel } = await import("../box-orders"));
 });
 
 beforeEach(() => { get.mockReset(); post.mockReset(); });
@@ -50,5 +51,24 @@ describe("boxOrdersApi", () => {
       "/v1/box-orders/o1/ready/price", "/v1/box-orders/o1/ready",
       "/v1/box-orders/o1/cancel", "/v1/box-orders/o1/close",
     ]);
+  });
+});
+
+describe("paymentLabel", () => {
+  const of = (method: string, status: string) =>
+    paymentLabel({ method, status, amount_cents: 48500, pay_until: null } as never);
+
+  it("says how a box order is paid", () => {
+    expect(of("cash", "due")).toBe("Cash");
+    expect(of("card", "waiting")).toBe("Waiting for card payment");
+    expect(of("card", "paid")).toBe("Paid by card");
+    expect(of("card", "not_paid")).toBe("Not paid");
+    expect(of("card", "refunded")).toBe("Refunded");
+  });
+
+  it("says nothing for an older server or a word it does not know", () => {
+    expect(paymentLabel(undefined)).toBeNull();
+    expect(paymentLabel(null)).toBeNull();
+    expect(of("card", "zzz")).toBeNull();
   });
 });

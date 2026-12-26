@@ -1,7 +1,7 @@
 /** What the box order screens share, in the booking's look. */
 import React from 'react';
 import {
-  ActivityIndicator, KeyboardAvoidingView, Platform, Pressable, ScrollView, StyleSheet, Text, View,
+  ActivityIndicator, KeyboardAvoidingView, Platform, Pressable, RefreshControl, ScrollView, StyleSheet, Text, View,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { LinearGradient } from 'expo-linear-gradient';
@@ -9,7 +9,7 @@ import { useNavigation } from '@react-navigation/native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { keyboardOpen, useKeyboardHeight } from '../../hooks/useKeyboardHeight';
 import { money } from '../../services/api/price';
-import type { BoxOrderState } from '../../services/api/boxOrders';
+import type { BoxOrder, BoxOrderState } from '../../services/api/boxOrders';
 import { B, BOOKING_GRAD } from '../booking/bookingTheme';
 
 export const STATE_LABEL: Record<BoxOrderState, string> = {
@@ -21,11 +21,15 @@ export const STATE_LABEL: Record<BoxOrderState, string> = {
   closed: 'Closed',
 };
 
-/** An order booked without packing has none "with you". */
-export const stateLabel = (order: { state: BoxOrderState; has_packing: boolean }) =>
-  !order.has_packing && order.state === 'with_customer' ? 'Box with you' : STATE_LABEL[order.state] ?? order.state;
+/** An order booked without packing has none "with you"; unpaid packing is not on its way. */
+export const stateLabel = (order: Pick<BoxOrder, 'state' | 'has_packing' | 'packing'>) => {
+  if (order.state === 'packing_ordered' && order.packing?.payment?.status === 'waiting') return 'Waiting for payment';
+  return !order.has_packing && order.state === 'with_customer' ? 'Box with you' : STATE_LABEL[order.state] ?? order.state;
+};
 
-export function Screen({ title, sub, children }: { title: string; sub?: string; children: React.ReactNode }) {
+export function Screen({ title, sub, children, onRefresh, refreshing }: {
+  title: string; sub?: string; children: React.ReactNode; onRefresh?: () => void; refreshing?: boolean;
+}) {
   const navigation = useNavigation<any>();
   const insets = useSafeAreaInsets();
   const keyboard = useKeyboardHeight();
@@ -35,6 +39,8 @@ export function Screen({ title, sub, children }: { title: string; sub?: string; 
         style={{ marginBottom: keyboard }}
         contentContainerStyle={[s.content, { paddingTop: insets.top + 16, paddingBottom: keyboardOpen(keyboard) ? 24 : 40 }]}
         keyboardShouldPersistTaps="handled"
+        refreshControl={onRefresh
+          ? <RefreshControl refreshing={!!refreshing} onRefresh={onRefresh} tintColor={B.intl} /> : undefined}
       >
         <Pressable onPress={() => navigation.goBack()} accessibilityRole="button" accessibilityLabel="Back" style={s.back}>
           <Ionicons name="chevron-back" size={20} color={B.ink} />

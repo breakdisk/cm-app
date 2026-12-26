@@ -647,7 +647,7 @@ private fun PickupPaymentPanel(
     when (payment) {
         PickupPayment.None -> Unit
         PickupPayment.PaidOnline -> MovePanel(tone = MoveTone.Accent, padding = 16.dp) {
-            Text("Already paid online, collect nothing", color = c.ink, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
+            Text("Paid by card. Collect nothing.", color = c.ink, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
         }
         PickupPayment.Unknown -> MovePanel(tone = MoveTone.Amber, padding = 16.dp) {
             Text(

@@ -233,6 +233,10 @@ fun PodScreen(
                         partialAmountInput = state.partialCodAmountInput,
                         onPartialAmountChanged = viewModel::onPartialCodAmountChanged,
                     )
+                } else if (state.paidByCard) {
+                    MovePanel(tone = MoveTone.Accent, padding = 16.dp) {
+                        Text("Paid by card. Collect nothing.", color = c.ink, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
+                    }
                 }
 
                 if (requiresSignature) {

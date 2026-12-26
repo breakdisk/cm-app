@@ -4,6 +4,7 @@ import { Pressable, Text, View } from 'react-native';
 import { useNavigation } from '@react-navigation/native';
 import { listBoxOrders, type BoxOrder } from '../../services/api/boxOrders';
 import { formatDay } from '../../utils/localDate';
+import { isWaiting } from './PayChoice';
 import { Button, Failed, Loading, Screen, s, stateLabel } from './ui';
 
 const PAGE = 20;
@@ -38,12 +39,19 @@ export function BoxOrdersScreen() {
         orders.map((order) => {
           const state = stateLabel(order);
           const count = `${order.boxes.length} box${order.boxes.length > 1 ? 'es' : ''}`;
+          const payments = [order.packing?.payment, ...order.boxes.map((b) => b.payment)];
+          const waiting = payments.some(isWaiting);
+          const card = order.packing?.payment;
+          // The title already says it where the packing itself waits.
+          const paid = waiting ? (isWaiting(card) ? null : 'Waiting for payment')
+            : card?.method === 'card' && card.status === 'paid' && order.state !== 'cancelled' ? 'Paid by card' : null;
           return (
             <Pressable key={order.id} onPress={() => navigation.navigate('BoxOrderDetail', { id: order.id })}
               accessibilityRole="button"
-              accessibilityLabel={`${state}. ${order.carrier_name}, ${count}, ordered ${formatDay(order.created_at)}`}
+              accessibilityLabel={`${state}. ${paid ? `${paid}. ` : ''}${order.carrier_name}, ${count}, ordered ${formatDay(order.created_at)}`}
               style={s.card}>
               <Text style={s.cardTitle}>{state}</Text>
+              {!!paid && <Text style={s.text}>{paid}</Text>}
               <View>
                 <Text style={s.text}>{order.carrier_name}</Text>
                 <Text style={s.muted}>{count} · Ordered {formatDay(order.created_at)}</Text>

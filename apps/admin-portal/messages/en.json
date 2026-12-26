@@ -348,5 +348,36 @@
         "unknown": "The stop did not go through. Refresh, check the shipment, then try again."
       }
     }
+  },
+  "cardSales": {
+    "title": "Card sales",
+    "date": "Date",
+    "tracking": "Tracking number",
+    "paid": "Customer paid",
+    "commission": "Commission",
+    "share": "Partner's share",
+    "balance": "Balance ({currency})",
+    "empty": "No card sales yet.",
+    "loading": "Loading…",
+    "loadFailed": "Card sales could not be loaded.",
+    "retry": "Try again",
+    "halfNote": "A hyphen means the other part of that sale is on another page.",
+    "notHere": "not on this page",
+    "none": "none",
+    "pages": "Card sales pages",
+    "previous": "Previous",
+    "next": "Next",
+    "pageOf": "Page {page} of {pages}",
+    "type": {
+      "card_sale": "Card sale",
+      "commission": "Commission",
+      "refund": "Refund",
+      "commission_returned": "Commission returned",
+      "adjustment": "Adjustment",
+      "payout": "Payout",
+      "commission_paid_in": "Commission paid in"
+    },
+    "partner": "Partner",
+    "payoutsNote": "Payouts are made by CargoMarket. Nothing is paid out from this page."
   }
 }

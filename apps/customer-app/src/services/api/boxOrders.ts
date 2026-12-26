@@ -28,6 +28,8 @@ export interface PackingPartner {
   origin_name: string;
   transit_days: string;
   taken_off_shipping: boolean;
+  /** Absent from an older server: cash only. */
+  card_available?: boolean;
   delivery_fee_cents: number;
   sizes: PackingSize[];
   extras: PackingExtra[];
@@ -36,6 +38,16 @@ export interface PackingPartner {
 export type BoxOrderState =
   'packing_ordered' | 'with_customer' | 'shipped' | 'packing_failed' | 'cancelled' | 'closed';
 
+export type PaymentMethod = 'cash' | 'card';
+
+export interface BoxPayment {
+  method: PaymentMethod;
+  status: 'due' | 'waiting' | 'paid' | 'not_paid' | 'refunded';
+  amount_cents: number;
+  checkout_url: string | null;
+  pay_until: string | null;
+}
+
 export interface BoxOrderBox {
   id: string;
   size_id: string;
@@ -43,6 +55,7 @@ export interface BoxOrderBox {
   credit_cents: number;
   shipment_id: string | null;
   tracking_number: string | null;
+  payment?: BoxPayment | null;
 }
 
 export interface BoxOrder {
@@ -66,6 +79,7 @@ export interface BoxOrder {
     shipment_id: string | null;
     tracking_number: string | null;
     status: string;
+    payment?: BoxPayment | null;
   } | null;
   boxes: BoxOrderBox[];
   can_ready: boolean;
@@ -87,6 +101,7 @@ export interface CreateBoxOrderRequest {
   customer_phone?: string;
   customer_email?: string;
   expected_total_cents: number;
+  payment_method?: PaymentMethod;
   idempotency_key: string;
 }
 
@@ -108,9 +123,10 @@ export interface ReadyRequest extends ReadyPriceRequest {
   recipient_phone: string;
   description: string;
   expected_fee_cents: number;
+  payment_method?: PaymentMethod;
 }
 
-export type ReadyPrice = Price & { price_held: boolean; transit_days: string };
+export type ReadyPrice = Price & { price_held: boolean; transit_days: string; card_available?: boolean };
 
 const olderServer = (error: any) => error?.status === 404 || error?.status === 405;
 
@@ -167,6 +183,13 @@ export async function priceReady(id: string, request: ReadyPriceRequest): Promis
 /** The answer's shape is not relied on: the order is read again for tracking numbers. */
 export async function sendReady(id: string, request: ReadyRequest): Promise<void> {
   await getOrderClient().post(`/v1/box-orders/${id}/ready`, request);
+}
+
+/** Turns a card payment still waiting into cash. Refused with `ALREADY_PAID` if it arrived. */
+export async function payWithCash(id: string, shipmentId: string): Promise<BoxOrder> {
+  const { data } = await getOrderClient().post<BoxOrder>(`/v1/box-orders/${id}/pay-cash`, { shipment_id: shipmentId });
+  if (!Array.isArray(data?.boxes)) throw new Error('No order in the answer');
+  return data;
 }
 
 export async function cancelBoxOrder(id: string): Promise<void> {

@@ -95,8 +95,9 @@ data class PickupUiState(
     /** The server has no repricing, so it is not offered. */
     val repriceUnsupported: Boolean = false,
 ) {
-    /** A box with cash due (so not paid online) may turn out another size. */
-    val canReprice: Boolean get() = !repriceUnsupported && payment is PickupPayment.Collect
+    /** A box with cash due, or paid by card, may turn out another size. */
+    val canReprice: Boolean get() = !repriceUnsupported &&
+        (payment is PickupPayment.Collect || payment == PickupPayment.PaidOnline)
     val payment: PickupPayment get() {
         val t = task?.takeIf { it.taskType == TaskType.PICKUP } ?: return PickupPayment.None
         val due = t.pickupDueCents
