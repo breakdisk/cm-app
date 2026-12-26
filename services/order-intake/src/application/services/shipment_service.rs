@@ -1732,6 +1732,7 @@ impl ShipmentService {
                 format!("Cannot cancel shipment in status {:?}", shipment.status),
             ));
         }
+        self.refuse_if_booked(&shipment).await?;
 
         // Every cancellation is priced, even when the price is nothing. An
         // unscheduled one carries no retention, which payments reads as a full
@@ -1774,6 +1775,45 @@ impl ShipmentService {
         Ok(())
     }
 
+    /// Whether the driver did what a card order paid for: a packing visit
+    /// delivered, a box collected. The partner is owed for it from then on, even
+    /// if a later visit fails or is planned again.
+    async fn card_job_done(&self, shipment: &Shipment) -> AppResult<bool> {
+        let id = shipment.id.inner();
+        // Only a box order to be paid by card has a bank page.
+        if self.repo.checkout_url(id).await.map_err(AppError::Internal)?.is_none() {
+            return Ok(false);
+        }
+        let (steps, now): (&[&str], bool) = if shipment.service_type == ServiceType::PackingDelivery {
+            let now = matches!(shipment.status, ShipmentStatus::Delivered | ShipmentStatus::PartialDelivery);
+            (&["delivered", "partial_delivery"], now)
+        } else {
+            let now = !matches!(
+                shipment.status,
+                ShipmentStatus::Pending
+                    | ShipmentStatus::Confirmed
+                    | ShipmentStatus::PickupAssigned
+                    | ShipmentStatus::Failed
+                    | ShipmentStatus::Returned
+                    | ShipmentStatus::Cancelled
+            );
+            (&COLLECTED, now)
+        };
+        Ok(now || self.repo.reached(id, steps).await.map_err(AppError::Internal)?)
+    }
+
+    /// A cancellation returns the card money, which must not happen once the
+    /// partner is owed its share.
+    async fn refuse_if_booked(&self, shipment: &Shipment) -> AppResult<()> {
+        if shipment.payment_status == PaymentRequirement::Paid && self.card_job_done(shipment).await? {
+            return Err(AppError::BusinessRule(
+                "This card order was already carried out, so it cannot be cancelled. The office must handle a refund."
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Ends a visit that failed, so that it cannot be planned again. Its
     /// `shipment.cancelled` states no retention: payments returns all of it.
     /// Nothing happens to one already cancelled.
@@ -1795,6 +1835,7 @@ impl ShipmentService {
             ShipmentStatus::Failed | ShipmentStatus::Returned => {}
             _ => return Err(planned()),
         }
+        self.refuse_if_booked(&shipment).await?;
         let change = StatusChange::by("status_changed", acting_as);
         if !self.save_cancelled(&mut shipment, change, reason).await? {
             return Err(planned());
@@ -2106,7 +2147,6 @@ impl ShipmentService {
         new_status: ShipmentStatus,
         change: StatusChange,
     ) -> AppResult<()> {
-        let paid = shipment.payment_status == PaymentRequirement::Paid;
         let old_status = shipment.status;
         // Paid or not yet: its cancellation closed the bank page and returns the money.
         if old_status == ShipmentStatus::Cancelled && new_status != ShipmentStatus::Cancelled {
@@ -2115,30 +2155,8 @@ impl ShipmentService {
             ));
         }
         if new_status == ShipmentStatus::Cancelled && old_status != ShipmentStatus::Cancelled {
-            // The partner is owed once the job is done: a packing visit when
-            // delivered, a box when picked up.
-            let (done, now): (&[&str], bool) = if shipment.service_type == ServiceType::PackingDelivery {
-                let now = matches!(old_status, ShipmentStatus::Delivered | ShipmentStatus::PartialDelivery);
-                (&["delivered", "partial_delivery"], now)
-            } else {
-                let now = !matches!(
-                    old_status,
-                    ShipmentStatus::Pending
-                        | ShipmentStatus::Confirmed
-                        | ShipmentStatus::PickupAssigned
-                        | ShipmentStatus::Failed
-                        | ShipmentStatus::Returned
-                );
-                (&COLLECTED, now)
-            };
-            let done = now || self.repo.reached(shipment.id.inner(), done).await.map_err(AppError::Internal)?;
-            if done && paid {
-                return Err(AppError::BusinessRule(
-                    "The card payment is already booked for the partner, so the refund must be handled by the office"
-                        .into(),
-                ));
-            }
-            if !done {
+            self.refuse_if_booked(&shipment).await?;
+            if !self.card_job_done(&shipment).await? {
                 if self.save_cancelled(&mut shipment, change, "Cancelled by staff").await? {
                     return Ok(());
                 }

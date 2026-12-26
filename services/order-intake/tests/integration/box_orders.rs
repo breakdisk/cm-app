@@ -1530,6 +1530,11 @@ async fn staff_cannot_cancel_a_card_order_already_booked_for_the_partner() {
         assert!(matches!(refused, Err(AppError::BusinessRule(_))), "{refused:?}");
         assert_eq!(status_of(&c, shipment), now);
     }
+    // The same once a new visit is planned, for the customer too.
+    edit_shipment(&c, id, |s| s.status = ShipmentStatus::Confirmed);
+    let (status, answer) = send(&c, &t, "POST", &format!("/v1/shipments/{id}/cancel"), &json!({ "reason": "changed my mind" })).await;
+    assert_eq!(status, 422, "{answer}");
+    assert_eq!(status_of(&c, id), ShipmentStatus::Confirmed);
     assert!(cancellations(&c).is_empty());
 }
 
