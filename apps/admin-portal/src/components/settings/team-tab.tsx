@@ -93,10 +93,10 @@ export function TeamTab() {
                 <li key={inv.id} className={row}>
                   <div className="min-w-0">
                     <p className="flex flex-wrap items-center gap-2 text-sm font-medium text-white">
-                      <span className="break-all">{name}</span>
+                      <span className="min-w-0 break-words">{name}</span>
                       <NeonBadge variant={BADGE[status]}>{status}</NeonBadge>
                     </p>
-                    <p className="break-all text-xs text-white/40">{inv.email} · {roleLabel(inv.role)}</p>
+                    <p className="break-words text-xs text-white/40">{inv.email} · {roleLabel(inv.role)}</p>
                   </div>
                   <div className="flex flex-wrap gap-2">
                     <button type="button" className={button.plain} aria-label={`Send again to ${name}`} onClick={() => actions.sendAgain(inv)}>
@@ -166,11 +166,11 @@ function MemberRow({ member, onSwitch, onSaved }: { member: TeamMember; onSwitch
     <li className={row}>
       <div className="min-w-0">
         <p className="flex flex-wrap items-center gap-2 text-sm font-medium text-white">
-          <span className="break-all">{member.name || member.email}</span>
+          <span className="min-w-0 break-words">{member.name || member.email}</span>
           <NeonBadge variant={BADGE[status]}>{status}</NeonBadge>
           {member.is_me && <span className="text-xs text-white/40">You</span>}
         </p>
-        <p className="break-all text-xs text-white/40">{member.email} · Last sign-in: {lastSeen}</p>
+        <p className="break-words text-xs text-white/40">{member.email} · Last sign-in: {lastSeen}</p>
         {error && <p role="alert" className="mt-1 text-xs text-red-signal">{error}</p>}
       </div>
       {member.is_me ? (

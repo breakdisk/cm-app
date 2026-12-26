@@ -206,7 +206,7 @@ export default function VendorsPage() {
                       onClick={() => void approve(v)}
                       disabled={busy === v.id}
                       aria-label={`Approve ${v.name}`}
-                      className="inline-flex items-center gap-2 rounded-lg bg-emerald-500/90 px-3 py-1.5 text-xs font-medium text-[#04140d] hover:bg-emerald-400 disabled:opacity-40"
+                      className="inline-flex min-h-11 items-center gap-2 rounded-lg bg-emerald-500/90 px-3 text-xs font-medium text-[#04140d] hover:bg-emerald-400 disabled:opacity-40"
                     >
                       <CheckCircle2 className="h-3.5 w-3.5" />
                       {busy === v.id ? "Approving…" : "Approve"}

@@ -7,7 +7,7 @@ import { cn } from "@/lib/design-system/cn";
 import { useDialogA11y } from "@/lib/hooks/use-dialog-a11y";
 
 const base =
-  "inline-flex min-h-[40px] items-center justify-center gap-2 rounded-lg border px-4 text-sm font-medium transition-all " +
+  "inline-flex min-h-11 items-center justify-center gap-2 rounded-lg border px-4 text-sm font-medium transition-all " +
   "focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-neon disabled:cursor-not-allowed disabled:opacity-50";
 
 export const button = {
@@ -17,7 +17,7 @@ export const button = {
 };
 
 export const field =
-  "mt-1 min-h-[40px] w-full rounded-lg border border-glass-border bg-canvas-100 px-3 text-sm text-white " +
+  "mt-1 min-h-11 w-full rounded-lg border border-glass-border bg-canvas-100 px-3 text-sm text-white " +
   "placeholder:text-white/30 focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-neon";
 
 export function Dialog({ title, onClose, children }: { title: string; onClose: () => void; children: ReactNode }) {
@@ -35,7 +35,7 @@ export function Dialog({ title, onClose, children }: { title: string; onClose: (
       >
         <div className="mb-4 flex items-start justify-between gap-3">
           <h2 id={id} className="min-w-0 break-words font-heading text-lg font-semibold text-white">{title}</h2>
-          <button type="button" onClick={onClose} aria-label="Close" className="rounded-md p-2 text-white/50 hover:text-white">
+          <button type="button" onClick={onClose} aria-label="Close" className="-m-2 flex h-11 w-11 shrink-0 items-center justify-center rounded-md text-white/50 hover:text-white focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-neon">
             <X size={16} aria-hidden />
           </button>
         </div>

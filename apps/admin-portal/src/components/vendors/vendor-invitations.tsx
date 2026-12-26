@@ -50,10 +50,10 @@ export function VendorInvitations({ company }: { company: string }) {
               <li key={inv.id} className="flex flex-col gap-3 p-4 sm:flex-row sm:items-center sm:justify-between">
                 <div className="min-w-0">
                   <p className="flex flex-wrap items-center gap-2 text-sm font-medium text-white">
-                    <span className="break-all">{name}</span>
+                    <span className="min-w-0 break-words">{name}</span>
                     <NeonBadge variant={status === "Invited" ? "cyan" : "amber"}>{status}</NeonBadge>
                   </p>
-                  <p className="break-all text-xs text-white/40">{inv.email}{inv.phone ? ` · ${inv.phone}` : ""}</p>
+                  <p className="break-words text-xs text-white/40">{inv.email}{inv.phone ? ` · ${inv.phone}` : ""}</p>
                 </div>
                 <div className="flex flex-wrap gap-2">
                   <button type="button" className={button.plain} aria-label={`Send again to ${name}`} onClick={() => actions.sendAgain(inv)}>
