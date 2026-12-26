@@ -862,6 +862,8 @@ impl PodService {
                         pop.due_currency = Some(due.currency);
                     }
                 }
+                // An answer, not an outage: the booking is gone or not this company's.
+                Err(e @ AppError::NotFound { .. }) => return Err(e),
                 Err(e) => match cmd.cash_collected_cents {
                     // Another amount and no way to confirm what is owed: retry.
                     Some(cents) if cents != stored && stored > 0 => return Err(e),
