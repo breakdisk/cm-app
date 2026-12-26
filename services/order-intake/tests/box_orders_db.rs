@@ -114,6 +114,7 @@ fn packing_partner(version: i32) -> PackingPartner {
         delivery_fee_cents: 500,
         sizes: vec![PackingSize { id: "jumbo".into(), name: "Jumbo".into(), box_cents: 1_000, shipping_from_cents: 9_000, ..Default::default() }],
         extras: vec![PackingExtra { id: "tape".into(), name: "Tape".into(), description: Value::Null, unit_cents: 101 }],
+        card_available: false,
     }
 }
 
@@ -466,4 +467,49 @@ async fn the_driver_goes_to_the_customers_pin() {
     half["address"]["pin_lat"] = json!(24.45);
     let (status, refused) = send(&c, &customer, "POST", "/v1/box-orders", &half).await;
     assert_eq!(status, 422, "{refused}");
+}
+
+/// The money columns of the visit and of a sent box, as the view and the
+/// re-pricing read them.
+#[tokio::test]
+async fn payment_is_read_from_the_shipment() {
+    let Some(c) = ctx().await else { return };
+    let t = token(&c, "customer", Uuid::new_v4(), None);
+    let order = ordered(&c, &t, "k1").await;
+    assert_eq!(order["packing"]["payment"]["status"], "due", "{order}");
+    set_status(&c, &order["packing"]["shipment_id"], "delivered").await;
+    let (status, sent) = send(&c, &t, "POST", &url(&order, "/ready"), &ready_body(&order, &[0], "a")).await;
+    assert_eq!(status, 201, "{sent}");
+    let id: Uuid = sent["id"].as_str().expect("id").parse().expect("uuid");
+    let set = |payment: &'static str, status: &'static str| {
+        sqlx::query(
+            "UPDATE order_intake.shipments
+                SET payment_status = $2, status = $3, booking_amount_cents = 8949,
+                    checkout_url = 'https://pay.test/box'
+              WHERE id = $1",
+        )
+        .bind(id)
+        .bind(payment)
+        .bind(status)
+        .execute(&c.pool)
+    };
+
+    set("awaiting_payment", "pending").await.expect("waiting");
+    let (_, list) = send(&c, &t, "GET", "/v1/box-orders", &Value::Null).await;
+    let payment = &list["data"][0]["boxes"][0]["payment"];
+    assert_eq!((&payment["status"], &payment["checkout_url"]), (&json!("waiting"), &json!("https://pay.test/box")), "{list}");
+    let price = format!("/v1/internal/shipments/{id}/box-price");
+    let body = json!({ "size_ids": ["xl"], "actor_id": Uuid::new_v4() });
+    let (status, answer) = send(&c, &t, "POST", &price, &body).await;
+    assert_eq!(status, 409, "{answer}");
+
+    set("awaiting_payment", "cancelled").await.expect("expired");
+    let (_, open) = send(&c, &t, "GET", &url(&order, ""), &Value::Null).await;
+    let first = &open["boxes"][0];
+    assert_eq!((&first["shipment_id"], &first["payment"]["status"]), (&Value::Null, &json!("not_paid")), "{open}");
+
+    set("paid", "pending").await.expect("paid");
+    let body = json!({ "size_ids": ["xl"], "agreed_total_cents": 6_949, "actor_id": Uuid::new_v4() });
+    let (status, answer) = send(&c, &t, "POST", &price, &body).await;
+    assert_eq!((status, &answer["due_cents"], &answer["paid_cents"]), (200, &json!(0), &json!(8_949)), "{answer}");
 }

@@ -4,6 +4,7 @@ use chrono::{DateTime, Utc};
 use sqlx::{postgres::PgRow, PgPool, Row};
 use uuid::Uuid;
 
+use crate::application::services::box_order_payment::{paid_by_card, PaymentFacts};
 use crate::application::services::box_order_service::{
     BoxOrderRecord, BoxOrderRepository, BoxRow, Claim, NewBoxPrice, OrderFilter, PackingShipment, RepriceFacts,
 };
@@ -14,7 +15,8 @@ pub struct PgBoxOrderRepository {
     pub pool: PgPool,
 }
 
-const SELECT: &str = "SELECT b.*, s.awb AS packing_awb, s.status AS packing_status
+const SELECT: &str = "SELECT b.*, s.awb AS packing_awb, s.status AS packing_status,
+        s.payment_status, s.fee_cents, s.booking_amount_cents, s.checkout_url, s.created_at AS booked_at
    FROM order_intake.box_orders b
    LEFT JOIN order_intake.shipments s ON s.id = b.packing_shipment_id AND s.tenant_id = b.tenant_id";
 
@@ -31,11 +33,37 @@ const STATE: &str = "CASE
     WHEN s.status = 'cancelled' THEN 'cancelled'
     ELSE 'packing_ordered' END";
 
+fn requirement(stored: &str) -> anyhow::Result<PaymentRequirement> {
+    PaymentRequirement::parse(stored).ok_or_else(|| anyhow::anyhow!("unrecognized payment_status {stored:?}"))
+}
+
+/// The money columns of a joined shipment.
+fn payment(r: &PgRow, shipment_id: Uuid, status: String) -> anyhow::Result<PaymentFacts> {
+    Ok(PaymentFacts {
+        shipment_id,
+        status,
+        requirement: requirement(&r.try_get::<String, _>("payment_status")?)?,
+        fee_cents: r.try_get("fee_cents")?,
+        charge_cents: r.try_get("booking_amount_cents")?,
+        checkout_url: r.try_get("checkout_url")?,
+        booked_at: r.try_get("booked_at")?,
+    })
+}
+
 fn record(r: &PgRow) -> anyhow::Result<BoxOrderRecord> {
-    let packing_shipment = r
-        .try_get::<Option<String>, _>("packing_awb")?
-        .zip(r.try_get::<Option<String>, _>("packing_status")?)
-        .map(|(tracking_number, status)| PackingShipment { tracking_number, status });
+    let packing = (
+        r.try_get::<Option<Uuid>, _>("packing_shipment_id")?,
+        r.try_get::<Option<String>, _>("packing_awb")?,
+        r.try_get::<Option<String>, _>("packing_status")?,
+    );
+    let packing_shipment = match packing {
+        (Some(id), Some(tracking_number), Some(status)) => Some(PackingShipment {
+            tracking_number,
+            payment: payment(r, id, status.clone())?,
+            status,
+        }),
+        _ => None,
+    };
     Ok(BoxOrderRecord {
         id: r.try_get("id")?,
         tenant_id: r.try_get("tenant_id")?,
@@ -69,11 +97,11 @@ impl PgBoxOrderRepository {
         let mut orders = rows.iter().map(record).collect::<anyhow::Result<Vec<_>>>()?;
         let ids: Vec<Uuid> = orders.iter().map(|o| o.id).collect();
         let boxes = sqlx::query(
-            "SELECT x.id, x.order_id, x.size_id, x.size_name, x.credit_cents, s.id AS shipment_id, s.awb
+            "SELECT x.id, x.order_id, x.size_id, x.size_name, x.credit_cents, s.id AS shipment_id, s.awb,
+                    s.status, s.payment_status, s.fee_cents, s.booking_amount_cents, s.checkout_url,
+                    s.created_at AS booked_at
                FROM order_intake.box_order_boxes x
-               -- A cancelled shipment sent nothing: the box is free again.
-               LEFT JOIN order_intake.shipments s
-                 ON s.id = x.shipment_id AND s.tenant_id = x.tenant_id AND s.status <> 'cancelled'
+               LEFT JOIN order_intake.shipments s ON s.id = x.shipment_id AND s.tenant_id = x.tenant_id
               WHERE x.tenant_id = $1 AND x.order_id = ANY($2)
               ORDER BY x.position",
         )
@@ -84,13 +112,23 @@ impl PgBoxOrderRepository {
         for b in boxes {
             let order_id: Uuid = b.try_get("order_id")?;
             if let Some(order) = orders.iter_mut().find(|o| o.id == order_id) {
+                let shipment = match (
+                    b.try_get::<Option<Uuid>, _>("shipment_id")?,
+                    b.try_get::<Option<String>, _>("status")?,
+                ) {
+                    (Some(id), Some(status)) => Some(payment(&b, id, status)?),
+                    _ => None,
+                };
+                // A cancelled shipment sent nothing: the box is free again.
+                let sent = shipment.as_ref().is_some_and(|p| p.status != "cancelled");
                 order.boxes.push(BoxRow {
                     id: b.try_get("id")?,
                     size_id: b.try_get("size_id")?,
                     size_name: b.try_get("size_name")?,
                     credit_cents: b.try_get("credit_cents")?,
-                    shipment_id: b.try_get("shipment_id")?,
-                    tracking_number: b.try_get("awb")?,
+                    shipment_id: shipment.as_ref().filter(|_| sent).map(|p| p.shipment_id),
+                    tracking_number: b.try_get::<Option<String>, _>("awb")?.filter(|_| sent),
+                    payment: shipment.filter(|p| sent || p.requirement != PaymentRequirement::NotRequired),
                 });
             }
         }
@@ -405,7 +443,7 @@ impl BoxOrderRepository for PgBoxOrderRepository {
         Box::pin(async move {
             let row = sqlx::query(
                 "SELECT tenant_id, partner_carrier_id, partner_rate_version, partner_origin, service_type,
-                        freight_mode, status, payment_status, fee_cents, fee_currency, fee_breakdown,
+                        freight_mode, status, payment_status, booking_amount_cents, fee_cents, fee_currency, fee_breakdown,
                         origin_city, origin_country_code, dest_city, dest_province, dest_country_code
                    FROM order_intake.shipments WHERE id = $1",
             )
@@ -440,7 +478,10 @@ impl BoxOrderRepository for PgBoxOrderRepository {
                 service_type: r.try_get("service_type")?,
                 freight_mode: r.try_get("freight_mode")?,
                 status: r.try_get("status")?,
-                unpaid_online: r.try_get::<String, _>("payment_status")? == PaymentRequirement::NotRequired.as_str(),
+                paid_cents: paid_by_card(
+                    requirement(&r.try_get::<String, _>("payment_status")?)?,
+                    r.try_get("booking_amount_cents")?,
+                ),
                 fee_cents: r.try_get("fee_cents")?,
                 fee_currency: r.try_get("fee_currency")?,
                 breakdown: r.try_get::<Option<serde_json::Value>, _>("fee_breakdown")?.unwrap_or_default(),
@@ -474,7 +515,11 @@ impl BoxOrderRepository for PgBoxOrderRepository {
             let Some(r) = row else { return Ok(false) };
             let status: String = r.try_get("status")?;
             let waiting = matches!(status.as_str(), "pending" | "confirmed" | "pickup_assigned");
-            if !waiting || r.try_get::<String, _>("payment_status")? != PaymentRequirement::NotRequired.as_str() {
+            let settled = matches!(
+                requirement(&r.try_get::<String, _>("payment_status")?)?,
+                PaymentRequirement::NotRequired | PaymentRequirement::Paid
+            );
+            if !waiting || !settled {
                 return Ok(false);
             }
             let old: Option<i64> = r.try_get("fee_cents")?;

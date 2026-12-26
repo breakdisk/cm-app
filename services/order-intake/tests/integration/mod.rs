@@ -194,6 +194,8 @@ pub struct InMemoryShipmentRepository {
     links: Mutex<Vec<(uuid::Uuid, uuid::Uuid, uuid::Uuid)>>,
     fees: Mutex<std::collections::HashMap<uuid::Uuid, (i64, String)>>,
     partners: Mutex<std::collections::HashMap<uuid::Uuid, BookedPartner>>,
+    /// Bank pages of card bookings.
+    pages: Mutex<std::collections::HashMap<uuid::Uuid, String>>,
 }
 
 impl Default for InMemoryShipmentRepository {
@@ -204,12 +206,12 @@ impl Default for InMemoryShipmentRepository {
 
 impl InMemoryShipmentRepository {
     pub fn new() -> Self {
-        Self { shipments: Mutex::new(Vec::new()), fail_save: false, links: Mutex::new(Vec::new()), fees: Default::default(), partners: Default::default() }
+        Self { shipments: Mutex::new(Vec::new()), fail_save: false, links: Mutex::new(Vec::new()), fees: Default::default(), partners: Default::default(), pages: Default::default() }
     }
 
     /// A repo whose `save` always fails.
     pub fn failing_save() -> Self {
-        Self { shipments: Mutex::new(Vec::new()), fail_save: true, links: Mutex::new(Vec::new()), fees: Default::default(), partners: Default::default() }
+        Self { shipments: Mutex::new(Vec::new()), fail_save: true, links: Mutex::new(Vec::new()), fees: Default::default(), partners: Default::default(), pages: Default::default() }
     }
 
     /// Record that `carrier` handles `shipment`.
@@ -237,7 +239,45 @@ impl ShipmentRepository for InMemoryShipmentRepository {
             if let Some(partner) = &extras.partner {
                 self.partners.lock().unwrap().insert(shipment.id.inner(), partner.clone());
             }
+            if let Some(page) = &extras.checkout_url {
+                self.pages.lock().unwrap().insert(shipment.id.inner(), page.clone());
+            }
             Ok(())
+        })
+    }
+
+    fn checkout_url<'a>(
+        &'a self,
+        shipment_id: uuid::Uuid,
+    ) -> Pin<Box<dyn std::future::Future<Output = anyhow::Result<Option<String>>> + Send + 'a>> {
+        Box::pin(async move { Ok(self.pages.lock().unwrap().get(&shipment_id).cloned()) })
+    }
+
+    fn to_cash<'a>(
+        &'a self,
+        tenant_id: uuid::Uuid,
+        shipment_id: uuid::Uuid,
+        intent_id: uuid::Uuid,
+    ) -> Pin<Box<dyn std::future::Future<Output = anyhow::Result<bool>> + Send + 'a>> {
+        Box::pin(async move {
+            let mut store = self.shipments.lock().unwrap();
+            let Some(s) = store.iter_mut().find(|s| {
+                s.id.inner() == shipment_id
+                    && s.tenant_id.inner() == tenant_id
+                    && s.payment_intent_id == Some(intent_id)
+                    && s.payment_status == PaymentRequirement::AwaitingPayment
+                    && s.status != ShipmentStatus::Cancelled
+            }) else {
+                return Ok(false);
+            };
+            s.payment_status = PaymentRequirement::NotRequired;
+            s.payment_intent_id = None;
+            s.booking_amount_cents = None;
+            if s.service_type == ServiceType::PackingDelivery {
+                s.cod_amount = self.fees.lock().unwrap().get(&shipment_id).map(|(c, _)| logisticos_types::Money::new(*c, logisticos_types::Currency::PHP));
+            }
+            self.pages.lock().unwrap().remove(&shipment_id);
+            Ok(true)
         })
     }
 
@@ -3137,7 +3177,7 @@ mod payment_consumer_tests {
         let merchant_id = uuid::Uuid::new_v4();
         let shipment = Shipment {
             payment_status:          PaymentRequirement::Paid,
-            payment_intent_id:       Some(uuid::Uuid::new_v4()),
+            payment_intent_id:       Some(HELD_INTENT),
             pending_dispatch_events: None,
             ..make_shipment(tenant_id, merchant_id, ShipmentStatus::Pending)
         };
@@ -3193,9 +3233,8 @@ mod payment_consumer_tests {
         let tenant_id = uuid::Uuid::new_v4();
         let merchant_id = uuid::Uuid::new_v4();
         let shipment = Shipment {
-            payment_status:          PaymentRequirement::AwaitingPayment,
-            pending_dispatch_events: Some(held_events()),
-            ..make_shipment(tenant_id, merchant_id, ShipmentStatus::Cancelled)
+            status: ShipmentStatus::Cancelled,
+            ..awaiting_payment_shipment(tenant_id, merchant_id)
         };
         let shipment_id = shipment.id.inner();
         repo.shipments.lock().unwrap().push(shipment);
@@ -3229,6 +3268,7 @@ mod payment_consumer_tests {
         };
         let shipment_id = shipment.id.inner();
         repo.shipments.lock().unwrap().push(shipment);
+        repo.pages.lock().unwrap().insert(shipment_id, "https://pay.test/x".into());
 
         assert!(handle_captured(shipment_id, HELD_INTENT, tenant_id, &svc).await.is_err());
         assert_eq!(find(&repo, shipment_id).payment_status, PaymentRequirement::AwaitingPayment);

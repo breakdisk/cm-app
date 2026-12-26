@@ -175,6 +175,24 @@ pub async fn cancel(
     Ok(Json(s.box_orders().cancel(&asker, id).await?))
 }
 
+#[derive(Debug, Deserialize)]
+pub struct PayCash {
+    pub shipment_id: Uuid,
+}
+
+pub async fn pay_cash(
+    State(s): State<AppState>,
+    claims: AuthClaims,
+    Path(id): Path<Uuid>,
+    Json(req): Json<PayCash>,
+) -> Result<Response, AppError> {
+    let asker = asker(&claims, Doing::Creating)?;
+    match s.box_orders().pay_cash(&asker, id, req.shipment_id).await {
+        Ok(order) => Ok(Json(order).into_response()),
+        Err(e) => refusal_response(e),
+    }
+}
+
 pub async fn close(
     State(s): State<AppState>,
     claims: AuthClaims,

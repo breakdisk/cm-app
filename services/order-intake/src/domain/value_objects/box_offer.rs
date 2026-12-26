@@ -147,6 +147,9 @@ pub struct PackingPartner {
     pub delivery_fee_cents: i64,
     pub sizes: Vec<PackingSize>,
     pub extras: Vec<PackingExtra>,
+    /// Set here for the caller; carrier knows nothing of it.
+    #[serde(default, skip_deserializing)]
+    pub card_available: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

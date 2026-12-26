@@ -4,10 +4,15 @@
 use std::collections::HashMap;
 
 use chrono::{DateTime, Duration, Utc};
+use logisticos_events::{payloads::PaymentIntentCaptured, topics, Event};
 use logisticos_order_intake::{
-    application::services::box_order_service::{
-        BoxOrderRecord, BoxOrderRepository, Claim, NewBoxPrice, OrderFilter, PackingShipment, RepriceFacts,
+    application::services::{
+        box_order_payment::PaymentFacts,
+        box_order_service::{
+            BoxOrderRecord, BoxOrderRepository, Claim, NewBoxPrice, OrderFilter, PackingShipment, RepriceFacts,
+        },
     },
+    infrastructure::messaging::payment_consumer,
     domain::value_objects::{
         box_offer::{
             BoxOffer, BoxOfferQuery, BoxOffers, BoxPricer, BoxPricerError, BoxSizeInfo, BoxSizes, OfferFrom,
@@ -17,6 +22,8 @@ use logisticos_order_intake::{
     },
 };
 use uuid::Uuid;
+
+use axum::{extract::Path, routing::post, Json, Router};
 
 use super::*;
 
@@ -38,15 +45,34 @@ struct Orders {
 }
 
 impl Orders {
+    fn payment(&self, s: &Shipment) -> PaymentFacts {
+        let id = s.id.inner();
+        PaymentFacts {
+            shipment_id: id,
+            status: serde_json::to_value(s.status).expect("status").as_str().expect("text").to_owned(),
+            requirement: s.payment_status,
+            fee_cents: self.shipments.fees.lock().unwrap().get(&id).map(|(c, _)| *c),
+            charge_cents: s.booking_amount_cents,
+            checkout_url: self.shipments.pages.lock().unwrap().get(&id).cloned(),
+            booked_at: s.created_at,
+        }
+    }
+
     fn filled(&self, mut o: BoxOrderRecord) -> BoxOrderRecord {
         let shipments = self.shipments.shipments.lock().unwrap();
         let find = |id: Uuid| shipments.iter().find(|s| s.id.inner() == id);
         o.packing_shipment = o.packing_shipment_id.and_then(find).map(|s| PackingShipment {
             tracking_number: s.awb.as_str().to_owned(),
             status: format!("{:?}", s.status).to_lowercase(),
+            payment: self.payment(s),
         });
         for b in &mut o.boxes {
             // A cancelled shipment sent nothing.
+            b.payment = b
+                .shipment_id
+                .and_then(find)
+                .filter(|s| s.status != ShipmentStatus::Cancelled || s.payment_status != PaymentRequirement::NotRequired)
+                .map(|s| self.payment(s));
             b.shipment_id = b.shipment_id.filter(|id| find(*id).is_none_or(|s| s.status != ShipmentStatus::Cancelled));
             b.tracking_number = b.shipment_id.and_then(find).map(|s| s.awb.as_str().to_owned());
         }
@@ -208,6 +234,8 @@ struct Carriers {
     packing_version: Mutex<i32>,
     /// Set: packing is refunded in part (jumbo 300, xl 500), not taken off.
     refunding: Mutex<bool>,
+    /// Set: sea freight is 200 a shipment, less than the packing refund.
+    cheap: Mutex<bool>,
     asked: Mutex<Vec<Value>>,
 }
 
@@ -223,6 +251,7 @@ fn packing_partner(version: i32) -> PackingPartner {
         delivery_fee_cents: 500,
         sizes: vec![PackingSize { id: "jumbo".into(), name: "Jumbo".into(), box_cents: 1_000, shipping_from_cents: 9_000, ..Default::default() }],
         extras: vec![PackingExtra { id: "tape".into(), name: "Tape".into(), description: Value::Null, unit_cents: 101 }],
+        card_available: false,
     }
 }
 
@@ -231,7 +260,10 @@ impl BoxPricer for Carriers {
     async fn offers(&self, q: &BoxOfferQuery) -> Result<BoxOffers, BoxPricerError> {
         self.asked.lock().unwrap().push(serde_json::to_value(q).expect("query"));
         let per_box = |size: &Option<String>| if size.as_deref() == Some("xl") { 8_000 } else { 10_000 };
-        let total: i64 = q.boxes.iter().map(|b| per_box(&b.size_id)).sum();
+        let mut total: i64 = q.boxes.iter().map(|b| per_box(&b.size_id)).sum();
+        if *self.cheap.lock().unwrap() {
+            total = 200;
+        }
         Ok(BoxOffers {
             has_rates: true,
             reason: None,
@@ -251,6 +283,9 @@ impl BoxPricer for Carriers {
         let version = *self.packing_version.lock().unwrap();
         let partners = if q.carrier_id.is_none_or(|c| c == CARRIER) { vec![packing_partner(version)] } else { vec![] };
         let mut partners = partners;
+        for p in &mut partners {
+            p.currency = q.currency.clone();
+        }
         if *self.refunding.lock().unwrap() {
             for p in &mut partners {
                 p.taken_off_shipping = false;
@@ -273,28 +308,47 @@ struct Ctx {
     orders: Arc<Orders>,
     events: Arc<RecordingEventPublisher>,
     carriers: Arc<Carriers>,
+    svc: Arc<ShipmentService>,
+    /// The billing currency of the tokens.
+    currency: Option<&'static str>,
 }
 
 fn ctx() -> Ctx {
+    build(None)
+}
+
+/// Payments, at `url`, with card switched on for the company.
+fn build(url: Option<&str>) -> Ctx {
     std::env::set_var(logisticos_auth::internal::SECRET_ENV, INTERNAL_SECRET);
     let repo = Arc::new(InMemoryShipmentRepository::new());
     let events = Arc::new(RecordingEventPublisher::new());
-    let carriers = Arc::new(Carriers { packing_version: Mutex::new(3), refunding: Default::default(), asked: Default::default() });
+    let carriers = Arc::new(Carriers {
+        packing_version: Mutex::new(3),
+        refunding: Default::default(),
+        cheap: Default::default(),
+        asked: Default::default(),
+    });
     let orders = Arc::new(Orders { shipments: repo.clone(), ..Default::default() });
     let mut svc = ShipmentService::new(
         Arc::clone(&repo) as Arc<dyn ShipmentRepository>,
         Arc::clone(&events) as Arc<dyn EventPublisher>,
         Arc::new(PassthroughNormalizer),
         Arc::new(MockAwbGenerator::default()),
-        None,
+        url.map(|url| PaymentCapability {
+            client: Arc::new(PaymentsClient::new(url)),
+            quote_token_secret: TEST_QUOTE_TOKEN_SECRET.to_string(),
+            shipment_return_url_base: TEST_SHIPMENT_RETURN_URL_BASE.to_string(),
+        }),
         None,
         Default::default(),
         Default::default(),
-    );
+    )
+    .with_box_card_tenants(url.map(|_| TENANT).into_iter().collect());
     svc.box_pricer = Arc::clone(&carriers) as Arc<dyn BoxPricer>;
+    let svc = Arc::new(svc);
     let state = AppState {
         query: Arc::new(ShipmentQueryService::new(Arc::clone(&repo) as Arc<dyn ShipmentRepository>)),
-        svc: Arc::new(svc),
+        svc: Arc::clone(&svc),
         jwt: Arc::new(JwtService::new(TEST_JWT_SECRET, 3600, 86400)),
         pool: sqlx::postgres::PgPoolOptions::new()
             .connect_lazy("postgres://unused:unused@127.0.0.1:1/unused")
@@ -308,6 +362,8 @@ fn ctx() -> Ctx {
         orders,
         events,
         carriers,
+        svc,
+        currency: url.map(|_| "AED"),
     }
 }
 
@@ -317,7 +373,8 @@ fn token(c: &Ctx, role: &str, user: Uuid, pid: Option<Uuid>) -> String {
         user, TENANT, "test-tenant".into(), "starter".into(), format!("{role}@test.local"),
         vec![role.to_string()], permissions, 3600,
     )
-    .with_partner(pid);
+    .with_partner(pid)
+    .with_currency(c.currency.map(str::to_owned));
     c.jwt.issue_access_token(claims).expect("token")
 }
 
@@ -639,7 +696,7 @@ fn facts(status: &str) -> RepriceFacts {
         service_type: "balikbayan".into(),
         freight_mode: Some("sea".into()),
         status: status.into(),
-        unpaid_online: true,
+        paid_cents: Some(0),
         fee_cents: Some(8_000),
         fee_currency: Some("PHP".into()),
         breakdown: json!({ "tier_discount_cents": 500, "points_discount_cents": 0 }),
@@ -677,7 +734,7 @@ async fn a_new_size_at_the_door_is_stored_only_when_agreed() {
 
     for refused in [
         facts("picked_up"),
-        RepriceFacts { unpaid_online: false, ..facts("pending") },
+        RepriceFacts { paid_cents: None, ..facts("pending") },
         RepriceFacts { freight_mode: Some("air".into()), ..facts("pending") },
         RepriceFacts { carrier_id: None, ..facts("pending") },
     ] {
@@ -890,4 +947,401 @@ async fn a_new_size_at_the_door_keeps_the_booked_refund() {
     // 8 000 less the 300 refund of the booked box and the 500 tier discount.
     assert_eq!((status, &answer["total_cents"]), (200, &json!(7_200)), "{answer}");
     assert_eq!((&answer["rows"][1]["label"], &answer["rows"][1]["amount_cents"]), (&json!("Packing refund"), &json!(-300)));
+}
+
+// ── Card or cash ─────────────────────────────────────────────────────────────
+
+/// Stands in for payments.
+#[derive(Default)]
+struct Bank {
+    down: std::sync::atomic::AtomicBool,
+    charged: Mutex<Vec<i64>>,
+    closed: Mutex<Vec<String>>,
+    refunds: Mutex<Vec<Value>>,
+}
+
+impl Bank {
+    fn set_down(&self, down: bool) {
+        self.down.store(down, std::sync::atomic::Ordering::SeqCst);
+    }
+    fn answer(&self, ok: (axum::http::StatusCode, Value)) -> (axum::http::StatusCode, Json<Value>) {
+        if self.down.load(std::sync::atomic::Ordering::SeqCst) {
+            return (axum::http::StatusCode::SERVICE_UNAVAILABLE, Json(json!({})));
+        }
+        (ok.0, Json(ok.1))
+    }
+}
+
+async fn card_ctx() -> (Ctx, Arc<Bank>) {
+    let bank = Arc::new(Bank::default());
+    let (a, b, c) = (bank.clone(), bank.clone(), bank.clone());
+    let app = Router::new()
+        .route(
+            "/v1/internal/payments/intents",
+            post(move |Json(body): Json<Value>| async move {
+                a.charged.lock().unwrap().push(body["amount_cents"].as_i64().unwrap_or_default());
+                let id = Uuid::new_v4();
+                let page = json!({ "intent_id": id, "checkout_url": format!("https://pay.test/{id}") });
+                a.answer((axum::http::StatusCode::CREATED, page))
+            }),
+        )
+        .route(
+            "/v1/internal/payments/intents/:id/close",
+            post(move |Path(id): Path<String>| async move {
+                b.closed.lock().unwrap().push(id);
+                b.answer((axum::http::StatusCode::OK, json!({ "outcome": "closed" })))
+            }),
+        )
+        .route(
+            "/v1/internal/payments/refunds",
+            post(move |Json(body): Json<Value>| async move {
+                if !c.down.load(std::sync::atomic::Ordering::SeqCst) {
+                    c.refunds.lock().unwrap().push(body);
+                }
+                c.answer((axum::http::StatusCode::OK, json!({ "refund": "owed" })))
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let url = format!("http://{}", listener.local_addr().expect("addr"));
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (build(Some(&url)), bank)
+}
+
+fn card_body(key: &str) -> Value {
+    let mut body = order_body(key);
+    body["currency"] = json!("AED");
+    body["payment_method"] = json!("card");
+    body
+}
+
+async fn card_ordered(c: &Ctx, token: &str, key: &str) -> Value {
+    let (status, order) = send(c, token, "POST", "/v1/box-orders", &card_body(key)).await;
+    assert_eq!(status, 201, "{order}");
+    order
+}
+
+fn uuid_of(value: &Value) -> Uuid {
+    value.as_str().expect("id").parse().expect("uuid")
+}
+
+fn edit_shipment(c: &Ctx, id: Uuid, f: impl FnOnce(&mut Shipment)) {
+    f(c.repo.shipments.lock().unwrap().iter_mut().find(|s| s.id.inner() == id).expect("shipment"));
+}
+
+/// The bank says the money for this shipment was taken.
+async fn pay(c: &Ctx, shipment: &Value) {
+    let id = uuid_of(shipment);
+    let (mut intent, mut amount) = (Uuid::nil(), 0);
+    edit_shipment(c, id, |s| {
+        intent = s.payment_intent_id.expect("intent");
+        amount = s.booking_amount_cents.expect("amount");
+    });
+    let event = Event::new(
+        "logisticos/payments",
+        "payment.intent.captured",
+        TENANT,
+        PaymentIntentCaptured {
+            intent_id: intent,
+            purpose: "shipping_fee".into(),
+            reference_type: "shipment".into(),
+            reference_id: id,
+            amount_cents: amount,
+            currency: "AED".into(),
+        },
+    );
+    payment_consumer::handle(topics::PAYMENT_INTENT_CAPTURED, serde_json::to_value(event).expect("json"), &c.svc)
+        .await
+        .expect("captured");
+}
+
+async fn read(c: &Ctx, token: &str, order: &Value) -> Value {
+    let (status, order) = send(c, token, "GET", &url(order, ""), &Value::Null).await;
+    assert_eq!(status, 200, "{order}");
+    order
+}
+
+fn card_ready(order: &Value, boxes: &[usize], key: &str) -> Value {
+    let mut body = ready_body(order, boxes, key);
+    body["payment_method"] = json!("card");
+    body
+}
+
+/// A card order whose packing is paid for and delivered.
+async fn paid_and_delivered(c: &Ctx, token: &str) -> Value {
+    let order = card_ordered(c, token, "k1").await;
+    pay(c, &order["packing"]["shipment_id"]).await;
+    set_status(c, &order, ShipmentStatus::Delivered);
+    order
+}
+
+#[tokio::test]
+async fn packing_by_card_waits_then_goes_out() {
+    let (c, bank) = card_ctx().await;
+    let t = token(&c, "customer", Uuid::new_v4(), None);
+    let (_, offers) = send(&c, &t, "POST", "/v1/box-orders/packing-offers", &json!({ "address": address("AE", "Dubai") })).await;
+    assert_eq!(offers["partners"][0]["card_available"], true, "{offers}");
+    let order = card_ordered(&c, &t, "k1").await;
+    let payment = &order["packing"]["payment"];
+    assert_eq!(order["state"], "packing_ordered");
+    assert_eq!((&payment["method"], &payment["status"], &payment["amount_cents"]), (&json!("card"), &json!("waiting"), &json!(2_601)), "{order}");
+    assert!(payment["checkout_url"].as_str().is_some_and(|u| u.starts_with("https://pay.test/")), "{order}");
+    assert!(payment["pay_until"].is_string());
+    assert!(c.events.payload_for(topics::SHIPMENT_CREATED).is_none());
+
+    // The same key is the same order and the same page, whatever it now says.
+    let mut again = card_body("k1");
+    again["payment_method"] = json!("cash");
+    let (_, repeat) = send(&c, &t, "POST", "/v1/box-orders", &again).await;
+    assert_eq!(repeat["packing"]["payment"], order["packing"]["payment"]);
+    assert_eq!((saved(&c), bank.charged.lock().unwrap().len()), (1, 1));
+
+    pay(&c, &order["packing"]["shipment_id"]).await;
+    let paid = read(&c, &t, &order).await;
+    let payment = &paid["packing"]["payment"];
+    assert_eq!((&payment["status"], &payment["checkout_url"], &payment["pay_until"]), (&json!("paid"), &Value::Null, &Value::Null), "{paid}");
+    assert!(c.events.payload_for(topics::SHIPMENT_CREATED).is_some());
+}
+
+#[tokio::test]
+async fn cash_is_due_until_the_packing_is_delivered() {
+    let (c, bank) = card_ctx().await;
+    let t = token(&c, "customer", Uuid::new_v4(), None);
+    let mut body = card_body("k1");
+    body.as_object_mut().expect("object").remove("payment_method");
+    let (status, order) = send(&c, &t, "POST", "/v1/box-orders", &body).await;
+    assert_eq!(status, 201, "{order}");
+    let payment = &order["packing"]["payment"];
+    assert_eq!((&payment["method"], &payment["status"]), (&json!("cash"), &json!("due")), "{order}");
+    set_status(&c, &order, ShipmentStatus::Delivered);
+    assert_eq!(read(&c, &t, &order).await["packing"]["payment"]["status"], "paid");
+    assert!(bank.charged.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn not_paid_in_time_ends_the_order() {
+    let (c, _) = card_ctx().await;
+    let t = token(&c, "customer", Uuid::new_v4(), None);
+    let order = card_ordered(&c, &t, "k1").await;
+    assert_eq!(c.svc.sweep_expired_payments(-1).await.expect("sweep"), 1);
+    let ended = read(&c, &t, &order).await;
+    assert_eq!((&ended["state"], &ended["packing"]["payment"]["status"]), (&json!("cancelled"), &json!("not_paid")), "{ended}");
+    assert_eq!(ended["packing"]["payment"]["checkout_url"], Value::Null);
+
+    // A ready box is free again, and still says it was not paid.
+    let order = card_ordered(&c, &t, "k2").await;
+    pay(&c, &order["packing"]["shipment_id"]).await;
+    set_status(&c, &order, ShipmentStatus::Delivered);
+    let (status, sent) = send(&c, &t, "POST", &url(&order, "/ready"), &card_ready(&order, &[0], "r1")).await;
+    assert_eq!(status, 201, "{sent}");
+    assert!(sent["checkout_url"].is_string(), "{sent}");
+    let (_, repeat) = send(&c, &t, "POST", &url(&order, "/ready"), &card_ready(&order, &[0], "r1")).await;
+    assert_eq!(repeat["checkout_url"], sent["checkout_url"]);
+    assert_eq!(c.svc.sweep_expired_payments(-1).await.expect("sweep"), 1);
+    let open = read(&c, &t, &order).await;
+    let first = &open["boxes"][0];
+    assert_eq!((&first["shipment_id"], &first["payment"]["status"]), (&Value::Null, &json!("not_paid")), "{open}");
+    let (status, again) = send(&c, &t, "POST", &url(&order, "/ready"), &card_ready(&order, &[0], "r2")).await;
+    assert_eq!(status, 201, "{again}");
+}
+
+#[tokio::test]
+async fn cancelling_a_paid_order_refunds_it() {
+    let (c, _) = card_ctx().await;
+    let t = token(&c, "customer", Uuid::new_v4(), None);
+    let order = card_ordered(&c, &t, "k1").await;
+    pay(&c, &order["packing"]["shipment_id"]).await;
+    let (status, cancelled) = send(&c, &t, "POST", &url(&order, "/cancel"), &json!({})).await;
+    assert_eq!((status, &cancelled["packing"]["payment"]["status"]), (200, &json!("refunded")), "{cancelled}");
+    // Payments refunds on this.
+    assert!(c.events.payload_for(topics::SHIPMENT_CANCELLED).is_some());
+}
+
+#[tokio::test]
+async fn cancelling_after_a_failed_visit_refunds_it() {
+    let (c, bank) = card_ctx().await;
+    let t = token(&c, "customer", Uuid::new_v4(), None);
+    let order = card_ordered(&c, &t, "k1").await;
+    pay(&c, &order["packing"]["shipment_id"]).await;
+    set_status(&c, &order, ShipmentStatus::Failed);
+
+    bank.set_down(true);
+    let (status, answer) = send(&c, &t, "POST", &url(&order, "/cancel"), &json!({})).await;
+    assert_eq!(status, 503, "{answer}");
+    assert_eq!(read(&c, &t, &order).await["state"], "packing_failed");
+
+    bank.set_down(false);
+    let (status, cancelled) = send(&c, &t, "POST", &url(&order, "/cancel"), &json!({})).await;
+    assert_eq!((status, &cancelled["packing"]["payment"]["status"]), (200, &json!("refunded")), "{cancelled}");
+    let refunds = bank.refunds.lock().unwrap();
+    assert_eq!(refunds.len(), 1);
+    assert_eq!(refunds[0]["reference_id"], order["packing"]["shipment_id"]);
+}
+
+#[tokio::test]
+async fn payments_being_down_leaves_nothing_behind() {
+    let (c, bank) = card_ctx().await;
+    let t = token(&c, "customer", Uuid::new_v4(), None);
+    bank.set_down(true);
+    let (status, answer) = send(&c, &t, "POST", "/v1/box-orders", &card_body("k1")).await;
+    assert_eq!(status, 503, "{answer}");
+    assert_eq!((saved(&c), c.orders.orders.lock().unwrap().len()), (0, 0));
+    bank.set_down(false);
+    card_ordered(&c, &t, "k1").await;
+}
+
+#[tokio::test]
+async fn only_the_customer_may_choose_card() {
+    let (c, bank) = card_ctx().await;
+    let customer = token(&c, "customer", Uuid::new_v4(), None);
+    let admin = token(&c, "admin", Uuid::new_v4(), None);
+    let partner = token(&c, "partner", Uuid::new_v4(), Some(CARRIER));
+    for t in [&admin, &partner] {
+        let (status, answer) = send(&c, t, "POST", "/v1/box-orders", &card_body("k1")).await;
+        assert_eq!((status, &answer["error"]["code"]), (422, &json!("CARD_NOT_AVAILABLE")), "{answer}");
+        let (_, offers) = send(&c, t, "POST", "/v1/box-orders/packing-offers", &json!({ "address": address("AE", "Dubai") })).await;
+        assert_eq!(offers["partners"][0]["card_available"], false, "{offers}");
+    }
+    assert_eq!(saved(&c), 0);
+
+    let order = paid_and_delivered(&c, &customer).await;
+    let (_, price) = send(&c, &customer, "POST", &url(&order, "/ready/price"), &ready_body(&order, &[0], "r")).await;
+    assert_eq!(price["card_available"], true, "{price}");
+    let (_, price) = send(&c, &admin, "POST", &url(&order, "/ready/price"), &ready_body(&order, &[0], "r")).await;
+    assert_eq!(price["card_available"], false, "{price}");
+    let (status, answer) = send(&c, &admin, "POST", &url(&order, "/ready"), &card_ready(&order, &[0], "r")).await;
+    assert_eq!((status, &answer["error"]["code"]), (422, &json!("CARD_NOT_AVAILABLE")), "{answer}");
+    assert_eq!((saved(&c), bank.charged.lock().unwrap().len()), (1, 1));
+}
+
+#[tokio::test]
+async fn card_is_off_for_a_company_that_has_not_switched_it_on() {
+    let c = ctx();
+    let t = token(&c, "customer", Uuid::new_v4(), None);
+    let mut body = order_body("k1");
+    body["payment_method"] = json!("card");
+    let (status, answer) = send(&c, &t, "POST", "/v1/box-orders", &body).await;
+    assert_eq!((status, &answer["error"]["code"]), (422, &json!("CARD_NOT_AVAILABLE")), "{answer}");
+    assert_eq!((saved(&c), c.orders.orders.lock().unwrap().len()), (0, 0));
+    let (_, offers) = send(&c, &t, "POST", "/v1/box-orders/packing-offers", &json!({ "address": address("AE", "Dubai") })).await;
+    assert_eq!(offers["partners"][0]["card_available"], false, "{offers}");
+}
+
+#[tokio::test]
+async fn a_price_of_zero_cannot_be_paid_by_card() {
+    let (c, bank) = card_ctx().await;
+    let t = token(&c, "customer", Uuid::new_v4(), None);
+    // The 300 refund of the box covers the whole price.
+    *c.carriers.refunding.lock().unwrap() = true;
+    let order = paid_and_delivered(&c, &t).await;
+    *c.carriers.cheap.lock().unwrap() = true;
+    let mut body = card_ready(&order, &[0], "r");
+    body["expected_fee_cents"] = json!(0);
+    let (_, price) = send(&c, &t, "POST", &url(&order, "/ready/price"), &body).await;
+    assert_eq!(price["card_available"], false, "{price}");
+    let (status, answer) = send(&c, &t, "POST", &url(&order, "/ready"), &body).await;
+    assert_eq!((status, &answer["error"]["code"]), (422, &json!("CARD_NOT_AVAILABLE")), "{answer}");
+    assert_eq!((saved(&c), bank.charged.lock().unwrap().len()), (1, 1));
+}
+
+#[tokio::test]
+async fn packing_refund_lowers_a_card_price_too() {
+    let (c, bank) = card_ctx().await;
+    *c.carriers.refunding.lock().unwrap() = true;
+    let t = token(&c, "customer", Uuid::new_v4(), None);
+    let order = paid_and_delivered(&c, &t).await;
+    let (status, sent) = send(&c, &t, "POST", &url(&order, "/ready"), &card_ready(&order, &[0, 1], "r")).await;
+    assert_eq!((status, &sent["fee_cents"]), (201, &json!(19_400)), "{sent}");
+    assert_eq!(bank.charged.lock().unwrap().last(), Some(&19_400));
+    // Both boxes are on one shipment and show its total.
+    let open = read(&c, &t, &order).await;
+    for b in open["boxes"].as_array().expect("boxes") {
+        assert_eq!((&b["payment"]["status"], &b["payment"]["amount_cents"]), (&json!("waiting"), &json!(19_400)), "{open}");
+    }
+}
+
+#[tokio::test]
+async fn the_bank_page_is_shown_to_the_customer_only() {
+    let (c, _) = card_ctx().await;
+    let t = token(&c, "customer", Uuid::new_v4(), None);
+    let order = card_ordered(&c, &t, "k1").await;
+    assert!(order["packing"]["payment"]["checkout_url"].is_string());
+    for other in [token(&c, "admin", Uuid::new_v4(), None), token(&c, "partner", Uuid::new_v4(), Some(CARRIER))] {
+        let one = read(&c, &other, &order).await;
+        let (_, list) = send(&c, &other, "GET", "/v1/box-orders", &Value::Null).await;
+        for seen in [&one, &list["data"][0]] {
+            assert_eq!(seen["packing"]["payment"]["status"], "waiting", "{seen}");
+            assert!(!seen.to_string().contains("pay.test"), "{seen}");
+        }
+    }
+    let (_, list) = send(&c, &t, "GET", "/v1/box-orders", &Value::Null).await;
+    assert!(list["data"][0]["packing"]["payment"]["checkout_url"].is_string(), "{list}");
+}
+
+#[tokio::test]
+async fn the_customer_changes_an_unpaid_order_to_cash() {
+    let (c, bank) = card_ctx().await;
+    let t = token(&c, "customer", Uuid::new_v4(), None);
+    let order = card_ordered(&c, &t, "k1").await;
+    let body = json!({ "shipment_id": order["packing"]["shipment_id"] });
+    let (status, cash) = send(&c, &t, "POST", &url(&order, "/pay-cash"), &body).await;
+    assert_eq!(status, 200, "{cash}");
+    let payment = &cash["packing"]["payment"];
+    assert_eq!((&payment["method"], &payment["status"], &payment["checkout_url"]), (&json!("cash"), &json!("due"), &Value::Null), "{cash}");
+    assert_eq!(bank.closed.lock().unwrap().len(), 1);
+    assert!(c.events.payload_for(topics::SHIPMENT_CREATED).is_some());
+}
+
+#[tokio::test]
+async fn another_customer_cannot_change_it_to_cash() {
+    let (c, bank) = card_ctx().await;
+    let t = token(&c, "customer", Uuid::new_v4(), None);
+    let order = card_ordered(&c, &t, "k1").await;
+    let body = json!({ "shipment_id": order["packing"]["shipment_id"] });
+    let stranger = token(&c, "customer", Uuid::new_v4(), None);
+    let (status, answer) = send(&c, &stranger, "POST", &url(&order, "/pay-cash"), &body).await;
+    assert_eq!(status, 404, "{answer}");
+    let admin = token(&c, "admin", Uuid::new_v4(), None);
+    let (status, answer) = send(&c, &admin, "POST", &url(&order, "/pay-cash"), &body).await;
+    assert_eq!(status, 403, "{answer}");
+    assert!(bank.closed.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_shipment_of_another_order_cannot_be_changed_to_cash() {
+    let (c, bank) = card_ctx().await;
+    let t = token(&c, "customer", Uuid::new_v4(), None);
+    let order = card_ordered(&c, &t, "k1").await;
+    let other = card_ordered(&c, &t, "k2").await;
+    for id in [other["packing"]["shipment_id"].clone(), json!(Uuid::new_v4())] {
+        let (status, answer) = send(&c, &t, "POST", &url(&order, "/pay-cash"), &json!({ "shipment_id": id })).await;
+        assert_eq!(status, 404, "{answer}");
+    }
+    assert!(bank.closed.lock().unwrap().is_empty());
+
+    // A cancelled one is the order's own, and is refused plainly.
+    edit_shipment(&c, uuid_of(&order["packing"]["shipment_id"]), |s| s.status = ShipmentStatus::Cancelled);
+    let body = json!({ "shipment_id": order["packing"]["shipment_id"] });
+    let (status, answer) = send(&c, &t, "POST", &url(&order, "/pay-cash"), &body).await;
+    assert_eq!(status, 422, "{answer}");
+}
+
+#[tokio::test]
+async fn a_box_paid_by_card_that_is_bigger_owes_the_difference() {
+    let c = ctx();
+    let id = Uuid::new_v4();
+    let price = format!("/v1/internal/shipments/{id}/box-price");
+    // Jumbo is 8 500 and XL 6 500 after the packing credit and the discount.
+    for (size, due) in [("jumbo", 500), ("xl", 0)] {
+        c.orders.facts.lock().unwrap().insert(id, RepriceFacts { paid_cents: Some(8_000), ..facts("pending") });
+        let body = json!({ "size_ids": [size], "actor_id": Uuid::new_v4() });
+        let (status, answer) = internal(&c, "POST", &price, &body).await;
+        assert_eq!((status, &answer["due_cents"], &answer["paid_cents"]), (200, &json!(due), &json!(8_000)), "{answer}");
+    }
+    c.orders.facts.lock().unwrap().insert(id, facts("pending"));
+    let body = json!({ "size_ids": ["jumbo"], "actor_id": Uuid::new_v4() });
+    let (_, answer) = internal(&c, "POST", &price, &body).await;
+    assert_eq!(answer["due_cents"], 8_500);
+    assert!(answer.get("paid_cents").is_none(), "{answer}");
 }

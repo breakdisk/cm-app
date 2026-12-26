@@ -276,7 +276,7 @@ pub async fn run() -> anyhow::Result<()> {
             let mut tick = tokio::time::interval(std::time::Duration::from_secs(5 * 60));
             loop {
                 tick.tick().await;
-                match svc_for_sweep.sweep_expired_payments(30).await {
+                match svc_for_sweep.sweep_expired_payments(crate::application::services::box_order_payment::PAY_MINUTES).await {
                     Ok(count) if count > 0 => tracing::info!(count, "Shipment payment sweep: cancelled stale bookings"),
                     Ok(_) => {}
                     Err(e) => tracing::error!(err = ?e, "Shipment payment sweep failed"),

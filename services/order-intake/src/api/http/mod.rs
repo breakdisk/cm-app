@@ -539,6 +539,7 @@ pub fn router(state: AppState) -> Router {
         .route("/box-orders/:id/ready/price", post(box_orders::ready_price))
         .route("/box-orders/:id/cancel",      post(box_orders::cancel))
         .route("/box-orders/:id/close",       post(box_orders::close))
+        .route("/box-orders/:id/pay-cash",    post(box_orders::pay_cash))
         .route("/accessorials",     get(accessorials::list_accessorials))
         .route("/shipments/:id",    get(get_shipment))
         .route("/shipments/:id/events",     get(list_shipment_events))
