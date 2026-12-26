@@ -688,6 +688,29 @@ mod tenant_creation {
         assert!(matches!(resp.status_code().as_u16(), 404 | 405), "{}", resp.status_code());
         assert!(tenant_repo.tenants.lock().unwrap().is_empty());
     }
+
+    #[tokio::test]
+    async fn there_is_no_route_that_registers_an_account() {
+        let tenant_repo = Arc::new(InMemoryTenantRepository::new());
+        let user_repo = Arc::new(InMemoryUserRepository::new());
+        seed_tenant_and_owner(&tenant_repo, &user_repo, "acme", "securepassword1");
+        let (server, _jwt) = build_test_server(
+            tenant_repo,
+            Arc::clone(&user_repo),
+            Arc::new(InMemoryApiKeyRepository::new()),
+        );
+
+        let resp = server
+            .post("/v1/auth/register")
+            .json(&json!({
+                "tenant_slug": "acme", "email": "new@acme.test", "password": "securepassword1",
+                "first_name": "Alice", "last_name": "Smith"
+            }))
+            .await;
+
+        assert!(matches!(resp.status_code().as_u16(), 404 | 405), "{}", resp.status_code());
+        assert_eq!(user_repo.users.lock().unwrap().len(), 1);
+    }
 }
 
 mod get_user {

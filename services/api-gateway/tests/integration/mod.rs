@@ -259,6 +259,7 @@ async fn the_public_allowlist_is_exact_not_a_prefix() {
     for path in [
         "/v1/auth/login/extra",
         "/v1/auth/me",
+        "/v1/auth/register",
         "/v1/auth/loginx",
         "/v1/auth/logoutx",
         "/v1/auth/logout/all",
