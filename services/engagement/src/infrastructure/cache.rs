@@ -43,8 +43,18 @@ impl SuppressionCache {
         Ok(())
     }
 
+}
+
+/// Who a campaign holds back for an open support ticket.
+#[async_trait::async_trait]
+pub trait Suppression: Send + Sync {
     /// Returns true if marketing messages should be suppressed for this customer.
-    pub async fn is_suppressed(&self, customer_id: Uuid) -> bool {
+    async fn is_suppressed(&self, customer_id: Uuid) -> bool;
+}
+
+#[async_trait::async_trait]
+impl Suppression for SuppressionCache {
+    async fn is_suppressed(&self, customer_id: Uuid) -> bool {
         let mut conn = self.conn.clone();
         conn.exists::<_, bool>(Self::key(customer_id)).await.unwrap_or(false)
     }

@@ -1,6 +1,6 @@
 use logisticos_engagement::domain::entities::{
     notification::{Notification, NotificationPriority, NotificationStatus},
-    template::{NotificationChannel, NotificationTemplate},
+    template::{NotificationChannel, NotificationTemplate, TemplatePurpose},
     channel_config::TenantChannelConfig,
 };
 use uuid::Uuid;
@@ -45,6 +45,7 @@ fn make_template(channel: NotificationChannel, body: &str, variables: Vec<String
         body: body.to_string(),
         variables,
         is_active: true,
+        purpose:   TemplatePurpose::Order,
     }
 }
 

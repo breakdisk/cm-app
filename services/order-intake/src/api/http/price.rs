@@ -140,6 +140,8 @@ pub async fn get_price(
 ) -> Result<Response, AppError> {
     claims.require_permission(permissions::SHIPMENT_CREATE)?;
     let (service, mut rows, currency) = req.usual(&claims)?;
+    // The company's own price has it; a partner's offer says for itself.
+    let mut member_discount = true;
     if let Some(partner) = &req.partner {
         let has_pieces = req.pieces.as_ref().is_some_and(|p| !p.is_empty());
         if !is_box_to_ph(service, has_pieces, &req.origin.country_code, &req.destination.country_code) {
@@ -147,7 +149,10 @@ pub async fn get_price(
         }
         let query = req.offer_query(claims.tenant_id, service, currency, Some(partner));
         rows = match chosen_offer(s.svc.box_pricer.as_ref(), &query).await {
-            Ok(offer) => offer.rows,
+            Ok(offer) => {
+                member_discount = offer.member_discounts;
+                offer.rows
+            }
             Err(e) if partner_gone(&e).is_some() => return Ok(partner_unavailable(&e)),
             Err(e) => return Err(e),
         };
@@ -162,6 +167,7 @@ pub async fn get_price(
             gross_cents: gross,
             currency,
             redeem_points: req.redeem_points,
+            member_discount,
         })
         .await;
     Ok(Json(Price::discounted(currency, rows, off)).into_response())

@@ -1074,6 +1074,8 @@ impl ShipmentService {
                         aed: cmd.tenant_currency.as_deref() == Some("AED"),
                     })
                     .map_err(AppError::Validation)?;
+                    // The company's own price has it; a partner's offer says for itself.
+                    let mut member_discount = true;
                     // Asked again now: the partner's price or standing may have changed.
                     if let Some(partner) = &cmd.partner {
                         let size_of = |i: usize| box_order.and_then(|b| b.size_ids.get(i).cloned());
@@ -1108,6 +1110,7 @@ impl ShipmentService {
                             box_order.map_or(0, |b| b.credit_cents),
                             box_order.is_some_and(|b| b.taken_off_shipping),
                         );
+                        member_discount = offer.member_discounts;
                         booked_partner = Some(BookedPartner {
                             carrier_id: offer.carrier_id,
                             rate_version: offer.rate_version,
@@ -1122,6 +1125,7 @@ impl ShipmentService {
                         gross_cents: gross,
                         currency,
                         redeem_points: cmd.redeem_points,
+                        member_discount,
                     };
                     let price = Price::discounted(currency, rows, self.discounter.price(ask).await);
                     let too_dear = |p: &Price| cmd.expected_fee_cents.is_some_and(|shown| p.amount_cents > shown);

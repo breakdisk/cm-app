@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 use logisticos_errors::AppError;
 
-use super::{parse_channel, AppState};
+use super::{parse_channel, refused_without_consent, AppState};
 use crate::{
     application::services::notification_service::NotificationService,
     domain::entities::notification::{NotificationPriority, NotificationStatus},
@@ -71,6 +71,11 @@ pub(super) async fn send(
     .map_err(AppError::Internal)?
     .filter(|t| t.is_active && t.channel == channel)
     .ok_or_else(|| AppError::NotFound { resource: "template", id: req.template_id.clone() })?;
+
+    // Before the claim below, so that a skipped id is not filed.
+    if let Some(skipped) = refused_without_consent(&state.db, &template, req.tenant_id, &req.recipient).await? {
+        return Ok((StatusCode::OK, Json(skipped)));
+    }
 
     let mut notification = NotificationService::build_from_template(
         &template,

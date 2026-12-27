@@ -321,6 +321,7 @@ async fn a_saved_version_keeps_its_price() {
     let mut second = first.clone();
     second["version"] = json!(1);
     second["sea_cargo"][1]["prices"]["xl"] = json!(200);
+    second["member_discounts"] = json!(true);
     w.put(w.partner(), w.mine, first).await;
     w.put(w.partner(), w.mine, second).await;
 
@@ -339,6 +340,7 @@ async fn a_saved_version_keeps_its_price() {
     assert_eq!((old.offers[0].total_cents, old.offers[0].rate_version), (11_000, 1));
     let Json(newest) = ask(None).await.expect("newest");
     assert_eq!((newest.offers[0].total_cents, newest.offers[0].rate_version), (20_000, 2));
+    assert_eq!((old.offers[0].member_discounts, newest.offers[0].member_discounts), (false, true));
     let Json(gone) = ask(Some(9)).await.expect("unknown version");
     assert!(gone.offers.is_empty());
 }

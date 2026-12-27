@@ -1,5 +1,5 @@
-//! The two guards against sending a campaign twice, against a real database, in
-//! a scratch database of their own. Skipped locally without DATABASE_URL, fatal
+//! The two guards against sending a campaign twice, and the skipped count,
+//! against a real database, in a scratch database of their own. Skipped locally without DATABASE_URL, fatal
 //! in CI.
 
 use logisticos_marketing::domain::entities::{
@@ -100,6 +100,20 @@ async fn only_one_of_two_activations_moves_the_campaign_to_sending() {
     let stored = repo.find_by_id(&draft.id).await.expect("find").expect("exists");
     assert_eq!(stored.status, CampaignStatus::Sending);
     assert!(stored.sent_at.is_some());
+    db.drop_database().await;
+}
+
+#[tokio::test]
+async fn the_skipped_count_is_kept() {
+    let Some(db) = Scratch::create().await else { return };
+    let repo = PgCampaignRepository::new(db.pool.clone());
+    let mut done = campaign();
+    repo.save(&done).await.expect("save");
+    done.complete(1, 1, 0, 2);
+    repo.save(&done).await.expect("save again");
+
+    let stored = repo.find_by_id(&done.id).await.expect("find").expect("exists");
+    assert_eq!((stored.total_sent, stored.total_skipped), (1, 2));
     db.drop_database().await;
 }
 
