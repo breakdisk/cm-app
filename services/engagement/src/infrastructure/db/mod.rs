@@ -1114,8 +1114,9 @@ pub struct ReceiptTransition {
 }
 
 
-/// Job chat storage — the customer/driver thread on one shipment.
+/// Each customer's yes or no to marketing messages.
 pub mod consent;
+/// Job chat storage — the customer/driver thread on one shipment.
 pub mod job_chat;
 /// The customer's campaign inbox, read from `campaign_sends`.
 pub mod inbox;

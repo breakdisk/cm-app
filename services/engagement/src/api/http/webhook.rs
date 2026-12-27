@@ -154,6 +154,14 @@ async fn handle_whatsapp_inbound(
         }
     };
 
+    // Stops come before anything is published: one that cannot be stored makes
+    // Meta deliver the whole body again.
+    for msg in stop_requests(&payload) {
+        if handle_stop(msg, &state).await.is_err() {
+            return (StatusCode::SERVICE_UNAVAILABLE, "Try again").into_response();
+        }
+    }
+
     if let Some(entries) = payload["entry"].as_array() {
         for entry in entries {
             let Some(changes) = entry["changes"].as_array() else { continue };
@@ -165,9 +173,7 @@ async fn handle_whatsapp_inbound(
                 // Inbound messages from customers
                 if let Some(msgs) = value["messages"].as_array() {
                     for msg in msgs {
-                        if is_stop_request(msg) {
-                            handle_stop(msg, &state).await;
-                        } else {
+                        if !is_stop_request(msg) {
                             publish_inbound_event(msg, phone_num_id, value, &state.publisher).await;
                         }
                     }
@@ -183,7 +189,7 @@ async fn handle_whatsapp_inbound(
         }
     }
 
-    // Meta requires 200 OK — any other status triggers a retry storm.
+    // Meta delivers again on any other status.
     (StatusCode::OK, "EVENT_RECEIVED").into_response()
 }
 
@@ -224,12 +230,27 @@ async fn handle_whatsapp_status(status_obj: &serde_json::Value, db: &Notificatio
 /// A text that is nothing but a stop word, whatever its case or full stop.
 fn is_stop_word(body: &str) -> bool {
     let word = body.trim().trim_matches(['.', '!']).trim().to_lowercase();
-    matches!(word.as_str(), "stop" | "unsubscribe" | "إلغاء")
+    // The second Arabic spelling is how the word is often typed.
+    matches!(word.as_str(), "stop" | "unsubscribe" | "إلغاء" | "الغاء")
 }
 
 fn is_stop_request(msg: &serde_json::Value) -> bool {
     msg["type"].as_str().unwrap_or("text") == "text"
         && msg["text"]["body"].as_str().is_some_and(is_stop_word)
+}
+
+/// Every STOP in one delivery from Meta.
+fn stop_requests(payload: &serde_json::Value) -> Vec<&serde_json::Value> {
+    fn list<'a>(v: &'a serde_json::Value, key: &str) -> &'a [serde_json::Value] {
+        v[key].as_array().map(Vec::as_slice).unwrap_or_default()
+    }
+    list(payload, "entry")
+        .iter()
+        .flat_map(|entry| list(entry, "changes"))
+        .filter(|change| change["field"].as_str() == Some("messages"))
+        .flat_map(|change| list(&change["value"], "messages"))
+        .filter(|msg| is_stop_request(msg))
+        .collect()
 }
 
 /// The same Meta message always gives the same id.
@@ -239,13 +260,13 @@ fn stop_event_id(message_id: &str) -> Uuid {
     Uuid::from_bytes(bytes)
 }
 
-/// Stores the stop, then answers. The number is shared by every company, so the
+/// Stores the stop, then answers; an error means it is not stored. The number is shared by every company, so the
 /// stop covers all of them. Neither the sender nor Meta's message id (which
 /// encodes the sender's number) is logged.
-async fn handle_stop(msg: &serde_json::Value, state: &WebhookState) {
+async fn handle_stop(msg: &serde_json::Value, state: &WebhookState) -> anyhow::Result<()> {
     let from = msg["from"].as_str().unwrap_or("");
     if from.is_empty() {
-        return;
+        return Ok(());
     }
     let event = msg["id"].as_str().filter(|id| !id.is_empty()).map(stop_event_id);
     let stored = match event {
@@ -256,17 +277,18 @@ async fn handle_stop(msg: &serde_json::Value, state: &WebhookState) {
         Ok(Some(rows)) => tracing::info!(?event, rows, "WhatsApp STOP stored"),
         Ok(None) => {
             tracing::info!(?event, "WhatsApp STOP already handled");
-            return;
+            return Ok(());
         }
         Err(e) => {
             tracing::error!(?event, err = %e, "WhatsApp STOP could not be stored");
-            return;
+            return Err(e);
         }
     }
     // The provider's error is left out: it can quote the number.
     if state.whatsapp.send(from, STOP_ANSWER, None, None).await.is_err() {
         tracing::warn!(?event, "WhatsApp STOP stored, but the answer was not sent");
     }
+    Ok(())
 }
 
 async fn publish_inbound_event(
@@ -513,7 +535,7 @@ mod tests {
 
     #[test]
     fn a_stop_word_on_its_own_stops() {
-        for text in ["STOP", "stop. ", " Stop!", "unsubscribe", "UNSUBSCRIBE.", "إلغاء", " إلغاء! "] {
+        for text in ["STOP", "stop. ", " Stop!", "unsubscribe", "UNSUBSCRIBE.", "إلغاء", " إلغاء! ", "الغاء"] {
             assert!(is_stop_word(text), "{text}");
         }
     }

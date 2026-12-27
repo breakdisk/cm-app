@@ -723,11 +723,11 @@ pub fn router(state: AppState) -> Router {
         // Masked call: the platform rings the caller, then dials the other
         // side showing its own number. Neither app is given the other line.
         .route("/v1/engagement/jobs/:shipment_id/call", post(job_call::start_call))
-        // ── The customer's campaign inbox (always the caller's own) ──
-        // Consent to marketing messages
+        // ── Consent to marketing messages ──
         .route("/v1/engagement/consent/me", get(consent::mine).put(consent::set_mine))
         .route("/v1/engagement/consent", get(consent::look_up))
         .route("/v1/engagement/consent/stop", post(consent::stop))
+        // ── The customer's campaign inbox (always the caller's own) ──
         .route("/v1/engagement/inbox", get(inbox::list))
         .route("/v1/engagement/inbox/read-all", post(inbox::mark_all_read))
         .route("/v1/engagement/inbox/:id/read", post(inbox::mark_read))

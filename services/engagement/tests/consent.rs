@@ -318,7 +318,7 @@ async fn an_answer_that_fails_does_not_undo_the_stop() {
 async fn a_stop_that_cannot_be_stored_gets_no_answer() {
     let app = app(unreachable()).await;
 
-    assert_eq!(whatsapp(&app, &message_id(), &phone(), "STOP").await, 200);
+    assert_eq!(whatsapp(&app, &message_id(), &phone(), "STOP").await, 503);
 
     assert!(sent(&app).is_empty());
     assert_eq!(published(&app), 0);
