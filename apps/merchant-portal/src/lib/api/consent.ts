@@ -23,8 +23,9 @@ export async function getConsent(contact: Contact): Promise<Consent> {
 }
 
 /** Engagement refuses a phone without its country code. With an email beside it,
- *  the email's no holds back every message to this customer. */
-export async function stopOffers({ phone, email }: Contact): Promise<void> {
-  const usable = email && !phone?.trim().startsWith("+") ? null : phone;
-  await createApiClient().post("/v1/engagement/consent/stop", known({ phone: usable, email }));
+ *  the email is stopped alone, and `phoneLeftOut` says so. */
+export async function stopOffers({ phone, email }: Contact): Promise<{ phoneLeftOut: boolean }> {
+  const phoneLeftOut = !!email && !!phone && !phone.trim().startsWith("+");
+  await createApiClient().post("/v1/engagement/consent/stop", known({ phone: phoneLeftOut ? null : phone, email }));
+  return { phoneLeftOut };
 }

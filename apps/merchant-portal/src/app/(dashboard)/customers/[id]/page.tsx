@@ -135,7 +135,10 @@ function OffersConsent({ phone, email }: { phone?: string | null; email?: string
     setStopping(true);
     setStopError(null);
     try {
-      await stopOffers({ phone, email });
+      const { phoneLeftOut } = await stopOffers({ phone, email });
+      if (phoneLeftOut) {
+        setStopError("Offers to the email are stopped. The phone number has no country code: add it to the profile and stop offers again.");
+      }
       setConfirming(false);
       await load();
     } catch (e) {
