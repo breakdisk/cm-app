@@ -21,7 +21,7 @@ use crate::{
             whatsapp::MetaWhatsAppAdapter,
             ChannelAdapter,
         },
-        db::NotificationDb,
+        db::{consent::ConsentDb, NotificationDb},
     },
 };
 
@@ -124,7 +124,7 @@ pub async fn run() -> anyhow::Result<()> {
     let social: Arc<dyn ChannelAdapter> = Arc::new(LogChannelAdapter::new("social"));
     tracing::info!("engagement: Social channels (Messenger/Telegram/X/Viber/WeChat/Line/Slack) using LogChannelAdapter stub");
 
-    let notification_svc = Arc::new(NotificationService::new(whatsapp, sms, email, push, social));
+    let notification_svc = Arc::new(NotificationService::new(whatsapp.clone(), sms, email, push, social));
 
     // Database — used for campaign_sends tracking.
     let pool = PgPoolOptions::new()
@@ -140,6 +140,7 @@ pub async fn run() -> anyhow::Result<()> {
 
     logisticos_common::migrations::run(&pool, "engagement", &sqlx::migrate!("./migrations")).await?;
     let db = Arc::new(NotificationDb::new(pool.clone()));
+    let consents = ConsentDb::new(pool.clone());
 
     // Suppression cache — Redis-backed. Fails open if Redis is unavailable.
     let suppression_cache = Arc::new(
@@ -248,6 +249,8 @@ pub async fn run() -> anyhow::Result<()> {
         twilio_token: std::env::var("TWILIO_AUTH_TOKEN").unwrap_or_default(),
         publisher:    publisher.clone(),
         db:           db.clone(),
+        consents,
+        whatsapp,
     };
     let public_routes = crate::api::http::webhook::webhook_router(webhook_state);
     let internal_routes = crate::api::http::internal_router(http_state.clone());
