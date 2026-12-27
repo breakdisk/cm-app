@@ -7,7 +7,7 @@
  *   GET /v1/campaigns/:id  → marketing::get  (single campaign with full stats)
  *
  * Shows: status badge, channel, trigger/description, message body, delivery
- * metrics tiles (sent / delivered / failed / delivery-rate), and timestamps.
+ * metrics tiles (sent / delivered / failed / delivery-rate / skipped), and timestamps.
  * Action buttons mirror the list page: Activate, Cancel.
  */
 import { useEffect, useState, useCallback } from "react";
@@ -19,7 +19,7 @@ import { NeonBadge } from "@/components/ui/neon-badge";
 import {
   ArrowLeft, Megaphone, MessageSquare, Mail, Smartphone, Zap,
   Play, X, RefreshCw, CheckCircle2, Clock, Send, AlertTriangle,
-  BarChart2, User, Calendar, Link2, Plus,
+  BarChart2, User, Calendar, Link2, Plus, Ban,
 } from "lucide-react";
 import {
   createCampaignsApi,
@@ -444,7 +444,7 @@ export default function CampaignDetailPage() {
       {campaign && (
         <>
           {/* Metrics */}
-          <motion.div variants={variants.fadeInUp} className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+          <motion.div variants={variants.fadeInUp} className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
             <MetricTile label="Sent"          value={fmt(campaign.total_sent)}      icon={<Send size={12} />}         color="cyan"   />
             <MetricTile label="Delivered"     value={fmt(campaign.total_delivered)} icon={<CheckCircle2 size={12} />} color="green"  />
             <MetricTile label="Failed"        value={fmt(campaign.total_failed)}    icon={<AlertTriangle size={12} />} color={campaign.total_failed > 0 ? "red" : "amber"} />
@@ -454,6 +454,7 @@ export default function CampaignDetailPage() {
               icon={<BarChart2 size={12} />}
               color={deliveryRate > 80 ? "green" : deliveryRate > 40 ? "cyan" : "amber"}
             />
+            <MetricTile label="Skipped (no consent)" value={fmt(campaign.total_skipped ?? 0)} icon={<Ban size={12} />} color="purple" />
           </motion.div>
 
           {/* Overview card */}

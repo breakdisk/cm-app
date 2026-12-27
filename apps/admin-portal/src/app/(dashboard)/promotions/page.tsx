@@ -1,12 +1,14 @@
 "use client";
 /**
  * Admin Portal — Promotions: promo codes, the loyalty ladder, company rates
- * and goodwill credit for the Move app's customers.
+ * and goodwill credit for the Move app's customers, plus checkout counts and
+ * the points owed to partners.
  *
  * Until this page every one of these was API-only. Each tab shows only to a
  * role that holds its permission: campaigns:create for codes, tiers and
- * company rates; payments:admin plus users:manage for credit, which moves
- * money-shaped value and starts from finding a customer.
+ * company rates and checkouts; payments:admin plus users:manage for credit, which
+ * moves money-shaped value and starts from finding a customer; shipments:update
+ * for points owed.
  */
 import { useState } from "react";
 import { motion } from "framer-motion";
@@ -14,15 +16,19 @@ import { motion } from "framer-motion";
 import { variants } from "@/lib/design-system/tokens";
 import { usePermissions } from "@/hooks/usePermissions";
 import { GlassCard } from "@/components/ui/glass-card";
+import { CheckoutsSection } from "./CheckoutsSection";
+import { PointsOwedSection } from "./PointsOwedSection";
 import { CompaniesSection, CreditSection, OffersSection, TiersSection } from "./sections";
 
-type Tab = "offers" | "tiers" | "companies" | "credit";
+type Tab = "offers" | "tiers" | "companies" | "credit" | "checkouts" | "points";
 
 const TABS: { id: Tab; label: string; needs: string[] }[] = [
   { id: "offers",    label: "Promo codes",   needs: ["campaigns:create"] },
   { id: "tiers",     label: "Member tiers",  needs: ["campaigns:create"] },
   { id: "companies", label: "Company rates", needs: ["campaigns:create"] },
   { id: "credit",    label: "Account credit", needs: ["payments:admin", "users:manage"] },
+  { id: "checkouts", label: "Checkouts",     needs: ["campaigns:create"] },
+  { id: "points",    label: "Points owed",   needs: ["shipments:update"] },
 ];
 
 export default function PromotionsPage() {
@@ -67,6 +73,8 @@ export default function PromotionsPage() {
       {tab === "tiers" && <TiersSection />}
       {tab === "companies" && <CompaniesSection />}
       {tab === "credit" && <CreditSection />}
+      {tab === "checkouts" && <CheckoutsSection />}
+      {tab === "points" && <PointsOwedSection />}
     </motion.div>
   );
 }

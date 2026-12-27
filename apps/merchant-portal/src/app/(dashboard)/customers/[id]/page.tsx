@@ -11,8 +11,10 @@
  *  - PUT /v1/customers/:id            → edit profile
  *  - POST /v1/customers/:id/support-tickets
  *  - POST /v1/customers/:id/support-tickets/:ticket_id/close
+ *  - GET /v1/engagement/consent      → offers and news, yes or no
+ *  - POST /v1/engagement/consent/stop
  */
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useParams, useRouter } from "next/navigation";
 import { motion } from "framer-motion";
 import { variants } from "@/lib/design-system/tokens";
@@ -24,6 +26,8 @@ import {
   type ChurnScore, type CustomerPreferences,
 } from "@/lib/api/cdp";
 import { createApiClient } from "@/lib/api/client";
+import { getConsent, stopOffers, type Consent } from "@/lib/api/consent";
+import { usePermissions } from "@/lib/auth/permissions";
 import {
   ArrowLeft, User, Mail, Phone, MapPin, Package, TrendingUp,
   CheckCircle2, AlertCircle, Clock, Star, Activity, Edit2, X,
@@ -98,6 +102,95 @@ const EVENT_CFG: Record<string, { label: string; color: string; Icon: React.Elem
   rating_given:       { label: "Rating Given",      color: "#A855F7", Icon: Star         },
   support_contacted:  { label: "Support Contacted", color: "#FFAB00", Icon: Activity     },
 };
+
+/** Whether the customer takes offers and news. Staff can only stop them. */
+function OffersConsent({ phone, email }: { phone?: string | null; email?: string | null }) {
+  const { permissions } = usePermissions();
+  const mayStop = permissions?.some((p) => p === "customers:manage" || p === "*") ?? false;
+  const [consent,    setConsent]    = useState<Consent | null>(null);
+  const [failed,     setFailed]     = useState(false);
+  const [confirming, setConfirming] = useState(false);
+  const [stopping,   setStopping]   = useState(false);
+  const [stopError,  setStopError]  = useState<string | null>(null);
+  const latest = useRef(0);
+
+  const load = useCallback(async () => {
+    if (!phone && !email) return;
+    const n = ++latest.current;
+    setConsent(null);
+    setFailed(false);
+    try {
+      const found = await getConsent({ phone, email });
+      if (n === latest.current) setConsent(found);
+    } catch {
+      if (n === latest.current) setFailed(true);
+    }
+  }, [phone, email]);
+
+  useEffect(() => { load(); }, [load]);
+
+  if (!phone && !email) return null;
+
+  async function stop() {
+    setStopping(true);
+    setStopError(null);
+    try {
+      await stopOffers({ phone, email });
+      setConfirming(false);
+      await load();
+    } catch (e) {
+      setStopError((e as { message?: string }).message ?? "Failed to stop offers");
+    } finally {
+      setStopping(false);
+    }
+  }
+
+  const button = "min-h-11 rounded-lg border px-3 text-xs transition-colors disabled:opacity-50";
+
+  return (
+    <GlassCard>
+      {failed ? (
+        <div role="alert" className="flex flex-wrap items-center gap-3">
+          <p className="text-xs text-amber-signal">Could not load offers and news.</p>
+          <button onClick={load} className={`${button} border-glass-border text-white/60 hover:text-white`}>Try again</button>
+        </div>
+      ) : (
+        <p role="status" className="text-xs text-white/60">
+          <span className="font-semibold text-white">Offers and news:</span>{" "}
+          {!consent
+            ? "Loading…"
+            : !consent.granted
+              ? "No"
+              : consent.at
+                ? `Yes since ${new Date(consent.at).toLocaleDateString("en", { dateStyle: "medium" })}`
+                : "Yes"}
+        </p>
+      )}
+
+      {mayStop && consent && (
+        <div className="mt-3 flex flex-wrap items-center gap-2">
+          {confirming ? (
+            <>
+              <p className="w-full text-xs text-white/60">Stop all offers and news to this customer?</p>
+              <button onClick={stop} disabled={stopping} className={`${button} border-amber-signal/40 bg-amber-signal/10 text-amber-signal hover:bg-amber-signal/20`}>
+                {stopping ? "Stopping…" : "Yes, stop offers"}
+              </button>
+              <button onClick={() => { setConfirming(false); setStopError(null); }} disabled={stopping} className={`${button} border-glass-border text-white/50 hover:text-white`}>
+                Cancel
+              </button>
+            </>
+          ) : (
+            <button onClick={() => setConfirming(true)} className={`${button} border-glass-border bg-glass-100 text-white/60 hover:border-amber-signal/30 hover:text-amber-signal`}>
+              Stop offers
+            </button>
+          )}
+        </div>
+      )}
+
+      {stopError && <p role="alert" className="mt-2 text-xs text-red-signal">{stopError}</p>}
+    </GlassCard>
+  );
+}
 
 // ── Page ───────────────────────────────────────────────────────────────────────
 
@@ -368,6 +461,9 @@ export default function CustomerDetailPage() {
               </div>
             </div>
           </GlassCard>
+
+          {/* Offers and news; keyed so another customer starts clean. */}
+          <OffersConsent key={profile.external_customer_id} phone={profile.phone} email={profile.email} />
 
           {/* Delivery breakdown */}
           <GlassCard>

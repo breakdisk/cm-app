@@ -9,7 +9,16 @@
     "title": "Payouts",
     "emptyHeading": "Your payout statements are not available here yet",
     "emptyBody1": "This page used to show the platform account's balance, which is not yours, so it has been removed. Statements for your own deliveries will appear here once partner settlements are available.",
-    "emptyBody2": "For a question about a payment you are owed, contact your operations team."
+    "emptyBody2": "For a question about a payment you are owed, contact your operations team.",
+    "points": {
+      "heading": "Points used by customers: owed to you",
+      "who": "The company that runs the points programme pays you this amount.",
+      "month": "Month",
+      "empty": "No points were used on your boxes in this month.",
+      "loading": "Loading…",
+      "failed": "The points could not be loaded.",
+      "retry": "Try again"
+    }
   },
   "store": {
     "skip": "Skip to content",

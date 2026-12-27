@@ -350,6 +350,29 @@ function BoxRatesEditor({ carrierId, carrierName }: { carrierId: string; carrier
         </motion.div>
       )}
 
+      {/* ── Member discounts (above the tabs, so it shows on every one) ───── */}
+      {display && !loading && (
+        <motion.div variants={variants.fadeInUp}>
+          <GlassCard>
+            <h3 className="font-heading text-sm font-semibold text-white">Member discounts</h3>
+            <label className="mt-2 flex min-h-11 items-center gap-2 text-sm text-white/80">
+              <input
+                type="checkbox"
+                aria-describedby="member-discounts-help"
+                checked={!!display.member_discounts}
+                disabled={!editing}
+                onChange={(e) => editing && setEditing({ ...editing, member_discounts: e.target.checked })}
+              />
+              Accept member discounts
+            </label>
+            <p id="member-discounts-help" className="text-xs text-white/40">
+              Silver, Gold and Platinum customers get 5, 10 or 15 % off your shipping price. You pay for this discount. Off:
+              they pay your full price.
+            </p>
+          </GlassCard>
+        </motion.div>
+      )}
+
       {/* ── Tabs ──────────────────────────────────────────────────────────── */}
       {display && !loading && (
         <motion.div variants={variants.fadeInUp}>

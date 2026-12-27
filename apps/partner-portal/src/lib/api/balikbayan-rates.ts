@@ -132,6 +132,8 @@ export interface BalikbayanRates {
   addons: AddOnService[];
   /** Null or absent = this partner sells no packing. */
   packing?: PackingSettings | null;
+  /** The partner accepts level discounts and pays for them. Absent = off. */
+  member_discounts?: boolean;
   updated_at: string;
   /** Version of the saved card; absent when nothing is saved. Sent back on save. */
   version?: number;
