@@ -13,7 +13,7 @@ pub mod user;
 pub use api_key::ApiKey;
 pub use auth_identity::{AuthIdentity, AuthProvider};
 pub use branding::Branding;
-pub use company::{same_name, trial_end_refused, ChangeOutcome, Company, CompanyChange, CompanyState, CompanySummary, HistoryEntry, Standing};
+pub use company::{same_name, trial_end_refused, AdminInviteOutcome, ChangeOutcome, Company, CompanyChange, CompanyState, CompanySummary, HistoryEntry, Standing};
 pub use invitation::{email_hint, Invitation, InvitationState, INVITABLE_ROLES, INVITATION_DAYS, VENDOR_ROLE};
 pub use partner_membership::{platform_role_for, NewPartnerMembership, PartnerMembership, MEMBERSHIP_ROLES};
 pub use pickup_address::PickupAddress;

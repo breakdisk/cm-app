@@ -20,7 +20,10 @@ const COMPANIES: &str = "
            t.created_at, t.submitted_at, t.owner_email, t.currency,
            (SELECT COUNT(*) FROM identity.users u
              WHERE u.tenant_id = t.id AND u.is_active AND u.roles && $1
-               AND NOT ('driver' = ANY(u.roles))) AS staff_count
+               AND NOT ('driver' = ANY(u.roles))) AS staff_count,
+           (SELECT COUNT(*) FROM identity.users u
+             WHERE u.tenant_id = t.id AND u.is_active
+               AND u.roles && ARRAY['admin','tenant_admin']::text[]) AS admin_count
       FROM identity.tenants t";
 
 /// Must agree with `CompanyState::of`.
@@ -39,7 +42,7 @@ const STAFF_COLUMNS: &str =
 const HISTORY_LIMIT: i64 = 100;
 
 #[derive(sqlx::FromRow)]
-struct CompanyRow {
+pub(super) struct CompanyRow {
     id: Uuid,
     name: String,
     slug: String,
@@ -57,10 +60,11 @@ struct CompanyRow {
     owner_email: String,
     currency: Option<String>,
     staff_count: i64,
+    pub(super) admin_count: i64,
 }
 
 impl CompanyRow {
-    fn state(&self) -> CompanyState {
+    pub(super) fn state(&self) -> CompanyState {
         CompanyState::of(
             self.is_active,
             status_of(&self.status),
@@ -104,6 +108,7 @@ impl CompanyRow {
                 created_at: self.created_at,
                 submitted_at: self.submitted_at,
                 staff_count: self.staff_count,
+                admin_count: self.admin_count,
             },
             owner_email: self.owner_email,
             currency: self.currency,
@@ -170,7 +175,7 @@ pub enum StaffOutcome {
 }
 
 pub struct PlatformRepo {
-    pool: PgPool,
+    pub(super) pool: PgPool,
 }
 
 impl PlatformRepo {
@@ -475,7 +480,7 @@ impl PlatformRepo {
     }
 }
 
-async fn company_row(conn: &mut PgConnection, id: Uuid) -> anyhow::Result<Option<CompanyRow>> {
+pub(super) async fn company_row(conn: &mut PgConnection, id: Uuid) -> anyhow::Result<Option<CompanyRow>> {
     let sql = format!("{COMPANIES} WHERE t.id = $2");
     Ok(sqlx::query_as::<_, CompanyRow>(&sql)
         .bind(STAFF_ROLES)
@@ -525,7 +530,7 @@ async fn switch_on(
         .await?)
 }
 
-async fn log(
+pub(super) async fn log(
     conn: &mut PgConnection,
     actor: &PlatformActor,
     tenant_id: Option<Uuid>,

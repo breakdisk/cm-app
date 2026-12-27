@@ -35,13 +35,17 @@ pub struct Invitation {
     pub accepted_by: Option<Uuid>,
     pub cancelled_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
+    pub by_platform: bool,
+    /// Never stored: worked out on every read. A platform invitation that no
+    /// longer counts.
+    pub void: bool,
 }
 
 impl Invitation {
     pub fn state(&self, now: DateTime<Utc>) -> InvitationState {
         if self.accepted_at.is_some() {
             InvitationState::Accepted
-        } else if self.cancelled_at.is_some() {
+        } else if self.cancelled_at.is_some() || self.void {
             InvitationState::Cancelled
         } else if self.expires_at <= now {
             InvitationState::Expired
@@ -77,11 +81,16 @@ mod tests {
             first_name: String::new(), last_name: String::new(), phone: None, store_name: None,
             token_hash: "h".into(), invited_by: Uuid::new_v4(), expires_at: now + Duration::seconds(1),
             accepted_at: None, accepted_by: None, cancelled_at: None, created_at: now,
+            by_platform: false, void: false,
         };
         assert_eq!(i.state(now), InvitationState::Open);
         assert_eq!(i.state(i.expires_at), InvitationState::Expired);
         i.cancelled_at = Some(now);
         assert_eq!(i.state(i.expires_at), InvitationState::Cancelled);
+        i.accepted_at = Some(now);
+        assert_eq!(i.state(now), InvitationState::Accepted);
+        (i.accepted_at, i.cancelled_at, i.void) = (None, None, true);
+        assert_eq!(i.state(now), InvitationState::Cancelled);
         i.accepted_at = Some(now);
         assert_eq!(i.state(now), InvitationState::Accepted);
     }

@@ -48,7 +48,7 @@ pub struct InvitationService {
 }
 
 /// The token for the link and the hash that is stored.
-fn new_token() -> (String, String) {
+pub(super) fn new_token() -> (String, String) {
     use base64::Engine;
     use rand::RngCore;
     let mut bytes = [0u8; 32];
@@ -116,6 +116,8 @@ impl InvitationService {
             accepted_by: None,
             cancelled_at: None,
             created_at: now,
+            by_platform: false,
+            void: false,
         };
         match self.invitations.create(&invitation).await.map_err(AppError::Internal)? {
             CreateOutcome::Created => Ok((invitation, token)),

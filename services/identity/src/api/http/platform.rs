@@ -1,4 +1,9 @@
-use axum::{extract::{FromRequestParts, Path, Query, State}, http::request::Parts, Json};
+use axum::{
+    extract::{FromRequestParts, Path, Query, State},
+    http::{request::Parts, StatusCode},
+    response::{IntoResponse, Response},
+    Json,
+};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use uuid::Uuid;
@@ -6,12 +11,16 @@ use logisticos_auth::claims::Claims;
 use logisticos_common::client_ip::client_ip;
 use logisticos_errors::AppError;
 use crate::{
-    api::http::AppState,
-    application::commands::{
-        AddStaffCommand, ApproveCompanyCommand, ChangeStaffCommand, CloseCompanyCommand,
-        ExchangePlatformCommand, PlatformSettingsCommand, ReasonCommand, SetPlanCommand,
+    api::http::{invitations::InvitationView, AppState},
+    application::{
+        commands::{
+            AddStaffCommand, ApproveCompanyCommand, ChangeStaffCommand, CloseCompanyCommand,
+            ExchangePlatformCommand, InviteAdminCommand, PlatformSettingsCommand, ReasonCommand,
+            SetPlanCommand,
+        },
+        services::platform_service::Refusal,
     },
-    domain::entities::{Company, HistoryEntry, PlatformActor},
+    domain::entities::{Company, HistoryEntry, Invitation, PlatformActor},
 };
 
 /// Use only on routes behind `require_platform_auth`. The person is read from
@@ -87,6 +96,7 @@ pub async fn companies(
 struct CompanyDetail {
     #[serde(flatten)]
     company: Company,
+    admin_invitation: Option<InvitationView>,
     history: Vec<HistoryEntry>,
 }
 
@@ -97,7 +107,9 @@ pub async fn company(
     Path(id): Path<Uuid>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let (company, history) = state.platform_service.company(id).await?;
-    Ok(data(CompanyDetail { company, history }))
+    let admin_invitation =
+        state.platform_service.admin_invitation(&company.summary).await?.map(Into::into);
+    Ok(data(CompanyDetail { company, admin_invitation, history }))
 }
 
 /// `POST /v1/platform/companies/:id/approve`
@@ -158,6 +170,54 @@ pub async fn set_plan(
     Json(cmd): Json<SetPlanCommand>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     Ok(data(state.platform_service.set_plan(&actor, id, cmd).await?))
+}
+
+/// `AppError` answers every conflict with one code.
+fn refused(refusal: Refusal) -> Response {
+    let body = serde_json::json!({ "error": { "code": refusal.code, "message": refusal.message } });
+    (StatusCode::CONFLICT, Json(body)).into_response()
+}
+
+/// The token is answered once, for the link.
+fn with_token(answer: Result<(Invitation, String), Refusal>) -> Response {
+    match answer {
+        Ok((invitation, token)) => {
+            let invitation = InvitationView::from(invitation);
+            data(serde_json::json!({ "invitation": invitation, "token": token })).into_response()
+        }
+        Err(refusal) => refused(refusal),
+    }
+}
+
+/// `POST /v1/platform/companies/:id/admin-invitation`
+pub async fn invite_admin(
+    actor: PlatformActor,
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<Uuid>,
+    Json(cmd): Json<InviteAdminCommand>,
+) -> Result<Response, AppError> {
+    Ok(with_token(state.platform_service.invite_admin(&actor, id, cmd).await?))
+}
+
+/// `POST /v1/platform/companies/:id/admin-invitation/renew`
+pub async fn renew_admin_invitation(
+    actor: PlatformActor,
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<Uuid>,
+) -> Result<Response, AppError> {
+    Ok(with_token(state.platform_service.renew_admin_invitation(&actor, id).await?))
+}
+
+/// `DELETE /v1/platform/companies/:id/admin-invitation`
+pub async fn cancel_admin_invitation(
+    actor: PlatformActor,
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<Uuid>,
+) -> Result<Response, AppError> {
+    Ok(match state.platform_service.cancel_admin_invitation(&actor, id).await? {
+        Ok(()) => data(serde_json::Value::Null).into_response(),
+        Err(refusal) => refused(refusal),
+    })
 }
 
 /// `GET /v1/platform/staff`
