@@ -116,6 +116,8 @@ impl InvitationService {
             accepted_by: None,
             cancelled_at: None,
             created_at: now,
+            by_platform: false,
+            void: false,
         };
         match self.invitations.create(&invitation).await.map_err(AppError::Internal)? {
             CreateOutcome::Created => Ok((invitation, token)),

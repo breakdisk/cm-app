@@ -2525,7 +2525,7 @@ mod exchange {
                 role: "finance".into(), first_name: String::new(), last_name: String::new(),
                 phone: None, store_name: None, token_hash: "h".into(), invited_by: uuid::Uuid::new_v4(),
                 expires_at: now + chrono::Duration::days(1), accepted_at: None, accepted_by: None,
-                cancelled_at: None, created_at: now,
+                cancelled_at: None, created_at: now, by_platform: false, void: false,
             }).await.expect("invitation");
         }
 
