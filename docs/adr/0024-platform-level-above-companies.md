@@ -43,6 +43,13 @@ The permission `tenants:manage` exists but is granted to no role on purpose, bec
 4. Shop orders reach connectors without a token, so connectors asks identity for the company's standing and keeps the answer for a minute.
 5. Company sessions are renewed when Redis cannot be asked about an ended sign-in. Platform sessions are not.
 
+### A company's first admin
+
+1. An owner may invite an admin (`tenant_admin`) into a company that is active or restricted and has none: no active user with the role `admin` or `tenant_admin`. The invitation is the ordinary one (7 days, one use, exactly that address) and needs a reason.
+2. An invitation the platform sent stops counting once the company has an admin, however that admin came, or once the address belongs to active platform staff. This is worked out on every read.
+3. A new link and a cancellation are the platform's too. A new link makes the invitation the platform's, whoever had sent it, and is refused while another admin invitation is open. Once the company has an admin, the platform can cancel only an invitation it sent.
+4. The company's audit log names `CargoMarket` as the sender. The person, the address and the reason are in `platform_log` only.
+
 ---
 
 ## Alternatives

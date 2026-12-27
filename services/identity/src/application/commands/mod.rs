@@ -357,6 +357,21 @@ pub struct ApproveCompanyCommand {
     pub currency: Option<String>,
 }
 
+/// The first admin of a company, invited by the platform.
+#[derive(Debug, Deserialize, Validate)]
+#[serde(deny_unknown_fields)]
+pub struct InviteAdminCommand {
+    #[validate(email)]
+    pub email: String,
+    #[serde(default)]
+    #[validate(length(max = 100))]
+    pub first_name: String,
+    #[serde(default)]
+    #[validate(length(max = 100))]
+    pub last_name: String,
+    pub reason: String,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReasonCommand {

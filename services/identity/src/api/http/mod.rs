@@ -112,6 +112,11 @@ fn platform_router(state: &AppState) -> Router<Arc<AppState>> {
         .route("/v1/platform/companies/:id/close", post(platform::close))
         .route("/v1/platform/companies/:id/reopen", post(platform::reopen))
         .route("/v1/platform/companies/:id/plan", put(platform::set_plan))
+        .route(
+            "/v1/platform/companies/:id/admin-invitation",
+            post(platform::invite_admin).delete(platform::cancel_admin_invitation),
+        )
+        .route("/v1/platform/companies/:id/admin-invitation/renew", post(platform::renew_admin_invitation))
         .route("/v1/platform/staff", get(platform::staff).post(platform::add_staff))
         .route("/v1/platform/staff/:id", put(platform::change_staff))
         .route("/v1/platform/settings", get(platform::settings).put(platform::set_settings))

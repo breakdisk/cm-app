@@ -3,22 +3,26 @@
 
 use std::{future::Future, sync::Arc};
 
-use chrono::{DateTime, Days, NaiveDate, Utc};
+use chrono::{DateTime, Days, Duration, NaiveDate, Utc};
 use logisticos_errors::{AppError, AppResult};
 use logisticos_events::{payloads::TenantFinalized, producer::KafkaProducer};
 use logisticos_types::SubscriptionTier;
 use uuid::Uuid;
 use validator::{Validate, ValidateEmail};
 
-use super::{platform_auth::normalised, tenant_service::{parse_tier, publish_tenant_finalized}};
+use super::{
+    invitation_service::new_token,
+    platform_auth::normalised,
+    tenant_service::{parse_tier, publish_tenant_finalized, EMAIL_TAKEN},
+};
 use crate::{
     application::commands::{
-        AddStaffCommand, ApproveCompanyCommand, ChangeStaffCommand, CloseCompanyCommand, ReasonCommand,
-        SetPlanCommand,
+        AddStaffCommand, ApproveCompanyCommand, ChangeStaffCommand, CloseCompanyCommand,
+        InviteAdminCommand, ReasonCommand, SetPlanCommand,
     },
     domain::entities::{
-        ChangeOutcome, Company, CompanyChange, CompanyState, CompanySummary, HistoryEntry,
-        PlatformActor, StaffLevel,
+        AdminInviteOutcome, ChangeOutcome, Company, CompanyChange, CompanyState, CompanySummary,
+        HistoryEntry, Invitation, PlatformActor, StaffLevel, INVITATION_DAYS,
     },
     infrastructure::{
         cache::company_blocks::CompanyBlocks,
@@ -36,6 +40,48 @@ fn invalid(message: &str) -> AppError {
 
 fn company_missing(id: Uuid) -> AppError {
     AppError::NotFound { resource: "Company", id: id.to_string() }
+}
+
+/// The end of an invitation or a new link made now.
+fn link_end() -> DateTime<Utc> {
+    Utc::now() + Duration::days(INVITATION_DAYS)
+}
+
+fn wrong_state(state: CompanyState) -> String {
+    format!("This cannot be done while the company is {}.", state.as_str())
+}
+
+/// A refusal with its own code, so that the portal can word each one.
+#[derive(Debug)]
+pub struct Refusal {
+    pub code: &'static str,
+    pub message: String,
+}
+
+fn admin_answer(
+    actor: &PlatformActor,
+    company: Uuid,
+    action: &str,
+    outcome: AdminInviteOutcome,
+) -> AppResult<Result<Invitation, Refusal>> {
+    let refused = |code, message: &str| Ok(Err(Refusal { code, message: message.into() }));
+    match outcome {
+        AdminInviteOutcome::Done(invitation) => {
+            tracing::info!(tenant_id = %company, staff_id = %actor.id, action, "First admin invitation");
+            Ok(Ok(*invitation))
+        }
+        AdminInviteOutcome::NotFound => Err(company_missing(company)),
+        AdminInviteOutcome::NoInvitation => {
+            Err(AppError::NotFound { resource: "Invitation", id: format!("for company {company}") })
+        }
+        AdminInviteOutcome::WrongState(state) => refused("WRONG_STATE", &wrong_state(state)),
+        AdminInviteOutcome::HasAdmin => refused("HAS_ADMIN", "This company already has an admin."),
+        AdminInviteOutcome::PlatformStaff => {
+            refused("PLATFORM_STAFF", "This address belongs to platform staff.")
+        }
+        AdminInviteOutcome::EmailTaken => refused("EMAIL_TAKEN", EMAIL_TAKEN),
+        AdminInviteOutcome::AlreadyInvited => refused("ALREADY_INVITED", "Somebody is already invited."),
+    }
 }
 
 /// The reason as stored.
@@ -228,14 +274,84 @@ impl PlatformService {
                 let in_effect = published(id, async move { blocks.publish().await }).await;
                 Ok(Company { in_effect: Some(in_effect), ..*company })
             }
-            ChangeOutcome::WrongState(state) => Err(AppError::Conflict(format!(
-                "This cannot be done while the company is {}.",
-                state.as_str()
-            ))),
+            ChangeOutcome::WrongState(state) => Err(AppError::Conflict(wrong_state(state))),
             ChangeOutcome::NotFound => Err(company_missing(id)),
             ChangeOutcome::NameMismatch => Err(invalid("confirm_name must be the company's name")),
             ChangeOutcome::PastTrialEnd => Err(invalid(PAST_TRIAL)),
         }
+    }
+
+    /// The invitation the company page shows: none once there is an admin.
+    pub async fn admin_invitation(&self, company: &CompanySummary) -> AppResult<Option<Invitation>> {
+        if company.admin_count > 0 {
+            return Ok(None);
+        }
+        self.repo.admin_invitation(company.id).await.map_err(AppError::Internal)
+    }
+
+    /// Answers the invitation and the token for its link, which is not kept.
+    pub async fn invite_admin(
+        &self,
+        actor: &PlatformActor,
+        company: Uuid,
+        cmd: InviteAdminCommand,
+    ) -> AppResult<Result<(Invitation, String), Refusal>> {
+        actor.require_owner()?;
+        let email = normalised(&cmd.email)
+            .ok_or_else(|| invalid("email must be an address in ASCII characters"))?;
+        let cmd = InviteAdminCommand { email, ..cmd };
+        cmd.validate().map_err(|e| AppError::Validation(e.to_string()))?;
+        let reason = reason(&cmd.reason)?;
+        let (token, token_hash) = new_token();
+        let invitation = Invitation {
+            id: Uuid::new_v4(),
+            tenant_id: company,
+            email: cmd.email,
+            role: "tenant_admin".into(),
+            first_name: cmd.first_name.trim().to_owned(),
+            last_name: cmd.last_name.trim().to_owned(),
+            phone: None,
+            store_name: None,
+            token_hash,
+            invited_by: actor.id,
+            expires_at: link_end(),
+            accepted_at: None,
+            accepted_by: None,
+            cancelled_at: None,
+            created_at: Utc::now(),
+            by_platform: true,
+            void: false,
+        };
+        let outcome =
+            self.repo.invite_admin(actor, &invitation, &reason).await.map_err(AppError::Internal)?;
+        Ok(admin_answer(actor, company, "invited", outcome)?.map(|invitation| (invitation, token)))
+    }
+
+    /// A new link and seven more days. The old link stops working.
+    pub async fn renew_admin_invitation(
+        &self,
+        actor: &PlatformActor,
+        company: Uuid,
+    ) -> AppResult<Result<(Invitation, String), Refusal>> {
+        actor.require_owner()?;
+        let (token, hash) = new_token();
+        let outcome = self
+            .repo
+            .renew_admin_invitation(actor, company, &hash, link_end())
+            .await
+            .map_err(AppError::Internal)?;
+        Ok(admin_answer(actor, company, "renewed", outcome)?.map(|invitation| (invitation, token)))
+    }
+
+    pub async fn cancel_admin_invitation(
+        &self,
+        actor: &PlatformActor,
+        company: Uuid,
+    ) -> AppResult<Result<(), Refusal>> {
+        actor.require_owner()?;
+        let outcome =
+            self.repo.cancel_admin_invitation(actor, company).await.map_err(AppError::Internal)?;
+        Ok(admin_answer(actor, company, "cancelled", outcome)?.map(|_| ()))
     }
 
     pub async fn staff(&self, actor: &PlatformActor) -> AppResult<Vec<StaffMember>> {

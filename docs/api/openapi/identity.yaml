@@ -895,7 +895,7 @@ paths:
           description: The company and its newest 100 changes
           content:
             application/json:
-              schema: { type: object, properties: { data: { allOf: [ { $ref: "#/components/schemas/PlatformCompany" }, { type: object, properties: { history: { type: array, items: { $ref: "#/components/schemas/PlatformHistoryEntry" } } } } ] } } }
+              schema: { type: object, properties: { data: { allOf: [ { $ref: "#/components/schemas/PlatformCompany" }, { type: object, properties: { admin_invitation: { oneOf: [ { $ref: "#/components/schemas/Invitation" }, { type: "null" } ], description: "The newest pending tenant_admin invitation, whoever sent it, expired ones included; null once the company has an admin" }, history: { type: array, items: { $ref: "#/components/schemas/PlatformHistoryEntry" } } } } ] } } }
         "401": { description: "Missing or invalid token" }
         "403": { description: "A company session, a person who was removed, or a level that may not do this" }
         "404": { description: "Unknown" }
@@ -1043,6 +1043,71 @@ paths:
         "404": { description: "Unknown" }
         "409": { description: "Not allowed in the current state; the message names it" }
         "422": { description: "A field is missing or not accepted" }
+
+  /platform/companies/{id}/admin-invitation:
+    post:
+      operationId: platformInviteCompanyAdmin
+      tags: [Platform]
+      summary: Invite the first admin of an active or restricted company that has none (owner)
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [email, reason]
+              properties:
+                email: { type: string, format: email, description: "ASCII; stored in lower case" }
+                first_name: { type: string, maxLength: 100 }
+                last_name: { type: string, maxLength: 100 }
+                reason: { type: string, minLength: 3, maxLength: 500 }
+      responses:
+        "200":
+          description: Invited as tenant_admin; lasts 7 days
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/InvitationWithToken" }
+        "401": { description: "Missing or invalid token" }
+        "403": { description: "A company session, a person who was removed, or a level that may not do this" }
+        "404": { description: "Unknown company" }
+        "409": { description: "error.code is WRONG_STATE, HAS_ADMIN, PLATFORM_STAFF, EMAIL_TAKEN or ALREADY_INVITED" }
+        "422": { description: "A field is missing or not accepted" }
+    delete:
+      operationId: platformCancelCompanyAdminInvitation
+      tags: [Platform]
+      summary: Cancel the pending admin invitation, in any company state (owner); with an admin, only one the platform sent
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200":
+          description: Cancelled
+          content:
+            application/json:
+              schema: { type: object, properties: { data: { type: "null" } } }
+        "401": { description: "Missing or invalid token" }
+        "403": { description: "A company session, a person who was removed, or a level that may not do this" }
+        "404": { description: "Unknown company, no pending invitation, or the company has an admin and sent it itself" }
+
+  /platform/companies/{id}/admin-invitation/renew:
+    post:
+      operationId: platformRenewCompanyAdminInvitation
+      tags: [Platform]
+      summary: New link and seven more days; the old link stops working (owner)
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200":
+          description: Renewed; the invitation is now the platform's
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/InvitationWithToken" }
+        "401": { description: "Missing or invalid token" }
+        "403": { description: "A company session, a person who was removed, or a level that may not do this" }
+        "404": { description: "Unknown company, or no pending invitation" }
+        "409": { description: "error.code is WRONG_STATE, HAS_ADMIN, PLATFORM_STAFF, EMAIL_TAKEN or ALREADY_INVITED (another invitation is open)" }
 
   /platform/staff:
     get:
@@ -1208,6 +1273,7 @@ components:
         created_at: { type: string, format: date-time }
         submitted_at: { type: [string, "null"], format: date-time }
         staff_count: { type: integer, description: "Active users holding an office role, as the team list counts them" }
+        admin_count: { type: integer, description: "Active users who are admin or tenant_admin" }
     PlatformCompany:
       allOf:
         - $ref: "#/components/schemas/PlatformCompanyRow"
@@ -1230,7 +1296,7 @@ components:
         id: { type: string, format: uuid }
         action:
           type: string
-          enum: [company.approved, company.rejected, company.restricted, company.closed, company.reopened, company.plan_set]
+          enum: [company.approved, company.rejected, company.restricted, company.closed, company.reopened, company.plan_set, company.admin_invited, company.admin_invitation_renewed, company.admin_invitation_cancelled]
         actor_email: { type: string }
         old_value: { type: [object, "null"], description: "The state, and the columns that changed, before" }
         new_value: { type: [object, "null"], description: "The same, after" }

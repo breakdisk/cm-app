@@ -3,7 +3,7 @@ use logisticos_types::SubscriptionTier;
 use serde::Serialize;
 use uuid::Uuid;
 
-use super::TenantStatus;
+use super::{Invitation, TenantStatus};
 
 /// What the platform lets a company do. Derived from its stored columns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -79,6 +79,8 @@ pub struct CompanySummary {
     pub submitted_at: Option<DateTime<Utc>>,
     /// Active users holding an office role, as the company's team list counts them.
     pub staff_count: i64,
+    /// Active users who are `admin` or `tenant_admin`.
+    pub admin_count: i64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -162,6 +164,20 @@ pub enum ChangeOutcome {
     NameMismatch,
     /// A trial end before today that is not the one already stored.
     PastTrialEnd,
+}
+
+/// The answer to inviting a company's first admin, or to renewing or cancelling
+/// that invitation.
+#[derive(Debug)]
+pub enum AdminInviteOutcome {
+    Done(Box<Invitation>),
+    NotFound,
+    WrongState(CompanyState),
+    HasAdmin,
+    PlatformStaff,
+    EmailTaken,
+    AlreadyInvited,
+    NoInvitation,
 }
 
 /// Surrounding spaces are not seen on a screen, so they do not count.
