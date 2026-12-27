@@ -16,6 +16,7 @@ import {
 import { Building2, ShieldCheck, Handshake, User, Loader2, Mail, Zap } from "lucide-react";
 import { asPortal, returnPath } from "@/lib/return-path";
 import { PendingInvitations } from "@/components/pending-invitations";
+import { ChooseArea } from "@/components/choose-area";
 import type { Pending } from "@/lib/invitations";
 
 const ROLES = [
@@ -97,6 +98,9 @@ function LoginPageInner() {
   // An invited address signing in without the link: ask before anything is created.
   const [pending, setPending] = useState<Pending | null>(null);
 
+  // Platform staff are asked where to go; this holds their sign-in meanwhile.
+  const [choosing, setChoosing] = useState<string | null>(null);
+
   const auth = getAuth(getFirebaseApp());
 
   useEffect(() => {
@@ -119,12 +123,16 @@ function LoginPageInner() {
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  async function completeSignIn(idToken: string) {
+  /** True when the page is being left. */
+  async function completeSignIn(idToken: string, area?: "company" | "platform"): Promise<boolean> {
+    setError(null);
+    // After a choice, a full load: the portals are separate apps behind a rewrite.
+    const go = (path: string) => (area ? window.location.assign(path) : router.push(path));
     const role = selectedRole ?? asPortal(searchParams.get("role")) ?? "customer";
     const res  = await fetch("/api/auth/session", {
       method:  "POST",
       headers: { "Content-Type": "application/json" },
-      body:    JSON.stringify({ idToken, role }),
+      body:    JSON.stringify({ idToken, role, area }),
     });
     if (!res.ok) {
       const body = await res.json().catch(() => ({})) as { error?: string; code?: string; invitations?: Pending["invitations"] };
@@ -132,11 +140,16 @@ function LoginPageInner() {
 
       if (body.code === "INVITATION_PENDING") {
         setError(null);
+        setChoosing(null);
         setPending({ idToken, invitations: body.invitations ?? [] });
-        return;
+        return false;
       }
 
-      if (status === 403) {
+      if (body.code === "CHOOSE_AREA") {
+        setChoosing(idToken);
+      } else if (body.code === "COMPANY_CLOSED" || body.code === "PLATFORM_REFUSED") {
+        setError(body.error ?? "Access denied.");
+      } else if (status === 403) {
         if (body.code === "STORE_NOT_LINKED") {
           setError("Your account exists but is not linked to a store yet. Ask your administrator to link it, then sign in again.");
         } else if (role === "admin" || role === "partner") {
@@ -159,23 +172,28 @@ function LoginPageInner() {
       } else {
         setError(body.error ?? "Sign-in failed.");
       }
-      return;
+      return false;
     }
     // Draft merchants are redirected to the onboarding wizard; everyone else
     // lands on their portal home (or the returnTo path set by portal middleware).
-    const body = (await res.json().catch(() => ({}))) as { onboarding_required?: boolean; store_user?: boolean };
+    const body = (await res.json().catch(() => ({}))) as { onboarding_required?: boolean; store_user?: boolean; next?: string };
+    if (area === "platform" && body.next) {
+      go(body.next);
+      return true;
+    }
     if (body.onboarding_required) {
-      router.push(`/setup?role=${role}`);
-      return;
+      go(`/setup?role=${role}`);
+      return true;
     }
     const returnTo = searchParams.get("returnTo");
     if (body.store_user) {
       // A store has only the partner portal's store pages.
       const path = returnPath("partner", returnTo);
-      router.push(/^\/partner\/store(\/|\?|$)/.test(path) ? path : "/partner/store");
-      return;
+      go(/^\/partner\/store(\/|\?|$)/.test(path) ? path : "/partner/store");
+      return true;
     }
-    router.push(returnPath(role, returnTo));
+    go(returnPath(role, returnTo));
+    return true;
   }
 
   async function signInWithGoogle() {
@@ -307,6 +325,8 @@ function LoginPageInner() {
 
           {pending ? (
             <PendingInvitations {...pending} onCancel={() => setPending(null)} />
+          ) : choosing ? (
+            <ChooseArea onChoose={(area) => completeSignIn(choosing, area)} onCancel={() => { setChoosing(null); setError(null); }} />
           ) : needsEmailConfirm ? (
             <div className="flex flex-col gap-4">
               <div className="rounded-xl border border-cyan-neon/20 bg-cyan-neon/5 px-4 py-3 text-sm text-white/60">

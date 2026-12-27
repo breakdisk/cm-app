@@ -63,6 +63,8 @@ const SENTENCES: Record<string, string> = {
   INVITATION_GONE:    `This invitation can no longer be used. ${ASK}`,
   SIGNUP_CLOSED:      SELL_CLOSED,
   SIGNUP_BUSY:        "Many people are applying right now. Please try again in an hour.",
+  COMPANY_CLOSED:     "This company's account is closed. Contact CargoMarket.",
+  PLATFORM_REFUSED:   "This account cannot open the platform. Choose My company, or use a different account.",
 };
 
 export function signInSentence(status: number, code?: string): string {
