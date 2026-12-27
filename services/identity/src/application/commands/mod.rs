@@ -228,6 +228,16 @@ pub struct ExchangeFirebaseCommand {
     pub vendor_company: Option<String>,
 }
 
+/// A verified identity token of someone signing in as platform staff.
+#[derive(Debug, Deserialize)]
+pub struct ExchangePlatformCommand {
+    pub firebase_uid: String,
+    pub email: String,
+    pub email_verified: bool,
+    /// The sign-in provider named in the identity token.
+    pub provider: String,
+}
+
 #[derive(Debug, Serialize)]
 pub struct ExchangeFirebaseResult {
     pub access_token:  String,

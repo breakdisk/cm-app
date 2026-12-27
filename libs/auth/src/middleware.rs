@@ -300,4 +300,25 @@ mod tests {
         assert_eq!(call(platform_app(), None).await, refused(StatusCode::UNAUTHORIZED, "MISSING_TOKEN"));
         assert_eq!(call(platform_app(), Some("nonsense")).await, refused(StatusCode::UNAUTHORIZED, "TOKEN_INVALID"));
     }
+
+    #[tokio::test]
+    async fn require_platform_auth_refuses_limited_tokens() {
+        let table = Claims::for_table_session(Uuid::new_v4(), Uuid::new_v4(), "demo".into(), "growth".into(), 600);
+        let onboarding = Claims::new(
+            Uuid::new_v4(), Uuid::new_v4(), "draft".into(), "starter".into(), "a@example.test".into(),
+            vec!["merchant".into()], vec!["tenants:update-self".into()], 600,
+        )
+        .with_onboarding(true);
+        for claims in [table, onboarding] {
+            let token = jwt().issue_access_token(claims).unwrap();
+            let got = call(platform_app(), Some(&token)).await;
+            assert_eq!(got, refused(StatusCode::FORBIDDEN, "COMPANY_SESSION"));
+        }
+    }
+
+    #[tokio::test]
+    async fn require_auth_refuses_a_missing_or_bad_token() {
+        assert_eq!(call(company_app(), None).await, refused(StatusCode::UNAUTHORIZED, "MISSING_TOKEN"));
+        assert_eq!(call(company_app(), Some("nonsense")).await, refused(StatusCode::UNAUTHORIZED, "TOKEN_INVALID"));
+    }
 }

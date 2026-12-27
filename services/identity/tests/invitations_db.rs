@@ -249,6 +249,10 @@ async fn an_invitation_that_is_not_open_for_this_address_is_gone() {
     sqlx::query("UPDATE identity.tenants SET is_active = FALSE WHERE id = $1")
         .bind(t).execute(&w.pool).await.expect("suspend");
     assert!(matches!(w.accept(inv.id, &e, &uid()).await, AcceptOutcome::Gone), "suspended company");
+
+    sqlx::query("UPDATE identity.tenants SET is_active = TRUE, status = 'suspended' WHERE id = $1")
+        .bind(t).execute(&w.pool).await.expect("suspend by status");
+    assert!(matches!(w.accept(inv.id, &e, &uid()).await, AcceptOutcome::Gone), "suspended by status");
     assert_eq!(w.users_with(&e).await, 0);
 }
 

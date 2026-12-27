@@ -265,7 +265,7 @@ impl TenantService {
         let tenant = self.tenant_repo.find_by_id(tenant_id).await.map_err(AppError::Internal)?
             .ok_or_else(|| AppError::NotFound { resource: "Tenant", id: tenant_id.inner().to_string() })?;
 
-        if !tenant.is_active {
+        if tenant.is_closed() {
             return Err(AppError::BusinessRule("Cannot invite users to a suspended tenant".into()));
         }
 

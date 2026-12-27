@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use logisticos_types::{SubscriptionTier, TenantId, UserId};
-use crate::domain::entities::{is_store_user, mixes_store_and_other_roles, Tenant, User, ApiKey, AuthIdentity, AuthProvider, PickupAddress, Branding, PricingFeature, PartnerMembership, NewPartnerMembership, Invitation, CompanyState, Standing, is_admin, team_role, STAFF_ROLES, VENDOR_ROLE};
+use crate::domain::entities::{is_store_user, mixes_store_and_other_roles, Tenant, User, ApiKey, AuthIdentity, AuthProvider, PickupAddress, Branding, PricingFeature, PartnerMembership, NewPartnerMembership, Invitation, CompanyState, Standing, PlatformStaff, is_admin, team_role, STAFF_ROLES, VENDOR_ROLE};
 
 /// What `PartnerMembershipRepository::upsert_active` found or did.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -468,6 +468,17 @@ pub trait AuthIdentityRepository: Send + Sync {
         self.insert(identity).await?;
         Ok(true)
     }
+}
+
+#[async_trait]
+pub trait PlatformStaffRepository: Send + Sync {
+    /// `email` lower-cased and trimmed.
+    async fn find_active_by_email(&self, email: &str) -> anyhow::Result<Option<PlatformStaff>>;
+    async fn find_active(&self, id: uuid::Uuid) -> anyhow::Result<Option<PlatformStaff>>;
+    /// Record a sign-in under this identity, linking it if none is linked yet.
+    /// `false` if the person is linked to another, or the identity belongs to
+    /// someone else.
+    async fn bind_sign_in(&self, id: uuid::Uuid, firebase_uid: &str) -> anyhow::Result<bool>;
 }
 
 #[cfg(test)]

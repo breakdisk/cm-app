@@ -40,6 +40,9 @@ pub async fn finalize_self(
 /// permission gate beyond a valid JWT (every authenticated user can see
 /// the tenant they belong to). Used by admin Settings → General to render
 /// the editable profile form.
+///
+/// Notes and dates in the standing are for whoever may edit the company, and for
+/// the founder of a self-signed-up one; others are told its state only.
 pub async fn get_self(
     AuthClaims(claims): AuthClaims,
     State(state): State<Arc<AppState>>,
@@ -54,7 +57,13 @@ pub async fn get_self(
         })?;
     let standing = state.tenant_service.standing(&tenant_id).await?;
     let mut data = serde_json::json!(tenant);
-    data["standing"] = serde_json::json!(standing);
+    use logisticos_auth::rbac::permissions::{BILLING_VIEW_OWN, TENANT_UPDATE_SELF};
+    // `billing:view_own` is held by `merchant_owner` alone.
+    data["standing"] = if claims.has_permission(TENANT_UPDATE_SELF) || claims.has_permission(BILLING_VIEW_OWN) {
+        serde_json::json!(standing)
+    } else {
+        serde_json::json!({ "state": standing.state })
+    };
     Ok(Json(serde_json::json!({ "data": data })))
 }
 

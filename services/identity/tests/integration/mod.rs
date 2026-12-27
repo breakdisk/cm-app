@@ -150,15 +150,15 @@ use logisticos_types::{ApiKeyId, SubscriptionTier, TenantId, UserId};
 
 use logisticos_identity::{
     api::http::{router, AppState},
-    application::services::{ApiKeyService, AuthService, InvitationService, ProfileService, TenantService},
+    application::services::{ApiKeyService, AuthService, InvitationService, PlatformAuthService, ProfileService, TenantService},
     domain::{
         entities::{
             ApiKey, AuthIdentity, AuthProvider, CompanyState, NewPartnerMembership,
-            PartnerMembership, PricingFeature, Standing, Tenant, TenantStatus, User,
+            PartnerMembership, PlatformStaff, PricingFeature, StaffLevel, Standing, Tenant, TenantStatus, User,
         },
         repositories::{
             ApiKeyRepository, AuthIdentityRepository, PartnerBinding, PartnerMembershipRepository,
-            PricingFeatureRepository, SubmitOutcome, TenantRepository, UpsertOutcome,
+            PlatformStaffRepository, PricingFeatureRepository, SubmitOutcome, TenantRepository, UpsertOutcome,
             UserRepository, VendorOutcome,
         },
     },
@@ -568,6 +568,44 @@ impl PartnerMembershipRepository for NoPartnerMembershipRepository {
     }
 }
 
+/// Platform people, each with the identity their sign-in is linked to.
+#[derive(Default)]
+pub struct InMemoryStaff(Mutex<Vec<(PlatformStaff, Option<String>)>>);
+
+impl InMemoryStaff {
+    fn add(&self, email: &str, level: StaffLevel) -> uuid::Uuid {
+        let id = uuid::Uuid::new_v4();
+        let staff = PlatformStaff { id, email: email.into(), level, active: true };
+        self.0.lock().unwrap().push((staff, None));
+        id
+    }
+
+    fn change(&self, id: uuid::Uuid, f: impl FnOnce(&mut PlatformStaff)) {
+        let mut rows = self.0.lock().unwrap();
+        f(&mut rows.iter_mut().find(|(s, _)| s.id == id).expect("staff").0);
+    }
+}
+
+#[async_trait]
+impl PlatformStaffRepository for InMemoryStaff {
+    async fn find_active_by_email(&self, email: &str) -> anyhow::Result<Option<PlatformStaff>> {
+        Ok(self.0.lock().unwrap().iter().find(|(s, _)| s.active && s.email == email).map(|(s, _)| s.clone()))
+    }
+    async fn find_active(&self, id: uuid::Uuid) -> anyhow::Result<Option<PlatformStaff>> {
+        Ok(self.0.lock().unwrap().iter().find(|(s, _)| s.active && s.id == id).map(|(s, _)| s.clone()))
+    }
+    async fn bind_sign_in(&self, id: uuid::Uuid, firebase_uid: &str) -> anyhow::Result<bool> {
+        let mut rows = self.0.lock().unwrap();
+        if rows.iter().any(|(s, uid)| s.id != id && uid.as_deref() == Some(firebase_uid)) {
+            return Ok(false);
+        }
+        let Some((_, uid)) = rows.iter_mut().find(|(s, _)| s.id == id && s.active) else {
+            return Ok(false);
+        };
+        Ok(uid.get_or_insert_with(|| firebase_uid.to_owned()) == firebase_uid)
+    }
+}
+
 // ── Test app builder ─────────────────────────────────────────────────────────
 //
 // TenantService::new requires Arc<KafkaProducer> (a concrete type, not a trait
@@ -607,7 +645,7 @@ fn build_test_server_on(
     members: Arc<dyn PartnerMembershipRepository>,
 ) -> (TestClient, Arc<JwtService>) {
     let invitations = Arc::new(invitations::InMemoryInvitations::default());
-    build_app(redis_url, tenant_repo, user_repo, api_key_repo, members, invitations)
+    build_app(redis_url, tenant_repo, user_repo, api_key_repo, members, invitations, Default::default())
 }
 
 fn build_app(
@@ -617,6 +655,7 @@ fn build_app(
     api_key_repo: Arc<InMemoryApiKeyRepository>,
     members: Arc<dyn PartnerMembershipRepository>,
     invitations: Arc<invitations::InMemoryInvitations>,
+    staff: Arc<InMemoryStaff>,
 ) -> (TestClient, Arc<JwtService>) {
     use rdkafka::mocking::MockCluster;
 
@@ -671,6 +710,8 @@ fn build_app(
         Arc::clone(&audit_log),
     ));
 
+    let platform_auth = Arc::new(PlatformAuthService::new(staff, Arc::clone(&jwt)));
+
     let auth_service = Arc::new(AuthService::new(
         Arc::clone(&tenant_repo) as Arc<dyn TenantRepository>,
         Arc::clone(&user_repo) as Arc<dyn UserRepository>,
@@ -685,13 +726,14 @@ fn build_app(
         "http://localhost:3002".to_string(),
         Arc::clone(&kafka),
         Arc::clone(&invitation_service),
-    ));
+    ).with_platform(Arc::clone(&platform_auth)));
 
     let api_key_service = Arc::new(ApiKeyService::new(
         Arc::clone(&api_key_repo) as Arc<dyn ApiKeyRepository>,
     ));
 
     let state = Arc::new(AppState {
+        platform_auth,
         invitation_service,
         auth_service,
         tenant_service,
@@ -2121,6 +2163,7 @@ mod invitations {
         server: TestClient,
         jwt: Arc<JwtService>,
         rows: Arc<InMemoryInvitations>,
+        tenants: Arc<InMemoryTenantRepository>,
         a: Tenant,
         b: Tenant,
     }
@@ -2134,13 +2177,14 @@ mod invitations {
         let rows = Arc::new(InMemoryInvitations::default());
         let (server, jwt) = build_app(
             "redis://127.0.0.1:9999",
-            tenants,
+            tenants.clone(),
             Arc::new(InMemoryUserRepository::new()),
             Arc::new(InMemoryApiKeyRepository::new()),
             Arc::new(NoPartnerMembershipRepository),
             rows.clone(),
+            Default::default(),
         );
-        World { server, jwt, rows, a, b }
+        World { server, jwt, rows, tenants, a, b }
     }
 
     fn token_with(w: &World, tenant: &Tenant, permissions: &[&str]) -> String {
@@ -2308,6 +2352,30 @@ mod invitations {
         assert_eq!(r.status_code(), 409);
         let body: Value = r.json();
         assert!(body["error"]["message"].as_str().unwrap().contains("already invited"));
+    }
+
+    #[tokio::test]
+    async fn a_company_closed_either_way_invites_nobody() {
+        for (is_active, status) in [(false, TenantStatus::Active), (true, TenantStatus::Suspended)] {
+            let w = world();
+            let t = admin(&w, &w.a);
+            assert_eq!(invite(&w, &t, "early@example.test", "finance").await.status_code(), 201);
+            {
+                let mut tenants = w.tenants.tenants.lock().unwrap();
+                (tenants[0].is_active, tenants[0].status) = (is_active, status);
+            }
+
+            assert_eq!(invite(&w, &t, "late@example.test", "finance").await.status_code(), 422, "{status:?}");
+            let inviter = token_with(&w, &w.a, &["users:invite"]);
+            let r = bearer(w.server.post("/v1/users"), &inviter)
+                .json(&json!({
+                    "email": "u@example.test", "first_name": "F", "last_name": "L", "roles": ["finance"],
+                }))
+                .await;
+            assert_eq!(r.status_code(), 422, "{status:?}");
+            let r = internal(&w, "/v1/internal/invitations/for-email", json!({ "email": "early@example.test" })).await;
+            assert_eq!(r.json::<Value>()["data"], json!([]), "{status:?}");
+        }
     }
 
     #[tokio::test]
@@ -2507,6 +2575,24 @@ mod exchange {
             for portal in ["merchant", "partner", "customer"] {
                 refused(w.auth.exchange_firebase(command("uid-staff", "s@x.test", portal)).await, "role_mismatch");
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_closed_company_answers_company_closed() {
+        for (is_active, status) in [(false, TenantStatus::Active), (true, TenantStatus::Suspended)] {
+            let w = world();
+            let linked = w.user("linked@x.test", &["finance"]);
+            w.link(&linked, "uid-linked");
+            w.user("unlinked@x.test", &["finance"]);
+            {
+                let mut tenants = w.tenants.tenants.lock().unwrap();
+                (tenants[0].is_active, tenants[0].status) = (is_active, status);
+            }
+            for (uid, email) in [("uid-linked", "linked@x.test"), ("uid-unlinked", "unlinked@x.test")] {
+                refused(w.auth.exchange_firebase(command(uid, email, "admin")).await, "company_closed");
+            }
+            assert_eq!(w.identities.0.lock().unwrap().len(), 1, "nothing was linked");
         }
     }
 
@@ -3056,6 +3142,48 @@ mod company_states {
     }
 
     #[tokio::test]
+    async fn the_founder_of_a_company_reads_why_it_was_restricted() {
+        let (server, jwt, company, tenants) = routes();
+        tenants.restrict(&company.id, "Late payment");
+        let permissions = ["merchant", "merchant_owner"].into_iter()
+            .flat_map(logisticos_auth::rbac::default_permissions_for_role)
+            .map(str::to_owned).collect();
+        let claims = Claims::new(
+            uuid::Uuid::new_v4(), company.id.inner(), company.slug.clone(), "starter".into(),
+            "founder@example.test".into(), vec!["merchant".into(), "merchant_owner".into()], permissions, 3600,
+        );
+        let token = jwt.issue_access_token(claims).expect("token");
+        let r = server.get("/v1/tenants/me")
+            .add_header(axum::http::header::AUTHORIZATION, format!("Bearer {token}").parse().unwrap())
+            .await;
+        assert_eq!(r.status_code(), 200);
+        let data = r.json::<Value>()["data"].clone();
+        assert_eq!(data["standing"]["restriction_note"], "Late payment");
+        assert!(data["standing"].get("trial_ends_at").is_some());
+    }
+
+    #[tokio::test]
+    async fn others_in_the_company_read_only_the_state() {
+        let (server, jwt, company, tenants) = routes();
+        tenants.restrict(&company.id, "Late payment");
+        for role in ["driver", "customer", "merchant"] {
+            let permissions = logisticos_auth::rbac::default_permissions_for_role(role)
+                .into_iter().map(str::to_owned).collect();
+            let claims = Claims::new(
+                uuid::Uuid::new_v4(), company.id.inner(), company.slug.clone(), "starter".into(),
+                "person@example.test".into(), vec![role.into()], permissions, 3600,
+            );
+            let token = jwt.issue_access_token(claims).expect("token");
+            let r = server.get("/v1/tenants/me")
+                .add_header(axum::http::header::AUTHORIZATION, format!("Bearer {token}").parse().unwrap())
+                .await;
+            assert_eq!(r.status_code(), 200, "{role}");
+            let data = r.json::<Value>()["data"].clone();
+            assert_eq!(data["standing"], json!({ "state": "restricted" }), "{role}");
+        }
+    }
+
+    #[tokio::test]
     async fn a_company_under_review_cannot_change_its_name() {
         let tenant = Tenant::new_draft("draft-rename".into(), "o@example.test".into());
         let id = tenant.id.clone();
@@ -3085,5 +3213,375 @@ mod company_states {
         assert_eq!(internal(&server, path, true).await.status_code(), 200);
         tenants.restrict(&company.id, "Late payment");
         assert_eq!(internal(&server, path, true).await.status_code(), 404);
+    }
+}
+
+// ── Password and code sign-in to a company that is not approved ─────────────
+
+mod unapproved_company {
+    use super::*;
+    use logisticos_auth::password::hash_password;
+
+    const PASSWORD: &str = "Correct-Horse-9!";
+    const PHONE: &str = "+639170000111";
+
+    struct World {
+        server: TestClient,
+        jwt: Arc<JwtService>,
+        users: Arc<InMemoryUserRepository>,
+    }
+
+    /// A draft company in the given review state, with an admin and a driver.
+    fn world(review: Option<&'static str>) -> World {
+        world_of(Tenant::new_draft("un-acme".into(), "o@example.test".into()), review)
+    }
+
+    fn world_of(company: Tenant, review: Option<&'static str>) -> World {
+        std::env::set_var("AUTH__ALLOW_DEV_OTP", "true");
+        let tenants = Arc::new(InMemoryTenantRepository::with(vec![company.clone()]));
+        tenants.set_notes(&company.id, Notes { review, ..Default::default() });
+
+        let mut admin = User::new(
+            company.id.clone(), "boss@example.test".into(), hash_password(PASSWORD).expect("hash"),
+            "F".into(), "L".into(), vec!["admin".into()],
+        );
+        admin.email_verified = true;
+        let mut driver = User::new(
+            company.id.clone(), "driver@example.test".into(), hash_password(PASSWORD).expect("hash"),
+            "F".into(), "L".into(), vec!["driver".into()],
+        );
+        driver.email_verified = true;
+        driver.phone_number = Some(PHONE.into());
+        driver.phone_confirmed = true;
+        let users = Arc::new(InMemoryUserRepository::with(vec![admin, driver]));
+
+        let (server, jwt) = build_test_server(tenants, users.clone(), Arc::new(InMemoryApiKeyRepository::new()));
+        World { server, jwt, users }
+    }
+
+    const REVIEWS: [Option<&str>; 3] = [None, Some("waiting"), Some("rejected")];
+
+    async fn code(w: &World, phone: &str, role: &str) -> (StatusCode, Value) {
+        let r = w.server.post("/v1/auth/otp/verify")
+            .json(&json!({ "phone_number": phone, "otp_code": "123456", "tenant_slug": "un-acme", "role": role }))
+            .await;
+        (r.status_code(), r.json())
+    }
+
+    async fn password(w: &World, email: &str) -> (StatusCode, Value) {
+        let r = w.server.post("/v1/auth/login")
+            .json(&json!({ "tenant_slug": "un-acme", "email": email, "password": PASSWORD }))
+            .await;
+        (r.status_code(), r.json())
+    }
+
+    /// An active company, or one closed in the given way.
+    fn open_company(is_active: bool, status: TenantStatus) -> Tenant {
+        let mut company = Tenant::new("Acme".into(), "un-acme".into(), "o@example.test".into());
+        (company.is_active, company.status) = (is_active, status);
+        company
+    }
+
+    #[tokio::test]
+    async fn a_closed_company_gives_no_password_code_or_refresh() {
+        let open = world_of(open_company(true, TenantStatus::Active), None);
+        assert_eq!(code(&open, PHONE, "driver").await.0, 200, "the same code opens an active company");
+        assert_eq!(password(&open, "boss@example.test").await.0, 200);
+
+        for (is_active, status) in [(false, TenantStatus::Active), (true, TenantStatus::Suspended)] {
+            let w = world_of(open_company(is_active, status), None);
+            assert_eq!(code(&w, PHONE, "driver").await.0, 401, "{status:?}");
+            assert_eq!(password(&w, "boss@example.test").await.0, 422, "{status:?}");
+            let user = w.users.users.lock().unwrap()[0].clone();
+            let token = w.jwt
+                .issue_refresh_token(logisticos_auth::claims::RefreshClaims::new(
+                    user.id.inner(), user.tenant_id.inner(), 600,
+                ))
+                .expect("token");
+            let r = w.server.post("/v1/auth/refresh").json(&json!({ "refresh_token": token })).await;
+            assert_eq!(r.status_code(), 401, "{status:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_code_sign_in_to_an_unapproved_company_is_refused() {
+        let active = world_of(open_company(true, TenantStatus::Active), None);
+        assert_eq!(code(&active, PHONE, "driver").await.0, 200, "the same code opens an active company");
+
+        let inactive = code(&world_of(open_company(false, TenantStatus::Active), None), PHONE, "driver").await;
+        assert_eq!(inactive.0, 401);
+        for review in REVIEWS {
+            let w = world(review);
+            for (phone, role) in [(PHONE, "driver"), ("+639170000222", "driver"), ("+639170000333", "customer")] {
+                assert_eq!(code(&w, phone, role).await, inactive, "{review:?} {role}");
+            }
+            assert_eq!(w.users.users.lock().unwrap().len(), 2, "no account is created");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_password_sign_in_to_an_unapproved_company_is_limited() {
+        for review in REVIEWS {
+            let w = world(review);
+            for (email, permissions) in [
+                ("boss@example.test", &["tenants:update-self", "billing:setup"][..]),
+                ("driver@example.test", &[]),
+            ] {
+                let (status, body) = password(&w, email).await;
+                assert_eq!(status, 200, "{review:?} {email}");
+                let token = body["data"]["access_token"].as_str().expect("token");
+                let claims = w.jwt.validate_access_token(token).expect("claims").claims;
+                assert!(claims.onboarding, "{review:?} {email}");
+                assert_eq!(claims.permissions, permissions, "{review:?} {email}");
+                assert!(claims.enabled_features.is_empty());
+            }
+        }
+    }
+}
+
+// ── Platform sign-in ────────────────────────────────────────────────────────
+
+mod platform {
+    use super::*;
+    use logisticos_auth::claims::{Claims, RefreshClaims};
+
+    const SECRET: &str = "test-internal-secret";
+
+    struct World {
+        server: TestClient,
+        jwt: Arc<JwtService>,
+        staff: Arc<InMemoryStaff>,
+        company: Tenant,
+    }
+
+    fn world() -> World {
+        std::env::set_var("LOGISTICOS_INTERNAL_SECRET", SECRET);
+        let company = Tenant::new("Acme".into(), "pf-acme".into(), "o@example.test".into());
+        let mut admin = User::new(
+            company.id.clone(), "owner@example.test".into(), String::new(),
+            "F".into(), "L".into(), vec!["admin".into()],
+        );
+        admin.email_verified = true;
+        let staff = Arc::new(InMemoryStaff::default());
+        let (server, jwt) = build_app(
+            "redis://127.0.0.1:9999",
+            Arc::new(InMemoryTenantRepository::with(vec![company.clone()])),
+            Arc::new(InMemoryUserRepository::with(vec![admin])),
+            Arc::new(InMemoryApiKeyRepository::new()),
+            Arc::new(NoPartnerMembershipRepository),
+            Default::default(),
+            staff.clone(),
+        );
+        World { server, jwt, staff, company }
+    }
+
+    async fn internal(w: &World, path: &str, body: Value) -> TestResponse {
+        w.server
+            .post(path)
+            .add_header(
+                axum::http::HeaderName::from_static("x-internal-secret"),
+                axum::http::HeaderValue::from_static(SECRET),
+            )
+            .json(&body)
+            .await
+    }
+
+    fn google(uid: &str, email: &str) -> Value {
+        json!({ "firebase_uid": uid, "email": email, "email_verified": true, "provider": "google.com" })
+    }
+
+    async fn exchange(w: &World, body: Value) -> (StatusCode, Value) {
+        let r = internal(w, "/v1/internal/auth/exchange-platform", body).await;
+        (r.status_code(), r.json())
+    }
+
+    async fn sign_in(w: &World, uid: &str, email: &str) -> Value {
+        let (status, body) = exchange(w, google(uid, email)).await;
+        assert_eq!(status, 200, "{body}");
+        body["data"].clone()
+    }
+
+    fn text(v: &Value, key: &str) -> String {
+        v[key].as_str().expect(key).to_owned()
+    }
+
+    async fn refresh(w: &World, token: &str) -> (StatusCode, Value) {
+        let r = w.server.post("/v1/auth/refresh").json(&json!({ "refresh_token": token })).await;
+        (r.status_code(), r.json())
+    }
+
+    async fn get(w: &World, path: &str, token: &str) -> (StatusCode, Value) {
+        let r = w.server.get(path)
+            .add_header(axum::http::header::AUTHORIZATION, format!("Bearer {token}").parse().unwrap())
+            .await;
+        (r.status_code(), r.json())
+    }
+
+    fn access(w: &World, v: &Value) -> Claims {
+        w.jwt.validate_any_access_token(&text(v, "access_token")).expect("access token").claims
+    }
+
+    fn renewal(w: &World, v: &Value) -> RefreshClaims {
+        w.jwt.validate_refresh_token(&text(v, "refresh_token")).expect("refresh token").claims
+    }
+
+    #[tokio::test]
+    async fn an_owner_signs_in_with_google() {
+        let w = world();
+        let id = w.staff.add("owner@example.test", StaffLevel::Owner);
+        let tokens = sign_in(&w, "uid-1", " Owner@Example.TEST ").await;
+        assert_eq!((tokens["expires_in"].as_i64(), tokens["token_type"].as_str()), (Some(900), Some("Bearer")));
+
+        let claims = access(&w, &tokens);
+        assert!(claims.platform && claims.tenant_id.is_nil());
+        assert_eq!((claims.user_id, claims.exp - claims.iat), (id, 900));
+        assert_eq!(claims.permissions, ["platform:review", "platform:manage"]);
+        let refresh = renewal(&w, &tokens);
+        assert!(refresh.platform && refresh.tenant_id.is_nil());
+        assert_eq!(refresh.exp - refresh.iat, 43_200);
+
+        let (status, body) = get(&w, "/v1/platform/me", &text(&tokens, "access_token")).await;
+        assert_eq!(status, 200);
+        assert_eq!(body, json!({ "data": { "id": id, "email": "owner@example.test", "level": "owner" } }));
+    }
+
+    #[tokio::test]
+    async fn every_refusal_looks_the_same() {
+        let w = world();
+        w.staff.add("owner@example.test", StaffLevel::Owner);
+        w.staff.add("other@example.test", StaffLevel::Reviewer);
+        let gone = w.staff.add("gone@example.test", StaffLevel::Reviewer);
+        w.staff.change(gone, |s| s.active = false);
+        sign_in(&w, "uid-1", "owner@example.test").await;
+
+        let mut bodies = vec![
+            google("uid-9", "nobody@example.test"),
+            google("uid-9", "gone@example.test"),
+            google("uid-2", "owner@example.test"),
+            google("uid-1", "other@example.test"),
+            google("", "other@example.test"),
+        ];
+        for provider in ["facebook.com", "password", "Google.com", ""] {
+            let mut body = google("uid-1", "owner@example.test");
+            body["provider"] = provider.into();
+            bodies.push(body);
+        }
+        let mut unproven = google("uid-1", "owner@example.test");
+        unproven["email_verified"] = false.into();
+        bodies.push(unproven);
+
+        let want = json!({ "error": {
+            "code": "FORBIDDEN",
+            "message": "Forbidden: insufficient permissions for platform_refused",
+        } });
+        for body in bodies {
+            let sent = body.to_string();
+            assert_eq!(exchange(&w, body).await, (StatusCode::FORBIDDEN, want.clone()), "{sent}");
+        }
+        sign_in(&w, "uid-1", "owner@example.test").await;
+    }
+
+    #[tokio::test]
+    async fn an_address_with_other_than_ascii_letters_is_nobody() {
+        let w = world();
+        w.staff.add("kim@example.test", StaffLevel::Owner);
+        // The Kelvin sign, which lower-cases to an ordinary `k`.
+        let email = "\u{212A}im@example.test";
+        let r = internal(&w, "/v1/internal/platform/lookup", json!({ "email": email })).await;
+        assert_eq!(r.json::<Value>(), json!({ "data": { "staff": false } }));
+        assert_eq!(exchange(&w, google("uid-1", email)).await.0, 403);
+        sign_in(&w, "uid-1", "KIM@example.test").await;
+    }
+
+    #[tokio::test]
+    async fn lookup_says_who_is_platform_staff() {
+        let w = world();
+        w.staff.add("owner@example.test", StaffLevel::Owner);
+        let gone = w.staff.add("gone@example.test", StaffLevel::Reviewer);
+        w.staff.change(gone, |s| s.active = false);
+        for (email, staff) in [(" OWNER@example.test", true), ("gone@example.test", false), ("x@example.test", false)] {
+            let r = internal(&w, "/v1/internal/platform/lookup", json!({ "email": email })).await;
+            assert_eq!(r.status_code(), 200);
+            assert_eq!(r.json::<Value>(), json!({ "data": { "staff": staff } }), "{email}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_platform_internal_routes_need_the_shared_secret() {
+        let w = world();
+        for path in ["/v1/internal/platform/lookup", "/v1/internal/auth/exchange-platform"] {
+            let r = w.server.post(path).json(&google("uid-1", "owner@example.test")).await;
+            assert_eq!(r.status_code(), 401, "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn refresh_keeps_the_platform_and_its_end() {
+        let w = world();
+        let id = w.staff.add("owner@example.test", StaffLevel::Owner);
+        let first = sign_in(&w, "uid-1", "owner@example.test").await;
+        w.staff.change(id, |s| s.level = StaffLevel::Reviewer);
+
+        let (status, body) = refresh(&w, &text(&first, "refresh_token")).await;
+        assert_eq!(status, 200, "{body}");
+        let next = body["data"].clone();
+        let claims = access(&w, &next);
+        assert!(claims.platform && claims.tenant_id.is_nil());
+        assert_eq!(claims.permissions, ["platform:review"]);
+        assert_eq!(claims.exp - claims.iat, 900);
+        let (old, new) = (renewal(&w, &first), renewal(&w, &next));
+        assert!(new.platform);
+        assert_eq!((new.exp, new.session_id()), (old.exp, old.session_id()));
+        assert_ne!(new.jti, old.jti);
+    }
+
+    #[tokio::test]
+    async fn an_access_token_does_not_outlast_the_sign_in() {
+        let w = world();
+        let id = w.staff.add("owner@example.test", StaffLevel::Owner);
+        let nearly_over = w.jwt.issue_refresh_token(RefreshClaims::for_platform(id, 100)).expect("token");
+        let (status, body) = refresh(&w, &nearly_over).await;
+        assert_eq!(status, 200, "{body}");
+        let next = body["data"].clone();
+        assert!(access(&w, &next).exp <= renewal(&w, &next).exp);
+        assert!(next["expires_in"].as_i64().expect("expires_in") <= 100);
+
+        let over = w.jwt.issue_refresh_token(RefreshClaims::for_platform(id, -5)).expect("token");
+        assert_eq!(refresh(&w, &over).await.0, 401);
+    }
+
+    #[tokio::test]
+    async fn a_removed_person_cannot_refresh_or_call() {
+        let w = world();
+        let id = w.staff.add("owner@example.test", StaffLevel::Owner);
+        let tokens = sign_in(&w, "uid-1", "owner@example.test").await;
+        w.staff.change(id, |s| s.active = false);
+        assert_eq!(refresh(&w, &text(&tokens, "refresh_token")).await.0, 401);
+        assert_eq!(get(&w, "/v1/platform/me", &text(&tokens, "access_token")).await.0, 403);
+    }
+
+    #[tokio::test]
+    async fn the_company_sign_in_of_the_same_person_is_unchanged() {
+        let w = world();
+        w.staff.add("owner@example.test", StaffLevel::Owner);
+        let platform = sign_in(&w, "uid-1", "owner@example.test").await;
+        let r = internal(&w, "/v1/internal/auth/exchange-firebase", json!({
+            "firebase_uid": "uid-1", "email": "owner@example.test", "email_verified": true, "role": "admin",
+        })).await;
+        assert_eq!(r.status_code(), 200);
+        let company = r.json::<Value>()["data"].clone();
+        let claims = access(&w, &company);
+        assert!(!claims.platform);
+        assert_eq!(claims.tenant_id, w.company.id.inner());
+
+        let (status, body) = refresh(&w, &text(&company, "refresh_token")).await;
+        assert_eq!(status, 200, "{body}");
+        assert!(!access(&w, &body["data"]).platform);
+
+        // Neither kind of token works on the other's routes.
+        let (status, body) = get(&w, "/v1/platform/me", &text(&company, "access_token")).await;
+        assert_eq!((status, body["error"]["code"].as_str()), (StatusCode::FORBIDDEN, Some("COMPANY_SESSION")));
+        let (status, body) = get(&w, "/v1/users/me", &text(&platform, "access_token")).await;
+        assert_eq!((status, body["error"]["code"].as_str()), (StatusCode::FORBIDDEN, Some("PLATFORM_SESSION")));
     }
 }

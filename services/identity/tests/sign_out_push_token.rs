@@ -88,6 +88,10 @@ fn app(pool: &PgPool, push_pool: PgPool, redis: &str) -> Router {
             Arc::new(PgAuditLogRepository::new(pool.clone())),
         )),
         api_key_service: Arc::new(ApiKeyService::new(Arc::new(PgApiKeyRepository::new(pool.clone())))),
+        platform_auth: Arc::new(logisticos_identity::application::services::PlatformAuthService::new(
+            Arc::new(PgPlatformStaffRepository::new(pool.clone())),
+            jwt(),
+        )),
         jwt: jwt(),
         reset_token_repo,
         email_verification_token_repo: verification_repo,
