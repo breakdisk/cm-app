@@ -23,3 +23,12 @@ describe("rejectionReason", () => {
     expect(rejectionReason(null)).toBeNull();
   });
 });
+
+describe("opening a store for a restricted company", () => {
+  it("shows the gateway's sentence", () => {
+    const sentence = "This company cannot take new orders right now.";
+    expect(applyRefusal(403, JSON.stringify({ error: { code: "COMPANY_RESTRICTED", message: sentence } }))).toBe(sentence);
+    expect(applyRefusal(403, JSON.stringify({ error: { code: "FORBIDDEN", message: "insufficient permissions for x" } })))
+      .toBe("You can't open a store with this login.");
+  });
+});

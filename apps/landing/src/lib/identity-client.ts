@@ -8,6 +8,8 @@
  * the browser only ever sees the cookies we write in response.
  */
 
+import type { IdentityCompany } from "@/lib/application";
+
 const IDENTITY_URL =
   process.env.IDENTITY_SERVICE_URL ??
   process.env.IDENTITY_URL ??
@@ -98,6 +100,22 @@ export interface InvitationPreview {
   state: string;
 }
 
+export async function isPlatformStaff(email: string): Promise<boolean> {
+  return (await internal<{ staff: boolean }>("/platform/lookup", { email }))?.staff === true;
+}
+
+/** Tokens for platform staff: no company, and no user block in the answer. */
+export async function exchangePlatformToken(body: {
+  firebase_uid: string;
+  email: string;
+  email_verified: boolean;
+  provider: string;
+}): Promise<RefreshResult> {
+  const tokens = await internal<RefreshResult>("/auth/exchange-platform", body);
+  if (!tokens) throw new IdentityError(404, "IDENTITY_FAILED", "No platform sign-in route");
+  return tokens;
+}
+
 /** Null when no invitation has this token. */
 export function previewInvitation(token: string): Promise<InvitationPreview | null> {
   return internal<InvitationPreview>("/invitations/preview", { token });
@@ -174,6 +192,22 @@ export async function finalizeTenantSelf(
   }
 
   return ((await res.json()) as { data: FinalizeTenantResult }).data;
+}
+
+export async function getOwnCompany(accessToken: string): Promise<IdentityCompany> {
+  const res = await fetch(`${IDENTITY_URL}/v1/tenants/me`, {
+    headers: { "Authorization": `Bearer ${accessToken}`, "X-LogisticOS-Client": "service" },
+    cache: "no-store",
+  });
+  if (!res.ok) {
+    const payload = await safeJson(res);
+    throw new IdentityError(
+      res.status,
+      payload?.error?.code ?? "COMPANY_FAILED",
+      payload?.error?.message ?? `Identity company returned ${res.status}`,
+    );
+  }
+  return ((await res.json()) as { data: IdentityCompany }).data;
 }
 
 export async function refreshLosToken(refreshToken: string): Promise<RefreshResult> {

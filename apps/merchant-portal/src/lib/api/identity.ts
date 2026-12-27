@@ -36,7 +36,15 @@ export interface Me {
   updated_at: string;
 }
 
+export interface Standing {
+  state: string;
+  /** Absent for staff who do not manage the company. */
+  restriction_note?: string | null;
+}
+
 export interface Tenant {
+  /** Absent from an identity service older than this field. */
+  standing?: Standing;
   id: string;
   name: string;
   slug: string;
@@ -58,15 +66,6 @@ export interface UpdateMePayload {
   /** Empty removes the number. A new one needs `phone_code`. */
   phone_number?: string;
   phone_code?: string;
-}
-
-export interface FinalizeTenantPayload {
-  /** Legal business name (2–100 chars) */
-  business_name: string;
-  /** ISO 4217 currency code, e.g. "PHP", "AED", "USD" */
-  currency: string;
-  /** ISO 3166-1 alpha-2 region code, e.g. "PH", "AE" */
-  region: string;
 }
 
 export const identityApi = {
@@ -104,12 +103,6 @@ export const identityApi = {
   async updateBranding(payload: UpdateBrandingPayload): Promise<Branding> {
     const client = createApiClient();
     const res = await client.put<ApiResponse<Branding>>("/v1/tenants/me/branding", payload);
-    return res.data.data;
-  },
-
-  async finalizeTenant(payload: FinalizeTenantPayload): Promise<{ tenant_id: string; slug: string; name: string; status: string }> {
-    const client = createApiClient();
-    const res = await client.post<ApiResponse<{ tenant_id: string; slug: string; name: string; status: string }>>("/v1/tenants/me/finalize", payload);
     return res.data.data;
   },
 };

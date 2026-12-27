@@ -6,6 +6,7 @@
 import { useState, useEffect, Suspense } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import { motion, AnimatePresence } from "framer-motion";
+import { driverRefusal } from "@/lib/drivers/refusal";
 import { variants } from "@/lib/design-system/tokens";
 import { GlassCard } from "@/components/ui/glass-card";
 import { NeonBadge } from "@/components/ui/neon-badge";
@@ -132,7 +133,7 @@ async function registerDriverApi(input: {
     });
     if (!inviteRes.ok) {
       const body = await inviteRes.text();
-      return { driverId: "", error: `Identity error: ${body || inviteRes.status}` };
+      return { driverId: "", error: driverRefusal("Identity error", inviteRes.status, body) };
     }
     const inviteJson = await inviteRes.json();
     const userId       = inviteJson?.data?.user_id;
@@ -150,7 +151,7 @@ async function registerDriverApi(input: {
     });
     if (!regRes.ok) {
       const body = await regRes.text();
-      return { driverId: "", error: `Driver profile error: ${body || regRes.status}` };
+      return { driverId: "", error: driverRefusal("Driver profile error", regRes.status, body) };
     }
     const regJson = await regRes.json();
     return { driverId: regJson?.data?.driver_id ?? userId };

@@ -32,5 +32,7 @@ export async function GET(req: NextRequest) {
     permissions: Array.isArray(claims.permissions) ? claims.permissions : [],
     tenant_id:   claims.tenant_id   ?? null,
     currency:    claims.currency    ?? null,
+    // Which area the portal shows. The gateway refuses either token in the other one.
+    platform:    claims.platform === true,
   });
 }
