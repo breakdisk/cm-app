@@ -35,7 +35,10 @@ use crate::{
         notification::NotificationPriority,
         template::{NotificationChannel, NotificationTemplate, TemplatePurpose},
     },
-    infrastructure::db::{consent::ConsentDb, NotificationDb},
+    infrastructure::{
+        channels::push::Recipient as PushRecipient,
+        db::{consent::ConsentDb, NotificationDb},
+    },
 };
 
 // ---------------------------------------------------------------------------
@@ -220,7 +223,7 @@ fn parse_purpose(s: Option<&str>) -> Result<TemplatePurpose, AppError> {
 }
 
 /// The answer to give instead of sending, when `template` is marketing and the
-/// company holds no yes for `recipient`. Order templates are never looked up.
+/// company does not hold a yes for `recipient`. Order templates are never looked up.
 async fn refused_without_consent(
     pool:      &PgPool,
     template:  &NotificationTemplate,
@@ -230,10 +233,12 @@ async fn refused_without_consent(
     if template.purpose == TemplatePurpose::Order {
         return Ok(None);
     }
-    let allowed = ConsentDb::new(pool.clone())
-        .allowed(tenant_id, &consent_addresses(template.channel, recipient))
+    let addresses = consent_addresses(template.channel, recipient);
+    let yes = ConsentDb::new(pool.clone())
+        .yes_among(tenant_id, &addresses)
         .await
         .map_err(AppError::Internal)?;
+    let allowed = !addresses.is_empty() && yes.len() == addresses.len();
     Ok((!allowed).then(|| serde_json::json!({ "status": "skipped", "reason": "no_consent" })))
 }
 
@@ -299,6 +304,12 @@ async fn send_notification(
         return Err(AppError::Validation(
             "template_vars must include 'recipient' (phone or email address)".into(),
         ));
+    }
+
+    if let Ok(PushRecipient::Contact { tenant_id, .. }) = PushRecipient::parse(&recipient) {
+        if tenant_id != tenant_uuid {
+            return Err(AppError::Forbidden { resource: "recipient".into() });
+        }
     }
 
     if let Some(skipped) = refused_without_consent(&state.db, &template, tenant_uuid, &recipient).await? {

@@ -8,7 +8,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use axum::http::StatusCode;
+use hmac::{Hmac, Mac};
 use serde_json::{json, Value};
+use sha2::Sha256;
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -24,6 +26,7 @@ use logisticos_engagement::infrastructure::job_participants::JobParticipants;
 use logisticos_engagement::infrastructure::masked_calls::MaskedCalls;
 
 const SECRET: &str = "test-jwt-secret";
+const APP_SECRET: &str = "test-app-secret";
 const ANSWER: &str = "You will get no more offers. Messages about your orders continue.";
 
 #[derive(Default)]
@@ -97,6 +100,10 @@ struct App {
 
 /// The authenticated routes and the webhooks, served on a free port.
 async fn app(pool: PgPool) -> App {
+    app_with(pool, APP_SECRET).await
+}
+
+async fn app_with(pool: PgPool, app_secret: &str) -> App {
     let outbox = Arc::new(Outbox::default());
     let published = Arc::new(Published::default());
     let adapter: Arc<dyn ChannelAdapter> = outbox.clone();
@@ -112,7 +119,7 @@ async fn app(pool: PgPool) -> App {
     })
     .layer(axum::middleware::from_fn_with_state(jwt, logisticos_auth::middleware::require_auth));
     let webhooks = webhook_router(WebhookState {
-        app_secret: String::new(),
+        app_secret: app_secret.into(),
         verify_token: String::new(),
         twilio_token: String::new(),
         publisher: published.clone(),
@@ -159,9 +166,14 @@ async fn whatsapp(app: &App, message_id: &str, from: &str, text: &str) -> u16 {
         "metadata": { "phone_number_id": "1" },
         "messages": [{ "id": message_id, "from": from, "type": "text", "text": { "body": text } }],
     } }] }] });
+    let body = body.to_string();
+    let mut mac = Hmac::<Sha256>::new_from_slice(APP_SECRET.as_bytes()).expect("key");
+    mac.update(body.as_bytes());
+    let signature: String = mac.finalize().into_bytes().iter().map(|b| format!("{b:02x}")).collect();
     reqwest::Client::new()
         .post(format!("{}/v1/webhooks/whatsapp", app.url))
-        .json(&body)
+        .header("x-hub-signature-256", format!("sha256={signature}"))
+        .body(body)
         .send().await.expect("response")
         .status().as_u16()
 }
@@ -190,6 +202,7 @@ fn said(tenant: Uuid, account: Uuid, phone: &str, email: Option<&str>, granted: 
         wording: None,
         actor_id: None,
         ip_address: None,
+        profile_phone: None,
     }
 }
 
@@ -325,6 +338,15 @@ async fn a_stop_that_cannot_be_stored_gets_no_answer() {
 }
 
 #[tokio::test]
+async fn a_stop_is_refused_while_its_sender_cannot_be_checked() {
+    let app = app_with(unreachable(), "").await;
+
+    assert_eq!(whatsapp(&app, &message_id(), &phone(), "STOP").await, 503);
+
+    assert!(sent(&app).is_empty());
+}
+
+#[tokio::test]
 async fn a_message_that_only_mentions_stop_is_passed_on() {
     let app = app(unreachable()).await;
 
@@ -394,11 +416,11 @@ async fn staff_must_give_the_country_code() {
 }
 
 #[tokio::test]
-async fn a_customers_answer_is_kept_under_the_contacts_of_the_sign_in() {
+async fn a_customers_answer_is_kept_under_the_phone_that_signed_in() {
     let Some(pool) = database().await else { return };
     let app = app(pool.clone()).await;
-    let (tenant, number, mail, other) = (Uuid::new_v4(), phone(), email(), phone());
-    let me = customer(tenant, &format!("+{number}"), &mail.to_uppercase());
+    let (tenant, number, other) = (Uuid::new_v4(), phone(), phone());
+    let me = customer(tenant, &format!("+{number}"), &format!("{number}@customer.logisticos.app"));
 
     let (status, body) = call(&app, "GET", ME, &me, None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -416,8 +438,50 @@ async fn a_customers_answer_is_kept_under_the_contacts_of_the_sign_in() {
            FROM engagement.marketing_consents WHERE phone = $1",
     )
     .bind(&number).fetch_one(&pool).await.expect("row");
-    assert_eq!(row, (tenant, Some(number), Some(mail), "app".into(), Some("203.0.113.7".into())));
+    assert_eq!(row, (tenant, Some(number), None, "app".into(), Some("203.0.113.7".into())));
     assert_eq!(rows(&pool, &other).await, 0, "contacts in the body are ignored");
+}
+
+#[tokio::test]
+async fn a_yes_counts_only_for_the_address_that_signed_in() {
+    let Some(pool) = database().await else { return };
+    let db = ConsentDb::new(pool.clone());
+    let app = app(pool).await;
+    let (tenant, typed, mail) = (Uuid::new_v4(), phone(), email());
+    let me = customer(tenant, &format!("+{typed}"), &mail.to_uppercase());
+
+    let yes = json!({ "granted": true, "wording": "2026-12-27" });
+    let (status, body) = call(&app, "PUT", ME, &me, Some(yes)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(allowed(&db, tenant, &mail).await);
+    assert!(!allowed(&db, tenant, &typed).await);
+
+    // A no covers it.
+    db.record(said(tenant, Uuid::new_v4(), &typed, None, true)).await.expect("yes");
+    let (status, body) = call(&app, "PUT", ME, &me, Some(json!({ "granted": false }))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["granted"], false);
+    assert!(!allowed(&db, tenant, &mail).await);
+    assert!(!allowed(&db, tenant, &typed).await);
+}
+
+#[tokio::test]
+async fn a_stop_from_the_profiles_phone_stops_the_email_too() {
+    let Some(pool) = database().await else { return };
+    let db = ConsentDb::new(pool.clone());
+    let app = app(pool).await;
+    let (tenant, number, mail) = (Uuid::new_v4(), phone(), email());
+    let me = customer(tenant, &format!("+{number}"), &mail);
+    let yes = json!({ "granted": true, "wording": "2026-12-27" });
+    let (status, body) = call(&app, "PUT", ME, &me, Some(yes)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(allowed(&db, tenant, &mail).await);
+
+    assert_eq!(whatsapp(&app, &message_id(), &number, "STOP").await, 200);
+
+    assert!(!allowed(&db, tenant, &mail).await);
+    let (_, body) = call(&app, "GET", ME, &me, None).await;
+    assert_eq!(body["data"]["granted"], false);
 }
 
 #[tokio::test]

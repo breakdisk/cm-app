@@ -157,6 +157,11 @@ async fn handle_whatsapp_inbound(
     // Stops come before anything is published: one that cannot be stored makes
     // Meta deliver the whole body again.
     for msg in stop_requests(&payload) {
+        // Unsigned, it could be anybody's word, and it changes what is stored.
+        if state.app_secret.is_empty() {
+            tracing::error!("WhatsApp STOP refused: META_WHATSAPP_APP_SECRET is not set");
+            return (StatusCode::SERVICE_UNAVAILABLE, "Not configured").into_response();
+        }
         if handle_stop(msg, &state).await.is_err() {
             return (StatusCode::SERVICE_UNAVAILABLE, "Try again").into_response();
         }

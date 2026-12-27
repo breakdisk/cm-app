@@ -16,7 +16,7 @@ use crate::{
     infrastructure::channels::{push::Recipient, ChannelAdapter},
 };
 
-/// The addresses a marketing message to `recipient` is checked under. A social
+/// The addresses a marketing message to `recipient` needs a yes for, each. A social
 /// id or an app user id is not one a customer says yes for, so it has none.
 pub fn consent_addresses(channel: NotificationChannel, recipient: &str) -> Vec<String> {
     match channel {
@@ -24,7 +24,9 @@ pub fn consent_addresses(channel: NotificationChannel, recipient: &str) -> Vec<S
             vec![recipient.to_owned()]
         }
         NotificationChannel::Push => match Recipient::parse(recipient) {
-            Ok(Recipient::Contact { phone, email, .. }) => vec![phone, email],
+            Ok(Recipient::Contact { phone, email, .. }) => {
+                [phone, email].into_iter().filter(|a| !a.is_empty()).collect()
+            }
             _ => vec![],
         },
         NotificationChannel::Messenger

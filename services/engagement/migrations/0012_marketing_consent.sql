@@ -7,6 +7,9 @@ CREATE TABLE IF NOT EXISTS engagement.marketing_consents (
     -- Normalised: a phone as its digits, an email lowercased.
     phone      TEXT,
     email      TEXT,
+    -- The phone on the profile when the answer was given. Only a STOP reply
+    -- looks at it; it never stands for a yes.
+    profile_phone TEXT,
     granted    BOOLEAN     NOT NULL,
     source     TEXT        NOT NULL CHECK (source IN ('app', 'reply', 'staff')),
     wording    TEXT,
@@ -23,11 +26,16 @@ CREATE INDEX IF NOT EXISTS marketing_consents_email_latest
 -- A STOP reply names no company, so it is looked up by phone alone.
 CREATE INDEX IF NOT EXISTS marketing_consents_phone
     ON engagement.marketing_consents (phone);
+CREATE INDEX IF NOT EXISTS marketing_consents_profile_phone
+    ON engagement.marketing_consents (profile_phone);
 
--- A marketing template needs the customer's yes; an order message does not.
+-- A marketing template needs the customer's yes; an order message does not. One
+-- that does not say is held to the stricter rule. The platform's own templates
+-- so far are all about an order.
 ALTER TABLE engagement.notification_templates
-    ADD COLUMN IF NOT EXISTS purpose TEXT NOT NULL DEFAULT 'order'
+    ADD COLUMN IF NOT EXISTS purpose TEXT NOT NULL DEFAULT 'marketing'
         CHECK (purpose IN ('order', 'marketing'));
+UPDATE engagement.notification_templates SET purpose = 'order' WHERE tenant_id IS NULL;
 
 -- Recipients a campaign held back.
 ALTER TABLE engagement.campaigns

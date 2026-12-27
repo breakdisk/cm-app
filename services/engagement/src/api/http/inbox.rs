@@ -60,7 +60,7 @@ pub fn normalise_address(raw: &str) -> Option<String> {
     (digits.len() >= 7).then_some(digits)
 }
 
-/// The caller's own email and phone, from the sign-in, normalised.
+/// The caller's own email and phone, from the token, normalised.
 pub(crate) fn own_contacts(claims: &AuthClaims) -> (Option<String>, Option<String>) {
     let email = normalise_address(&claims.email).filter(|e| e.contains('@'));
     let phone = claims.phone.as_deref().and_then(normalise_address).filter(|p| !p.contains('@'));

@@ -125,6 +125,7 @@ async fn answer(db: &ConsentDb, tenant: Uuid, phone: Option<&str>, email: Option
         wording: None,
         actor_id: None,
         ip_address: None,
+        profile_phone: None,
     })
     .await
     .expect("record");
@@ -284,17 +285,35 @@ async fn a_stop_between_two_campaigns_holds_back_the_second() {
 }
 
 #[tokio::test]
-async fn a_push_is_checked_under_the_phone_and_the_email() {
+async fn a_push_goes_only_to_the_address_that_said_yes() {
     let Some(pool) = database().await else { return };
     let db = ConsentDb::new(pool.clone());
     let (tenant, number, mail) = (Uuid::new_v4(), phone(), email());
     answer(&db, tenant, None, Some(&mail), true).await;
     let event = campaign(tenant, "push", &[recipient(Some(&number), Some(&mail))]);
 
-    let ran = run(&event, pool.clone(), pool, Tickets::default()).await;
+    let ran = run(&event, pool.clone(), pool.clone(), Tickets::default()).await;
 
     assert_eq!(counts(&ran.completed), (1, 0));
-    assert_eq!(ran.sent.len(), 1);
+    assert_eq!(ran.sent, [format!("contact:{tenant}::{mail}")]);
+    assert_eq!(send_rows(&pool, &event).await, [(Some(mail), Some("Sale".to_owned()))]);
+}
+
+#[tokio::test]
+async fn a_no_under_either_address_holds_back_both() {
+    let Some(pool) = database().await else { return };
+    let db = ConsentDb::new(pool.clone());
+    let (tenant, number, mail) = (Uuid::new_v4(), phone(), email());
+    answer(&db, tenant, Some(&number), Some(&mail), true).await;
+    // As when staff stop the phone alone.
+    answer(&db, tenant, Some(&number), None, false).await;
+    let to_the_email = campaign(tenant, "email", &[recipient(Some(&number), Some(&mail))]);
+    assert_eq!(counts(&run(&to_the_email, pool.clone(), pool.clone(), Tickets::default()).await.completed), (0, 1));
+
+    // A yes under the email alone is not one for the phone.
+    answer(&db, tenant, None, Some(&mail), true).await;
+    let to_the_phone = campaign(tenant, "sms", &[recipient(Some(&number), Some(&mail))]);
+    assert_eq!(counts(&run(&to_the_phone, pool.clone(), pool, Tickets::default()).await.completed), (0, 1));
 }
 
 #[tokio::test]

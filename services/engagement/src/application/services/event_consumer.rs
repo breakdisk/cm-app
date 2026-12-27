@@ -22,7 +22,7 @@
 //!   omnideliv.vendor.leg.received    → "vendor_order_received" → WhatsApp + SMS     (the store, verified phone only)
 
 use tracing::{error, info, warn};
-use crate::application::services::notification_service::{consent_addresses, NotificationService};
+use crate::application::services::notification_service::NotificationService;
 use crate::domain::entities::notification::NotificationPriority;
 use crate::infrastructure::cache::{Suppression, SuppressionCache};
 use crate::infrastructure::db::consent::ConsentDb;
@@ -1407,19 +1407,35 @@ pub async fn handle_campaign_triggered(
         }
 
         // Before the send row: it is also the customer's inbox copy.
-        match consents.allowed(tenant_id, &consent_addresses(notif_channel, &recipient)).await {
-            Ok(true) => {}
-            Ok(false) => {
-                info!(campaign_id = %campaign_id, customer_id = %customer_id, "Campaign send skipped — no yes to marketing");
-                total_skipped += 1;
-                continue;
-            }
+        let (phone, email) = (r["phone"].as_str().unwrap_or(""), r["email"].as_str().unwrap_or(""));
+        let yes = match consents.yes_among(tenant_id, &[phone.to_owned(), email.to_owned()]).await {
+            Ok(yes) => yes,
             Err(e) => {
                 warn!(campaign_id = %campaign_id, customer_id = %customer_id, err = %e, "Campaign send skipped — consent could not be read");
                 total_skipped += 1;
                 continue;
             }
-        }
+        };
+        let said_yes = |address: &str| yes.iter().any(|y| y == address);
+        let permitted = match channel_str {
+            "whatsapp" | "sms" | "email" => said_yes(&recipient).then_some(recipient),
+            // Only to the devices of an address with a yes.
+            "push" => crate::infrastructure::channels::push::Recipient::contact(
+                tenant_id,
+                if said_yes(phone) { phone } else { "" },
+                if said_yes(email) { email } else { "" },
+            ),
+            // A social id is not one a customer says yes for.
+            _ => None,
+        };
+        let recipient = match permitted {
+            Some(recipient) => recipient,
+            None => {
+                info!(campaign_id = %campaign_id, customer_id = %customer_id, "Campaign send skipped — no yes to marketing");
+                total_skipped += 1;
+                continue;
+            }
+        };
 
         // Persist a campaign_sends row before dispatching.
         let send_id = match db.insert_campaign_send(
@@ -1501,12 +1517,11 @@ pub async fn handle_campaign_triggered(
                 &notification.rendered_body,
             );
             let deep_link = data["variables"]["deep_link"].as_str().filter(|s| !s.is_empty());
-            // The address the send went to; for push and the social channels,
-            // the profile's phone or email, so a push campaign reaches the inbox too.
+            // The address the send went to; for push, the phone or email that
+            // said yes, so a push campaign reaches the inbox too.
             let address = match channel_str {
-                "email" | "sms" | "whatsapp" => normalise_address(&recipient),
-                _ => r["phone"].as_str().and_then(normalise_address)
-                    .or_else(|| r["email"].as_str().and_then(normalise_address)),
+                "push" => yes.first().and_then(|a| normalise_address(a)),
+                _ => normalise_address(&recipient),
             };
             if let Err(e) = db
                 .set_campaign_send_inbox(send_id, tenant_id, &title, &inbox_body, deep_link, address.as_deref())
