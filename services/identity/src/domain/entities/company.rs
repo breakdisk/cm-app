@@ -89,6 +89,9 @@ pub struct Company {
     pub currency: Option<String>,
     pub review_note: Option<String>,
     pub restriction_note: Option<String>,
+    /// Set in the answer to a change: whether the gateway has been told.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub in_effect: Option<bool>,
 }
 
 /// One platform change to a company, as its history shows it.

@@ -19,6 +19,20 @@ info:
     | Growth | 300 |
     | Enterprise | 2000 |
 
+    **Sessions and company states** — refusals below answer
+    `{"error":{"code","message"}}`:
+    - `403 PLATFORM_SESSION` a platform session outside `/v1/platform`
+    - `403 COMPANY_SESSION` a company session on `/v1/platform` or below
+    - `403 COMPANY_UNDER_REVIEW` a company that is not approved yet, outside
+      `GET /v1/tenants/me`, `GET /v1/tenants/me/branding`,
+      `POST /v1/tenants/me/finalize`, `POST /v1/auth/verify-email`,
+      `POST /v1/auth/send-verification-email` and `/v1/users/me`
+    - `401 COMPANY_CLOSED` a closed company, on every authenticated path
+    - `403 COMPANY_RESTRICTED` a restricted company starting new work
+
+    `/v1/platform` is routed to the identity service. On a public path no token
+    is read, so a platform session is forwarded there like any anonymous request.
+
     **Tenant Context** — include `X-Tenant: <slug>` header on all requests.
     Alternatively, the gateway extracts tenant context from the JWT `tenant_id` claim.
 

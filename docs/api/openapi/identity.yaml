@@ -917,7 +917,7 @@ paths:
           description: The company after the change
           content:
             application/json:
-              schema: { type: object, properties: { data: { $ref: "#/components/schemas/PlatformCompany" } } }
+              schema: { type: object, properties: { data: { $ref: "#/components/schemas/PlatformChangedCompany" } } }
         "401": { description: "Missing or invalid token" }
         "403": { description: "A company session, a person who was removed, or a level that may not do this" }
         "404": { description: "Unknown" }
@@ -941,7 +941,7 @@ paths:
           description: The company after the change
           content:
             application/json:
-              schema: { type: object, properties: { data: { $ref: "#/components/schemas/PlatformCompany" } } }
+              schema: { type: object, properties: { data: { $ref: "#/components/schemas/PlatformChangedCompany" } } }
         "401": { description: "Missing or invalid token" }
         "403": { description: "A company session, a person who was removed, or a level that may not do this" }
         "404": { description: "Unknown" }
@@ -965,7 +965,7 @@ paths:
           description: The company after the change
           content:
             application/json:
-              schema: { type: object, properties: { data: { $ref: "#/components/schemas/PlatformCompany" } } }
+              schema: { type: object, properties: { data: { $ref: "#/components/schemas/PlatformChangedCompany" } } }
         "401": { description: "Missing or invalid token" }
         "403": { description: "A company session, a person who was removed, or a level that may not do this" }
         "404": { description: "Unknown" }
@@ -989,7 +989,7 @@ paths:
           description: The company after the change
           content:
             application/json:
-              schema: { type: object, properties: { data: { $ref: "#/components/schemas/PlatformCompany" } } }
+              schema: { type: object, properties: { data: { $ref: "#/components/schemas/PlatformChangedCompany" } } }
         "401": { description: "Missing or invalid token" }
         "403": { description: "A company session, a person who was removed, or a level that may not do this" }
         "404": { description: "Unknown" }
@@ -1013,7 +1013,7 @@ paths:
           description: The company after the change
           content:
             application/json:
-              schema: { type: object, properties: { data: { $ref: "#/components/schemas/PlatformCompany" } } }
+              schema: { type: object, properties: { data: { $ref: "#/components/schemas/PlatformChangedCompany" } } }
         "401": { description: "Missing or invalid token" }
         "403": { description: "A company session, a person who was removed, or a level that may not do this" }
         "404": { description: "Unknown" }
@@ -1037,7 +1037,7 @@ paths:
           description: The company after the change
           content:
             application/json:
-              schema: { type: object, properties: { data: { $ref: "#/components/schemas/PlatformCompany" } } }
+              schema: { type: object, properties: { data: { $ref: "#/components/schemas/PlatformChangedCompany" } } }
         "401": { description: "Missing or invalid token" }
         "403": { description: "A company session, a person who was removed, or a level that may not do this" }
         "404": { description: "Unknown" }
@@ -1217,6 +1217,13 @@ components:
             currency: { type: [string, "null"] }
             review_note: { type: [string, "null"] }
             restriction_note: { type: [string, "null"] }
+    PlatformChangedCompany:
+      allOf:
+        - $ref: "#/components/schemas/PlatformCompany"
+        - type: object
+          required: [in_effect]
+          properties:
+            in_effect: { type: boolean, description: "Covers restricted and closed only: whether the gateway already applies them as now stored. When false the change is saved and takes effect once the list is published, which is retried every minute. An approval shows when the applicant's session is next renewed, whatever this says." }
     PlatformHistoryEntry:
       type: object
       properties:

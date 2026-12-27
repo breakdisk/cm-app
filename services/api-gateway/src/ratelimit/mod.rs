@@ -12,6 +12,8 @@
 //!
 //! Table diners carry a tenant id but are not counted against it -- see
 //! [`diner_bucket`].
+//!
+//! Platform staff have no company; each is counted on their own.
 
 use std::{
     future::Future,
@@ -62,13 +64,15 @@ pub async fn check_rate_limit(
 
 /// Bump a window counter. Returns (count, seconds until the key expires).
 async fn increment(redis: &mut impl AsyncCommands, key: &str) -> anyhow::Result<(u64, u64)> {
-    let count: u64 = redis.incr(key, 1u64).await?;
-    if count == 1 {
-        // New window — set TTL
-        let _: () = redis.expire(key, WINDOW_SECONDS as i64).await?;
-    }
-
-    let ttl: i64 = redis.ttl(key).await.unwrap_or(WINDOW_SECONDS as i64);
+    // One transaction, so a caller that stops waiting cannot leave a counter
+    // without an expiry. NX: only the first hit of a window starts its clock.
+    let (count, ttl): (u64, i64) = redis::pipe()
+        .atomic()
+        .cmd("SET").arg(key).arg(0).arg("EX").arg(WINDOW_SECONDS).arg("NX").ignore()
+        .incr(key, 1u64)
+        .ttl(key)
+        .query_async(redis)
+        .await?;
     Ok((count, ttl.max(0) as u64))
 }
 
@@ -102,6 +106,8 @@ const DINER_SESSION_LIMIT: u64 = 60;
 // One token does not name its venue, so this is all of a tenant's diners. 200
 // active diners at about 15 calls a minute is 3000; twice that for a rush.
 const DINER_TENANT_LIMIT: u64 = 6_000;
+
+const STAFF_LIMIT: u64 = 500;
 
 /// Server-side callers put many users behind one address.
 const SERVER_CALLER_FACTOR: u64 = 10;
@@ -254,6 +260,15 @@ pub fn diner_bucket(tenant_id: &str, session_id: Uuid) -> PublicBucket {
             format!("ratelimit:diner:tenant:{tenant_id}:{window}"),
             DINER_TENANT_LIMIT,
         )),
+    }
+}
+
+/// The counter for one platform staff member, from a verified token.
+pub fn staff_bucket(staff_id: Uuid) -> PublicBucket {
+    PublicBucket {
+        key: format!("ratelimit:platform:{staff_id}:{}", current_window()),
+        limit: STAFF_LIMIT,
+        platform: None,
     }
 }
 
@@ -429,6 +444,64 @@ mod tests {
             *n += 1;
             Ok((*n, 42))
         }
+    }
+
+    /// What one counted hit sends, from a stand-in that answers a transaction.
+    async fn sent_for_one_hit() -> (Vec<String>, (u64, u64)) {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let url = format!("redis://{}/", listener.local_addr().expect("addr"));
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let record = seen.clone();
+        tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.expect("accept");
+            let (read, mut write) = socket.into_split();
+            let mut read = BufReader::new(read);
+            loop {
+                let mut line = String::new();
+                if read.read_line(&mut line).await.unwrap_or(0) == 0 {
+                    return;
+                }
+                let parts: usize = line.trim().trim_start_matches('*').parse().expect("array");
+                let mut args = Vec::with_capacity(parts);
+                for _ in 0..parts {
+                    let mut len = String::new();
+                    read.read_line(&mut len).await.expect("length");
+                    let len: usize = len.trim().trim_start_matches('$').parse().expect("bulk");
+                    let mut bytes = vec![0; len + 2];
+                    read.read_exact(&mut bytes).await.expect("bytes");
+                    bytes.truncate(len);
+                    args.push(String::from_utf8(bytes).expect("utf8"));
+                }
+                let reply = match args[0].as_str() {
+                    "CLIENT" | "MULTI" => "+OK\r\n",
+                    "EXEC" => "*3\r\n+OK\r\n:7\r\n:42\r\n",
+                    _ => "+QUEUED\r\n",
+                };
+                if args[0] != "CLIENT" {
+                    record.lock().expect("lock").push(args.join(" "));
+                }
+                if write.write_all(reply.as_bytes()).await.is_err() {
+                    return;
+                }
+            }
+        });
+        let client = redis::Client::open(url).expect("redis url");
+        let mut conn = client.get_multiplexed_async_connection().await.expect("connect");
+        let answer = tokio::time::timeout(std::time::Duration::from_secs(5), increment(&mut conn, "k"))
+            .await
+            .expect("did not return")
+            .expect("increment");
+        let seen = seen.lock().expect("lock").clone();
+        (seen, answer)
+    }
+
+    #[tokio::test]
+    async fn a_counter_gets_its_expiry_in_the_same_transaction_as_the_hit() {
+        let (sent, answer) = sent_for_one_hit().await;
+        assert_eq!(sent, ["MULTI", "SET k 0 EX 60 NX", "INCRBY k 1", "TTL k", "EXEC"]);
+        assert_eq!(answer, (7, 42));
     }
 
     #[tokio::test]

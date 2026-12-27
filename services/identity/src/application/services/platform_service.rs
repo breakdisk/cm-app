@@ -1,7 +1,7 @@
 //! What platform staff do with companies, people and settings. Who may do what
 //! is decided here, from the level stored for the person.
 
-use std::sync::Arc;
+use std::{future::Future, sync::Arc};
 
 use chrono::{DateTime, Days, NaiveDate, Utc};
 use logisticos_errors::{AppError, AppResult};
@@ -20,7 +20,10 @@ use crate::{
         ChangeOutcome, Company, CompanyChange, CompanyState, CompanySummary, HistoryEntry,
         PlatformActor, StaffLevel,
     },
-    infrastructure::db::{PlatformRepo, StaffMember, StaffOutcome},
+    infrastructure::{
+        cache::company_blocks::CompanyBlocks,
+        db::{PlatformRepo, StaffMember, StaffOutcome},
+    },
 };
 
 const TRIAL_DAYS: u64 = 30;
@@ -93,14 +96,29 @@ fn staff_answer(outcome: StaffOutcome, id: Option<Uuid>) -> AppResult<StaffMembe
     }
 }
 
+/// Run the publish in its own task, so it ends even if the caller has gone.
+async fn published(
+    company: Uuid,
+    publish: impl Future<Output = anyhow::Result<()>> + Send + 'static,
+) -> bool {
+    let failed = match tokio::spawn(publish).await {
+        Ok(Ok(())) => return true,
+        Ok(Err(e)) => e,
+        Err(e) => e.into(),
+    };
+    tracing::warn!(tenant_id = %company, error = %failed, "Blocked companies not published");
+    false
+}
+
 pub struct PlatformService {
     repo: Arc<PlatformRepo>,
     kafka: Arc<KafkaProducer>,
+    blocks: Arc<CompanyBlocks>,
 }
 
 impl PlatformService {
-    pub fn new(repo: Arc<PlatformRepo>, kafka: Arc<KafkaProducer>) -> Self {
-        Self { repo, kafka }
+    pub fn new(repo: Arc<PlatformRepo>, kafka: Arc<KafkaProducer>, blocks: Arc<CompanyBlocks>) -> Self {
+        Self { repo, kafka, blocks }
     }
 
     pub async fn companies(
@@ -205,7 +223,10 @@ impl PlatformService {
         match self.repo.change(actor, id, change).await.map_err(AppError::Internal)? {
             ChangeOutcome::Done(company) => {
                 tracing::info!(tenant_id = %id, staff_id = %actor.id, action, "Company changed");
-                Ok(*company)
+                // The change is saved; a failed publish is retried by the loop.
+                let blocks = Arc::clone(&self.blocks);
+                let in_effect = published(id, async move { blocks.publish().await }).await;
+                Ok(Company { in_effect: Some(in_effect), ..*company })
             }
             ChangeOutcome::WrongState(state) => Err(AppError::Conflict(format!(
                 "This cannot be done while the company is {}.",
@@ -277,6 +298,28 @@ mod tests {
         for bad in ["2030-01-09", "10/01/2030", "2030-13-01", ""] {
             assert!(trial_end(bad, today).is_err(), "{bad}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_publish_finishes_when_the_caller_is_gone() {
+        let (go, waits) = tokio::sync::oneshot::channel::<()>();
+        let (done, finished) = tokio::sync::oneshot::channel::<()>();
+        let caller = tokio::spawn(published(Uuid::nil(), async move {
+            waits.await?;
+            done.send(()).map_err(|()| anyhow::anyhow!("nobody listening"))
+        }));
+        tokio::task::yield_now().await;
+        caller.abort();
+        assert!(caller.await.is_err(), "the caller is gone");
+        go.send(()).expect("the publish is still waiting");
+        finished.await.expect("and finishes");
+    }
+
+    #[tokio::test]
+    async fn a_publish_that_fails_or_panics_is_not_in_effect() {
+        assert!(published(Uuid::nil(), async { Ok(()) }).await);
+        assert!(!published(Uuid::nil(), async { Err(anyhow::anyhow!("no")) }).await);
+        assert!(!published(Uuid::nil(), async { panic!("boom") }).await);
     }
 
     #[test]

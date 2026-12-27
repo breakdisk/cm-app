@@ -49,6 +49,9 @@ upstream = "identity"
 prefix = "/v1/team"
 upstream = "identity"
 [[routes]]
+prefix = "/v1/platform"        # platform staff; company sessions are refused at the gateway
+upstream = "identity"
+[[routes]]
 prefix = "/v1/audit-log"
 upstream = "identity"
 [[routes]]

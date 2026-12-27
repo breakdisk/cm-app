@@ -91,6 +91,10 @@ fn app(pool: &PgPool, push_pool: PgPool, redis: &str) -> Router {
         platform_service: Arc::new(logisticos_identity::application::services::PlatformService::new(
             Arc::new(PlatformRepo::new(pool.clone())),
             Arc::new(KafkaProducer::new("localhost:1").expect("producer")),
+            Arc::new(logisticos_identity::infrastructure::cache::company_blocks::CompanyBlocks::new(
+                Arc::new(PlatformRepo::new(pool.clone())),
+                "redis://127.0.0.1:9999",
+            ).expect("redis url")),
         )),
         platform_auth: Arc::new(logisticos_identity::application::services::PlatformAuthService::new(
             Arc::new(PgPlatformStaffRepository::new(pool.clone())),

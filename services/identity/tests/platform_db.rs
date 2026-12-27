@@ -10,6 +10,7 @@ use http_body_util::BodyExt;
 use logisticos_auth::{claims::Claims, jwt::JwtService, rbac::default_permissions_for_role};
 use logisticos_errors::{AppError, AppResult};
 use logisticos_events::{producer::KafkaProducer, topics::TENANT_FINALIZED};
+use redis::AsyncCommands;
 use logisticos_identity::api::http::{router, AppState};
 use logisticos_identity::application::commands::{
     AddStaffCommand, ApproveCompanyCommand, ChangeStaffCommand, CloseCompanyCommand, ReasonCommand,
@@ -21,7 +22,11 @@ use logisticos_identity::application::services::{
 };
 use logisticos_identity::domain::entities::{Company, CompanyState, PlatformActor, StaffLevel};
 use logisticos_identity::domain::repositories::PlatformStaffRepository;
-use logisticos_identity::infrastructure::{cache::RedisCache, db::*, external::email::LogEmailAdapter};
+use logisticos_identity::infrastructure::{
+    cache::{company_blocks::{CompanyBlocks, BLOCKED_COMPANIES}, RedisCache},
+    db::*,
+    external::email::LogEmailAdapter,
+};
 use rdkafka::consumer::{BaseConsumer, Consumer};
 use rdkafka::mocking::MockCluster;
 use sqlx::PgPool;
@@ -44,6 +49,19 @@ struct World {
     _broker: MockCluster<'static, rdkafka::producer::DefaultProducerContext>,
 }
 
+const NO_REDIS: &str = "redis://127.0.0.1:9999";
+
+fn blocks(pool: &PgPool, url: &str) -> Arc<CompanyBlocks> {
+    Arc::new(CompanyBlocks::new(Arc::new(PlatformRepo::new(pool.clone())), url).expect("redis url"))
+}
+
+/// Unset is allowed on a developer's machine only.
+fn redis_url() -> Option<String> {
+    let url = std::env::var("REDIS_URL").ok();
+    assert!(url.is_some() || std::env::var("CI").is_err(), "REDIS_URL is unset while CI is set.");
+    url
+}
+
 async fn world() -> Option<World> {
     let Ok(db) = std::env::var("DATABASE_URL") else {
         assert!(std::env::var("CI").is_err(), "DATABASE_URL is unset while CI is set; these tests must not be skipped here.");
@@ -57,6 +75,7 @@ async fn world() -> Option<World> {
     let service = PlatformService::new(
         Arc::new(PlatformRepo::new(pool.clone())),
         Arc::new(KafkaProducer::new(&brokers).expect("producer")),
+        blocks(&pool, &redis_url().unwrap_or_else(|| NO_REDIS.into())),
     );
     Some(World { service, pool, brokers, _broker: broker })
 }
@@ -134,7 +153,11 @@ fn app(pool: &PgPool, jwt: Arc<JwtService>) -> Arc<AppState> {
         api_key_service: Arc::new(ApiKeyService::new(Arc::new(PgApiKeyRepository::new(pool.clone())))),
         invitation_service: invitations,
         platform_auth,
-        platform_service: Arc::new(PlatformService::new(Arc::new(PlatformRepo::new(pool.clone())), kafka)),
+        platform_service: Arc::new(PlatformService::new(
+            Arc::new(PlatformRepo::new(pool.clone())),
+            kafka,
+            blocks(pool, NO_REDIS),
+        )),
         jwt,
         reset_token_repo: reset_tokens,
         email_verification_token_repo: verification_tokens,
@@ -695,4 +718,92 @@ async fn the_company_cannot_read_the_platform_log() {
         .map(|e| e["action"].as_str().expect("action"))
         .collect();
     assert_eq!(actions, ["tenant.updated"]);
+}
+
+#[tokio::test]
+async fn publish_rebuilds_a_lost_hash() {
+    let (Some(w), Some(url)) = (world().await, redis_url()) else { return };
+    let owner = w.owner().await;
+    let (restricted, closed) = (w.company(Restricted).await, w.company(Closed).await);
+    let (active, draft) = (w.company(Active).await, w.company(Draft).await);
+    let suspended = w.company(Active).await;
+    sqlx::query("UPDATE identity.tenants SET status = 'suspended', restricted_at = now() WHERE id = $1")
+        .bind(suspended).execute(&w.pool).await.expect("suspend");
+
+    let redis = redis::Client::open(url.as_str()).expect("redis url");
+    let mut conn = redis.get_multiplexed_async_connection().await.expect("redis");
+    let publisher = blocks(&w.pool, &url);
+    let word = |id: Uuid| {
+        let mut conn = conn.clone();
+        async move {
+            conn.hget::<_, _, Option<String>>(BLOCKED_COMPANIES, id.to_string()).await.expect("hget")
+        }
+    };
+
+    publisher.publish().await.expect("publish");
+    conn.clone().del::<_, ()>(BLOCKED_COMPANIES).await.expect("lose the hash");
+    publisher.publish().await.expect("publish again");
+    for (id, expected) in [
+        (restricted, Some("restricted")),
+        (closed, Some("closed")),
+        (suspended, Some("closed")),
+        (active, None),
+        (draft, None),
+    ] {
+        assert_eq!(word(id).await.as_deref(), expected);
+    }
+
+    // A change publishes by itself and says so.
+    let reopened = w.service.reopen(&owner, restricted, because("Paid")).await.expect("reopen");
+    assert_eq!(reopened.in_effect, Some(true));
+    assert_eq!(word(restricted).await, None);
+    conn.del::<_, ()>(BLOCKED_COMPANIES).await.expect("clear");
+}
+
+#[tokio::test]
+async fn a_change_is_kept_when_it_cannot_be_published() {
+    let Some(w) = world().await else { return };
+    let owner = w.owner().await;
+    let id = w.company(Active).await;
+    let pool = &w.pool;
+    let service = PlatformService::new(
+        Arc::new(PlatformRepo::new(pool.clone())),
+        Arc::new(KafkaProducer::new(&w.brokers).expect("producer")),
+        blocks(pool, NO_REDIS),
+    );
+    let company = service.restrict(&owner, id, because("Unpaid")).await.expect("restrict");
+    assert_eq!(company.in_effect, Some(false));
+    assert_eq!(w.read(id).await.summary.state, Restricted);
+}
+
+/// A database number of its own, so no other test's publish restores the hash.
+fn other_keyspace(url: &str) -> String {
+    let (scheme, rest) = url.split_once("://").expect("redis url");
+    let host = rest.split('/').next().unwrap_or(rest);
+    format!("{scheme}://{host}/7")
+}
+
+#[tokio::test]
+async fn the_loop_brings_a_lost_hash_back() {
+    let (Some(w), Some(url)) = (world().await, redis_url()) else { return };
+    let url = other_keyspace(&url);
+    let id = w.company(Restricted).await;
+    let redis = redis::Client::open(url.as_str()).expect("redis url");
+    let mut conn = redis.get_multiplexed_async_connection().await.expect("redis");
+    conn.del::<_, ()>(BLOCKED_COMPANIES).await.expect("clear");
+
+    let running = tokio::spawn(blocks(&w.pool, &url).keep_published(Duration::from_millis(50)));
+    // Twice: the first write, then again after the hash is lost.
+    for _ in 0..2 {
+        let back = async {
+            while conn.hget::<_, _, Option<String>>(BLOCKED_COMPANIES, id.to_string()).await.expect("hget")
+                .as_deref() != Some("restricted")
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), back).await.expect("not published");
+        conn.del::<_, ()>(BLOCKED_COMPANIES).await.expect("lose the hash");
+    }
+    running.abort();
 }

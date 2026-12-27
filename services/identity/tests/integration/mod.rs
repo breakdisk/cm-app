@@ -735,6 +735,10 @@ fn build_app(
     let platform_service = Arc::new(PlatformService::new(
         Arc::new(PlatformRepo::new(fake_pool.clone())),
         Arc::clone(&kafka),
+        Arc::new(logisticos_identity::infrastructure::cache::company_blocks::CompanyBlocks::new(
+            Arc::new(PlatformRepo::new(fake_pool.clone())),
+            "redis://127.0.0.1:9999",
+        ).expect("redis url")),
     ));
 
     let state = Arc::new(AppState {

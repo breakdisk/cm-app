@@ -344,47 +344,6 @@ pub struct SendPhoneCodeCommand {
     pub phone_number: String,
 }
 
-#[cfg(test)]
-mod otp_identifier {
-    use super::*;
-
-    fn send(phone: Option<&str>, email: Option<&str>) -> Option<String> {
-        OtpSendCommand {
-            phone_number: phone.map(str::to_owned),
-            email: email.map(str::to_owned),
-            tenant_slug: None,
-            role: None,
-        }
-        .otp_key_id()
-    }
-
-    fn verify(phone: Option<&str>, email: Option<&str>) -> Option<String> {
-        OtpVerifyCommand {
-            phone_number: phone.map(str::to_owned),
-            email: email.map(str::to_owned),
-            otp_code: "000000".into(),
-            tenant_slug: None,
-            role: None,
-        }
-        .otp_key_id()
-    }
-
-    #[test]
-    fn formats_of_one_phone_or_email_share_a_key() {
-        assert_eq!(send(Some("+63 (917) 123-4567"), None), verify(Some("639171234567"), None));
-        assert_eq!(send(None, Some(" Ana@Example.com ")), verify(None, Some("ana@example.com")));
-        assert_eq!(send(Some("+639171234567"), None).as_deref(), Some("+639171234567"));
-    }
-
-    #[test]
-    fn exactly_one_identifier_is_required() {
-        for f in [send, verify] {
-            assert_eq!(f(None, None), None);
-            assert_eq!(f(Some("+639171234567"), Some("ana@example.com")), None);
-        }
-    }
-}
-
 // ── Platform staff ───────────────────────────────────────────
 
 /// All fields are optional; only an owner may send any of them.
@@ -439,4 +398,45 @@ pub struct ChangeStaffCommand {
 #[serde(deny_unknown_fields)]
 pub struct PlatformSettingsCommand {
     pub review_new_companies: bool,
+}
+
+#[cfg(test)]
+mod otp_identifier {
+    use super::*;
+
+    fn send(phone: Option<&str>, email: Option<&str>) -> Option<String> {
+        OtpSendCommand {
+            phone_number: phone.map(str::to_owned),
+            email: email.map(str::to_owned),
+            tenant_slug: None,
+            role: None,
+        }
+        .otp_key_id()
+    }
+
+    fn verify(phone: Option<&str>, email: Option<&str>) -> Option<String> {
+        OtpVerifyCommand {
+            phone_number: phone.map(str::to_owned),
+            email: email.map(str::to_owned),
+            otp_code: "000000".into(),
+            tenant_slug: None,
+            role: None,
+        }
+        .otp_key_id()
+    }
+
+    #[test]
+    fn formats_of_one_phone_or_email_share_a_key() {
+        assert_eq!(send(Some("+63 (917) 123-4567"), None), verify(Some("639171234567"), None));
+        assert_eq!(send(None, Some(" Ana@Example.com ")), verify(None, Some("ana@example.com")));
+        assert_eq!(send(Some("+639171234567"), None).as_deref(), Some("+639171234567"));
+    }
+
+    #[test]
+    fn exactly_one_identifier_is_required() {
+        for f in [send, verify] {
+            assert_eq!(f(None, None), None);
+            assert_eq!(f(Some("+639171234567"), Some("ana@example.com")), None);
+        }
+    }
 }

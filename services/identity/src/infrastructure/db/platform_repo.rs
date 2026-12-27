@@ -109,6 +109,7 @@ impl CompanyRow {
             currency: self.currency,
             review_note: self.review_note,
             restriction_note: self.restriction_note,
+            in_effect: None,
         }
     }
 }
@@ -245,6 +246,15 @@ impl PlatformRepo {
                 created_at: r.created_at,
             })
             .collect())
+    }
+
+    /// Every restricted or closed company, with its state.
+    pub async fn blocked_companies(&self) -> anyhow::Result<Vec<(Uuid, String)>> {
+        let sql = format!(
+            "SELECT id, state FROM (SELECT t.id, {STATE} AS state FROM identity.tenants t) AS companies
+              WHERE state IN ('restricted', 'closed')"
+        );
+        Ok(sqlx::query_as::<_, (Uuid, String)>(&sql).fetch_all(&self.pool).await?)
     }
 
     /// Lock the company, check its state, then write the columns and the

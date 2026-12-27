@@ -2,6 +2,7 @@ use std::sync::Arc;
 use sqlx::postgres::PgPoolOptions;
 use anyhow::Context;
 use crate::config::Config;
+use crate::infrastructure::cache::company_blocks::{CompanyBlocks, REPUBLISH_EVERY};
 use crate::application::services::{AuthService, TenantService, ApiKeyService, InvitationService, ProfileService, PlatformAuthService, PlatformService};
 use crate::infrastructure::db::{PgTenantRepository, PgBrandingRepository, PgUserRepository, PgApiKeyRepository, PgPasswordResetTokenRepository, PgEmailVerificationTokenRepository, PgAuthIdentityRepository, PgAuditLogRepository, PgPickupAddressRepository, PgDriverInviteTokenRepository, PgPricingFeatureRepository, PgPartnerMembershipRepository, PgInvitationRepository, PgPlatformStaffRepository, PlatformRepo};
 use crate::infrastructure::external::{SesEmailAdapter, LogEmailAdapter};
@@ -111,9 +112,18 @@ pub async fn run() -> anyhow::Result<()> {
         Arc::clone(&jwt),
     ));
 
+    // The gateway reads which companies are restricted or closed from Redis.
+    let platform_repo = Arc::new(PlatformRepo::new(pool.clone()));
+    let company_blocks = Arc::new(
+        CompanyBlocks::new(Arc::clone(&platform_repo), &cfg.redis.url)
+            .context("Failed to connect Redis")?,
+    );
+    tokio::spawn(Arc::clone(&company_blocks).keep_published(REPUBLISH_EVERY));
+
     let platform_service = Arc::new(PlatformService::new(
-        Arc::new(PlatformRepo::new(pool.clone())),
+        platform_repo,
         Arc::clone(&kafka),
+        company_blocks,
     ));
 
     // 9. Application services — depend only on repository traits, not DB types
