@@ -3806,3 +3806,33 @@ mod platform {
         }
     }
 }
+
+mod audit_log {
+    use super::*;
+    use logisticos_auth::rbac::default_permissions_for_role;
+
+    // That an admin reads it is tested in platform_db.rs, which has a database.
+    #[tokio::test]
+    async fn only_who_manages_users_reads_it() {
+        let (server, jwt) = build_test_server(
+            Arc::new(InMemoryTenantRepository::new()),
+            Arc::new(InMemoryUserRepository::new()),
+            Arc::new(InMemoryApiKeyRepository::new()),
+        );
+        for role in [
+            "driver", "customer", "merchant", "merchant_owner", "vendor", "partner", "dispatcher",
+            "finance", "readonly", "hub_scanner", "store_manager", "store_clerk",
+        ] {
+            let permissions = default_permissions_for_role(role).iter().map(|p| p.to_string()).collect();
+            let token = jwt.issue_access_token(Claims::new(
+                uuid::Uuid::new_v4(), uuid::Uuid::new_v4(), "audit-co".into(), "starter".into(),
+                format!("{role}@audit.test"), vec![role.into()], permissions, 3600,
+            )).expect("token");
+
+            let r = server.get("/v1/audit-log")
+                .add_header(axum::http::header::AUTHORIZATION, format!("Bearer {token}").parse().unwrap())
+                .await;
+            assert_eq!(r.status_code(), 403, "{role}");
+        }
+    }
+}
