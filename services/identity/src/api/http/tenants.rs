@@ -10,13 +10,14 @@ use crate::{
     infrastructure::db::NewAuditEntry,
 };
 
-/// Finalize the caller's own tenant (promote `draft` → `active`).
+/// The caller's own application. A draft becomes `active`, or stays `draft`
+/// while the platform reviews it.
 ///
 /// Reached via `POST /v1/tenants/me/finalize` — the draft-tenant JWT minted
 /// at Firebase exchange time grants `tenants:update-self`, so this is the
-/// only tenant-mutating route the onboarding user can reach. After success,
-/// the client should call `/api/auth/refresh` to receive a JWT with the
-/// full role-based permission set.
+/// only tenant-mutating route the onboarding user can reach. When the answer
+/// says `active`, the client should call `/api/auth/refresh` to receive a JWT
+/// with the full role-based permission set.
 pub async fn finalize_self(
     AuthClaims(claims): AuthClaims,
     State(state): State<Arc<AppState>>,
@@ -35,7 +36,7 @@ pub async fn finalize_self(
     })))
 }
 
-/// GET /v1/tenants/me — returns the caller's own tenant. Read-only, no
+/// GET /v1/tenants/me — returns the caller's own tenant and its standing. Read-only, no
 /// permission gate beyond a valid JWT (every authenticated user can see
 /// the tenant they belong to). Used by admin Settings → General to render
 /// the editable profile form.
@@ -51,7 +52,23 @@ pub async fn get_self(
             resource: "Tenant",
             id: tenant_id.inner().to_string(),
         })?;
-    Ok(Json(serde_json::json!({ "data": tenant })))
+    let standing = state.tenant_service.standing(&tenant_id).await?;
+    let mut data = serde_json::json!(tenant);
+    data["standing"] = serde_json::json!(standing);
+    Ok(Json(serde_json::json!({ "data": data })))
+}
+
+/// `GET /v1/internal/companies/:id/standing`
+pub async fn standing_internal(
+    Path(id): Path<Uuid>,
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let tenant_id = logisticos_types::TenantId::from_uuid(id);
+    let standing = state.tenant_service.standing(&tenant_id).await?;
+    Ok(Json(serde_json::json!({
+        "state": standing.state,
+        "takes_new_work": standing.state.takes_new_work(),
+    })))
 }
 
 /// `GET /v1/tenants/me/vendor-signup`

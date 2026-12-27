@@ -1,6 +1,7 @@
 pub mod api_key;
 pub mod auth_identity;
 pub mod branding;
+pub mod company;
 pub mod invitation;
 pub mod partner_membership;
 pub mod pickup_address;
@@ -11,6 +12,7 @@ pub mod user;
 pub use api_key::ApiKey;
 pub use auth_identity::{AuthIdentity, AuthProvider};
 pub use branding::Branding;
+pub use company::{CompanyState, Standing};
 pub use invitation::{email_hint, Invitation, InvitationState, INVITABLE_ROLES, INVITATION_DAYS, VENDOR_ROLE};
 pub use partner_membership::{platform_role_for, NewPartnerMembership, PartnerMembership, MEMBERSHIP_ROLES};
 pub use pickup_address::PickupAddress;

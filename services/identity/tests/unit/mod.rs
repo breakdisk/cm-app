@@ -744,3 +744,103 @@ mod rbac_tests {
         assert!(perms.is_empty());
     }
 }
+
+// ---------------------------------------------------------------------------
+// Company state
+// ---------------------------------------------------------------------------
+
+mod company_state_tests {
+    use logisticos_identity::domain::entities::{CompanyState, Tenant, TenantStatus};
+    use logisticos_identity::domain::repositories::SubmitOutcome;
+    use TenantStatus::{Active, Draft, Suspended};
+
+    #[test]
+    fn a_switched_off_company_is_closed() {
+        assert_eq!(CompanyState::of(false, Active, None, false), CompanyState::Closed);
+        assert_eq!(CompanyState::of(false, Draft, Some("waiting"), true), CompanyState::Closed);
+    }
+
+    #[test]
+    fn a_suspended_company_is_closed() {
+        assert_eq!(CompanyState::of(true, Suspended, None, false), CompanyState::Closed);
+    }
+
+    #[test]
+    fn a_draft_waiting_for_review_is_under_review() {
+        assert_eq!(CompanyState::of(true, Draft, Some("waiting"), false), CompanyState::UnderReview);
+    }
+
+    #[test]
+    fn a_draft_turned_down_is_rejected() {
+        assert_eq!(CompanyState::of(true, Draft, Some("rejected"), false), CompanyState::Rejected);
+    }
+
+    #[test]
+    fn a_draft_not_sent_yet_is_a_draft() {
+        assert_eq!(CompanyState::of(true, Draft, None, false), CompanyState::Draft);
+    }
+
+    #[test]
+    fn an_active_company_under_restriction_is_restricted() {
+        assert_eq!(CompanyState::of(true, Active, None, true), CompanyState::Restricted);
+    }
+
+    #[test]
+    fn an_active_company_is_active() {
+        assert_eq!(CompanyState::of(true, Active, None, false), CompanyState::Active);
+    }
+
+    #[test]
+    fn an_active_company_ignores_a_leftover_review() {
+        assert_eq!(CompanyState::of(true, Active, Some("waiting"), false), CompanyState::Active);
+    }
+
+    #[test]
+    fn only_an_active_company_takes_new_work() {
+        use CompanyState as S;
+        for (state, word, takes) in [
+            (S::Draft, "draft", false),
+            (S::UnderReview, "under_review", false),
+            (S::Rejected, "rejected", false),
+            (S::Active, "active", true),
+            (S::Restricted, "restricted", false),
+            (S::Closed, "closed", false),
+        ] {
+            assert_eq!((state.as_str(), state.takes_new_work()), (word, takes));
+            assert_eq!(serde_json::to_value(state).unwrap(), word);
+        }
+    }
+
+    #[test]
+    fn what_sending_the_form_does() {
+        use CompanyState as S;
+        use SubmitOutcome as O;
+        for (state, with_review_off, with_review_on) in [
+            (S::Draft, O::Activated, O::Sent),
+            (S::UnderReview, O::AlreadySent, O::AlreadySent),
+            (S::Rejected, O::Sent, O::Sent),
+            (S::Active, O::Updated, O::Updated),
+            (S::Restricted, O::Updated, O::Updated),
+            (S::Closed, O::Closed, O::Closed),
+        ] {
+            assert_eq!(SubmitOutcome::of(state, false), with_review_off, "{state:?}");
+            assert_eq!(SubmitOutcome::of(state, true), with_review_on, "{state:?}");
+        }
+    }
+
+    #[test]
+    fn closed_means_the_same_on_the_company_and_in_its_state() {
+        for is_active in [true, false] {
+            for status in [Draft, Active, Suspended] {
+                for review in [None, Some("waiting"), Some("rejected")] {
+                    for restricted in [true, false] {
+                        let mut t = Tenant::new("Acme".into(), "acme".into(), "o@example.test".into());
+                        (t.is_active, t.status) = (is_active, status);
+                        let state = CompanyState::of(is_active, status, review, restricted);
+                        assert_eq!(t.is_closed(), state == CompanyState::Closed, "{is_active} {status:?}");
+                    }
+                }
+            }
+        }
+    }
+}

@@ -83,7 +83,9 @@ fn internal_router() -> Router<Arc<AppState>> {
         // The landing app, before and after sign-in.
         .route("/v1/internal/invitations/preview", post(invitations::preview_internal))
         .route("/v1/internal/invitations/for-email", post(invitations::for_email_internal))
-        .route("/v1/internal/vendor-signup/:slug", get(tenants::vendor_signup_internal)),
+        .route("/v1/internal/vendor-signup/:slug", get(tenants::vendor_signup_internal))
+        // Asked by services that take orders without a signed-in user.
+        .route("/v1/internal/companies/:id/standing", get(tenants::standing_internal)),
         InternalGuard::new(secret(), false))
 }
 

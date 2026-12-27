@@ -146,20 +146,20 @@ use logisticos_auth::{
     jwt::JwtService,
     password::hash_password,
 };
-use logisticos_types::{ApiKeyId, TenantId, UserId};
+use logisticos_types::{ApiKeyId, SubscriptionTier, TenantId, UserId};
 
 use logisticos_identity::{
     api::http::{router, AppState},
     application::services::{ApiKeyService, AuthService, InvitationService, ProfileService, TenantService},
     domain::{
         entities::{
-            ApiKey, AuthIdentity, AuthProvider, NewPartnerMembership, PartnerMembership,
-            PricingFeature, Tenant, User,
+            ApiKey, AuthIdentity, AuthProvider, CompanyState, NewPartnerMembership,
+            PartnerMembership, PricingFeature, Standing, Tenant, TenantStatus, User,
         },
         repositories::{
             ApiKeyRepository, AuthIdentityRepository, PartnerBinding, PartnerMembershipRepository,
-            PricingFeatureRepository, TenantRepository, UpsertOutcome, UserRepository,
-            VendorOutcome,
+            PricingFeatureRepository, SubmitOutcome, TenantRepository, UpsertOutcome,
+            UserRepository, VendorOutcome,
         },
     },
     infrastructure::{
@@ -180,6 +180,16 @@ use async_trait::async_trait;
 pub struct InMemoryTenantRepository {
     tenants: Mutex<Vec<Tenant>>,
     taking_vendors: Mutex<Vec<TenantId>>,
+    notes: Mutex<Vec<(TenantId, Notes)>>,
+    review_new_companies: std::sync::atomic::AtomicBool,
+}
+
+/// The columns of a company that are not on `Tenant`.
+#[derive(Clone, Default)]
+struct Notes {
+    review: Option<&'static str>,
+    restricted: bool,
+    restriction_note: Option<String>,
 }
 
 impl Default for InMemoryTenantRepository {
@@ -192,7 +202,32 @@ impl InMemoryTenantRepository {
     }
 
     pub fn with(tenants: Vec<Tenant>) -> Self {
-        Self { tenants: Mutex::new(tenants), taking_vendors: Mutex::default() }
+        Self {
+            tenants: Mutex::new(tenants),
+            taking_vendors: Mutex::default(),
+            notes: Mutex::default(),
+            review_new_companies: Default::default(),
+        }
+    }
+
+    fn review_new_companies(&self) {
+        self.review_new_companies.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn notes(&self, id: &TenantId) -> Notes {
+        let notes = self.notes.lock().unwrap();
+        notes.iter().find(|(t, _)| t == id).map(|(_, n)| n.clone()).unwrap_or_default()
+    }
+
+    fn set_notes(&self, id: &TenantId, value: Notes) {
+        let mut notes = self.notes.lock().unwrap();
+        notes.retain(|(t, _)| t != id);
+        notes.push((id.clone(), value));
+    }
+
+    fn restrict(&self, id: &TenantId, note: &str) {
+        let notes = Notes { restricted: true, restriction_note: Some(note.into()), ..self.notes(id) };
+        self.set_notes(id, notes);
     }
 }
 
@@ -223,8 +258,71 @@ impl TenantRepository for InMemoryTenantRepository {
 
     async fn save(&self, tenant: &Tenant) -> anyhow::Result<()> {
         let mut store = self.tenants.lock().unwrap();
-        store.retain(|t| t.id != tenant.id);
-        store.push(tenant.clone());
+        match store.iter_mut().find(|t| t.id == tenant.id) {
+            Some(t) => {
+                t.name = tenant.name.clone();
+                t.slug = tenant.slug.clone();
+                t.currency = tenant.currency.clone();
+                t.region = tenant.region.clone();
+                t.updated_at = tenant.updated_at;
+            }
+            None => store.push(tenant.clone()),
+        }
+        Ok(())
+    }
+
+    async fn standing(&self, id: &TenantId) -> anyhow::Result<Option<Standing>> {
+        let notes = self.notes(id);
+        let store = self.tenants.lock().unwrap();
+        Ok(store.iter().find(|t| &t.id == id).map(|t| Standing {
+            state: CompanyState::of(t.is_active, t.status, notes.review, notes.restricted),
+            review_note: None,
+            restriction_note: notes.restriction_note.clone(),
+            trial_ends_at: None,
+        }))
+    }
+
+    async fn submit(&self, id: &TenantId, name: &str, currency: &str, region: &str) -> anyhow::Result<SubmitOutcome> {
+        let notes = self.notes(id);
+        let review_on = self.review_new_companies.load(std::sync::atomic::Ordering::SeqCst);
+        let outcome = {
+            let mut store = self.tenants.lock().unwrap();
+            let tenant = store.iter_mut().find(|t| &t.id == id).ok_or_else(|| anyhow::anyhow!("no company"))?;
+            let state = CompanyState::of(tenant.is_active, tenant.status, notes.review, notes.restricted);
+            let outcome = SubmitOutcome::of(state, review_on);
+            if !matches!(outcome, SubmitOutcome::Closed | SubmitOutcome::AlreadySent) {
+                tenant.name = name.into();
+                tenant.currency = Some(currency.into());
+                tenant.region = Some(region.into());
+                if outcome == SubmitOutcome::Activated {
+                    tenant.status = TenantStatus::Active;
+                }
+            }
+            outcome
+        };
+        if outcome == SubmitOutcome::Sent {
+            self.set_notes(id, Notes { review: Some("waiting"), ..notes });
+        }
+        Ok(outcome)
+    }
+
+    async fn rename(&self, id: &TenantId, name: Option<&str>) -> anyhow::Result<bool> {
+        let waiting = self.notes(id).review == Some("waiting");
+        match self.tenants.lock().unwrap().iter_mut().find(|t| &t.id == id) {
+            Some(t) if !(waiting && t.is_draft() && t.is_active) => {
+                if let Some(name) = name {
+                    t.name = name.into();
+                }
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    async fn set_tier(&self, id: &TenantId, tier: SubscriptionTier) -> anyhow::Result<()> {
+        if let Some(t) = self.tenants.lock().unwrap().iter_mut().find(|t| &t.id == id) {
+            t.upgrade_tier(tier);
+        }
         Ok(())
     }
 
@@ -2794,5 +2892,198 @@ mod own_profile_phone {
         let f = fixture("phone-anon", None);
         let resp = f.server.post("/v1/users/me/phone/code").json(&json!({ "phone_number": "+639171234567" })).await;
         assert_eq!(resp.status_code(), 401);
+    }
+}
+
+// ── Company states ──────────────────────────────────────────────────────────
+
+mod company_states {
+    use super::*;
+    use logisticos_errors::AppError;
+    use logisticos_identity::application::commands::FinalizeTenantCommand;
+    use logisticos_events::topics::TENANT_FINALIZED;
+    use rdkafka::consumer::{BaseConsumer, Consumer};
+    use rdkafka::mocking::MockCluster;
+
+    const SECRET: &str = "test-internal-secret";
+
+    fn command() -> FinalizeTenantCommand {
+        FinalizeTenantCommand { business_name: "Acme Cargo".into(), currency: "PHP".into(), region: "PH".into() }
+    }
+
+    fn published(brokers: &str) -> i64 {
+        let consumer: BaseConsumer = rdkafka::ClientConfig::new()
+            .set("bootstrap.servers", brokers)
+            .set("group.id", "count")
+            .create()
+            .expect("consumer");
+        let (low, high) = consumer
+            .fetch_watermarks(TENANT_FINALIZED, 0, std::time::Duration::from_secs(10))
+            .expect("watermarks");
+        high - low
+    }
+
+    /// Sends one application and answers it with how many events went out.
+    async fn finalize(tenants: Arc<InMemoryTenantRepository>, id: &TenantId) -> (Result<Tenant, AppError>, i64) {
+        let cluster = MockCluster::new(1).expect("mock broker");
+        cluster.create_topic(TENANT_FINALIZED, 1, 1).expect("topic");
+        let brokers = cluster.bootstrap_servers();
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://test:test@localhost/test_identity").expect("lazy pool");
+        let service = TenantService::new(
+            tenants,
+            Arc::new(InMemoryUserRepository::new()),
+            Arc::new(logisticos_events::producer::KafkaProducer::new(&brokers).expect("producer")),
+            Arc::new(PgDriverInviteTokenRepository::new(pool)),
+        );
+        let result = service.finalize_self(id, command()).await;
+        (result, published(&brokers))
+    }
+
+    fn draft() -> (Arc<InMemoryTenantRepository>, TenantId) {
+        let tenant = Tenant::new_draft("draft-acme".into(), "o@example.test".into());
+        let id = tenant.id.clone();
+        (Arc::new(InMemoryTenantRepository::with(vec![tenant])), id)
+    }
+
+    #[tokio::test]
+    async fn an_application_activates_and_is_announced_when_review_is_off() {
+        let (tenants, id) = draft();
+        let (result, events) = finalize(tenants, &id).await;
+        assert_eq!(result.expect("finalize").status, TenantStatus::Active);
+        assert_eq!(events, 1);
+    }
+
+    #[tokio::test]
+    async fn an_application_that_waits_is_not_announced_and_is_sent_once() {
+        let (tenants, id) = draft();
+        tenants.review_new_companies();
+        let (result, events) = finalize(tenants.clone(), &id).await;
+        let tenant = result.expect("finalize");
+        assert_eq!((tenant.status, tenant.name.as_str()), (TenantStatus::Draft, "Acme Cargo"));
+        assert_eq!(events, 0);
+
+        let (again, events) = finalize(tenants, &id).await;
+        match again {
+            Err(AppError::Conflict(m)) => assert_eq!(m, "Your application is already being reviewed."),
+            other => panic!("expected a conflict, got {other:?}"),
+        }
+        assert_eq!(events, 0);
+    }
+
+    #[tokio::test]
+    async fn an_active_company_saving_its_details_is_announced_as_before() {
+        let tenant = Tenant::new("Acme".into(), "cs-acme".into(), "o@example.test".into());
+        let id = tenant.id.clone();
+        let tenants = Arc::new(InMemoryTenantRepository::with(vec![tenant]));
+        tenants.review_new_companies();
+        tenants.restrict(&id, "Late payment");
+        let (result, events) = finalize(tenants.clone(), &id).await;
+        assert_eq!(result.expect("finalize").name, "Acme Cargo");
+        assert_eq!(events, 1);
+        assert_eq!(tenants.standing(&id).await.unwrap().unwrap().state, CompanyState::Restricted);
+    }
+
+    #[tokio::test]
+    async fn a_closed_company_cannot_apply() {
+        let mut tenant = Tenant::new_draft("draft-closed".into(), "o@example.test".into());
+        tenant.is_active = false;
+        let id = tenant.id.clone();
+        let tenants = Arc::new(InMemoryTenantRepository::with(vec![tenant]));
+        let (result, events) = finalize(tenants, &id).await;
+        assert!(matches!(result, Err(AppError::BusinessRule(_))), "{result:?}");
+        assert_eq!(events, 0);
+    }
+
+    fn routes() -> (TestClient, Arc<JwtService>, Tenant, Arc<InMemoryTenantRepository>) {
+        std::env::set_var("LOGISTICOS_INTERNAL_SECRET", SECRET);
+        let company = Tenant::new("Acme".into(), "st-acme".into(), "o@example.test".into());
+        let tenants = Arc::new(InMemoryTenantRepository::with(vec![company.clone()]));
+        let (server, jwt) = build_test_server(
+            tenants.clone(),
+            Arc::new(InMemoryUserRepository::new()),
+            Arc::new(InMemoryApiKeyRepository::new()),
+        );
+        (server, jwt, company, tenants)
+    }
+
+    async fn internal(server: &TestClient, path: &str, secret: bool) -> TestResponse {
+        let mut r = server.get(path);
+        if secret {
+            r = r.add_header(
+                axum::http::HeaderName::from_static("x-internal-secret"),
+                axum::http::HeaderValue::from_static(SECRET),
+            );
+        }
+        r.await
+    }
+
+    #[tokio::test]
+    async fn the_standing_of_a_company_is_read_with_the_shared_secret() {
+        let (server, _, company, tenants) = routes();
+        let path = format!("/v1/internal/companies/{}/standing", company.id.inner());
+
+        let r = internal(&server, &path, true).await;
+        assert_eq!(r.status_code(), 200);
+        assert_eq!(r.json::<Value>(), json!({ "state": "active", "takes_new_work": true }));
+
+        tenants.restrict(&company.id, "Late payment");
+        let r = internal(&server, &path, true).await;
+        assert_eq!(r.json::<Value>(), json!({ "state": "restricted", "takes_new_work": false }));
+
+        let unknown = format!("/v1/internal/companies/{}/standing", uuid::Uuid::new_v4());
+        assert_eq!(internal(&server, &unknown, true).await.status_code(), 404);
+        assert_eq!(internal(&server, &path, false).await.status_code(), 401);
+    }
+
+    #[tokio::test]
+    async fn a_company_reads_its_own_standing() {
+        let (server, jwt, company, tenants) = routes();
+        tenants.restrict(&company.id, "Late payment");
+        let token = mint_admin_token(&jwt, company.id.inner(), uuid::Uuid::new_v4(), &company.slug);
+        let r = server.get("/v1/tenants/me")
+            .add_header(axum::http::header::AUTHORIZATION, format!("Bearer {token}").parse().unwrap())
+            .await;
+        assert_eq!(r.status_code(), 200);
+        let data = r.json::<Value>()["data"].clone();
+        assert_eq!((data["slug"].as_str(), data["status"].as_str()), (Some("st-acme"), Some("active")));
+        assert_eq!(data["standing"], json!({
+            "state": "restricted",
+            "review_note": null,
+            "restriction_note": "Late payment",
+            "trial_ends_at": null,
+        }));
+    }
+
+    #[tokio::test]
+    async fn a_company_under_review_cannot_change_its_name() {
+        let tenant = Tenant::new_draft("draft-rename".into(), "o@example.test".into());
+        let id = tenant.id.clone();
+        let tenants = Arc::new(InMemoryTenantRepository::with(vec![tenant]));
+        tenants.review_new_companies();
+        finalize(tenants.clone(), &id).await.0.expect("sent");
+        let (server, jwt) = build_test_server(
+            tenants.clone(),
+            Arc::new(InMemoryUserRepository::new()),
+            Arc::new(InMemoryApiKeyRepository::new()),
+        );
+        let token = mint_admin_token(&jwt, id.inner(), uuid::Uuid::new_v4(), "draft-rename");
+        let r = server.put(&format!("/v1/tenants/{}", id.inner()))
+            .add_header(axum::http::header::AUTHORIZATION, format!("Bearer {token}").parse().unwrap())
+            .json(&json!({ "name": "Another Name" }))
+            .await;
+        assert_eq!(r.status_code(), 409);
+        assert_eq!(r.json::<Value>()["error"]["message"], "Conflict: Your application is already being reviewed.");
+        assert_eq!(tenants.find_by_id(&id).await.unwrap().unwrap().name, "Acme Cargo");
+    }
+
+    #[tokio::test]
+    async fn a_restricted_company_is_closed_to_new_vendors() {
+        let (server, _, company, tenants) = routes();
+        tenants.set_vendor_signup_enabled(&company.id, true).await.unwrap();
+        let path = "/v1/internal/vendor-signup/st-acme";
+        assert_eq!(internal(&server, path, true).await.status_code(), 200);
+        tenants.restrict(&company.id, "Late payment");
+        assert_eq!(internal(&server, path, true).await.status_code(), 404);
     }
 }

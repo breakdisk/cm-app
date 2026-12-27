@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use logisticos_types::{TenantId, UserId};
-use crate::domain::entities::{is_store_user, mixes_store_and_other_roles, Tenant, User, ApiKey, AuthIdentity, AuthProvider, PickupAddress, Branding, PricingFeature, PartnerMembership, NewPartnerMembership, Invitation, is_admin, team_role, STAFF_ROLES, VENDOR_ROLE};
+use logisticos_types::{SubscriptionTier, TenantId, UserId};
+use crate::domain::entities::{is_store_user, mixes_store_and_other_roles, Tenant, User, ApiKey, AuthIdentity, AuthProvider, PickupAddress, Branding, PricingFeature, PartnerMembership, NewPartnerMembership, Invitation, CompanyState, Standing, is_admin, team_role, STAFF_ROLES, VENDOR_ROLE};
 
 /// What `PartnerMembershipRepository::upsert_active` found or did.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -239,12 +239,57 @@ pub trait InvitationRepository: Send + Sync {
     ) -> anyhow::Result<AcceptOutcome>;
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubmitOutcome {
+    /// Waits for the platform's review.
+    Sent,
+    /// Active at once: never reviewed, and new companies are not reviewed.
+    Activated,
+    /// Already active; only the details changed.
+    Updated,
+    /// Already waiting; nothing changed.
+    AlreadySent,
+    /// Nothing changed.
+    Closed,
+}
+
+impl SubmitOutcome {
+    /// What sending the form does. `review_on` only matters for a plain draft.
+    pub fn of(state: CompanyState, review_on: bool) -> Self {
+        match state {
+            CompanyState::Closed => Self::Closed,
+            CompanyState::UnderReview => Self::AlreadySent,
+            CompanyState::Active | CompanyState::Restricted => Self::Updated,
+            // Once reviewed, a company is reviewed again.
+            CompanyState::Rejected => Self::Sent,
+            CompanyState::Draft if review_on => Self::Sent,
+            CompanyState::Draft => Self::Activated,
+        }
+    }
+}
+
 #[async_trait]
 pub trait TenantRepository: Send + Sync {
     async fn find_by_id(&self, id: &TenantId) -> anyhow::Result<Option<Tenant>>;
     async fn find_by_slug(&self, slug: &str) -> anyhow::Result<Option<Tenant>>;
+    /// `is_active`, `status`, the tier and the owner address are written for a
+    /// new company only: see `submit`, `rename` and `set_tier`.
     async fn save(&self, tenant: &Tenant) -> anyhow::Result<()>;
     async fn slug_exists(&self, slug: &str) -> anyhow::Result<bool>;
+    async fn standing(&self, id: &TenantId) -> anyhow::Result<Option<Standing>>;
+    /// The company's own application, or a later change of the same details.
+    /// Atomic, so an application is sent once.
+    async fn submit(
+        &self,
+        id: &TenantId,
+        name: &str,
+        currency: &str,
+        region: &str,
+    ) -> anyhow::Result<SubmitOutcome>;
+    async fn set_tier(&self, id: &TenantId, tier: SubscriptionTier) -> anyhow::Result<()>;
+    /// Writes the name, if one is given, and nothing else. `false`, with nothing
+    /// written, while the company is under review. One step.
+    async fn rename(&self, id: &TenantId, name: Option<&str>) -> anyhow::Result<bool>;
     /// Whether anyone may sign up as a vendor of this company. Kept apart from
     /// `Tenant`, so saving a company never changes it.
     async fn vendor_signup_enabled(&self, _id: &TenantId) -> anyhow::Result<bool> {
