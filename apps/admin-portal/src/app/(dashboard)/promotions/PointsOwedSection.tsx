@@ -45,7 +45,7 @@ export function PointsOwedSection() {
             type="month"
             value={month}
             onChange={(e) => e.target.value && setMonth(e.target.value)}
-            className="w-full min-w-0 rounded-lg border border-white/10 bg-white/[0.03] px-3 py-2 text-sm text-white [color-scheme:dark] focus:border-cyan-400/50 focus:outline-none"
+            className="min-h-11 w-full min-w-0 rounded-lg border border-white/10 bg-white/[0.03] px-3 py-2 text-sm text-white [color-scheme:dark] focus:border-cyan-400/50 focus:outline-none"
           />
         </label>
       </GlassCard>
@@ -54,7 +54,7 @@ export function PointsOwedSection() {
         <GlassCard className="p-4">
           <div role="alert" className="flex flex-wrap items-center gap-3">
             <p className="text-sm text-rose-300">The points could not be loaded.</p>
-            <button type="button" onClick={() => void load()} className="rounded-lg border border-white/10 px-3 py-1.5 text-xs text-white/70 hover:bg-white/5">
+            <button type="button" onClick={() => void load()} className="min-h-11 rounded-lg border border-white/10 px-3 text-xs text-white/70 hover:bg-white/5">
               Try again
             </button>
           </div>
@@ -72,10 +72,12 @@ export function PointsOwedSection() {
                 <p className="font-mono text-xl font-bold text-emerald-300">{money(e.total_cents, e.currency)}</p>
                 <ul className="mt-1 divide-y divide-white/5">
                   {e.bookings.map((b) => (
-                    <li key={b.shipment_id} className="flex flex-wrap items-baseline gap-x-4 gap-y-1 py-2 text-xs">
-                      <span className="min-w-0 break-all font-mono text-white">{b.tracking_number}</span>
-                      <span className="text-white/40">{pickupDate(b.picked_up_at, e.currency)}</span>
-                      <span className="ml-auto font-mono text-white">{money(b.points_cents, e.currency)}</span>
+                    <li key={b.shipment_id} className="flex items-baseline gap-4 py-2 text-xs">
+                      <span className="flex min-w-0 flex-1 flex-col gap-x-4 gap-y-1 sm:flex-row">
+                        <span className="break-all font-mono text-white">{b.tracking_number}</span>
+                        <span className="text-white/50">{pickupDate(b.picked_up_at, e.currency)}</span>
+                      </span>
+                      <span className="shrink-0 font-mono text-white">{money(b.points_cents, e.currency)}</span>
                     </li>
                   ))}
                 </ul>

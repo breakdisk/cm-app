@@ -1,6 +1,6 @@
 "use client";
 /** Where customers finish or leave a checkout, one row per screen. */
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { GlassCard } from "@/components/ui/glass-card";
 import { finishedText, getCheckoutSummary, type CheckoutScreen } from "@/lib/api/checkouts";
 import { money } from "@/lib/box-orders/view";
@@ -11,6 +11,15 @@ const SCREENS: Record<string, string> = {
   box_booking: "Box booking",
   parcel_booking: "Parcel booking",
 };
+
+function Figure({ label, children }: { label: string; children: ReactNode }) {
+  return (
+    <div className="min-w-0">
+      <dt className="text-[11px] uppercase tracking-wide text-white/45">{label}</dt>
+      <dd className="mt-0.5 break-words font-mono text-sm text-white/80">{children}</dd>
+    </div>
+  );
+}
 
 export function CheckoutsSection() {
   const [data, setData] = useState<{ days: number; screens: CheckoutScreen[] } | null>(null);
@@ -31,7 +40,7 @@ export function CheckoutsSection() {
       <GlassCard className="p-4">
         <div role="alert" className="flex flex-wrap items-center gap-3">
           <p className="text-sm text-rose-300">The checkout counts could not be loaded.</p>
-          <button type="button" onClick={() => void load()} className="rounded-lg border border-white/10 px-3 py-1.5 text-xs text-white/70 hover:bg-white/5">
+          <button type="button" onClick={() => void load()} className="min-h-11 rounded-lg border border-white/10 px-3 text-xs text-white/70 hover:bg-white/5">
             Try again
           </button>
         </div>
@@ -44,34 +53,23 @@ export function CheckoutsSection() {
     <GlassCard className="p-4 sm:p-5">
       <h2 className="font-heading text-sm font-semibold text-white">Checkouts</h2>
       <p className="mt-1 text-xs text-white/45">The last {data.days} days.</p>
-      <div className="mt-3 overflow-x-auto">
-        <table className="w-full min-w-[520px] text-left text-sm">
-          <thead>
-            <tr className="text-[11px] uppercase tracking-wide text-white/40">
-              <th className="py-2 pr-4 font-normal">Screen</th>
-              <th className="py-2 pr-4 text-right font-normal">Opened</th>
-              <th className="py-2 pr-4 text-right font-normal">Ordered</th>
-              <th className="py-2 pr-4 text-right font-normal">Finished</th>
-              <th className="py-2 text-right font-normal">Average order</th>
-            </tr>
-          </thead>
-          <tbody className="divide-y divide-white/5 text-white/80">
-            {data.screens.map((s) => (
-              <tr key={s.screen}>
-                <td className="py-2 pr-4">{SCREENS[s.screen] ?? s.screen}</td>
-                <td className="py-2 pr-4 text-right font-mono">{s.opened}</td>
-                <td className="py-2 pr-4 text-right font-mono">{s.ordered}</td>
-                <td className="py-2 pr-4 text-right font-mono">{finishedText(s.opened, s.ordered)}</td>
-                <td className="py-2 text-right font-mono">
-                  {s.averages.length === 0
-                    ? "—"
-                    : s.averages.map((a) => <span key={a.currency} className="block">{money(a.average_cents, a.currency)}</span>)}
-                </td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
+      <ul className="mt-3 divide-y divide-white/5">
+        {data.screens.map((s) => (
+          <li key={s.screen} className="grid gap-2 py-3 lg:grid-cols-[1fr_3fr] lg:items-start">
+            <h3 className="text-sm text-white">{SCREENS[s.screen] ?? s.screen}</h3>
+            <dl className="grid grid-cols-2 gap-x-4 gap-y-3 sm:grid-cols-4">
+              <Figure label="Opened">{s.opened}</Figure>
+              <Figure label="Ordered">{s.ordered}</Figure>
+              <Figure label="Finished">{finishedText(s.opened, s.ordered)}</Figure>
+              <Figure label="Average order">
+                {s.averages.length === 0
+                  ? "—"
+                  : s.averages.map((a) => <span key={a.currency} className="block">{money(a.average_cents, a.currency)}</span>)}
+              </Figure>
+            </dl>
+          </li>
+        ))}
+      </ul>
     </GlassCard>
   );
 }

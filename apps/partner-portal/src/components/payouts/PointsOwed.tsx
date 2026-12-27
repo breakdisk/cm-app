@@ -70,10 +70,12 @@ export function PointsOwed() {
               <p className="font-mono text-2xl font-bold text-green-signal">{money(g.total_cents, g.currency)}</p>
               <ul className="mt-2 divide-y divide-glass-border">
                 {g.bookings.map((b) => (
-                  <li key={b.shipment_id} className="flex flex-wrap items-baseline gap-x-4 gap-y-1 py-2 text-xs">
-                    <span className="min-w-0 break-all font-mono text-white" dir="ltr">{b.tracking_number}</span>
-                    <span className="text-white/40">{pickupDate(b.picked_up_at, g.currency, locale)}</span>
-                    <span className="ms-auto font-mono text-white">{money(b.points_cents, g.currency)}</span>
+                  <li key={b.shipment_id} className="flex items-baseline gap-4 py-2 text-xs">
+                    <span className="flex min-w-0 flex-1 flex-col gap-x-4 gap-y-1 sm:flex-row">
+                      <span className="break-all font-mono text-white" dir="ltr">{b.tracking_number}</span>
+                      <span className="text-white/50">{pickupDate(b.picked_up_at, g.currency, locale)}</span>
+                    </span>
+                    <span className="shrink-0 font-mono text-white">{money(b.points_cents, g.currency)}</span>
                   </li>
                 ))}
               </ul>
