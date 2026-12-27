@@ -22,11 +22,11 @@ async fn booked(c: &Ctx, tenant: Uuid, carrier: Uuid, currency: &str, points: i6
     let awb = format!("T-{}", id.simple());
     sqlx::query(
         "INSERT INTO order_intake.shipments
-             (id, tenant_id, merchant_id, customer_id, tracking_number, awb, status, service_type,
+             (id, tenant_id, merchant_id, customer_id, customer_name, customer_phone, tracking_number, awb, status, service_type,
               origin_line1, origin_city, origin_province, origin_postal_code,
               dest_line1, dest_city, dest_province, dest_postal_code, weight_grams,
               partner_carrier_id, fee_cents, fee_currency, fee_breakdown)
-         VALUES ($1, $2, $3, $3, $4, $4, 'pending', 'balikbayan',
+         VALUES ($1, $2, $3, $3, 'Ana', '', $4, $4, 'pending', 'balikbayan',
                  '1 Seed Street', 'Dubai', 'Dubai', '00000',
                  '2 Seed Street', 'Manila', 'Metro Manila', '1000', 20000,
                  $5, 10000, $6, $7)",

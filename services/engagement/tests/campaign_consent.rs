@@ -516,7 +516,7 @@ async fn an_internal_marketing_send_that_is_skipped_claims_nothing() {
     answer(&db, tenant, Some(&number), None, true).await;
     let (status, body) = call(&app, "POST", path, tenant, Some(request)).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
-    assert_eq!(body["status"], "sent");
+    assert_eq!(body["status"], "Sent");
     assert_eq!((sends(&app), stored(&pool, tenant).await), (1, 1));
 }
 
