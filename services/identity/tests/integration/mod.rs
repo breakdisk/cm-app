@@ -150,7 +150,7 @@ use logisticos_types::{ApiKeyId, SubscriptionTier, TenantId, UserId};
 
 use logisticos_identity::{
     api::http::{router, AppState},
-    application::services::{ApiKeyService, AuthService, InvitationService, PlatformAuthService, ProfileService, TenantService},
+    application::services::{ApiKeyService, AuthService, InvitationService, PlatformAuthService, PlatformService, ProfileService, TenantService},
     domain::{
         entities::{
             ApiKey, AuthIdentity, AuthProvider, CompanyState, NewPartnerMembership,
@@ -167,7 +167,7 @@ use logisticos_identity::{
         db::{
             PgAuditLogRepository, PgBrandingRepository, PgDriverInviteTokenRepository,
             PgEmailVerificationTokenRepository, PgPasswordResetTokenRepository,
-            PgPickupAddressRepository, PgPushTokenRepository,
+            PgPickupAddressRepository, PgPushTokenRepository, PlatformRepo,
         },
         external::LogEmailAdapter,
     },
@@ -732,7 +732,13 @@ fn build_app(
         Arc::clone(&api_key_repo) as Arc<dyn ApiKeyRepository>,
     ));
 
+    let platform_service = Arc::new(PlatformService::new(
+        Arc::new(PlatformRepo::new(fake_pool.clone())),
+        Arc::clone(&kafka),
+    ));
+
     let state = Arc::new(AppState {
+        platform_service,
         platform_auth,
         invitation_service,
         auth_service,
@@ -3354,7 +3360,60 @@ mod platform {
         company: Tenant,
     }
 
+    /// Answers "not ended" to that many of the session store's checks, then
+    /// hangs up. Every other command is acknowledged.
+    fn session_store(checks: usize) -> String {
+        use std::io::{BufRead, BufReader, Write};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        fn command(reader: &mut impl BufRead) -> Option<String> {
+            fn number(reader: &mut impl BufRead) -> Option<usize> {
+                let mut line = String::new();
+                reader.read_line(&mut line).ok()?;
+                line.get(1..)?.trim().parse().ok()
+            }
+            let mut name = None;
+            for _ in 0..number(reader)? {
+                let mut part = vec![0; number(reader)? + 2];
+                reader.read_exact(&mut part).ok()?;
+                part.truncate(part.len() - 2);
+                name.get_or_insert_with(|| String::from_utf8_lossy(&part).to_ascii_uppercase());
+            }
+            name
+        }
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let url = format!("redis://{}", listener.local_addr().expect("addr"));
+        let left = Arc::new(AtomicUsize::new(checks));
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let left = left.clone();
+                std::thread::spawn(move || {
+                    let mut out = stream.try_clone().expect("clone");
+                    let mut reader = BufReader::new(stream);
+                    while let Some(name) = command(&mut reader) {
+                        let answer: &[u8] = if name != "EXISTS" {
+                            b"+OK\r\n"
+                        } else if left.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok() {
+                            b":0\r\n"
+                        } else {
+                            break;
+                        };
+                        if out.write_all(answer).is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        url
+    }
+
     fn world() -> World {
+        world_on(&session_store(usize::MAX))
+    }
+
+    fn world_on(redis: &str) -> World {
         std::env::set_var("LOGISTICOS_INTERNAL_SECRET", SECRET);
         let company = Tenant::new("Acme".into(), "pf-acme".into(), "o@example.test".into());
         let mut admin = User::new(
@@ -3364,7 +3423,7 @@ mod platform {
         admin.email_verified = true;
         let staff = Arc::new(InMemoryStaff::default());
         let (server, jwt) = build_app(
-            "redis://127.0.0.1:9999",
+            redis,
             Arc::new(InMemoryTenantRepository::with(vec![company.clone()])),
             Arc::new(InMemoryUserRepository::with(vec![admin])),
             Arc::new(InMemoryApiKeyRepository::new()),
@@ -3583,5 +3642,163 @@ mod platform {
         assert_eq!((status, body["error"]["code"].as_str()), (StatusCode::FORBIDDEN, Some("COMPANY_SESSION")));
         let (status, body) = get(&w, "/v1/users/me", &text(&platform, "access_token")).await;
         assert_eq!((status, body["error"]["code"].as_str()), (StatusCode::FORBIDDEN, Some("PLATFORM_SESSION")));
+    }
+
+    #[tokio::test]
+    async fn a_platform_refresh_needs_the_session_store() {
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let silent_url = format!("redis://{}", silent.local_addr().expect("addr"));
+        // Refused, never answering, and gone between the two checks.
+        for redis in ["redis://127.0.0.1:9999".to_owned(), silent_url, session_store(1)] {
+            let w = world_on(&redis);
+            w.staff.add("owner@example.test", StaffLevel::Owner);
+            let platform = sign_in(&w, "uid-1", "owner@example.test").await;
+
+            let (status, body) = refresh(&w, &text(&platform, "refresh_token")).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{redis}: {body}");
+            assert_eq!(body["error"]["code"], "SERVICE_UNAVAILABLE");
+            assert!(body.get("data").is_none(), "{body}");
+
+            let r = internal(&w, "/v1/internal/auth/exchange-firebase", json!({
+                "firebase_uid": "uid-1", "email": "owner@example.test", "email_verified": true, "role": "admin",
+            })).await;
+            let company = r.json::<Value>()["data"].clone();
+            assert_eq!(refresh(&w, &text(&company, "refresh_token")).await.0, 200, "{redis}");
+        }
+    }
+
+    // ── Companies, people and settings ──────────────────────────────────────
+    // Everything here is answered before the database is asked.
+
+    const ANY_ID: &str = "7b2f0c9e-4a1d-4f7b-9a52-2d4c1e8f6a10";
+
+    /// Method, path, body, and whether only an owner may.
+    fn routes() -> Vec<(&'static str, String, Value, bool)> {
+        let company = format!("/v1/platform/companies/{ANY_ID}");
+        vec![
+            ("GET", "/v1/platform/me".into(), Value::Null, false),
+            ("GET", "/v1/platform/companies".into(), Value::Null, false),
+            ("GET", company.clone(), Value::Null, false),
+            ("POST", format!("{company}/approve"), json!({}), false),
+            ("POST", format!("{company}/reject"), json!({ "reason": "No licence" }), false),
+            ("POST", format!("{company}/restrict"), json!({ "reason": "Unpaid" }), true),
+            ("POST", format!("{company}/close"), json!({ "reason": "Asked to", "confirm_name": "Acme" }), true),
+            ("POST", format!("{company}/reopen"), json!({ "reason": "Paid" }), true),
+            ("PUT", format!("{company}/plan"), json!({ "plan": "growth", "trial_ends_on": null, "reason": "Agreed" }), true),
+            ("GET", "/v1/platform/staff".into(), Value::Null, true),
+            ("POST", "/v1/platform/staff".into(), json!({ "email": "new@example.test", "level": "owner" }), true),
+            ("PUT", format!("/v1/platform/staff/{ANY_ID}"), json!({ "level": "owner", "active": true }), true),
+            ("GET", "/v1/platform/settings".into(), Value::Null, false),
+            ("PUT", "/v1/platform/settings".into(), json!({ "review_new_companies": true }), true),
+        ]
+    }
+
+    async fn call(w: &World, method: &str, path: &str, body: &Value, token: &str) -> (StatusCode, Value) {
+        let mut request = RequestBuilder::new(w.server.app.clone(), method, path)
+            .add_header(axum::http::header::AUTHORIZATION, format!("Bearer {token}").parse().unwrap());
+        if !body.is_null() {
+            request = request.json(body);
+        }
+        let r = request.await;
+        (r.status_code(), r.json())
+    }
+
+    async fn token_of(w: &World, level: StaffLevel) -> String {
+        w.staff.add("staff@example.test", level);
+        text(&sign_in(w, "uid-1", "staff@example.test").await, "access_token")
+    }
+
+    #[tokio::test]
+    async fn a_company_token_gets_no_platform_route() {
+        let w = world();
+        let token = mint_admin_token(&w.jwt, w.company.id.inner(), uuid::Uuid::new_v4(), "pf-acme");
+        for (method, path, body, _) in routes() {
+            let (status, answer) = call(&w, method, &path, &body, &token).await;
+            assert_eq!(
+                (status, answer["error"]["code"].as_str()),
+                (StatusCode::FORBIDDEN, Some("COMPANY_SESSION")),
+                "{method} {path}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reviewer_is_refused_what_only_an_owner_may() {
+        let w = world();
+        let token = token_of(&w, StaffLevel::Reviewer).await;
+        let approve = format!("/v1/platform/companies/{ANY_ID}/approve");
+        let mut refused: Vec<_> = routes()
+            .into_iter()
+            .filter(|r| r.3)
+            .map(|(method, path, body, _)| (method, path, body))
+            .collect();
+        for body in [json!({ "plan": "starter" }), json!({ "trial_ends_on": "2099-01-01" }), json!({ "currency": "PHP" })] {
+            refused.push(("POST", approve.clone(), body));
+        }
+        for (method, path, body) in refused {
+            let (status, answer) = call(&w, method, &path, &body, &token).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path} {body}");
+            assert_eq!(
+                answer["error"]["message"],
+                "Forbidden: insufficient permissions for platform:manage",
+                "{method} {path}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn what_is_sent_is_checked() {
+        let w = world();
+        let token = token_of(&w, StaffLevel::Owner).await;
+        let company = format!("/v1/platform/companies/{ANY_ID}");
+        let long = "x".repeat(501);
+        let mut bad: Vec<(&str, String, Value)> = Vec::new();
+        for reason in ["", "  ab  ", long.as_str()] {
+            for action in ["reject", "restrict", "reopen"] {
+                bad.push(("POST", format!("{company}/{action}"), json!({ "reason": reason })));
+            }
+            bad.push(("POST", format!("{company}/close"), json!({ "reason": reason, "confirm_name": "Acme" })));
+            bad.push(("PUT", format!("{company}/plan"), json!({ "plan": "growth", "trial_ends_on": null, "reason": reason })));
+        }
+        for body in [
+            json!({ "plan": "gold" }),
+            json!({ "trial_ends_on": "2000-01-01" }),
+            json!({ "trial_ends_on": "01/02/2099" }),
+            json!({ "currency": "PESO" }),
+        ] {
+            bad.push(("POST", format!("{company}/approve"), body));
+        }
+        for body in [
+            json!({ "plan": "gold", "trial_ends_on": null, "reason": "Agreed" }),
+            // Leaving the date out is not the same as asking for none.
+            json!({ "plan": "growth", "reason": "Agreed" }),
+        ] {
+            bad.push(("PUT", format!("{company}/plan"), body));
+        }
+        for body in [
+            json!({ "email": "not an address", "level": "owner" }),
+            json!({ "email": "\u{212A}im@example.test", "level": "owner" }),
+            json!({ "email": "new@example.test", "level": "boss" }),
+        ] {
+            bad.push(("POST", "/v1/platform/staff".into(), body));
+        }
+        bad.push(("PUT", format!("/v1/platform/staff/{ANY_ID}"), json!({ "level": "boss", "active": true })));
+        bad.push(("GET", "/v1/platform/companies?state=gone".into(), Value::Null));
+        // A field nobody knows is a mistake to be told about, on every body.
+        for (method, path, body, _) in routes() {
+            if let Value::Object(mut fields) = body {
+                fields.insert("trial_end".into(), "2099-01-01".into());
+                bad.push((method, path, Value::Object(fields)));
+            }
+        }
+
+        for (method, path, body) in bad {
+            let mut request = RequestBuilder::new(w.server.app.clone(), method, &path)
+                .add_header(axum::http::header::AUTHORIZATION, format!("Bearer {token}").parse().unwrap());
+            if !body.is_null() {
+                request = request.json(&body);
+            }
+            assert_eq!(request.await.status_code(), StatusCode::UNPROCESSABLE_ENTITY, "{method} {path} {body}");
+        }
     }
 }

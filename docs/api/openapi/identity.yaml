@@ -40,6 +40,8 @@ tags:
     description: Machine-to-machine API key management
   - name: Invitations
     description: Invite one email address into one company with one role
+  - name: Platform
+    description: Platform staff only. A company token is refused.
 
 paths:
   /auth/login:
@@ -847,6 +849,290 @@ paths:
         "404":
           description: No membership of that partner; nothing changed
 
+  /platform/me:
+    get:
+      operationId: platformMe
+      tags: [Platform]
+      summary: The signed-in platform person
+      responses:
+        "200":
+          description: Who is signed in
+          content:
+            application/json:
+              schema: { type: object, properties: { data: { type: object, properties: { id: { type: string, format: uuid }, email: { type: string }, level: { type: string, enum: [owner, reviewer] } } } } }
+        "401": { description: "Missing or invalid token" }
+        "403": { description: "A company session, a person who was removed, or a level that may not do this" }
+
+  /platform/companies:
+    get:
+      operationId: platformListCompanies
+      tags: [Platform]
+      summary: Companies, those under review first and the longest waiting on top
+      parameters:
+        - { name: state, in: query, schema: { $ref: "#/components/schemas/CompanyState" } }
+        - { name: q, in: query, description: "Part of the name, slug or owner address", schema: { type: string } }
+        - { name: limit, in: query, schema: { type: integer, default: 50, minimum: 1, maximum: 100 } }
+        - { name: offset, in: query, schema: { type: integer, default: 0, minimum: 0 } }
+      responses:
+        "200":
+          description: One page of companies
+          content:
+            application/json:
+              schema: { type: object, properties: { data: { type: array, items: { $ref: "#/components/schemas/PlatformCompanyRow" } } } }
+        "401": { description: "Missing or invalid token" }
+        "403": { description: "A company session, a person who was removed, or a level that may not do this" }
+        "422": { description: "A field is missing or not accepted" }
+
+  /platform/companies/{id}:
+    get:
+      operationId: platformGetCompany
+      tags: [Platform]
+      summary: One company with its history
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200":
+          description: The company and its newest 100 changes
+          content:
+            application/json:
+              schema: { type: object, properties: { data: { allOf: [ { $ref: "#/components/schemas/PlatformCompany" }, { type: object, properties: { history: { type: array, items: { $ref: "#/components/schemas/PlatformHistoryEntry" } } } } ] } } }
+        "401": { description: "Missing or invalid token" }
+        "403": { description: "A company session, a person who was removed, or a level that may not do this" }
+        "404": { description: "Unknown" }
+
+  /platform/companies/{id}/approve:
+    post:
+      operationId: platformApproveCompany
+      tags: [Platform]
+      summary: Approve a company under review. Send {} for the standard plan and a 30 day trial; only an owner may send a field.
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, additionalProperties: false, properties: { plan: { $ref: "#/components/schemas/PlatformPlan" }, trial_ends_on: { type: string, format: date }, currency: { type: string, minLength: 3, maxLength: 3 } } }
+      responses:
+        "200":
+          description: The company after the change
+          content:
+            application/json:
+              schema: { type: object, properties: { data: { $ref: "#/components/schemas/PlatformCompany" } } }
+        "401": { description: "Missing or invalid token" }
+        "403": { description: "A company session, a person who was removed, or a level that may not do this" }
+        "404": { description: "Unknown" }
+        "409": { description: "Not allowed in the current state; the message names it" }
+        "422": { description: "A field is missing or not accepted" }
+
+  /platform/companies/{id}/reject:
+    post:
+      operationId: platformRejectCompany
+      tags: [Platform]
+      summary: Reject a company under review
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/PlatformReason" }
+      responses:
+        "200":
+          description: The company after the change
+          content:
+            application/json:
+              schema: { type: object, properties: { data: { $ref: "#/components/schemas/PlatformCompany" } } }
+        "401": { description: "Missing or invalid token" }
+        "403": { description: "A company session, a person who was removed, or a level that may not do this" }
+        "404": { description: "Unknown" }
+        "409": { description: "Not allowed in the current state; the message names it" }
+        "422": { description: "A field is missing or not accepted" }
+
+  /platform/companies/{id}/restrict:
+    post:
+      operationId: platformRestrictCompany
+      tags: [Platform]
+      summary: Restrict an active company (owner)
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/PlatformReason" }
+      responses:
+        "200":
+          description: The company after the change
+          content:
+            application/json:
+              schema: { type: object, properties: { data: { $ref: "#/components/schemas/PlatformCompany" } } }
+        "401": { description: "Missing or invalid token" }
+        "403": { description: "A company session, a person who was removed, or a level that may not do this" }
+        "404": { description: "Unknown" }
+        "409": { description: "Not allowed in the current state; the message names it" }
+        "422": { description: "A field is missing or not accepted" }
+
+  /platform/companies/{id}/close:
+    post:
+      operationId: platformCloseCompany
+      tags: [Platform]
+      summary: Close an active or restricted company (owner)
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, additionalProperties: false, required: [reason, confirm_name], properties: { reason: { type: string, minLength: 3, maxLength: 500 }, confirm_name: { type: string, description: "The company's name; surrounding spaces do not count" } } }
+      responses:
+        "200":
+          description: The company after the change
+          content:
+            application/json:
+              schema: { type: object, properties: { data: { $ref: "#/components/schemas/PlatformCompany" } } }
+        "401": { description: "Missing or invalid token" }
+        "403": { description: "A company session, a person who was removed, or a level that may not do this" }
+        "404": { description: "Unknown" }
+        "409": { description: "Not allowed in the current state; the message names it" }
+        "422": { description: "A field is missing or not accepted" }
+
+  /platform/companies/{id}/reopen:
+    post:
+      operationId: platformReopenCompany
+      tags: [Platform]
+      summary: Reopen a restricted or closed company, clearing the restriction and the review (owner)
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/PlatformReason" }
+      responses:
+        "200":
+          description: The company after the change
+          content:
+            application/json:
+              schema: { type: object, properties: { data: { $ref: "#/components/schemas/PlatformCompany" } } }
+        "401": { description: "Missing or invalid token" }
+        "403": { description: "A company session, a person who was removed, or a level that may not do this" }
+        "404": { description: "Unknown" }
+        "409": { description: "Not allowed in the current state; the message names it" }
+        "422": { description: "A field is missing or not accepted" }
+
+  /platform/companies/{id}/plan:
+    put:
+      operationId: platformSetPlan
+      tags: [Platform]
+      summary: Set plan and trial end of an active or restricted company (owner)
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, additionalProperties: false, required: [plan, trial_ends_on, reason], properties: { plan: { $ref: "#/components/schemas/PlatformPlan" }, trial_ends_on: { type: [string, "null"], format: date, description: "null means no trial end. A date before today is accepted only when it is the stored one." }, reason: { type: string, minLength: 3, maxLength: 500 } } }
+      responses:
+        "200":
+          description: The company after the change
+          content:
+            application/json:
+              schema: { type: object, properties: { data: { $ref: "#/components/schemas/PlatformCompany" } } }
+        "401": { description: "Missing or invalid token" }
+        "403": { description: "A company session, a person who was removed, or a level that may not do this" }
+        "404": { description: "Unknown" }
+        "409": { description: "Not allowed in the current state; the message names it" }
+        "422": { description: "A field is missing or not accepted" }
+
+  /platform/staff:
+    get:
+      operationId: platformListStaff
+      tags: [Platform]
+      summary: Platform people, removed ones included (owner)
+      responses:
+        "200":
+          description: People
+          content:
+            application/json:
+              schema: { type: object, properties: { data: { type: array, items: { $ref: "#/components/schemas/PlatformStaffMember" } } } }
+        "401": { description: "Missing or invalid token" }
+        "403": { description: "A company session, a person who was removed, or a level that may not do this" }
+    post:
+      operationId: platformAddStaff
+      tags: [Platform]
+      summary: Add a person, or add a removed one again (owner)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, additionalProperties: false, required: [email, level], properties: { email: { type: string, format: email, description: "ASCII characters only; stored in lower case" }, level: { type: string, enum: [owner, reviewer] } } }
+      responses:
+        "200":
+          description: The person
+          content:
+            application/json:
+              schema: { type: object, properties: { data: { $ref: "#/components/schemas/PlatformStaffMember" } } }
+        "401": { description: "Missing or invalid token" }
+        "403": { description: "A company session, a person who was removed, or a level that may not do this" }
+        "409": { description: "Not allowed in the current state; the message names it" }
+        "422": { description: "A field is missing or not accepted" }
+
+  /platform/staff/{id}:
+    put:
+      operationId: platformChangeStaff
+      tags: [Platform]
+      summary: Change a level, remove or switch on (owner). Switching a removed person on gives them a new id. 409 when no active owner who has signed in would remain.
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, additionalProperties: false, required: [level, active], properties: { level: { type: string, enum: [owner, reviewer] }, active: { type: boolean } } }
+      responses:
+        "200":
+          description: The person after the change
+          content:
+            application/json:
+              schema: { type: object, properties: { data: { $ref: "#/components/schemas/PlatformStaffMember" } } }
+        "401": { description: "Missing or invalid token" }
+        "403": { description: "A company session, a person who was removed, or a level that may not do this" }
+        "404": { description: "Unknown" }
+        "409": { description: "Not allowed in the current state; the message names it" }
+        "422": { description: "A field is missing or not accepted" }
+
+  /platform/settings:
+    get:
+      operationId: platformGetSettings
+      tags: [Platform]
+      summary: Platform switches
+      responses:
+        "200":
+          description: Switches
+          content:
+            application/json:
+              schema: { type: object, properties: { data: { $ref: "#/components/schemas/PlatformSettings" } } }
+        "401": { description: "Missing or invalid token" }
+        "403": { description: "A company session, a person who was removed, or a level that may not do this" }
+    put:
+      operationId: platformSetSettings
+      tags: [Platform]
+      summary: Change the switches (owner)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/PlatformSettings" }
+      responses:
+        "200":
+          description: Switches
+          content:
+            application/json:
+              schema: { type: object, properties: { data: { $ref: "#/components/schemas/PlatformSettings" } } }
+        "401": { description: "Missing or invalid token" }
+        "403": { description: "A company session, a person who was removed, or a level that may not do this" }
+        "422": { description: "A field is missing or not accepted" }
+
 components:
   securitySchemes:
     bearerAuth:
@@ -890,6 +1176,70 @@ components:
             $ref: "#/components/schemas/ErrorResponse"
 
   schemas:
+    CompanyState:
+      type: string
+      enum: [draft, under_review, rejected, active, restricted, closed]
+    PlatformPlan:
+      type: string
+      enum: [starter, growth, business, enterprise]
+    PlatformReason:
+      type: object
+      additionalProperties: false
+      required: [reason]
+      properties:
+        reason: { type: string, minLength: 3, maxLength: 500 }
+    PlatformSettings:
+      type: object
+      additionalProperties: false
+      required: [review_new_companies]
+      properties:
+        review_new_companies: { type: boolean }
+    PlatformCompanyRow:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        slug: { type: string }
+        region: { type: [string, "null"] }
+        state: { $ref: "#/components/schemas/CompanyState" }
+        plan: { $ref: "#/components/schemas/PlatformPlan" }
+        trial_ends_at: { type: [string, "null"], format: date-time }
+        trial_ended: { type: boolean }
+        created_at: { type: string, format: date-time }
+        submitted_at: { type: [string, "null"], format: date-time }
+        staff_count: { type: integer, description: "Active users holding an office role, as the team list counts them" }
+    PlatformCompany:
+      allOf:
+        - $ref: "#/components/schemas/PlatformCompanyRow"
+        - type: object
+          properties:
+            owner_email: { type: string }
+            currency: { type: [string, "null"] }
+            review_note: { type: [string, "null"] }
+            restriction_note: { type: [string, "null"] }
+    PlatformHistoryEntry:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        action:
+          type: string
+          enum: [company.approved, company.rejected, company.restricted, company.closed, company.reopened, company.plan_set]
+        actor_email: { type: string }
+        old_value: { type: [object, "null"], description: "The state, and the columns that changed, before" }
+        new_value: { type: [object, "null"], description: "The same, after" }
+        reason: { type: [string, "null"] }
+        ip: { type: [string, "null"] }
+        created_at: { type: string, format: date-time }
+    PlatformStaffMember:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        email: { type: string }
+        level: { type: string, enum: [owner, reviewer] }
+        active: { type: boolean }
+        last_login_at: { type: [string, "null"], format: date-time }
+        created_at: { type: string, format: date-time }
+
     TeamMember:
       type: object
       properties:

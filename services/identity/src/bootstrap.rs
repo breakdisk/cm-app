@@ -2,8 +2,8 @@ use std::sync::Arc;
 use sqlx::postgres::PgPoolOptions;
 use anyhow::Context;
 use crate::config::Config;
-use crate::application::services::{AuthService, TenantService, ApiKeyService, InvitationService, ProfileService, PlatformAuthService};
-use crate::infrastructure::db::{PgTenantRepository, PgBrandingRepository, PgUserRepository, PgApiKeyRepository, PgPasswordResetTokenRepository, PgEmailVerificationTokenRepository, PgAuthIdentityRepository, PgAuditLogRepository, PgPickupAddressRepository, PgDriverInviteTokenRepository, PgPricingFeatureRepository, PgPartnerMembershipRepository, PgInvitationRepository, PgPlatformStaffRepository};
+use crate::application::services::{AuthService, TenantService, ApiKeyService, InvitationService, ProfileService, PlatformAuthService, PlatformService};
+use crate::infrastructure::db::{PgTenantRepository, PgBrandingRepository, PgUserRepository, PgApiKeyRepository, PgPasswordResetTokenRepository, PgEmailVerificationTokenRepository, PgAuthIdentityRepository, PgAuditLogRepository, PgPickupAddressRepository, PgDriverInviteTokenRepository, PgPricingFeatureRepository, PgPartnerMembershipRepository, PgInvitationRepository, PgPlatformStaffRepository, PlatformRepo};
 use crate::infrastructure::external::{SesEmailAdapter, LogEmailAdapter};
 use crate::api::http::{router, AppState};
 use logisticos_auth::jwt::JwtService;
@@ -111,6 +111,11 @@ pub async fn run() -> anyhow::Result<()> {
         Arc::clone(&jwt),
     ));
 
+    let platform_service = Arc::new(PlatformService::new(
+        Arc::new(PlatformRepo::new(pool.clone())),
+        Arc::clone(&kafka),
+    ));
+
     // 9. Application services — depend only on repository traits, not DB types
     let auth_service = Arc::new(AuthService::new(
         Arc::clone(&tenant_repo) as _,
@@ -153,6 +158,7 @@ pub async fn run() -> anyhow::Result<()> {
         api_key_service,
         invitation_service,
         platform_auth,
+        platform_service,
         jwt: Arc::clone(&jwt),
         reset_token_repo,
         email_verification_token_repo,

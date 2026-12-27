@@ -26,7 +26,7 @@ fn refused(reason: &str) -> AppError {
 
 /// ASCII only: other letters can lower-case into ASCII ones and pass for
 /// another address.
-fn normalised(email: &str) -> Option<String> {
+pub(crate) fn normalised(email: &str) -> Option<String> {
     let email = email.trim();
     email.is_ascii().then(|| email.to_ascii_lowercase())
 }

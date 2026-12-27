@@ -384,3 +384,59 @@ mod otp_identifier {
         }
     }
 }
+
+// ── Platform staff ───────────────────────────────────────────
+
+/// All fields are optional; only an owner may send any of them.
+#[derive(Debug, Deserialize, Validate)]
+#[serde(deny_unknown_fields)]
+pub struct ApproveCompanyCommand {
+    pub plan: Option<String>,
+    /// `YYYY-MM-DD`; the trial runs to the end of that day, UTC.
+    pub trial_ends_on: Option<String>,
+    #[validate(length(equal = 3))]
+    pub currency: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReasonCommand {
+    pub reason: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CloseCompanyCommand {
+    pub reason: String,
+    pub confirm_name: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetPlanCommand {
+    pub plan: String,
+    /// Must be sent; `null` means no trial end.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub trial_ends_on: Option<String>,
+    pub reason: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AddStaffCommand {
+    pub email: String,
+    pub level: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChangeStaffCommand {
+    pub level: String,
+    pub active: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlatformSettingsCommand {
+    pub review_new_companies: bool,
+}

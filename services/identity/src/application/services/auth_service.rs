@@ -98,6 +98,15 @@ fn refused(reason: &str) -> AppError {
     AppError::Forbidden { resource: reason.into() }
 }
 
+/// For a refresh that must not go ahead unchecked. Not a 401: the sign-in has
+/// not ended, and the same token works once the check can be made.
+fn require_checked(checked: bool) -> AppResult<()> {
+    if checked {
+        return Ok(());
+    }
+    Err(AppError::ServiceUnavailable("Could not confirm the sign-in; try again".into()))
+}
+
 /// Accounts a one-time code may open. An allow-list, so a role added later is
 /// refused until someone decides otherwise. Everyone else signs in with a
 /// password or Firebase.
@@ -329,16 +338,17 @@ impl AuthService {
         let data = self.jwt.validate_refresh_token(&cmd.refresh_token)
             .map_err(|e| AppError::Unauthorized(e.to_string()))?;
 
-        self.refuse_ended_session(data.claims.session_id()).await?;
+        let checked = self.refuse_ended_session(data.claims.session_id()).await?;
 
         // Platform staff belong to no company, and a company sign-in never
         // takes this branch.
         if data.claims.platform {
             let platform = self.platform.as_ref()
                 .ok_or_else(|| AppError::Unauthorized("Session ended".into()))?;
+            require_checked(checked)?;
             let tokens = platform.renew(&data.claims).await?;
             // Asked again so a sign-out that landed while we worked wins.
-            self.refuse_ended_session(data.claims.session_id()).await?;
+            require_checked(self.refuse_ended_session(data.claims.session_id()).await?)?;
             return Ok(tokens);
         }
 
@@ -381,16 +391,17 @@ impl AuthService {
         })
     }
 
-    /// Refuse a refresh whose sign-in was ended. If Redis cannot answer, the
-    /// refresh goes ahead: an outage must not sign out drivers in the field.
-    /// `false` means nothing was checked; the caller then keeps the old expiry,
-    /// so an ended sign-in cannot outlive the record that it ended.
+    /// Refuse a refresh whose sign-in was ended. `false` means Redis could not
+    /// be asked. A company refresh then goes ahead, so that an outage does not
+    /// sign out drivers in the field, and keeps the old expiry, so that an ended
+    /// sign-in cannot outlive the record that it ended. A platform refresh waits
+    /// until Redis answers.
     async fn refuse_ended_session(&self, sid: &str) -> AppResult<bool> {
         match tokio::time::timeout(SESSION_STORE_TIMEOUT, self.redis_cache.is_session_revoked(sid)).await {
             Ok(Ok(true)) => return Err(AppError::Unauthorized("Session ended".into())),
             Ok(Ok(false)) => return Ok(true),
-            Ok(Err(e)) => tracing::warn!(err = %e, "could not check for a sign-out; allowing the refresh"),
-            Err(_) => tracing::warn!("timed out checking for a sign-out; allowing the refresh"),
+            Ok(Err(e)) => tracing::warn!(err = %e, "could not check for a sign-out"),
+            Err(_) => tracing::warn!("timed out checking for a sign-out"),
         }
         Ok(false)
     }

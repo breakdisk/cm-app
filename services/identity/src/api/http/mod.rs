@@ -15,7 +15,7 @@ pub mod push_tokens;
 
 use axum::{Router, routing::{delete, get, patch, post, put}};
 use std::sync::Arc;
-use crate::application::services::{auth_service::AuthService, tenant_service::TenantService, api_key_service::ApiKeyService, invitation_service::InvitationService, profile_service::ProfileService, platform_auth::PlatformAuthService};
+use crate::application::services::{auth_service::AuthService, tenant_service::TenantService, api_key_service::ApiKeyService, invitation_service::InvitationService, profile_service::ProfileService, platform_auth::PlatformAuthService, platform_service::PlatformService};
 
 pub struct AppState {
     pub auth_service: Arc<AuthService>,
@@ -24,6 +24,7 @@ pub struct AppState {
     pub api_key_service: Arc<ApiKeyService>,
     pub invitation_service: Arc<InvitationService>,
     pub platform_auth: Arc<PlatformAuthService>,
+    pub platform_service: Arc<PlatformService>,
     pub jwt: Arc<logisticos_auth::jwt::JwtService>,
     pub reset_token_repo: Arc<crate::infrastructure::db::user_repo::PgPasswordResetTokenRepository>,
     pub email_verification_token_repo: Arc<crate::infrastructure::db::user_repo::PgEmailVerificationTokenRepository>,
@@ -103,6 +104,17 @@ fn platform_router(state: &AppState) -> Router<Arc<AppState>> {
     );
     Router::new()
         .route("/v1/platform/me", get(platform::me))
+        .route("/v1/platform/companies", get(platform::companies))
+        .route("/v1/platform/companies/:id", get(platform::company))
+        .route("/v1/platform/companies/:id/approve", post(platform::approve))
+        .route("/v1/platform/companies/:id/reject", post(platform::reject))
+        .route("/v1/platform/companies/:id/restrict", post(platform::restrict))
+        .route("/v1/platform/companies/:id/close", post(platform::close))
+        .route("/v1/platform/companies/:id/reopen", post(platform::reopen))
+        .route("/v1/platform/companies/:id/plan", put(platform::set_plan))
+        .route("/v1/platform/staff", get(platform::staff).post(platform::add_staff))
+        .route("/v1/platform/staff/:id", put(platform::change_staff))
+        .route("/v1/platform/settings", get(platform::settings).put(platform::set_settings))
         .route_layer(auth_layer)
 }
 

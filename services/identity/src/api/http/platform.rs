@@ -1,13 +1,17 @@
-use axum::{extract::{FromRequestParts, State}, http::request::Parts, Json};
-use serde::Deserialize;
+use axum::{extract::{FromRequestParts, Path, Query, State}, http::request::Parts, Json};
+use serde::{Deserialize, Serialize};
 use std::sync::Arc;
+use uuid::Uuid;
 use logisticos_auth::claims::Claims;
 use logisticos_common::client_ip::client_ip;
 use logisticos_errors::AppError;
 use crate::{
     api::http::AppState,
-    application::commands::ExchangePlatformCommand,
-    domain::entities::PlatformActor,
+    application::commands::{
+        AddStaffCommand, ApproveCompanyCommand, ChangeStaffCommand, CloseCompanyCommand,
+        ExchangePlatformCommand, PlatformSettingsCommand, ReasonCommand, SetPlanCommand,
+    },
+    domain::entities::{Company, HistoryEntry, PlatformActor},
 };
 
 /// Use only on routes behind `require_platform_auth`. The person is read from
@@ -52,6 +56,154 @@ pub async fn exchange_internal(
 ) -> Result<Json<serde_json::Value>, AppError> {
     let result = state.platform_auth.exchange(cmd).await?;
     Ok(Json(serde_json::json!({ "data": result })))
+}
+
+#[derive(Deserialize)]
+pub struct CompanyQuery {
+    pub state: Option<String>,
+    pub q: Option<String>,
+    pub limit: Option<i64>,
+    pub offset: Option<i64>,
+}
+
+fn data(value: impl Serialize) -> Json<serde_json::Value> {
+    Json(serde_json::json!({ "data": value }))
+}
+
+/// `GET /v1/platform/companies`
+pub async fn companies(
+    _actor: PlatformActor,
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<CompanyQuery>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let companies = state
+        .platform_service
+        .companies(query.state.as_deref(), query.q.as_deref(), query.limit, query.offset)
+        .await?;
+    Ok(data(companies))
+}
+
+#[derive(Serialize)]
+struct CompanyDetail {
+    #[serde(flatten)]
+    company: Company,
+    history: Vec<HistoryEntry>,
+}
+
+/// `GET /v1/platform/companies/:id`
+pub async fn company(
+    _actor: PlatformActor,
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let (company, history) = state.platform_service.company(id).await?;
+    Ok(data(CompanyDetail { company, history }))
+}
+
+/// `POST /v1/platform/companies/:id/approve`
+pub async fn approve(
+    actor: PlatformActor,
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<Uuid>,
+    Json(cmd): Json<ApproveCompanyCommand>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    Ok(data(state.platform_service.approve(&actor, id, cmd).await?))
+}
+
+/// `POST /v1/platform/companies/:id/reject`
+pub async fn reject(
+    actor: PlatformActor,
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<Uuid>,
+    Json(cmd): Json<ReasonCommand>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    Ok(data(state.platform_service.reject(&actor, id, cmd).await?))
+}
+
+/// `POST /v1/platform/companies/:id/restrict`
+pub async fn restrict(
+    actor: PlatformActor,
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<Uuid>,
+    Json(cmd): Json<ReasonCommand>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    Ok(data(state.platform_service.restrict(&actor, id, cmd).await?))
+}
+
+/// `POST /v1/platform/companies/:id/close`
+pub async fn close(
+    actor: PlatformActor,
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<Uuid>,
+    Json(cmd): Json<CloseCompanyCommand>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    Ok(data(state.platform_service.close(&actor, id, cmd).await?))
+}
+
+/// `POST /v1/platform/companies/:id/reopen`
+pub async fn reopen(
+    actor: PlatformActor,
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<Uuid>,
+    Json(cmd): Json<ReasonCommand>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    Ok(data(state.platform_service.reopen(&actor, id, cmd).await?))
+}
+
+/// `PUT /v1/platform/companies/:id/plan`
+pub async fn set_plan(
+    actor: PlatformActor,
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<Uuid>,
+    Json(cmd): Json<SetPlanCommand>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    Ok(data(state.platform_service.set_plan(&actor, id, cmd).await?))
+}
+
+/// `GET /v1/platform/staff`
+pub async fn staff(
+    actor: PlatformActor,
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    Ok(data(state.platform_service.staff(&actor).await?))
+}
+
+/// `POST /v1/platform/staff`
+pub async fn add_staff(
+    actor: PlatformActor,
+    State(state): State<Arc<AppState>>,
+    Json(cmd): Json<AddStaffCommand>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    Ok(data(state.platform_service.add_staff(&actor, cmd).await?))
+}
+
+/// `PUT /v1/platform/staff/:id`
+pub async fn change_staff(
+    actor: PlatformActor,
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<Uuid>,
+    Json(cmd): Json<ChangeStaffCommand>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    Ok(data(state.platform_service.change_staff(&actor, id, cmd).await?))
+}
+
+/// `GET /v1/platform/settings`
+pub async fn settings(
+    _actor: PlatformActor,
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let on = state.platform_service.review_new_companies().await?;
+    Ok(data(serde_json::json!({ "review_new_companies": on })))
+}
+
+/// `PUT /v1/platform/settings`
+pub async fn set_settings(
+    actor: PlatformActor,
+    State(state): State<Arc<AppState>>,
+    Json(cmd): Json<PlatformSettingsCommand>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    state.platform_service.set_review_new_companies(&actor, cmd.review_new_companies).await?;
+    Ok(data(serde_json::json!({ "review_new_companies": cmd.review_new_companies })))
 }
 
 #[cfg(test)]

@@ -14,12 +14,12 @@ impl PgTenantRepository {
     pub fn new(pool: PgPool) -> Self { Self { pool } }
 }
 
-fn tier_name(tier: SubscriptionTier) -> String {
+pub(crate) fn tier_name(tier: SubscriptionTier) -> String {
     format!("{tier:?}").to_lowercase()
 }
 
 /// An unknown word reads as `active`, the column's default.
-fn status_of(s: &str) -> TenantStatus {
+pub(crate) fn status_of(s: &str) -> TenantStatus {
     TenantStatus::parse(s).unwrap_or(TenantStatus::Active)
 }
 

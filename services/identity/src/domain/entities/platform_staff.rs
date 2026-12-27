@@ -51,9 +51,12 @@ impl PlatformActor {
     pub fn require_owner(&self) -> AppResult<()> {
         match self.level {
             StaffLevel::Owner => Ok(()),
-            StaffLevel::Reviewer => Err(AppError::Forbidden {
-                resource: logisticos_auth::rbac::permissions::PLATFORM_MANAGE.to_owned(),
-            }),
+            StaffLevel::Reviewer => Err(Self::owners_only()),
         }
+    }
+
+    /// The answer to anyone who is not an owner.
+    pub fn owners_only() -> AppError {
+        AppError::Forbidden { resource: logisticos_auth::rbac::permissions::PLATFORM_MANAGE.to_owned() }
     }
 }

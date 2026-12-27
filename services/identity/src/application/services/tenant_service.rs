@@ -64,6 +64,32 @@ pub(crate) async fn publish_user_created(kafka: &KafkaProducer, user: &User) {
     }
 }
 
+/// Announce a company that has just become active: consumed by engagement
+/// (welcome email) and billing (billing account). The activation is already
+/// saved, so a failure to publish is only logged.
+pub(crate) async fn publish_tenant_finalized(kafka: &KafkaProducer, payload: TenantFinalized) {
+    let tenant_id = payload.tenant_id;
+    let event = Event::new("logisticos/identity", "tenant.finalized", tenant_id, payload);
+    if let Err(e) = kafka.publish_event(topics::TENANT_FINALIZED, &event).await {
+        tracing::warn!(error = %e, tenant_id = %tenant_id,
+            "TenantFinalized event publish failed (non-fatal)");
+    }
+}
+
+/// A plan by the name it is stored under.
+pub(crate) fn parse_tier(name: &str) -> AppResult<logisticos_types::SubscriptionTier> {
+    use logisticos_types::SubscriptionTier::{Business, Enterprise, Growth, Starter};
+    match name {
+        "starter"    => Ok(Starter),
+        "growth"     => Ok(Growth),
+        "business"   => Ok(Business),
+        "enterprise" => Ok(Enterprise),
+        other => Err(AppError::Validation(format!(
+            "Unknown tier '{other}'. Valid values: starter, growth, business, enterprise"
+        ))),
+    }
+}
+
 pub struct TenantService {
     tenant_repo: Arc<dyn TenantRepository>,
     user_repo: Arc<dyn UserRepository>,
@@ -134,29 +160,14 @@ impl TenantService {
             "Tenant finalized"
         );
 
-        // Emit tenant.finalized — consumed by engagement (welcome email) and
-        // billing (create billing account). Fire-and-forget; Kafka outages
-        // must not block tenant activation.
-        let fin_event = Event::new(
-            "logisticos/identity",
-            "tenant.finalized",
-            tenant.id.inner(),
-            TenantFinalized {
-                tenant_id:    tenant.id.inner(),
-                name:         tenant.name.clone(),
-                owner_email:  tenant.owner_email.clone(),
-                finalized_at: chrono::Utc::now().to_rfc3339(),
-                currency:     tenant.currency.clone().unwrap_or_default(),
-                region:       tenant.region.clone().unwrap_or_default(),
-            },
-        );
-        if let Err(e) = self.kafka.publish_event(topics::TENANT_FINALIZED, &fin_event).await {
-            tracing::warn!(
-                error = %e,
-                tenant_id = %tenant.id,
-                "TenantFinalized event publish failed (non-fatal)"
-            );
-        }
+        publish_tenant_finalized(&self.kafka, TenantFinalized {
+            tenant_id:    tenant.id.inner(),
+            name:         tenant.name.clone(),
+            owner_email:  tenant.owner_email.clone(),
+            finalized_at: chrono::Utc::now().to_rfc3339(),
+            currency:     tenant.currency.clone().unwrap_or_default(),
+            region:       tenant.region.clone().unwrap_or_default(),
+        }).await;
 
         Ok(tenant)
     }
@@ -238,15 +249,7 @@ impl TenantService {
         use validator::Validate;
         cmd.validate().map_err(|e| AppError::Validation(e.to_string()))?;
 
-        let new_tier = match cmd.tier.as_str() {
-            "starter"    => logisticos_types::SubscriptionTier::Starter,
-            "growth"     => logisticos_types::SubscriptionTier::Growth,
-            "business"   => logisticos_types::SubscriptionTier::Business,
-            "enterprise" => logisticos_types::SubscriptionTier::Enterprise,
-            other => return Err(AppError::Validation(format!(
-                "Unknown tier '{}'. Valid values: starter, growth, business, enterprise", other
-            ))),
-        };
+        let new_tier = parse_tier(&cmd.tier)?;
 
         let tenant = self.require_tenant(tenant_id).await?;
         self.tenant_repo.set_tier(tenant_id, new_tier).await.map_err(AppError::Internal)?;

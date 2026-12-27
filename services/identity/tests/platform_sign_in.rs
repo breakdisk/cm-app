@@ -90,6 +90,10 @@ async fn world() -> Option<World> {
         profile_service: Arc::new(ProfileService::new(users, cache, kafka)),
         api_key_service: Arc::new(ApiKeyService::new(Arc::new(PgApiKeyRepository::new(pool.clone())))),
         invitation_service: invitations,
+        platform_service: Arc::new(logisticos_identity::application::services::PlatformService::new(
+            Arc::new(PlatformRepo::new(pool.clone())),
+            Arc::new(KafkaProducer::new("localhost:1").expect("producer")),
+        )),
         platform_auth,
         jwt: jwt.clone(),
         reset_token_repo: reset_tokens,
