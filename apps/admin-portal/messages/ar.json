@@ -493,6 +493,7 @@
       "by": "بواسطة <v>{email}</v>",
       "reason": "السبب: <v>{reason}</v>",
       "change": "{field}: <v>{from}</v> ← <v>{to}</v>",
+      "unchanged": "{field}: <v>{to}</v>",
       "fields": {
         "state": "الحالة",
         "plan": "الباقة",

@@ -5,7 +5,7 @@
  */
 import { useState, type FormEvent, type ReactNode } from "react";
 import { useTranslations } from "next-intl";
-import { Dialog, button, field } from "@/components/dialog";
+import { Dialog, button, field, focusRefusal } from "@/components/dialog";
 import { dismissal } from "@/lib/platform/view";
 
 export function ReasonDialog({
@@ -65,7 +65,7 @@ export function ReasonDialog({
             <p className="mt-1 text-xs text-white/50">{reasonNote} {t("actions.reasonLength")}</p>
           </div>
         )}
-        {error && <p role="alert" className="text-red-signal">{error}</p>}
+        {error && <p role="alert" tabIndex={-1} ref={focusRefusal} className="text-red-signal focus:outline-none">{error}</p>}
         <div className="flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
           <button type="button" className={button.plain} disabled={busy} onClick={onClose}>{t("cancel")}</button>
           <button type="submit" className={danger ? button.danger : button.primary} disabled={busy || !ready}>

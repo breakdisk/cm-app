@@ -20,6 +20,9 @@ export const field =
   "mt-1 min-h-11 w-full rounded-lg border border-glass-border bg-canvas-100 px-3 text-sm text-white " +
   "placeholder:text-white/30 focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-neon";
 
+/** The button is disabled while sending and loses the focus; the refusal takes it. */
+export const focusRefusal = (node: HTMLElement | null) => node?.focus();
+
 export function Dialog({
   title, onClose, closeLabel = "Close", children,
 }: {
@@ -85,8 +88,8 @@ export function ConfirmDialog({
   return (
     <Dialog title={title} onClose={onClose} closeLabel={closeLabel}>
       <div className="space-y-4 text-sm text-white/70">
-        <p>{body}</p>
-        {error && <p role="alert" className="text-red-signal">{error}</p>}
+        <p className="break-words">{body}</p>
+        {error && <p role="alert" tabIndex={-1} ref={focusRefusal} className="text-red-signal focus:outline-none">{error}</p>}
         <div className="flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
           <button type="button" className={button.plain} onClick={onClose}>{backLabel}</button>
           <button type="button" className={danger ? button.danger : button.primary} disabled={busy} onClick={() => void confirm()}>

@@ -110,7 +110,8 @@ export function historyChanges({ old_value, new_value }: { old_value: Values; ne
   const text = (v: unknown) => (typeof v === "string" ? v : null);
   return SHOWN
     .map((field) => ({ field, from: text(old_value?.[field]), to: text(new_value?.[field]) }))
-    .filter((c) => c.from !== c.to);
+    // A new link keeps the address, and the entry still has to name it.
+    .filter((c) => c.from !== c.to || (c.field === "admin_email" && c.to !== null));
 }
 
 export type RefusalKind =

@@ -91,6 +91,12 @@ describe("historyChanges of an admin invitation", () => {
     expect(historyChanges({ old_value: who, new_value: null }))
       .toEqual([{ field: "admin_email", from: "ada@example.test", to: null }]);
   });
+
+  it("keeps the address of a new link, which does not change it", () => {
+    const who = { admin_email: "ada@example.test" };
+    expect(historyChanges({ old_value: who, new_value: who }))
+      .toEqual([{ field: "admin_email", from: "ada@example.test", to: "ada@example.test" }]);
+  });
 });
 
 describe("refusalKind", () => {

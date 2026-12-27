@@ -493,6 +493,7 @@
       "by": "By <v>{email}</v>",
       "reason": "Reason: <v>{reason}</v>",
       "change": "{field}: <v>{from}</v> → <v>{to}</v>",
+      "unchanged": "{field}: <v>{to}</v>",
       "fields": {
         "state": "State",
         "plan": "Plan",
