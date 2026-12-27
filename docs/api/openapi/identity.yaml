@@ -303,6 +303,35 @@ paths:
                   data: { type: array, items: { $ref: "#/components/schemas/TeamMember" } }
         "403": { description: Missing permission }
 
+  /audit-log:
+    get:
+      operationId: listAuditLog
+      tags: [Team]
+      summary: The company's newest 100 changes (users:manage)
+      responses:
+        "200":
+          description: Newest first
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        id: { type: string, format: uuid }
+                        tenant_id: { type: string, format: uuid }
+                        actor_id: { type: [string, "null"], format: uuid }
+                        actor_email: { type: [string, "null"] }
+                        action: { type: string }
+                        resource: { type: string }
+                        ip: { type: [string, "null"] }
+                        created_at: { type: string, format: date-time }
+        "401": { description: Missing or invalid token }
+        "403": { description: Missing permission }
+
   /team/{id}/role:
     put:
       operationId: setTeamRole
