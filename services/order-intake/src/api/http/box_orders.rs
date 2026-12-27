@@ -22,7 +22,7 @@ use crate::domain::value_objects::box_offer::{OfferFrom, PackingOffers};
 /// What the caller is doing: creating a shipment or order needs more than
 /// reading or acting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Doing {
+pub(super) enum Doing {
     Creating,
     Acting,
 }
@@ -30,7 +30,7 @@ enum Doing {
 /// Who may do this, and whose orders they see. A token that only drives or
 /// scans gets nothing; a partner is held to its own `pid` whether or not scoping is
 /// enforced elsewhere.
-fn caller_of(claims: &AuthClaims, doing: Doing) -> Result<Caller, AppError> {
+pub(super) fn caller_of(claims: &AuthClaims, doing: Doing) -> Result<Caller, AppError> {
     let has = |role: &str| claims.roles.iter().any(|r| r == role);
     let refused = || AppError::Forbidden { resource: "box orders".into() };
     if !claims.roles.is_empty() && claims.roles.iter().all(|r| matches!(r.as_str(), "driver" | "courier" | "hub_scanner")) {

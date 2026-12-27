@@ -192,6 +192,38 @@ paths:
         "503":
           description: The partners' rates could not be asked
 
+  /shipments/checkout-steps:
+    post:
+      operationId: recordCheckoutStep
+      tags: [Shipments]
+      summary: Customer. One step of a checkout, without personal data; a repeat stores nothing
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CheckoutStep" }
+      responses:
+        "204":
+          description: Taken
+        "403":
+          description: Not a customer
+        "422":
+          description: An unknown or out-of-range value
+
+  /shipments/checkout-summary:
+    get:
+      operationId: getCheckoutSummary
+      tags: [Shipments]
+      summary: Staff with campaigns:create. Checkouts opened and ordered in the last 30 days
+      responses:
+        "200":
+          description: Every screen, with zeros where there is nothing
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CheckoutSummary" }
+        "403":
+          description: Not permitted, or a customer or partner token
+
   /shipments/{awb}:
     parameters:
       - name: awb
@@ -501,6 +533,27 @@ paths:
         "200":
           description: "data: BoxOrder[], total"
 
+  /box-orders/points-owed:
+    get:
+      operationId: listPointsOwed
+      tags: [Shipments]
+      summary: What partners are owed for points used on collected boxes (staff; a partner its own)
+      parameters:
+        - name: month
+          in: query
+          description: "YYYY-MM; the current month when left out. Told in Dubai for AED, Manila for PHP, else UTC"
+          schema: { type: string, pattern: "^[0-9]{4}-(0[1-9]|1[0-2])$" }
+      responses:
+        "200":
+          description: By carrier, then currency; bookings by pickup time
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PointsOwed" }
+        "403":
+          description: Not permitted
+        "422":
+          description: Bad month
+
   /box-orders/{id}:
     parameters:
       - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
@@ -640,6 +693,57 @@ components:
       bearerFormat: JWT
 
   schemas:
+    CheckoutStep:
+      type: object
+      required: [checkout_id, screen, step]
+      properties:
+        checkout_id: { type: string, format: uuid }
+        screen: { type: string, enum: [packing_order, box_ready, box_booking, parcel_booking] }
+        step: { type: string, enum: [opened, offer_shown, offer_added, offer_removed, ordered] }
+        offer: { type: string, maxLength: 40, pattern: "^[a-z_]*$" }
+        currency: { type: string, pattern: "^[A-Z]{3}$" }
+        total_cents: { type: integer, minimum: 0, maximum: 100000000 }
+    CheckoutSummary:
+      type: object
+      properties:
+        days: { type: integer }
+        screens:
+          type: array
+          items:
+            type: object
+            properties:
+              screen: { type: string }
+              opened: { type: integer }
+              ordered: { type: integer, description: Only checkouts also opened in the window }
+              averages:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    currency: { type: string }
+                    orders: { type: integer }
+                    average_cents: { type: integer }
+    PointsOwed:
+      type: object
+      properties:
+        month: { type: string }
+        partners:
+          type: array
+          items:
+            type: object
+            properties:
+              carrier_id: { type: string, format: uuid }
+              currency: { type: string }
+              total_cents: { type: integer }
+              bookings:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    shipment_id: { type: string, format: uuid }
+                    tracking_number: { type: string }
+                    picked_up_at: { type: string, format: date-time }
+                    points_cents: { type: integer }
     BoxOrderState:
       type: string
       enum: [packing_ordered, with_customer, shipped, packing_failed, cancelled, closed]
