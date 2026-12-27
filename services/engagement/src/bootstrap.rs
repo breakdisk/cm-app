@@ -174,11 +174,12 @@ pub async fn run() -> anyhow::Result<()> {
     let consumer_svc       = notification_svc.clone();
     let consumer_cache     = suppression_cache.clone();
     let consumer_db        = db.clone();
+    let consumer_consents  = consents.clone();
     let consumer_publisher = publisher.clone();
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     tokio::spawn(prune_daily(db.clone(), shutdown_rx.clone()));
     tokio::spawn(async move {
-        run_kafka_consumer(consumer, consumer_svc, consumer_cache, consumer_db, consumer_publisher, shutdown_rx).await;
+        run_kafka_consumer(consumer, consumer_svc, consumer_cache, consumer_db, consumer_consents, consumer_publisher, shutdown_rx).await;
     });
 
     // HTTP API — full REST router (templates, campaigns, notifications)
@@ -289,6 +290,7 @@ async fn run_kafka_consumer(
     svc:       Arc<NotificationService>,
     cache:     Arc<SuppressionCache>,
     db:        Arc<NotificationDb>,
+    consents:  ConsentDb,
     publisher: Arc<KafkaPublisher>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) {
@@ -370,8 +372,9 @@ async fn run_kafka_consumer(
                                                     handle_campaign_triggered(
                                                         &json,
                                                         &db,
+                                                        &consents,
                                                         &svc,
-                                                        &cache,
+                                                        cache.as_ref(),
                                                         publisher.as_ref(),
                                                     ).await;
                                                 }

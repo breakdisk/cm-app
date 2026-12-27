@@ -22,9 +22,10 @@
 //!   omnideliv.vendor.leg.received    → "vendor_order_received" → WhatsApp + SMS     (the store, verified phone only)
 
 use tracing::{error, info, warn};
-use crate::application::services::notification_service::NotificationService;
+use crate::application::services::notification_service::{consent_addresses, NotificationService};
 use crate::domain::entities::notification::NotificationPriority;
-use crate::infrastructure::cache::SuppressionCache;
+use crate::infrastructure::cache::{Suppression, SuppressionCache};
+use crate::infrastructure::db::consent::ConsentDb;
 use crate::infrastructure::db::NotificationDb;
 use crate::application::services::vendor_alert::{alert_id, VendorAlert};
 use crate::domain::entities::notification::NotificationStatus;
@@ -778,7 +779,7 @@ pub async fn notify_for_event(
         "Triggering notification"
     );
 
-    use crate::domain::entities::template::{NotificationChannel, NotificationTemplate};
+    use crate::domain::entities::template::{NotificationChannel, NotificationTemplate, TemplatePurpose};
 
     for channel in resolved_channels {
         let (recipient, notif_channel) = match *channel {
@@ -1115,6 +1116,7 @@ pub async fn notify_for_event(
                 .map(|o| o.keys().cloned().collect())
                 .unwrap_or_default(),
             is_active:   true,
+            purpose:     TemplatePurpose::Order,
         };
 
         let mut notification = match NotificationService::build_from_template(
@@ -1188,20 +1190,23 @@ pub async fn notify_for_event(
 ///
 /// For each recipient:
 ///   1. Check suppression (open support ticket) — skip if suppressed.
-///   2. Insert a `campaign_sends` row (status = queued).
-///   3. Dispatch the notification on the campaign's channel.
-///   4. Update the row to sent / failed.
+///   2. Check the company holds a yes to marketing — without one, or if that
+///      cannot be read, count the recipient as skipped. Nothing is kept for them.
+///   3. Insert a `campaign_sends` row (status = queued).
+///   4. Dispatch the notification on the campaign's channel.
+///   5. Update the row to sent / failed.
 ///
 /// After all sends, publish `CAMPAIGN_COMPLETED` so the marketing service can
 /// flip the campaign status to Completed and record the final counters.
 pub async fn handle_campaign_triggered(
     payload:              &serde_json::Value,
     db:                   &NotificationDb,
+    consents:             &ConsentDb,
     notification_service: &NotificationService,
-    suppression_cache:    &SuppressionCache,
+    suppression:          &dyn Suppression,
     publisher:            &dyn EngagementPublisher,
 ) {
-    use crate::domain::entities::template::{NotificationChannel, NotificationTemplate};
+    use crate::domain::entities::template::{NotificationChannel, NotificationTemplate, TemplatePurpose};
 
     // Payload is flat (no data: wrapper) — the marketing service publishes directly.
     let data = payload.get("data").unwrap_or(payload);
@@ -1350,6 +1355,7 @@ pub async fn handle_campaign_triggered(
 
     let mut total_sent:   u64 = 0;
     let mut total_failed: u64 = 0;
+    let mut total_skipped: u64 = 0;
 
     for r in recipients {
         let customer_id = r["customer_id"].as_str()
@@ -1358,7 +1364,7 @@ pub async fn handle_campaign_triggered(
 
         // Skip if the customer has an open support ticket.
         if customer_id != uuid::Uuid::nil()
-            && suppression_cache.is_suppressed(customer_id).await
+            && suppression.is_suppressed(customer_id).await
         {
             info!(
                 campaign_id = %campaign_id,
@@ -1398,6 +1404,21 @@ pub async fn handle_campaign_triggered(
                 "Recipient missing contact for channel — skipping"
             );
             continue;
+        }
+
+        // Before the send row: it is also the customer's inbox copy.
+        match consents.allowed(tenant_id, &consent_addresses(notif_channel, &recipient)).await {
+            Ok(true) => {}
+            Ok(false) => {
+                info!(campaign_id = %campaign_id, customer_id = %customer_id, "Campaign send skipped — no yes to marketing");
+                total_skipped += 1;
+                continue;
+            }
+            Err(e) => {
+                warn!(campaign_id = %campaign_id, customer_id = %customer_id, err = %e, "Campaign send skipped — consent could not be read");
+                total_skipped += 1;
+                continue;
+            }
         }
 
         // Persist a campaign_sends row before dispatching.
@@ -1448,6 +1469,7 @@ pub async fn handle_campaign_triggered(
             body:        body.clone(),
             variables:   var_names,
             is_active:   true,
+            purpose:     TemplatePurpose::Marketing,
         };
 
         let mut notification = match NotificationService::build_from_template(
@@ -1551,6 +1573,7 @@ pub async fn handle_campaign_triggered(
         total_sent as i64,
         total_delivered as i64,
         total_failed as i64,
+        total_skipped as i64,
     )
     .await
     .ok();
@@ -1560,6 +1583,7 @@ pub async fn handle_campaign_triggered(
         total_sent,
         total_delivered,
         total_failed,
+        total_skipped,
         "Campaign fan-out complete — publishing CAMPAIGN_COMPLETED"
     );
 
@@ -1570,6 +1594,7 @@ pub async fn handle_campaign_triggered(
         "total_sent":      total_sent,
         "total_delivered": total_delivered,
         "total_failed":    total_failed,
+        "total_skipped":   total_skipped,
     });
     if let Err(e) = publisher.publish(
         topics::CAMPAIGN_COMPLETED,
@@ -1828,7 +1853,7 @@ mod marketplace_tests {
     /// never read as another placeholder.
     #[test]
     fn user_text_in_a_marketplace_email_is_escaped_exactly_once() {
-        use crate::domain::entities::template::{NotificationChannel, NotificationTemplate};
+        use crate::domain::entities::template::{NotificationChannel, NotificationTemplate, TemplatePurpose};
         let evil = r#"<a href="x">click</a> & {{booking_id}}"#;
         let once = "&lt;a href=&quot;x&quot;&gt;click&lt;/a&gt; &amp; {{booking_id}}";
         let mut d = base();
@@ -1851,6 +1876,7 @@ mod marketplace_tests {
                     subject: Some(format!("Re {{{{{key}}}}}")),
                     body: format!("Value: {{{{{key}}}}}"),
                     variables: vars.as_object().unwrap().keys().cloned().collect(), is_active: true,
+                    purpose: TemplatePurpose::Order,
                 };
                 assert_eq!(t.render(&vars).unwrap(), format!("Value: {once}"), "{topic} {key}");
                 assert_eq!(t.render_subject(&vars).unwrap(), format!("Re {evil}"), "{topic} {key}");

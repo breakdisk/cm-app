@@ -14,7 +14,7 @@ use uuid::Uuid;
 
 use crate::domain::entities::{
     notification::{Notification, NotificationPriority, NotificationStatus},
-    template::{NotificationChannel, NotificationTemplate},
+    template::{NotificationChannel, NotificationTemplate, TemplatePurpose},
 };
 
 // ---------------------------------------------------------------------------
@@ -96,6 +96,7 @@ struct TemplateRow {
     body:        String,
     variables:   Vec<String>,
     is_active:   bool,
+    purpose:     String,
 }
 
 impl TemplateRow {
@@ -105,6 +106,11 @@ impl TemplateRow {
             "sms"      => NotificationChannel::Sms,
             "email"    => NotificationChannel::Email,
             _          => NotificationChannel::Push,
+        };
+        // Anything unrecognised needs a yes.
+        let purpose = match self.purpose.as_str() {
+            "order" => TemplatePurpose::Order,
+            _       => TemplatePurpose::Marketing,
         };
         NotificationTemplate {
             id:          self.id,
@@ -116,6 +122,7 @@ impl TemplateRow {
             body:        self.body,
             variables:   self.variables,
             is_active:   self.is_active,
+            purpose,
         }
     }
 }
@@ -178,6 +185,7 @@ struct CampaignRow {
     total_sent:      i64,
     total_delivered: i64,
     total_failed:    i64,
+    total_skipped:   i64,
     created_at:      chrono::DateTime<chrono::Utc>,
 }
 
@@ -410,10 +418,10 @@ impl NotificationDb {
             r#"
             INSERT INTO engagement.notification_templates (
                 id, tenant_id, template_id, channel, language,
-                subject, body, variables, is_active
+                subject, body, variables, is_active, purpose
             ) VALUES (
                 $1, $2, $3, $4, $5,
-                $6, $7, $8, $9
+                $6, $7, $8, $9, $10
             )
             "#
         )
@@ -426,6 +434,7 @@ impl NotificationDb {
         .bind(&t.body)
         .bind(&t.variables)
         .bind(t.is_active)
+        .bind(t.purpose.as_str())
         .execute(&self.pool)
         .await?;
 
@@ -442,7 +451,7 @@ impl NotificationDb {
         let row = sqlx::query_as::<_, TemplateRow>(
             r#"
             SELECT id, tenant_id, template_id, channel, language,
-                   subject, body, variables, is_active
+                   subject, body, variables, is_active, purpose
             FROM engagement.notification_templates
             WHERE id = $1
               AND (tenant_id = $2 OR tenant_id IS NULL)
@@ -467,7 +476,7 @@ impl NotificationDb {
         let row = sqlx::query_as::<_, TemplateRow>(
             r#"
             SELECT id, tenant_id, template_id, channel, language,
-                   subject, body, variables, is_active
+                   subject, body, variables, is_active, purpose
             FROM engagement.notification_templates
             WHERE template_id = $1
               AND channel = $2
@@ -496,7 +505,7 @@ impl NotificationDb {
         let rows = sqlx::query_as::<_, TemplateRow>(
             r#"
             SELECT id, tenant_id, template_id, channel, language,
-                   subject, body, variables, is_active
+                   subject, body, variables, is_active, purpose
             FROM engagement.notification_templates
             WHERE tenant_id = $1 OR tenant_id IS NULL
             ORDER BY template_id ASC
@@ -521,7 +530,8 @@ impl NotificationDb {
                    subject     = $5,
                    body        = $6,
                    variables   = $7,
-                   is_active   = $8
+                   is_active   = $8,
+                   purpose     = $9
              WHERE id = $1
             "#
         )
@@ -533,6 +543,7 @@ impl NotificationDb {
         .bind(&t.body)
         .bind(&t.variables)
         .bind(t.is_active)
+        .bind(t.purpose.as_str())
         .execute(&self.pool)
         .await?;
 
@@ -558,6 +569,7 @@ impl NotificationDb {
                    sent_count      AS total_sent,
                    delivered_count AS total_delivered,
                    0::bigint       AS total_failed,
+                   total_skipped,
                    created_at
             FROM engagement.campaigns
             WHERE tenant_id = $1
@@ -584,6 +596,7 @@ impl NotificationDb {
                     "total_sent":      r.total_sent,
                     "total_delivered": r.total_delivered,
                     "total_failed":    r.total_failed,
+                    "total_skipped":   r.total_skipped,
                     "created_at":      r.created_at,
                 })
             })
@@ -820,6 +833,7 @@ impl NotificationDb {
         sent_count:      i64,
         delivered_count: i64,
         failed_count:    i64,
+        skipped_count:   i64,
     ) -> anyhow::Result<()> {
         sqlx::query(
             r#"
@@ -827,13 +841,15 @@ impl NotificationDb {
                SET status          = 'completed',
                    completed_at    = NOW(),
                    sent_count      = $2,
-                   delivered_count = $3
+                   delivered_count = $3,
+                   total_skipped   = $4
              WHERE id = $1
             "#,
         )
         .bind(id)
         .bind(sent_count)
         .bind(delivered_count)
+        .bind(skipped_count)
         .execute(&self.pool)
         .await?;
         let _ = failed_count; // stored only in marketing service totals
@@ -931,6 +947,7 @@ impl NotificationDb {
                    sent_count      AS total_sent,
                    delivered_count AS total_delivered,
                    0::bigint       AS total_failed,
+                   total_skipped,
                    created_at
             FROM engagement.campaigns
             WHERE id = $1
@@ -952,6 +969,7 @@ impl NotificationDb {
                 "total_sent":      r.total_sent,
                 "total_delivered": r.total_delivered,
                 "total_failed":    r.total_failed,
+                "total_skipped":   r.total_skipped,
                 "created_at":      r.created_at,
             })
         }))

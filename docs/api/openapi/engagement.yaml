@@ -68,6 +68,14 @@ paths:
                     eta: "2:00 PM - 5:00 PM"
                   priority: "high"
       responses:
+        "200":
+          description: |
+            A marketing template, and no yes to marketing is on record for the
+            recipient. Nothing was stored or sent.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SkippedSend"
         "201":
           description: Notification queued for delivery
           content:
@@ -536,6 +544,22 @@ components:
           default: normal
       required: [customer_id, channel, template_id]
 
+    SkippedSend:
+      type: object
+      properties:
+        status:
+          type: string
+          enum: [skipped]
+        reason:
+          type: string
+          enum: [no_consent]
+      required: [status, reason]
+
+    TemplatePurpose:
+      type: string
+      description: A marketing template is sent only to a customer with a yes on record.
+      enum: [order, marketing]
+
     NotificationRecord:
       type: object
       properties:
@@ -601,10 +625,12 @@ components:
           description: Required variable names
         is_active:
           type: boolean
+        purpose:
+          $ref: "#/components/schemas/TemplatePurpose"
         created_at:
           type: string
           format: date-time
-      required: [id, name, channel, body_template, variables, is_active, created_at]
+      required: [id, name, channel, body_template, variables, is_active, purpose, created_at]
 
     CreateTemplateRequest:
       type: object
@@ -622,7 +648,9 @@ components:
           type: array
           items:
             type: string
-      required: [name, channel, body_template, variables]
+        purpose:
+          $ref: "#/components/schemas/TemplatePurpose"
+      required: [name, channel, body_template, variables, purpose]
 
     UpdateTemplateRequest:
       type: object
@@ -644,6 +672,8 @@ components:
         is_active:
           type: boolean
           nullable: true
+        purpose:
+          $ref: "#/components/schemas/TemplatePurpose"
 
     CampaignSummary:
       type: object
@@ -664,6 +694,9 @@ components:
         sent_count:
           type: integer
           nullable: true
+        total_skipped:
+          type: integer
+          description: Recipients held back because no yes to marketing is on record for them
         scheduled_at:
           type: string
           format: date-time
