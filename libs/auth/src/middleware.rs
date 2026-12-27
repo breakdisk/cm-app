@@ -37,34 +37,61 @@ pub async fn require_auth(
     mut req: Request,
     next: Next,
 ) -> Response {
-    let token = extract_bearer_token(req.headers());
-
-    let token = match token {
-        Some(t) => t,
-        None => {
-            return (
-                StatusCode::UNAUTHORIZED,
-                Json(json!({ "error": { "code": "MISSING_TOKEN", "message": "Authorization header required" } })),
-            ).into_response();
-        }
-    };
-
-    match jwt.validate_access_token(token) {
-        Ok(data) => {
-            req.extensions_mut().insert(data.claims);
+    match authenticate(&jwt, req.headers()) {
+        Ok(claims) if claims.platform => rejection(
+            StatusCode::FORBIDDEN,
+            "PLATFORM_SESSION",
+            "A platform session cannot be used here",
+        ),
+        Ok(claims) => {
+            req.extensions_mut().insert(claims);
             next.run(req).await
         }
-        Err(e) => {
+        Err(response) => response,
+    }
+}
+
+/// The counterpart of [`require_auth`] for platform routes: admits platform
+/// staff tokens only.
+pub async fn require_platform_auth(
+    axum::extract::State(jwt): axum::extract::State<AuthState>,
+    mut req: Request,
+    next: Next,
+) -> Response {
+    match authenticate(&jwt, req.headers()) {
+        Ok(claims) if !claims.platform => rejection(
+            StatusCode::FORBIDDEN,
+            "COMPANY_SESSION",
+            "A company session cannot be used here",
+        ),
+        Ok(claims) => {
+            req.extensions_mut().insert(claims);
+            next.run(req).await
+        }
+        Err(response) => response,
+    }
+}
+
+// The `Err` is the finished response, returned once per refused request.
+#[allow(clippy::result_large_err)]
+fn authenticate(jwt: &JwtService, headers: &axum::http::HeaderMap) -> Result<Claims, Response> {
+    let token = extract_bearer_token(headers).ok_or_else(|| {
+        rejection(StatusCode::UNAUTHORIZED, "MISSING_TOKEN", "Authorization header required")
+    })?;
+
+    jwt.validate_any_access_token(token)
+        .map(|data| data.claims)
+        .map_err(|e| {
             let (code, msg) = match e {
                 crate::error::AuthError::TokenExpired => ("TOKEN_EXPIRED", "Token has expired"),
                 _ => ("TOKEN_INVALID", "Token is invalid"),
             };
-            (
-                StatusCode::UNAUTHORIZED,
-                Json(json!({ "error": { "code": code, "message": msg } })),
-            ).into_response()
-        }
-    }
+            rejection(StatusCode::UNAUTHORIZED, code, msg)
+        })
+}
+
+fn rejection(status: StatusCode, code: &'static str, msg: &'static str) -> Response {
+    (status, Json(json!({ "error": { "code": code, "message": msg } }))).into_response()
 }
 
 /// Extractor: pulls validated Claims from request extensions.
@@ -191,4 +218,86 @@ macro_rules! require_permission {
             });
         }
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{body::Body, middleware::from_fn_with_state, routing::get, Router};
+    use tower::ServiceExt;
+    use uuid::Uuid;
+
+    fn jwt() -> AuthState {
+        Arc::new(JwtService::new("test-secret", 600, 600))
+    }
+
+    fn company_token(permissions: &[&str]) -> String {
+        let claims = Claims::new(
+            Uuid::new_v4(), Uuid::new_v4(), "demo".into(), "growth".into(), "a@example.test".into(),
+            vec!["admin".into()], permissions.iter().map(|p| (*p).to_owned()).collect(), 600,
+        );
+        jwt().issue_access_token(claims).unwrap()
+    }
+
+    fn platform_token() -> String {
+        let claims = Claims::for_platform(Uuid::new_v4(), "s@example.test".into(), "owner", 600);
+        jwt().issue_access_token(claims).unwrap()
+    }
+
+    fn company_app() -> Router {
+        Router::new()
+            .route("/", get(|claims: AuthClaims| async move { claims.sub.clone() }))
+            .layer(from_fn_with_state(jwt(), require_auth))
+    }
+
+    fn platform_app() -> Router {
+        Router::new()
+            .route("/", get(|claims: AuthClaims| async move { claims.sub.clone() }))
+            .layer(from_fn_with_state(jwt(), require_platform_auth))
+    }
+
+    /// Status and the error code, if the body carries one.
+    async fn call(app: Router, token: Option<&str>) -> (StatusCode, Option<String>) {
+        let mut req = Request::builder().uri("/");
+        if let Some(t) = token {
+            req = req.header(AUTHORIZATION, format!("Bearer {t}"));
+        }
+        let res = app.oneshot(req.body(Body::empty()).unwrap()).await.unwrap();
+        let status = res.status();
+        let body = axum::body::to_bytes(res.into_body(), 4096).await.unwrap();
+        let code = serde_json::from_slice::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|v| v["error"]["code"].as_str().map(str::to_owned));
+        (status, code)
+    }
+
+    fn refused(status: StatusCode, code: &str) -> (StatusCode, Option<String>) {
+        (status, Some(code.to_owned()))
+    }
+
+    #[tokio::test]
+    async fn require_auth_refuses_a_platform_token() {
+        let got = call(company_app(), Some(&platform_token())).await;
+        assert_eq!(got, refused(StatusCode::FORBIDDEN, "PLATFORM_SESSION"));
+    }
+
+    #[tokio::test]
+    async fn require_platform_auth_refuses_a_company_token() {
+        for permissions in [&["shipments:read"][..], &["*"][..]] {
+            let got = call(platform_app(), Some(&company_token(permissions))).await;
+            assert_eq!(got, refused(StatusCode::FORBIDDEN, "COMPANY_SESSION"));
+        }
+    }
+
+    #[tokio::test]
+    async fn each_middleware_admits_its_own_kind() {
+        assert_eq!(call(company_app(), Some(&company_token(&[]))).await.0, StatusCode::OK);
+        assert_eq!(call(platform_app(), Some(&platform_token())).await.0, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn require_platform_auth_refuses_a_missing_or_bad_token() {
+        assert_eq!(call(platform_app(), None).await, refused(StatusCode::UNAUTHORIZED, "MISSING_TOKEN"));
+        assert_eq!(call(platform_app(), Some("nonsense")).await, refused(StatusCode::UNAUTHORIZED, "TOKEN_INVALID"));
+    }
 }

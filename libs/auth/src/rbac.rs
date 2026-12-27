@@ -167,6 +167,21 @@ pub mod permissions {
     pub const STORE_RIDERS_MANAGE: &str = "store_riders:manage";
     pub const STORE_BATCHES_ASSIGN: &str = "store_batches:assign";
     pub const STORE_LEDGER_READ:   &str = "store_ledger:read";
+
+    // ── Platform staff ───────────────────────────────────────
+    // Held by platform tokens only, never by a company role.
+    pub const PLATFORM_REVIEW:     &str = "platform:review";
+    pub const PLATFORM_MANAGE:     &str = "platform:manage";
+}
+
+/// Permissions of a platform staff level. Kept apart from
+/// [`default_permissions_for_role`] so no company role can resolve to one.
+pub fn platform_permissions(level: &str) -> Vec<&'static str> {
+    match level {
+        "owner" => vec![permissions::PLATFORM_REVIEW, permissions::PLATFORM_MANAGE],
+        "reviewer" => vec![permissions::PLATFORM_REVIEW],
+        _ => vec![],
+    }
 }
 
 /// Predefined role → permissions mappings applied at tenant setup.
@@ -650,5 +665,30 @@ mod grant_tests {
     #[test]
     fn an_unknown_role_gets_nothing() {
         assert!(perms("not_a_role").is_empty());
+    }
+}
+
+#[cfg(test)]
+mod platform_grant_tests {
+    use super::*;
+
+    #[test]
+    fn no_company_role_holds_a_platform_permission() {
+        for role in ["admin", "tenant_admin", "merchant", "merchant_owner", "dispatcher", "driver", "finance",
+                     "readonly", "customer", "partner", "hub_scanner", "store_manager", "store_clerk", "vendor",
+                     "platform_owner", "platform_reviewer"] {
+            for p in default_permissions_for_role(role) {
+                assert!(!p.starts_with("platform:"), "{role} must not hold {p}");
+            }
+        }
+    }
+
+    #[test]
+    fn each_platform_level_holds_its_own_permissions() {
+        assert_eq!(platform_permissions("owner"), ["platform:review", "platform:manage"]);
+        assert_eq!(platform_permissions("reviewer"), ["platform:review"]);
+        for other in ["", "admin", "Owner", "platform_owner"] {
+            assert!(platform_permissions(other).is_empty(), "{other}");
+        }
     }
 }
