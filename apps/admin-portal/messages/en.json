@@ -454,6 +454,29 @@
       "readyTitle": "Message for WhatsApp",
       "copy": "Copy message"
     },
+    "admin": {
+      "missing": "This company has no admin. Nobody can run it.",
+      "badge": "No admin",
+      "invite": "Invite an admin",
+      "firstName": "First name",
+      "lastName": "Last name",
+      "email": "Email",
+      "hint": "They sign in with exactly this address.",
+      "pending": "<v>{email}</v> is invited until <v>{when}</v>.",
+      "expired": "The invitation for <v>{email}</v> has expired.",
+      "void": "The invitation for <v>{email}</v> no longer counts.",
+      "newLink": "New link",
+      "newLinkBody": "The old link stops working.",
+      "cancel": "Cancel invitation",
+      "cancelBody": "The link for <v>{email}</v> stops working.",
+      "linkTitle": "Link for <v>{email}</v>",
+      "linkOnce": "This link is shown only now. Copy it and send it.",
+      "copyLink": "Copy link",
+      "HAS_ADMIN": "This company already has an admin.",
+      "PLATFORM_STAFF": "This address belongs to CargoMarket staff. Use another one.",
+      "EMAIL_TAKEN": "This address already has a login. Use another one.",
+      "ALREADY_INVITED": "Somebody is already invited, or this address has another invitation in this company. Reload the page."
+    },
     "history": {
       "title": "History",
       "empty": "Nothing has been changed yet.",
@@ -463,15 +486,20 @@
       "closed": "Closed",
       "reopened": "Reopened",
       "plan_set": "Plan or trial changed",
+      "admin_invited": "Admin invited",
+      "admin_invitation_renewed": "New link for the admin",
+      "admin_invitation_cancelled": "Admin invitation cancelled",
       "other": "Changed",
       "by": "By <v>{email}</v>",
       "reason": "Reason: <v>{reason}</v>",
-      "change": "{field}: {from} → {to}",
+      "change": "{field}: <v>{from}</v> → <v>{to}</v>",
+      "unchanged": "{field}: <v>{to}</v>",
       "fields": {
         "state": "State",
         "plan": "Plan",
         "trial_ends_at": "Trial ends",
-        "currency": "Currency"
+        "currency": "Currency",
+        "admin_email": "Admin"
       }
     },
     "people": {
