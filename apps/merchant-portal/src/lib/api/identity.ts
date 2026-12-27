@@ -29,6 +29,8 @@ export interface Me {
   is_active: boolean;
   email_verified: boolean;
   phone_number: string | null;
+  /** Absent from an identity service older than this field. */
+  phone_confirmed?: boolean;
   last_login_at: string | null;
   created_at: string;
   updated_at: string;
@@ -53,7 +55,9 @@ export interface Tenant {
 export interface UpdateMePayload {
   first_name?: string;
   last_name?: string;
+  /** Empty removes the number. A new one needs `phone_code`. */
   phone_number?: string;
+  phone_code?: string;
 }
 
 export interface FinalizeTenantPayload {
@@ -76,6 +80,13 @@ export const identityApi = {
     const client = createApiClient();
     const res = await client.put<ApiResponse<Me>>("/v1/users/me", payload);
     return res.data.data;
+  },
+
+  /** Text a code to a new number. Returns the number as it will be stored. */
+  async sendPhoneCode(phone_number: string): Promise<string> {
+    const client = createApiClient();
+    const res = await client.post<ApiResponse<{ phone_number: string }>>("/v1/users/me/phone/code", { phone_number });
+    return res.data.data.phone_number;
   },
 
   async getTenant(): Promise<Tenant> {
