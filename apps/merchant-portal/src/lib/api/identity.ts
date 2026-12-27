@@ -36,7 +36,15 @@ export interface Me {
   updated_at: string;
 }
 
+export interface Standing {
+  state: string;
+  /** Absent for staff who do not manage the company. */
+  restriction_note?: string | null;
+}
+
 export interface Tenant {
+  /** Absent from an identity service older than this field. */
+  standing?: Standing;
   id: string;
   name: string;
   slug: string;

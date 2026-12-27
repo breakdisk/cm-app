@@ -67,7 +67,15 @@ export interface PricingFeature {
 
 export type TenantTier = "starter" | "growth" | "business" | "enterprise";
 
+export interface Standing {
+  state: string;
+  /** Absent for staff who do not manage the company. */
+  restriction_note?: string | null;
+}
+
 export interface TenantSnapshot {
+  /** Absent from an identity service older than this field. */
+  standing?: Standing;
   id: string | { 0: string };
   name: string;
   slug: string;

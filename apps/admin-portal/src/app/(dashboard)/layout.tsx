@@ -38,6 +38,8 @@ import { useTranslations } from "next-intl";
 import { filterNav } from "@/lib/stores/access";
 import { ADMIN_MENU, canOpenPath } from "@/lib/nav/menu";
 import { NoAccess } from "@/components/no-access";
+import { CompanyArea } from "@/components/platform/company-area";
+import { RestrictedNotice } from "@/components/restricted-notice";
 
 const API_BASE = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
 
@@ -203,7 +205,16 @@ function NavLink({
 
 // ─── Layout ───────────────────────────────────────────────────────────────────
 
+/** Mounted for company sessions only, so a platform one starts none of this. */
 export default function DashboardLayout({ children }: DashboardLayoutProps) {
+  return (
+    <CompanyArea>
+      <Dashboard>{children}</Dashboard>
+    </CompanyArea>
+  );
+}
+
+function Dashboard({ children }: DashboardLayoutProps) {
   const cashTitle = useCashNavLabel();
   const [collapsed, setCollapsed] = useState(false);
   const [mobileOpen, setMobileOpen] = useState(false);
@@ -584,6 +595,7 @@ export default function DashboardLayout({ children }: DashboardLayoutProps) {
         {/* ── Page content ──────────────────────────────────────────────── */}
         <DriverRosterProvider>
           <main className="flex-1 overflow-auto bg-canvas p-4 md:p-6">
+            <RestrictedNotice />
             <motion.div
               key={pathname}
               initial={{ opacity: 0, y: 8 }}

@@ -24,6 +24,7 @@ let cachedTokenPromise: Promise<string | null> | null = null;
 let refreshInFlight: Promise<string | null> | null = null;
 let refreshAbort: AbortController | null = null;
 let refreshStopped = false;
+const restrictedListeners = new Set<() => void>();
 
 export function basePathPrefix(): string {
   // basePath is set in next.config — prefer the runtime-exposed value so
@@ -114,13 +115,28 @@ export async function tokenAfter(sent: string | null): Promise<string | null> {
 export const isUnderReview = (status: number | undefined, body: unknown): boolean =>
   status === 403 && (body as { error?: { code?: string } } | null)?.error?.code === "COMPANY_UNDER_REVIEW";
 
+/** Tells the restricted notice that a request was refused for it. */
+export function noteRestriction(status: number | undefined, body: unknown): void {
+  const code = (body as { error?: { code?: string } } | null)?.error?.code;
+  if (status === 403 && code === "COMPANY_RESTRICTED") restrictedListeners.forEach((heard) => heard());
+}
+
+export function onRestricted(heard: () => void): () => void {
+  restrictedListeners.add(heard);
+  return () => { restrictedListeners.delete(heard); };
+}
+
 /** The application page belongs to the landing app, so no basePath: a full load. */
 export function goToApplication(): void {
   if (typeof window !== "undefined" && !refreshStopped) window.location.assign("/setup?role=merchant");
 }
 
-const refusedForReview = async (res: Response): Promise<boolean> =>
-  res.status === 403 && isUnderReview(res.status, await res.clone().json().catch(() => null));
+const refusedForReview = async (res: Response): Promise<boolean> => {
+  if (res.status !== 403) return false;
+  const body = await res.clone().json().catch(() => null);
+  noteRestriction(res.status, body);
+  return isUnderReview(res.status, body);
+};
 
 /**
  * Drop-in replacement for `fetch` that stamps the LogisticOS access JWT and

@@ -1,5 +1,5 @@
 import axios, { AxiosInstance } from "axios";
-import { getAccessToken, goToApplication, isUnderReview, tokenAfter } from "@/lib/auth/auth-fetch";
+import { getAccessToken, goToApplication, isUnderReview, noteRestriction, tokenAfter } from "@/lib/auth/auth-fetch";
 
 const API_BASE = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
 
@@ -43,6 +43,7 @@ export function createApiClient(_legacyToken?: string): AxiosInstance {
           return client.request(error.config);
         }
       }
+      noteRestriction(error.response?.status, error.response?.data);
       // Under review: the token may predate an approval, so renew it once.
       if (isUnderReview(error.response?.status, error.response?.data)) {
         const sent = String(error.config?.headers?.Authorization ?? "").replace("Bearer ", "");
