@@ -10,6 +10,10 @@ pub mod home_photos;
 pub mod box_orders;
 /// Shipments waiting for a card payment.
 pub mod card_payment;
+/// How far checkouts got.
+pub mod checkout_steps;
+/// Points money owed to partners.
+pub mod points_owed;
 
 use std::pin::Pin;
 use std::future::Future;

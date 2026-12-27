@@ -53,6 +53,12 @@ pub trait VendorRepository: Send + Sync {
     async fn find_by_id(&self, tenant_id: Uuid, id: Uuid) -> anyhow::Result<Option<Vendor>>;
     async fn save(&self, vendor: &Vendor) -> anyhow::Result<()>;
 
+    /// Turn down an application: `onboarding` -> `offboarded`, with the reason.
+    /// False, with nothing written, if this tenant has no such vendor waiting.
+    async fn reject(&self, _tenant_id: Uuid, _vendor_id: Uuid, _reason: &str) -> anyhow::Result<bool> {
+        anyhow::bail!("reject is not implemented by this repository")
+    }
+
     /// Resolve a public storefront by its slug or its VERIFIED custom domain.
     /// An unverified domain never matches: ownership was not proven.
     ///

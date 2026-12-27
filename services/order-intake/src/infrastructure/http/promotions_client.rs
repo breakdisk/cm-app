@@ -21,6 +21,7 @@ struct PointsRequest<'a> {
     gross_cents: i64,
     currency: &'a str,
     redeem: bool,
+    member_discount: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     shipment_id: Option<Uuid>,
 }
@@ -181,8 +182,6 @@ impl PromotionsClient {
     }
 
     async fn points(&self, path: &str, req: DiscountRequest<'_>, shipment_id: Option<Uuid>) -> Result<Discounts, String> {
-        // Points are pesos: never redeemed, or believed redeemed, in another currency.
-        let pesos = req.currency == "PHP";
         let resp = self
             .http
             .post(self.url(path))
@@ -193,7 +192,8 @@ impl PromotionsClient {
                 account_id: req.account_id,
                 gross_cents: req.gross_cents,
                 currency: req.currency,
-                redeem: req.redeem_points && pesos,
+                redeem: req.redeem_points,
+                member_discount: req.member_discount,
                 shipment_id,
             })
             .send()
@@ -204,9 +204,10 @@ impl PromotionsClient {
         }
         let a = resp.json::<Envelope<PointsAnswer>>().await.map_err(|e| e.to_string())?.data;
         Ok(Discounts {
-            tier_off_cents: a.tier_off_cents,
-            points_off_cents: if pesos { a.points_off_cents } else { 0 },
-            points_spent: if pesos { a.points_spent } else { 0 },
+            // An older promotions ignores the flag and may still answer an amount.
+            tier_off_cents: if req.member_discount { a.tier_off_cents } else { 0 },
+            points_off_cents: a.points_off_cents,
+            points_spent: a.points_spent,
         })
     }
 

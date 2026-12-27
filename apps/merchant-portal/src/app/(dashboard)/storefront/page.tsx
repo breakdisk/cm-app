@@ -42,6 +42,7 @@ import {
 } from "lucide-react";
 
 import { GlassCard } from "@/components/ui/glass-card";
+import { mayConnectShop, usePermissions } from "@/lib/auth/permissions";
 import { ShopConnections } from "@/components/storefront/shop-connections";
 import { PublicStorefrontSettings } from "@/components/storefront/public-storefront-settings";
 import { UnconfirmedQueue } from "@/components/storefront/unconfirmed-queue";
@@ -52,6 +53,8 @@ import { authFetch } from "@/lib/auth/auth-fetch";
 import { API_BASE } from "@/lib/api/endpoints";
 import {
   storefrontApi,
+  rejectionReason,
+  STOREFRONT_CHANGED,
   VERTICALS,
   type Availability,
   type Catalog,
@@ -112,11 +115,14 @@ const SOURCE_LABEL: Record<CatalogSource, string> = {
 
 export default function Storefront() {
   const [catalog, setCatalog] = useState<Catalog | null>(null);
+  const shopLink = mayConnectShop(usePermissions().permissions);
   const [earnings, setEarnings] = useState<Earnings | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [noStore, setNoStore] = useState(false);
+  const [rejected, setRejected] = useState<string | null>(null);
+  const [underReview, setUnderReview] = useState(false);
   const [editing, setEditing] = useState<Item | null>(null);
   const [adding, setAdding] = useState(false);
   const [rowErrors, setRowErrors] = useState<CsvRowError[]>([]);
@@ -124,6 +130,11 @@ export default function Storefront() {
 
   const load = useCallback(async () => {
     try {
+      const store = await storefrontApi.myStore();
+      const reason = rejectionReason(store);
+      setRejected(reason);
+      setUnderReview(store?.status === "onboarding");
+      if (reason) return;
       const c = await storefrontApi.catalog();
       if (c === null) {
         // Distinct from "no items": this login runs no store at all.
@@ -248,11 +259,25 @@ export default function Storefront() {
   ).sort();
   const synced = items.filter((i) => i.source !== "manual");
 
+  if (rejected) {
+    return (
+      <div className="p-4 sm:p-6">
+        <GlassCard className="mx-auto max-w-xl p-6 sm:p-8">
+          <Store className="mb-3 h-8 w-8 text-[#FF3B5C]" />
+          <h1 className="text-lg font-semibold text-white">Your store was not approved</h1>
+          <p role="status" className="mt-2 break-words text-sm text-white/70">Reason: {rejected}</p>
+          <p className="mt-2 text-sm text-white/50">Ask the company you applied to if you have questions.</p>
+        </GlassCard>
+      </div>
+    );
+  }
+
   if (noStore) {
     return (
       <ApplyToSell
         onApplied={() => {
           setNoStore(false);
+          window.dispatchEvent(new Event(STOREFRONT_CHANGED));
           void load();
         }}
       />
@@ -269,7 +294,7 @@ export default function Storefront() {
       animate="visible"
       className="space-y-5 p-4 sm:p-6"
     >
-      <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
+      <div className="flex flex-col gap-3 xl:flex-row xl:items-end xl:justify-between">
         <div className="min-w-0">
           <h1 className="truncate text-xl font-bold text-white sm:text-2xl">
             {catalog?.vendor_name ?? "Storefront"}
@@ -307,14 +332,14 @@ export default function Storefront() {
             <Upload className="h-4 w-4" />
             {busy === "import" ? "Importing…" : "Import CSV"}
           </button>
-          <button
+          {shopLink && <button
             onClick={() => void syncCatalog()}
             disabled={busy === "sync"}
             className="flex items-center gap-2 rounded-lg border border-white/10 px-3 py-2 text-sm text-white/70 hover:bg-white/5 disabled:opacity-40"
           >
             <DownloadCloud className="h-4 w-4" />
             {busy === "sync" ? "Syncing…" : "Sync from shop"}
-          </button>
+          </button>}
 
           {/* Next to the button, not in a doc: the question is only ever asked
               with a file already in hand. */}
@@ -337,6 +362,14 @@ export default function Storefront() {
         </div>
       </div>
 
+      {underReview && (
+        <GlassCard className="border-l-2 border-l-[#FFAB00] p-4">
+          <p role="status" className="text-sm font-medium text-[#FFAB00]">Your store is under review</p>
+          <p className="mt-1 text-sm text-white/60">
+            Customers see it once it is approved. You can add your items now.
+          </p>
+        </GlassCard>
+      )}
       {error && (
         <GlassCard className="border-l-2 border-l-[#FF3B5C] p-4">
           <p role="alert" className="text-sm text-[#FF3B5C]">
@@ -352,7 +385,7 @@ export default function Storefront() {
         </GlassCard>
       )}
 
-      {catalog && <ShopConnections vendorId={catalog.vendor_id} />}
+      {catalog && shopLink && <ShopConnections vendorId={catalog.vendor_id} />}
       {/* Only for a vendor that actually has a catalog — a public menu
           page with nothing on it is worse than no page. */}
       {catalog && <PublicStorefrontSettings />}
@@ -890,7 +923,10 @@ function ItemForm({
  * loudly — it just means nobody is ever shown the shop.
  */
 function ApplyToSell({ onApplied }: { onApplied: () => void }) {
-  const [name, setName] = useState("");
+  // The invitation passes the store name along in the address.
+  const [name, setName] = useState(() =>
+    typeof window === "undefined" ? "" : new URLSearchParams(window.location.search).get("name") ?? "",
+  );
   const [vertical, setVertical] = useState<string>(VERTICALS[0].value);
   const [address, setAddress] = useState("");
   const [lat, setLat] = useState<string>("");
@@ -953,18 +989,17 @@ function ApplyToSell({ onApplied }: { onApplied: () => void }) {
   }
 
   const field =
-    "w-full rounded-lg border border-white/10 bg-white/5 px-3 py-2 text-sm text-white " +
-    "placeholder:text-white/30 focus:border-cyan-400/50 focus:outline-none";
+    "min-h-11 w-full rounded-lg border border-white/10 bg-white/5 px-3 py-2 text-sm text-white " +
+    "placeholder:text-white/30 focus:border-cyan-400/50 focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400/50";
 
   return (
     <div className="p-4 sm:p-6">
       <GlassCard className="mx-auto max-w-xl p-6 sm:p-8">
         <Store className="mb-3 h-8 w-8 text-cyan-400/80" />
-        <h1 className="text-lg font-semibold text-white">Sell on OmniDeliv</h1>
+        <h1 className="text-lg font-semibold text-white">Open your store</h1>
         <p className="mt-1 text-sm text-white/50">
-          This login does not run a store yet. Apply here and you can build your
-          catalog straight away — an operator reviews the shop before customers
-          can order from it.
+          Tell us about your store. You can add your items straight away. Your
+          company checks the store before customers can order from it.
         </p>
 
         <div className="mt-6 space-y-4">
@@ -1004,7 +1039,7 @@ function ApplyToSell({ onApplied }: { onApplied: () => void }) {
               type="button"
               onClick={fillFromDeviceLocation}
               disabled={locating}
-              className="mt-2 rounded-lg border border-white/10 px-3 py-1.5 text-xs text-white/70 hover:bg-white/5 disabled:opacity-40"
+              className="mt-2 min-h-11 rounded-lg border border-white/10 px-3 text-xs text-white/70 hover:bg-white/5 disabled:opacity-40"
             >
               {locating ? "Locating…" : "Use my current location"}
             </button>
@@ -1016,7 +1051,7 @@ function ApplyToSell({ onApplied }: { onApplied: () => void }) {
           </div>
 
           {err && (
-            <p className="rounded-lg border border-rose-400/20 bg-rose-400/5 px-3 py-2 text-xs text-rose-300">
+            <p role="alert" className="rounded-lg border border-rose-400/20 bg-rose-400/5 px-3 py-2 text-xs text-rose-300">
               {err}
             </p>
           )}
@@ -1025,9 +1060,9 @@ function ApplyToSell({ onApplied }: { onApplied: () => void }) {
             type="button"
             onClick={() => void submit()}
             disabled={!ready}
-            className="w-full rounded-lg bg-cyan-500/90 px-4 py-2.5 text-sm font-medium text-[#04121a] hover:bg-cyan-400 disabled:cursor-not-allowed disabled:opacity-40"
+            className="min-h-11 w-full rounded-lg bg-cyan-500/90 px-4 py-2.5 text-sm font-medium text-[#04121a] hover:bg-cyan-400 disabled:cursor-not-allowed disabled:opacity-40"
           >
-            {saving ? "Submitting…" : "Apply to sell"}
+            {saving ? "Sending…" : "Open store"}
           </button>
         </div>
       </GlassCard>

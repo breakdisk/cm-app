@@ -58,6 +58,11 @@ async fn world() -> Option<(Router, PgPool)> {
         Arc::new(LogEmailAdapter),
         "http://localhost".into(),
         kafka.clone(),
+        Arc::new(logisticos_identity::application::services::InvitationService::new(
+            Arc::new(PgInvitationRepository::new(pool.clone())),
+            tenants.clone(),
+            Arc::new(PgAuditLogRepository::new(pool.clone())),
+        )),
     );
     let state = Arc::new(AppState {
         auth_service: Arc::new(auth),
@@ -66,6 +71,11 @@ async fn world() -> Option<(Router, PgPool)> {
             users,
             kafka,
             Arc::new(PgDriverInviteTokenRepository::new(pool.clone())),
+        )),
+        invitation_service: Arc::new(logisticos_identity::application::services::InvitationService::new(
+            Arc::new(PgInvitationRepository::new(pool.clone())),
+            Arc::new(PgTenantRepository::new(pool.clone())),
+            Arc::new(PgAuditLogRepository::new(pool.clone())),
         )),
         api_key_service: Arc::new(ApiKeyService::new(Arc::new(PgApiKeyRepository::new(pool.clone())))),
         jwt,

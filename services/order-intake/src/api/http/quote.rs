@@ -379,6 +379,7 @@ pub async fn get_quote(
             gross_cents: amount_cents,
             currency: &currency,
             redeem_points: false,
+            member_discount: true,
         };
         match s.svc.discounter.price(ask).await {
             Some(off) => tier_off_cents = off.tier_off_cents.clamp(0, amount_cents),

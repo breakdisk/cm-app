@@ -13,7 +13,7 @@ use logisticos_engagement::api::http::inbox::entry_for;
 use logisticos_engagement::application::services::event_consumer::notify_for_event;
 use logisticos_engagement::application::services::notification_service::NotificationService;
 use logisticos_engagement::domain::entities::notification::NotificationPriority;
-use logisticos_engagement::domain::entities::template::{NotificationChannel, NotificationTemplate};
+use logisticos_engagement::domain::entities::template::{NotificationChannel, NotificationTemplate, TemplatePurpose};
 use logisticos_engagement::infrastructure::channels::ChannelAdapter;
 use logisticos_engagement::infrastructure::db::NotificationDb;
 use logisticos_events::topics;
@@ -29,6 +29,7 @@ fn template(channel: NotificationChannel, subject: Option<&str>, body: &str, var
         body:        body.into(),
         variables:   variables.iter().map(|v| (*v).to_owned()).collect(),
         is_active:   true,
+        purpose:     TemplatePurpose::Order,
     }
 }
 

@@ -54,6 +54,11 @@ async fn world() -> Option<World> {
         "http://localhost".into(),
         // Never reached: a refused send stops before publishing.
         Arc::new(KafkaProducer::new("localhost:1").expect("producer")),
+        Arc::new(logisticos_identity::application::services::InvitationService::new(
+            Arc::new(PgInvitationRepository::new(pool.clone())),
+            Arc::new(PgTenantRepository::new(pool.clone())),
+            Arc::new(PgAuditLogRepository::new(pool.clone())),
+        )),
     );
     let tenant = Uuid::new_v4();
     let slug = format!("t-{}", tenant.simple());

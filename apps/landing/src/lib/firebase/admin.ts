@@ -12,6 +12,7 @@ function getAdminApp(): App {
 export interface SessionPayload {
   uid:     string;
   email:   string | undefined;
+  emailVerified: boolean;
   role:    string | undefined;
   expired: boolean;
 }
@@ -27,12 +28,13 @@ export async function verifySession(token: string): Promise<SessionPayload | nul
     return {
       uid:     decoded.uid,
       email:   decoded.email,
+      emailVerified: decoded.email_verified === true,
       role:    decoded["role"] as string | undefined,
       expired: false,
     };
   } catch (err: any) {
     if (err?.code === "auth/id-token-expired") {
-      return { uid: "", email: undefined, role: undefined, expired: true };
+      return { uid: "", email: undefined, emailVerified: false, role: undefined, expired: true };
     }
     return null;
   }

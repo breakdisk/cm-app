@@ -6,17 +6,9 @@ use logisticos_auth::require_permission;
 use logisticos_errors::AppError;
 use crate::{
     api::http::AppState,
-    application::commands::{CreateTenantCommand, FinalizeTenantCommand, UpdateTenantCommand, UpgradeTierCommand},
+    application::commands::{FinalizeTenantCommand, UpdateTenantCommand, UpgradeTierCommand},
     infrastructure::db::NewAuditEntry,
 };
-
-pub async fn create_tenant(
-    State(state): State<Arc<AppState>>,
-    Json(cmd): Json<CreateTenantCommand>,
-) -> Result<Json<serde_json::Value>, AppError> {
-    let tenant = state.tenant_service.create_tenant(cmd).await?;
-    Ok(Json(serde_json::json!({ "data": { "tenant_id": tenant.id, "slug": tenant.slug } })))
-}
 
 /// Finalize the caller's own tenant (promote `draft` → `active`).
 ///
@@ -60,6 +52,61 @@ pub async fn get_self(
             id: tenant_id.inner().to_string(),
         })?;
     Ok(Json(serde_json::json!({ "data": tenant })))
+}
+
+/// `GET /v1/tenants/me/vendor-signup`
+pub async fn get_vendor_signup(
+    AuthClaims(claims): AuthClaims,
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    require_permission!(claims, logisticos_auth::rbac::permissions::VENDORS_MANAGE);
+    let tenant_id = logisticos_types::TenantId::from_uuid(claims.tenant_id);
+    let enabled = state.tenant_service.vendor_signup_enabled(&tenant_id).await?;
+    Ok(Json(serde_json::json!({ "data": { "enabled": enabled } })))
+}
+
+#[derive(serde::Deserialize)]
+pub struct VendorSignupRequest {
+    pub enabled: bool,
+}
+
+/// `PUT /v1/tenants/me/vendor-signup`
+pub async fn put_vendor_signup(
+    AuthClaims(claims): AuthClaims,
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<VendorSignupRequest>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    require_permission!(claims, logisticos_auth::rbac::permissions::VENDORS_MANAGE);
+    let tenant_id = logisticos_types::TenantId::from_uuid(claims.tenant_id);
+    state.tenant_service.set_vendor_signup_enabled(&tenant_id, req.enabled).await?;
+    let audit = Arc::clone(&state.audit_log);
+    let entry = NewAuditEntry {
+        tenant_id:   claims.tenant_id,
+        actor_id:    claims.user_id,
+        actor_email: claims.email.clone(),
+        action:      if req.enabled { "vendor_signup.switched_on" } else { "vendor_signup.switched_off" }.into(),
+        resource:    claims.tenant_slug.clone(),
+    };
+    tokio::spawn(async move {
+        if let Err(err) = audit.append(&entry).await {
+            tracing::warn!(err = %err, "could not write the audit entry");
+        }
+    });
+    Ok(Json(serde_json::json!({ "data": { "enabled": req.enabled } })))
+}
+
+/// `GET /v1/internal/vendor-signup/:slug`, for the landing app's server. An
+/// unknown company and a closed one answer alike.
+pub async fn vendor_signup_internal(
+    Path(slug): Path<String>,
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let company = state
+        .tenant_service
+        .company_open_to_vendors(&slug)
+        .await?
+        .ok_or(AppError::NotFound { resource: "Company", id: slug })?;
+    Ok(Json(serde_json::json!({ "data": { "company": company } })))
 }
 
 /// PUT /v1/tenants/:id — partial profile update (name, owner_email). The

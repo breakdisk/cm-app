@@ -23,7 +23,7 @@ let refreshInFlight: Promise<string | null> | null = null;
 let refreshAbort: AbortController | null = null;
 let refreshStopped = false;
 
-function basePathPrefix(): string {
+export function basePathPrefix(): string {
   // basePath is set in next.config — prefer the runtime-exposed value so
   // helpers work across all four portals without per-app edits.
   if (typeof window === "undefined") return "";

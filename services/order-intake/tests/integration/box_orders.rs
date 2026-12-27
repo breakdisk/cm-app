@@ -21,7 +21,7 @@ use logisticos_order_intake::{
             BoxOffer, BoxOfferQuery, BoxOffers, BoxPricer, BoxPricerError, BoxSizeInfo, BoxSizes, OfferFrom,
             OfferTo, PackingExtra, PackingOffers, PackingPartner, PackingQuery, PackingSize,
         },
-        customer_price::PriceRow,
+        customer_price::{DiscountRequest, Discounter, Discounts, PriceRow},
     },
 };
 use uuid::Uuid;
@@ -245,7 +245,25 @@ struct Carriers {
     refunding: Mutex<bool>,
     /// Set: sea freight is 200 a shipment, less than the packing refund.
     cheap: Mutex<bool>,
+    /// Set: the partner accepts level discounts.
+    accepting: Mutex<bool>,
     asked: Mutex<Vec<Value>>,
+}
+
+/// Keeps the `member_discount` of each price asked, and answers nothing.
+#[derive(Default)]
+struct Levels(Mutex<Vec<bool>>);
+
+#[async_trait]
+impl Discounter for Levels {
+    async fn price(&self, req: DiscountRequest<'_>) -> Option<Discounts> {
+        self.0.lock().unwrap().push(req.member_discount);
+        None
+    }
+    async fn spend(&self, _: DiscountRequest<'_>, _: Uuid) -> Option<Discounts> {
+        None
+    }
+    async fn release(&self, _: Uuid) {}
 }
 
 fn packing_partner(version: i32) -> PackingPartner {
@@ -281,6 +299,7 @@ impl BoxPricer for Carriers {
                 carrier_name: "Atlas".into(),
                 origin_name: ORIGIN.into(),
                 rate_version: q.rate_version.unwrap_or(9),
+                member_discounts: *self.accepting.lock().unwrap(),
                 currency: q.currency.clone(),
                 transit_days: "18-28".into(),
                 total_cents: total,
@@ -320,6 +339,7 @@ struct Ctx {
     svc: Arc<ShipmentService>,
     /// The billing currency of the tokens.
     currency: Option<&'static str>,
+    levels: Arc<Levels>,
 }
 
 fn ctx() -> Ctx {
@@ -335,6 +355,7 @@ fn build(url: Option<&str>) -> Ctx {
         packing_version: Mutex::new(3),
         refunding: Default::default(),
         cheap: Default::default(),
+        accepting: Default::default(),
         asked: Default::default(),
     });
     let orders = Arc::new(Orders { shipments: repo.clone(), ..Default::default() });
@@ -354,6 +375,8 @@ fn build(url: Option<&str>) -> Ctx {
     )
     .with_box_card_tenants(url.map(|_| TENANT).into_iter().collect());
     svc.box_pricer = Arc::clone(&carriers) as Arc<dyn BoxPricer>;
+    let levels = Arc::new(Levels::default());
+    svc.discounter = Arc::clone(&levels) as Arc<dyn Discounter>;
     let svc = Arc::new(svc);
     let state = AppState {
         query: Arc::new(ShipmentQueryService::new(Arc::clone(&repo) as Arc<dyn ShipmentRepository>)),
@@ -373,6 +396,7 @@ fn build(url: Option<&str>) -> Ctx {
         carriers,
         svc,
         currency: url.map(|_| "AED"),
+        levels,
     }
 }
 
@@ -559,6 +583,23 @@ async fn ready_waits_for_the_packing_then_takes_off_what_was_paid() {
     let (_, done) = send(&c, &t, "GET", &url(&order, ""), &Value::Null).await;
     assert_eq!(done["state"], "shipped", "{done}");
     assert_eq!(done["boxes"][0]["shipment_id"], sent["id"]);
+}
+
+#[tokio::test]
+async fn a_box_asks_for_the_level_discount_only_where_its_partner_accepts_it() {
+    for accepting in [false, true] {
+        let c = ctx();
+        *c.carriers.accepting.lock().unwrap() = accepting;
+        let t = token(&c, "customer", Uuid::new_v4(), None);
+        let order = ordered(&c, &t, "k1").await;
+        set_status(&c, &order, ShipmentStatus::Delivered);
+        let body = ready_body(&order, &[0], "r1");
+        let (status, price) = send(&c, &t, "POST", &url(&order, "/ready/price"), &body).await;
+        assert_eq!(status, 200, "{price}");
+        let (status, sent) = send(&c, &t, "POST", &url(&order, "/ready"), &body).await;
+        assert_eq!(status, 201, "{sent}");
+        assert_eq!(*c.levels.0.lock().unwrap(), [accepting, accepting]);
+    }
 }
 
 #[tokio::test]

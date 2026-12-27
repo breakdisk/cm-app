@@ -16,7 +16,7 @@ use logisticos_engagement::{
     application::services::notification_service::NotificationService,
     domain::entities::{
         notification::{Notification, NotificationPriority, NotificationStatus},
-        template::{NotificationChannel, NotificationTemplate},
+        template::{NotificationChannel, NotificationTemplate, TemplatePurpose},
     },
     infrastructure::channels::ChannelAdapter,
 };
@@ -125,6 +125,7 @@ fn make_template(channel: NotificationChannel, body: &str, vars: Vec<String>) ->
         body: body.to_string(),
         variables: vars,
         is_active: true,
+        purpose:   TemplatePurpose::Order,
     }
 }
 

@@ -4184,6 +4184,29 @@ mod home_moves {
             .await
     }
 
+    /// A vendor holds no shipment permission, so another person's move is
+    /// refused before it is looked up.
+    #[tokio::test]
+    async fn a_vendor_reaches_no_home_move() {
+        let (server, jwt) = server(HomeRates::default());
+        let permissions = logisticos_auth::rbac::default_permissions_for_role("vendor");
+        let claims = logisticos_auth::claims::Claims::new(
+            uuid::Uuid::new_v4(), uuid::Uuid::new_v4(), "acme".into(), "starter".into(), "v@test.invalid".into(),
+            vec!["vendor".into()], permissions.iter().map(|p| p.to_string()).collect(), 3600,
+        );
+        let token = jwt.issue_access_token(claims).unwrap();
+        for path in ["home", "home/addendum", "home/photos"] {
+            let resp = server
+                .get(&format!("/v1/shipments/{}/{path}", uuid::Uuid::new_v4()))
+                .add_header(
+                    axum::http::header::AUTHORIZATION,
+                    format!("Bearer {token}").parse::<axum::http::HeaderValue>().unwrap(),
+                )
+                .await;
+            assert_eq!(resp.status_code(), StatusCode::FORBIDDEN, "{path}");
+        }
+    }
+
     /// The ordinary create endpoint cannot book a home move: it would skip the
     /// home pricing, the calendar and the 70 kg cap all at once.
     #[tokio::test]

@@ -131,6 +131,8 @@ pub struct Campaign {
     pub total_sent:      u64,
     pub total_delivered: u64,
     pub total_failed:    u64,
+    /// Recipients held back for want of a yes to marketing.
+    pub total_skipped:   u64,
 
     pub created_by:      Uuid,   // user_id
     pub created_at:      DateTime<Utc>,
@@ -243,6 +245,7 @@ impl Campaign {
             total_sent: 0,
             total_delivered: 0,
             total_failed: 0,
+            total_skipped: 0,
             created_by,
             created_at: now,
             updated_at: now,
@@ -275,10 +278,11 @@ impl Campaign {
     }
 
     /// Mark the campaign as completed after all sends have been dispatched.
-    pub fn complete(&mut self, sent: u64, delivered: u64, failed: u64) {
+    pub fn complete(&mut self, sent: u64, delivered: u64, failed: u64, skipped: u64) {
         self.total_sent = sent;
         self.total_delivered = delivered;
         self.total_failed = failed;
+        self.total_skipped = skipped;
         self.status = CampaignStatus::Completed;
         self.completed_at = Some(Utc::now());
         self.updated_at = Utc::now();

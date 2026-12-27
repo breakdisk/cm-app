@@ -135,6 +135,7 @@ services/driver-ops/src/api/http/partner_scope.rs::roster_scope_when: scoped  # 
 
 # ── order-intake: shipments, scoped to the booker or the linked partner ──────
 services/order-intake/src/api/http/box_orders.rs::caller_of: scoped  # Caller::Partner(pid) from the claim; the service reads, lists and creates only orders of that partner, else NotFound
+services/order-intake/src/api/http/home_move.rs::record_for: not_sensitive  # party_of admits only the booker, shipments:update holders and a driver with a truck on the move, else NotFound; a partner is none of them
 services/order-intake/src/api/http/mod.rs::cancellation_preview: scoped  # get_for: tenant, booker, and linked partner
 services/order-intake/src/api/http/mod.rs::get_shipment: scoped  # get_for: tenant, booker, and linked partner
 services/order-intake/src/api/http/mod.rs::list_shipment_events: scoped  # get_for first: tenant, booker, and linked partner

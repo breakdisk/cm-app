@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use logisticos_types::{TenantId, UserId};
-use crate::domain::entities::{is_store_user, mixes_store_and_other_roles, Tenant, User, ApiKey, AuthIdentity, AuthProvider, PickupAddress, Branding, PricingFeature, PartnerMembership, NewPartnerMembership};
+use crate::domain::entities::{is_store_user, mixes_store_and_other_roles, Tenant, User, ApiKey, AuthIdentity, AuthProvider, PickupAddress, Branding, PricingFeature, PartnerMembership, NewPartnerMembership, Invitation, is_admin, team_role, STAFF_ROLES, VENDOR_ROLE};
 
 /// What `PartnerMembershipRepository::upsert_active` found or did.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -83,6 +83,59 @@ pub fn apply_role_change(mut user: User, role: &str, assign: bool, email_is_shar
     }
 }
 
+/// A change an office manager makes to a team member or vendor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TeamEdit {
+    /// Replaces the staff roles; other roles are kept.
+    Role(String),
+    Active(bool),
+}
+
+/// Whom the caller manages: `users:manage` reaches staff, `vendors:manage`
+/// switches vendors on and off.
+#[derive(Debug, Clone, Copy)]
+pub struct TeamReach {
+    pub staff: bool,
+    pub vendors: bool,
+}
+
+#[derive(Debug)]
+pub enum TeamChange {
+    Changed(Box<User>),
+    /// No such user, or not one this change applies to.
+    NotFound,
+    /// It would leave the company without an active admin.
+    LastAdmin,
+}
+
+/// Decide a team change. `other_admin` says another active admin remains.
+pub fn apply_team_edit(mut user: User, edit: &TeamEdit, reach: TeamReach, other_admin: bool) -> TeamChange {
+    let staff = reach.staff && team_role(&user.roles).is_some();
+    let vendor = reach.vendors
+        && matches!(edit, TeamEdit::Active(_))
+        && user.roles.iter().any(|r| r == VENDOR_ROLE)
+        && !user.roles.iter().any(|r| STAFF_ROLES.contains(&r.as_str()));
+    if !staff && !vendor {
+        return TeamChange::NotFound;
+    }
+    let drops_admin = match edit {
+        TeamEdit::Role(role) => role != "tenant_admin",
+        TeamEdit::Active(active) => !active,
+    };
+    if drops_admin && !other_admin && user.is_active && is_admin(&user.roles) {
+        return TeamChange::LastAdmin;
+    }
+    match edit {
+        TeamEdit::Role(role) => {
+            user.roles.retain(|r| !STAFF_ROLES.contains(&r.as_str()));
+            user.roles.push(role.clone());
+        }
+        TeamEdit::Active(active) => user.is_active = *active,
+    }
+    user.updated_at = Utc::now();
+    TeamChange::Changed(Box::new(user))
+}
+
 /// What `PartnerMembershipRepository::reactivate` found or did. Only `Active`
 /// wrote anything.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -124,12 +177,82 @@ pub trait PartnerMembershipRepository: Send + Sync {
     async fn upsert_active(&self, new: &NewPartnerMembership) -> anyhow::Result<UpsertOutcome>;
 }
 
+/// What became of a new invitation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CreateOutcome {
+    Created,
+    /// This company already has a pending, unexpired one for the address.
+    AlreadyInvited,
+    /// An account already holds the address.
+    EmailTaken,
+}
+
+/// What became of an attempt to join.
+#[derive(Debug)]
+pub enum AcceptOutcome {
+    Joined(Box<User>),
+    /// Not open, or not for this address.
+    Gone,
+    EmailTaken,
+}
+
+/// What became of a vendor signing up.
+#[derive(Debug)]
+pub enum VendorOutcome {
+    /// Created and linked now, or by this same sign-in a moment ago.
+    Joined(Box<User>),
+    /// The company has taken as many as it does in an hour.
+    Busy,
+    EmailTaken,
+}
+
+/// "Pending" is neither accepted nor cancelled; it may have expired.
+#[async_trait]
+pub trait InvitationRepository: Send + Sync {
+    /// Replaces an expired invitation of the same company and address.
+    async fn create(&self, invitation: &Invitation) -> anyhow::Result<CreateOutcome>;
+    /// One invitation of this company.
+    async fn find(&self, tenant_id: uuid::Uuid, id: uuid::Uuid) -> anyhow::Result<Option<Invitation>>;
+    async fn find_by_id(&self, id: uuid::Uuid) -> anyhow::Result<Option<Invitation>>;
+    async fn find_by_token_hash(&self, token_hash: &str) -> anyhow::Result<Option<Invitation>>;
+    /// The pending ones of a company, vendors' or staff's.
+    async fn list_open(&self, tenant_id: uuid::Uuid, vendor: bool) -> anyhow::Result<Vec<Invitation>>;
+    /// Those that can be accepted now, in every company.
+    async fn open_for_email(&self, email: &str) -> anyhow::Result<Vec<Invitation>>;
+    /// `None` when this company has no such pending invitation.
+    async fn renew(
+        &self,
+        tenant_id: uuid::Uuid,
+        id: uuid::Uuid,
+        token_hash: &str,
+        expires_at: DateTime<Utc>,
+    ) -> anyhow::Result<Option<Invitation>>;
+    async fn cancel(&self, tenant_id: uuid::Uuid, id: uuid::Uuid) -> anyhow::Result<bool>;
+    /// Creates the user and the sign-in link and marks the invitation used, in
+    /// one step. Company, role and address come from the invitation.
+    async fn accept(
+        &self,
+        id: uuid::Uuid,
+        email: &str,
+        user: &User,
+        identity: &AuthIdentity,
+    ) -> anyhow::Result<AcceptOutcome>;
+}
+
 #[async_trait]
 pub trait TenantRepository: Send + Sync {
     async fn find_by_id(&self, id: &TenantId) -> anyhow::Result<Option<Tenant>>;
     async fn find_by_slug(&self, slug: &str) -> anyhow::Result<Option<Tenant>>;
     async fn save(&self, tenant: &Tenant) -> anyhow::Result<()>;
     async fn slug_exists(&self, slug: &str) -> anyhow::Result<bool>;
+    /// Whether anyone may sign up as a vendor of this company. Kept apart from
+    /// `Tenant`, so saving a company never changes it.
+    async fn vendor_signup_enabled(&self, _id: &TenantId) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+    async fn set_vendor_signup_enabled(&self, _id: &TenantId, _enabled: bool) -> anyhow::Result<()> {
+        anyhow::bail!("vendor sign-up is not supported here")
+    }
 }
 
 #[async_trait]
@@ -158,7 +281,8 @@ pub trait UserRepository: Send + Sync {
     /// Used by `otp_verify` to resolve a pre-registered driver without relying
     /// on the synthetic-email fallback.
     async fn find_by_phone(&self, tenant_id: &TenantId, phone: &str) -> anyhow::Result<Option<User>>;
-    /// The password hash is written for a new user only: see `set_password`.
+    /// The password hash, the roles and `is_active` are written for a new user
+    /// only: see `set_password`, `change_role` and `edit_team_user`.
     async fn save(&self, user: &User) -> anyhow::Result<()>;
 
     // The three below have plain defaults; the database versions are atomic and
@@ -172,6 +296,17 @@ pub trait UserRepository: Send + Sync {
     /// The newest account on this address that is not a store login.
     async fn find_non_store_user_by_email(&self, email: &str) -> anyhow::Result<Option<User>> {
         Ok(self.find_by_email_global(email).await?.filter(|u| !is_store_user(&u.roles)))
+    }
+
+    /// Whether any account, in any company, is on this address.
+    async fn email_is_held(&self, email: &str) -> anyhow::Result<bool> {
+        Ok(self.find_by_email_global(email).await?.is_some())
+    }
+
+    /// Create and link a vendor, unless the address is held or the company
+    /// already has `limit` vendors created in the last hour.
+    async fn insert_vendor(&self, _user: &User, _identity: &AuthIdentity, _limit: i64) -> anyhow::Result<VendorOutcome> {
+        anyhow::bail!("vendor sign-up is not supported here")
     }
 
     /// Create an invited user unless `invite_conflict` refuses it.
@@ -199,6 +334,33 @@ pub trait UserRepository: Send + Sync {
     }
 
     async fn list_by_tenant(&self, tenant_id: &TenantId) -> anyhow::Result<Vec<User>>;
+
+    /// Apply `apply_team_edit` to a user of this tenant and store the result.
+    /// Switching off also ends earlier sign-ins.
+    async fn edit_team_user(
+        &self,
+        tenant_id: &TenantId,
+        id: &UserId,
+        edit: &TeamEdit,
+        reach: TeamReach,
+    ) -> anyhow::Result<TeamChange> {
+        let users = self.list_by_tenant(tenant_id).await?;
+        let other_admin = users.iter().any(|u| &u.id != id && u.is_active && is_admin(&u.roles));
+        let Some(user) = users.into_iter().find(|u| &u.id == id) else {
+            return Ok(TeamChange::NotFound);
+        };
+        let change = apply_team_edit(user, edit, reach, other_admin);
+        if let TeamChange::Changed(u) = &change {
+            self.save(u).await?;
+        }
+        Ok(change)
+    }
+
+    /// The users of this tenant who have a sign-in linked.
+    async fn signed_in_ids(&self, _tenant_id: &TenantId) -> anyhow::Result<Vec<UserId>> {
+        Ok(Vec::new())
+    }
+
     /// The only way to change an existing password. Also ends every sign-in
     /// made before it. `save` touches neither, so a stale copy cannot undo it.
     async fn set_password(&self, id: &UserId, password_hash: &str) -> anyhow::Result<()>;
@@ -255,5 +417,64 @@ pub trait AuthIdentityRepository: Send + Sync {
         let _ = email;
         self.insert(identity).await?;
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod team_edit_tests {
+    use super::*;
+
+    const ALL: TeamReach = TeamReach { staff: true, vendors: true };
+
+    fn user(roles: &[&str]) -> User {
+        User::new(TenantId::new(), "a@b.test".into(), String::new(), "A".into(), "B".into(),
+            roles.iter().map(|r| r.to_string()).collect())
+    }
+
+    fn roles_after(change: TeamChange) -> Vec<String> {
+        match change {
+            TeamChange::Changed(u) => u.roles,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_new_role_replaces_the_staff_roles_and_keeps_the_others() {
+        let edit = TeamEdit::Role("finance".into());
+        let after = apply_team_edit(user(&["merchant", "dispatcher", "readonly"]), &edit, ALL, false);
+        assert_eq!(roles_after(after), ["merchant", "finance"]);
+    }
+
+    #[test]
+    fn the_last_active_admin_keeps_admin() {
+        for held in ["admin", "tenant_admin"] {
+            for edit in [TeamEdit::Active(false), TeamEdit::Role("finance".into())] {
+                let r = apply_team_edit(user(&[held]), &edit, ALL, false);
+                assert!(matches!(r, TeamChange::LastAdmin), "{held} {edit:?}");
+                roles_after(apply_team_edit(user(&[held]), &edit, ALL, true));
+            }
+            roles_after(apply_team_edit(user(&[held]), &TeamEdit::Role("tenant_admin".into()), ALL, false));
+        }
+        // One who is switched off does not count, so changing them takes nothing away.
+        let mut off = user(&["admin"]);
+        off.is_active = false;
+        roles_after(apply_team_edit(off, &TeamEdit::Role("finance".into()), ALL, false));
+    }
+
+    #[test]
+    fn only_team_members_and_for_vendor_managers_vendors_are_found() {
+        let off = TeamEdit::Active(false);
+        let staff = TeamReach { staff: true, vendors: false };
+        let vendors = TeamReach { staff: false, vendors: true };
+        for roles in [&["driver"][..], &["driver", "hub_scanner"], &["partner"], &["store_clerk"], &["customer"], &["merchant"]] {
+            let r = apply_team_edit(user(roles), &off, ALL, true);
+            assert!(matches!(r, TeamChange::NotFound), "{roles:?}");
+        }
+        assert!(matches!(apply_team_edit(user(&["vendor"]), &off, staff, true), TeamChange::NotFound));
+        roles_after(apply_team_edit(user(&["vendor"]), &off, vendors, true));
+        assert!(matches!(apply_team_edit(user(&["finance"]), &off, vendors, true), TeamChange::NotFound));
+        assert!(matches!(apply_team_edit(user(&["vendor", "finance"]), &off, vendors, true), TeamChange::NotFound));
+        let r = apply_team_edit(user(&["vendor"]), &TeamEdit::Role("finance".into()), ALL, true);
+        assert!(matches!(r, TeamChange::NotFound), "a vendor is not given a staff role");
     }
 }

@@ -171,7 +171,6 @@ async fn proxy_handler(
         // never gets that far.
         || (path.starts_with("/v1/omnideliv/tables/") && path.ends_with("/session"))
         || path == "/v1/auth/login"
-        || path == "/v1/auth/register"
         || path == "/v1/auth/refresh"
         // Ends the sign-in the refresh token in the body belongs to.
         || path == "/v1/auth/logout"

@@ -7,6 +7,7 @@ use axum::{body::Body, http::Request, Router};
 use logisticos_auth::{claims::{Claims, RefreshClaims}, jwt::JwtService};
 use logisticos_events::producer::KafkaProducer;
 use logisticos_identity::api::http::{router, AppState};
+use logisticos_identity::application::services::InvitationService;
 use logisticos_identity::application::services::{
     api_key_service::ApiKeyService, auth_service::AuthService, tenant_service::TenantService,
 };
@@ -60,6 +61,11 @@ fn app(pool: &PgPool, push_pool: PgPool, redis: &str) -> Router {
         Arc::new(LogEmailAdapter),
         "http://localhost".into(),
         kafka.clone(),
+        Arc::new(InvitationService::new(
+            Arc::new(PgInvitationRepository::new(pool.clone())),
+            Arc::new(PgTenantRepository::new(pool.clone())),
+            Arc::new(PgAuditLogRepository::new(pool.clone())),
+        )),
     ));
 
     router(Arc::new(AppState {
@@ -69,6 +75,11 @@ fn app(pool: &PgPool, push_pool: PgPool, redis: &str) -> Router {
             users,
             kafka,
             Arc::new(PgDriverInviteTokenRepository::new(pool.clone())),
+        )),
+        invitation_service: Arc::new(logisticos_identity::application::services::InvitationService::new(
+            Arc::new(PgInvitationRepository::new(pool.clone())),
+            Arc::new(PgTenantRepository::new(pool.clone())),
+            Arc::new(PgAuditLogRepository::new(pool.clone())),
         )),
         api_key_service: Arc::new(ApiKeyService::new(Arc::new(PgApiKeyRepository::new(pool.clone())))),
         jwt: jwt(),
