@@ -11,8 +11,7 @@ info:
     2. Use `Authorization: Bearer <access_token>` on all protected endpoints
     3. `POST /v1/auth/refresh` when access token expires
 
-    Tenant onboarding is self-service (`POST /v1/tenants`). All other tenant mutations
-    require an admin JWT.
+    No route creates a tenant for an anonymous caller. Tenant mutations require a JWT.
   contact:
     name: LogisticOS Engineering
     email: engineering@logisticos.io
@@ -39,6 +38,10 @@ tags:
     description: Which partner (carrier or store) a user acts for; source of the `pid` token claim
   - name: API Keys
     description: Machine-to-machine API key management
+  - name: Invitations
+    description: Invite one email address into one company with one role
+  - name: Platform
+    description: Platform staff only. A company token is refused.
 
 paths:
   /auth/login:
@@ -155,51 +158,290 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
 
-  /tenants:
+  /invitations:
     post:
-      operationId: createTenant
-      tags: [Tenants]
-      summary: Register a new tenant (self-service onboarding)
-      security: []
-      description: |
-        Creates a new tenant (logistics company) and the initial admin user. This endpoint
-        is public — no authentication required. The admin user receives an email to set
-        their password. Returns an initial token pair for immediate use.
+      operationId: createInvitation
+      tags: [Invitations]
+      summary: Invite one email address (users:manage, or vendors:manage for vendor)
       requestBody:
         required: true
         content:
           application/json:
             schema:
-              $ref: "#/components/schemas/CreateTenantRequest"
-            examples:
-              standard:
-                summary: Register a logistics company
-                value:
-                  company_name: "FastShip Logistics"
-                  slug: "fastship"
-                  admin_email: "admin@fastship.com.ph"
-                  admin_name: "Pedro Reyes"
-                  phone: "+63291234567"
-                  country: "PH"
-                  timezone: "Asia/Manila"
+              type: object
+              required: [email, role]
+              properties:
+                email: { type: string, format: email }
+                role: { $ref: "#/components/schemas/InvitableRole" }
+                first_name: { type: string, maxLength: 100 }
+                last_name: { type: string, maxLength: 100 }
+                phone: { type: string, maxLength: 30 }
+                store_name: { type: string, maxLength: 100, description: Vendor invitations only }
       responses:
         "201":
-          description: Tenant created
+          description: Invited; lasts 7 days
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/InvitationWithToken" }
+        "400": { description: The role cannot be invited }
+        "403": { description: Missing permission }
+        "409": { description: The address is already in use, or already invited by this company }
+        "422": { description: Invalid input, or the company is suspended }
+    get:
+      operationId: listInvitations
+      tags: [Invitations]
+      summary: Open and expired invitations, without tokens
+      parameters:
+        - { name: kind, in: query, schema: { type: string, enum: [staff, vendor], default: staff } }
+      responses:
+        "200":
+          description: The invitations
           content:
             application/json:
               schema:
                 type: object
                 properties:
-                  tenant:
-                    $ref: "#/components/schemas/Tenant"
-                  tokens:
-                    $ref: "#/components/schemas/TokenPair"
-        "422":
-          description: Slug already taken or validation error
+                  data: { type: array, items: { $ref: "#/components/schemas/Invitation" } }
+
+  /invitations/{id}/renew:
+    post:
+      operationId: renewInvitation
+      tags: [Invitations]
+      summary: New link and seven more days; the old link stops working
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200":
+          description: Renewed
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/InvitationWithToken" }
+        "404": { description: No such pending invitation in the caller's company }
+
+  /invitations/{id}:
+    delete:
+      operationId: cancelInvitation
+      tags: [Invitations]
+      summary: Cancel an invitation
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "204": { description: Cancelled }
+        "404": { description: No such pending invitation in the caller's company }
+
+  /internal/invitations/preview:
+    post:
+      operationId: previewInvitation
+      tags: [Invitations]
+      summary: What a link is for (internal secret required)
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, required: [token], properties: { token: { type: string } } }
+      responses:
+        "200":
+          description: The invitation behind the link
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/ErrorResponse"
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      id: { type: string, format: uuid }
+                      company: { type: string }
+                      role: { $ref: "#/components/schemas/InvitableRole" }
+                      email_hint: { type: string, example: "j***@example.com" }
+                      store_name: { type: [string, "null"] }
+                      state: { $ref: "#/components/schemas/InvitationState" }
+        "404": { description: Unknown link }
+
+  /internal/invitations/for-email:
+    post:
+      operationId: invitationsForEmail
+      tags: [Invitations]
+      summary: Open invitations for a verified address (internal secret required)
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, required: [email], properties: { email: { type: string, format: email } } }
+      responses:
+        "200":
+          description: Open invitations in every company
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        id: { type: string, format: uuid }
+                        company: { type: string }
+                        role: { $ref: "#/components/schemas/InvitableRole" }
+
+  /team:
+    get:
+      operationId: listTeam
+      tags: [Team]
+      summary: Office staff of the caller's company (users:manage); drivers are left out
+      responses:
+        "200":
+          description: The team
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { type: array, items: { $ref: "#/components/schemas/TeamMember" } }
+        "403": { description: Missing permission }
+
+  /team/{id}/role:
+    put:
+      operationId: setTeamRole
+      tags: [Team]
+      summary: Replace a team member's staff role (users:manage); other roles are kept
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [role]
+              properties:
+                role: { type: string, enum: [tenant_admin, dispatcher, finance, readonly, hub_scanner] }
+      responses:
+        "200":
+          description: The member after the change
+          content:
+            application/json:
+              schema: { type: object, properties: { data: { $ref: "#/components/schemas/TeamMember" } } }
+        "403": { description: Missing permission }
+        "404": { description: No such team member in the caller's company }
+        "409": { description: Your own account, or the only active admin }
+        "422": { description: That role cannot be given here }
+
+  /team/{id}/active:
+    put:
+      operationId: setTeamActive
+      tags: [Team]
+      summary: Switch a login off or on; earlier sign-ins end when switched off
+      description: users:manage for team members; vendors:manage for a vendor who holds no staff role.
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, required: [active], properties: { active: { type: boolean } } }
+      responses:
+        "200":
+          description: The user after the change (role is "vendor" for a vendor)
+          content:
+            application/json:
+              schema: { type: object, properties: { data: { $ref: "#/components/schemas/TeamMember" } } }
+        "403": { description: Missing permission }
+        "404": { description: No such user within the caller's reach }
+        "409": { description: Your own account, or the only active admin }
+
+  /tenants/me/vendor-signup:
+    get:
+      operationId: getVendorSignup
+      tags: [Vendor sign-up]
+      summary: Whether anyone may apply to sell with the company (vendors:manage)
+      responses:
+        "200":
+          description: The setting
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { type: object, properties: { enabled: { type: boolean } } }
+        "403": { description: Missing permission }
+    put:
+      operationId: setVendorSignup
+      tags: [Vendor sign-up]
+      summary: Open or close vendor sign-up (vendors:manage)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, required: [enabled], properties: { enabled: { type: boolean } } }
+      responses:
+        "200":
+          description: The setting
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { type: object, properties: { enabled: { type: boolean } } }
+        "403": { description: Missing permission }
+
+  /internal/vendor-signup/{slug}:
+    get:
+      operationId: openVendorSignup
+      tags: [Vendor sign-up]
+      summary: The company behind a sell page (internal secret required)
+      security: []
+      parameters:
+        - { name: slug, in: path, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: The company takes new vendors
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { type: object, properties: { company: { type: string } } }
+        "404": { description: Unknown company, or not taking vendors }
+
+  /internal/auth/exchange-firebase:
+    post:
+      operationId: exchangeFirebase
+      tags: [Auth]
+      summary: Tokens for a sign-in the identity provider has checked (internal secret required)
+      description: |
+        A sign-in already linked to an account gets tokens. Any first link, invitation,
+        application or new account needs a verified address.
+
+        403 words in `error.message`: `invitation_pending` (merchant, admin or partner
+        sign-in on an invited address), `invitation_gone`, `email_in_use`,
+        `signup_closed`, `signup_busy` (20 new vendors in a company within an hour),
+        `role_mismatch`, `user_not_invited`, `store_not_linked`, `tenant_required`.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [firebase_uid, email, email_verified, role]
+              properties:
+                firebase_uid: { type: string }
+                email: { type: string, format: email }
+                email_verified: { type: boolean }
+                role: { type: string, enum: [merchant, admin, partner, customer] }
+                display_name: { type: string }
+                partner_slug: { type: string }
+                partner_sig: { type: string }
+                accept_invitation_id: { type: string, format: uuid, description: Join the company of this invitation; ignored for a linked sign-in }
+                vendor_company: { type: string, description: Company slug to sign up with as a vendor }
+      responses:
+        "200": { description: Access and refresh tokens with the user }
+        "401": { description: Address not verified, or the account is switched off }
+        "403": { description: Refused, see above }
 
   /users:
     get:
@@ -275,6 +517,83 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
+
+  /users/me:
+    get:
+      operationId: getMe
+      tags: [Users]
+      summary: The signed-in user's own profile
+      responses:
+        "200":
+          description: The user
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+    put:
+      operationId: updateMe
+      tags: [Users]
+      summary: Change your own names or phone number
+      description: |
+        Absent fields stay as they are. A new `phone_number` is saved only with
+        the `phone_code` sent to it by `POST /users/me/phone/code`; without it
+        the whole request is refused. An empty `phone_number` removes the number
+        and needs no code. Sending the stored number changes nothing, or
+        confirms it when a code comes with it.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                first_name:
+                  type: string
+                last_name:
+                  type: string
+                phone_number:
+                  type: string
+                  example: "+639175550123"
+                phone_code:
+                  type: string
+                  example: "482913"
+      responses:
+        "200":
+          description: The user, with `phone_number` and `phone_confirmed`
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "409":
+          description: Another account has confirmed this number
+        "422":
+          description: A code is needed, or it is wrong or has expired
+
+  /users/me/phone/code:
+    post:
+      operationId: sendMyPhoneCode
+      tags: [Users]
+      summary: Text a code to a number you want on your profile
+      description: |
+        The code works for five minutes, for this account and this number only.
+        Five codes in 15 minutes per account and per number.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                phone_number:
+                  type: string
+                  description: With the country code
+                  example: "+639175550123"
+              required: [phone_number]
+      responses:
+        "200":
+          description: Code sent; returns the number as it will be stored
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "422":
+          description: Not a full number, already yours, or too many codes
+        "503":
+          description: The code could not be sent; nothing changed
 
   /users/{id}:
     get:
@@ -530,6 +849,290 @@ paths:
         "404":
           description: No membership of that partner; nothing changed
 
+  /platform/me:
+    get:
+      operationId: platformMe
+      tags: [Platform]
+      summary: The signed-in platform person
+      responses:
+        "200":
+          description: Who is signed in
+          content:
+            application/json:
+              schema: { type: object, properties: { data: { type: object, properties: { id: { type: string, format: uuid }, email: { type: string }, level: { type: string, enum: [owner, reviewer] } } } } }
+        "401": { description: "Missing or invalid token" }
+        "403": { description: "A company session, a person who was removed, or a level that may not do this" }
+
+  /platform/companies:
+    get:
+      operationId: platformListCompanies
+      tags: [Platform]
+      summary: Companies, those under review first and the longest waiting on top
+      parameters:
+        - { name: state, in: query, schema: { $ref: "#/components/schemas/CompanyState" } }
+        - { name: q, in: query, description: "Part of the name, slug or owner address", schema: { type: string } }
+        - { name: limit, in: query, schema: { type: integer, default: 50, minimum: 1, maximum: 100 } }
+        - { name: offset, in: query, schema: { type: integer, default: 0, minimum: 0 } }
+      responses:
+        "200":
+          description: One page of companies
+          content:
+            application/json:
+              schema: { type: object, properties: { data: { type: array, items: { $ref: "#/components/schemas/PlatformCompanyRow" } } } }
+        "401": { description: "Missing or invalid token" }
+        "403": { description: "A company session, a person who was removed, or a level that may not do this" }
+        "422": { description: "A field is missing or not accepted" }
+
+  /platform/companies/{id}:
+    get:
+      operationId: platformGetCompany
+      tags: [Platform]
+      summary: One company with its history
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200":
+          description: The company and its newest 100 changes
+          content:
+            application/json:
+              schema: { type: object, properties: { data: { allOf: [ { $ref: "#/components/schemas/PlatformCompany" }, { type: object, properties: { history: { type: array, items: { $ref: "#/components/schemas/PlatformHistoryEntry" } } } } ] } } }
+        "401": { description: "Missing or invalid token" }
+        "403": { description: "A company session, a person who was removed, or a level that may not do this" }
+        "404": { description: "Unknown" }
+
+  /platform/companies/{id}/approve:
+    post:
+      operationId: platformApproveCompany
+      tags: [Platform]
+      summary: Approve a company under review. Send {} for the standard plan and a 30 day trial; only an owner may send a field.
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, additionalProperties: false, properties: { plan: { $ref: "#/components/schemas/PlatformPlan" }, trial_ends_on: { type: string, format: date }, currency: { type: string, minLength: 3, maxLength: 3 } } }
+      responses:
+        "200":
+          description: The company after the change
+          content:
+            application/json:
+              schema: { type: object, properties: { data: { $ref: "#/components/schemas/PlatformChangedCompany" } } }
+        "401": { description: "Missing or invalid token" }
+        "403": { description: "A company session, a person who was removed, or a level that may not do this" }
+        "404": { description: "Unknown" }
+        "409": { description: "Not allowed in the current state; the message names it" }
+        "422": { description: "A field is missing or not accepted" }
+
+  /platform/companies/{id}/reject:
+    post:
+      operationId: platformRejectCompany
+      tags: [Platform]
+      summary: Reject a company under review
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/PlatformReason" }
+      responses:
+        "200":
+          description: The company after the change
+          content:
+            application/json:
+              schema: { type: object, properties: { data: { $ref: "#/components/schemas/PlatformChangedCompany" } } }
+        "401": { description: "Missing or invalid token" }
+        "403": { description: "A company session, a person who was removed, or a level that may not do this" }
+        "404": { description: "Unknown" }
+        "409": { description: "Not allowed in the current state; the message names it" }
+        "422": { description: "A field is missing or not accepted" }
+
+  /platform/companies/{id}/restrict:
+    post:
+      operationId: platformRestrictCompany
+      tags: [Platform]
+      summary: Restrict an active company (owner)
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/PlatformReason" }
+      responses:
+        "200":
+          description: The company after the change
+          content:
+            application/json:
+              schema: { type: object, properties: { data: { $ref: "#/components/schemas/PlatformChangedCompany" } } }
+        "401": { description: "Missing or invalid token" }
+        "403": { description: "A company session, a person who was removed, or a level that may not do this" }
+        "404": { description: "Unknown" }
+        "409": { description: "Not allowed in the current state; the message names it" }
+        "422": { description: "A field is missing or not accepted" }
+
+  /platform/companies/{id}/close:
+    post:
+      operationId: platformCloseCompany
+      tags: [Platform]
+      summary: Close an active or restricted company (owner)
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, additionalProperties: false, required: [reason, confirm_name], properties: { reason: { type: string, minLength: 3, maxLength: 500 }, confirm_name: { type: string, description: "The company's name; surrounding spaces do not count" } } }
+      responses:
+        "200":
+          description: The company after the change
+          content:
+            application/json:
+              schema: { type: object, properties: { data: { $ref: "#/components/schemas/PlatformChangedCompany" } } }
+        "401": { description: "Missing or invalid token" }
+        "403": { description: "A company session, a person who was removed, or a level that may not do this" }
+        "404": { description: "Unknown" }
+        "409": { description: "Not allowed in the current state; the message names it" }
+        "422": { description: "A field is missing or not accepted" }
+
+  /platform/companies/{id}/reopen:
+    post:
+      operationId: platformReopenCompany
+      tags: [Platform]
+      summary: Reopen a restricted or closed company, clearing the restriction and the review (owner)
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/PlatformReason" }
+      responses:
+        "200":
+          description: The company after the change
+          content:
+            application/json:
+              schema: { type: object, properties: { data: { $ref: "#/components/schemas/PlatformChangedCompany" } } }
+        "401": { description: "Missing or invalid token" }
+        "403": { description: "A company session, a person who was removed, or a level that may not do this" }
+        "404": { description: "Unknown" }
+        "409": { description: "Not allowed in the current state; the message names it" }
+        "422": { description: "A field is missing or not accepted" }
+
+  /platform/companies/{id}/plan:
+    put:
+      operationId: platformSetPlan
+      tags: [Platform]
+      summary: Set plan and trial end of an active or restricted company (owner)
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, additionalProperties: false, required: [plan, trial_ends_on, reason], properties: { plan: { $ref: "#/components/schemas/PlatformPlan" }, trial_ends_on: { type: [string, "null"], format: date, description: "null means no trial end. A date before today is accepted only when it is the stored one." }, reason: { type: string, minLength: 3, maxLength: 500 } } }
+      responses:
+        "200":
+          description: The company after the change
+          content:
+            application/json:
+              schema: { type: object, properties: { data: { $ref: "#/components/schemas/PlatformChangedCompany" } } }
+        "401": { description: "Missing or invalid token" }
+        "403": { description: "A company session, a person who was removed, or a level that may not do this" }
+        "404": { description: "Unknown" }
+        "409": { description: "Not allowed in the current state; the message names it" }
+        "422": { description: "A field is missing or not accepted" }
+
+  /platform/staff:
+    get:
+      operationId: platformListStaff
+      tags: [Platform]
+      summary: Platform people, removed ones included (owner)
+      responses:
+        "200":
+          description: People
+          content:
+            application/json:
+              schema: { type: object, properties: { data: { type: array, items: { $ref: "#/components/schemas/PlatformStaffMember" } } } }
+        "401": { description: "Missing or invalid token" }
+        "403": { description: "A company session, a person who was removed, or a level that may not do this" }
+    post:
+      operationId: platformAddStaff
+      tags: [Platform]
+      summary: Add a person, or add a removed one again (owner)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, additionalProperties: false, required: [email, level], properties: { email: { type: string, format: email, description: "ASCII characters only; stored in lower case" }, level: { type: string, enum: [owner, reviewer] } } }
+      responses:
+        "200":
+          description: The person
+          content:
+            application/json:
+              schema: { type: object, properties: { data: { $ref: "#/components/schemas/PlatformStaffMember" } } }
+        "401": { description: "Missing or invalid token" }
+        "403": { description: "A company session, a person who was removed, or a level that may not do this" }
+        "409": { description: "Not allowed in the current state; the message names it" }
+        "422": { description: "A field is missing or not accepted" }
+
+  /platform/staff/{id}:
+    put:
+      operationId: platformChangeStaff
+      tags: [Platform]
+      summary: Change a level, remove or switch on (owner). Switching a removed person on gives them a new id. 409 when no active owner who has signed in would remain.
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, additionalProperties: false, required: [level, active], properties: { level: { type: string, enum: [owner, reviewer] }, active: { type: boolean } } }
+      responses:
+        "200":
+          description: The person after the change
+          content:
+            application/json:
+              schema: { type: object, properties: { data: { $ref: "#/components/schemas/PlatformStaffMember" } } }
+        "401": { description: "Missing or invalid token" }
+        "403": { description: "A company session, a person who was removed, or a level that may not do this" }
+        "404": { description: "Unknown" }
+        "409": { description: "Not allowed in the current state; the message names it" }
+        "422": { description: "A field is missing or not accepted" }
+
+  /platform/settings:
+    get:
+      operationId: platformGetSettings
+      tags: [Platform]
+      summary: Platform switches
+      responses:
+        "200":
+          description: Switches
+          content:
+            application/json:
+              schema: { type: object, properties: { data: { $ref: "#/components/schemas/PlatformSettings" } } }
+        "401": { description: "Missing or invalid token" }
+        "403": { description: "A company session, a person who was removed, or a level that may not do this" }
+    put:
+      operationId: platformSetSettings
+      tags: [Platform]
+      summary: Change the switches (owner)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/PlatformSettings" }
+      responses:
+        "200":
+          description: Switches
+          content:
+            application/json:
+              schema: { type: object, properties: { data: { $ref: "#/components/schemas/PlatformSettings" } } }
+        "401": { description: "Missing or invalid token" }
+        "403": { description: "A company session, a person who was removed, or a level that may not do this" }
+        "422": { description: "A field is missing or not accepted" }
+
 components:
   securitySchemes:
     bearerAuth:
@@ -573,6 +1176,122 @@ components:
             $ref: "#/components/schemas/ErrorResponse"
 
   schemas:
+    CompanyState:
+      type: string
+      enum: [draft, under_review, rejected, active, restricted, closed]
+    PlatformPlan:
+      type: string
+      enum: [starter, growth, business, enterprise]
+    PlatformReason:
+      type: object
+      additionalProperties: false
+      required: [reason]
+      properties:
+        reason: { type: string, minLength: 3, maxLength: 500 }
+    PlatformSettings:
+      type: object
+      additionalProperties: false
+      required: [review_new_companies]
+      properties:
+        review_new_companies: { type: boolean }
+    PlatformCompanyRow:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        slug: { type: string }
+        region: { type: [string, "null"] }
+        state: { $ref: "#/components/schemas/CompanyState" }
+        plan: { $ref: "#/components/schemas/PlatformPlan" }
+        trial_ends_at: { type: [string, "null"], format: date-time }
+        trial_ended: { type: boolean }
+        created_at: { type: string, format: date-time }
+        submitted_at: { type: [string, "null"], format: date-time }
+        staff_count: { type: integer, description: "Active users holding an office role, as the team list counts them" }
+    PlatformCompany:
+      allOf:
+        - $ref: "#/components/schemas/PlatformCompanyRow"
+        - type: object
+          properties:
+            owner_email: { type: string }
+            currency: { type: [string, "null"] }
+            review_note: { type: [string, "null"] }
+            restriction_note: { type: [string, "null"] }
+    PlatformChangedCompany:
+      allOf:
+        - $ref: "#/components/schemas/PlatformCompany"
+        - type: object
+          required: [in_effect]
+          properties:
+            in_effect: { type: boolean, description: "Covers restricted and closed only: whether the gateway already applies them as now stored. When false the change is saved and takes effect once the list is published, which is retried every minute. An approval shows when the applicant's session is next renewed, whatever this says." }
+    PlatformHistoryEntry:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        action:
+          type: string
+          enum: [company.approved, company.rejected, company.restricted, company.closed, company.reopened, company.plan_set]
+        actor_email: { type: string }
+        old_value: { type: [object, "null"], description: "The state, and the columns that changed, before" }
+        new_value: { type: [object, "null"], description: "The same, after" }
+        reason: { type: [string, "null"] }
+        ip: { type: [string, "null"] }
+        created_at: { type: string, format: date-time }
+    PlatformStaffMember:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        email: { type: string }
+        level: { type: string, enum: [owner, reviewer] }
+        active: { type: boolean }
+        last_login_at: { type: [string, "null"], format: date-time }
+        created_at: { type: string, format: date-time }
+
+    TeamMember:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        email: { type: string }
+        role: { type: string, enum: [tenant_admin, admin, dispatcher, finance, readonly, hub_scanner, vendor] }
+        active: { type: boolean }
+        signed_in: { type: boolean }
+        last_login_at: { type: [string, "null"], format: date-time }
+        is_me: { type: boolean }
+
+    Invitation:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        email: { type: string, format: email }
+        role: { $ref: "#/components/schemas/InvitableRole" }
+        first_name: { type: string }
+        last_name: { type: string }
+        phone: { type: [string, "null"] }
+        store_name: { type: [string, "null"] }
+        expires_at: { type: string, format: date-time }
+        created_at: { type: string, format: date-time }
+        state: { $ref: "#/components/schemas/InvitationState" }
+
+    InvitableRole:
+      type: string
+      enum: [tenant_admin, dispatcher, finance, readonly, hub_scanner, vendor]
+
+    InvitationState:
+      type: string
+      enum: [open, expired, accepted, cancelled]
+
+    InvitationWithToken:
+      type: object
+      properties:
+        data:
+          type: object
+          properties:
+            invitation: { $ref: "#/components/schemas/Invitation" }
+            token:
+              type: string
+              description: For the link. Answered only here; only its hash is stored.
+
     TokenPair:
       type: object
       properties:
@@ -681,35 +1400,6 @@ components:
           type: string
           format: date-time
       required: [id, name, key_prefix, scopes, is_active, created_at]
-
-    CreateTenantRequest:
-      type: object
-      properties:
-        company_name:
-          type: string
-          example: FastShip Logistics
-        slug:
-          type: string
-          description: URL-safe unique identifier for the tenant
-          pattern: "^[a-z0-9-]+$"
-          example: fastship
-        admin_email:
-          type: string
-          format: email
-          example: admin@fastship.com.ph
-        admin_name:
-          type: string
-          example: Pedro Reyes
-        phone:
-          type: string
-          example: "+63291234567"
-        country:
-          type: string
-          default: PH
-        timezone:
-          type: string
-          default: Asia/Manila
-      required: [company_name, slug, admin_email, admin_name]
 
     InviteUserRequest:
       type: object

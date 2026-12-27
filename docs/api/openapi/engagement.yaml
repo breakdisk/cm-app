@@ -32,6 +32,8 @@ tags:
     description: Notification template management
   - name: Campaigns
     description: Campaign visibility (read-only — management via marketing service)
+  - name: Consent
+    description: Each customer's yes or no to marketing messages
 
 paths:
   /notifications:
@@ -66,6 +68,14 @@ paths:
                     eta: "2:00 PM - 5:00 PM"
                   priority: "high"
       responses:
+        "200":
+          description: |
+            A marketing template, and no yes to marketing is on record for the
+            recipient. Nothing was stored or sent.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SkippedSend"
         "201":
           description: Notification queued for delivery
           content:
@@ -307,6 +317,135 @@ paths:
         "401":
           $ref: "#/components/responses/Unauthorized"
 
+  /engagement/consent/me:
+    get:
+      operationId: getMyConsent
+      tags: [Consent]
+      summary: The signed-in customer's answer
+      description: Customer role only. Looked up by the email and phone on the sign-in.
+      responses:
+        "200":
+          description: The newest answer; granted is false when none was given
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: "#/components/schemas/Consent"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+    put:
+      operationId: setMyConsent
+      tags: [Consent]
+      summary: Say yes or no to marketing messages
+      description: |
+        Customer role only. The contacts come from the sign-in, never from the body.
+        A yes needs the current wording. A WhatsApp reply STOP, UNSUBSCRIBE or
+        إلغاء also says no, in every company.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                granted:
+                  type: boolean
+                wording:
+                  type: string
+                  example: "2026-12-27"
+              required: [granted]
+      responses:
+        "200":
+          description: The answer as now kept
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: "#/components/schemas/Consent"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "422":
+          $ref: "#/components/responses/UnprocessableEntity"
+
+  /engagement/consent:
+    get:
+      operationId: lookUpConsent
+      tags: [Consent]
+      summary: A contact's answer, for staff
+      description: Needs `customers:read`. Limited to the caller's company.
+      parameters:
+        - name: phone
+          in: query
+          schema:
+            type: string
+        - name: email
+          in: query
+          schema:
+            type: string
+      responses:
+        "200":
+          description: The newest answer and who gave it
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: "#/components/schemas/StaffConsent"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "422":
+          $ref: "#/components/responses/UnprocessableEntity"
+
+  /engagement/consent/stop:
+    post:
+      operationId: stopConsent
+      tags: [Consent]
+      summary: Record a no for a contact
+      description: |
+        Needs `customers:manage`. Writes a no in the caller's company, also when
+        nothing was recorded before. There is no route by which staff can write a yes.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              description: At least one of the two.
+              properties:
+                phone:
+                  type: string
+                  description: With the country code, starting with +
+                  example: "+639170000000"
+                email:
+                  type: string
+      responses:
+        "200":
+          description: The answer as now kept
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: "#/components/schemas/StaffConsent"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "422":
+          $ref: "#/components/responses/UnprocessableEntity"
+
 components:
   securitySchemes:
     bearerAuth:
@@ -347,6 +486,31 @@ components:
             $ref: "#/components/schemas/ErrorResponse"
 
   schemas:
+    Consent:
+      type: object
+      properties:
+        granted:
+          type: boolean
+        at:
+          type: string
+          format: date-time
+          nullable: true
+        wording:
+          type: string
+          nullable: true
+      required: [granted, at, wording]
+
+    StaffConsent:
+      allOf:
+        - $ref: "#/components/schemas/Consent"
+        - type: object
+          properties:
+            source:
+              type: string
+              enum: [app, reply, staff]
+              nullable: true
+          required: [source]
+
     NotificationChannel:
       type: string
       enum: [whatsapp, sms, email, push]
@@ -379,6 +543,22 @@ components:
           $ref: "#/components/schemas/NotificationPriority"
           default: normal
       required: [customer_id, channel, template_id]
+
+    SkippedSend:
+      type: object
+      properties:
+        status:
+          type: string
+          enum: [skipped]
+        reason:
+          type: string
+          enum: [no_consent]
+      required: [status, reason]
+
+    TemplatePurpose:
+      type: string
+      description: A marketing template is sent only to a customer with a yes on record.
+      enum: [order, marketing]
 
     NotificationRecord:
       type: object
@@ -445,10 +625,12 @@ components:
           description: Required variable names
         is_active:
           type: boolean
+        purpose:
+          $ref: "#/components/schemas/TemplatePurpose"
         created_at:
           type: string
           format: date-time
-      required: [id, name, channel, body_template, variables, is_active, created_at]
+      required: [id, name, channel, body_template, variables, is_active, purpose, created_at]
 
     CreateTemplateRequest:
       type: object
@@ -466,7 +648,9 @@ components:
           type: array
           items:
             type: string
-      required: [name, channel, body_template, variables]
+        purpose:
+          $ref: "#/components/schemas/TemplatePurpose"
+      required: [name, channel, body_template, variables, purpose]
 
     UpdateTemplateRequest:
       type: object
@@ -488,6 +672,8 @@ components:
         is_active:
           type: boolean
           nullable: true
+        purpose:
+          $ref: "#/components/schemas/TemplatePurpose"
 
     CampaignSummary:
       type: object
@@ -508,6 +694,9 @@ components:
         sent_count:
           type: integer
           nullable: true
+        total_skipped:
+          type: integer
+          description: Recipients held back because no yes to marketing is on record for them
         scheduled_at:
           type: string
           format: date-time

@@ -44,6 +44,7 @@ pub async fn handle(args: &Value, ctx: &McpContext, state: &Arc<AppState>) -> Re
             "total_sent":        campaign.total_sent,
             "total_delivered":   campaign.total_delivered,
             "total_failed":      campaign.total_failed,
+            "total_skipped":     campaign.total_skipped,
             "estimated_reach":   campaign.targeting.estimated_reach,
         }
     }))

@@ -111,6 +111,8 @@ pub mod permissions {
     // Until this existed the approve route took `_claims` and checked
     // nothing -- an applicant could approve their own application.
     pub const VENDORS_MANAGE:    &str = "vendors:manage";
+    /// A vendor runs the one store it owns.
+    pub const VENDOR_OPERATE_OWN: &str = "vendors:operate-own";
 
     // ── Carriers ─────────────────────────────────────────────
     /// Tenant-wide carrier authority: onboard, edit, activate/suspend, and
@@ -165,6 +167,21 @@ pub mod permissions {
     pub const STORE_RIDERS_MANAGE: &str = "store_riders:manage";
     pub const STORE_BATCHES_ASSIGN: &str = "store_batches:assign";
     pub const STORE_LEDGER_READ:   &str = "store_ledger:read";
+
+    // ── Platform staff ───────────────────────────────────────
+    // Held by platform tokens only, never by a company role.
+    pub const PLATFORM_REVIEW:     &str = "platform:review";
+    pub const PLATFORM_MANAGE:     &str = "platform:manage";
+}
+
+/// Permissions of a platform staff level. Kept apart from
+/// [`default_permissions_for_role`] so no company role can resolve to one.
+pub fn platform_permissions(level: &str) -> Vec<&'static str> {
+    match level {
+        "owner" => vec![permissions::PLATFORM_REVIEW, permissions::PLATFORM_MANAGE],
+        "reviewer" => vec![permissions::PLATFORM_REVIEW],
+        _ => vec![],
+    }
 }
 
 /// Predefined role → permissions mappings applied at tenant setup.
@@ -205,15 +222,18 @@ pub fn default_permissions_for_role(role: &str) -> Vec<&'static str> {
         "merchant" => vec![
             permissions::SHIPMENT_CREATE, permissions::SHIPMENT_READ,
             permissions::SHIPMENT_CANCEL, permissions::SHIPMENT_BULK,
-            permissions::ANALYTICS_VIEW,
             permissions::MARKETPLACE_BOOK,
+        ],
+        // Added beside `merchant` for the one user of a self-signed-up tenant.
+        // Never invitable. These reads are company-wide, and that company is theirs.
+        "merchant_owner" => vec![
+            permissions::BILLING_VIEW_OWN,
+            permissions::ANALYTICS_VIEW,
             permissions::CUSTOMERS_VIEW,
             permissions::SEGMENTS_VIEW,
             permissions::ENGAGEMENT_READ,
         ],
-        // Added beside `merchant` for the one user of a self-signed-up tenant.
-        // Never invitable.
-        "merchant_owner" => vec![permissions::BILLING_VIEW_OWN],
+        "vendor" => vec![permissions::VENDOR_OPERATE_OWN],
         "driver" => vec![
             permissions::SHIPMENT_READ,
             permissions::DISPATCH_VIEW,
@@ -372,10 +392,28 @@ mod store_role_tests {
 mod merchant_owner_tests {
     use super::*;
 
-    /// A self-signed-up merchant reads its own tenant's billing and no more.
     #[test]
-    fn merchant_owner_reads_billing_and_nothing_else() {
-        assert_eq!(default_permissions_for_role("merchant_owner"), vec!["billing:view_own"]);
+    fn merchant_owner_keeps_the_reads_of_a_company_of_one() {
+        let mut got = default_permissions_for_role("merchant_owner");
+        got.sort_unstable();
+        assert_eq!(got, ["analytics:view", "billing:view_own", "customers:read", "engagement:read", "segments:read"]);
+    }
+
+    #[test]
+    fn a_merchant_reads_nothing_company_wide() {
+        let p = default_permissions_for_role("merchant");
+        for banned in ["customers:read", "segments:read", "analytics:view", "engagement:read"] {
+            assert!(!p.contains(&banned), "{banned}");
+        }
+    }
+
+    #[test]
+    fn vendor_runs_its_own_store_and_nothing_else() {
+        assert_eq!(default_permissions_for_role("vendor"), ["vendors:operate-own"]);
+        for role in ["admin", "tenant_admin", "merchant", "merchant_owner", "dispatcher", "driver", "finance",
+                     "readonly", "customer", "partner", "hub_scanner", "store_manager", "store_clerk"] {
+            assert!(!default_permissions_for_role(role).contains(&"vendors:operate-own"), "{role}");
+        }
     }
 
     /// An invited merchant shares its tenant with others, and wallet and
@@ -383,7 +421,7 @@ mod merchant_owner_tests {
     #[test]
     fn no_other_role_holds_it_and_merchant_reads_no_billing() {
         for role in ["admin", "tenant_admin", "merchant", "dispatcher", "driver", "finance",
-                     "readonly", "customer", "partner", "hub_scanner", "store_manager", "store_clerk"] {
+                     "readonly", "customer", "partner", "hub_scanner", "store_manager", "store_clerk", "vendor"] {
             assert!(!default_permissions_for_role(role).contains(&"billing:view_own"), "{role}");
         }
         for p in default_permissions_for_role("merchant") {
@@ -429,7 +467,7 @@ mod grant_tests {
     #[test]
     fn no_role_may_hold_tenant_manage() {
         for role in ["admin", "tenant_admin", "merchant", "dispatcher", "driver",
-                     "finance", "readonly", "customer", "partner", "hub_scanner"] {
+                     "finance", "readonly", "customer", "partner", "hub_scanner", "vendor"] {
             assert!(
                 !perms(role).contains(&permissions::TENANT_MANAGE),
                 "{role} must not hold {} -- it is platform-scoped",
@@ -503,7 +541,7 @@ mod grant_tests {
             assert!(p.contains(&permissions::ENGAGEMENT_SEND), "{role} send");
             assert!(p.contains(&permissions::ENGAGEMENT_TEMPLATES_WRITE), "{role} templates");
         }
-        assert!(perms("merchant").contains(&permissions::ENGAGEMENT_READ));
+        assert!(perms("merchant_owner").contains(&permissions::ENGAGEMENT_READ));
     }
 
     /// The customer app reads its own notification history -- and only that.
@@ -590,12 +628,12 @@ mod grant_tests {
     /// Removing them from the partner must not touch anyone who legitimately
     /// reads them.
     #[test]
-    fn finance_merchants_and_operators_keep_money_and_kpis() {
+    fn finance_and_operators_keep_money_and_kpis() {
         for role in ["finance", "admin", "tenant_admin"] {
             assert!(perms(role).contains(&permissions::PAYMENTS_READ), "{role} lost payments:read");
             assert!(perms(role).contains(&permissions::ANALYTICS_VIEW), "{role} lost analytics:view");
         }
-        for role in ["merchant", "readonly"] {
+        for role in ["merchant_owner", "readonly"] {
             assert!(perms(role).contains(&permissions::ANALYTICS_VIEW), "{role} lost analytics:view");
         }
     }
@@ -627,5 +665,30 @@ mod grant_tests {
     #[test]
     fn an_unknown_role_gets_nothing() {
         assert!(perms("not_a_role").is_empty());
+    }
+}
+
+#[cfg(test)]
+mod platform_grant_tests {
+    use super::*;
+
+    #[test]
+    fn no_company_role_holds_a_platform_permission() {
+        for role in ["admin", "tenant_admin", "merchant", "merchant_owner", "dispatcher", "driver", "finance",
+                     "readonly", "customer", "partner", "hub_scanner", "store_manager", "store_clerk", "vendor",
+                     "platform_owner", "platform_reviewer"] {
+            for p in default_permissions_for_role(role) {
+                assert!(!p.starts_with("platform:"), "{role} must not hold {p}");
+            }
+        }
+    }
+
+    #[test]
+    fn each_platform_level_holds_its_own_permissions() {
+        assert_eq!(platform_permissions("owner"), ["platform:review", "platform:manage"]);
+        assert_eq!(platform_permissions("reviewer"), ["platform:review"]);
+        for other in ["", "admin", "Owner", "platform_owner"] {
+            assert!(platform_permissions(other).is_empty(), "{other}");
+        }
     }
 }

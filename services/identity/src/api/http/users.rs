@@ -5,7 +5,7 @@ use uuid::Uuid;
 use logisticos_auth::middleware::AuthClaims;
 use logisticos_auth::require_permission;
 use logisticos_errors::AppError;
-use crate::{api::http::AppState, application::commands::{InviteUserCommand, UpdateUserSelfCommand}, infrastructure::db::NewAuditEntry};
+use crate::{api::http::AppState, application::{commands::{InviteUserCommand, SendPhoneCodeCommand, UpdateUserSelfCommand}, services::profile_service::PhoneEdit}, infrastructure::db::NewAuditEntry};
 
 pub async fn get_me(
     AuthClaims(claims): AuthClaims,
@@ -24,8 +24,36 @@ pub async fn update_me(
     Json(cmd): Json<UpdateUserSelfCommand>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let user_id = logisticos_types::UserId::from_uuid(claims.user_id);
-    let user = state.tenant_service.update_user_self(&user_id, cmd).await?;
+    let (user, edit) = state.profile_service.update(&user_id, cmd).await?;
+    if let Some(edit) = edit {
+        // The number itself is not kept.
+        let entry = NewAuditEntry {
+            tenant_id:   claims.tenant_id,
+            actor_id:    claims.user_id,
+            actor_email: claims.email.clone(),
+            action:      match edit {
+                PhoneEdit::Changed => "user.phone_changed".into(),
+                PhoneEdit::Removed => "user.phone_removed".into(),
+            },
+            resource:    claims.user_id.to_string(),
+        };
+        if let Err(err) = state.audit_log.append(&entry).await {
+            tracing::warn!(err = %err, "could not write the audit entry");
+        }
+    }
     Ok(Json(serde_json::json!({ "data": user })))
+}
+
+/// `POST /v1/users/me/phone/code` — text a code to a number the caller wants on
+/// their profile. `PUT /v1/users/me` then takes the number and the code.
+pub async fn send_phone_code(
+    AuthClaims(claims): AuthClaims,
+    State(state): State<Arc<AppState>>,
+    Json(cmd): Json<SendPhoneCodeCommand>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let user_id = logisticos_types::UserId::from_uuid(claims.user_id);
+    let phone = state.profile_service.send_phone_code(&user_id, &cmd.phone_number).await?;
+    Ok(Json(serde_json::json!({ "data": { "phone_number": phone } })))
 }
 
 pub async fn list_users(
@@ -136,6 +164,7 @@ pub async fn get_user(
     let user_id = logisticos_types::UserId::from_uuid(id);
     let user = state.tenant_service.user_repo_ref().find_by_id(&user_id).await
         .map_err(AppError::Internal)?
+        .filter(|u| u.tenant_id.inner() == claims.tenant_id)
         .ok_or(AppError::NotFound { resource: "User", id: id.to_string() })?;
     Ok(Json(serde_json::json!({ "data": user })))
 }

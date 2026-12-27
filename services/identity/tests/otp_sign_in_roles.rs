@@ -54,6 +54,11 @@ async fn world() -> Option<World> {
         "http://localhost".into(),
         // Never reached: a refused send stops before publishing.
         Arc::new(KafkaProducer::new("localhost:1").expect("producer")),
+        Arc::new(logisticos_identity::application::services::InvitationService::new(
+            Arc::new(PgInvitationRepository::new(pool.clone())),
+            Arc::new(PgTenantRepository::new(pool.clone())),
+            Arc::new(PgAuditLogRepository::new(pool.clone())),
+        )),
     );
     let tenant = Uuid::new_v4();
     let slug = format!("t-{}", tenant.simple());
@@ -63,13 +68,14 @@ async fn world() -> Option<World> {
 }
 
 impl World {
+    /// An account whose number, if any, is confirmed.
     async fn user(&self, roles: &[&str], phone: Option<&str>) -> String {
         let id = Uuid::new_v4();
         let email = format!("{}@test.invalid", id.simple());
         sqlx::query(
             "INSERT INTO identity.users
-                 (id, tenant_id, email, password_hash, first_name, last_name, roles, phone_number)
-             VALUES ($1, $2, $3, 'x', 'F', 'L', $4, $5)",
+                 (id, tenant_id, email, password_hash, first_name, last_name, roles, phone_number, phone_confirmed)
+             VALUES ($1, $2, $3, 'x', 'F', 'L', $4, $5, $5::text IS NOT NULL)",
         )
         .bind(id).bind(self.tenant).bind(&email)
         .bind(roles.iter().map(|r| r.to_string()).collect::<Vec<_>>())
@@ -118,6 +124,7 @@ async fn a_valid_code_does_not_open_a_staff_account() {
             assert!(matches!(r, Err(AppError::Unauthorized(_))), "{roles:?}: {r:?}");
         }
     }
+    assert_eq!(w.users().await, staff.len() as i64, "no account may be left behind");
 }
 
 #[tokio::test]
@@ -129,6 +136,7 @@ async fn customers_drivers_and_hub_staff_still_sign_in() {
         w.verify(Some(&p), None, None).await.unwrap_or_else(|e| panic!("{roles:?} by phone: {e:?}"));
         w.verify(None, Some(&email), None).await.unwrap_or_else(|e| panic!("{roles:?} by email: {e:?}"));
     }
+    assert_eq!(w.users().await, 4, "each opened its own account, not a new one");
 }
 
 #[tokio::test]

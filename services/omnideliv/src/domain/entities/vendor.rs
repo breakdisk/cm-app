@@ -68,6 +68,9 @@ pub struct Vendor {
     pub payout_account:    Option<String>,
     pub hours:             serde_json::Value,
     pub status:            VendorStatus,
+    /// Why the application was turned down. Written only by
+    /// `VendorRepository::reject`, never by `save`; read it through `rejection`.
+    pub rejected_reason:   Option<String>,
     /// Public handle, e.g. `kanto-freestyle` -> `/s/kanto-freestyle`.
     /// `None` until the vendor claims one.
     pub slug:              Option<String>,
@@ -126,6 +129,7 @@ impl Vendor {
             payout_account: None,
             hours: serde_json::json!({}),
             status: VendorStatus::Onboarding,
+            rejected_reason: None,
             // A new vendor is not on the public internet. Claiming a handle and
             // switching the storefront on are both later, deliberate acts.
             slug: None,
@@ -190,6 +194,13 @@ impl Vendor {
 
     pub fn is_orderable(&self) -> bool {
         self.status.is_orderable()
+    }
+
+    /// The reason, while the store is still turned down.
+    pub fn rejection(&self) -> Option<&str> {
+        self.rejected_reason
+            .as_deref()
+            .filter(|_| self.status == VendorStatus::Offboarded)
     }
 
     pub fn activate(&mut self) { self.status = VendorStatus::Active; self.updated_at = Utc::now(); }

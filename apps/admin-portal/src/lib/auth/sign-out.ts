@@ -1,4 +1,4 @@
-import { allowRefreshes, clearAuthCache, stopRefreshes } from "@/lib/auth/auth-fetch";
+import { allowRefreshes, clearAuthCache, inPlatformArea, stopRefreshes } from "@/lib/auth/auth-fetch";
 import { clearPermissionsCache } from "@/hooks/usePermissions";
 
 /**
@@ -21,7 +21,8 @@ export async function signOut(): Promise<boolean> {
   clearPermissionsCache();
   clearAuthCache();
   // Full navigation to the landing login, so no client state survives.
-  window.location.href = "/login?role=admin";
+  // Leaving the platform area, the next sign-in may be for the company: no portal preset.
+  window.location.href = inPlatformArea(window.location.pathname) ? "/login" : "/login?role=admin";
   return true;
 }
 

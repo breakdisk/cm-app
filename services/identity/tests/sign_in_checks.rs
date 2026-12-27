@@ -7,6 +7,7 @@ use std::time::Duration;
 use logisticos_auth::{claims::RefreshClaims, jwt::JwtService, password::hash_password};
 use logisticos_errors::AppError;
 use logisticos_events::producer::KafkaProducer;
+use logisticos_identity::application::services::InvitationService;
 use logisticos_identity::application::commands::{
     LoginCommand, OtpVerifyCommand, RefreshTokenCommand, ResetPasswordCommand,
 };
@@ -58,6 +59,11 @@ async fn world() -> Option<World> {
         Arc::new(LogEmailAdapter),
         "http://localhost".into(),
         Arc::new(KafkaProducer::new("localhost:1").expect("producer")),
+        Arc::new(InvitationService::new(
+            Arc::new(PgInvitationRepository::new(pool.clone())),
+            Arc::new(PgTenantRepository::new(pool.clone())),
+            Arc::new(PgAuditLogRepository::new(pool.clone())),
+        )),
     );
     let tenant = Uuid::new_v4();
     let slug = format!("t-{}", tenant.simple());
@@ -71,12 +77,13 @@ impl World {
         self.svc.refresh(RefreshTokenCommand { refresh_token: token.into() }).await.map(|_| ())
     }
 
+    /// An account whose number, if any, is confirmed.
     async fn user(&self, email: &str, phone: Option<&str>, active: bool) {
         sqlx::query(
             "INSERT INTO identity.users
                  (id, tenant_id, email, password_hash, first_name, last_name, roles,
-                  phone_number, is_active, email_verified)
-             VALUES ($1, $2, $3, $4, 'F', 'L', '{customer}', $5, $6, TRUE)",
+                  phone_number, phone_confirmed, is_active, email_verified)
+             VALUES ($1, $2, $3, $4, 'F', 'L', '{customer}', $5, $5::text IS NOT NULL, $6, TRUE)",
         )
         .bind(Uuid::new_v4()).bind(self.tenant).bind(email)
         .bind(hash_password(PASSWORD).expect("hash")).bind(phone).bind(active)
@@ -172,6 +179,9 @@ async fn a_deactivated_account_cannot_sign_in_with_a_code() {
     w.code_sign_in(&on).await.expect("active");
     let r = w.code_sign_in(&off).await;
     assert!(matches!(r, Err(AppError::Unauthorized(_))), "{r:?}");
+    let users: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM identity.users WHERE tenant_id = $1")
+        .bind(w.tenant).fetch_one(&w.pool).await.expect("count");
+    assert_eq!(users, 2, "neither sign-in made a new account");
 }
 
 #[tokio::test]

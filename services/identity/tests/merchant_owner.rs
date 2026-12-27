@@ -6,6 +6,7 @@ use std::sync::Arc;
 use logisticos_auth::jwt::JwtService;
 use logisticos_errors::AppError;
 use logisticos_events::producer::KafkaProducer;
+use logisticos_identity::application::services::InvitationService;
 use logisticos_identity::application::commands::{
     ExchangeFirebaseCommand, InviteUserCommand, RefreshTokenCommand,
 };
@@ -53,6 +54,11 @@ async fn self_signup_owns_its_billing_and_an_invite_cannot_hand_that_out() {
         Arc::new(LogEmailAdapter),
         "http://localhost".into(),
         kafka.clone(),
+        Arc::new(InvitationService::new(
+            Arc::new(PgInvitationRepository::new(pool.clone())),
+            Arc::new(PgTenantRepository::new(pool.clone())),
+            Arc::new(PgAuditLogRepository::new(pool.clone())),
+        )),
     );
 
     let uid = Uuid::new_v4().simple().to_string();
@@ -64,6 +70,8 @@ async fn self_signup_owns_its_billing_and_an_invite_cannot_hand_that_out() {
         display_name:   None,
         partner_slug:   None,
         partner_sig:    None,
+        accept_invitation_id: None,
+        vendor_company: None,
     }).await.expect("sign up");
     assert_eq!(signed_up.user.roles, ["merchant", "merchant_owner"]);
 

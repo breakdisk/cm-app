@@ -8,6 +8,7 @@
  * pending vendors, so no operator could have found one to review anyway.
  */
 import { authFetch } from "@/lib/auth/auth-fetch";
+import { call, teamApi } from "@/lib/api/team";
 
 const BASE = process.env.NEXT_PUBLIC_API_BASE ?? "";
 
@@ -27,6 +28,9 @@ export interface AdminVendor {
   created_at: string;
   /** Whether the public page takes orders. Absent from an older server. */
   web_ordering_enabled?: boolean;
+  /** The login that runs the store. Absent from an older server. */
+  owner_user_id?: string | null;
+  rejected_reason?: string | null;
 }
 
 async function okJson(r: Response) {
@@ -66,4 +70,20 @@ export async function setWebOrdering(id: string, enabled: boolean): Promise<void
     // Plain words already.
   }
   throw new Error(message || `HTTP ${r.status}`);
+}
+
+/** Turns down a store that is waiting for review. */
+export async function rejectVendor(id: string, reason: string): Promise<void> {
+  await call<void>(`${BASE}/v1/omnideliv/admin/vendors/${id}/reject`, "POST", { reason });
+}
+
+/**
+ * Switches off the login of a rejected vendor. An owner who is also office
+ * staff is left alone, and `false` says so.
+ */
+export async function switchOffVendorLogin(userId: string): Promise<boolean> {
+  const staff = await teamApi.members();
+  if (staff.some((m) => m.id === userId)) return false;
+  await teamApi.setActive(userId, false);
+  return true;
 }

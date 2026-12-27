@@ -960,6 +960,7 @@ impl BoxOrderService {
                 gross_cents: rows.iter().map(|r| r.amount_cents).sum(),
                 currency: &order.currency,
                 redeem_points: req.redeem_points && asker.caller == Caller::Customer,
+                member_discount: offer.member_discounts,
             })
             .await;
         Ok(ReadyPrice {

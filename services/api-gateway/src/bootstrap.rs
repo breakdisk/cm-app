@@ -1,4 +1,5 @@
 use std::{
+    future::Future,
     net::{IpAddr, SocketAddr},
     sync::Arc,
 };
@@ -20,6 +21,7 @@ use tower_http::{
 use logisticos_auth::jwt::JwtService;
 
 use crate::{
+    company_gate::{self, applicant_may_reach, platform_may_reach, refusal, REDIS_TIMEOUT},
     config::Config,
     proxy::{
         path::{is_ambiguous_path, upstream_url},
@@ -27,7 +29,7 @@ use crate::{
     },
     ratelimit::{
         check_public_rate_limit, check_rate_limit, client_ip, diner_bucket, limit_for_tier,
-        parse_trusted_ips, public_bucket,
+        parse_trusted_ips, public_bucket, staff_bucket,
     },
     registry::{McpRegistry, seed_platform_servers},
 };
@@ -171,7 +173,6 @@ async fn proxy_handler(
         // never gets that far.
         || (path.starts_with("/v1/omnideliv/tables/") && path.ends_with("/session"))
         || path == "/v1/auth/login"
-        || path == "/v1/auth/register"
         || path == "/v1/auth/refresh"
         // Ends the sign-in the refresh token in the body belongs to.
         || path == "/v1/auth/logout"
@@ -188,8 +189,10 @@ async fn proxy_handler(
         // verified inside the payments service handler.
         || path.starts_with("/v1/payments/webhooks/");
 
-    let (tenant_id, subscription_tier, diner_session) = if is_public {
-        (String::from("public"), String::from("starter"), None)
+    // `tenant_id` is what upstreams are told; platform staff have no company.
+    // `company` is the one whose state is looked up.
+    let (tenant_id, subscription_tier, diner_session, staff_id, company) = if is_public {
+        (Some(String::from("public")), String::from("starter"), None, None, None)
     } else {
         let token = match auth_header {
             Some(t) => t,
@@ -201,9 +204,28 @@ async fn proxy_handler(
                     .into_response();
             }
         };
-        match state.jwt.validate_access_token(&token) {
+        match state.jwt.validate_any_access_token(&token) {
+            Ok(token_data) if token_data.claims.platform => {
+                if !platform_may_reach(path) {
+                    return refusal(
+                        StatusCode::FORBIDDEN,
+                        "PLATFORM_SESSION",
+                        "You are signed in to the platform. Sign in to your company instead.",
+                    );
+                }
+                let claims = token_data.claims;
+                (None, claims.subscription_tier, None, Some(claims.user_id), None)
+            }
             Ok(token_data) => {
                 let claims = token_data.claims;
+
+                if platform_may_reach(path) {
+                    return refusal(
+                        StatusCode::FORBIDDEN,
+                        "COMPANY_SESSION",
+                        "You are signed in to a company. Sign in to the platform instead.",
+                    );
+                }
 
                 // An anonymous diner is bounded here, at the one place that sees
                 // every request before it is routed. The token is minted from a
@@ -230,10 +252,24 @@ async fn proxy_handler(
                         .into_response();
                 }
 
+                if claims.onboarding && !applicant_may_reach(req.method().as_str(), path) {
+                    return refusal(
+                        StatusCode::FORBIDDEN,
+                        "COMPANY_UNDER_REVIEW",
+                        "This company is not approved yet.",
+                    );
+                }
+
                 // A diner's `user_id` is its table session.
                 let diner_session = claims.table_session.then_some(claims.user_id);
-                (claims.tenant_id.to_string(), claims.subscription_tier.clone(), diner_session)
-            },
+                (
+                    Some(claims.tenant_id.to_string()),
+                    claims.subscription_tier,
+                    diner_session,
+                    None,
+                    Some(claims.tenant_id),
+                )
+            }
             Err(_) => {
                 return (
                     StatusCode::UNAUTHORIZED,
@@ -244,32 +280,46 @@ async fn proxy_handler(
         }
     };
 
-    // 2. Rate limiting via Redis. Public and diner requests share no tenant counter.
+    // 2. Rate limiting via Redis. Public, diner and platform requests share no
+    // tenant counter.
     let bucket = if is_public {
         let client = client_ip(peer_addr.ip(), req.headers());
         Some(public_bucket(path, client, &state.trusted_server_ips))
+    } else if let Some(staff_id) = staff_id {
+        Some(staff_bucket(staff_id))
     } else {
-        diner_session.map(|session| diner_bucket(&tenant_id, session))
+        diner_session
+            .zip(company)
+            .map(|(session, company)| diner_bucket(&company.to_string(), session))
     };
     let limit = bucket
         .as_ref()
         .map_or_else(|| limit_for_tier(&subscription_tier), |b| b.limit);
-    let rate_result = async {
-        let mut conn = state.redis.get_multiplexed_async_connection().await?;
-        match &bucket {
-            Some(b) => check_public_rate_limit(&mut conn, b).await,
-            None => check_rate_limit(&mut conn, &tenant_id, &subscription_tier).await,
+
+    // One connection for the counters and the company's state.
+    let mut redis = bounded(state.redis.get_multiplexed_async_connection())
+        .await
+        .map_err(|e| tracing::warn!(err = %e, "Redis unreachable — allowing request"))
+        .ok();
+
+    let mut rate = (true, 0, 60);
+    if let Some(conn) = redis.as_mut() {
+        let counted = bounded(async {
+            match &bucket {
+                Some(b) => check_public_rate_limit(conn, b).await,
+                None => {
+                    let tenant = tenant_id.as_deref().unwrap_or_default();
+                    check_rate_limit(conn, tenant, &subscription_tier).await
+                }
+            }
+        })
+        .await;
+        match counted {
+            Ok(r) => rate = r,
+            Err(e) => tracing::warn!(err = %e, "Rate limit Redis error — allowing request"),
         }
     }
-    .await;
-
-    let (allowed, remaining, reset_in) = match rate_result {
-        Ok(r) => r,
-        Err(e) => {
-            tracing::warn!(err = %e, "Rate limit Redis error — allowing request");
-            (true, 0, 60)
-        }
-    };
+    let (allowed, remaining, reset_in) = rate;
 
     if !allowed {
         let mut resp = (
@@ -284,6 +334,21 @@ async fn proxy_handler(
         let reported = if bucket.is_some() { limit } else { 0 };
         insert_rate_limit_headers(resp.headers_mut(), reported, remaining, reset_in, &subscription_tier);
         return resp;
+    }
+
+    if let (Some(conn), Some(company)) = (redis.as_mut(), company) {
+        let looked_up = bounded(company_gate::company_refusal(
+            conn,
+            company,
+            req.method().as_str(),
+            path,
+        ))
+        .await;
+        match looked_up {
+            Ok(Some(refused)) => return refused,
+            Ok(None) => {}
+            Err(e) => tracing::warn!(err = %e, "Company state Redis error — allowing request"),
+        }
     }
 
     // 3. Resolve upstream.
@@ -335,7 +400,9 @@ async fn proxy_handler(
             upstream_req = upstream_req.header(name.as_str(), v);
         }
     }
-    upstream_req = upstream_req.header("X-Tenant-Id", &tenant_id);
+    if let Some(tenant_id) = &tenant_id {
+        upstream_req = upstream_req.header("X-Tenant-Id", tenant_id);
+    }
 
     // Append the connecting peer to X-Forwarded-For (standard proxy chain
     // semantics) so downstream services — e.g. the remote MCP audit trail
@@ -503,6 +570,16 @@ async fn health_handler(State(state): State<AppState>) -> impl IntoResponse {
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+/// A Redis call that does not answer in time counts as failed.
+async fn bounded<T, E: Into<anyhow::Error>>(
+    call: impl Future<Output = Result<T, E>>,
+) -> anyhow::Result<T> {
+    tokio::time::timeout(REDIS_TIMEOUT, call)
+        .await
+        .map_err(|_| anyhow::anyhow!("timed out"))?
+        .map_err(Into::into)
+}
 
 fn invalid_path() -> Response {
     (StatusCode::BAD_REQUEST, Json(json!({"error": "Invalid request path"}))).into_response()

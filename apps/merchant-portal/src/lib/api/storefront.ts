@@ -99,7 +99,33 @@ async function expectOk(res: Response, what: string): Promise<void> {
   // item with SKU X"). Surfacing it beats "request failed", which tells a
   // vendor nothing about the duplicate they just typed.
   const detail = await res.text().catch(() => "");
-  throw new Error(detail?.trim() || `${what}: ${res.status}`);
+  throw new Error(readRefusal(detail) || `${what}: ${res.status}`);
+}
+
+/** The sentence in a refusal, which arrives as JSON or as plain text. */
+export function readRefusal(body: string): string {
+  try {
+    const json = JSON.parse(body);
+    const said = json?.error?.message ?? json?.message ?? json?.error;
+    return typeof said === "string" ? said : "";
+  } catch {
+    return body.trim();
+  }
+}
+
+export function applyRefusal(status: number, body = ""): string {
+  if (status === 403) {
+    // The gateway's own sentence for a company that cannot take new orders.
+    const restricted = body.includes('"COMPANY_RESTRICTED"') ? readRefusal(body) : "";
+    return restricted || "You can't open a store with this login.";
+  }
+  if (status === 400 || status === 422) return "Check the store name, what you sell, the address and the location.";
+  return "Something went wrong. Try again.";
+}
+
+/** Why the store was turned down, or null when it was not. */
+export function rejectionReason(store: VendorProfile | null): string | null {
+  return store?.status === "offboarded" ? store.rejected_reason ?? null : null;
 }
 
 /** The five OmniDeliv verticals the backend accepts. */
@@ -125,6 +151,8 @@ export interface VendorProfile {
   address:           string;
   prep_time_minutes: number | null;
   status:            string;
+  /** Set when the company turned the store down. */
+  rejected_reason?:  string | null;
 }
 
 /**
@@ -241,8 +269,18 @@ export const storefrontApi = {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(input),
     });
-    await expectOk(res, "apply");
+    if (!res.ok) throw new Error(applyRefusal(res.status, await res.text().catch(() => "")));
     return res.json();
+  },
+
+  /** The login's own store, or null when there is none or it cannot be read. */
+  async myStore(): Promise<VendorProfile | null> {
+    try {
+      const res = await authFetch(`${API_BASE}/v1/omnideliv/vendors/me`);
+      return res.ok ? await res.json() : null;
+    } catch {
+      return null;
+    }
   },
 
   /**
@@ -413,30 +451,32 @@ export interface SyncResult {
   next_step: string;
 }
 
+/** Told to the menu when a store has just been opened. */
+export const STOREFRONT_CHANGED = "storefront:changed";
+
 /**
  * Does this login run an OmniDeliv store?
  *
- * `null` while unknown. The nav renders nothing during that window rather than
- * showing the tab and retracting it — a control that appears and vanishes reads
- * as a glitch, and this resolves in one request.
+ * `null` while unknown, so the menu entry does not appear and then vanish.
+ * "unknown" when the question itself failed.
  */
-export function useHasStorefront(): boolean | null {
-  const [has, setHas] = useState<boolean | null>(null);
+export function useHasStorefront(): boolean | "unknown" | null {
+  const [has, setHas] = useState<boolean | "unknown" | null>(null);
 
   const check = useCallback(async () => {
     try {
       const res = await authFetch(`${API_BASE}/v1/omnideliv/vendors/me`);
-      setHas(res.ok);
+      setHas(res.ok ? true : res.status === 404 || res.status === 403 ? false : "unknown");
     } catch {
-      // A network failure is not evidence of absence, but the honest fallback
-      // is still "don't show it" — a tab that 404s is worse than a missing one,
-      // and the vendor's next page load re-checks.
-      setHas(false);
+      setHas("unknown");
     }
   }, []);
 
   useEffect(() => {
     void check();
+    const again = () => void check();
+    window.addEventListener(STOREFRONT_CHANGED, again);
+    return () => window.removeEventListener(STOREFRONT_CHANGED, again);
   }, [check]);
 
   return has;

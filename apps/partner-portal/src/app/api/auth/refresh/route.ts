@@ -50,11 +50,10 @@ export async function POST(req: NextRequest) {
     return res;
   }
 
-  const refreshed = (await upstream.json()) as {
-    access_token: string;
-    refresh_token: string;
-    expires_in: number;
-  };
+  type Tokens = { access_token: string; refresh_token: string; expires_in: number };
+  // Identity wraps its answer in { data }.
+  const payload = (await upstream.json()) as Tokens & { data?: Tokens };
+  const refreshed: Tokens = payload.data ?? payload;
 
   const res = NextResponse.json({
     ok: true,

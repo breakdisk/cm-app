@@ -13,6 +13,25 @@ pub struct NotificationTemplate {
     pub body: String,
     pub variables: Vec<String>,
     pub is_active: bool,
+    pub purpose: TemplatePurpose,
+}
+
+/// Whether a template is about the customer's own order, or an offer that needs
+/// their yes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TemplatePurpose {
+    Order,
+    Marketing,
+}
+
+impl TemplatePurpose {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Order => "order",
+            Self::Marketing => "marketing",
+        }
+    }
 }
 
 impl NotificationTemplate {

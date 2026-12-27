@@ -1,39 +1,35 @@
 "use client";
 import { useState, useEffect, useCallback } from "react";
+import { authFetch } from "@/lib/auth/auth-fetch";
+import { roleLabel } from "@/lib/team/view";
 
 // Mirror of libs/auth/src/rbac.rs::default_permissions_for_role.
 // Used as a fallback when the JWT doesn't include a `permissions` claim.
-const ROLE_PERMISSIONS: Record<string, string[]> = {
-  admin: [
-    "shipments:create", "shipments:read", "shipments:update", "shipments:cancel", "shipments:bulk", "shipments:export",
-    "dispatch:assign", "dispatch:reroute", "dispatch:view",
-    "drivers:create", "drivers:read", "drivers:manage",
-    "fleet:read", "fleet:manage",
-    "payments:read", "payments:reconcile", "payments:export",
-    "analytics:view", "analytics:export",
-    "campaigns:create", "campaigns:send",
-    "users:invite", "users:manage",
-    "api_keys:manage",
-    "carriers:manage", "carriers:read",
-    "customers:read", "customers:manage",
-    "compliance:review", "compliance:admin",
-    "webhooks:read", "webhooks:manage",
-  ],
-  tenant_admin: [
-    "shipments:create", "shipments:read", "shipments:update", "shipments:cancel", "shipments:bulk", "shipments:export",
-    "dispatch:assign", "dispatch:reroute", "dispatch:view",
-    "drivers:create", "drivers:read", "drivers:manage",
-    "fleet:read", "fleet:manage",
-    "payments:read", "payments:reconcile", "payments:export",
-    "analytics:view", "analytics:export",
-    "campaigns:create", "campaigns:send",
-    "users:invite", "users:manage",
-    "api_keys:manage",
-    "carriers:manage", "carriers:read",
-    "customers:read", "customers:manage",
-    "compliance:review", "compliance:admin",
-    "webhooks:read", "webhooks:manage",
-  ],
+const TENANT_ADMIN = [
+  "shipments:create", "shipments:read", "shipments:update", "shipments:cancel", "shipments:bulk", "shipments:export",
+  "dispatch:assign", "dispatch:reroute", "dispatch:view",
+  "drivers:create", "drivers:read", "drivers:manage",
+  "fleet:read", "fleet:manage",
+  "payments:read", "payments:reconcile", "payments:export", "payments:admin",
+  "analytics:view", "analytics:export",
+  "campaigns:create", "campaigns:send",
+  "engagement:read", "engagement:send", "engagement:templates:write",
+  "users:invite", "users:manage",
+  "tenants:update-self",
+  "api_keys:manage",
+  "vendors:manage",
+  "carriers:manage", "carriers:read",
+  "marketplace:book",
+  "billing:subscribe",
+  "customers:read", "customers:manage",
+  "segments:read", "segments:manage",
+  "compliance:review", "compliance:admin",
+  "webhooks:read", "webhooks:manage",
+];
+
+export const ROLE_PERMISSIONS: Record<string, string[]> = {
+  admin: TENANT_ADMIN,
+  tenant_admin: TENANT_ADMIN,
   dispatcher: [
     "shipments:read", "shipments:update",
     "dispatch:assign", "dispatch:reroute", "dispatch:view",
@@ -41,26 +37,24 @@ const ROLE_PERMISSIONS: Record<string, string[]> = {
   ],
   merchant: [
     "shipments:create", "shipments:read", "shipments:cancel", "shipments:bulk",
-    "analytics:view", "customers:read",
+    "marketplace:book",
   ],
-  driver: [
-    "shipments:read", "dispatch:view", "payments:cod-read-own",
+  merchant_owner: [
+    "billing:view_own", "analytics:view", "customers:read", "segments:read", "engagement:read",
   ],
-  finance: [
-    "payments:read", "payments:reconcile", "payments:export", "analytics:view",
-  ],
-  readonly: [
-    "shipments:read", "dispatch:view", "analytics:view",
-  ],
+  vendor: ["vendors:operate-own"],
+  driver: ["shipments:read", "dispatch:view", "payments:cod-read-own"],
+  finance: ["payments:read", "payments:reconcile", "payments:export", "payments:admin", "analytics:view"],
+  readonly: ["shipments:read", "dispatch:view", "analytics:view"],
   customer: [
     "shipments:create", "shipments:read", "shipments:cancel",
+    "engagement:read-own", "payments:read-own",
   ],
-  // Self-scoped: `carriers:manage-own` reaches only the carrier named on
-  // this user's token. Not `carriers:manage`, which is
-  // tenant-wide carrier authority.
-  partner: [
-    "carriers:read", "carriers:manage-own", "shipments:read", "payments:read", "analytics:view",
-  ],
+  // Self-scoped: `carriers:manage-own` reaches only the carrier named on the token.
+  partner: ["carriers:read", "carriers:manage-own", "shipments:read"],
+  hub_scanner: ["shipments:read", "shipments:update"],
+  store_manager: ["totes:read", "totes:receive", "store_riders:manage", "store_batches:assign", "store_ledger:read"],
+  store_clerk: ["totes:read", "totes:receive", "totes:release"],
 };
 
 export interface UserIdentity {
@@ -74,11 +68,15 @@ export interface UserIdentity {
   tenant_id:  string | null;
   /** The tenant's billing currency, when the token carries one. */
   currency?:  string | null;
+  /** A session of CargoMarket's own staff, which has no company. */
+  platform?:  boolean;
 }
 
 export interface PermissionsHook {
   user:          UserIdentity | null;
   loading:       boolean;
+  /** True when we could not find out who is signed in. */
+  failed:        boolean;
   hasPermission: (perm: string) => boolean;
   hasRole:       (role: string) => boolean;
   displayName:   string;
@@ -113,10 +111,8 @@ let fetchInFlight: Promise<UserIdentity> | null = null;
 
 function fetchIdentity(): Promise<UserIdentity> {
   if (!fetchInFlight) {
-    fetchInFlight = fetch(`${basePath()}/api/auth/me`, {
-      credentials: "same-origin",
-      cache:       "no-store",
-    })
+    // authFetch renews an expired session and asks again.
+    fetchInFlight = authFetch(`${basePath()}/api/auth/me`, { cache: "no-store" })
       .then(async (res) => {
         if (!res.ok) return EMPTY_USER;
         const raw = (await res.json()) as UserIdentity;
@@ -124,7 +120,8 @@ function fetchIdentity(): Promise<UserIdentity> {
       })
       .catch(() => EMPTY_USER)
       .then((identity) => {
-        cachedIdentity = identity;
+        // A failed answer is not kept, so the next page asks again.
+        cachedIdentity = identity === EMPTY_USER ? null : identity;
         fetchInFlight  = null;
         return identity;
       });
@@ -149,7 +146,7 @@ export function usePermissions(): PermissionsHook {
   }, []);
 
   const hasPermission = useCallback(
-    (perm: string) => user?.permissions.includes(perm) ?? false,
+    (perm: string) => user?.permissions.some((p) => p === perm || p === "*") ?? false,
     [user],
   );
 
@@ -164,11 +161,12 @@ export function usePermissions(): PermissionsHook {
         : user.name ?? user.email ?? "Ops User")
     : "Ops User";
 
-  const displayRole = user?.roles.length
-    ? user.roles[0].replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase())
-    : "Admin";
+  const displayRole = !user?.roles.length
+    ? "—"
+    : roleLabel(user.roles.find((r) => r === "admin" || r === "tenant_admin") ?? user.roles[0]);
+  const failed = user === EMPTY_USER;
 
-  return { user, loading, hasPermission, hasRole, displayName, displayRole };
+  return { user, loading, failed, hasPermission, hasRole, displayName, displayRole };
 }
 
 /** Call after sign-out to force a fresh fetch on next mount. */

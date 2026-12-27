@@ -264,8 +264,8 @@ async fn spending_takes_points_once_and_release_gives_them_back_once() {
     assert_eq!((me["tier"].as_str(), me["earned_total"].as_i64()), (Some("Silver"), Some(300)), "spending keeps the tier");
     assert_eq!(me["next_tier"]["points_to_go"], 200);
 
-    let (_, aed) = s.spend(account, Uuid::new_v4(), 10_000, "AED").await;
-    assert_eq!((aed["data"]["tier_off_cents"].as_i64(), aed["data"]["points_spent"].as_i64()), (Some(500), Some(0)));
+    let (_, usd) = s.spend(account, Uuid::new_v4(), 10_000, "USD").await;
+    assert_eq!((usd["data"]["tier_off_cents"].as_i64(), usd["data"]["points_spent"].as_i64()), (Some(500), Some(0)));
 
     for _ in 0..2 {
         assert_eq!(s.internal("release", json!({ "shipment_id": shipment })).await.0, 204);
@@ -281,6 +281,47 @@ async fn spending_takes_points_once_and_release_gives_them_back_once() {
     s.event(topics::SHIPMENT_CANCELLED, json!({ "shipment_id": cancelled })).await;
     s.event(topics::SHIPMENT_CANCELLED, json!({ "shipment_id": cancelled })).await;
     assert_eq!(s.balance(account).await, 300);
+    s.drop_db().await;
+}
+
+#[tokio::test]
+async fn dirham_spends_with_and_without_the_member_discount() {
+    let Some(s) = svc().await else { return };
+    let account = Uuid::new_v4();
+    s.delivery(account, "box", None).await; // 250, Silver
+    let me = s.me(s.tenant, account).await;
+    assert_eq!((&me["cents_per_point"], me["min_to_redeem"].as_i64()), (&json!({ "AED": 1, "PHP": 10 }), Some(100)));
+
+    // A body that does not mention the member discount gets it.
+    let mut body = s.price_body(account, 30_000, "AED", true);
+    let (_, with) = s.internal("points/price", body.clone()).await;
+    assert_eq!(
+        with["data"],
+        json!({ "tier": "Silver", "percent": 5, "tier_off_cents": 1500, "points_off_cents": 250, "points_spent": 250, "balance": 250 })
+    );
+    body["member_discount"] = json!(false);
+    let (_, without) = s.internal("points/price", body.clone()).await;
+    assert_eq!(
+        without["data"],
+        json!({ "tier": "Silver", "percent": 0, "tier_off_cents": 0, "points_off_cents": 250, "points_spent": 250, "balance": 250 })
+    );
+
+    let shipment = Uuid::new_v4();
+    body["shipment_id"] = json!(shipment);
+    let (status, first) = s.internal("points/spend", body.clone()).await;
+    assert_eq!(status, 200, "{first}");
+    assert_eq!((first["data"]["tier_off_cents"].as_i64(), first["data"]["points_spent"].as_i64()), (Some(0), Some(250)));
+    assert_eq!(s.internal("points/spend", body).await.1, first);
+    assert_eq!(s.balance(account).await, 0);
+
+    s.event(topics::SHIPMENT_CANCELLED, json!({ "shipment_id": shipment })).await;
+    assert_eq!(s.balance(account).await, 250);
+
+    let (_, plain) = s.spend(account, Uuid::new_v4(), 10_000, "AED").await;
+    assert_eq!(
+        (plain["data"]["tier_off_cents"].as_i64(), plain["data"]["points_off_cents"].as_i64()),
+        (Some(500), Some(250))
+    );
     s.drop_db().await;
 }
 

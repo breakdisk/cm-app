@@ -1,15 +1,17 @@
 import { NextRequest, NextResponse } from "next/server";
 import { verifySession } from "@/lib/firebase/admin";
-import { exchangeFirebaseToken, IdentityError } from "@/lib/identity-client";
 import { setLosCookies, setSessionCookie } from "@/lib/los-cookies";
 import { asPortal } from "@/lib/return-path";
+import { signIn, type SignInRequest } from "@/lib/session-exchange";
 
 /**
  * Server-side sign-in handoff.
  *
  * Flow:
  *   1. Client (login page) finishes Firebase sign-in, gets an `idToken`.
- *   2. Client POSTs {idToken, role, partnerSlug?, partnerSig?} here.
+ *   2. Client POSTs {idToken, role, partnerSlug?, partnerSig?} here, plus
+ *      {invitationToken | acceptInvitationId} to join or {vendorCompany} to apply.
+ *      Platform staff are answered CHOOSE_AREA and send it again with {area}.
  *   3. We verify the idToken against Firebase Admin.
  *   4. We hit identity `/v1/internal/auth/exchange-firebase` with the verified
  *      user context to mint a LogisticOS JWT pair. Identity handles lazy
@@ -23,17 +25,15 @@ import { asPortal } from "@/lib/return-path";
  * `/api/token` route that proxies to the refresh path if expired.
  */
 
-interface Body {
+interface Body extends SignInRequest {
   idToken: string;
-  role: string;
-  partnerSlug?: string;
-  partnerSig?: string;
 }
 
 export async function POST(req: NextRequest) {
   const body = (await req.json()) as Body;
 
-  if (!body.idToken || !asPortal(body.role)) {
+  // With an invitation token the portal comes from the invitation, not the request.
+  if (!body.idToken || (!body.invitationToken && !asPortal(body.role))) {
     return NextResponse.json({ error: "Missing idToken or unknown role" }, { status: 400 });
   }
 
@@ -45,60 +45,19 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: "Token expired" }, { status: 401 });
   }
 
-  // Enforce role claim matches requested portal (only if claim is already set)
-  if (session.role && session.role !== body.role) {
-    return NextResponse.json({ error: "Unauthorized role" }, { status: 403 });
-  }
-
   if (!session.email) {
     return NextResponse.json({ error: "Firebase account missing email" }, { status: 400 });
   }
 
-  // Exchange the verified Firebase identity for a LogisticOS JWT pair.
-  try {
-    const exchange = await exchangeFirebaseToken({
-      firebase_uid:   session.uid,
-      email:          session.email,
-      email_verified: true, // Firebase Admin already verified the idToken
-      role:           body.role,
-      partner_slug:   body.partnerSlug,
-      partner_sig:    body.partnerSig,
-    });
-
-    const res = NextResponse.json({
-      ok: true,
-      store_user:          exchange.user.roles.some((r) => r.startsWith("store_")),
-      onboarding_required: exchange.user.onboarding_required,
-      tenant_slug:         exchange.user.tenant_slug,
-    });
-    setSessionCookie(res, body.idToken);
-    setLosCookies(res, exchange);
-    return res;
-  } catch (err) {
-    if (err instanceof IdentityError) {
-      console.error("[session] identity exchange failed", err.status, err.code, err.message);
-      // Never forward raw internal errors (e.g., missing env vars) to the browser.
-      const clientMessage =
-        err.status >= 500
-          ? "Service temporarily unavailable. Please try again."
-          : err.message;
-      // Derive a specific reason code from the identity error message so the
-      // login page can show an actionable error instead of a generic one.
-      let reasonCode = err.code;
-      if (err.status === 403) {
-        if (err.message.includes("user_not_invited")) reasonCode = "USER_NOT_INVITED";
-        else if (err.message.includes("role_mismatch")) reasonCode = "ROLE_MISMATCH";
-        else if (err.message.includes("store_not_linked")) reasonCode = "STORE_NOT_LINKED";
-      }
-      return NextResponse.json(
-        { error: clientMessage, code: reasonCode },
-        { status: err.status === 500 ? 502 : err.status },
-      );
-    }
-    console.error("[session] identity exchange threw", err);
-    return NextResponse.json(
-      { error: "Service temporarily unavailable. Please try again." },
-      { status: 502 },
-    );
+  const { idToken, ...request } = body;
+  const out = await signIn(
+    { uid: session.uid, email: session.email, emailVerified: session.emailVerified, claimRole: session.role, provider: session.provider },
+    request,
+  );
+  const res = NextResponse.json(out.body, { status: out.status });
+  if (out.tokens) {
+    setSessionCookie(res, idToken);
+    setLosCookies(res, out.tokens);
   }
+  return res;
 }

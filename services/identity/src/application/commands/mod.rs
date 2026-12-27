@@ -1,20 +1,6 @@
 use serde::{Deserialize, Serialize};
 use validator::Validate;
 
-#[derive(Debug, Deserialize, Validate)]
-pub struct CreateTenantCommand {
-    #[validate(length(min = 2, max = 100))]
-    pub name: String,
-    #[validate(length(min = 3, max = 50))]
-    pub slug: String,
-    #[validate(email)]
-    pub owner_email: String,
-    #[validate(length(min = 8))]
-    pub owner_password: String,
-    pub owner_first_name: String,
-    pub owner_last_name: String,
-}
-
 /// Partial update of a tenant's white-label branding. All fields optional —
 /// `None` leaves the existing value untouched (or default on first write).
 /// `display_name` is required on first creation; enforced in the service layer.
@@ -54,6 +40,26 @@ pub struct LoginResult {
     pub refresh_token: String,
     pub expires_in: i64,
     pub token_type: String,
+}
+
+/// An invitation for one address. The company and the inviter come from the
+/// caller's token.
+#[derive(Debug, Deserialize, Validate)]
+pub struct CreateInvitationCommand {
+    #[validate(email)]
+    pub email: String,
+    pub role: String,
+    #[serde(default)]
+    #[validate(length(max = 100))]
+    pub first_name: String,
+    #[serde(default)]
+    #[validate(length(max = 100))]
+    pub last_name: String,
+    #[validate(length(max = 30))]
+    pub phone: Option<String>,
+    /// Kept for vendor invitations only.
+    #[validate(length(max = 100))]
+    pub store_name: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Validate)]
@@ -123,17 +129,6 @@ pub struct SendVerificationEmailCommand {
 #[derive(Debug, Deserialize)]
 pub struct VerifyEmailCommand {
     pub token: String,
-}
-
-#[derive(Debug, Deserialize, Validate)]
-pub struct RegisterCommand {
-    pub tenant_slug: String,
-    #[validate(email)]
-    pub email: String,
-    #[validate(length(min = 8))]
-    pub password: String,
-    pub first_name: String,
-    pub last_name: String,
 }
 
 // ─── OTP-based authentication (driver app + customer app) ────────────────────
@@ -225,6 +220,22 @@ pub struct ExchangeFirebaseCommand {
     /// `partner_sig` = HMAC-SHA256(LOGISTICOS_PARTNER_HMAC_SECRET, partner_slug + ":" + firebase_uid)
     pub partner_slug: Option<String>,
     pub partner_sig: Option<String>,
+    /// Join the company of this invitation.
+    #[serde(default)]
+    pub accept_invitation_id: Option<uuid::Uuid>,
+    /// Slug of the company to sign up with as a vendor.
+    #[serde(default)]
+    pub vendor_company: Option<String>,
+}
+
+/// A verified identity token of someone signing in as platform staff.
+#[derive(Debug, Deserialize)]
+pub struct ExchangePlatformCommand {
+    pub firebase_uid: String,
+    pub email: String,
+    pub email_verified: bool,
+    /// The sign-in provider named in the identity token.
+    pub provider: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -319,8 +330,74 @@ pub struct UpdateUserSelfCommand {
     #[validate(length(min = 0, max = 100))]
     #[serde(default)]
     pub last_name: Option<String>,
+    /// Empty removes the number.
     #[serde(default)]
     pub phone_number: Option<String>,
+    /// The code sent to a new `phone_number`; without it the number is refused.
+    #[serde(default)]
+    pub phone_code: Option<String>,
+}
+
+/// Ask for the code that lets the signed-in user save this number.
+#[derive(Debug, Deserialize)]
+pub struct SendPhoneCodeCommand {
+    pub phone_number: String,
+}
+
+// ── Platform staff ───────────────────────────────────────────
+
+/// All fields are optional; only an owner may send any of them.
+#[derive(Debug, Deserialize, Validate)]
+#[serde(deny_unknown_fields)]
+pub struct ApproveCompanyCommand {
+    pub plan: Option<String>,
+    /// `YYYY-MM-DD`; the trial runs to the end of that day, UTC.
+    pub trial_ends_on: Option<String>,
+    #[validate(length(equal = 3))]
+    pub currency: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReasonCommand {
+    pub reason: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CloseCompanyCommand {
+    pub reason: String,
+    pub confirm_name: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetPlanCommand {
+    pub plan: String,
+    /// Must be sent; `null` means no trial end.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub trial_ends_on: Option<String>,
+    pub reason: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AddStaffCommand {
+    pub email: String,
+    pub level: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChangeStaffCommand {
+    pub level: String,
+    pub active: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlatformSettingsCommand {
+    pub review_new_companies: bool,
 }
 
 #[cfg(test)]

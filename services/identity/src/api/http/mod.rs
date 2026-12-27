@@ -1,8 +1,11 @@
 pub mod addresses;
 pub mod auth;
 pub mod branding;
+pub mod invitations;
 pub mod partner_memberships;
+pub mod platform;
 pub mod pricing_features;
+pub mod team;
 pub mod tenants;
 pub mod users;
 pub mod api_keys;
@@ -12,12 +15,16 @@ pub mod push_tokens;
 
 use axum::{Router, routing::{delete, get, patch, post, put}};
 use std::sync::Arc;
-use crate::application::services::{auth_service::AuthService, tenant_service::TenantService, api_key_service::ApiKeyService};
+use crate::application::services::{auth_service::AuthService, tenant_service::TenantService, api_key_service::ApiKeyService, invitation_service::InvitationService, profile_service::ProfileService, platform_auth::PlatformAuthService, platform_service::PlatformService};
 
 pub struct AppState {
     pub auth_service: Arc<AuthService>,
     pub tenant_service: Arc<TenantService>,
+    pub profile_service: Arc<ProfileService>,
     pub api_key_service: Arc<ApiKeyService>,
+    pub invitation_service: Arc<InvitationService>,
+    pub platform_auth: Arc<PlatformAuthService>,
+    pub platform_service: Arc<PlatformService>,
     pub jwt: Arc<logisticos_auth::jwt::JwtService>,
     pub reset_token_repo: Arc<crate::infrastructure::db::user_repo::PgPasswordResetTokenRepository>,
     pub email_verification_token_repo: Arc<crate::infrastructure::db::user_repo::PgEmailVerificationTokenRepository>,
@@ -39,7 +46,6 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/v1/auth/login",                    post(auth::login))
         .route("/v1/auth/refresh",                  post(auth::refresh))
         .route("/v1/auth/logout",                   post(auth::logout))
-        .route("/v1/auth/register",                 post(auth::register))
         .route("/v1/auth/forgot-password",          post(auth::forgot_password))
         .route("/v1/auth/reset-password",           post(auth::reset_password))
         .route("/v1/auth/send-verification-email",  post(auth::send_verification_email))
@@ -47,13 +53,12 @@ pub fn router(state: Arc<AppState>) -> Router {
         // OTP auth (driver app + customer app)
         .route("/v1/auth/otp/send",                 post(auth::send_otp))
         .route("/v1/auth/otp/verify",               post(auth::verify_otp))
-        // Tenant onboarding (public)
-        .route("/v1/tenants", post(tenants::create_tenant))
         // White-label brand resolution (public — pre-login screens, subdomain/host routing)
         .route("/v1/public/branding", get(branding::get_public_branding))
         .merge(logisticos_auth::internal::protect(Router::new()
             .route("/internal/push-tokens", get(push_tokens::list_push_tokens_internal))))
         .merge(internal_router())
+        .merge(platform_router(&state))
         // Protected routes
         .nest("/v1", protected_router(state.clone()))
         .with_state(state)
@@ -71,6 +76,9 @@ fn internal_router() -> Router<Arc<AppState>> {
     use logisticos_auth::internal::{protect_with, secret, InternalGuard};
     protect_with(Router::new()
         .route("/v1/internal/auth/exchange-firebase", post(auth::exchange_firebase))
+        // Platform staff, who belong to no company.
+        .route("/v1/internal/platform/lookup", post(platform::lookup_internal))
+        .route("/v1/internal/auth/exchange-platform", post(platform::exchange_internal))
         // Granted by services/payments once a subscription payment is captured.
         // Not the tenant-facing `PUT /v1/tenants/:id/tier`, which requires a
         // permission no role holds -- see `tenants::set_tier_internal`.
@@ -78,8 +86,36 @@ fn internal_router() -> Router<Arc<AppState>> {
         // Created by carrier when it approves a store, and by the backfill.
         .route("/v1/internal/partner-memberships", post(partner_memberships::upsert_internal))
         // Carrier checks a store's manager with this; unlike the POST it never writes.
-        .route("/v1/internal/partner-memberships/:user_id", get(partner_memberships::get_internal).delete(partner_memberships::remove_internal)),
+        .route("/v1/internal/partner-memberships/:user_id", get(partner_memberships::get_internal).delete(partner_memberships::remove_internal))
+        // The landing app, before and after sign-in.
+        .route("/v1/internal/invitations/preview", post(invitations::preview_internal))
+        .route("/v1/internal/invitations/for-email", post(invitations::for_email_internal))
+        .route("/v1/internal/vendor-signup/:slug", get(tenants::vendor_signup_internal))
+        // Asked by services that take orders without a signed-in user.
+        .route("/v1/internal/companies/:id/standing", get(tenants::standing_internal)),
         InternalGuard::new(secret(), false))
+}
+
+/// Platform staff only: no company token gets in here.
+fn platform_router(state: &AppState) -> Router<Arc<AppState>> {
+    let auth_layer = axum::middleware::from_fn_with_state(
+        Arc::clone(&state.jwt),
+        logisticos_auth::middleware::require_platform_auth,
+    );
+    Router::new()
+        .route("/v1/platform/me", get(platform::me))
+        .route("/v1/platform/companies", get(platform::companies))
+        .route("/v1/platform/companies/:id", get(platform::company))
+        .route("/v1/platform/companies/:id/approve", post(platform::approve))
+        .route("/v1/platform/companies/:id/reject", post(platform::reject))
+        .route("/v1/platform/companies/:id/restrict", post(platform::restrict))
+        .route("/v1/platform/companies/:id/close", post(platform::close))
+        .route("/v1/platform/companies/:id/reopen", post(platform::reopen))
+        .route("/v1/platform/companies/:id/plan", put(platform::set_plan))
+        .route("/v1/platform/staff", get(platform::staff).post(platform::add_staff))
+        .route("/v1/platform/staff/:id", put(platform::change_staff))
+        .route("/v1/platform/settings", get(platform::settings).put(platform::set_settings))
+        .route_layer(auth_layer)
 }
 
 fn protected_router(state: Arc<AppState>) -> Router<Arc<AppState>> {
@@ -89,6 +125,7 @@ fn protected_router(state: Arc<AppState>) -> Router<Arc<AppState>> {
     );
     Router::new()
         .route("/users/me",                  get(users::get_me).put(users::update_me))
+        .route("/users/me/phone/code",       post(users::send_phone_code))
         .route("/users",                     get(users::list_users).post(users::invite_user))
         .route("/users/lookup",              get(users::lookup_user))
         .route("/users/:id",                 get(users::get_user))
@@ -97,6 +134,12 @@ fn protected_router(state: Arc<AppState>) -> Router<Arc<AppState>> {
         .route("/pickup-addresses",              get(addresses::list).post(addresses::create))
         .route("/pickup-addresses/:id",          delete(addresses::delete))
         .route("/pickup-addresses/:id/default",  patch(addresses::set_default))
+        .route("/team",                  get(team::list))
+        .route("/team/:id/role",         put(team::set_role))
+        .route("/team/:id/active",       put(team::set_active))
+        .route("/invitations",           get(invitations::list).post(invitations::create))
+        .route("/invitations/:id",       delete(invitations::cancel))
+        .route("/invitations/:id/renew", post(invitations::renew))
         .route("/api-keys",        get(api_keys::list).post(api_keys::create))
         .route("/api-keys/:id",    delete(api_keys::revoke))
         .route("/push-tokens",     post(push_tokens::register_push_token).delete(push_tokens::delete_push_token))
@@ -104,6 +147,7 @@ fn protected_router(state: Arc<AppState>) -> Router<Arc<AppState>> {
         .route("/tenants/me",          get(tenants::get_self))
         .route("/tenants/me/branding", get(branding::get_self_branding).put(branding::put_self_branding))
         .route("/tenants/me/finalize", post(tenants::finalize_self))
+        .route("/tenants/me/vendor-signup", get(tenants::get_vendor_signup).put(tenants::put_vendor_signup))
         .route("/tenants/:id",         put(tenants::update_tenant))
         .route("/tenants/:id/tier",    put(tenants::upgrade_tier))
         .route("/audit-log",           get(audit_log::list))

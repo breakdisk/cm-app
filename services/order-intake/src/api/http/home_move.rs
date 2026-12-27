@@ -21,7 +21,6 @@ use logisticos_errors::AppError;
 
 use crate::api::http::AppState;
 use crate::application::commands::{AddressInput, CreateShipmentCommand, HomeBooking, IntakeInput};
-use crate::domain::value_objects::cancel_authority::is_tenant_wide;
 use crate::domain::value_objects::home_move::{
     addendum_amount, validate_extras, SurveyExtra, check_schedule, lead_pay, local_today, move_slots, price, resolve, survey_pay, survey_slots, survey_window_open, volume_of,
     CatalogueItem, DayCapacity, DeclaredItem, HomePrice, PricedItem, Property, PropertyType, TruckPlan, SURVEY_LEAD_DAYS,
@@ -645,25 +644,29 @@ pub(crate) enum Party {
     Staff,
 }
 
-/// The customer who booked it, the lead who reserved it, or staff who reach
-/// every shipment in the tenant. Anyone else reads the move as missing.
+/// Staff of a move: whoever may change shipments. Drivers, partners and
+/// read-only users can read them all, and are not.
+fn is_staff(claims: &logisticos_auth::claims::Claims) -> bool {
+    claims.has_permission(permissions::SHIPMENT_UPDATE)
+}
+
+/// The customer who booked it, staff, or a lead with a truck on it. Anyone else
+/// reads the move as missing.
 async fn party_of(s: &AppState, claims: &AuthClaims, record: &HomeMoveRecord) -> Option<Party> {
     if record.account_id == claims.user_id {
         return Some(Party::Customer);
     }
-    if is_tenant_wide(
-        claims.has_permission(permissions::SHIPMENT_CREATE),
-        claims.has_permission(permissions::SHIPMENT_UPDATE),
-    ) {
+    if is_staff(claims) {
         return Some(Party::Staff);
     }
     match s.svc.home_teams.reservation(record.shipment_id).await {
-        Ok(Some(r)) if r.driver_id == claims.user_id => Some(Party::Lead),
+        Ok(Some(r)) if r.holds(claims.user_id) => Some(Party::Lead),
         _ => None,
     }
 }
 
 pub(crate) async fn record_for(s: &AppState, claims: &AuthClaims, id: Uuid) -> Result<(HomeMoveRecord, Party), AppError> {
+    claims.require_permission(permissions::SHIPMENT_READ)?;
     let not_found = || AppError::NotFound { resource: "Home move", id: id.to_string() };
     let record = home_moves::get(&s.pool, claims.tenant_id, id).await.map_err(AppError::Internal)?.ok_or_else(not_found)?;
     let party = party_of(s, claims, &record).await.ok_or_else(not_found)?;
@@ -978,6 +981,23 @@ async fn pay_survey(s: &AppState, record: &HomeMoveRecord) {
 mod tests {
     use super::*;
     use crate::domain::value_objects::home_move::{move_slots, survey_slots};
+
+    #[test]
+    fn staff_of_a_home_move_are_those_who_may_change_shipments() {
+        let staff = |role: &str| {
+            let permissions = logisticos_auth::rbac::default_permissions_for_role(role);
+            is_staff(&logisticos_auth::claims::Claims::new(
+                Uuid::new_v4(), Uuid::new_v4(), "acme".into(), "starter".into(), "a@test.invalid".into(),
+                vec![role.into()], permissions.iter().map(|p| p.to_string()).collect(), 60,
+            ))
+        };
+        for role in ["admin", "tenant_admin", "dispatcher", "hub_scanner"] {
+            assert!(staff(role), "{role}");
+        }
+        for role in ["driver", "partner", "readonly", "finance", "customer", "merchant", "vendor", "store_manager"] {
+            assert!(!staff(role), "{role}");
+        }
+    }
 
     fn address() -> AddressInput {
         AddressInput {

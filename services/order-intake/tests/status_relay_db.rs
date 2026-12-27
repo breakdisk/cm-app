@@ -311,6 +311,9 @@ async fn cancel_reschedule_override_stop_and_expiry_are_each_announced_once() {
         .expect("override");
     let data = only_announcement(&pool, &s, "pending", "at_hub").await;
     assert!(data["reason"].is_null(), "typed text stays here: {data}");
+    let timeline = repo(&pool);
+    assert!(timeline.reached(s.id.inner(), &["picked_up", "at_hub"]).await.expect("reached"));
+    assert!(!timeline.reached(s.id.inner(), &["cancelled"]).await.expect("reached"));
     let (actor_id, actor_type, metadata): (Option<Uuid>, String, Value) = sqlx::query_as(
         "SELECT actor_id, actor_type, metadata FROM order_intake.shipment_events WHERE shipment_id = $1",
     )

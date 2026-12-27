@@ -25,6 +25,7 @@ pub enum CancelTier {
     Unscheduled,
     Early,
     Late,
+    /// At or after the pickup time, or once the parcel was collected.
     SameDay,
 }
 
@@ -135,6 +136,19 @@ pub fn quote_cancellation(
     let refund_cents = booking_amount_cents.zip(fee_cents).map(|(b, fee)| b.max(0) - fee);
 
     CancellationQuote { tier, retention_bps, minutes_to_pickup: Some(minutes_out), fee_cents, refund_cents }
+}
+
+/// The driver has already collected it, whatever its schedule: nothing goes
+/// back by itself, and the office decides what the customer is owed.
+pub fn quote_collected(booking_amount_cents: Option<i64>) -> CancellationQuote {
+    let paid = booking_amount_cents.map(|b| b.max(0));
+    CancellationQuote {
+        tier: CancelTier::SameDay,
+        retention_bps: FULL_RETENTION_BPS,
+        minutes_to_pickup: None,
+        fee_cents: paid,
+        refund_cents: paid.map(|_| 0),
+    }
 }
 
 #[cfg(test)]

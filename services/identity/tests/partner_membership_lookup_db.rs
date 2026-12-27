@@ -10,7 +10,8 @@ use logisticos_auth::{claims::Claims, internal, jwt::JwtService};
 use logisticos_events::producer::KafkaProducer;
 use logisticos_identity::api::http::{router, AppState};
 use logisticos_identity::application::services::{
-    api_key_service::ApiKeyService, auth_service::AuthService, tenant_service::TenantService,
+    api_key_service::ApiKeyService, auth_service::AuthService, profile_service::ProfileService,
+    tenant_service::TenantService,
 };
 use logisticos_identity::infrastructure::{cache::RedisCache, db::*, external::email::LogEmailAdapter};
 use sqlx::PgPool;
@@ -58,16 +59,43 @@ async fn world() -> Option<(Router, PgPool)> {
         Arc::new(LogEmailAdapter),
         "http://localhost".into(),
         kafka.clone(),
+        Arc::new(logisticos_identity::application::services::InvitationService::new(
+            Arc::new(PgInvitationRepository::new(pool.clone())),
+            tenants.clone(),
+            Arc::new(PgAuditLogRepository::new(pool.clone())),
+        )),
     );
     let state = Arc::new(AppState {
         auth_service: Arc::new(auth),
+        profile_service: Arc::new(ProfileService::new(
+            users.clone(),
+            Arc::new(RedisCache::new(&redis).expect("redis url")),
+            kafka.clone(),
+        )),
         tenant_service: Arc::new(TenantService::new(
             tenants,
-            users,
-            kafka,
+            users.clone(),
+            kafka.clone(),
             Arc::new(PgDriverInviteTokenRepository::new(pool.clone())),
         )),
+        invitation_service: Arc::new(logisticos_identity::application::services::InvitationService::new(
+            Arc::new(PgInvitationRepository::new(pool.clone())),
+            Arc::new(PgTenantRepository::new(pool.clone())),
+            Arc::new(PgAuditLogRepository::new(pool.clone())),
+        )),
         api_key_service: Arc::new(ApiKeyService::new(Arc::new(PgApiKeyRepository::new(pool.clone())))),
+        platform_service: Arc::new(logisticos_identity::application::services::PlatformService::new(
+            Arc::new(PlatformRepo::new(pool.clone())),
+            Arc::new(KafkaProducer::new("localhost:1").expect("producer")),
+            Arc::new(logisticos_identity::infrastructure::cache::company_blocks::CompanyBlocks::new(
+                Arc::new(PlatformRepo::new(pool.clone())),
+                "redis://127.0.0.1:9999",
+            ).expect("redis url")),
+        )),
+        platform_auth: Arc::new(logisticos_identity::application::services::PlatformAuthService::new(
+            Arc::new(PgPlatformStaffRepository::new(pool.clone())),
+            jwt.clone(),
+        )),
         jwt,
         reset_token_repo: reset,
         email_verification_token_repo: verification,

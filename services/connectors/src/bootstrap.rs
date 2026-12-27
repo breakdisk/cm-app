@@ -12,6 +12,7 @@ use crate::{
     config::Config,
     domain::repositories::CredentialsRepository,
     infrastructure::{
+        company_check::CompanyCheck,
         db::PgCredentialsRepository,
         omnideliv_client::OmniDelivClient,
         order_intake_client::OrderIntakeClient,
@@ -67,7 +68,8 @@ pub async fn run() -> anyhow::Result<()> {
     // repository, and `ConnectorService::new` consumes the Arc.
     let creds_repo_for_worker = Arc::clone(&creds_repo);
     let order_intake  = Arc::new(OrderIntakeClient::new(cfg.order_intake.internal_url.clone()));
-    let connector_svc = Arc::new(ConnectorService::new(creds_repo, order_intake));
+    let companies     = Arc::new(CompanyCheck::new(cfg.identity.internal_url.clone()));
+    let connector_svc = Arc::new(ConnectorService::new(creds_repo, order_intake, companies));
 
     let jwt = Arc::new(JwtService::new(
         &cfg.auth.jwt_secret,

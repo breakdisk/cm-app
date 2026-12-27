@@ -29,12 +29,22 @@ export interface Me {
   is_active: boolean;
   email_verified: boolean;
   phone_number: string | null;
+  /** Absent from an identity service older than this field. */
+  phone_confirmed?: boolean;
   last_login_at: string | null;
   created_at: string;
   updated_at: string;
 }
 
+export interface Standing {
+  state: string;
+  /** Absent for staff who do not manage the company. */
+  restriction_note?: string | null;
+}
+
 export interface Tenant {
+  /** Absent from an identity service older than this field. */
+  standing?: Standing;
   id: string;
   name: string;
   slug: string;
@@ -53,16 +63,9 @@ export interface Tenant {
 export interface UpdateMePayload {
   first_name?: string;
   last_name?: string;
+  /** Empty removes the number. A new one needs `phone_code`. */
   phone_number?: string;
-}
-
-export interface FinalizeTenantPayload {
-  /** Legal business name (2–100 chars) */
-  business_name: string;
-  /** ISO 4217 currency code, e.g. "PHP", "AED", "USD" */
-  currency: string;
-  /** ISO 3166-1 alpha-2 region code, e.g. "PH", "AE" */
-  region: string;
+  phone_code?: string;
 }
 
 export const identityApi = {
@@ -76,6 +79,13 @@ export const identityApi = {
     const client = createApiClient();
     const res = await client.put<ApiResponse<Me>>("/v1/users/me", payload);
     return res.data.data;
+  },
+
+  /** Text a code to a new number. Returns the number as it will be stored. */
+  async sendPhoneCode(phone_number: string): Promise<string> {
+    const client = createApiClient();
+    const res = await client.post<ApiResponse<{ phone_number: string }>>("/v1/users/me/phone/code", { phone_number });
+    return res.data.data.phone_number;
   },
 
   async getTenant(): Promise<Tenant> {
@@ -93,12 +103,6 @@ export const identityApi = {
   async updateBranding(payload: UpdateBrandingPayload): Promise<Branding> {
     const client = createApiClient();
     const res = await client.put<ApiResponse<Branding>>("/v1/tenants/me/branding", payload);
-    return res.data.data;
-  },
-
-  async finalizeTenant(payload: FinalizeTenantPayload): Promise<{ tenant_id: string; slug: string; name: string; status: string }> {
-    const client = createApiClient();
-    const res = await client.post<ApiResponse<{ tenant_id: string; slug: string; name: string; status: string }>>("/v1/tenants/me/finalize", payload);
     return res.data.data;
   },
 };

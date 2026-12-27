@@ -93,19 +93,9 @@ impl Tenant {
         self.status == TenantStatus::Draft
     }
 
-    /// Promote a draft tenant to active. Called from the finalize endpoint
-    /// once the owner has supplied business name, currency, and region.
-    /// No-op on status if already active; rejects suspended tenants.
-    pub fn finalize(&mut self, business_name: String, currency: String, region: String) -> Result<(), &'static str> {
-        if self.status == TenantStatus::Suspended {
-            return Err("Suspended tenant cannot be finalized");
-        }
-        self.name = business_name;
-        self.currency = Some(currency);
-        self.region = Some(region);
-        self.status = TenantStatus::Active;
-        self.updated_at = Utc::now();
-        Ok(())
+    /// Switched off or suspended.
+    pub fn is_closed(&self) -> bool {
+        !self.is_active || self.status == TenantStatus::Suspended
     }
 
     /// Business rule: tenant slug must be lowercase alphanumeric + hyphens, 3-50 chars.

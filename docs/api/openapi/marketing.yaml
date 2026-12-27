@@ -294,6 +294,9 @@ components:
         failed_count:
           type: integer
           nullable: true
+        total_skipped:
+          type: integer
+          description: Recipients held back because no yes to marketing is on record for them
         send_at:
           type: string
           format: date-time

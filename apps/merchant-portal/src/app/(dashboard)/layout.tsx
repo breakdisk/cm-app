@@ -27,8 +27,11 @@ import {
   GitBranch, ShoppingBag, ClipboardList } from "lucide-react";
 import { cn } from "@/lib/design-system/cn";
 import { useBranding } from "@/lib/branding";
+import { NoAccess } from "@/components/no-access";
+import { RestrictedNotice } from "@/components/restricted-notice";
 import { identityApi, type Me, type Tenant } from "@/lib/api/identity";
 import { useHasStorefront } from "@/lib/api/storefront";
+import { isVendorOnly, pageAccess, usePermissions, visibleMenu } from "@/lib/auth/permissions";
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -36,10 +39,6 @@ interface NavItem {
   label: string;
   href: string;
   icon: React.ElementType;
-  /** Only rendered when the login actually runs an OmniDeliv store. */
-  requiresStorefront?: boolean;
-  /** The mirror image: only rendered when the login runs *no* store yet. */
-  requiresNoStorefront?: boolean;
 }
 
 interface DashboardLayoutProps {
@@ -48,42 +47,13 @@ interface DashboardLayoutProps {
 
 // ─── Nav config ───────────────────────────────────────────────────────────────
 
-const NAV_ITEMS: NavItem[] = [
-  { label: "Overview",     href: "/",            icon: LayoutDashboard },
-  { label: "Shipments",    href: "/shipments",   icon: Package },
-  { label: "Marketplace",  href: "/marketplace", icon: Store },
-  // Gated. The portal serves parcel merchants (who sell on their own Shopify
-  // and use us for fulfilment) and OmniDeliv vendors (whose shop *is* here).
-  // Only the second kind has a catalog, and showing the tab to the first only
-  // ever produced "this login is not linked to a store".
-  { label: "Storefront",   href: "/storefront",  icon: ShoppingBag, requiresStorefront: true },
-  // The live order queue. Same gate as Storefront: only a vendor has one.
-  // Its own entry rather than a tab inside Storefront because a kitchen
-  // leaves this open all service, and burying it one click deep is how a
-  // store ends up not watching it.
-  { label: "Orders",       href: "/storefront/orders", icon: ClipboardList, requiresStorefront: true },
-  // Venues are NOT here. They moved to the Admin portal: every venue route
-  // needs `vendors:manage`, which rbac.rs withholds from `merchant` on purpose,
-  // and a foodcourt venue spans many vendors that no single merchant owns.
-  // The same page, before there is a store to manage. Gating "Storefront" on
-  // owning one was right, but it left no way in at all: applying is the only
-  // route to a vendor record, and the application form lived behind the tab
-  // that being a vendor unlocks. Every store on the platform had been created
-  // by hand in SQL. This is an invitation, not the empty state the comment
-  // above rejects -- and it disappears the moment the application is in.
-  { label: "Sell on OmniDeliv", href: "/storefront", icon: ShoppingBag, requiresNoStorefront: true },
-  { label: "Customers",    href: "/customers",   icon: Users },
-  { label: "Campaigns",    href: "/campaigns",   icon: Megaphone },
-  { label: "Segments",     href: "/crm/segments",    icon: Users2 },
-  { label: "Automations",  href: "/crm/automations", icon: Zap },
-  { label: "Journeys",     href: "/crm/journeys",    icon: GitBranch },
-  { label: "Analytics",    href: "/analytics",   icon: BarChart3 },
-  { label: "Billing",      href: "/billing",     icon: CreditCard },
-  // Fleet view removed — vehicles are tenant-ops concern, not merchant.
-  // The page at /fleet is retained for now to avoid 404s on stale bookmarks;
-  // delete in a follow-up once analytics confirm no inbound traffic.
-  { label: "Settings",     href: "/settings",    icon: Settings },
-];
+// The entries and who sees them are in lib/auth/permissions.
+const ICONS: Record<string, React.ElementType> = {
+  "/": LayoutDashboard, "/shipments": Package, "/marketplace": Store,
+  "/storefront": ShoppingBag, "/storefront/orders": ClipboardList, "/customers": Users,
+  "/campaigns": Megaphone, "/crm/segments": Users2, "/crm/automations": Zap,
+  "/crm/journeys": GitBranch, "/analytics": BarChart3, "/billing": CreditCard, "/settings": Settings,
+};
 
 // ─── Page title map ───────────────────────────────────────────────────────────
 
@@ -210,29 +180,32 @@ export default function DashboardLayout({ children }: DashboardLayoutProps) {
   const pageTitle = getPageTitle(pathname);
   const { branding } = useBranding();
 
-  // `null` while the check is in flight — the item stays hidden rather than
-  // appearing and being retracted. One request, resolved before a user has
-  // read the sidebar.
+  // Gated entries stay hidden until both answers are in.
   const hasStorefront = useHasStorefront();
-  const visibleNav = NAV_ITEMS.filter((item) => {
-    if (item.requiresStorefront)   return hasStorefront === true;
-    // Also hidden while `null`: a call to action that appears and is replaced
-    // a moment later by a different label reads as a glitch.
-    if (item.requiresNoStorefront) return hasStorefront === false;
-    return true;
-  });
+  const { permissions, failed } = usePermissions();
+  const access = { permissions: failed ? null : permissions, storefront: hasStorefront };
+  const visibleNav = visibleMenu(access).map((entry) => ({ ...entry, icon: ICONS[entry.href] ?? Store }));
+  const vendorOnly = isVendorOnly(access);
+  // Search and notifications are about parcels.
+  const parcelTools = !!access.permissions && !vendorOnly;
+  const shown = pageAccess(pathname, access);
+  const toStorefront = vendorOnly && pathname === "/";
+
+  useEffect(() => {
+    if (toStorefront) router.replace("/storefront");
+  }, [toStorefront, router]);
 
   // ⌘K / Ctrl+K → jump to shipments search
   useEffect(() => {
     function onKey(e: KeyboardEvent) {
       if ((e.metaKey || e.ctrlKey) && e.key === "k") {
         e.preventDefault();
-        router.push("/shipments");
+        if (parcelTools) router.push("/shipments");
       }
     }
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [router]);
+  }, [router, parcelTools]);
 
   // Load authenticated user + tenant; redirect draft tenants to setup wizard.
   useEffect(() => {
@@ -514,7 +487,7 @@ export default function DashboardLayout({ children }: DashboardLayoutProps) {
           {/* Right controls */}
           <div className="flex items-center gap-2 md:gap-3">
             {/* Search trigger */}
-            <button
+            {parcelTools && <button
               onClick={() => router.push("/shipments")}
               className={cn(
                 "flex h-9 items-center gap-2 rounded-lg border border-glass-border px-3",
@@ -527,10 +500,10 @@ export default function DashboardLayout({ children }: DashboardLayoutProps) {
               <kbd className="hidden rounded bg-glass-300 px-1.5 py-0.5 font-mono text-2xs text-white/30 sm:inline">
                 ⌘K
               </kbd>
-            </button>
+            </button>}
 
             {/* Notification bell */}
-            <div ref={notifRef} className="relative">
+            {parcelTools && <div ref={notifRef} className="relative">
               <button
                 onClick={() => setShowNotifications(v => !v)}
                 className={cn(
@@ -592,19 +565,28 @@ export default function DashboardLayout({ children }: DashboardLayoutProps) {
                   </motion.div>
                 )}
               </AnimatePresence>
-            </div>
+            </div>}
           </div>
         </header>
 
         {/* ── Page content ──────────────────────────────────────────────── */}
         <main className="flex-1 overflow-auto bg-canvas p-4 md:p-6">
+          <RestrictedNotice standing={tenant?.standing} />
           <motion.div
             key={pathname}
             initial={{ opacity: 0, y: 8 }}
             animate={{ opacity: 1, y: 0 }}
             transition={{ duration: 0.3, ease: [0.16, 1, 0.3, 1] }}
           >
-            {children}
+            {shown === "allowed" ? (
+              children
+            ) : failed ? (
+              <NoAccess unchecked />
+            ) : shown === "loading" || toStorefront ? (
+              <p role="status" className="text-sm text-white/40">Loading…</p>
+            ) : (
+              <NoAccess />
+            )}
           </motion.div>
         </main>
       </div>

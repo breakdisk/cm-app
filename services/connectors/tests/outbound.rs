@@ -18,6 +18,7 @@ use logisticos_connectors::api::http::{router, AppState};
 use logisticos_connectors::application::ConnectorService;
 use logisticos_connectors::domain::entities::{ConnectorCredentials, Platform};
 use logisticos_connectors::domain::repositories::CredentialsRepository;
+use logisticos_connectors::infrastructure::company_check::CompanyCheck;
 use logisticos_connectors::infrastructure::order_intake_client::OrderIntakeClient;
 use logisticos_errors::AppResult;
 use logisticos_outbound::OutboundClient;
@@ -61,13 +62,17 @@ async fn save(saved: Arc<Saved>, platform: &str, config: Value) -> u16 {
             "business".into(),
             "owner@example.com".into(),
             Vec::new(),
-            Vec::new(),
+            vec!["shipments:bulk".into()],
             3600,
         ))
         .unwrap();
     let order_intake = Arc::new(OrderIntakeClient::new("http://order-intake:8003".into()));
     let app = router(AppState {
-        svc: Arc::new(ConnectorService::new(saved, order_intake)),
+        svc: Arc::new(ConnectorService::new(
+            saved,
+            order_intake,
+            Arc::new(CompanyCheck::new("http://identity:8001".into())),
+        )),
         jwt,
         public_url: "https://example.com".into(),
         omnideliv: None,

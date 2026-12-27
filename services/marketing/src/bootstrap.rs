@@ -229,7 +229,9 @@ async fn run_completion_consumer(
     Ok(())
 }
 
-async fn handle_campaign_completed(
+/// Records what a `CAMPAIGN_COMPLETED` event reports. A number the event does
+/// not carry is 0.
+pub async fn handle_campaign_completed(
     payload:      &serde_json::Value,
     campaign_svc: &CampaignService,
 ) {
@@ -244,12 +246,14 @@ async fn handle_campaign_completed(
     let total_sent      = payload["total_sent"].as_u64().unwrap_or(0);
     let total_delivered = payload["total_delivered"].as_u64().unwrap_or(0);
     let total_failed    = payload["total_failed"].as_u64().unwrap_or(0);
+    let total_skipped   = payload["total_skipped"].as_u64().unwrap_or(0);
 
-    match campaign_svc.complete(campaign_id, total_sent, total_delivered, total_failed).await {
+    match campaign_svc.complete(campaign_id, total_sent, total_delivered, total_failed, total_skipped).await {
         Ok(c) => tracing::info!(
             campaign_id = %campaign_id,
             total_sent,
             total_failed,
+            total_skipped,
             status = ?c.status,
             "Campaign marked as completed"
         ),

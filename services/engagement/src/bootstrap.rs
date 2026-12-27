@@ -21,7 +21,7 @@ use crate::{
             whatsapp::MetaWhatsAppAdapter,
             ChannelAdapter,
         },
-        db::NotificationDb,
+        db::{consent::ConsentDb, NotificationDb},
     },
 };
 
@@ -124,7 +124,7 @@ pub async fn run() -> anyhow::Result<()> {
     let social: Arc<dyn ChannelAdapter> = Arc::new(LogChannelAdapter::new("social"));
     tracing::info!("engagement: Social channels (Messenger/Telegram/X/Viber/WeChat/Line/Slack) using LogChannelAdapter stub");
 
-    let notification_svc = Arc::new(NotificationService::new(whatsapp, sms, email, push, social));
+    let notification_svc = Arc::new(NotificationService::new(whatsapp.clone(), sms, email, push, social));
 
     // Database — used for campaign_sends tracking.
     let pool = PgPoolOptions::new()
@@ -140,6 +140,7 @@ pub async fn run() -> anyhow::Result<()> {
 
     logisticos_common::migrations::run(&pool, "engagement", &sqlx::migrate!("./migrations")).await?;
     let db = Arc::new(NotificationDb::new(pool.clone()));
+    let consents = ConsentDb::new(pool.clone());
 
     // Suppression cache — Redis-backed. Fails open if Redis is unavailable.
     let suppression_cache = Arc::new(
@@ -173,11 +174,12 @@ pub async fn run() -> anyhow::Result<()> {
     let consumer_svc       = notification_svc.clone();
     let consumer_cache     = suppression_cache.clone();
     let consumer_db        = db.clone();
+    let consumer_consents  = consents.clone();
     let consumer_publisher = publisher.clone();
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     tokio::spawn(prune_daily(db.clone(), shutdown_rx.clone()));
     tokio::spawn(async move {
-        run_kafka_consumer(consumer, consumer_svc, consumer_cache, consumer_db, consumer_publisher, shutdown_rx).await;
+        run_kafka_consumer(consumer, consumer_svc, consumer_cache, consumer_db, consumer_consents, consumer_publisher, shutdown_rx).await;
     });
 
     // HTTP API — full REST router (templates, campaigns, notifications)
@@ -248,6 +250,8 @@ pub async fn run() -> anyhow::Result<()> {
         twilio_token: std::env::var("TWILIO_AUTH_TOKEN").unwrap_or_default(),
         publisher:    publisher.clone(),
         db:           db.clone(),
+        consents,
+        whatsapp,
     };
     let public_routes = crate::api::http::webhook::webhook_router(webhook_state);
     let internal_routes = crate::api::http::internal_router(http_state.clone());
@@ -286,6 +290,7 @@ async fn run_kafka_consumer(
     svc:       Arc<NotificationService>,
     cache:     Arc<SuppressionCache>,
     db:        Arc<NotificationDb>,
+    consents:  ConsentDb,
     publisher: Arc<KafkaPublisher>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) {
@@ -367,8 +372,9 @@ async fn run_kafka_consumer(
                                                     handle_campaign_triggered(
                                                         &json,
                                                         &db,
+                                                        &consents,
                                                         &svc,
-                                                        &cache,
+                                                        cache.as_ref(),
                                                         publisher.as_ref(),
                                                     ).await;
                                                 }

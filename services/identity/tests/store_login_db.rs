@@ -8,6 +8,7 @@ use std::sync::Arc;
 use logisticos_auth::{claims::Claims, jwt::JwtService, password::hash_password};
 use logisticos_errors::AppError;
 use logisticos_events::producer::KafkaProducer;
+use logisticos_identity::application::services::InvitationService;
 use logisticos_identity::application::commands::{
     ExchangeFirebaseCommand, InviteUserCommand, LoginCommand, OtpVerifyCommand, RefreshTokenCommand,
 };
@@ -60,6 +61,11 @@ async fn world() -> Option<World> {
         Arc::new(LogEmailAdapter),
         "http://localhost".into(),
         kafka.clone(),
+        Arc::new(InvitationService::new(
+            Arc::new(PgInvitationRepository::new(pool.clone())),
+            Arc::new(PgTenantRepository::new(pool.clone())),
+            Arc::new(PgAuditLogRepository::new(pool.clone())),
+        )),
     );
     let tenants = TenantService::new(
         Arc::new(PgTenantRepository::new(pool.clone())),
@@ -124,6 +130,8 @@ impl World {
             display_name: None,
             partner_slug: None,
             partner_sig: None,
+            accept_invitation_id: None,
+            vendor_company: None,
         }).await?;
         Ok(self.claims(&r.access_token))
     }
@@ -279,6 +287,8 @@ async fn a_customer_link_of_the_inviting_company_does_not_take_the_pending_invit
         display_name: None,
         partner_slug: Some(slug),
         partner_sig: Some(sig),
+        accept_invitation_id: None,
+        vendor_company: None,
     }).await;
     assert_refused(got, "role_mismatch");
     let linked: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM identity.auth_identities WHERE user_id = $1")
@@ -309,7 +319,10 @@ async fn a_suspended_company_links_nobody() {
         sqlx::query("UPDATE identity.tenants SET is_active = FALSE WHERE id = $1")
             .bind(t).execute(&w.pool).await.expect("suspend");
         let got = w.exchange(&uid(), &e, "partner").await;
-        assert!(matches!(got, Err(AppError::BusinessRule(_))), "{r}: {got:?}");
+        assert!(
+            matches!(&got, Err(AppError::Forbidden { resource }) if resource == "company_closed"),
+            "{r}: {got:?}"
+        );
         let linked: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM identity.auth_identities WHERE user_id = $1")
             .bind(u.id.inner()).fetch_one(&w.pool).await.expect("count");
         assert_eq!(linked, 0, "{r}");

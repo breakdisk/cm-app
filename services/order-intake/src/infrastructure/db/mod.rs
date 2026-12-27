@@ -8,6 +8,10 @@ pub mod home_waitlist;
 pub mod home_photos;
 /// Box orders and their boxes.
 pub mod box_orders;
+/// How far checkouts got.
+pub mod checkout_steps;
+/// Points money owed to partners.
+pub mod points_owed;
 
 use std::pin::Pin;
 use std::future::Future;
@@ -723,6 +727,23 @@ impl ShipmentRepository for PgShipmentRepository {
             .await?;
             tx.commit().await?;
             Ok(true)
+        })
+    }
+
+    fn reached<'a>(
+        &'a self,
+        shipment_id: Uuid,
+        statuses: &'a [&'a str],
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<bool>> + Send + 'a>> {
+        Box::pin(async move {
+            Ok(sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM order_intake.shipment_events
+                  WHERE shipment_id = $1 AND to_status = ANY($2))",
+            )
+            .bind(shipment_id)
+            .bind(statuses)
+            .fetch_one(&self.pool)
+            .await?)
         })
     }
 

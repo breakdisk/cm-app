@@ -1,6 +1,8 @@
 //! Redis-backed cache for the identity service.
 //! Tracks ended sign-ins, login attempts and one-time codes.
 
+pub mod company_blocks;
+
 use redis::AsyncCommands;
 use anyhow::Result;
 
@@ -91,6 +93,35 @@ impl RedisCache {
             .await?;
         Ok(ok)
     }
+
+    /// Store the code that lets one account save one phone number. `false` when
+    /// the account, or the number, has used its sends for the window; the
+    /// number's count is the one sign-in codes use.
+    pub async fn store_phone_code(&self, user: uuid::Uuid, phone: &str, code: &str) -> Result<bool> {
+        if !self.store_otp(&phone_change_id(user), &format!("{phone}:{code}")).await? {
+            return Ok(false);
+        }
+        let key = format!("identity:otp_sends:{phone}");
+        let mut conn = self.conn().await?;
+        let (sends,): (u32,) = redis::pipe()
+            .atomic()
+            .cmd("SET").arg(&key).arg(0).arg("EX").arg(OTP_SEND_WINDOW_SECONDS).arg("NX").ignore()
+            .incr(&key, 1u32)
+            .query_async(&mut conn)
+            .await?;
+        Ok(sends <= OTP_MAX_SENDS)
+    }
+
+    /// Verify a code from `store_phone_code`: same account, same number.
+    pub async fn verify_phone_code(&self, user: uuid::Uuid, phone: &str, code: &str) -> Result<bool> {
+        self.verify_otp(&phone_change_id(user), &format!("{phone}:{code}")).await
+    }
+}
+
+/// Upper case, so no sign-in code shares the entry: those are kept under a
+/// lowercased email or a number.
+fn phone_change_id(user: uuid::Uuid) -> String {
+    format!("PHONE-CHANGE:{user}")
 }
 
 fn session_key(sid: &str) -> String {
@@ -224,6 +255,43 @@ mod otp_limits {
             }
             assert!(verify(&c, &id, "111111").await);
         }
+    }
+
+    fn number() -> String {
+        format!("+639{:09}", uuid::Uuid::new_v4().as_u128() % 1_000_000_000)
+    }
+
+    #[tokio::test]
+    async fn a_phone_change_code_is_for_one_account_and_one_number() {
+        let Some(c) = cache() else { return };
+        let (user, other) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        let (phone, another) = (number(), number());
+        assert!(c.store_phone_code(user, &phone, "111111").await.expect("store"));
+        assert!(!c.verify_phone_code(other, &phone, "111111").await.expect("verify"));
+        assert!(!c.verify_phone_code(user, &another, "111111").await.expect("verify"));
+        assert!(!verify(&c, &phone, "111111").await, "it does not sign anyone in");
+        assert!(c.verify_phone_code(user, &phone, "111111").await.expect("verify"));
+        assert!(!c.verify_phone_code(user, &phone, "111111").await.expect("verify"));
+
+        assert!(send(&c, &phone, "222222").await);
+        assert!(!c.verify_phone_code(user, &phone, "222222").await.expect("verify"), "nor the other way round");
+    }
+
+    #[tokio::test]
+    async fn phone_change_codes_are_capped_per_account_and_per_number() {
+        let Some(c) = cache() else { return };
+        let user = uuid::Uuid::new_v4();
+        for _ in 0..5 {
+            assert!(c.store_phone_code(user, &number(), "111111").await.expect("store"));
+        }
+        assert!(!c.store_phone_code(user, &number(), "111111").await.expect("store"));
+
+        let phone = number();
+        assert!(send(&c, &phone, "111111").await);
+        for _ in 0..4 {
+            assert!(c.store_phone_code(uuid::Uuid::new_v4(), &phone, "111111").await.expect("store"));
+        }
+        assert!(!c.store_phone_code(uuid::Uuid::new_v4(), &phone, "111111").await.expect("store"));
     }
 
     #[tokio::test]
