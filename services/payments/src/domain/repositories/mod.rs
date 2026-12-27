@@ -206,6 +206,9 @@ pub struct ShipmentBillingDto {
     pub partner_carrier_id:   Option<Uuid>,
     /// Taken by card, while the booking counts it as paid.
     pub paid_online_cents:    Option<i64>,
+    /// Taken off the price in points. The company pays it, so the partner's
+    /// commission is counted before it.
+    pub points_off_cents:     i64,
 }
 
 /// Driven port — fetches per-shipment billing breakdown from order-intake.

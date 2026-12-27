@@ -858,6 +858,22 @@ impl ShipmentRepository for PgShipmentRepository {
         })
     }
 
+    fn points_off_cents<'a>(
+        &'a self,
+        shipment_id: Uuid,
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<i64>> + Send + 'a>> {
+        Box::pin(async move {
+            let points: Option<Option<i64>> = sqlx::query_scalar(
+                "SELECT (fee_breakdown->>'points_discount_cents')::bigint
+                   FROM order_intake.shipments WHERE id = $1",
+            )
+            .bind(shipment_id)
+            .fetch_optional(&self.pool)
+            .await?;
+            Ok(points.flatten().unwrap_or(0))
+        })
+    }
+
     fn booking_fees<'a>(
         &'a self,
         shipment_ids: &'a [Uuid],

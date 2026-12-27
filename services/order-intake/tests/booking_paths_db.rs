@@ -554,14 +554,16 @@ async fn billing_names_the_partner_and_what_was_paid_by_card() {
     };
     let body = facts().await;
     assert!(body["partner_carrier_id"].is_null() && body["paid_online_cents"].is_null(), "{body}");
+    assert_eq!(body["points_off_cents"], 0, "{body}");
 
     // An amount is only paid once the payment is.
     let partner = Uuid::new_v4();
     for (payment, paid) in [("awaiting_payment", Value::Null), ("paid", json!(48_500))] {
         sqlx::query(
-            "UPDATE order_intake.shipments
-                SET partner_carrier_id = $2, booking_amount_cents = 48500, payment_status = $3
-              WHERE id = $1",
+            r#"UPDATE order_intake.shipments
+                SET partner_carrier_id = $2, booking_amount_cents = 48500, payment_status = $3,
+                    fee_breakdown = '{"points_discount_cents": 450}'
+              WHERE id = $1"#,
         )
         .bind(id)
         .bind(partner)
@@ -572,6 +574,7 @@ async fn billing_names_the_partner_and_what_was_paid_by_card() {
         let body = facts().await;
         assert_eq!(body["partner_carrier_id"], json!(partner), "{body}");
         assert_eq!(body["paid_online_cents"], paid, "{payment}: {body}");
+        assert_eq!(body["points_off_cents"], 450, "{payment}: {body}");
     }
 }
 

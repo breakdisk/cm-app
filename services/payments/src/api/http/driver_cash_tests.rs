@@ -62,6 +62,7 @@ impl ShipmentBillingSource for Intake {
             booker_email: Some("booker@test.invalid".into()),
             partner_carrier_id: None,
             paid_online_cents: None,
+            points_off_cents: 0,
         })
     }
 }

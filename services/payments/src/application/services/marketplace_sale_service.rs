@@ -13,7 +13,7 @@ use crate::application::services::{InvoiceService, PaymentIntentService};
 use crate::domain::repositories::{PaymentIntentRepository, ShipmentBillingDto, ShipmentBillingSource};
 use crate::infrastructure::db::marketplace_ledger_repo::{CardSale, MarketplaceLedgerRepo};
 
-/// 10 %, in basis points, of the final price.
+/// 10 %, in basis points, of the final price before points.
 pub const COMMISSION_BPS: i32 = 1000;
 
 /// The card money held for one order.
@@ -91,9 +91,10 @@ async fn run(steps: &impl SaleSteps, cash: Option<i64>) -> anyhow::Result<bool> 
         );
     }
     // A bigger box is paid partly in cash, so the card sale is what the card paid.
+    // Points are owed to the partner apart from this, so commission counts them.
     let currency = paid.currency.to_ascii_uppercase();
     let booked = steps
-        .book(carrier_id, &billing.awb, &currency, paid.cents.min(price), commission_on(price))
+        .book(carrier_id, &billing.awb, &currency, paid.cents.min(price), commission_on(price.saturating_add(billing.points_off_cents)))
         .await?;
     steps.receipt().await?;
     let difference = paid.cents - booked;
@@ -235,6 +236,7 @@ mod tests {
         paid:    Option<Paid>,
         partner: Option<Uuid>,
         price:   Option<i64>,
+        points:  i64,
         /// The sale already on the books, from an earlier run.
         booked:  Option<i64>,
         fails:   Option<&'static str>,
@@ -252,6 +254,7 @@ mod tests {
                 }),
                 partner: Some(Uuid::new_v4()),
                 price:   Some(price),
+                points:  0,
                 booked:  None,
                 fails:   None,
                 calls:   Mutex::default(),
@@ -295,6 +298,7 @@ mod tests {
                 booker_email:         None,
                 partner_carrier_id:   self.partner,
                 paid_online_cents:    None,
+                points_off_cents:     self.points,
             })
         }
         async fn book(&self, _carrier: Uuid, _awb: &str, currency: &str, sale: i64, commission: i64)
@@ -322,6 +326,16 @@ mod tests {
     async fn a_bigger_box_books_the_card_money_and_commission_on_the_final_price() {
         let (_, calls) = Fake::new(48_500, 60_000).run().await;
         assert_eq!(calls, ["paid", "billing", "book AED 48500 6000", "receipt"]);
+    }
+
+    /// The company owes the partner the points, so the partner gets the whole
+    /// price and pays commission on all of it.
+    #[tokio::test]
+    async fn commission_is_on_the_price_before_points() {
+        let mut fake = Fake::new(48_050, 48_050);
+        fake.points = 450;
+        let (_, calls) = fake.run().await;
+        assert_eq!(calls, ["paid", "billing", "book AED 48050 4850", "receipt"]);
     }
 
     #[tokio::test]

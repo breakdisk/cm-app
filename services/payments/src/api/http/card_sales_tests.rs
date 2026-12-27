@@ -55,6 +55,7 @@ impl ShipmentBillingSource for Intake {
             booker_email: None,
             partner_carrier_id: self.partner,
             paid_online_cents: None,
+            points_off_cents: 0,
         })
     }
 }

@@ -54,6 +54,8 @@ struct BillingResponse {
     partner_carrier_id:   Option<Uuid>,
     #[serde(default)]
     paid_online_cents:    Option<i64>,
+    #[serde(default)]
+    points_off_cents:     Option<i64>,
 }
 
 #[async_trait]
@@ -91,6 +93,7 @@ impl ShipmentBillingSource for OrderIntakeClient {
             booker_email:         resp.booker_email,
             partner_carrier_id:   resp.partner_carrier_id,
             paid_online_cents:    resp.paid_online_cents,
+            points_off_cents:     resp.points_off_cents.unwrap_or(0).max(0),
         })
     }
 }
