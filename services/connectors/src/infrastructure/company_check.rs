@@ -58,22 +58,33 @@ impl CompanyCheck {
             return known.answer.unwrap_or(true);
         }
 
-        let (answer, hold) = match self.ask(tenant_id).await {
-            Ok(answer) => (Some(answer), self.keep),
+        match self.ask(tenant_id).await {
+            Ok(answer) => {
+                let ask_after = Instant::now() + self.keep;
+                self.known().insert(tenant_id, Known { answer: Some(answer), ask_after });
+                answer
+            }
             Err(error) => {
-                let last = before.and_then(|k| k.answer);
+                let answer = self.after_a_failure(tenant_id);
                 tracing::warn!(
                     company_id = %tenant_id,
                     error = %format!("{error:#}"),
-                    takes_new_work = last.unwrap_or(true),
+                    takes_new_work = answer,
                     "could not ask identity about the company"
                 );
-                (last, self.retry_after)
+                answer
             }
-        };
-        self.known()
-            .insert(tenant_id, Known { answer, ask_after: Instant::now() + hold });
-        answer.unwrap_or(true)
+        }
+    }
+
+    /// Reads the entry again: another order may have had an answer while this
+    /// one was waiting.
+    fn after_a_failure(&self, tenant_id: Uuid) -> bool {
+        let ask_after = Instant::now() + self.retry_after;
+        let mut known = self.known();
+        let entry = known.entry(tenant_id).or_insert(Known { answer: None, ask_after });
+        entry.ask_after = entry.ask_after.max(ask_after);
+        entry.answer.unwrap_or(true)
     }
 
     fn known(&self) -> MutexGuard<'_, HashMap<Uuid, Known>> {

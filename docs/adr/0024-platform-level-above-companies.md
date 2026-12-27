@@ -30,7 +30,7 @@ The permission `tenants:manage` exists but is granted to no role on purpose, bec
 
 ### Company states
 
-1. The state (`draft`, `under_review`, `rejected`, `active`, `restricted`, `closed`) is worked out from the columns that existed plus new nullable ones. It is not stored, so the previous version of identity runs on the new database.
+1. The state (`draft`, `under_review`, `rejected`, `active`, `restricted`, `closed`) is worked out from the columns that existed plus new nullable ones. It is not stored, so the previous version of identity can read and write the new tables.
 2. Every platform change locks the company's row, checks the state it starts from, and writes the change and its `platform_log` row in one transaction. Company admins cannot read that log.
 3. New companies wait for approval only while the switch `review_new_companies` is on. It is off at first, so sign-up works as before.
 4. Saving a company's details never writes its state.
@@ -57,5 +57,9 @@ The permission `tenants:manage` exists but is granted to no role on purpose, bec
 
 - The gateway has to run the new version before the first platform sign-in.
 - The list of requests that start new work lives in the gateway (`company_gate.rs`). A new route that creates orders, bookings or people has to be added there.
-- Going back to the previous identity: put the gateway back first, otherwise the last published list stays in force. A company under review is an ordinary draft for the previous version.
-- Work that starts inside the platform without passing the gateway, such as agents and scheduled jobs, does not check the state yet.
+- Going back to the previous identity, in this order:
+  1. Put the gateway back, otherwise the last published list stays in force.
+  2. Move the row for version 24 out of `identity._sqlx_migrations`. The previous version does not start while the table lists a migration it does not contain. Put the row back before the new version returns.
+  3. Put identity back. A company under review is an ordinary draft for it.
+- States apply to requests and shop orders. Scheduled work is not affected.
+- Customers and drivers of a restricted company can still sign in, also for the first time: accepted deliveries need them. New orders are what stops.

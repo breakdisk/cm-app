@@ -317,3 +317,23 @@ async fn an_unsigned_order_is_refused_before_identity_is_asked() {
         assert_eq!(world.identity.asked(), 0, "{shop}");
     }
 }
+
+#[tokio::test]
+async fn a_late_failure_does_not_replace_an_answer_that_came_in_the_meantime() {
+    let world = world(Answer::Silent, MINUTE, MINUTE).await;
+    let company = Uuid::new_v4();
+    let late = world.order("shopify", company);
+    let answered = async {
+        while world.identity.asked() == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        world.identity.set(Answer::State("restricted", false));
+        world.order("shopify", company).await
+    };
+    let (late, answered) = tokio::join!(late, answered);
+    assert_eq!((late, answered), (StatusCode::OK, StatusCode::OK));
+
+    assert_eq!(world.order("shopify", company).await, StatusCode::OK);
+    assert_eq!(world.identity.asked(), 2, "the answer is still kept");
+    assert_eq!(world.shipments(), 0);
+}

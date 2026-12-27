@@ -1,6 +1,7 @@
 -- Company states, platform staff, and the history and switches of the platform.
 
--- All nullable, so the previous version of the service still runs on this schema.
+-- All nullable, so the previous version of the service can still read and write
+-- these tables.
 ALTER TABLE identity.tenants
     ADD COLUMN IF NOT EXISTS review           TEXT CHECK (review IN ('waiting', 'rejected')),
     ADD COLUMN IF NOT EXISTS review_note      TEXT,
