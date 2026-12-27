@@ -20,6 +20,7 @@ import { complianceApi, backendStatusToKyc } from "../../services/api/compliance
 import { T } from "../shared/screenTheme";
 import { MoveBack } from "../shared/MoveBack";
 import { usePoints } from "../../hooks/usePoints";
+import { PromotionsSwitch } from "./PromotionsSwitch";
 import { tierLook, tierProgress } from "../../utils/tierLook";
 
 const CANVAS  = T.canvas;
@@ -198,7 +199,7 @@ export function ProfileScreen() {
 
   const { name, phone, email, customerId, isGuest, kycStatus, verificationTier } =
     useSelector((s: RootState) => s.auth);
-  const { notifDelivery, notifPromos } = useSelector((s: RootState) => s.prefs);
+  const { notifDelivery } = useSelector((s: RootState) => s.prefs);
   const shipments     = useSelector((s: RootState) => s.shipments.list);
   const trackHistory  = useSelector((s: RootState) => s.tracking.history);
 
@@ -409,23 +410,19 @@ export function ProfileScreen() {
       {/* Notifications */}
       <FadeInView delay={180} fromY={16} style={s.section}>
         <Text style={s.sectionTitle}>Notifications</Text>
-        {([
-          { label: "Delivery updates", sub: "Status changes, ETA alerts", value: notifDelivery, action: (v: boolean) => { dispatch(prefsActions.setNotifDelivery(v)); } },
-          { label: "Promotions & offers", sub: "Discount codes, loyalty rewards", value: notifPromos, action: (v: boolean) => { dispatch(prefsActions.setNotifPromos(v)); } },
-        ] as const).map((n) => (
-          <View key={n.label} style={s.toggleRow}>
-            <View style={{ flex: 1 }}>
-              <Text style={s.toggleLabel}>{n.label}</Text>
-              <Text style={s.toggleSub}>{n.sub}</Text>
-            </View>
-            <Switch
-              value={n.value}
-              onValueChange={n.action}
-              trackColor={{ false: BORDER, true: CYAN + "60" }}
-              thumbColor={n.value ? CYAN : "rgba(255,255,255,0.3)"}
-            />
+        <View style={s.toggleRow}>
+          <View style={{ flex: 1 }}>
+            <Text style={s.toggleLabel}>Delivery updates</Text>
+            <Text style={s.toggleSub}>Status changes, ETA alerts</Text>
           </View>
-        ))}
+          <Switch
+            value={notifDelivery}
+            onValueChange={(v) => { dispatch(prefsActions.setNotifDelivery(v)); }}
+            trackColor={{ false: BORDER, true: CYAN + "60" }}
+            thumbColor={notifDelivery ? CYAN : "rgba(255,255,255,0.3)"}
+          />
+        </View>
+        {!isGuest && <PromotionsSwitch navigation={navigation} styles={s} />}
       </FadeInView>
 
       {/* Account links */}

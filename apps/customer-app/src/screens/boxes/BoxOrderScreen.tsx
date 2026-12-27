@@ -15,6 +15,7 @@ import { COUNTRY_FOR_CURRENCY } from '../../services/api/move';
 import { hasPostalCodes } from '../move/intakeDetails';
 import { NoPlaceError, currentPlace, pinFits, type Place } from '../../lib/currentPlace';
 import { makeIdempotencyKey } from '../../utils/idempotency';
+import { startCheckout } from '../../services/checkoutSteps';
 import { addDays, dayKey, dayLabel } from '../../utils/localDate';
 import { Button, Card, Choice, Failed, Loading, Notice, Rows, Screen, Stepper, s } from './ui';
 
@@ -123,6 +124,8 @@ export function BoxOrderScreen({ route }: { route?: any }) {
   const [notice, setNotice] = useState<string | null>(null);
   const key = useRef(makeIdempotencyKey());
   const sentBody = useRef<string | null>(null);
+  const [checkout] = useState(() => startCheckout('packing_order'));
+  useEffect(() => checkout.opened(), [checkout]);
 
   const missing = !name.trim() || phone.trim().length < 7 ? 'Add your name and phone number.'
     : street.trim().length < 5 || city.trim().length < 2 || (!zip.trim() && hasPostalCodes(country))
@@ -160,6 +163,7 @@ export function BoxOrderScreen({ route }: { route?: any }) {
     sentBody.current = text;
     try {
       const order = await createBoxOrder({ ...body, idempotency_key: key.current });
+      checkout.ordered({ currency: partner.currency, totalCents: total });
       if (order?.id) navigation.replace('BoxOrderDetail', { id: order.id });
       else navigation.replace('BoxOrders');
     } catch (error: any) {

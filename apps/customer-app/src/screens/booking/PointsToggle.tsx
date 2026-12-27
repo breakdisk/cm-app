@@ -2,17 +2,22 @@
 import React from "react";
 import { StyleSheet, Switch, Text, View } from "react-native";
 import { B } from "./bookingTheme";
+import { money } from "../../services/api/price";
+import { pointValue, type MyPoints } from "../../services/api/points";
 
-export function PointsToggle({ balance, value, onChange }: {
-  balance: number;
+export function PointsToggle({ points, currency, value, onChange }: {
+  points: MyPoints;
+  currency: string;
   value: boolean;
   onChange: (value: boolean) => void;
 }) {
   return (
     <View style={s.loyaltyRedeemRow}>
       <View style={{ flex: 1 }}>
-        <Text style={s.loyaltyRedeemTitle}>Use Loyalty Points</Text>
-        <Text style={s.loyaltyRedeemSub}>{balance} pts available</Text>
+        <Text style={s.loyaltyRedeemTitle}>
+          Use {points.balance} points · up to {money(points.balance * pointValue(points, currency), currency)} off
+        </Text>
+        <Text style={s.loyaltyRedeemSub}>At most half of the price</Text>
       </View>
       <Switch value={value} onValueChange={onChange}
         accessibilityLabel="Use loyalty points"

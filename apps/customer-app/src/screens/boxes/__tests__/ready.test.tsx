@@ -6,6 +6,7 @@ import { getBoxOrder, priceReady, sendReady } from '../../../services/api/boxOrd
 import { dayKey } from '../../../utils/localDate';
 import { passportOnFile, uploadPassport } from '../../../services/passport';
 import { getMyPoints } from '../../../services/api/points';
+import { startCheckout } from '../../../services/checkoutSteps';
 import { ORDER, refusal } from './fixtures';
 
 const mockNav = { navigate: jest.fn(), goBack: jest.fn() };
@@ -20,7 +21,11 @@ jest.mock('../../../services/passport', () => ({
   ...jest.requireActual('../../../services/passport'),
   passportOnFile: jest.fn(), uploadPassport: jest.fn(async () => {}), discardPhoto: jest.fn(),
 }));
-jest.mock('../../../services/api/points', () => ({ getMyPoints: jest.fn() }));
+jest.mock('../../../services/api/points', () => ({
+  ...jest.requireActual('../../../services/api/points'), getMyPoints: jest.fn(),
+}));
+const mockCheckout = { opened: jest.fn(), ordered: jest.fn() };
+jest.mock('../../../services/checkoutSteps', () => ({ startCheckout: jest.fn(() => mockCheckout) }));
 jest.mock('@react-navigation/native', () => ({ useNavigation: () => mockNav }));
 jest.mock('../../../components/AwbQRCode', () => ({ AwbQRCode: () => null }));
 jest.mock('../../../components/DeliveryPinCard', () => ({ DeliveryPinCard: () => null }));
@@ -176,7 +181,28 @@ test('points can be used on a peso order, on the price and the booking', async (
   expect(send.mock.calls[0][1].redeem_points).toBe(true);
 });
 
-test('no points toggle on a dirham order', async () => {
+test('dirham points are offered where the server values them', async () => {
+  (getMyPoints as jest.Mock).mockResolvedValue({
+    enabled: true, balance: 500, cents_per_point: { AED: 1 }, min_to_redeem: 100,
+  });
+  const ui = await filled();
+  expect(await ui.findByText('Use 500 points · up to AED 5.00 off', {}, WAIT)).toBeTruthy();
+});
+
+test('the checkout is counted, and ordered only once the server takes it', async () => {
+  send.mockRejectedValueOnce(new Error('Network Error'));
+  const ui = await filled();
+  expect(startCheckout).toHaveBeenCalledWith('box_ready');
+  expect(mockCheckout.opened).toHaveBeenCalled();
+  await confirm(ui);
+  await ui.findByText('Network Error');
+  expect(mockCheckout.ordered).not.toHaveBeenCalled();
+  await confirm(ui);
+  await ui.findByText('Booking Confirmed!');
+  expect(mockCheckout.ordered.mock.calls).toEqual([[{ currency: 'AED', totalCents: 57_250 }]]);
+});
+
+test('no points toggle on a dirham order without a value for dirhams', async () => {
   const ui = await filled();
   await ui.findByRole('button', { name: 'Confirm · AED 572.50' }, WAIT);
   expect(ui.queryByRole('switch', { name: 'Use loyalty points' })).toBeNull();
