@@ -1,6 +1,6 @@
 "use client";
 /** What can be done to a company in its state, at this person's level. */
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useTranslations } from "next-intl";
 import { button, field } from "@/components/dialog";
 import { CopyButton } from "@/components/invite-link";
@@ -9,7 +9,7 @@ import { usePlatform, useRefusalText } from "@/components/platform/session";
 import { GlassCard } from "@/components/ui/glass-card";
 import { PlatformRefusal, platformApi, type Changed, type Company } from "@/lib/api/platform";
 import {
-  PLANS, actionsFor, afterDone, approveChoices, approvedText, nameMatches, pastTrialDay, rejectedText, storedDay,
+  PLANS, actionsFor, afterDone, approveChoices, approvedText, badCurrency, nameMatches, pastTrialDay, rejectedText, storedDay,
   type Action, type Plan,
 } from "@/lib/platform/view";
 
@@ -23,6 +23,9 @@ export function CompanyActions({ company, onReload }: { company: Company; onRelo
   const [applied, setApplied] = useState<boolean | null>(null);
   const [ready, setReady] = useState<string | null>(null);
   const actions = actionsFor(company.state, me.level);
+  const saved = useRef<HTMLParagraphElement>(null);
+  // The button that opened the dialog may be gone after the change.
+  useEffect(() => { if (applied !== null) saved.current?.focus(); }, [applied]);
 
   return (
     <div className="space-y-3">
@@ -45,7 +48,7 @@ export function CompanyActions({ company, onReload }: { company: Company; onRelo
       )}
 
       {applied !== null && (
-        <p role="status" className={`text-sm ${applied ? "text-green-signal" : "text-amber-signal"}`}>
+        <p ref={saved} tabIndex={-1} role="status" className={`text-sm ${applied ? "text-green-signal" : "text-amber-signal"}`}>
           {t(applied ? "actions.saved" : "actions.pending")}
         </p>
       )}
@@ -109,7 +112,7 @@ function ActionDialog({
   const past = pastTrialDay(day, action === "plan" ? stored : "");
   const valid =
     action === "close" ? nameMatches(name, company.name)
-    : action === "approve" ? !past && (currency === "" || /^[A-Z]{3}$/.test(currency))
+    : action === "approve" ? !past && !badCurrency(currency)
     : action === "plan" ? !past
     : true;
 
@@ -193,10 +196,13 @@ function ActionDialog({
       {action === "approve" && owner && (
         <>
           {planAndTrial}
-          <label className={label}>
-            {t("actions.currency")}
-            <input className={field} maxLength={3} dir="ltr" value={currency} onChange={(e) => setCurrency(e.target.value.trim().toUpperCase())} />
-          </label>
+          <div>
+            <label className={label}>
+              {t("actions.currency")}
+              <input className={field} maxLength={3} dir="ltr" value={currency} onChange={(e) => setCurrency(e.target.value.trim().toUpperCase())} />
+            </label>
+            {badCurrency(currency) && <p role="alert" className="mt-1 text-xs text-red-signal">{t("actions.badCurrency")}</p>}
+          </div>
         </>
       )}
       {action === "close" && (

@@ -40,7 +40,7 @@ export default function CompanyPage() {
     ? [
         [t("company.address"), company.slug],
         [t("company.region"), company.region ?? t("company.none")],
-        [t("company.owner"), company.owner_email],
+        [t("company.owner"), <bdi key="owner">{company.owner_email}</bdi>],
         [t("company.plan"), t(`plans.${company.plan}`)],
         [
           t("company.trial"),
@@ -53,8 +53,8 @@ export default function CompanyPage() {
         [t("company.staff"), company.staff_count],
         [t("company.created"), day(company.created_at)],
         [t("company.submitted"), day(company.submitted_at)],
-        ...(company.review_note ? [[t("company.reviewNote"), company.review_note] as [string, string]] : []),
-        ...(company.restriction_note ? [[t("company.restrictionNote"), company.restriction_note] as [string, string]] : []),
+        ...(company.review_note ? [[t("company.reviewNote"), <bdi key="review">{company.review_note}</bdi>] as [string, React.ReactNode]] : []),
+        ...(company.restriction_note ? [[t("company.restrictionNote"), <bdi key="restriction">{company.restriction_note}</bdi>] as [string, React.ReactNode]] : []),
       ]
     : [];
 
@@ -86,7 +86,7 @@ export default function CompanyPage() {
             <dl className="grid gap-3 text-sm sm:grid-cols-2">
               {facts.map(([name, value]) => (
                 <div key={name} className="min-w-0">
-                  <dt className="text-xs text-white/40">{name}</dt>
+                  <dt className="text-xs text-white/60">{name}</dt>
                   <dd className="break-words text-white/80">{value}</dd>
                 </div>
               ))}

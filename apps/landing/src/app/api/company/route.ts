@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { applicationView } from "@/lib/application";
+import { applicationView, standingOf } from "@/lib/application";
 import { isApplicantToken, renewSession, withSession } from "@/lib/company-session";
 import { getOwnCompany, IdentityError } from "@/lib/identity-client";
 import { clearAllAuthCookies, COOKIE_LOS_ACCESS, setLosCookies } from "@/lib/los-cookies";
@@ -10,11 +10,12 @@ async function answer(req: NextRequest, renew: boolean) {
     const read = await withSession(req, getOwnCompany, renew);
     const company = read.value;
     let tokens = read.tokens;
+    const standing = standingOf(company);
     // Approved since the token was issued: the portal needs a new one.
-    if (!tokens && applicationView(company.standing) === "open" && isApplicantToken(req.cookies.get(COOKIE_LOS_ACCESS)?.value ?? "")) {
+    if (!tokens && applicationView(standing) === "open" && isApplicantToken(req.cookies.get(COOKIE_LOS_ACCESS)?.value ?? "")) {
       tokens = await renewSession(req);
     }
-    const { name, currency, region, standing } = company;
+    const { name, currency, region } = company;
     const res = NextResponse.json({ name, currency, region, standing });
     if (tokens) setLosCookies(res, tokens);
     return res;

@@ -8,7 +8,7 @@
  * the browser only ever sees the cookies we write in response.
  */
 
-import type { Company } from "@/lib/application";
+import type { IdentityCompany } from "@/lib/application";
 
 const IDENTITY_URL =
   process.env.IDENTITY_SERVICE_URL ??
@@ -194,7 +194,7 @@ export async function finalizeTenantSelf(
   return ((await res.json()) as { data: FinalizeTenantResult }).data;
 }
 
-export async function getOwnCompany(accessToken: string): Promise<Company> {
+export async function getOwnCompany(accessToken: string): Promise<IdentityCompany> {
   const res = await fetch(`${IDENTITY_URL}/v1/tenants/me`, {
     headers: { "Authorization": `Bearer ${accessToken}`, "X-LogisticOS-Client": "service" },
     cache: "no-store",
@@ -207,7 +207,7 @@ export async function getOwnCompany(accessToken: string): Promise<Company> {
       payload?.error?.message ?? `Identity company returned ${res.status}`,
     );
   }
-  return ((await res.json()) as { data: Company }).data;
+  return ((await res.json()) as { data: IdentityCompany }).data;
 }
 
 export async function refreshLosToken(refreshToken: string): Promise<RefreshResult> {

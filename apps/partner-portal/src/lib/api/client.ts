@@ -1,5 +1,5 @@
 import axios, { AxiosInstance } from "axios";
-import { getAccessToken } from "@/lib/auth/auth-fetch";
+import { getAccessToken, leaveIfPlatform } from "@/lib/auth/auth-fetch";
 
 const API_BASE = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
 
@@ -43,6 +43,7 @@ export function createApiClient(_legacyToken?: string): AxiosInstance {
           return client.request(error.config);
         }
       }
+      leaveIfPlatform(error.response?.status, error.response?.data);
       const message =
         error.response?.data?.error?.message ?? error.message ?? "An unexpected error occurred";
       const code = error.response?.data?.error?.code ?? "UNKNOWN_ERROR";

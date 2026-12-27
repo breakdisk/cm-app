@@ -12,6 +12,12 @@ export interface Company {
   standing: Standing;
 }
 
+/** As identity answers: an older one sends no `standing`. */
+export type IdentityCompany = Omit<Company, "standing"> & { standing?: Standing; status?: string };
+
+export const standingOf = (company: IdentityCompany): Standing =>
+  company.standing ?? { state: company.status === "draft" ? "draft" : "active" };
+
 export type ApplicationView = "form" | "waiting" | "rejected" | "closed" | "open";
 
 const VIEWS: Record<string, ApplicationView> = {

@@ -62,7 +62,7 @@ export default function CompaniesPage() {
 
   const trial = (c: CompanyRow) => (
     <span className="inline-flex flex-wrap items-center gap-2">
-      {c.trial_ends_at ? utcDay(c.trial_ends_at, locale) : t("company.none")}
+      <span className="whitespace-nowrap">{c.trial_ends_at ? utcDay(c.trial_ends_at, locale) : t("company.none")}</span>
       {c.trial_ended && <NeonBadge variant="amber">{t("list.trialEnded")}</NeonBadge>}
     </span>
   );
@@ -126,7 +126,7 @@ export default function CompaniesPage() {
           </ul>
           <GlassCard padding="none" className="hidden overflow-x-auto md:block">
             <table className="w-full text-sm">
-              <thead className="text-xs text-white/40">
+              <thead className="text-xs text-white/60">
                 <tr>
                   {(["company", "state", "plan", "trial", "staff", "since"] as const).map((h) => (
                     <th key={h} scope="col" className="px-4 py-3 text-start font-medium">{t(`list.${h}`)}</th>
@@ -136,14 +136,14 @@ export default function CompaniesPage() {
               <tbody className="divide-y divide-white/[0.06] text-white/70">
                 {rows.map((c) => (
                   <tr key={c.id}>
-                    <td className="break-words px-4 py-3">
+                    <td className="px-4 py-3 [overflow-wrap:anywhere]">
                       <Link href={`/platform/companies/${c.id}`} className={cn(link, "inline-flex min-h-10 items-center")}>{c.name}</Link>
                     </td>
                     <td className="px-4 py-3"><StateBadge state={c.state} /></td>
                     <td className="px-4 py-3">{t(`plans.${c.plan}`)}</td>
                     <td className="px-4 py-3">{trial(c)}</td>
                     <td className="px-4 py-3">{c.staff_count}</td>
-                    <td className="px-4 py-3">{since(c)}</td>
+                    <td className="whitespace-nowrap px-4 py-3">{since(c)}</td>
                   </tr>
                 ))}
               </tbody>

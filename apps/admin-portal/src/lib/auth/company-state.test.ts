@@ -172,7 +172,7 @@ describe("a sign-in that has ended", () => {
   }
 
   it.each(["/admin/platform", "/admin/platform/people"])("does not return to %s", async (path) => {
-    expect(await endedAt(path)).toBe("/login?error=expired&role=admin");
+    expect(await endedAt(path)).toBe("/login?error=expired");
   });
 
   it("returns to a company page", async () => {

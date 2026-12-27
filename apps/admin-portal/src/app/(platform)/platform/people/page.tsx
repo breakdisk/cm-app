@@ -1,6 +1,6 @@
 "use client";
 /** The people of CargoMarket who may use this area. Owners only. */
-import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { useLocale, useTranslations } from "next-intl";
 import { ConfirmDialog, button, field } from "@/components/dialog";
 import { PlatformNoAccess } from "@/components/platform/platform-no-access";
@@ -15,7 +15,7 @@ const label = "block text-xs font-medium text-white/60";
 
 export default function PeoplePage() {
   const { me } = usePlatform();
-  return me.level === "owner" ? <People /> : <PlatformNoAccess />;
+  return me.level === "owner" ? <People /> : <PlatformNoAccess ownerOnly />;
 }
 
 function People() {
@@ -28,6 +28,10 @@ function People() {
   const [email, setEmail] = useState("");
   const [level, setLevel] = useState<Level>("reviewer");
   const [removing, setRemoving] = useState<Person | null>(null);
+  const [removals, setRemovals] = useState(0);
+  const heading = useRef<HTMLHeadingElement>(null);
+  // The removed person's button, which opened the dialog, is gone.
+  useEffect(() => { if (removals) heading.current?.focus(); }, [removals]);
 
   const load = useCallback(
     () => platformApi.staff().then(setPeople).catch((e) => setError(refusal(e))),
@@ -50,13 +54,16 @@ function People() {
     await load();
   }
 
-  async function run(action: () => Promise<void>) {
+  /** False when it was refused. */
+  async function run(action: () => Promise<void>): Promise<boolean> {
     setBusy(true);
     setError(null);
     try {
       await action();
+      return true;
     } catch (e) {
       setError(e instanceof Error ? e.message : t("errors.general"));
+      return false;
     } finally {
       setBusy(false);
     }
@@ -78,7 +85,7 @@ function People() {
 
   return (
     <div className="space-y-4">
-      <h1 className="font-heading text-xl font-semibold text-white">{t("people.title")}</h1>
+      <h1 ref={heading} tabIndex={-1} className="font-heading text-xl font-semibold text-white">{t("people.title")}</h1>
       <p className="text-sm text-white/50">{t("people.intro")}</p>
       {owners === 1 && <p role="status" className="text-sm text-amber-signal">{t("people.oneOwner")}</p>}
       <p className="text-sm text-white/50">{t("people.firstSignIn")}</p>
@@ -111,7 +118,7 @@ function People() {
                 person={p}
                 mine={p.id === me.id}
                 busy={busy}
-                onSave={(to) => void run(() => change(p, to, true))}
+                onSave={(to) => run(() => change(p, to, true))}
                 onRemove={() => setRemoving(p)}
               />
             ))}
@@ -132,6 +139,7 @@ function People() {
           onConfirm={async () => {
             await change(removing, removing.level, false);
             setRemoving(null);
+            setRemovals((n) => n + 1);
           }}
         />
       )}
@@ -145,7 +153,7 @@ function PersonRow({
   person: Person;
   mine: boolean;
   busy: boolean;
-  onSave: (level: Level) => void;
+  onSave: (level: Level) => Promise<boolean>;
   onRemove: () => void;
 }) {
   const t = useTranslations("platform");
@@ -179,12 +187,12 @@ function PersonRow({
             {LEVELS.map((l) => <option key={l} value={l}>{t(`people.${l}`)}</option>)}
           </select>
           {level !== person.level && (
-            <button type="button" className={button.primary} disabled={busy} onClick={() => onSave(level)}>{t("people.save")}</button>
+            <button type="button" className={button.primary} disabled={busy} onClick={() => void onSave(level).then((ok) => { if (!ok) setLevel(person.level); })}>{t("people.save")}</button>
           )}
           <button type="button" className={button.danger} disabled={busy} onClick={onRemove}>{t("people.remove")}</button>
         </div>
       ) : (
-        <button type="button" className={button.plain} disabled={busy} onClick={() => onSave(person.level)}>{t("people.addBack")}</button>
+        <button type="button" className={button.plain} disabled={busy} onClick={() => void onSave(person.level)}>{t("people.addBack")}</button>
       )}
     </li>
   );

@@ -46,7 +46,7 @@ function PlatformShell({ children }: { children: ReactNode }) {
 
   useEffect(load, [load]);
 
-  // Switching areas is signing out: the next sign-in asks which one.
+  // Switching areas is signing out: a Google sign-in then asks which one.
   async function leave() {
     setLeaving(true);
     setLeaveFailed(false);
@@ -68,7 +68,7 @@ function PlatformShell({ children }: { children: ReactNode }) {
         <div className="mx-auto flex max-w-5xl flex-col gap-3 md:flex-row md:items-center md:justify-between">
           <div className="min-w-0">
             <p className="font-heading text-base font-bold text-white">{t("title")}</p>
-            {me && <p className="break-words font-mono text-xs text-white/40">{me.email}</p>}
+            {me && <p className="break-words font-mono text-xs text-white/60">{me.email}</p>}
           </div>
           <div className="flex flex-wrap gap-2">
             <button type="button" className={button.plain} disabled={leaving} onClick={() => void leave()}>

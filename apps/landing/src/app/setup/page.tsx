@@ -168,7 +168,7 @@ function SetupPageInner() {
             )}
           </button>
 
-          <p className="mt-4 text-center text-xs text-white/30">
+          <p className="mt-4 text-center text-xs text-white/60">
             Need to sign out?{" "}
             {/* Belongs to the sign-out form below: forms cannot nest. */}
             <button type="submit" form="signout-form" className="inline-flex min-h-10 items-center text-white/60 hover:text-white">

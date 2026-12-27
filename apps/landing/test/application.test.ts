@@ -197,3 +197,13 @@ test("a platform refusal says what to do", () => {
     "This account cannot open the platform. Choose My company, or use a different account.",
   );
 });
+
+test("an older identity answers without a standing: the status decides", async () => {
+  for (const [status, expected] of [["draft", "draft"], ["active", "active"]]) {
+    const { standing: _, ...old } = company("draft");
+    me = () => json({ data: { ...old, status } });
+    const res = await GET(request(signedIn));
+    assert.equal(res.status, 200, status);
+    assert.deepEqual(((await res.json()) as { standing: unknown }).standing, { state: expected });
+  }
+});

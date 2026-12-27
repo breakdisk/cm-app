@@ -2,7 +2,7 @@ import { describe, expect, it } from "@jest/globals";
 import {
   STATES, actionsFor, afterDone, approveChoices, approvedText, dismissal, historyChanges, nameMatches, pastTrialDay,
   refusalKind, rejectedText, storedDay, utcDay, utcTime,
-  type Action, type CompanyState, type Level,
+  type Action, type CompanyState, type Level, badCurrency
 } from "./view";
 
 describe("actionsFor", () => {
@@ -134,5 +134,12 @@ describe("a dialog with a change on its way", () => {
     expect(afterDone("close", "close")).toBeNull();
     expect(afterDone("plan", "close")).toBe("plan");
     expect(afterDone(null, "close")).toBeNull();
+  });
+});
+
+describe("badCurrency", () => {
+  it("is true only for something typed that is not three letters", () => {
+    for (const ok of ["", "PHP"]) expect(badCurrency(ok)).toBe(false);
+    for (const bad of ["A", "A1", "PHPX", "12"]) expect(badCurrency(bad)).toBe(true);
   });
 });

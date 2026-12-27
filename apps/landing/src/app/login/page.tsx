@@ -145,6 +145,12 @@ function LoginPageInner() {
         return false;
       }
 
+      // Back to the portal tiles, so another portal or account can be chosen.
+      if (status === 401 || (area === "company" && status < 500)) {
+        setChoosing(null);
+        setNeedsEmailConfirm(false);
+      }
+
       if (body.code === "CHOOSE_AREA") {
         setChoosing(idToken);
       } else if (body.code === "COMPANY_CLOSED" || body.code === "PLATFORM_REFUSED") {

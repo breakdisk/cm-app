@@ -113,8 +113,12 @@ export function readRefusal(body: string): string {
   }
 }
 
-export function applyRefusal(status: number): string {
-  if (status === 403) return "You can't open a store with this login.";
+export function applyRefusal(status: number, body = ""): string {
+  if (status === 403) {
+    // The gateway's own sentence for a company that cannot take new orders.
+    const restricted = body.includes('"COMPANY_RESTRICTED"') ? readRefusal(body) : "";
+    return restricted || "You can't open a store with this login.";
+  }
   if (status === 400 || status === 422) return "Check the store name, what you sell, the address and the location.";
   return "Something went wrong. Try again.";
 }
@@ -265,7 +269,7 @@ export const storefrontApi = {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(input),
     });
-    if (!res.ok) throw new Error(applyRefusal(res.status));
+    if (!res.ok) throw new Error(applyRefusal(res.status, await res.text().catch(() => "")));
     return res.json();
   },
 

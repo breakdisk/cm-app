@@ -448,6 +448,7 @@
       "trialNone": "Leave empty for no trial end.",
       "pastDate": "The trial end cannot be in the past.",
       "currency": "Currency (3 letters, optional)",
+      "badCurrency": "Use three letters, such as PHP.",
       "saved": "Saved.",
       "pending": "Saved. It can take a minute to apply.",
       "readyTitle": "Message for WhatsApp",
@@ -463,8 +464,8 @@
       "reopened": "Reopened",
       "plan_set": "Plan or trial changed",
       "other": "Changed",
-      "by": "By {email}",
-      "reason": "Reason: {reason}",
+      "by": "By <v>{email}</v>",
+      "reason": "Reason: <v>{reason}</v>",
       "change": "{field}: {from} → {to}",
       "fields": {
         "state": "State",
@@ -475,7 +476,7 @@
     },
     "people": {
       "title": "People",
-      "intro": "People of CargoMarket who can use this area. A reviewer approves and rejects companies. An owner can do everything.",
+      "intro": "People of CargoMarket who can use this area. A reviewer approves and rejects companies. An owner can do everything. They sign in with Google, using this address.",
       "oneOwner": "There is one owner. Add a second one, so the platform is not left without an owner.",
       "firstSignIn": "A new owner must sign in once before the first one can step down.",
       "email": "Email",
@@ -503,12 +504,13 @@
     "noAccess": {
       "title": "You don't have access to this page",
       "hint": "Ask your company admin if you need it.",
+      "ownerHint": "Only an owner can open this page.",
       "uncheckedTitle": "We couldn't check your access",
       "uncheckedHint": "Reload the page to try again."
     }
   },
   "restricted": {
     "message": "Your company can finish its current work but cannot take new orders.",
-    "reason": "Reason: {reason}"
+    "reason": "Reason: <v>{reason}</v>"
   }
 }

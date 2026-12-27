@@ -14,7 +14,7 @@ export function RestrictedBanner({ standing }: { standing?: Standing }) {
       <AlertTriangle aria-hidden className="mt-0.5 h-4 w-4 flex-shrink-0" />
       <div className="min-w-0">
         <p className="font-medium">Your company can finish its current work but cannot take new orders.</p>
-        {reason && <p className="mt-1 break-words text-white/70">Reason: {reason}</p>}
+        {reason && <p className="mt-1 break-words text-white/70">Reason: <bdi>{reason}</bdi></p>}
       </div>
     </div>
   );

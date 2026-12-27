@@ -16,7 +16,7 @@ export function RestrictedBanner({ standing }: { standing?: Standing }) {
       <AlertTriangle aria-hidden className="mt-0.5 h-4 w-4 flex-shrink-0" />
       <div className="min-w-0">
         <p className="font-medium">{t("message")}</p>
-        {reason && <p className="mt-1 break-words text-white/70">{t("reason", { reason })}</p>}
+        {reason && <p className="mt-1 break-words text-white/70">{t.rich("reason", { reason, v: (chunks) => <bdi>{chunks}</bdi> })}</p>}
       </div>
     </div>
   );

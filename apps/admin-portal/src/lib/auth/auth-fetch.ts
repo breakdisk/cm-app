@@ -108,12 +108,14 @@ export async function getAccessToken(forceRefresh = false): Promise<string | nul
   return cachedTokenPromise;
 }
 
+export const inPlatformArea = (pathname: string): boolean => /^(\/admin)?\/platform(\/|$)/.test(pathname);
+
 function redirectToLogin(): void {
   if (typeof window === "undefined") return;
   const { pathname, search } = window.location;
-  // Signing in again may choose the company, which must not land in the platform area.
-  window.location.href = /^(\/admin)?\/platform(\/|$)/.test(pathname)
-    ? "/login?error=expired&role=admin"
+  // From the platform area no portal is preset and no page kept: signing in again may choose the company.
+  window.location.href = inPlatformArea(pathname)
+    ? "/login?error=expired"
     : `/login?error=expired&returnTo=${encodeURIComponent(pathname + search)}`;
 }
 

@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Loader2 } from "lucide-react";
 import { Alert } from "@/components/auth-card";
 
@@ -17,10 +17,13 @@ interface Props {
   onCancel: () => void;
 }
 
-/** For someone who works in a company and for CargoMarket: asked every time. */
+/** For someone who works in a company and for CargoMarket: asked at every Google sign-in. */
 export function ChooseArea({ onChoose, onCancel }: Props) {
   const [busy, setBusy] = useState<Area | null>(null);
   const [failed, setFailed] = useState(false);
+  const heading = useRef<HTMLParagraphElement>(null);
+  // The sign-in buttons that held focus are gone.
+  useEffect(() => heading.current?.focus(), []);
 
   async function choose(area: Area) {
     setBusy(area);
@@ -35,7 +38,7 @@ export function ChooseArea({ onChoose, onCancel }: Props) {
 
   return (
     <div role="group" aria-labelledby="choose-area" className="flex flex-col gap-3">
-      <p id="choose-area" className="text-sm text-white/60">Where do you want to go?</p>
+      <p ref={heading} id="choose-area" tabIndex={-1} className="text-sm text-white/60 focus:outline-none">Where do you want to go?</p>
       {failed && <Alert>Sign-in did not work. Please try again.</Alert>}
       {AREAS.map((a) => (
         <button

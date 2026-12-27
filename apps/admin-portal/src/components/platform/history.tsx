@@ -11,6 +11,8 @@ export function History({ entries }: { entries: HistoryEntry[] }) {
   const t = useTranslations("platform");
   const locale = useLocale();
   const dates = locale === "ar" ? "ar" : "en-GB";
+  // Kept in their own direction inside a right-to-left line.
+  const v = (chunks: React.ReactNode) => <bdi>{chunks}</bdi>;
 
   function value(field: Change["field"], raw: string | null): string {
     if (raw === null) return t("company.none");
@@ -33,14 +35,14 @@ export function History({ entries }: { entries: HistoryEntry[] }) {
             <li key={entry.id} className="space-y-1 py-3 text-sm first:pt-0 last:pb-0">
               <p className="font-medium text-white">{t(`history.${action}`)}</p>
               <p className="break-words text-xs text-white/50">
-                {t("history.by", { email: entry.actor_email })} · {utcTime(entry.created_at, dates)}
+                {t.rich("history.by", { email: entry.actor_email, v })} · <bdi>{utcTime(entry.created_at, dates)}</bdi>
               </p>
               {historyChanges(entry).map((c) => (
                 <p key={c.field} className="text-white/70">
                   {t("history.change", { field: t(`history.fields.${c.field}`), from: value(c.field, c.from), to: value(c.field, c.to) })}
                 </p>
               ))}
-              {entry.reason && <p className="break-words text-white/70">{t("history.reason", { reason: entry.reason })}</p>}
+              {entry.reason && <p className="break-words text-white/70">{t.rich("history.reason", { reason: entry.reason, v })}</p>}
             </li>
           );
         })}
