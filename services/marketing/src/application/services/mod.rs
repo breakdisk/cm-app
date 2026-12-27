@@ -269,9 +269,10 @@ impl CampaignService {
         total_sent:      u64,
         total_delivered: u64,
         total_failed:    u64,
+        total_skipped:   u64,
     ) -> AppResult<Campaign> {
         let mut campaign = self.get(id).await?;
-        campaign.complete(total_sent, total_delivered, total_failed);
+        campaign.complete(total_sent, total_delivered, total_failed, total_skipped);
         self.repo.save(&campaign).await.map_err(AppError::internal)?;
         Ok(campaign)
     }

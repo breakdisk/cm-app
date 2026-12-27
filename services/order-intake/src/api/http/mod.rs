@@ -53,6 +53,8 @@ pub mod accessorials;
 pub mod box_offers;
 pub mod box_orders;
 pub mod box_reprice;
+pub mod checkout_steps;
+pub mod points_owed;
 pub mod home_move;
 pub mod home_waitlist;
 pub mod home_photos;
@@ -519,6 +521,9 @@ pub fn router(state: AppState) -> Router {
         .route("/shipments/quote",  post(quote::get_quote))
         .route("/shipments/price",  post(price::get_price))
         .route("/shipments/box-offers", post(box_offers::list_box_offers))
+        // Checkouts opened and ordered, without personal data.
+        .route("/shipments/checkout-steps",   post(checkout_steps::record))
+        .route("/shipments/checkout-summary", get(checkout_steps::summary))
         // Whole-home moving: the catalogue, the calendar, a signed quote.
         .route("/shipments/home/catalogue", get(home_move::catalogue))
         .route("/shipments/home/slots",     get(home_move::slots))
@@ -531,6 +536,7 @@ pub fn router(state: AppState) -> Router {
         // Packing first, the boxes later.
         .route("/box-orders/packing-offers", post(box_orders::packing_offers))
         .route("/box-orders",                 post(box_orders::create).get(box_orders::list))
+        .route("/box-orders/points-owed",     get(points_owed::list))
         .route("/box-orders/:id",             get(box_orders::get_order))
         .route("/box-orders/:id/ready",       post(box_orders::ready))
         .route("/box-orders/:id/ready/price", post(box_orders::ready_price))

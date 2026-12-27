@@ -105,6 +105,9 @@ pub struct DiscountRequest<'a> {
     pub gross_cents: i64,
     pub currency: &'a str,
     pub redeem_points: bool,
+    /// Whether the level discount applies: always on the company's own price,
+    /// on a partner's only if that partner accepts it.
+    pub member_discount: bool,
 }
 
 /// The loyalty ledger. `None` means it could not be asked: no discount.

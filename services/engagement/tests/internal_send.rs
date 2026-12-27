@@ -191,8 +191,8 @@ async fn another_tenants_template_is_not_used() {
     let owner = Uuid::new_v4();
     let slug = format!("private_{}", owner.simple());
     sqlx::query(
-        "INSERT INTO notification_templates (tenant_id, template_id, channel, body)
-         VALUES ($1, $2, 'whatsapp', 'theirs')",
+        "INSERT INTO notification_templates (tenant_id, template_id, channel, body, purpose)
+         VALUES ($1, $2, 'whatsapp', 'theirs', 'order')",
     )
     .bind(owner).bind(&slug).execute(&pool).await.expect("template");
     let mut body = request(Uuid::new_v4(), Uuid::new_v4());

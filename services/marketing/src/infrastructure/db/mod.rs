@@ -25,6 +25,7 @@ struct CampaignRow {
     total_sent:      i64,
     total_delivered: i64,
     total_failed:    i64,
+    total_skipped:   i64,
     created_by:      Uuid,
     created_at:      chrono::DateTime<chrono::Utc>,
     updated_at:      chrono::DateTime<chrono::Utc>,
@@ -48,6 +49,7 @@ impl TryFrom<CampaignRow> for Campaign {
             total_sent:      r.total_sent as u64,
             total_delivered: r.total_delivered as u64,
             total_failed:    r.total_failed as u64,
+            total_skipped:   r.total_skipped as u64,
             created_by:      r.created_by,
             created_at:      r.created_at,
             updated_at:      r.updated_at,
@@ -70,7 +72,7 @@ impl CampaignRepository for PgCampaignRepository {
             r#"
             SELECT id, tenant_id, name, description, channel, template, targeting, status,
                    scheduled_at, sent_at, completed_at,
-                   total_sent, total_delivered, total_failed,
+                   total_sent, total_delivered, total_failed, total_skipped,
                    created_by, created_at, updated_at
             FROM marketing.campaigns WHERE id = $1
             "#
@@ -86,7 +88,7 @@ impl CampaignRepository for PgCampaignRepository {
             r#"
             SELECT id, tenant_id, name, description, channel, template, targeting, status,
                    scheduled_at, sent_at, completed_at,
-                   total_sent, total_delivered, total_failed,
+                   total_sent, total_delivered, total_failed, total_skipped,
                    created_by, created_at, updated_at
             FROM marketing.campaigns
             WHERE tenant_id = $1
@@ -106,7 +108,7 @@ impl CampaignRepository for PgCampaignRepository {
             r#"
             SELECT id, tenant_id, name, description, channel, template, targeting, status,
                    scheduled_at, sent_at, completed_at,
-                   total_sent, total_delivered, total_failed,
+                   total_sent, total_delivered, total_failed, total_skipped,
                    created_by, created_at, updated_at
             FROM marketing.campaigns
             WHERE tenant_id = $1 AND status = $2
@@ -182,7 +184,7 @@ impl CampaignRepository for PgCampaignRepository {
             r#"
             SELECT id, tenant_id, name, description, channel, template, targeting, status,
                    scheduled_at, sent_at, completed_at,
-                   total_sent, total_delivered, total_failed,
+                   total_sent, total_delivered, total_failed, total_skipped,
                    created_by, created_at, updated_at
             FROM marketing.campaigns
             WHERE status = 'scheduled'
@@ -208,9 +210,9 @@ impl CampaignRepository for PgCampaignRepository {
             INSERT INTO marketing.campaigns (
                 id, tenant_id, name, description, channel, template, targeting, status,
                 scheduled_at, sent_at, completed_at,
-                total_sent, total_delivered, total_failed,
+                total_sent, total_delivered, total_failed, total_skipped,
                 created_by, created_at, updated_at
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
             ON CONFLICT (id) DO UPDATE SET
                 name             = EXCLUDED.name,
                 description      = EXCLUDED.description,
@@ -224,6 +226,7 @@ impl CampaignRepository for PgCampaignRepository {
                 total_sent       = EXCLUDED.total_sent,
                 total_delivered  = EXCLUDED.total_delivered,
                 total_failed     = EXCLUDED.total_failed,
+                total_skipped    = EXCLUDED.total_skipped,
                 updated_at       = EXCLUDED.updated_at
             "#
         )
@@ -231,6 +234,7 @@ impl CampaignRepository for PgCampaignRepository {
         .bind(channel_str).bind(template).bind(targeting).bind(status_str)
         .bind(c.scheduled_at).bind(c.sent_at).bind(c.completed_at)
         .bind(c.total_sent as i64).bind(c.total_delivered as i64).bind(c.total_failed as i64)
+        .bind(c.total_skipped as i64)
         .bind(c.created_by).bind(c.created_at).bind(c.updated_at)
         .execute(&self.pool)
         .await?;

@@ -8,6 +8,10 @@ pub mod home_waitlist;
 pub mod home_photos;
 /// Box orders and their boxes.
 pub mod box_orders;
+/// How far checkouts got.
+pub mod checkout_steps;
+/// Points money owed to partners.
+pub mod points_owed;
 
 use std::pin::Pin;
 use std::future::Future;

@@ -131,6 +131,7 @@ impl BoxPricer for Carriers {
                 carrier_name: "Atlas".into(),
                 origin_name: ORIGIN.into(),
                 rate_version: q.rate_version.unwrap_or(9),
+                member_discounts: false,
                 currency: q.currency.clone(),
                 transit_days: "18-28".into(),
                 total_cents: total,
