@@ -454,6 +454,29 @@
       "readyTitle": "رسالة لواتساب",
       "copy": "نسخ الرسالة"
     },
+    "admin": {
+      "missing": "لا يوجد مسؤول لهذه الشركة. لا أحد يستطيع إدارتها.",
+      "badge": "بلا مسؤول",
+      "invite": "دعوة مسؤول",
+      "firstName": "الاسم الأول",
+      "lastName": "اسم العائلة",
+      "email": "البريد الإلكتروني",
+      "hint": "يسجّل الدخول بهذا العنوان نفسه.",
+      "pending": "تمت دعوة <v>{email}</v> حتى <v>{when}</v>.",
+      "expired": "انتهت صلاحية دعوة <v>{email}</v>.",
+      "void": "لم تعد دعوة <v>{email}</v> سارية.",
+      "newLink": "رابط جديد",
+      "newLinkBody": "سيتوقف الرابط القديم عن العمل.",
+      "cancel": "إلغاء الدعوة",
+      "cancelBody": "سيتوقف رابط <v>{email}</v> عن العمل.",
+      "linkTitle": "رابط <v>{email}</v>",
+      "linkOnce": "يظهر هذا الرابط الآن فقط. انسخه وأرسله.",
+      "copyLink": "نسخ الرابط",
+      "HAS_ADMIN": "لهذه الشركة مسؤول بالفعل.",
+      "PLATFORM_STAFF": "هذا العنوان لأحد موظفي CargoMarket. استخدم عنوانًا آخر.",
+      "EMAIL_TAKEN": "لهذا العنوان حساب بالفعل. استخدم عنوانًا آخر.",
+      "ALREADY_INVITED": "تمت دعوة شخص بالفعل، أو لهذا العنوان دعوة أخرى في هذه الشركة. أعد تحميل الصفحة."
+    },
     "history": {
       "title": "السجل",
       "empty": "لم يتغير شيء بعد.",
@@ -463,15 +486,19 @@
       "closed": "تم الإغلاق",
       "reopened": "أُعيد فتحها",
       "plan_set": "تغيرت الباقة أو التجربة",
+      "admin_invited": "تمت دعوة مسؤول",
+      "admin_invitation_renewed": "رابط جديد للمسؤول",
+      "admin_invitation_cancelled": "أُلغيت دعوة المسؤول",
       "other": "تم التغيير",
       "by": "بواسطة <v>{email}</v>",
       "reason": "السبب: <v>{reason}</v>",
-      "change": "{field}: {from} ← {to}",
+      "change": "{field}: <v>{from}</v> ← <v>{to}</v>",
       "fields": {
         "state": "الحالة",
         "plan": "الباقة",
         "trial_ends_at": "انتهاء التجربة",
-        "currency": "العملة"
+        "currency": "العملة",
+        "admin_email": "المسؤول"
       }
     },
     "people": {

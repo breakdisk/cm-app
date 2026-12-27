@@ -23,7 +23,7 @@ export const field =
 export function Dialog({
   title, onClose, closeLabel = "Close", children,
 }: {
-  title: string;
+  title: ReactNode;
   onClose: () => void;
   closeLabel?: string;
   children: ReactNode;

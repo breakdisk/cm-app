@@ -1,6 +1,6 @@
 import { describe, expect, it } from "@jest/globals";
 import {
-  STATES, actionsFor, afterDone, approveChoices, approvedText, dismissal, historyChanges, nameMatches, pastTrialDay,
+  STATES, actionsFor, adminHelp, adminInviteText, afterDone, approveChoices, approvedText, dismissal, historyChanges, nameMatches, pastTrialDay,
   refusalKind, rejectedText, storedDay, utcDay, utcTime,
   type Action, type CompanyState, type Level, badCurrency
 } from "./view";
@@ -59,6 +59,37 @@ describe("historyChanges", () => {
       { field: "trial_ends_at", from: null, to: "2030-02-01T23:59:59Z" },
     ]);
     expect(historyChanges({ old_value: null, new_value: null })).toEqual([]);
+  });
+});
+
+describe("adminHelp", () => {
+  const levels = ["owner", "reviewer"] as const;
+  const open = (state: CompanyState) => state === "active" || state === "restricted";
+
+  it.each(STATES.flatMap((s) => levels.map((l) => [s, l] as const)))("%s for %s", (state, level) => {
+    const without = open(state) ? (level === "owner" ? "invite" : "warn") : "none";
+    expect(adminHelp({ state, admin_count: 0 }, level)).toBe(without);
+    expect(adminHelp({ state, admin_count: 0, admin_invitation: {} }, level)).toBe(open(state) ? "pending" : "none");
+    expect(adminHelp({ state, admin_count: 1 }, level)).toBe("none");
+    expect(adminHelp({ state }, level)).toBe("none");
+  });
+});
+
+describe("adminInviteText", () => {
+  it("is the whole message", () => {
+    expect(adminInviteText({ firstName: "Ada", company: "Acme", email: "ada@example.test", link: "https://x.test/join?token=1" }))
+      .toBe("Hi Ada, CargoMarket invited you to be the admin of Acme. Open this link and sign in with ada@example.test: " +
+        "https://x.test/join?token=1 The link works for 7 days.");
+  });
+});
+
+describe("historyChanges of an admin invitation", () => {
+  it("shows the address added and removed", () => {
+    const who = { admin_email: "ada@example.test" };
+    expect(historyChanges({ old_value: null, new_value: who }))
+      .toEqual([{ field: "admin_email", from: null, to: "ada@example.test" }]);
+    expect(historyChanges({ old_value: who, new_value: null }))
+      .toEqual([{ field: "admin_email", from: "ada@example.test", to: null }]);
   });
 });
 

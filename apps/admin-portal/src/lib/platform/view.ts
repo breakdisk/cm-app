@@ -14,6 +14,25 @@ const OWNER_ACTIONS: Partial<Record<CompanyState, Action[]>> = {
   closed: ["reopen"],
 };
 
+export type AdminHelp = "none" | "warn" | "invite" | "pending";
+
+/** An identity service that does not count admins yet shows nothing. */
+export function adminHelp(
+  company: { state: CompanyState; admin_count?: number; admin_invitation?: unknown },
+  level: Level,
+): AdminHelp {
+  if (company.admin_count !== 0 || (company.state !== "active" && company.state !== "restricted")) return "none";
+  if (company.admin_invitation) return "pending";
+  return level === "owner" ? "invite" : "warn";
+}
+
+export function adminInviteText({ firstName, company, email, link }: {
+  firstName: string; company: string; email: string; link: string;
+}): string {
+  return `${firstName ? `Hi ${firstName}` : "Hello"}, CargoMarket invited you to be the admin of ${company}. Open this link and sign in with ` +
+    `${email}: ${link} The link works for 7 days.`;
+}
+
 /** The server is the gate; this only keeps what would be refused off the screen. */
 export function actionsFor(state: CompanyState, level: Level): Action[] {
   if (state === "under_review") return ["approve", "reject"];
@@ -77,7 +96,7 @@ export function storedDay(iso: string | null): string {
 }
 
 /** The other changed columns are internal; the state and the reason say the same. */
-const SHOWN = ["state", "plan", "trial_ends_at", "currency"] as const;
+const SHOWN = ["state", "plan", "trial_ends_at", "currency", "admin_email"] as const;
 
 export interface Change {
   field: (typeof SHOWN)[number];

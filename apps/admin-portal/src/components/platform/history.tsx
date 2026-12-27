@@ -5,7 +5,10 @@ import { GlassCard } from "@/components/ui/glass-card";
 import type { HistoryEntry } from "@/lib/api/platform";
 import { PLANS, STATES, historyChanges, utcDay, utcTime, type Change } from "@/lib/platform/view";
 
-const ACTIONS = ["approved", "rejected", "restricted", "closed", "reopened", "plan_set"] as const;
+const ACTIONS = [
+  "approved", "rejected", "restricted", "closed", "reopened", "plan_set",
+  "admin_invited", "admin_invitation_renewed", "admin_invitation_cancelled",
+] as const;
 
 export function History({ entries }: { entries: HistoryEntry[] }) {
   const t = useTranslations("platform");
@@ -39,7 +42,7 @@ export function History({ entries }: { entries: HistoryEntry[] }) {
               </p>
               {historyChanges(entry).map((c) => (
                 <p key={c.field} className="text-white/70">
-                  {t("history.change", { field: t(`history.fields.${c.field}`), from: value(c.field, c.from), to: value(c.field, c.to) })}
+                  {t.rich("history.change", { field: t(`history.fields.${c.field}`), from: value(c.field, c.from), to: value(c.field, c.to), v })}
                 </p>
               ))}
               {entry.reason && <p className="break-words text-white/70">{t.rich("history.reason", { reason: entry.reason, v })}</p>}
