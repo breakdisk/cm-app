@@ -2,7 +2,7 @@ use std::sync::Arc;
 use sqlx::postgres::PgPoolOptions;
 use anyhow::Context;
 use crate::config::Config;
-use crate::application::services::{AuthService, TenantService, ApiKeyService, InvitationService};
+use crate::application::services::{AuthService, TenantService, ApiKeyService, InvitationService, ProfileService};
 use crate::infrastructure::db::{PgTenantRepository, PgBrandingRepository, PgUserRepository, PgApiKeyRepository, PgPasswordResetTokenRepository, PgEmailVerificationTokenRepository, PgAuthIdentityRepository, PgAuditLogRepository, PgPickupAddressRepository, PgDriverInviteTokenRepository, PgPricingFeatureRepository, PgPartnerMembershipRepository, PgInvitationRepository};
 use crate::infrastructure::external::{SesEmailAdapter, LogEmailAdapter};
 use crate::api::http::{router, AppState};
@@ -130,6 +130,12 @@ pub async fn run() -> anyhow::Result<()> {
         Arc::clone(&driver_invite_token_repo),
     ));
 
+    let profile_service = Arc::new(ProfileService::new(
+        Arc::clone(&user_repo) as _,
+        Arc::clone(&redis_cache),
+        Arc::clone(&kafka),
+    ));
+
     let api_key_service = Arc::new(ApiKeyService::new(
         Arc::clone(&api_key_repo) as _,
     ));
@@ -138,6 +144,7 @@ pub async fn run() -> anyhow::Result<()> {
     let state = Arc::new(AppState {
         auth_service,
         tenant_service,
+        profile_service,
         api_key_service,
         invitation_service,
         jwt: Arc::clone(&jwt),

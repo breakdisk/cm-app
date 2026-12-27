@@ -1,6 +1,7 @@
 use std::sync::Arc;
 use super::invitation_service::InvitationService;
-use super::tenant_service::{company_taking_vendors, generate_temp_password, publish_user_created};
+use super::profile_service::PHONE_TAKEN;
+use super::tenant_service::{company_taking_vendors, generate_temp_password, normalise_phone, publish_user_created};
 use std::fmt::Write;
 use std::time::Duration;
 use logisticos_auth::{jwt::JwtService, password::{hash_password, verify_password}, claims::Claims, rbac::default_permissions_for_role};
@@ -37,6 +38,12 @@ const SYNTHESIZED_EMAIL_DOMAINS: &[&str] =
 /// Was this address minted from a phone number rather than supplied by a person?
 fn is_synthesized_login_email(email: &str) -> bool {
     SYNTHESIZED_EMAIL_DOMAINS.iter().any(|d| email.ends_with(d))
+}
+
+/// A login for a new person on a number whose usual login is another account's.
+fn second_login(email: &str) -> String {
+    let tag = uuid::Uuid::new_v4().simple().to_string();
+    email.replacen('@', &format!(".{}@", &tag[..8]), 1)
 }
 
 /// How long refresh and logout wait for Redis. A refresh asks twice.
@@ -258,7 +265,7 @@ impl AuthService {
             self.jwt.access_expiry_seconds(),
         )
         .with_features(enabled_features)
-        .with_phone(user.phone_number.clone())
+        .with_phone(user.confirmed_phone().map(str::to_owned))
         .with_currency(tenant.currency.clone())
         .with_partner(pid);
         let refresh_claims = logisticos_auth::claims::RefreshClaims::new(
@@ -333,7 +340,7 @@ impl AuthService {
             user.email.clone(), user.roles.clone(), permissions, self.jwt.access_expiry_seconds())
             .with_onboarding(onboarding_required)
             .with_features(enabled_features)
-            .with_phone(user.phone_number.clone())
+            .with_phone(user.confirmed_phone().map(str::to_owned))
             .with_currency(tenant.currency.clone())
         .with_partner(pid);
         let mut refresh_claims = logisticos_auth::claims::RefreshClaims::continuing(&data.claims, self.jwt.refresh_expiry_seconds());
@@ -708,9 +715,20 @@ impl AuthService {
                     _ => (format!("{digits}@driver.logisticos.app"), "Driver".to_owned()),
                 };
 
-                match self.user_repo.find_by_email(&tenant.id, &email).await.map_err(AppError::Internal)? {
-                    Some(u) => u,
+                // An account that moved to another number no longer answers to
+                // this one, which may belong to someone else by now.
+                let by_login = self.user_repo.find_by_email(&tenant.id, &email).await.map_err(AppError::Internal)?;
+                let login_taken = by_login.is_some();
+                match by_login.filter(|u| u.confirmed_phone().is_none_or(|p| normalise_phone(p) == normalised_phone)) {
+                    Some(mut u) => {
+                        if !u.phone_confirmed && u.phone_number.as_deref() == Some(normalised_phone.as_str()) {
+                            u.phone_confirmed = self.user_repo.set_phone(&u.id, Some(&normalised_phone)).await
+                                .map_err(AppError::Internal)?;
+                        }
+                        u
+                    }
                     None => {
+                        let email = if login_taken { second_login(&email) } else { email };
                         // Nobody is told this password: the account signs in by code.
                         let password = format!("{}{}", uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
                         let password_hash = logisticos_auth::password::hash_password(&password)
@@ -724,8 +742,14 @@ impl AuthService {
                             vec![role.to_owned()],
                         );
                         new_user.email_verified = true; // OTP-verified phone = verified identity
-                        new_user.phone_number = Some(normalised_phone.clone());
                         self.user_repo.save(&new_user).await.map_err(AppError::Internal)?;
+                        // Apart from `save`, so an account that only typed the
+                        // number gives it up.
+                        if !self.user_repo.set_phone(&new_user.id, Some(&normalised_phone)).await.map_err(AppError::Internal)? {
+                            return Err(AppError::Conflict(PHONE_TAKEN.into()));
+                        }
+                        new_user.phone_number = Some(normalised_phone.clone());
+                        new_user.phone_confirmed = true;
                         tracing::info!(user_id = %new_user.id, phone = %normalised_phone, role = %role, "Auto-registered user via OTP");
                         new_user
                     }
@@ -764,7 +788,7 @@ impl AuthService {
             self.jwt.access_expiry_seconds(),
         )
         .with_features(enabled_features)
-        .with_phone(user.phone_number.clone())
+        .with_phone(user.confirmed_phone().map(str::to_owned))
         .with_currency(tenant.currency.clone())
         .with_partner(pid);
         let refresh_claims = logisticos_auth::claims::RefreshClaims::new(
@@ -1228,7 +1252,7 @@ impl AuthService {
         )
         .with_onboarding(onboarding_required)
         .with_features(enabled_features)
-        .with_phone(user.phone_number.clone())
+        .with_phone(user.confirmed_phone().map(str::to_owned))
         .with_currency(tenant.currency.clone())
         .with_partner(pid);
         let refresh_claims = logisticos_auth::claims::RefreshClaims::new(

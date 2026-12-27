@@ -14,11 +14,12 @@ pub mod push_tokens;
 
 use axum::{Router, routing::{delete, get, patch, post, put}};
 use std::sync::Arc;
-use crate::application::services::{auth_service::AuthService, tenant_service::TenantService, api_key_service::ApiKeyService, invitation_service::InvitationService};
+use crate::application::services::{auth_service::AuthService, tenant_service::TenantService, api_key_service::ApiKeyService, invitation_service::InvitationService, profile_service::ProfileService};
 
 pub struct AppState {
     pub auth_service: Arc<AuthService>,
     pub tenant_service: Arc<TenantService>,
+    pub profile_service: Arc<ProfileService>,
     pub api_key_service: Arc<ApiKeyService>,
     pub invitation_service: Arc<InvitationService>,
     pub jwt: Arc<logisticos_auth::jwt::JwtService>,
@@ -93,6 +94,7 @@ fn protected_router(state: Arc<AppState>) -> Router<Arc<AppState>> {
     );
     Router::new()
         .route("/users/me",                  get(users::get_me).put(users::update_me))
+        .route("/users/me/phone/code",       post(users::send_phone_code))
         .route("/users",                     get(users::list_users).post(users::invite_user))
         .route("/users/lookup",              get(users::lookup_user))
         .route("/users/:id",                 get(users::get_user))

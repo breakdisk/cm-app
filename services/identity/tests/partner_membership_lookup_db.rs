@@ -10,7 +10,8 @@ use logisticos_auth::{claims::Claims, internal, jwt::JwtService};
 use logisticos_events::producer::KafkaProducer;
 use logisticos_identity::api::http::{router, AppState};
 use logisticos_identity::application::services::{
-    api_key_service::ApiKeyService, auth_service::AuthService, tenant_service::TenantService,
+    api_key_service::ApiKeyService, auth_service::AuthService, profile_service::ProfileService,
+    tenant_service::TenantService,
 };
 use logisticos_identity::infrastructure::{cache::RedisCache, db::*, external::email::LogEmailAdapter};
 use sqlx::PgPool;
@@ -66,10 +67,15 @@ async fn world() -> Option<(Router, PgPool)> {
     );
     let state = Arc::new(AppState {
         auth_service: Arc::new(auth),
+        profile_service: Arc::new(ProfileService::new(
+            users.clone(),
+            Arc::new(RedisCache::new(&redis).expect("redis url")),
+            kafka.clone(),
+        )),
         tenant_service: Arc::new(TenantService::new(
             tenants,
-            users,
-            kafka,
+            users.clone(),
+            kafka.clone(),
             Arc::new(PgDriverInviteTokenRepository::new(pool.clone())),
         )),
         invitation_service: Arc::new(logisticos_identity::application::services::InvitationService::new(

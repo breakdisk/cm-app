@@ -516,6 +516,83 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
 
+  /users/me:
+    get:
+      operationId: getMe
+      tags: [Users]
+      summary: The signed-in user's own profile
+      responses:
+        "200":
+          description: The user
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+    put:
+      operationId: updateMe
+      tags: [Users]
+      summary: Change your own names or phone number
+      description: |
+        Absent fields stay as they are. A new `phone_number` is saved only with
+        the `phone_code` sent to it by `POST /users/me/phone/code`; without it
+        the whole request is refused. An empty `phone_number` removes the number
+        and needs no code. Sending the stored number changes nothing, or
+        confirms it when a code comes with it.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                first_name:
+                  type: string
+                last_name:
+                  type: string
+                phone_number:
+                  type: string
+                  example: "+639175550123"
+                phone_code:
+                  type: string
+                  example: "482913"
+      responses:
+        "200":
+          description: The user, with `phone_number` and `phone_confirmed`
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "409":
+          description: Another account has confirmed this number
+        "422":
+          description: A code is needed, or it is wrong or has expired
+
+  /users/me/phone/code:
+    post:
+      operationId: sendMyPhoneCode
+      tags: [Users]
+      summary: Text a code to a number you want on your profile
+      description: |
+        The code works for five minutes, for this account and this number only.
+        Five codes in 15 minutes per account and per number.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                phone_number:
+                  type: string
+                  description: With the country code
+                  example: "+639175550123"
+              required: [phone_number]
+      responses:
+        "200":
+          description: Code sent; returns the number as it will be stored
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "422":
+          description: Not a full number, already yours, or too many codes
+        "503":
+          description: The code could not be sent; nothing changed
+
   /users/{id}:
     get:
       operationId: getUser

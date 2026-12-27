@@ -150,7 +150,7 @@ use logisticos_types::{ApiKeyId, TenantId, UserId};
 
 use logisticos_identity::{
     api::http::{router, AppState},
-    application::services::{ApiKeyService, AuthService, InvitationService, TenantService},
+    application::services::{ApiKeyService, AuthService, InvitationService, ProfileService, TenantService},
     domain::{
         entities::{
             ApiKey, AuthIdentity, AuthProvider, NewPartnerMembership, PartnerMembership,
@@ -309,7 +309,7 @@ impl UserRepository for InMemoryUserRepository {
         let store = self.users.lock().unwrap();
         Ok(store
             .iter()
-            .find(|u| &u.tenant_id == tenant_id && u.phone_number.as_deref() == Some(phone))
+            .find(|u| &u.tenant_id == tenant_id && u.confirmed_phone() == Some(phone))
             .cloned())
     }
 
@@ -318,10 +318,20 @@ impl UserRepository for InMemoryUserRepository {
         let mut user = user.clone();
         if let Some(existing) = store.iter().find(|u| u.id == user.id) {
             user.password_hash = existing.password_hash.clone();
+            user.phone_number = existing.phone_number.clone();
+            user.phone_confirmed = existing.phone_confirmed;
         }
         store.retain(|u| u.id != user.id);
         store.push(user);
         Ok(())
+    }
+
+    async fn set_phone(&self, id: &UserId, phone: Option<&str>) -> anyhow::Result<bool> {
+        let mut store = self.users.lock().unwrap();
+        let user = store.iter_mut().find(|u| &u.id == id).ok_or_else(|| anyhow::anyhow!("no user {id}"))?;
+        user.phone_number = phone.map(str::to_owned);
+        user.phone_confirmed = phone.is_some();
+        Ok(true)
     }
 
     async fn list_by_tenant(&self, tenant_id: &TenantId) -> anyhow::Result<Vec<User>> {
@@ -544,6 +554,12 @@ fn build_app(
         Arc::new(PgDriverInviteTokenRepository::new(fake_pool.clone())),
     ));
 
+    let profile_service = Arc::new(ProfileService::new(
+        Arc::clone(&user_repo) as Arc<dyn UserRepository>,
+        Arc::new(RedisCache::new(redis_url).expect("lazy redis")),
+        Arc::clone(&kafka),
+    ));
+
     let reset_token_repo = Arc::new(PgPasswordResetTokenRepository::new(fake_pool.clone()));
     let email_verification_token_repo = Arc::new(PgEmailVerificationTokenRepository::new(fake_pool.clone()));
     let push_token_repo = Arc::new(PgPushTokenRepository::new(fake_pool.clone()));
@@ -581,6 +597,7 @@ fn build_app(
         invitation_service,
         auth_service,
         tenant_service,
+        profile_service,
         api_key_service,
         jwt: Arc::clone(&jwt),
         reset_token_repo,
@@ -2691,5 +2708,91 @@ mod team {
         assert_eq!(w.server.post("/v1/auth/refresh").json(&body).await.status_code(), 200);
         assert_eq!(w.switch(&w.boss_token(), &staff.id, false).await, 200);
         assert_eq!(w.server.post("/v1/auth/refresh").json(&body).await.status_code(), 401);
+    }
+}
+
+mod own_profile_phone {
+    use super::*;
+    use axum::http::header::AUTHORIZATION;
+
+    struct Fixture {
+        server: TestServer,
+        token:  String,
+        id:     UserId,
+        users:  Arc<InMemoryUserRepository>,
+    }
+
+    fn fixture(slug: &str, phone: Option<&str>) -> Fixture {
+        let tenants = Arc::new(InMemoryTenantRepository::new());
+        let users = Arc::new(InMemoryUserRepository::new());
+        let (tenant, owner) = seed_tenant_and_owner(&tenants, &users, slug, "password123");
+        for user in users.users.lock().unwrap().iter_mut() {
+            user.phone_number = phone.map(str::to_owned);
+        }
+        let (server, jwt) = build_test_server(tenants, Arc::clone(&users), Arc::new(InMemoryApiKeyRepository::new()));
+        let token = mint_admin_token(&jwt, tenant.id.inner(), owner.id.inner(), slug);
+        Fixture { server, token, id: owner.id, users }
+    }
+
+    impl Fixture {
+        async fn put(&self, body: Value) -> TestResponse {
+            self.server.put("/v1/users/me")
+                .add_header(AUTHORIZATION, format!("Bearer {}", self.token).parse().unwrap())
+                .json(&body).await
+        }
+
+        fn stored(&self) -> User {
+            self.users.users.lock().unwrap().iter().find(|u| u.id == self.id).cloned().expect("user")
+        }
+    }
+
+    #[tokio::test]
+    async fn a_number_without_a_code_is_refused_and_nothing_is_saved() {
+        let f = fixture("phone-nocode", Some("+639171234567"));
+        for body in [
+            json!({ "first_name": "New", "phone_number": "+639990000001" }),
+            json!({ "first_name": "New", "phone_number": "+639990000001", "phone_code": "  " }),
+        ] {
+            let before = f.stored();
+            let resp = f.put(body).await;
+            assert_eq!(resp.status_code(), 422);
+            let after = f.stored();
+            assert_eq!(after.phone_number, before.phone_number);
+            assert_eq!(after.first_name, before.first_name);
+        }
+    }
+
+    #[tokio::test]
+    async fn names_save_when_the_number_stays_the_same() {
+        let f = fixture("phone-same", Some("+639171234567"));
+        for (name, body) in [
+            ("One", json!({ "first_name": "One", "phone_number": "+639171234567" })),
+            ("Two", json!({ "first_name": "Two", "phone_number": "+63 917 123-4567" })),
+            ("Three", json!({ "first_name": "Three" })),
+        ] {
+            assert_eq!(f.put(body).await.status_code(), 200, "{name}");
+            let after = f.stored();
+            assert_eq!(after.first_name, name);
+            assert_eq!(after.phone_number.as_deref(), Some("+639171234567"));
+            assert!(!after.phone_confirmed, "saving a name confirms nothing");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_number_without_its_country_code_gets_no_code() {
+        let f = fixture("phone-local", None);
+        let resp = f.server.post("/v1/users/me/phone/code")
+            .add_header(AUTHORIZATION, format!("Bearer {}", f.token).parse().unwrap())
+            .json(&json!({ "phone_number": "0917 123 4567" })).await;
+        assert_eq!(resp.status_code(), 422);
+        let body: Value = resp.json();
+        assert!(body["error"]["message"].as_str().unwrap_or_default().contains("country code"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn asking_for_a_code_needs_a_sign_in() {
+        let f = fixture("phone-anon", None);
+        let resp = f.server.post("/v1/users/me/phone/code").json(&json!({ "phone_number": "+639171234567" })).await;
+        assert_eq!(resp.status_code(), 401);
     }
 }
