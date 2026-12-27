@@ -12,7 +12,7 @@ use uuid::Uuid;
 use crate::{
     adapters::{shopify, woocommerce},
     domain::repositories::CredentialsRepository,
-    infrastructure::{hmac, order_intake_client::OrderIntakeClient},
+    infrastructure::{company_check::CompanyCheck, hmac, order_intake_client::OrderIntakeClient},
 };
 
 /// Request body for creating / updating connector credentials (authenticated endpoint).
@@ -59,9 +59,23 @@ pub fn check_shop_addresses(config: &serde_json::Value) -> AppResult<()> {
     Ok(())
 }
 
+/// The shop is answered as usual and nothing is recorded, so this line is the
+/// only trace of the order.
+fn warn_not_taken(company_id: Uuid, platform: &str, order_number: &str) {
+    tracing::warn!(
+        company_id = %company_id,
+        platform,
+        order_number,
+        "shop order not taken: the company takes no new work; it is not picked up later"
+    );
+}
+
 pub struct ConnectorService {
     pub creds_repo:   Arc<dyn CredentialsRepository>,
     pub order_intake: Arc<OrderIntakeClient>,
+    /// A shop order arrives without a token, so no one upstream has checked
+    /// that its company may take new work.
+    pub companies:    Arc<CompanyCheck>,
     /// Only for the merchant's own shop.
     pub http:         OutboundClient,
 }
@@ -70,10 +84,11 @@ impl ConnectorService {
     pub fn new(
         creds_repo:   Arc<dyn CredentialsRepository>,
         order_intake: Arc<OrderIntakeClient>,
+        companies:    Arc<CompanyCheck>,
     ) -> Self {
         let http = OutboundClient::new(std::time::Duration::from_secs(10))
             .expect("failed to build outbound HTTP client");
-        Self { creds_repo, order_intake, http }
+        Self { creds_repo, order_intake, companies, http }
     }
 
     // ── Shopify ───────────────────────────────────────────────────────────────
@@ -115,6 +130,11 @@ impl ConnectorService {
         let order: shopify::ShopifyOrder = serde_json::from_slice(body).map_err(|e| {
             AppError::Validation(format!("failed to parse Shopify order payload: {e}"))
         })?;
+
+        if !self.companies.takes_new_work(tenant_id).await {
+            warn_not_taken(tenant_id, "shopify", &order.name);
+            return Ok(());
+        }
 
         let order_id = order.id;
         let is_cod = order
@@ -191,6 +211,11 @@ impl ConnectorService {
             serde_json::from_slice(body).map_err(|e| {
                 AppError::Validation(format!("failed to parse WooCommerce order payload: {e}"))
             })?;
+
+        if !self.companies.takes_new_work(tenant_id).await {
+            warn_not_taken(tenant_id, "woocommerce", &order.number);
+            return Ok(());
+        }
 
         let order_id = order.id;
         let is_cod = creds

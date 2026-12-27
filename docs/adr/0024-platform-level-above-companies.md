@@ -1,0 +1,61 @@
+# ADR-0024: A Platform Level Above Companies
+
+**Status:** Proposed
+**Date:** 2026-12-27
+**Deciders:** Principal Architect, EM — Platform Core
+**Builds on:** [ADR-0016](0016-application-layer-tenancy.md)
+
+---
+
+## Context
+
+Every sign-in belongs to one company. Nothing stood above companies: nobody could see them all, approve a new one, pause one or close one, except by editing the database.
+
+The permission `tenants:manage` exists but is granted to no role on purpose, because a role belongs to a company and a company must not manage other companies.
+
+---
+
+## Decision
+
+**Platform staff are not users of a company. They have their own table, their own sign-in and their own kind of token, and the gateway keeps the two kinds apart.**
+
+### People and tokens
+
+1. `identity.platform_staff` holds the people, with level `owner` or `reviewer`. A reviewer reads, approves with the standard plan and trial, and rejects. An owner does everything.
+2. A platform token names no company (`platform: true`, nil company id) and holds only `platform:` permissions. No company role holds one of those, and a test keeps it so.
+3. `validate_access_token`, which every service uses, refuses a platform token. Only identity's platform routes and the gateway accept it.
+4. Sign-in is through Google with a verified address. The access token lives 15 minutes, and the sign-in ends 12 hours after it began, whatever is refreshed.
+5. The person is read from the database on every platform request, so removing someone works at once. Adding them again gives a new id, which older tokens do not name.
+6. At least one owner who has signed in always remains.
+
+### Company states
+
+1. The state (`draft`, `under_review`, `rejected`, `active`, `restricted`, `closed`) is worked out from the columns that existed plus new nullable ones. It is not stored, so the previous version of identity runs on the new database.
+2. Every platform change locks the company's row, checks the state it starts from, and writes the change and its `platform_log` row in one transaction. Company admins cannot read that log.
+3. New companies wait for approval only while the switch `review_new_companies` is on. It is off at first, so sign-up works as before.
+4. Saving a company's details never writes its state.
+
+### Applying a state
+
+1. Identity publishes restricted and closed companies as one Redis hash: after every change, at start and every minute. The whole hash is replaced in one step, so a lost Redis is right again within a minute.
+2. The gateway reads it on every company request. **Closed:** 401, which apps and portals already treat as the end of the session. **Restricted:** the listed requests that start new work answer 403, everything else works, so accepted deliveries are finished.
+3. If Redis cannot be asked, requests pass, as they do for the rate limit. A company state is a business rule, and an outage must not stop drivers.
+4. Shop orders reach connectors without a token, so connectors asks identity for the company's standing and keeps the answer for a minute.
+5. Company sessions are renewed when Redis cannot be asked about an ended sign-in. Platform sessions are not.
+
+---
+
+## Alternatives
+
+- **A platform role inside a special company.** Every service would have to know that company, and any place that forgets would treat it as an ordinary one.
+- **Checking the state in each service.** Seventeen services would each need the rule. The gateway already sees every request that carries a token.
+- **Putting the state in the token.** A restriction would then work only after the token is renewed, up to an hour later.
+
+---
+
+## Consequences
+
+- The gateway has to run the new version before the first platform sign-in.
+- The list of requests that start new work lives in the gateway (`company_gate.rs`). A new route that creates orders, bookings or people has to be added there.
+- Going back to the previous identity: put the gateway back first, otherwise the last published list stays in force. A company under review is an ordinary draft for the previous version.
+- Work that starts inside the platform without passing the gateway, such as agents and scheduled jobs, does not check the state yet.

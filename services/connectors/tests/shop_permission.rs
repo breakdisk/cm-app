@@ -10,7 +10,7 @@ use logisticos_connectors::{
     api::http::{router, AppState},
     application::ConnectorService,
     domain::{entities::ConnectorCredentials, repositories::CredentialsRepository},
-    infrastructure::order_intake_client::OrderIntakeClient,
+    infrastructure::{company_check::CompanyCheck, order_intake_client::OrderIntakeClient},
 };
 use logisticos_errors::AppResult;
 use logisticos_outbound::OutboundClient;
@@ -36,6 +36,7 @@ fn app() -> Router {
         svc: Arc::new(ConnectorService::new(
             Arc::new(NoShops),
             Arc::new(OrderIntakeClient::new("http://127.0.0.1:9".into())),
+            Arc::new(CompanyCheck::new("http://127.0.0.1:9".into())),
         )),
         jwt: Arc::new(JwtService::new(KEY, 3600, 86_400)),
         public_url: "http://localhost".into(),
