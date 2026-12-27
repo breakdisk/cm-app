@@ -3384,17 +3384,17 @@ mod platform {
 
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
         let url = format!("redis://{}", listener.local_addr().expect("addr"));
-        let left = Arc::new(AtomicUsize::new(checks));
+        let asked = Arc::new(AtomicUsize::new(0));
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
-                let left = left.clone();
+                let asked = asked.clone();
                 std::thread::spawn(move || {
                     let mut out = stream.try_clone().expect("clone");
                     let mut reader = BufReader::new(stream);
                     while let Some(name) = command(&mut reader) {
                         let answer: &[u8] = if name != "EXISTS" {
                             b"+OK\r\n"
-                        } else if left.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok() {
+                        } else if asked.fetch_add(1, Ordering::SeqCst) < checks {
                             b":0\r\n"
                         } else {
                             break;
