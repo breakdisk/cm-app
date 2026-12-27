@@ -320,8 +320,18 @@ pub struct UpdateUserSelfCommand {
     #[validate(length(min = 0, max = 100))]
     #[serde(default)]
     pub last_name: Option<String>,
+    /// Empty removes the number.
     #[serde(default)]
     pub phone_number: Option<String>,
+    /// The code sent to a new `phone_number`; without it the number is refused.
+    #[serde(default)]
+    pub phone_code: Option<String>,
+}
+
+/// Ask for the code that lets the signed-in user save this number.
+#[derive(Debug, Deserialize)]
+pub struct SendPhoneCodeCommand {
+    pub phone_number: String,
 }
 
 #[cfg(test)]

@@ -279,11 +279,16 @@ pub trait UserRepository: Send + Sync {
     async fn find_by_email_global(&self, email: &str) -> anyhow::Result<Option<User>>;
     /// Look up a user by their E.164-normalised phone number within a tenant.
     /// Used by `otp_verify` to resolve a pre-registered driver without relying
-    /// on the synthetic-email fallback.
+    /// on the synthetic-email fallback. Confirmed numbers only.
     async fn find_by_phone(&self, tenant_id: &TenantId, phone: &str) -> anyhow::Result<Option<User>>;
-    /// The password hash, the roles and `is_active` are written for a new user
-    /// only: see `set_password`, `change_role` and `edit_team_user`.
+    /// The password hash, the phone, the roles and `is_active` are written for a
+    /// new user only: see `set_password`, `set_phone`, `change_role` and
+    /// `edit_team_user`.
     async fn save(&self, user: &User) -> anyhow::Result<()>;
+    /// Store a number its owner has just confirmed, or remove it. An account of
+    /// the tenant that holds the number unconfirmed loses it. `false`, with
+    /// nothing written, if another account has it confirmed.
+    async fn set_phone(&self, id: &UserId, phone: Option<&str>) -> anyhow::Result<bool>;
 
     // The three below have plain defaults; the database versions are atomic and
     // match the address without regard to case.
