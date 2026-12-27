@@ -150,6 +150,9 @@ pub struct BoxRates {
     pub addons:               Vec<AddOn>,
     #[serde(default)]
     pub packing:              Option<Packing>,
+    /// The partner gives members their level discount on its prices, and pays it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub member_discounts:     bool,
 }
 
 impl BoxRates {

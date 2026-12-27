@@ -348,6 +348,16 @@ fn offers_are_cheapest_first_then_by_name() {
 }
 
 #[test]
+fn an_offer_says_whether_its_partner_accepts_level_discounts() {
+    let plain = template();
+    let accepting = BoxRates { member_discounts: true, ..template() };
+    let cards = [partner(1, "Atlas", &plain), partner(2, "Bahay", &accepting)];
+    let offers = answer(&cards, &request(vec![jumbo()])).offers;
+    let flags: Vec<_> = offers.iter().map(|o| (o.carrier_name.as_str(), o.member_discounts)).collect();
+    assert_eq!(flags, [("Atlas", false), ("Bahay", true)]);
+}
+
+#[test]
 fn a_chosen_partner_and_origin_give_only_that_offer() {
     let rates = us_card();
     let cards = [partner(1, "One", &rates), partner(2, "Two", &rates)];
@@ -405,6 +415,7 @@ fn the_wire_names_are_the_contract() {
     assert_eq!(wire["offers"][0], json!({
         "carrier_id": Uuid::from_u128(7), "carrier_name": "Atlas", "origin_name": "UAE — Dubai / Abu Dhabi",
         "rate_version": 3, "currency": "AED", "transit_days": "18–28", "total_cents": 216000,
+        "member_discounts": false,
         "rows": [ { "label": "Sea freight", "note": "Jumbo × 1", "amount_cents": 46000 },
                   { "label": "Philippine delivery", "note": "Metro Cebu", "amount_cents": 170000 } ]
     }));

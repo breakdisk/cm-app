@@ -170,7 +170,8 @@ paths:
         Customers only. Cheapest first, before loyalty discounts, in the
         tenant's billing currency. `has_rates` false means no partner has saved
         rates: the box is priced as before. With `has_rates` true and no offers,
-        `reason` says what is missing.
+        `reason` says what is missing. A level discount comes off an offer only
+        when its `member_discounts` is true.
       requestBody:
         required: true
         content:
@@ -960,6 +961,7 @@ components:
               currency: { type: string }
               transit_days: { type: string }
               total_cents: { type: integer, format: int64 }
+              member_discounts: { type: boolean, description: The partner accepts level discounts }
               rows:
                 type: array
                 items:

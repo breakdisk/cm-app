@@ -391,15 +391,17 @@ async fn two_bookings_at_once_cannot_both_have_the_same_points() {
 }
 
 #[tokio::test]
-async fn a_foreign_currency_redeems_no_points() {
+async fn redeeming_is_passed_on_in_dirhams_and_promotions_decides() {
     let (fake, c) = setup(1_000, 10).await;
     let w = who(&c.jwt, Some("AED"));
     let (_, price) = post(&c, &w, "/v1/shipments/price", &redeeming()).await;
-    assert_eq!((&price["currency"], &price["points_discount_cents"], &price["amount_cents"]), (&json!("AED"), &json!(0), &json!(10_800)), "{price}");
+    assert_eq!((&price["currency"], &price["points_discount_cents"], &price["amount_cents"]), (&json!("AED"), &json!(5_400), &json!(5_400)), "{price}");
     let (status, created) = post(&c, &w, "/v1/shipments", &redeeming()).await;
-    assert_eq!((status, &created["fee_cents"]), (201, &json!(10_800)), "{created}");
-    assert!(fake.bodies("spend").is_empty());
-    assert!(fake.bodies("price").iter().all(|b| b["redeem"] == false));
+    assert_eq!((status, &created["fee_cents"]), (201, &json!(5_400)), "{created}");
+    for step in ["price", "spend"] {
+        assert!(fake.bodies(step).iter().all(|b| b["redeem"] == true && b["currency"] == "AED"), "{step}");
+    }
+    assert_eq!(fake.bodies("spend").len(), 1);
 }
 
 #[tokio::test]

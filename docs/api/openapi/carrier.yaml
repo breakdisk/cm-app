@@ -465,7 +465,10 @@ paths:
             schema: { $ref: "#/components/schemas/BoxOfferRequest" }
       responses:
         "200":
-          description: Offers, cheapest first, or why there are none
+          description: >-
+            Offers, cheapest first, or why there are none. Each offer's
+            `member_discounts` says whether its partner accepts level discounts,
+            as the card version that was priced had it.
         "422":
           description: The request breaks a rule, such as rate_version without carrier_id
   /internal/packing-offers:
@@ -1198,6 +1201,12 @@ components:
         volumetric_groups: { type: array, items: { type: object } }
         bundles: { type: array, items: { type: object } }
         addons: { type: array, items: { type: object } }
+        member_discounts:
+          type: boolean
+          default: false
+          description: >-
+            The partner gives members their level discount on its prices, and
+            pays it. Left out when false.
         packing:
           nullable: true
           allOf:

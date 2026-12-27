@@ -238,3 +238,15 @@ fn packing_refunds_are_checked() {
         p.refunds.insert("xl".into(), 5.0);
     }), &["refund", "xl", "shipping"]);
 }
+
+#[test]
+fn level_discounts_are_off_until_the_partner_accepts_them() {
+    let mut rates = card();
+    assert!(!rates.member_discounts);
+    assert!(serde_json::to_value(&rates).expect("json").get("member_discounts").is_none());
+
+    rates.member_discounts = true;
+    let saved = serde_json::to_value(&rates).expect("json");
+    assert_eq!(saved["member_discounts"], true);
+    assert_eq!(serde_json::from_value::<BoxRates>(saved).expect("rates"), rates);
+}
