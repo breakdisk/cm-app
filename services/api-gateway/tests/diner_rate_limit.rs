@@ -35,6 +35,8 @@ fn free_port() -> u16 {
 async fn serve_redis(socket: tokio::net::TcpStream, counters: Counters) {
     let (read, mut write) = socket.into_split();
     let mut read = BufReader::new(read);
+    // Replies held back between MULTI and EXEC.
+    let mut queued: Option<Vec<String>> = None;
     loop {
         // A command is `*<n>` followed by n bulk strings, `$<len>` then bytes.
         let mut line = String::new();
@@ -63,6 +65,21 @@ async fn serve_redis(socket: tokio::net::TcpStream, counters: Counters) {
             "EXPIRE" => ":1\r\n".to_owned(),
             "TTL" => ":42\r\n".to_owned(),
             _ => "+OK\r\n".to_owned(),
+        };
+        let reply = match (args[0].to_ascii_uppercase().as_str(), queued.as_mut()) {
+            ("MULTI", _) => {
+                queued = Some(Vec::new());
+                "+OK\r\n".to_owned()
+            }
+            ("EXEC", _) => {
+                let held = queued.take().expect("MULTI");
+                format!("*{}\r\n{}", held.len(), held.concat())
+            }
+            (_, Some(held)) => {
+                held.push(reply);
+                "+QUEUED\r\n".to_owned()
+            }
+            (_, None) => reply,
         };
         if write.write_all(reply.as_bytes()).await.is_err() {
             return;

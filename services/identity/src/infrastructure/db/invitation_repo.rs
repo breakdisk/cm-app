@@ -247,7 +247,7 @@ impl InvitationRepository for PgInvitationRepository {
             return Ok(joined.map_or(AcceptOutcome::Gone, |u| AcceptOutcome::Joined(Box::new(u))));
         }
 
-        let company_open: bool = sqlx::query_scalar("SELECT is_active FROM identity.tenants WHERE id = $1")
+        let company_open: bool = sqlx::query_scalar("SELECT is_active AND status::text <> 'suspended' FROM identity.tenants WHERE id = $1")
             .bind(invitation.tenant_id)
             .fetch_one(&mut *tx)
             .await?;

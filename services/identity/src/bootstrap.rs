@@ -2,8 +2,9 @@ use std::sync::Arc;
 use sqlx::postgres::PgPoolOptions;
 use anyhow::Context;
 use crate::config::Config;
-use crate::application::services::{AuthService, TenantService, ApiKeyService, InvitationService, ProfileService};
-use crate::infrastructure::db::{PgTenantRepository, PgBrandingRepository, PgUserRepository, PgApiKeyRepository, PgPasswordResetTokenRepository, PgEmailVerificationTokenRepository, PgAuthIdentityRepository, PgAuditLogRepository, PgPickupAddressRepository, PgDriverInviteTokenRepository, PgPricingFeatureRepository, PgPartnerMembershipRepository, PgInvitationRepository};
+use crate::infrastructure::cache::company_blocks::{CompanyBlocks, REPUBLISH_EVERY};
+use crate::application::services::{AuthService, TenantService, ApiKeyService, InvitationService, ProfileService, PlatformAuthService, PlatformService};
+use crate::infrastructure::db::{PgTenantRepository, PgBrandingRepository, PgUserRepository, PgApiKeyRepository, PgPasswordResetTokenRepository, PgEmailVerificationTokenRepository, PgAuthIdentityRepository, PgAuditLogRepository, PgPickupAddressRepository, PgDriverInviteTokenRepository, PgPricingFeatureRepository, PgPartnerMembershipRepository, PgInvitationRepository, PgPlatformStaffRepository, PlatformRepo};
 use crate::infrastructure::external::{SesEmailAdapter, LogEmailAdapter};
 use crate::api::http::{router, AppState};
 use logisticos_auth::jwt::JwtService;
@@ -106,6 +107,25 @@ pub async fn run() -> anyhow::Result<()> {
         Arc::clone(&audit_log),
     ));
 
+    let platform_auth = Arc::new(PlatformAuthService::new(
+        Arc::new(PgPlatformStaffRepository::new(pool.clone())),
+        Arc::clone(&jwt),
+    ));
+
+    // The gateway reads which companies are restricted or closed from Redis.
+    let platform_repo = Arc::new(PlatformRepo::new(pool.clone()));
+    let company_blocks = Arc::new(
+        CompanyBlocks::new(Arc::clone(&platform_repo), &cfg.redis.url)
+            .context("Failed to connect Redis")?,
+    );
+    tokio::spawn(Arc::clone(&company_blocks).keep_published(REPUBLISH_EVERY));
+
+    let platform_service = Arc::new(PlatformService::new(
+        platform_repo,
+        Arc::clone(&kafka),
+        company_blocks,
+    ));
+
     // 9. Application services — depend only on repository traits, not DB types
     let auth_service = Arc::new(AuthService::new(
         Arc::clone(&tenant_repo) as _,
@@ -121,7 +141,7 @@ pub async fn run() -> anyhow::Result<()> {
         app_base_url,
         Arc::clone(&kafka),
         Arc::clone(&invitation_service),
-    ));
+    ).with_platform(Arc::clone(&platform_auth)));
 
     let tenant_service = Arc::new(TenantService::new(
         Arc::clone(&tenant_repo) as _,
@@ -147,6 +167,8 @@ pub async fn run() -> anyhow::Result<()> {
         profile_service,
         api_key_service,
         invitation_service,
+        platform_auth,
+        platform_service,
         jwt: Arc::clone(&jwt),
         reset_token_repo,
         email_verification_token_repo,

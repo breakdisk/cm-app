@@ -1,6 +1,8 @@
 //! Redis-backed cache for the identity service.
 //! Tracks ended sign-ins, login attempts and one-time codes.
 
+pub mod company_blocks;
+
 use redis::AsyncCommands;
 use anyhow::Result;
 

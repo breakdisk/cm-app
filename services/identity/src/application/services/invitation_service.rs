@@ -93,7 +93,7 @@ impl InvitationService {
         if !INVITABLE_ROLES.contains(&cmd.role.as_str()) {
             return Err(AppError::Validation(format!("The role '{}' cannot be invited", cmd.role)));
         }
-        if !self.company(tenant_id).await?.is_active {
+        if self.company(tenant_id).await?.is_closed() {
             return Err(AppError::BusinessRule("Cannot invite users to a suspended tenant".into()));
         }
 
@@ -181,7 +181,7 @@ impl InvitationService {
         let mut open = Vec::with_capacity(found.len());
         for invitation in found {
             let company = self.company(invitation.tenant_id).await?;
-            if company.is_active {
+            if !company.is_closed() {
                 open.push(OpenInvitation { id: invitation.id, company: company.name, role: invitation.role });
             }
         }

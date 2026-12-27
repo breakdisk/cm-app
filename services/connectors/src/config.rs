@@ -5,6 +5,9 @@ pub struct Config {
     pub app:          AppConfig,
     pub database:     DatabaseConfig,
     pub order_intake: OrderIntakeConfig,
+    /// Defaulted, so a deployment that does not set it still reaches identity.
+    #[serde(default)]
+    pub identity:     IdentityConfig,
     /// Optional: a deployment with no OmniDeliv tier configured simply cannot
     /// sync catalogs, and the route says so. Making it required would stop the
     /// whole service booting over a feature most tenants do not use.
@@ -51,6 +54,19 @@ fn default_max_connections() -> u32 { 10 }
 #[derive(Debug, Deserialize, Clone)]
 pub struct OrderIntakeConfig {
     pub internal_url: String,
+}
+
+/// Base URL of the identity service's internal endpoints (`IDENTITY__INTERNAL_URL`).
+#[derive(Debug, Deserialize, Clone)]
+#[serde(default)]
+pub struct IdentityConfig {
+    pub internal_url: String,
+}
+
+impl Default for IdentityConfig {
+    fn default() -> Self {
+        Self { internal_url: "http://identity:8001".into() }
+    }
 }
 
 #[derive(Debug, Deserialize, Clone)]

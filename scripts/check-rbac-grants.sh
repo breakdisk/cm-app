@@ -40,6 +40,7 @@ RBAC="libs/auth/src/rbac.rs"
 declare -A PLATFORM_ONLY=(
   [TENANT_MANAGE]="platform-scoped: rewrites the global pricing matrix and grants tier upgrades; platform admins hold the '*' wildcard"
   [BILLING_SETUP]="minted directly by AuthService::exchange_firebase for draft tenants during onboarding, never via a role"
+  [PLATFORM_MANAGE]="held by platform staff through platform_permissions(), never by a company role"
 )
 
 # Resolve every constant to the string it actually carries. This has to compare

@@ -1,7 +1,10 @@
 use async_trait::async_trait;
 use sqlx::PgPool;
 use logisticos_types::{TenantId, SubscriptionTier};
-use crate::domain::{entities::{Tenant, TenantStatus}, repositories::TenantRepository};
+use crate::domain::{
+    entities::{CompanyState, Standing, Tenant, TenantStatus},
+    repositories::{SubmitOutcome, TenantRepository},
+};
 
 pub struct PgTenantRepository {
     pool: PgPool,
@@ -9,6 +12,26 @@ pub struct PgTenantRepository {
 
 impl PgTenantRepository {
     pub fn new(pool: PgPool) -> Self { Self { pool } }
+}
+
+pub(crate) fn tier_name(tier: SubscriptionTier) -> String {
+    format!("{tier:?}").to_lowercase()
+}
+
+/// An unknown word reads as `active`, the column's default.
+pub(crate) fn status_of(s: &str) -> TenantStatus {
+    TenantStatus::parse(s).unwrap_or(TenantStatus::Active)
+}
+
+#[derive(sqlx::FromRow)]
+struct StandingRow {
+    is_active:        bool,
+    status:           String,
+    review:           Option<String>,
+    review_note:      Option<String>,
+    restricted:       bool,
+    restriction_note: Option<String>,
+    trial_ends_at:    Option<chrono::DateTime<chrono::Utc>>,
 }
 
 /// Database row shape — maps directly from sqlx query
@@ -40,7 +63,7 @@ impl From<TenantRow> for Tenant {
                 _            => SubscriptionTier::Starter,
             },
             is_active: r.is_active,
-            status: TenantStatus::parse(&r.status).unwrap_or(TenantStatus::Active),
+            status: status_of(&r.status),
             owner_email: r.owner_email,
             currency: r.currency,
             region: r.region,
@@ -77,7 +100,7 @@ impl TenantRepository for PgTenantRepository {
     }
 
     async fn save(&self, tenant: &Tenant) -> anyhow::Result<()> {
-        let tier = format!("{:?}", tenant.subscription_tier).to_lowercase();
+        let tier = tier_name(tenant.subscription_tier);
         sqlx::query(
             r#"INSERT INTO identity.tenants
                    (id, name, slug, subscription_tier, is_active, status, owner_email,
@@ -86,9 +109,6 @@ impl TenantRepository for PgTenantRepository {
                ON CONFLICT (id) DO UPDATE SET
                    name              = EXCLUDED.name,
                    slug              = EXCLUDED.slug,
-                   subscription_tier = EXCLUDED.subscription_tier,
-                   is_active         = EXCLUDED.is_active,
-                   status            = EXCLUDED.status,
                    currency          = EXCLUDED.currency,
                    region            = EXCLUDED.region,
                    updated_at        = EXCLUDED.updated_at"#
@@ -107,6 +127,90 @@ impl TenantRepository for PgTenantRepository {
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+
+    async fn standing(&self, id: &TenantId) -> anyhow::Result<Option<Standing>> {
+        let row = sqlx::query_as::<_, StandingRow>(
+            "SELECT is_active, status::text AS status, review, review_note,
+                    restricted_at IS NOT NULL AS restricted, restriction_note, trial_ends_at
+             FROM identity.tenants WHERE id = $1",
+        )
+        .bind(id.inner())
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|r| Standing {
+            state: CompanyState::of(r.is_active, status_of(&r.status), r.review.as_deref(), r.restricted),
+            review_note: r.review_note,
+            restriction_note: r.restriction_note,
+            trial_ends_at: r.trial_ends_at,
+        }))
+    }
+
+    async fn submit(
+        &self,
+        id: &TenantId,
+        name: &str,
+        currency: &str,
+        region: &str,
+    ) -> anyhow::Result<SubmitOutcome> {
+        let mut tx = self.pool.begin().await?;
+        // The lock makes a second request wait and then see what this one did.
+        let (is_active, status, review): (bool, String, Option<String>) = sqlx::query_as(
+            "SELECT is_active, status::text, review FROM identity.tenants WHERE id = $1 FOR UPDATE",
+        )
+        .bind(id.inner())
+        .fetch_one(&mut *tx)
+        .await?;
+
+        let state = CompanyState::of(is_active, status_of(&status), review.as_deref(), false);
+        let review_on: bool =
+            sqlx::query_scalar("SELECT review_new_companies FROM identity.platform_settings")
+                .fetch_one(&mut *tx)
+                .await?;
+
+        let outcome = SubmitOutcome::of(state, review_on);
+        let change = match outcome {
+            SubmitOutcome::Sent => ", review = 'waiting', review_note = NULL, submitted_at = now()",
+            SubmitOutcome::Activated => ", status = 'active', review = NULL, review_note = NULL",
+            SubmitOutcome::Updated => "",
+            SubmitOutcome::AlreadySent | SubmitOutcome::Closed => return Ok(outcome),
+        };
+        sqlx::query(&format!(
+            "UPDATE identity.tenants SET name = $2, currency = $3, region = $4, updated_at = now(){change}
+             WHERE id = $1"
+        ))
+        .bind(id.inner())
+        .bind(name)
+        .bind(currency)
+        .bind(region)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(outcome)
+    }
+
+    async fn set_tier(&self, id: &TenantId, tier: SubscriptionTier) -> anyhow::Result<()> {
+        sqlx::query("UPDATE identity.tenants SET subscription_tier = $2, updated_at = now() WHERE id = $1")
+            .bind(id.inner())
+            .bind(tier_name(tier))
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    async fn rename(&self, id: &TenantId, name: Option<&str>) -> anyhow::Result<bool> {
+        // The condition is checked again on the locked row, so a `submit` that
+        // gets there first is seen.
+        let done = sqlx::query(
+            "UPDATE identity.tenants SET name = COALESCE($2, name), updated_at = now()
+             WHERE id = $1
+               AND (review IS DISTINCT FROM 'waiting' OR status <> 'draft' OR NOT is_active)",
+        )
+        .bind(id.inner())
+        .bind(name)
+        .execute(&self.pool)
+        .await?;
+        Ok(done.rows_affected() == 1)
     }
 
     async fn vendor_signup_enabled(&self, id: &TenantId) -> anyhow::Result<bool> {

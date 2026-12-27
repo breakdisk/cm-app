@@ -1,5 +1,6 @@
 use std::sync::Arc;
 use super::invitation_service::InvitationService;
+use super::platform_auth::{PlatformAuthService, PLATFORM_SESSION_SECONDS};
 use super::profile_service::PHONE_TAKEN;
 use super::tenant_service::{company_taking_vendors, generate_temp_password, normalise_phone, publish_user_created};
 use std::fmt::Write;
@@ -97,6 +98,15 @@ fn refused(reason: &str) -> AppError {
     AppError::Forbidden { resource: reason.into() }
 }
 
+/// For a refresh that must not go ahead unchecked. Not a 401: the sign-in has
+/// not ended, and the same token works once the check can be made.
+fn require_checked(checked: bool) -> AppResult<()> {
+    if checked {
+        return Ok(());
+    }
+    Err(AppError::ServiceUnavailable("Could not confirm the sign-in; try again".into()))
+}
+
 /// Accounts a one-time code may open. An allow-list, so a role added later is
 /// refused until someone decides otherwise. Everyone else signs in with a
 /// password or Firebase.
@@ -121,6 +131,10 @@ const ONBOARDING_PERMISSIONS: &[&str] = &[
     logisticos_auth::rbac::permissions::BILLING_SETUP,
 ];
 
+/// Who gets those permissions: the people who can send the application. Anyone
+/// else in such a company gets none.
+const ONBOARDING_ROLES: &[&str] = &["merchant_owner", "merchant", "admin", "tenant_admin"];
+
 pub struct AuthService {
     tenant_repo: Arc<dyn TenantRepository>,
     user_repo: Arc<dyn UserRepository>,
@@ -135,6 +149,8 @@ pub struct AuthService {
     app_base_url: String,
     kafka: Arc<KafkaProducer>,
     invitations: Arc<InvitationService>,
+    /// Without it no platform sign-in is renewed.
+    platform: Option<Arc<PlatformAuthService>>,
 }
 
 impl AuthService {
@@ -154,7 +170,13 @@ impl AuthService {
         kafka: Arc<KafkaProducer>,
         invitations: Arc<InvitationService>,
     ) -> Self {
-        Self { tenant_repo, user_repo, auth_identity_repo, pricing_feature_repo, partner_membership_repo, jwt, reset_token_repo, email_verification_token_repo, redis_cache, email, app_base_url, kafka, invitations }
+        Self { tenant_repo, user_repo, auth_identity_repo, pricing_feature_repo, partner_membership_repo, jwt, reset_token_repo, email_verification_token_repo, redis_cache, email, app_base_url, kafka, invitations, platform: None }
+    }
+
+    #[must_use]
+    pub fn with_platform(mut self, platform: Arc<PlatformAuthService>) -> Self {
+        self.platform = Some(platform);
+        self
     }
 
     /// The partner this user acts for, from their active membership, or `None`
@@ -207,6 +229,46 @@ impl AuthService {
         }
     }
 
+    /// The claims of every company token. In a company that is not approved yet
+    /// nobody holds more than the onboarding permissions, however they sign in.
+    async fn company_claims(&self, tenant: &Tenant, user: &User) -> AppResult<Claims> {
+        let onboarding = tenant.is_draft();
+        let permissions: Vec<String> = if onboarding {
+            if user.roles.iter().any(|r| ONBOARDING_ROLES.contains(&r.as_str())) {
+                ONBOARDING_PERMISSIONS.iter().map(|p| (*p).to_owned()).collect()
+            } else {
+                Vec::new()
+            }
+        } else {
+            user.roles.iter()
+                .flat_map(|r| default_permissions_for_role(r))
+                .map(|p| p.to_owned())
+                .collect::<std::collections::HashSet<_>>()
+                .into_iter()
+                .collect()
+        };
+        let tier_str = format!("{:?}", tenant.subscription_tier).to_lowercase();
+        let enabled_features = if onboarding {
+            Vec::new()
+        } else {
+            self.features_for_tier(&tier_str).await
+        };
+        let pid = self.partner_id_for(tenant.id.inner(), user).await?;
+        let claims = Claims::new(
+            user.id.inner(), tenant.id.inner(),
+            tenant.slug.clone(),
+            tier_str,
+            user.email.clone(), user.roles.clone(), permissions,
+            self.jwt.access_expiry_seconds(),
+        )
+        .with_onboarding(onboarding)
+        .with_features(enabled_features)
+        .with_phone(user.confirmed_phone().map(str::to_owned))
+        .with_currency(tenant.currency.clone())
+        .with_partner(pid);
+        Ok(claims)
+    }
+
     pub async fn login(&self, cmd: LoginCommand) -> AppResult<LoginResult> {
         // Counted before the password is looked at, so parallel guesses cannot
         // slip past the limit. Without Redis sign-in still works, uncounted.
@@ -231,7 +293,7 @@ impl AuthService {
             .map_err(AppError::Internal)?
             .ok_or_else(|| AppError::NotFound { resource: "Tenant", id: cmd.tenant_slug.clone() })?;
 
-        if !tenant.is_active {
+        if tenant.is_closed() {
             return Err(AppError::BusinessRule("Tenant account is suspended".into()));
         }
 
@@ -247,27 +309,7 @@ impl AuthService {
         verify_password(&cmd.password, &user.password_hash)
             .map_err(|_| AppError::Unauthorized("Invalid credentials".into()))?;
 
-        let permissions: Vec<String> = user.roles.iter()
-            .flat_map(|r| default_permissions_for_role(r))
-            .map(|p| p.to_owned())
-            .collect::<std::collections::HashSet<_>>()
-            .into_iter()
-            .collect();
-
-        let tier_str = format!("{:?}", tenant.subscription_tier).to_lowercase();
-        let enabled_features = self.features_for_tier(&tier_str).await;
-        let pid = self.partner_id_for(tenant.id.inner(), &user).await?;
-        let claims = Claims::new(
-            user.id.inner(), tenant.id.inner(),
-            tenant.slug.clone(),
-            tier_str,
-            user.email.clone(), user.roles.clone(), permissions,
-            self.jwt.access_expiry_seconds(),
-        )
-        .with_features(enabled_features)
-        .with_phone(user.confirmed_phone().map(str::to_owned))
-        .with_currency(tenant.currency.clone())
-        .with_partner(pid);
+        let claims = self.company_claims(&tenant, &user).await?;
         let refresh_claims = logisticos_auth::claims::RefreshClaims::new(
             user.id.inner(), tenant.id.inner(), self.jwt.refresh_expiry_seconds(),
         );
@@ -296,7 +338,19 @@ impl AuthService {
         let data = self.jwt.validate_refresh_token(&cmd.refresh_token)
             .map_err(|e| AppError::Unauthorized(e.to_string()))?;
 
-        self.refuse_ended_session(data.claims.session_id()).await?;
+        let checked = self.refuse_ended_session(data.claims.session_id()).await?;
+
+        // Platform staff belong to no company, and a company sign-in never
+        // takes this branch.
+        if data.claims.platform {
+            let platform = self.platform.as_ref()
+                .ok_or_else(|| AppError::Unauthorized("Session ended".into()))?;
+            require_checked(checked)?;
+            let tokens = platform.renew(&data.claims).await?;
+            // Asked again so a sign-out that landed while we worked wins.
+            require_checked(self.refuse_ended_session(data.claims.session_id()).await?)?;
+            return Ok(tokens);
+        }
 
         let tenant_id = logisticos_types::TenantId::from_uuid(data.claims.tenant_id);
         let user_id   = logisticos_types::UserId::from_uuid(
@@ -308,41 +362,11 @@ impl AuthService {
         let user = self.user_repo.find_by_id(&user_id).await.map_err(AppError::Internal)?
             .ok_or_else(|| AppError::Unauthorized("User not found".into()))?;
 
-        if !user.can_login() || !tenant.is_active {
+        if !user.can_login() || tenant.is_closed() {
             return Err(AppError::Unauthorized("Account inactive".into()));
         }
 
-        // Draft tenants retain the narrow onboarding permission set across
-        // refreshes — only a successful `finalize_self` call (which flips the
-        // tenant to `active`) upgrades the user to their full role-based perms
-        // on the next refresh.
-        let onboarding_required = tenant.is_draft();
-        let permissions: Vec<String> = if onboarding_required {
-            ONBOARDING_PERMISSIONS.iter().map(|p| (*p).to_owned()).collect()
-        } else {
-            user.roles.iter()
-                .flat_map(|r| default_permissions_for_role(r))
-                .map(|p| p.to_owned())
-                .collect::<std::collections::HashSet<_>>()
-                .into_iter()
-                .collect()
-        };
-
-        let tier_str = format!("{:?}", tenant.subscription_tier).to_lowercase();
-        let enabled_features = if onboarding_required {
-            Vec::new()
-        } else {
-            self.features_for_tier(&tier_str).await
-        };
-        let pid = self.partner_id_for(tenant.id.inner(), &user).await?;
-        let claims = Claims::new(user.id.inner(), tenant.id.inner(), tenant.slug.clone(),
-            tier_str,
-            user.email.clone(), user.roles.clone(), permissions, self.jwt.access_expiry_seconds())
-            .with_onboarding(onboarding_required)
-            .with_features(enabled_features)
-            .with_phone(user.confirmed_phone().map(str::to_owned))
-            .with_currency(tenant.currency.clone())
-        .with_partner(pid);
+        let claims = self.company_claims(&tenant, &user).await?;
         let mut refresh_claims = logisticos_auth::claims::RefreshClaims::continuing(&data.claims, self.jwt.refresh_expiry_seconds());
 
         // Asked again so a sign-out that landed while we worked wins.
@@ -367,16 +391,17 @@ impl AuthService {
         })
     }
 
-    /// Refuse a refresh whose sign-in was ended. If Redis cannot answer, the
-    /// refresh goes ahead: an outage must not sign out drivers in the field.
-    /// `false` means nothing was checked; the caller then keeps the old expiry,
-    /// so an ended sign-in cannot outlive the record that it ended.
+    /// Refuse a refresh whose sign-in was ended. `false` means Redis could not
+    /// be asked. A company refresh then goes ahead, so that an outage does not
+    /// sign out drivers in the field, and keeps the old expiry, so that an ended
+    /// sign-in cannot outlive the record that it ended. A platform refresh waits
+    /// until Redis answers.
     async fn refuse_ended_session(&self, sid: &str) -> AppResult<bool> {
         match tokio::time::timeout(SESSION_STORE_TIMEOUT, self.redis_cache.is_session_revoked(sid)).await {
             Ok(Ok(true)) => return Err(AppError::Unauthorized("Session ended".into())),
             Ok(Ok(false)) => return Ok(true),
-            Ok(Err(e)) => tracing::warn!(err = %e, "could not check for a sign-out; allowing the refresh"),
-            Err(_) => tracing::warn!("timed out checking for a sign-out; allowing the refresh"),
+            Ok(Err(e)) => tracing::warn!(err = %e, "could not check for a sign-out"),
+            Err(_) => tracing::warn!("timed out checking for a sign-out"),
         }
         Ok(false)
     }
@@ -390,7 +415,8 @@ impl AuthService {
             return Ok(());
         };
         // Not this token's remaining life: a later one of the sign-in lives longer.
-        let ttl = self.jwt.refresh_expiry_seconds().unsigned_abs() + JwtService::CLOCK_SKEW_LEEWAY_SECS;
+        let life = if data.claims.platform { PLATFORM_SESSION_SECONDS } else { self.jwt.refresh_expiry_seconds() };
+        let ttl = life.unsigned_abs() + JwtService::CLOCK_SKEW_LEEWAY_SECS;
         let revoke = tokio::time::timeout(
             SESSION_STORE_TIMEOUT,
             self.redis_cache.revoke_session(data.claims.session_id(), ttl),
@@ -654,7 +680,8 @@ impl AuthService {
             .map_err(AppError::Internal)?
             .ok_or_else(|| AppError::NotFound { resource: "Tenant", id: tenant_slug.to_owned() })?;
 
-        if !tenant.is_active {
+        // Closed, or not approved yet: no account is made or changed for it.
+        if tenant.is_closed() || tenant.is_draft() {
             return Err(AppError::Unauthorized("Invalid or expired OTP".into()));
         }
 
@@ -770,27 +797,7 @@ impl AuthService {
         }
 
         // Issue tokens
-        let permissions: Vec<String> = user.roles.iter()
-            .flat_map(|r| default_permissions_for_role(r))
-            .map(|p| p.to_owned())
-            .collect::<std::collections::HashSet<_>>()
-            .into_iter()
-            .collect();
-
-        let tier_str = format!("{:?}", tenant.subscription_tier).to_lowercase();
-        let enabled_features = self.features_for_tier(&tier_str).await;
-        let pid = self.partner_id_for(tenant.id.inner(), &user).await?;
-        let claims = Claims::new(
-            user.id.inner(), tenant.id.inner(),
-            tenant.slug.clone(),
-            tier_str,
-            user.email.clone(), user.roles.clone(), permissions,
-            self.jwt.access_expiry_seconds(),
-        )
-        .with_features(enabled_features)
-        .with_phone(user.confirmed_phone().map(str::to_owned))
-        .with_currency(tenant.currency.clone())
-        .with_partner(pid);
+        let claims = self.company_claims(&tenant, &user).await?;
         let refresh_claims = logisticos_auth::claims::RefreshClaims::new(
             user.id.inner(), tenant.id.inner(), self.jwt.refresh_expiry_seconds(),
         );
@@ -1004,8 +1011,8 @@ impl AuthService {
             .map_err(AppError::Internal)?
             .ok_or_else(|| AppError::Internal(anyhow::anyhow!("invited user points to missing tenant")))?;
 
-        if !tenant.is_active {
-            return Err(AppError::BusinessRule("Tenant account is suspended".into()));
+        if tenant.is_closed() {
+            return Err(refused("company_closed"));
         }
 
         let identity = AuthIdentity::new(
@@ -1030,19 +1037,7 @@ impl AuthService {
             "Linked Firebase UID to invited user"
         );
 
-        let onboarding_required = tenant.is_draft();
-        let permissions: Vec<String> = if onboarding_required {
-            ONBOARDING_PERMISSIONS.iter().map(|p| (*p).to_owned()).collect()
-        } else {
-            user.roles.iter()
-                .flat_map(|r| default_permissions_for_role(r))
-                .map(|p| p.to_owned())
-                .collect::<std::collections::HashSet<_>>()
-                .into_iter()
-                .collect()
-        };
-
-        self.build_exchange_result(&tenant, &user, permissions, onboarding_required).await
+        self.build_exchange_result(&tenant, &user).await
     }
 
     async fn mint_for_existing_user(
@@ -1072,23 +1067,11 @@ impl AuthService {
             .map_err(AppError::Internal)?
             .ok_or_else(|| AppError::Internal(anyhow::anyhow!("user {user_id} points to missing tenant")))?;
 
-        if !tenant.is_active {
-            return Err(AppError::BusinessRule("Tenant account is suspended".into()));
+        if tenant.is_closed() {
+            return Err(refused("company_closed"));
         }
 
-        let onboarding_required = tenant.is_draft();
-        let permissions = if onboarding_required {
-            ONBOARDING_PERMISSIONS.iter().map(|p| (*p).to_owned()).collect()
-        } else {
-            user.roles.iter()
-                .flat_map(|r| default_permissions_for_role(r))
-                .map(|p| p.to_owned())
-                .collect::<std::collections::HashSet<_>>()
-                .into_iter()
-                .collect()
-        };
-
-        self.build_exchange_result(&tenant, &user, permissions, onboarding_required).await
+        self.build_exchange_result(&tenant, &user).await
     }
 
     async fn provision_draft_merchant(
@@ -1140,8 +1123,7 @@ impl AuthService {
             "Provisioned draft merchant tenant via Firebase exchange"
         );
 
-        let permissions = ONBOARDING_PERMISSIONS.iter().map(|p| (*p).to_owned()).collect();
-        self.build_exchange_result(&tenant, &user, permissions, true).await
+        self.build_exchange_result(&tenant, &user).await
     }
 
     async fn provision_partner_customer(
@@ -1164,7 +1146,7 @@ impl AuthService {
             .map_err(AppError::Internal)?
             .ok_or_else(|| AppError::Forbidden { resource: "tenant_required".into() })?;
 
-        if !tenant.is_active || tenant.is_draft() {
+        if tenant.is_closed() || tenant.is_draft() {
             return Err(AppError::Forbidden { resource: "tenant_required".into() });
         }
 
@@ -1213,48 +1195,19 @@ impl AuthService {
             "Linked Firebase customer to partner tenant"
         );
 
-        let permissions: Vec<String> = user.roles.iter()
-            .flat_map(|r| default_permissions_for_role(r))
-            .map(|p| p.to_owned())
-            .collect::<std::collections::HashSet<_>>()
-            .into_iter()
-            .collect();
-
-        self.build_exchange_result(&tenant, &user, permissions, false).await
+        self.build_exchange_result(&tenant, &user).await
     }
 
     async fn build_exchange_result(
         &self,
         tenant: &Tenant,
         user: &crate::domain::entities::User,
-        permissions: Vec<String>,
-        onboarding_required: bool,
     ) -> AppResult<ExchangeFirebaseResult> {
         if !user.is_active {
             return Err(AppError::Unauthorized("Account inactive".into()));
         }
-        let tier_str = format!("{:?}", tenant.subscription_tier).to_lowercase();
-        let enabled_features = if onboarding_required {
-            Vec::new()
-        } else {
-            self.features_for_tier(&tier_str).await
-        };
-        let pid = self.partner_id_for(tenant.id.inner(), user).await?;
-        let claims = Claims::new(
-            user.id.inner(),
-            tenant.id.inner(),
-            tenant.slug.clone(),
-            tier_str,
-            user.email.clone(),
-            user.roles.clone(),
-            permissions,
-            self.jwt.access_expiry_seconds(),
-        )
-        .with_onboarding(onboarding_required)
-        .with_features(enabled_features)
-        .with_phone(user.confirmed_phone().map(str::to_owned))
-        .with_currency(tenant.currency.clone())
-        .with_partner(pid);
+        let claims = self.company_claims(tenant, user).await?;
+        let onboarding_required = claims.onboarding;
         let refresh_claims = logisticos_auth::claims::RefreshClaims::new(
             user.id.inner(),
             tenant.id.inner(),
@@ -1440,30 +1393,31 @@ mod partner_binding_tests {
         assert!(matches!(err, AppError::PartnerMembershipInactive), "{err:?}");
     }
 
-    /// All four token sites must resolve the partner through the one helper that
+    /// Company tokens must resolve the partner through the one helper that
     /// refuses, never straight from the repository.
     #[test]
     fn token_sites_resolve_partner_through_the_refusing_helper() {
         let src = include_str!("auth_service.rs");
         let production = src.split("#[cfg(test)]").next().expect("production part");
-        assert_eq!(production.matches("self.partner_id_for(").count(), 4);
+        assert_eq!(production.matches("self.partner_id_for(").count(), 1);
         assert_eq!(production.matches("find_active(").count(), 0, "token code must use binding()");
     }
 }
 
 #[cfg(test)]
 mod partner_context_tests {
-    /// Every place that mints an access token must bind it to the user's partner.
-    /// A fifth token site added without `.with_partner(` would hand a store user
-    /// an unscoped token. Counts only production code: this module's own text
-    /// would otherwise match the patterns it searches for.
+    /// Every company access token is built in `company_claims`, which narrows an
+    /// unapproved company and binds the user's partner. A second site would skip
+    /// both. Counts only production code: this module's own text would otherwise
+    /// match the patterns it searches for.
     #[test]
-    fn every_token_site_sets_partner_context() {
+    fn company_tokens_have_one_builder() {
         let src = include_str!("auth_service.rs");
         let production = src.split("#[cfg(test)]").next().expect("source has a production part");
-        let sites = production.matches("let claims = Claims::new(").count();
-        let bound = production.matches(".with_partner(").count();
-        assert!(sites >= 4, "expected the four known token sites, found {sites}");
-        assert_eq!(sites, bound, "{sites} token sites but {bound} bind a partner");
+        for once in ["Claims::new(", ".with_partner(", ".with_onboarding(", "default_permissions_for_role(r)"] {
+            // `RefreshClaims::new(` carries no company permissions.
+            let found = production.matches(once).count() - production.matches(&format!("Refresh{once}")).count();
+            assert_eq!(found, 1, "{once}");
+        }
     }
 }
