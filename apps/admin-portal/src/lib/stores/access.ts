@@ -16,9 +16,10 @@ export function storeAccess(has: (permission: string) => boolean) {
   };
 }
 
-export function filterNav<T extends { requiredPermission?: string }>(
+/** An entry with a list of permissions opens with any one of them. */
+export function filterNav<T extends { requiredPermission?: string | string[] }>(
   items: T[],
   has: (permission: string) => boolean,
 ): T[] {
-  return items.filter((item) => !item.requiredPermission || has(item.requiredPermission));
+  return items.filter((item) => !item.requiredPermission || [item.requiredPermission].flat().some(has));
 }

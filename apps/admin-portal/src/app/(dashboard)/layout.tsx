@@ -35,7 +35,9 @@ import { usePermissions } from "@/hooks/usePermissions";
 import { signOut } from "@/lib/auth/sign-out";
 import { authFetch } from "@/lib/auth/auth-fetch";
 import { useTranslations } from "next-intl";
-import { STORES_PERMISSION, filterNav } from "@/lib/stores/access";
+import { filterNav } from "@/lib/stores/access";
+import { ADMIN_MENU, canOpenPath } from "@/lib/nav/menu";
+import { NoAccess } from "@/components/no-access";
 
 const API_BASE = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
 
@@ -46,8 +48,7 @@ interface NavItem {
   href: string;
   icon: React.ElementType;
   badge?: string | number;
-  /** Permission required to see this nav item. Undefined = visible to all authenticated users. */
-  requiredPermission?: string;
+  requiredPermission?: string | string[];
 }
 
 interface DashboardLayoutProps {
@@ -56,43 +57,17 @@ interface DashboardLayoutProps {
 
 // ─── Nav config ───────────────────────────────────────────────────────────────
 
-const NAV_ITEMS: NavItem[] = [
-  { label: "Dispatch Console", href: "/dispatch",    icon: Map,        requiredPermission: "dispatch:view"      },
-  { label: "Shipments",        href: "/shipments",   icon: Package,    requiredPermission: "shipments:read"     },
-  { label: "Box Orders",       href: "/box-orders",  icon: PackageOpen, requiredPermission: "shipments:update" },
-  { label: "Drivers",          href: "/drivers",     icon: Users,      requiredPermission: "drivers:read"       },
-  // Separate from Drivers on purpose: those are driver-ops employees on
-  // routes; these are field-ops gig couriers (ADR-0015). Two services, two
-  // identity rows, no link between them even for the same human.
-  { label: "OmniDeliv Couriers", href: "/couriers", icon: Bike,      requiredPermission: "drivers:read"       },
-  { label: "Compliance",       href: "/compliance",  icon: ShieldCheck,requiredPermission: "compliance:review"  },
-  { label: "Fleet",            href: "/fleet",       icon: Truck,      requiredPermission: "fleet:read"         },
-  { label: "Hubs",             href: "/hubs",        icon: Building2,  requiredPermission: "dispatch:view"      },
-  { label: "Hub Transfer",     href: "/hub-transfer",icon: Container,  requiredPermission: "dispatch:view"      },
-  { label: "Carriers",         href: "/carriers",    icon: Boxes,      requiredPermission: "carriers:read"      },
-  { label: "Marketplace",      href: "/marketplace", icon: Store                                                },
-  // Neighborhood MicroHubs; the label is translated in the layout.
-  { label: "MicroHubs",        href: "/stores",     icon: Store,      requiredPermission: STORES_PERMISSION },
-  { label: "OmniDeliv Vendors",href: "/vendors",     icon: Store,      requiredPermission: "vendors:manage"     },
-  { label: "Delivery orders",  href: "/omnideliv-orders", icon: Store, requiredPermission: "vendors:manage" },
-  // Table QR ordering. Operator-owned on purpose: a foodcourt venue spans
-  // many vendors, each a separate merchant account this same permission
-  // approved, so no single merchant can own the link between them.
-  { label: "Venues & Tables", href: "/venues",     icon: QrCode,     requiredPermission: "vendors:manage"     },
-  // Move app promotions: codes, the loyalty ladder, company rates, credit.
-  { label: "Promotions",       href: "/promotions",  icon: BadgePercent, requiredPermission: "campaigns:create" },
-  { label: "Finance",          href: "/finance",     icon: Receipt,    requiredPermission: "payments:read"      },
-  { label: "Driver cash",      href: CASH_PATH,    icon: Banknote,   requiredPermission: "payments:reconcile" },
-  { label: "Analytics",        href: "/analytics",   icon: BarChart3,  requiredPermission: "analytics:view"     },
-  { label: "AI Agents",        href: "/ai-agents",   icon: Bot,        requiredPermission: "users:manage"       },
-  { label: "Automation",       href: "/automation",  icon: Workflow,   requiredPermission: "users:manage"       },
-  // Badge count will be wired once we have a lightweight `/alerts/count`
-  // endpoint; polling the full aggregator from the sidebar on every page
-  // is wasteful. Showing a static number was misleading.
-  { label: "Alerts",           href: "/alerts",      icon: Bell,       requiredPermission: "shipments:read"     },
-  { label: "Map View",         href: "/map",         icon: MapPin,     requiredPermission: "dispatch:view"      },
-  { label: "Settings",         href: "/settings",    icon: Settings,   requiredPermission: "api_keys:manage"    },
-];
+const ICONS: Record<string, React.ElementType> = {
+  "/dispatch": Map, "/shipments": Package, "/box-orders": PackageOpen, "/drivers": Users,
+  "/couriers": Bike, "/compliance": ShieldCheck, "/fleet": Truck, "/hubs": Building2,
+  "/hub-transfer": Container, "/carriers": Boxes, "/marketplace": Store, "/stores": Store,
+  "/vendors": Store, "/omnideliv-orders": Store, "/venues": QrCode, "/promotions": BadgePercent,
+  "/finance": Receipt, [CASH_PATH]: Banknote, "/analytics": BarChart3, "/ai-agents": Bot,
+  "/automation": Workflow, "/alerts": Bell, "/map": MapPin, "/settings": Settings,
+};
+
+// No alert badge on the menu entry: polling the aggregator from the sidebar is wasteful.
+const NAV_ITEMS: NavItem[] = ADMIN_MENU.map((entry) => ({ ...entry, icon: ICONS[entry.href] ?? Store }));
 
 // ─── Page title map ───────────────────────────────────────────────────────────
 
@@ -239,7 +214,7 @@ export default function DashboardLayout({ children }: DashboardLayoutProps) {
   const [systemOk, setSystemOk]     = useState(true);
   const pathname = usePathname();
   const routeTitle = getPageTitle(pathname);
-  const { hasPermission, displayName, displayRole, loading: identityLoading } = usePermissions();
+  const { hasPermission, displayName, displayRole, loading: identityLoading, failed: identityFailed } = usePermissions();
   const tTitle = useTranslations("stores");
   const pageTitle = /^\/stores(\/|$)/.test(pathname) ? tTitle("nav") : routeTitle;
 
@@ -295,6 +270,16 @@ export default function DashboardLayout({ children }: DashboardLayoutProps) {
     .slice(0, 2)
     .join("")
     .toUpperCase() || "OA";
+
+  const page = identityLoading ? (
+    <p role="status" className="text-sm text-white/40">Loading…</p>
+  ) : identityFailed ? (
+    <NoAccess unchecked />
+  ) : canOpenPath(pathname, hasPermission) ? (
+    children
+  ) : (
+    <NoAccess />
+  );
 
   // Tick UTC clock
   useEffect(() => {
@@ -569,28 +554,30 @@ export default function DashboardLayout({ children }: DashboardLayoutProps) {
             </span>
 
             {/* Notifications — count polled live every 30s from escalated + compliance queues */}
-            <Link
-              href="/alerts"
-              className={cn(
-                "relative flex h-9 w-9 items-center justify-center rounded-lg",
-                "border border-glass-border bg-glass-100 text-white/50",
-                "transition-all hover:border-purple-plasma/30 hover:bg-glass-200 hover:text-white/80"
-              )}
-              aria-label="Alerts"
-            >
-              <Bell className="h-4 w-4" />
-              {alertCount > 0 && (
-                <span
-                  className="absolute -right-1 -top-1 flex h-4 min-w-[1rem] items-center justify-center rounded-full px-0.5 text-2xs font-bold text-white"
-                  style={{
-                    background: "#FF3B5C",
-                    boxShadow: "0 0 8px rgba(255,59,92,0.6)",
-                  }}
-                >
-                  {alertCount > 99 ? "99+" : alertCount}
-                </span>
-              )}
-            </Link>
+            {!identityLoading && canOpenPath("/alerts", hasPermission) && (
+              <Link
+                href="/alerts"
+                className={cn(
+                  "relative flex h-9 w-9 items-center justify-center rounded-lg",
+                  "border border-glass-border bg-glass-100 text-white/50",
+                  "transition-all hover:border-purple-plasma/30 hover:bg-glass-200 hover:text-white/80"
+                )}
+                aria-label="Alerts"
+              >
+                <Bell className="h-4 w-4" />
+                {alertCount > 0 && (
+                  <span
+                    className="absolute -right-1 -top-1 flex h-4 min-w-[1rem] items-center justify-center rounded-full px-0.5 text-2xs font-bold text-white"
+                    style={{
+                      background: "#FF3B5C",
+                      boxShadow: "0 0 8px rgba(255,59,92,0.6)",
+                    }}
+                  >
+                    {alertCount > 99 ? "99+" : alertCount}
+                  </span>
+                )}
+              </Link>
+            )}
           </div>
         </header>
 
@@ -603,7 +590,7 @@ export default function DashboardLayout({ children }: DashboardLayoutProps) {
               animate={{ opacity: 1, y: 0 }}
               transition={{ duration: 0.3, ease: [0.16, 1, 0.3, 1] }}
             >
-              {children}
+              {page}
             </motion.div>
           </main>
         </DriverRosterProvider>

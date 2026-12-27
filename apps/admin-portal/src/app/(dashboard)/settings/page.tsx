@@ -3,7 +3,7 @@
  * Admin Portal — Settings
  *
  * LIVE:   API Keys → identity /v1/api-keys (list/create/revoke)
- *         Roles & Permissions → identity /v1/users grouped by role
+ *         Team → identity /v1/team and /v1/invitations
  *         General → identity /v1/tenants/me + PUT /v1/tenants/:id
  *         Webhooks → /v1/webhooks CRUD
  *         Audit Log → identity /v1/audit-log (100 most recent mutations)
@@ -20,33 +20,19 @@ import {
 } from "@/lib/api/api-keys";
 import {
   createIdentityApi, tenantIdOf,
-  type TenantSnapshot, type TenantTier, type TenantUser,
+  type TenantSnapshot, type TenantTier,
   type Branding, type UpdateBrandingPayload, type PricingFeature,
 } from "@/lib/api/identity";
 import { useBranding } from "@/lib/branding";
 import { authFetch } from "@/lib/auth/auth-fetch";
 import { usePermissions } from "@/hooks/usePermissions";
+import { TeamTab } from "@/components/settings/team-tab";
 
 const identityApi = createIdentityApi();
 
 const API_BASE = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
 
-// Friendly role descriptions paired with permission summaries from
-// libs/auth/src/rbac.rs::default_permissions_for_role. Kept here as a UI
-// concern — when identity ships GET /v1/roles we can lift this to runtime.
-const ROLE_DESCRIPTIONS: Record<string, string> = {
-  admin:      "Full access — shipments, dispatch, drivers, fleet, billing, users, carriers, customers, compliance",
-  dispatcher: "Dispatch console + driver read · no settings or billing",
-  merchant:   "Create/track shipments · analytics read · CDP read",
-  driver:     "Read own tasks · COD-self · no admin surface",
-  finance:    "Billing reconcile + export · analytics read",
-  readonly:   "All dashboards read-only",
-  customer:   "Create/track own shipments · cancel",
-};
-
-const ROLE_ORDER = ["admin", "dispatcher", "merchant", "driver", "finance", "readonly", "customer"];
-
-const ALL_TABS = ["General", "Branding", "API Keys", "Webhooks", "Roles & Permissions", "Feature Flags", "Audit Log"] as const;
+const ALL_TABS = ["General", "Branding", "API Keys", "Webhooks", "Team", "Feature Flags", "Audit Log"] as const;
 type Tab = (typeof ALL_TABS)[number];
 
 const TAB_PERMISSIONS: Record<Tab, string> = {
@@ -54,7 +40,7 @@ const TAB_PERMISSIONS: Record<Tab, string> = {
   "Branding":             "tenants:manage",
   "API Keys":             "api_keys:manage",
   "Webhooks":             "webhooks:manage",
-  "Roles & Permissions":  "users:manage",
+  "Team":                 "users:manage",
   "Feature Flags":        "tenants:manage",
   "Audit Log":            "users:manage",
 };
@@ -110,7 +96,7 @@ export default function SettingsPage() {
             You don&apos;t have permission to view any settings.
           </p>
         ) : (
-          <div className="flex gap-1 bg-white/[0.03] border border-white/[0.08] rounded-xl p-1 w-fit">
+          <div className="flex flex-wrap gap-1 bg-white/[0.03] border border-white/[0.08] rounded-xl p-1 w-fit max-w-full">
             {tabs.map((tab) => (
               <button
                 key={tab}
@@ -147,8 +133,7 @@ export default function SettingsPage() {
           time; the modal surfaces it for copy-paste. */}
       {effectiveTab === "Webhooks" && tabs.includes("Webhooks") && <WebhooksTab />}
 
-      {/* Roles — derived from identity /v1/users grouped by role. */}
-      {effectiveTab === "Roles & Permissions" && tabs.includes("Roles & Permissions") && <RolesTab />}
+      {effectiveTab === "Team" && tabs.includes("Team") && <TeamTab />}
 
       {/* Feature Flags — tier-driven entitlements + admin plan change. */}
       {effectiveTab === "Feature Flags" && tabs.includes("Feature Flags") && <FeatureFlagsTab />}
@@ -1054,94 +1039,6 @@ function ApiKeysTab() {
           </tbody>
         </table>
       </GlassCard>
-    </motion.div>
-  );
-}
-
-// ── Roles tab — live from /v1/users grouped by role ──────────────────────────
-
-function RolesTab() {
-  const [users, setUsers]     = useState<TenantUser[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [error, setError]     = useState<string | null>(null);
-
-  const load = useCallback(async () => {
-    setError(null);
-    try {
-      const result = await identityApi.listUsers();
-      setUsers(Array.isArray(result.data) ? result.data : []);
-    } catch (e) {
-      const err = e as { message?: string };
-      setError(err?.message ?? "Failed to load users");
-    } finally {
-      setLoading(false);
-    }
-  }, []);
-
-  useEffect(() => { load(); }, [load]);
-
-  // Bucket users by role. A user can hold multiple roles, so they count
-  // toward each one — matches how the JWT permission union works.
-  const roleCounts = useMemo(() => {
-    const buckets = new Map<string, number>();
-    for (const u of users) {
-      if (!Array.isArray(u.roles)) continue;
-      for (const r of u.roles) {
-        buckets.set(r, (buckets.get(r) ?? 0) + 1);
-      }
-    }
-    // Stable display order: known roles first per ROLE_ORDER, then any
-    // unknown roles alphabetically so nothing gets hidden.
-    const known = ROLE_ORDER.filter((r) => buckets.has(r));
-    const unknown = Array.from(buckets.keys())
-      .filter((r) => !ROLE_ORDER.includes(r))
-      .sort();
-    return [...known, ...unknown].map((r) => ({
-      role:        r,
-      users:       buckets.get(r) ?? 0,
-      description: ROLE_DESCRIPTIONS[r] ?? "Custom role — see libs/auth/src/rbac.rs",
-    }));
-  }, [users]);
-
-  return (
-    <motion.div variants={variants.fadeInUp} className="space-y-4">
-      {error && (
-        <p className="text-xs text-red-signal font-mono">{error}</p>
-      )}
-      <GlassCard padding="none">
-        <table className="w-full text-sm">
-          <thead>
-            <tr className="border-b border-white/[0.08]">
-              {["Role", "Users", "Permissions Summary"].map((h) => (
-                <th key={h} className="text-left px-4 py-3 text-xs text-white/30 uppercase tracking-widest font-mono">{h}</th>
-              ))}
-            </tr>
-          </thead>
-          <tbody>
-            {loading ? (
-              <tr><td colSpan={3} className="px-4 py-6 text-center text-xs text-white/30 font-mono">loading roles…</td></tr>
-            ) : roleCounts.length === 0 ? (
-              <tr><td colSpan={3} className="px-4 py-6 text-center text-xs text-white/30 font-mono">No users found in this tenant</td></tr>
-            ) : (
-              roleCounts.map((r) => (
-                <tr key={r.role} className="border-b border-white/[0.04] hover:bg-white/[0.02]">
-                  <td className="px-4 py-3 text-white font-semibold capitalize">{r.role}</td>
-                  <td className="px-4 py-3">
-                    <span className="px-2 py-0.5 rounded-full bg-[#A855F7]/10 text-[#A855F7] text-xs border border-[#A855F7]/20">
-                      {r.users}
-                    </span>
-                  </td>
-                  <td className="px-4 py-3 text-white/50 text-xs">{r.description}</td>
-                </tr>
-              ))
-            )}
-          </tbody>
-        </table>
-      </GlassCard>
-      <p className="text-2xs font-mono text-white/30">
-        Source: identity <span className="text-[#00E5FF]">/v1/users</span> · grouped by user.roles[]
-        · descriptions mirror libs/auth/src/rbac.rs::default_permissions_for_role.
-      </p>
     </motion.div>
   );
 }
