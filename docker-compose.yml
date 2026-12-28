@@ -1540,6 +1540,9 @@ services:
       # does not resolve at all -- so every code printed before this line
       # existed encoded a URL that could not even be reached, let alone 404.
       TABLE_SCAN_BASE_URL: "${TABLE_SCAN_BASE_URL:-https://os.cargomarket.net}"
+      # Where the bank page sends the customer afterwards (a landing app page).
+      # The compiled default is a placeholder that does not resolve.
+      PAYMENT_RETURN_URL_BASE: "${PAYMENT_RETURN_URL_BASE:-https://os.cargomarket.net/payment/return}"
       RUST_LOG: info
     depends_on:
       postgres:
