@@ -48,7 +48,7 @@ pub struct InvitationService {
 }
 
 /// The token for the link and the hash that is stored.
-fn new_token() -> (String, String) {
+pub(super) fn new_token() -> (String, String) {
     use base64::Engine;
     use rand::RngCore;
     let mut bytes = [0u8; 32];
@@ -93,7 +93,7 @@ impl InvitationService {
         if !INVITABLE_ROLES.contains(&cmd.role.as_str()) {
             return Err(AppError::Validation(format!("The role '{}' cannot be invited", cmd.role)));
         }
-        if !self.company(tenant_id).await?.is_active {
+        if self.company(tenant_id).await?.is_closed() {
             return Err(AppError::BusinessRule("Cannot invite users to a suspended tenant".into()));
         }
 
@@ -116,6 +116,8 @@ impl InvitationService {
             accepted_by: None,
             cancelled_at: None,
             created_at: now,
+            by_platform: false,
+            void: false,
         };
         match self.invitations.create(&invitation).await.map_err(AppError::Internal)? {
             CreateOutcome::Created => Ok((invitation, token)),
@@ -181,7 +183,7 @@ impl InvitationService {
         let mut open = Vec::with_capacity(found.len());
         for invitation in found {
             let company = self.company(invitation.tenant_id).await?;
-            if company.is_active {
+            if !company.is_closed() {
                 open.push(OpenInvitation { id: invitation.id, company: company.name, role: invitation.role });
             }
         }

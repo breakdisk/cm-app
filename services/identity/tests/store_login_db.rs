@@ -319,7 +319,10 @@ async fn a_suspended_company_links_nobody() {
         sqlx::query("UPDATE identity.tenants SET is_active = FALSE WHERE id = $1")
             .bind(t).execute(&w.pool).await.expect("suspend");
         let got = w.exchange(&uid(), &e, "partner").await;
-        assert!(matches!(got, Err(AppError::BusinessRule(_))), "{r}: {got:?}");
+        assert!(
+            matches!(&got, Err(AppError::Forbidden { resource }) if resource == "company_closed"),
+            "{r}: {got:?}"
+        );
         let linked: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM identity.auth_identities WHERE user_id = $1")
             .bind(u.id.inner()).fetch_one(&w.pool).await.expect("count");
         assert_eq!(linked, 0, "{r}");

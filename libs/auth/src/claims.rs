@@ -90,6 +90,11 @@ pub struct Claims {
     /// [`crate::partner::resolve_partner_access`].
     #[serde(default)]
     pub pid: Option<Uuid>,
+
+    /// The subject is platform staff and belongs to no company: `tenant_id` is
+    /// nil. Company routes refuse the token and platform routes require it.
+    #[serde(default)]
+    pub platform: bool,
 }
 
 impl Claims {
@@ -127,6 +132,7 @@ impl Claims {
             phone: None,
             currency: None,
             pid: None,
+            platform: false,
         }
     }
 
@@ -160,6 +166,28 @@ impl Claims {
             expiry_seconds,
         );
         c.table_session = true;
+        c
+    }
+
+    /// A platform staff member. `level` alone decides the permissions, so no
+    /// caller can hand in company ones.
+    #[must_use]
+    pub fn for_platform(staff_id: Uuid, email: String, level: &str, expiry_seconds: i64) -> Self {
+        let permissions = crate::rbac::platform_permissions(level)
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let mut c = Self::new(
+            staff_id,
+            Uuid::nil(),
+            String::new(),
+            "starter".to_owned(),
+            email,
+            vec![format!("platform_{level}")],
+            permissions,
+            expiry_seconds,
+        );
+        c.platform = true;
         c
     }
 
@@ -276,6 +304,9 @@ pub struct RefreshClaims {
     /// it existed: read it through [`Self::session_id`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sid: Option<String>,
+    /// A platform staff sign-in: no company, and an end time fixed at sign-in.
+    #[serde(default)]
+    pub platform: bool,
 }
 
 impl RefreshClaims {
@@ -289,10 +320,22 @@ impl RefreshClaims {
             iat: now.timestamp(),
             exp: (now + Duration::seconds(expiry_seconds)).timestamp(),
             sid: Some(Uuid::new_v4().to_string()),
+            platform: false,
         }
     }
 
-    /// The next token of the sign-in `previous` belongs to.
+    /// A new platform staff sign-in. `expiry_seconds` is the whole life of the
+    /// sign-in: refreshing does not extend it.
+    #[must_use]
+    pub fn for_platform(staff_id: Uuid, expiry_seconds: i64) -> Self {
+        Self {
+            platform: true,
+            ..Self::new(staff_id, Uuid::nil(), expiry_seconds)
+        }
+    }
+
+    /// The next token of the sign-in `previous` belongs to. A platform sign-in
+    /// keeps its end time, and `expiry_seconds` is not used for it.
     #[must_use]
     pub fn continuing(previous: &Self, expiry_seconds: i64) -> Self {
         let now = Utc::now();
@@ -301,8 +344,13 @@ impl RefreshClaims {
             jti: Uuid::new_v4().to_string(),
             tenant_id: previous.tenant_id,
             iat: now.timestamp(),
-            exp: (now + Duration::seconds(expiry_seconds)).timestamp(),
+            exp: if previous.platform {
+                previous.exp
+            } else {
+                (now + Duration::seconds(expiry_seconds)).timestamp()
+            },
             sid: Some(previous.session_id().to_owned()),
+            platform: previous.platform,
         }
     }
 
@@ -455,5 +503,127 @@ mod refresh_session_tests {
 
         let third = RefreshClaims::continuing(&RefreshClaims::continuing(&first, 600), 600);
         assert_eq!(third.session_id(), first.session_id());
+    }
+}
+
+#[cfg(test)]
+mod platform_tests {
+    use super::*;
+    use crate::jwt::JwtService;
+
+    #[test]
+    fn a_platform_token_belongs_to_no_company() {
+        let staff = Uuid::new_v4();
+        for (level, held) in [("owner", 2), ("reviewer", 1), ("other", 0)] {
+            let c = Claims::for_platform(staff, "staff@example.test".into(), level, 900);
+            assert!(c.platform);
+            assert_eq!(c.user_id, staff);
+            assert_eq!(c.sub, staff.to_string());
+            assert_eq!(c.email, "staff@example.test");
+            assert!(c.tenant_id.is_nil());
+            assert!(c.tenant_slug.is_empty());
+            assert_eq!(c.subscription_tier, "starter");
+            assert_eq!(c.roles, [format!("platform_{level}")]);
+            assert!(c.enabled_features.is_empty());
+            assert_eq!(c.permissions.len(), held, "{level}");
+            assert!(c.permissions.iter().all(|p| p.starts_with("platform:")));
+            assert_eq!(c.exp - c.iat, 900);
+        }
+    }
+
+    #[test]
+    fn a_company_token_is_not_a_platform_token() {
+        let (user, tenant) = (Uuid::new_v4(), Uuid::new_v4());
+        let c = Claims::new(user, tenant, "demo".into(), "growth".into(), "a@example.test".into(), vec![], vec![], 600);
+        assert!(!c.platform);
+        assert!(!RefreshClaims::new(user, tenant, 600).platform);
+    }
+
+    #[test]
+    fn an_old_token_is_not_a_platform_token() {
+        let access = r#"{
+            "sub": "11111111-1111-1111-1111-111111111111",
+            "iat": 0, "exp": 0, "jti": "x",
+            "tenant_id": "11111111-1111-1111-1111-111111111111",
+            "tenant_slug": "acme",
+            "subscription_tier": "starter",
+            "user_id": "11111111-1111-1111-1111-111111111111",
+            "email": "a@example.test",
+            "roles": [], "permissions": []
+        }"#;
+        let c: Claims = serde_json::from_str(access).expect("an old token must still decode");
+        assert!(!c.platform);
+
+        let refresh = r#"{
+            "sub": "11111111-1111-1111-1111-111111111111",
+            "jti": "x",
+            "tenant_id": "11111111-1111-1111-1111-111111111111",
+            "iat": 0, "exp": 0
+        }"#;
+        let c: RefreshClaims = serde_json::from_str(refresh).expect("an old token must still decode");
+        assert!(!c.platform);
+    }
+
+    #[test]
+    fn a_platform_sign_in_keeps_its_first_end_time() {
+        let staff = Uuid::new_v4();
+        let mut first = RefreshClaims::for_platform(staff, 43_200);
+        assert!(first.platform);
+        assert!(first.tenant_id.is_nil());
+        assert_eq!(first.sub, staff.to_string());
+        assert_eq!(first.exp - first.iat, 43_200);
+
+        // As if the sign-in began some hours ago.
+        first.exp -= 40_000;
+        let third = RefreshClaims::continuing(&RefreshClaims::continuing(&first, 43_200), 2_592_000);
+        assert!(third.platform);
+        assert_eq!(third.exp, first.exp);
+        assert_eq!(third.session_id(), first.session_id());
+        assert_ne!(third.jti, first.jti);
+    }
+
+    #[test]
+    fn a_company_refresh_takes_the_new_end_time() {
+        let mut first = RefreshClaims::new(Uuid::new_v4(), Uuid::new_v4(), 600);
+        first.exp -= 500;
+        let next = RefreshClaims::continuing(&first, 600);
+        assert!(!next.platform);
+        assert_eq!(next.exp - next.iat, 600);
+    }
+
+    #[test]
+    fn platform_access_and_refresh_tokens_are_told_apart() {
+        let jwt = JwtService::new("test-secret", 600, 600);
+        let staff = Uuid::new_v4();
+        let access = jwt
+            .issue_access_token(Claims::for_platform(staff, "s@example.test".into(), "owner", 600))
+            .unwrap();
+        let refresh = jwt.issue_refresh_token(RefreshClaims::for_platform(staff, 600)).unwrap();
+
+        assert!(jwt.validate_any_access_token(&access).unwrap().claims.platform);
+        assert!(jwt.validate_refresh_token(&refresh).unwrap().claims.platform);
+        assert!(jwt.validate_refresh_token(&access).is_err());
+    }
+
+    #[test]
+    fn the_plain_check_takes_company_tokens_only() {
+        let jwt = JwtService::new("test-secret", 600, 600);
+        let (user, tenant) = (Uuid::new_v4(), Uuid::new_v4());
+        let company = Claims::new(user, tenant, "demo".into(), "growth".into(), "a@example.test".into(), vec![], vec![], 600);
+        let company = jwt.issue_access_token(company).unwrap();
+        let staff = jwt
+            .issue_access_token(Claims::for_platform(user, "s@example.test".into(), "owner", 600))
+            .unwrap();
+
+        assert!(jwt.validate_access_token(&company).is_ok());
+        assert!(matches!(jwt.validate_access_token(&staff), Err(crate::error::AuthError::TokenInvalid(_))));
+        assert!(jwt.validate_any_access_token(&company).is_ok());
+        assert!(jwt.validate_any_access_token(&staff).is_ok());
+
+        for refresh in [RefreshClaims::new(user, tenant, 600), RefreshClaims::for_platform(user, 600)] {
+            let refresh = jwt.issue_refresh_token(refresh).unwrap();
+            assert!(jwt.validate_access_token(&refresh).is_err());
+            assert!(jwt.validate_any_access_token(&refresh).is_err());
+        }
     }
 }

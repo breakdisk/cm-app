@@ -16,6 +16,19 @@ export interface LosTokenPair {
   expires_in: number;
 }
 
+/** A platform sign-in ends within hours, so its cookie ends with it. */
+function refreshMaxAge(token: string): number {
+  try {
+    const claims = JSON.parse(Buffer.from(token.split(".")[1], "base64url").toString("utf8"));
+    if (claims.platform === true && typeof claims.exp === "number") {
+      return Math.max(0, claims.exp - Math.floor(Date.now() / 1000));
+    }
+  } catch {
+    // Not a token we can read: keep it as usual. Identity decides whether it still works.
+  }
+  return THIRTY_DAYS;
+}
+
 export function setLosCookies(res: NextResponse, tokens: LosTokenPair): void {
   const secure = process.env.NODE_ENV === "production";
   res.cookies.set(COOKIE_LOS_ACCESS, tokens.access_token, {
@@ -29,7 +42,7 @@ export function setLosCookies(res: NextResponse, tokens: LosTokenPair): void {
     httpOnly: true,
     secure,
     sameSite: "lax",
-    maxAge:   THIRTY_DAYS,
+    maxAge:   refreshMaxAge(tokens.refresh_token),
     path:     "/",
   });
 }

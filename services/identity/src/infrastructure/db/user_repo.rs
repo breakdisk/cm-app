@@ -30,6 +30,7 @@ struct UserRow {
     is_active:      bool,
     email_verified: bool,
     phone_number:   Option<String>,
+    phone_confirmed: bool,
     last_login_at:  Option<chrono::DateTime<chrono::Utc>>,
     created_at:     chrono::DateTime<chrono::Utc>,
     updated_at:     chrono::DateTime<chrono::Utc>,
@@ -48,6 +49,7 @@ impl From<UserRow> for User {
             is_active:      r.is_active,
             email_verified: r.email_verified,
             phone_number:   r.phone_number,
+            phone_confirmed: r.phone_confirmed,
             last_login_at:  r.last_login_at,
             created_at:     r.created_at,
             updated_at:     r.updated_at,
@@ -67,7 +69,7 @@ pub(super) async fn lock_email(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, e
 pub(super) async fn holders_of(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, email: &str) -> anyhow::Result<Vec<User>> {
     let rows = sqlx::query_as::<_, UserRow>(
         r#"SELECT id, tenant_id, email, password_hash, first_name, last_name,
-                  roles, is_active, email_verified, phone_number,
+                  roles, is_active, email_verified, phone_number, phone_confirmed,
                   last_login_at, created_at, updated_at
            FROM identity.users WHERE lower(email) = lower($1)"#
     )
@@ -77,21 +79,20 @@ pub(super) async fn holders_of(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, e
     Ok(rows.into_iter().map(User::from).collect())
 }
 
-/// Roles and `is_active` are written for a new user only: a copy read earlier
-/// must not undo `change_role` or `edit_team_user`.
+/// Phone, roles and `is_active` are written for a new user only: a copy read
+/// earlier must not undo `set_phone`, `change_role` or `edit_team_user`.
 pub(super) async fn upsert<'e>(db: impl sqlx::PgExecutor<'e>, user: &User) -> anyhow::Result<()> {
     sqlx::query(
         r#"INSERT INTO identity.users
                (id, tenant_id, email, password_hash, first_name, last_name,
-                roles, is_active, email_verified, phone_number,
+                roles, is_active, email_verified, phone_number, phone_confirmed,
                 last_login_at, created_at, updated_at)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
            ON CONFLICT (id) DO UPDATE SET
                email          = EXCLUDED.email,
                first_name     = EXCLUDED.first_name,
                last_name      = EXCLUDED.last_name,
                email_verified = EXCLUDED.email_verified,
-               phone_number   = EXCLUDED.phone_number,
                last_login_at  = EXCLUDED.last_login_at,
                updated_at     = EXCLUDED.updated_at"#
     )
@@ -105,6 +106,7 @@ pub(super) async fn upsert<'e>(db: impl sqlx::PgExecutor<'e>, user: &User) -> an
     .bind(user.is_active)
     .bind(user.email_verified)
     .bind(&user.phone_number)
+    .bind(user.phone_confirmed)
     .bind(user.last_login_at)
     .bind(user.created_at)
     .bind(user.updated_at)
@@ -113,10 +115,45 @@ pub(super) async fn upsert<'e>(db: impl sqlx::PgExecutor<'e>, user: &User) -> an
     Ok(())
 }
 
+/// Take a number from an account that holds it unconfirmed, so `owner` can have
+/// it. `false` if another account has it confirmed. The lock makes two claims on
+/// one number take turns.
+async fn free_phone(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tenant: uuid::Uuid,
+    phone: &str,
+    owner: &UserId,
+) -> anyhow::Result<bool> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('identity.users.phone:' || $1 || ':' || $2, 0))")
+        .bind(tenant.to_string())
+        .bind(phone)
+        .execute(&mut **tx)
+        .await?;
+    sqlx::query(
+        "UPDATE identity.users SET phone_number = NULL, updated_at = now()
+          WHERE tenant_id = $1 AND phone_number = $2 AND id <> $3 AND NOT phone_confirmed",
+    )
+    .bind(tenant)
+    .bind(phone)
+    .bind(owner.inner())
+    .execute(&mut **tx)
+    .await?;
+    let free: bool = sqlx::query_scalar(
+        "SELECT NOT EXISTS (SELECT 1 FROM identity.users
+                             WHERE tenant_id = $1 AND phone_number = $2 AND id <> $3)",
+    )
+    .bind(tenant)
+    .bind(phone)
+    .bind(owner.inner())
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(free)
+}
+
 pub(super) async fn user_by_id<'e>(db: impl sqlx::PgExecutor<'e>, id: uuid::Uuid) -> anyhow::Result<Option<User>> {
     let row = sqlx::query_as::<_, UserRow>(
         r#"SELECT id, tenant_id, email, password_hash, first_name, last_name,
-                  roles, is_active, email_verified, phone_number,
+                  roles, is_active, email_verified, phone_number, phone_confirmed,
                   last_login_at, created_at, updated_at
            FROM identity.users WHERE id = $1"#
     )
@@ -135,7 +172,7 @@ impl UserRepository for PgUserRepository {
     async fn find_by_email(&self, tenant_id: &TenantId, email: &str) -> anyhow::Result<Option<User>> {
         let row = sqlx::query_as::<_, UserRow>(
             r#"SELECT id, tenant_id, email, password_hash, first_name, last_name,
-                      roles, is_active, email_verified, phone_number,
+                      roles, is_active, email_verified, phone_number, phone_confirmed,
                       last_login_at, created_at, updated_at
                FROM identity.users WHERE tenant_id = $1 AND email = $2"#
         )
@@ -149,7 +186,7 @@ impl UserRepository for PgUserRepository {
     async fn find_by_email_global(&self, email: &str) -> anyhow::Result<Option<User>> {
         let row = sqlx::query_as::<_, UserRow>(
             r#"SELECT id, tenant_id, email, password_hash, first_name, last_name,
-                      roles, is_active, email_verified, phone_number,
+                      roles, is_active, email_verified, phone_number, phone_confirmed,
                       last_login_at, created_at, updated_at
                FROM identity.users WHERE email = $1
                ORDER BY created_at DESC LIMIT 1"#
@@ -163,9 +200,9 @@ impl UserRepository for PgUserRepository {
     async fn find_by_phone(&self, tenant_id: &TenantId, phone: &str) -> anyhow::Result<Option<User>> {
         let row = sqlx::query_as::<_, UserRow>(
             r#"SELECT id, tenant_id, email, password_hash, first_name, last_name,
-                      roles, is_active, email_verified, phone_number,
+                      roles, is_active, email_verified, phone_number, phone_confirmed,
                       last_login_at, created_at, updated_at
-               FROM identity.users WHERE tenant_id = $1 AND phone_number = $2"#
+               FROM identity.users WHERE tenant_id = $1 AND phone_number = $2 AND phone_confirmed"#
         )
         .bind(tenant_id.inner())
         .bind(phone)
@@ -178,10 +215,34 @@ impl UserRepository for PgUserRepository {
         upsert(&self.pool, user).await
     }
 
+    async fn set_phone(&self, id: &UserId, phone: Option<&str>) -> anyhow::Result<bool> {
+        let mut tx = self.pool.begin().await?;
+        if let Some(phone) = phone {
+            let tenant: uuid::Uuid = sqlx::query_scalar("SELECT tenant_id FROM identity.users WHERE id = $1")
+                .bind(id.inner())
+                .fetch_one(&mut *tx)
+                .await?;
+            if !free_phone(&mut tx, tenant, phone, id).await? {
+                return Ok(false);
+            }
+        }
+        sqlx::query(
+            "UPDATE identity.users
+                SET phone_number = $2, phone_confirmed = ($2::text IS NOT NULL), updated_at = now()
+              WHERE id = $1",
+        )
+        .bind(id.inner())
+        .bind(phone)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
     async fn find_store_user_by_email(&self, email: &str) -> anyhow::Result<Option<User>> {
         let row = sqlx::query_as::<_, UserRow>(
             r#"SELECT id, tenant_id, email, password_hash, first_name, last_name,
-                      roles, is_active, email_verified, phone_number,
+                      roles, is_active, email_verified, phone_number, phone_confirmed,
                       last_login_at, created_at, updated_at
                FROM identity.users
                WHERE lower(email) = lower($1) AND roles && $2
@@ -197,7 +258,7 @@ impl UserRepository for PgUserRepository {
     async fn find_non_store_user_by_email(&self, email: &str) -> anyhow::Result<Option<User>> {
         let row = sqlx::query_as::<_, UserRow>(
             r#"SELECT id, tenant_id, email, password_hash, first_name, last_name,
-                      roles, is_active, email_verified, phone_number,
+                      roles, is_active, email_verified, phone_number, phone_confirmed,
                       last_login_at, created_at, updated_at
                FROM identity.users
                WHERE email = $1 AND NOT (roles && $2)
@@ -279,6 +340,9 @@ impl UserRepository for PgUserRepository {
         if let Some(refused) = invite_conflict(user, &holders, claimed) {
             return Ok(refused);
         }
+        if let Some(phone) = &user.phone_number {
+            free_phone(&mut tx, user.tenant_id.inner(), phone, &user.id).await?;
+        }
         upsert(&mut *tx, user).await?;
         tx.commit().await?;
         Ok(InviteOutcome::Created)
@@ -288,7 +352,7 @@ impl UserRepository for PgUserRepository {
         let mut tx = self.pool.begin().await?;
         let row = sqlx::query_as::<_, UserRow>(
             r#"SELECT id, tenant_id, email, password_hash, first_name, last_name,
-                      roles, is_active, email_verified, phone_number,
+                      roles, is_active, email_verified, phone_number, phone_confirmed,
                       last_login_at, created_at, updated_at
                FROM identity.users WHERE id = $1 AND tenant_id = $2 FOR UPDATE"#
         )
@@ -315,7 +379,7 @@ impl UserRepository for PgUserRepository {
     async fn list_by_tenant(&self, tenant_id: &TenantId) -> anyhow::Result<Vec<User>> {
         let rows = sqlx::query_as::<_, UserRow>(
             r#"SELECT id, tenant_id, email, password_hash, first_name, last_name,
-                      roles, is_active, email_verified, phone_number,
+                      roles, is_active, email_verified, phone_number, phone_confirmed,
                       last_login_at, created_at, updated_at
                FROM identity.users WHERE tenant_id = $1 ORDER BY created_at ASC"#
         )
@@ -347,7 +411,7 @@ impl UserRepository for PgUserRepository {
 
         let row = sqlx::query_as::<_, UserRow>(
             r#"SELECT id, tenant_id, email, password_hash, first_name, last_name,
-                      roles, is_active, email_verified, phone_number,
+                      roles, is_active, email_verified, phone_number, phone_confirmed,
                       last_login_at, created_at, updated_at
                FROM identity.users WHERE id = $1 AND tenant_id = $2 FOR UPDATE"#
         )

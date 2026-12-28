@@ -1,11 +1,13 @@
 /** Server only: turns a verified Firebase sign-in into the session route's answer. */
 import {
   exchangeFirebaseToken,
+  exchangePlatformToken,
   IdentityError,
   invitationsForEmail,
+  isPlatformStaff,
   previewInvitation,
-  type ExchangeResult,
   type InvitationPreview,
+  type RefreshResult,
 } from "@/lib/identity-client";
 import { joinedPath, portalForRole, signInSentence } from "@/lib/invitations";
 
@@ -14,6 +16,7 @@ export interface VerifiedUser {
   email: string;
   emailVerified: boolean;
   claimRole?: string;
+  provider?: string;
 }
 
 export interface SignInRequest {
@@ -23,19 +26,28 @@ export interface SignInRequest {
   invitationToken?: string;
   acceptInvitationId?: string;
   vendorCompany?: string;
+  /** The answer of someone who was asked. Absent until then. */
+  area?: "company" | "platform";
 }
 
 export interface SignInAnswer {
   status: number;
   body: Record<string, unknown>;
   /** Present only when the person is signed in. */
-  tokens?: ExchangeResult;
+  tokens?: RefreshResult;
 }
 
 const refuse = (status: number, code: string, extra: Record<string, unknown> = {}): SignInAnswer => ({
   status,
   body: { error: code, code, ...extra },
 });
+
+const refusePlainly = (code: string): SignInAnswer => ({
+  status: 403,
+  body: { error: signInSentence(403, code), code },
+});
+
+const UNAVAILABLE = "Service temporarily unavailable. Please try again.";
 
 const isOpen = (p: InvitationPreview | null) => p?.state.toLowerCase() === "open";
 
@@ -47,6 +59,7 @@ const REASONS = [
   "email_in_use",
   "signup_closed",
   "signup_busy",
+  "company_closed",
 ];
 
 export async function signIn(user: VerifiedUser, request: SignInRequest): Promise<SignInAnswer> {
@@ -54,6 +67,13 @@ export async function signIn(user: VerifiedUser, request: SignInRequest): Promis
   const joining = Boolean(invitationToken || acceptInvitationId || vendorCompany);
   // Joining gives a new person a place in a company, so the address must be proven.
   if (joining && !user.emailVerified) return refuse(403, "EMAIL_NOT_VERIFIED");
+
+  // Settled before the company exchange, which may create a company for the address.
+  if (!joining) {
+    const byGoogle = user.provider === "google.com" && user.emailVerified;
+    if (request.area === "platform") return byGoogle ? enterPlatform(user) : refusePlainly("PLATFORM_REFUSED");
+    if (!request.area && byGoogle && (await mayEnterPlatform(user.email))) return refuse(409, "CHOOSE_AREA");
+  }
 
   try {
     let invitation: InvitationPreview | null = null;
@@ -101,8 +121,34 @@ export async function signIn(user: VerifiedUser, request: SignInRequest): Promis
   }
 }
 
+/** A lookup that fails must not stop anyone signing in to their company. */
+async function mayEnterPlatform(email: string): Promise<boolean> {
+  try {
+    return await isPlatformStaff(email);
+  } catch (err) {
+    console.error("[session] platform lookup failed", err);
+    return false;
+  }
+}
+
+async function enterPlatform(user: VerifiedUser): Promise<SignInAnswer> {
+  try {
+    const tokens = await exchangePlatformToken({
+      firebase_uid:   user.uid,
+      email:          user.email,
+      email_verified: user.emailVerified,
+      provider:       user.provider!,
+    });
+    return { status: 200, body: { ok: true, next: "/admin/platform" }, tokens };
+  } catch (err) {
+    console.error("[session] platform sign-in failed", err);
+    if (err instanceof IdentityError && err.status === 403) return refusePlainly("PLATFORM_REFUSED");
+    return { status: 502, body: { error: UNAVAILABLE } };
+  }
+}
+
 async function failure(err: unknown, user: VerifiedUser, invitationToken?: string): Promise<SignInAnswer> {
-  const unavailable = { status: 502, body: { error: "Service temporarily unavailable. Please try again." } };
+  const unavailable = { status: 502, body: { error: UNAVAILABLE } };
   if (!(err instanceof IdentityError)) {
     console.error("[session] identity exchange threw", err);
     return unavailable;
@@ -129,6 +175,7 @@ async function failure(err: unknown, user: VerifiedUser, invitationToken?: strin
     }
     const reason = REASONS.find((r) => err.message.includes(r));
     if (reason) code = reason.toUpperCase();
+    if (reason === "company_closed") return refusePlainly(code);
 
     // Identity says "gone" for another address too. Still open means it was the address.
     if (reason === "invitation_gone" && invitationToken) {

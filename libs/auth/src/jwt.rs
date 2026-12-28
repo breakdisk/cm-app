@@ -38,7 +38,18 @@ impl JwtService {
     /// by a second and expects rejection is testing the leeway, not the expiry.
     pub const CLOCK_SKEW_LEEWAY_SECS: u64 = 60;
 
+    /// Validates a company access token. Platform staff tokens are refused.
     pub fn validate_access_token(&self, token: &str) -> Result<TokenData<Claims>, AuthError> {
+        let data = self.validate_any_access_token(token)?;
+        if data.claims.platform {
+            return Err(AuthError::TokenInvalid("not a company token".into()));
+        }
+        Ok(data)
+    }
+
+    /// Validates an access token of either kind. The caller must look at
+    /// `claims.platform` and decide which it admits.
+    pub fn validate_any_access_token(&self, token: &str) -> Result<TokenData<Claims>, AuthError> {
         let mut validation = Validation::new(Algorithm::HS256);
         validation.validate_exp = true;
         validation.leeway = Self::CLOCK_SKEW_LEEWAY_SECS;

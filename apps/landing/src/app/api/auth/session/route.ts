@@ -11,6 +11,7 @@ import { signIn, type SignInRequest } from "@/lib/session-exchange";
  *   1. Client (login page) finishes Firebase sign-in, gets an `idToken`.
  *   2. Client POSTs {idToken, role, partnerSlug?, partnerSig?} here, plus
  *      {invitationToken | acceptInvitationId} to join or {vendorCompany} to apply.
+ *      Platform staff are answered CHOOSE_AREA and send it again with {area}.
  *   3. We verify the idToken against Firebase Admin.
  *   4. We hit identity `/v1/internal/auth/exchange-firebase` with the verified
  *      user context to mint a LogisticOS JWT pair. Identity handles lazy
@@ -50,7 +51,7 @@ export async function POST(req: NextRequest) {
 
   const { idToken, ...request } = body;
   const out = await signIn(
-    { uid: session.uid, email: session.email, emailVerified: session.emailVerified, claimRole: session.role },
+    { uid: session.uid, email: session.email, emailVerified: session.emailVerified, claimRole: session.role, provider: session.provider },
     request,
   );
   const res = NextResponse.json(out.body, { status: out.status });

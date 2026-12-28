@@ -68,6 +68,8 @@ export interface UserIdentity {
   tenant_id:  string | null;
   /** The tenant's billing currency, when the token carries one. */
   currency?:  string | null;
+  /** A session of CargoMarket's own staff, which has no company. */
+  platform?:  boolean;
 }
 
 export interface PermissionsHook {

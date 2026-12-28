@@ -86,6 +86,19 @@ impl World {
         .bind(Uuid::new_v4()).bind(tenant).bind(email).execute(&self.pool).await.expect("user");
     }
 
+    async fn by_platform(&self, id: Uuid) {
+        sqlx::query("UPDATE identity.invitations SET by_platform = TRUE WHERE id = $1")
+            .bind(id).execute(&self.pool).await.expect("by platform");
+    }
+
+    async fn admin(&self, tenant: Uuid, role: &str) {
+        sqlx::query(
+            "INSERT INTO identity.users (id, tenant_id, email, password_hash, first_name, last_name, roles, email_verified)
+             VALUES ($1, $2, $3, 'x', 'F', 'L', ARRAY[$4], TRUE)",
+        )
+        .bind(Uuid::new_v4()).bind(tenant).bind(email()).bind(role).execute(&self.pool).await.expect("admin");
+    }
+
     async fn users_with(&self, email: &str) -> i64 {
         sqlx::query_scalar("SELECT COUNT(*) FROM identity.users WHERE lower(email) = lower($1)")
             .bind(email).fetch_one(&self.pool).await.expect("count")
@@ -249,6 +262,10 @@ async fn an_invitation_that_is_not_open_for_this_address_is_gone() {
     sqlx::query("UPDATE identity.tenants SET is_active = FALSE WHERE id = $1")
         .bind(t).execute(&w.pool).await.expect("suspend");
     assert!(matches!(w.accept(inv.id, &e, &uid()).await, AcceptOutcome::Gone), "suspended company");
+
+    sqlx::query("UPDATE identity.tenants SET is_active = TRUE, status = 'suspended' WHERE id = $1")
+        .bind(t).execute(&w.pool).await.expect("suspend by status");
+    assert!(matches!(w.accept(inv.id, &e, &uid()).await, AcceptOutcome::Gone), "suspended by status");
     assert_eq!(w.users_with(&e).await, 0);
 }
 
@@ -286,6 +303,113 @@ async fn vendor_sign_up_is_off_until_switched_on() {
     let tenant = w.tenants.find_by_id(&t).await.expect("find").expect("tenant");
     w.tenants.save(&tenant).await.expect("save");
     assert!(w.tenants.vendor_signup_enabled(&t).await.expect("read"));
+}
+
+// ── Invitations the platform sent ────────────────────────────────────────────
+
+#[tokio::test]
+async fn a_platform_invitation_ends_when_the_company_has_an_admin() {
+    let Some(w) = world().await else { return };
+    for role in ["admin", "tenant_admin"] {
+        let t = w.tenant().await;
+        let e = email();
+        let (inv, token) = w.invite(t, &e, "tenant_admin").await.expect("invited");
+        w.by_platform(inv.id).await;
+        assert_eq!(w.service.preview(&token).await.expect("preview").state, InvitationState::Open);
+        w.admin(t, role).await;
+        assert_eq!(w.service.preview(&token).await.expect("preview").state, InvitationState::Cancelled, "{role}");
+        assert!(w.service.for_email(&e).await.expect("open").is_empty(), "{role}");
+        assert!(matches!(w.accept(inv.id, &e, &uid()).await, AcceptOutcome::Gone), "{role}");
+        assert_eq!(w.users_with(&e).await, 0, "{role}");
+    }
+}
+
+#[tokio::test]
+async fn an_admin_who_is_switched_off_does_not_count() {
+    let Some(w) = world().await else { return };
+    let t = w.tenant().await;
+    let e = email();
+    let (inv, _) = w.invite(t, &e, "tenant_admin").await.expect("invited");
+    w.by_platform(inv.id).await;
+    w.admin(t, "tenant_admin").await;
+    sqlx::query("UPDATE identity.users SET is_active = FALSE WHERE tenant_id = $1")
+        .bind(t).execute(&w.pool).await.expect("off");
+    let AcceptOutcome::Joined(user) = w.accept(inv.id, &e, &uid()).await else { panic!("not joined") };
+    assert_eq!(user.roles, ["tenant_admin"]);
+}
+
+#[tokio::test]
+async fn a_platform_invitation_ends_when_its_address_joins_the_platform() {
+    let Some(w) = world().await else { return };
+    for active in [true, false] {
+        let t = w.tenant().await;
+        let e = email();
+        let (inv, _) = w.invite(t, &e, "tenant_admin").await.expect("invited");
+        w.by_platform(inv.id).await;
+        sqlx::query("INSERT INTO identity.platform_staff (email, level, active) VALUES ($1, 'reviewer', $2)")
+            .bind(&e).bind(active).execute(&w.pool).await.expect("staff");
+        let outcome = w.accept(inv.id, &e, &uid()).await;
+        if active {
+            assert!(matches!(outcome, AcceptOutcome::Gone), "{outcome:?}");
+        } else {
+            assert!(matches!(outcome, AcceptOutcome::Joined(_)), "{outcome:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_ordinary_invitation_is_not_affected() {
+    let Some(w) = world().await else { return };
+    let t = w.tenant().await;
+    w.admin(t, "tenant_admin").await;
+    let e = email();
+    let (inv, _) = w.invite(t, &e, "tenant_admin").await.expect("invited");
+    assert!(matches!(w.accept(inv.id, &e, &uid()).await, AcceptOutcome::Joined(_)));
+}
+
+#[tokio::test]
+async fn two_platform_invitations_accepted_at_once_give_one_admin() {
+    let Some(w) = world().await else { return };
+    for _ in 0..10 {
+        let t = w.tenant().await;
+        let (a, b) = (email(), email());
+        let (one, _) = w.invite(t, &a, "tenant_admin").await.expect("a");
+        let (two, _) = w.invite(t, &b, "tenant_admin").await.expect("b");
+        w.by_platform(one.id).await;
+        w.by_platform(two.id).await;
+        let (x, y) = (uid(), uid());
+        let (x, y) = tokio::join!(w.accept(one.id, &a, &x), w.accept(two.id, &b, &y));
+        assert!(matches!(x, AcceptOutcome::Joined(_)) != matches!(y, AcceptOutcome::Joined(_)), "{x:?} / {y:?}");
+        assert_eq!(w.users_with(&a).await + w.users_with(&b).await, 1);
+    }
+}
+
+#[tokio::test]
+async fn the_company_does_not_see_or_change_a_platform_invitation() {
+    let Some(w) = world().await else { return };
+    let t = w.tenant().await;
+    let (inv, token) = w.invite(t, &email(), "tenant_admin").await.expect("invited");
+    w.by_platform(inv.id).await;
+    assert!(w.service.list(t, false).await.expect("list").is_empty());
+    assert!(matches!(w.service.find(t, inv.id).await, Err(AppError::NotFound { .. })));
+    assert!(matches!(w.service.renew(t, inv.id).await, Err(AppError::NotFound { .. })));
+    assert!(matches!(w.service.cancel(t, inv.id).await, Err(AppError::NotFound { .. })));
+    assert_eq!(w.service.preview(&token).await.expect("untouched").state, InvitationState::Open);
+}
+
+#[tokio::test]
+async fn the_company_can_invite_an_address_the_platform_had_invited() {
+    let Some(w) = world().await else { return };
+    let t = w.tenant().await;
+    let e = email();
+    let (theirs, _) = w.invite(t, &e, "tenant_admin").await.expect("invited");
+    w.by_platform(theirs.id).await;
+    w.admin(t, "tenant_admin").await;
+    let (own, _) = w.invite(t, &e, "finance").await.expect("own");
+    let theirs = w.repo.find_by_id(theirs.id).await.expect("read").expect("kept");
+    assert!(theirs.by_platform && theirs.cancelled_at.is_some());
+    let listed = w.service.list(t, false).await.expect("list");
+    assert_eq!(listed.iter().map(|i| i.id).collect::<Vec<_>>(), [own.id]);
 }
 
 // ── Signing in ───────────────────────────────────────────────────────────────
