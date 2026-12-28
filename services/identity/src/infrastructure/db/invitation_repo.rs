@@ -22,7 +22,7 @@ impl PgInvitationRepository {
 }
 
 #[derive(sqlx::FromRow)]
-struct Row {
+pub(super) struct Row {
     id:           Uuid,
     tenant_id:    Uuid,
     email:        String,
@@ -38,6 +38,8 @@ struct Row {
     accepted_by:  Option<Uuid>,
     cancelled_at: Option<DateTime<Utc>>,
     created_at:   DateTime<Utc>,
+    by_platform:  bool,
+    void:         bool,
 }
 
 impl From<Row> for Invitation {
@@ -48,22 +50,42 @@ impl From<Row> for Invitation {
             store_name: r.store_name, token_hash: r.token_hash, invited_by: r.invited_by,
             expires_at: r.expires_at, accepted_at: r.accepted_at, accepted_by: r.accepted_by,
             cancelled_at: r.cancelled_at, created_at: r.created_at,
+            by_platform: r.by_platform, void: r.void,
         }
     }
 }
 
-const COLUMNS: &str = "id, tenant_id, email, role, first_name, last_name, phone, store_name, \
-    token_hash, invited_by, expires_at, accepted_at, accepted_by, cancelled_at, created_at";
-const PENDING: &str = "accepted_at IS NULL AND cancelled_at IS NULL";
+// `void`: a platform invitation stops counting once the company has an admin,
+// or its address belongs to active platform staff.
+pub(super) const COLUMNS: &str = "id, tenant_id, email, role, first_name, last_name, phone, store_name, \
+    token_hash, invited_by, expires_at, accepted_at, accepted_by, cancelled_at, created_at, by_platform, \
+    (by_platform AND ( \
+        EXISTS (SELECT 1 FROM identity.users u \
+                 WHERE u.tenant_id = invitations.tenant_id AND u.is_active \
+                   AND u.roles && ARRAY['admin','tenant_admin']::text[]) \
+        OR EXISTS (SELECT 1 FROM identity.platform_staff s \
+                    WHERE s.active AND s.email = invitations.email))) AS void";
+pub(super) const PENDING: &str = "accepted_at IS NULL AND cancelled_at IS NULL";
 
-/// Locks the address of a company's invitation; `false` when it has none such.
+/// Held while a company gets an admin. Sign-ups in that company are not held up.
+pub(super) async fn lock_company(tx: &mut Transaction<'_, Postgres>, tenant_id: Uuid) -> anyhow::Result<()> {
+    sqlx::query("SELECT 1 FROM identity.tenants WHERE id = $1 FOR NO KEY UPDATE")
+        .bind(tenant_id)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+/// Locks the address of a company's own invitation; `false` when it has none such.
 async fn lock_address_of(tx: &mut Transaction<'_, Postgres>, tenant_id: Uuid, id: Uuid) -> anyhow::Result<bool> {
     let email: Option<String> =
-        sqlx::query_scalar("SELECT email FROM identity.invitations WHERE id = $1 AND tenant_id = $2")
-            .bind(id)
-            .bind(tenant_id)
-            .fetch_optional(&mut **tx)
-            .await?;
+        sqlx::query_scalar(
+            "SELECT email FROM identity.invitations WHERE id = $1 AND tenant_id = $2 AND NOT by_platform",
+        )
+        .bind(id)
+        .bind(tenant_id)
+        .fetch_optional(&mut **tx)
+        .await?;
     let Some(email) = email else { return Ok(false) };
     lock_email(tx, &email).await?;
     Ok(true)
@@ -77,10 +99,11 @@ impl InvitationRepository for PgInvitationRepository {
         if !holders_of(&mut tx, &new.email).await?.is_empty() {
             return Ok(CreateOutcome::EmailTaken);
         }
-        // An expired one still occupies the unique index.
+        // An expired one still occupies the unique index, and so does a platform
+        // one: whoever gets here manages users, so the company has an admin.
         sqlx::query(&format!(
             "UPDATE identity.invitations SET cancelled_at = now() \
-             WHERE tenant_id = $1 AND email = $2 AND expires_at <= now() AND {PENDING}"
+             WHERE tenant_id = $1 AND email = $2 AND (expires_at <= now() OR by_platform) AND {PENDING}"
         ))
         .bind(new.tenant_id)
         .bind(&new.email)
@@ -117,7 +140,7 @@ impl InvitationRepository for PgInvitationRepository {
 
     async fn find(&self, tenant_id: Uuid, id: Uuid) -> anyhow::Result<Option<Invitation>> {
         let row = sqlx::query_as::<_, Row>(&format!(
-            "SELECT {COLUMNS} FROM identity.invitations WHERE id = $1 AND tenant_id = $2"
+            "SELECT {COLUMNS} FROM identity.invitations WHERE id = $1 AND tenant_id = $2 AND NOT by_platform"
         ))
         .bind(id)
         .bind(tenant_id)
@@ -147,7 +170,7 @@ impl InvitationRepository for PgInvitationRepository {
     async fn list_open(&self, tenant_id: Uuid, vendor: bool) -> anyhow::Result<Vec<Invitation>> {
         let rows = sqlx::query_as::<_, Row>(&format!(
             "SELECT {COLUMNS} FROM identity.invitations \
-             WHERE tenant_id = $1 AND (role = $2) = $3 AND {PENDING} ORDER BY created_at"
+             WHERE tenant_id = $1 AND (role = $2) = $3 AND NOT by_platform AND {PENDING} ORDER BY created_at"
         ))
         .bind(tenant_id)
         .bind(VENDOR_ROLE)
@@ -165,7 +188,8 @@ impl InvitationRepository for PgInvitationRepository {
         .bind(email)
         .fetch_all(&self.pool)
         .await?;
-        Ok(rows.into_iter().map(Into::into).collect())
+        let now = Utc::now();
+        Ok(rows.into_iter().map(Invitation::from).filter(|i| i.state(now) == InvitationState::Open).collect())
     }
 
     async fn renew(
@@ -181,7 +205,7 @@ impl InvitationRepository for PgInvitationRepository {
         }
         let row = sqlx::query_as::<_, Row>(&format!(
             "UPDATE identity.invitations SET token_hash = $3, expires_at = $4 \
-             WHERE id = $1 AND tenant_id = $2 AND {PENDING} RETURNING {COLUMNS}"
+             WHERE id = $1 AND tenant_id = $2 AND NOT by_platform AND {PENDING} RETURNING {COLUMNS}"
         ))
         .bind(id)
         .bind(tenant_id)
@@ -200,7 +224,7 @@ impl InvitationRepository for PgInvitationRepository {
         }
         let done = sqlx::query(&format!(
             "UPDATE identity.invitations SET cancelled_at = now() \
-             WHERE id = $1 AND tenant_id = $2 AND {PENDING}"
+             WHERE id = $1 AND tenant_id = $2 AND NOT by_platform AND {PENDING}"
         ))
         .bind(id)
         .bind(tenant_id)
@@ -221,6 +245,17 @@ impl InvitationRepository for PgInvitationRepository {
         let email = email.trim().to_lowercase();
         let mut tx = self.pool.begin().await?;
         lock_email(&mut tx, &email).await?;
+        // Neither changes, so both are read before the locks they decide on.
+        let fixed: Option<(Uuid, String)> =
+            sqlx::query_as("SELECT tenant_id, role FROM identity.invitations WHERE id = $1")
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        let Some((tenant_id, role)) = fixed else { return Ok(AcceptOutcome::Gone) };
+        if role == "tenant_admin" {
+            lock_company(&mut tx, tenant_id).await?;
+        }
+        // Read after the locks, so `void` sees what was committed while waiting.
         let row = sqlx::query_as::<_, Row>(&format!(
             "SELECT {COLUMNS} FROM identity.invitations WHERE id = $1 FOR UPDATE"
         ))

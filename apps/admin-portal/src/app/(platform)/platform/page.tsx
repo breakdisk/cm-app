@@ -10,7 +10,7 @@ import { GlassCard } from "@/components/ui/glass-card";
 import { NeonBadge } from "@/components/ui/neon-badge";
 import { platformApi, type CompanyRow } from "@/lib/api/platform";
 import { cn } from "@/lib/design-system/cn";
-import { utcDay, type CompanyState } from "@/lib/platform/view";
+import { adminHelp, utcDay, type CompanyState } from "@/lib/platform/view";
 
 const TABS = [
   { key: "waiting", state: "under_review" },
@@ -66,6 +66,8 @@ export default function CompaniesPage() {
       {c.trial_ended && <NeonBadge variant="amber">{t("list.trialEnded")}</NeonBadge>}
     </span>
   );
+  const noAdmin = (c: CompanyRow) =>
+    adminHelp(c, me.level) !== "none" && <NeonBadge variant="amber">{t("admin.badge")}</NeonBadge>;
   const since = (c: CompanyRow) => utcDay(c.submitted_at ?? c.created_at, locale);
 
   return (
@@ -116,6 +118,7 @@ export default function CompaniesPage() {
                   <span className="flex flex-wrap items-center gap-2">
                     <span className="min-w-0 break-words font-medium text-white">{c.name}</span>
                     <StateBadge state={c.state} />
+                    {noAdmin(c)}
                   </span>
                   <span className="block">{t("list.plan")}: {t(`plans.${c.plan}`)}</span>
                   <span className="block">{t("list.trial")}: {trial(c)}</span>
@@ -139,7 +142,9 @@ export default function CompaniesPage() {
                     <td className="px-4 py-3 [overflow-wrap:anywhere]">
                       <Link href={`/platform/companies/${c.id}`} className={cn(link, "inline-flex min-h-10 items-center")}>{c.name}</Link>
                     </td>
-                    <td className="px-4 py-3"><StateBadge state={c.state} /></td>
+                    <td className="px-4 py-3">
+                      <span className="flex flex-wrap items-center gap-1"><StateBadge state={c.state} />{noAdmin(c)}</span>
+                    </td>
                     <td className="px-4 py-3">{t(`plans.${c.plan}`)}</td>
                     <td className="px-4 py-3">{trial(c)}</td>
                     <td className="px-4 py-3">{c.staff_count}</td>

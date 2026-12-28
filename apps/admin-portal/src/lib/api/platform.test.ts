@@ -32,6 +32,26 @@ describe("platform requests", () => {
     await expect(api.platformApi.settings()).resolves.toEqual({ review_new_companies: true });
   });
 
+  const invite = { email: "ada@example.test", first_name: "Ada", last_name: "L", reason: "why" };
+  it.each([
+    ["invite", () => api.platformApi.inviteAdmin("c 1", invite), "POST", "", JSON.stringify(invite)],
+    ["renew", () => api.platformApi.renewAdminInvitation("c 1"), "POST", "/renew", undefined],
+    ["cancel", () => api.platformApi.cancelAdminInvitation("c 1"), "DELETE", "", undefined],
+  ])("%s an admin invitation", async (_name, send, method, end, body) => {
+    answer(200, { data: null });
+    await send();
+    const [url, init] = auth.authFetch.mock.calls[0];
+    expect(url.endsWith(`/v1/platform/companies/c%201/admin-invitation${end}`)).toBe(true);
+    expect(init).toEqual({ method, body });
+  });
+
+  it("keeps the code of a refusal", async () => {
+    answer(409, { error: { code: "HAS_ADMIN", message: "x" } });
+    await expect(api.platformApi.renewAdminInvitation("1")).rejects.toMatchObject({ kind: "conflict", code: "HAS_ADMIN" });
+    answer(409, "nonsense");
+    await expect(api.platformApi.renewAdminInvitation("1")).rejects.toMatchObject({ kind: "conflict", code: "" });
+  });
+
   it.each([
     [401, refused("x")],
     [403, refused("Forbidden: insufficient permissions for platform_refused")],

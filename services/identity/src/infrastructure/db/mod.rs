@@ -11,6 +11,7 @@ pub mod partner_membership_repo;
 pub mod invitation_repo;
 pub mod platform_staff_repo;
 pub mod platform_repo;
+mod admin_invitations;
 
 pub use tenant_repo::PgTenantRepository;
 pub use branding_repo::PgBrandingRepository;

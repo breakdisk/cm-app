@@ -19,7 +19,23 @@ export interface CompanyRow {
   created_at: string;
   submitted_at: string | null;
   staff_count: number;
+  /** Absent from an identity service that does not count them yet. */
+  admin_count?: number;
 }
+
+export interface AdminInvitation {
+  id: string;
+  email: string;
+  first_name: string;
+  last_name: string;
+  expires_at: string;
+  /** `cancelled`: the address has become platform staff. */
+  state: "open" | "expired" | "accepted" | "cancelled";
+}
+
+export interface InviteAdmin { email: string; first_name: string; last_name: string; reason: string }
+/** The token is answered once, for the link. */
+export interface IssuedAdminInvitation { invitation: AdminInvitation; token: string }
 
 export interface Company extends CompanyRow {
   owner_email: string;
@@ -38,7 +54,7 @@ export interface HistoryEntry {
   created_at: string;
 }
 
-export type CompanyDetail = Company & { history: HistoryEntry[] };
+export type CompanyDetail = Company & { admin_invitation?: AdminInvitation | null; history: HistoryEntry[] };
 /** `in_effect: false` is saved, and applies within about a minute. */
 export type Changed = Company & { in_effect: boolean };
 
@@ -55,8 +71,17 @@ export interface ApproveChoices { plan?: Plan; trial_ends_on?: string; currency?
 export interface Settings { review_new_companies: boolean }
 
 export class PlatformRefusal extends Error {
-  constructor(public status: number, public kind: RefusalKind) {
+  constructor(public status: number, public kind: RefusalKind, public code = "") {
     super(kind);
+  }
+}
+
+function bodyCode(body: string): string {
+  try {
+    const code = JSON.parse(body)?.error?.code;
+    return typeof code === "string" ? code : "";
+  } catch {
+    return "";
   }
 }
 
@@ -81,7 +106,7 @@ async function call<T>(path: string, method = "GET", body?: unknown): Promise<T>
     let kind = refusalKind(res.status, text);
     if (res.status === 401 && renewalUnavailable()) kind = "general";
     if (kind === "ended") leave();
-    throw new PlatformRefusal(res.status, kind);
+    throw new PlatformRefusal(res.status, kind, bodyCode(text));
   }
   return JSON.parse(text).data as T;
 }
@@ -107,6 +132,12 @@ export const platformApi = {
   reopen: (id: string, reason: string) => call<Changed>(`${company(id)}/reopen`, "POST", { reason }),
   setPlan: (id: string, body: { plan: Plan; trial_ends_on: string | null; reason: string }) =>
     call<Changed>(`${company(id)}/plan`, "PUT", body),
+
+  inviteAdmin: (id: string, body: InviteAdmin) =>
+    call<IssuedAdminInvitation>(`${company(id)}/admin-invitation`, "POST", body),
+  renewAdminInvitation: (id: string) =>
+    call<IssuedAdminInvitation>(`${company(id)}/admin-invitation/renew`, "POST"),
+  cancelAdminInvitation: (id: string) => call<null>(`${company(id)}/admin-invitation`, "DELETE"),
 
   staff: () => call<Person[]>("/staff"),
   addStaff: (email: string, level: Level) => call<Person>("/staff", "POST", { email, level }),

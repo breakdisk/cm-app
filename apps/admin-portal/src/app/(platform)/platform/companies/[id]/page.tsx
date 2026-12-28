@@ -6,6 +6,7 @@ import { useParams } from "next/navigation";
 import { useLocale, useTranslations } from "next-intl";
 import { button } from "@/components/dialog";
 import { CompanyActions } from "@/components/platform/company-actions";
+import { FirstAdmin } from "@/components/platform/first-admin";
 import { History } from "@/components/platform/history";
 import { useRefusalText } from "@/components/platform/session";
 import { StateBadge } from "@/components/platform/state-badge";
@@ -81,6 +82,7 @@ export default function CompanyPage() {
             <span className="min-w-0 break-words">{company.name}</span>
             <StateBadge state={company.state} />
           </h1>
+          <FirstAdmin company={company} onReload={reload} />
           <GlassCard>
             <h2 className="mb-3 font-heading text-base font-semibold text-white">{t("company.facts")}</h2>
             <dl className="grid gap-3 text-sm sm:grid-cols-2">
