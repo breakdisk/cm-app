@@ -7,9 +7,7 @@
   },
   "payouts": {
     "title": "Payouts",
-    "emptyHeading": "Your payout statements are not available here yet",
-    "emptyBody1": "This page used to show the platform account's balance, which is not yours, so it has been removed. Statements for your own deliveries will appear here once partner settlements are available.",
-    "emptyBody2": "For a question about a payment you are owed, contact your operations team."
+    "notice": "Statements to download are not available yet. For a question about a payment you are owed, contact your operations team."
   },
   "store": {
     "skip": "Skip to content",
@@ -258,6 +256,35 @@
       "failedFee": "Per failed attempt",
       "since": "In force since",
       "noRate": "No rate is in force."
+    }
+  },
+  "cardSales": {
+    "title": "Card sales",
+    "date": "Date",
+    "tracking": "Tracking number",
+    "paid": "Customer paid",
+    "commission": "Commission",
+    "share": "Your share",
+    "balance": "Balance ({currency})",
+    "empty": "No card sales yet.",
+    "loading": "Loading…",
+    "loadFailed": "Card sales could not be loaded.",
+    "retry": "Try again",
+    "halfNote": "A hyphen means the other part of that sale is on another page.",
+    "notHere": "not on this page",
+    "none": "none",
+    "pages": "Card sales pages",
+    "previous": "Previous",
+    "next": "Next",
+    "pageOf": "Page {page} of {pages}",
+    "type": {
+      "card_sale": "Card sale",
+      "commission": "Commission",
+      "refund": "Refund",
+      "commission_returned": "Commission returned",
+      "adjustment": "Adjustment",
+      "payout": "Payout",
+      "commission_paid_in": "Commission paid in"
     }
   }
 }

@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { PackageOpen, Plus, RefreshCw, Search } from "lucide-react";
 import { GlassCard } from "@/components/ui/glass-card";
-import { boxOrdersApi } from "@/lib/api/box-orders";
+import { boxOrdersApi, paymentLabel } from "@/lib/api/box-orders";
 import { getAccessToken } from "@/lib/auth/auth-fetch";
 import {
   ORDER_STATES, addressText, backAtPickup, boxesText, companyCurrency, errorText, formatDay, hasRefund, money, stateLabel,
@@ -22,6 +22,10 @@ type Open =
   | null;
 
 type List = { data: BoxOrder[]; total: number } | "unavailable" | { error: string } | null;
+
+/** The different ways the boxes of one order are paid. */
+const boxPayments = (order: BoxOrder) =>
+  Array.from(new Set(order.boxes.map((b) => paymentLabel(b.payment)).filter(Boolean))).join(", ");
 
 export function BoxOrdersView({ loadPartners }: { loadPartners: () => Promise<PartnerChoice[]> }) {
   const [list, setList] = useState<List>(null);
@@ -120,8 +124,16 @@ export function BoxOrdersView({ loadPartners }: { loadPartners: () => Promise<Pa
                       </button>
                     </td>
                     <td className="px-3 py-2 font-mono">{o.customer_phone}</td>
-                    <td className="px-3 py-2">{boxesText(o.boxes)}</td>
-                    <td className="px-3 py-2 font-mono">{o.packing ? money(o.packing.total_cents, o.currency) : "None"}</td>
+                    <td className="px-3 py-2">
+                      {boxesText(o.boxes)}
+                      {boxPayments(o) && <span className="block text-xs text-white/50">{boxPayments(o)}</span>}
+                    </td>
+                    <td className="px-3 py-2 font-mono">
+                      {o.packing ? money(o.packing.total_cents, o.currency) : "None"}
+                      {paymentLabel(o.packing?.payment) && (
+                        <span className="block font-sans text-xs text-white/50">{paymentLabel(o.packing?.payment)}</span>
+                      )}
+                    </td>
                     <td className="px-3 py-2">{stateLabel(o.state)}</td>
                     <td className="px-3 py-2">{formatDay(o.visit_on)}</td>
                     <td className="px-3 py-2">{formatDay(o.price_holds_until)}</td>
@@ -235,6 +247,11 @@ function DetailDialog({ initial, onClose, onReady, onChanged }: {
                 )}
               </span>
               <span className="break-all font-mono">{b.tracking_number ?? (b.shipment_id ? "Sent" : "Not sent yet")}</span>
+              {b.payment && paymentLabel(b.payment) && (
+                <span className="basis-full text-white/50">
+                  {paymentLabel(b.payment)} · {money(b.payment.amount_cents, order.currency)}
+                </span>
+              )}
             </li>
           ))}
         </ul>
@@ -252,6 +269,12 @@ function DetailDialog({ initial, onClose, onReady, onChanged }: {
           <div className="flex justify-between gap-3 border-t border-glass-border pt-1 font-semibold text-white">
             <span>Total</span><span className="font-mono">{money(order.packing.total_cents, order.currency)}</span>
           </div>
+          {paymentLabel(order.packing.payment) && (
+            <div className="flex justify-between gap-3">
+              <span className="text-white/40">Payment</span>
+              <span>{paymentLabel(order.packing.payment)}</span>
+            </div>
+          )}
           {order.packing.tracking_number && <p className="break-all font-mono text-white/40">Tracking number {order.packing.tracking_number}</p>}
           {!hasRefund(order) && (
             <p className="text-white/40">{order.taken_off_shipping ? "Taken off the shipping price." : "Shipping is paid separately."}</p>

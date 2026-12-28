@@ -11,6 +11,7 @@ import io.logisticos.driver.core.network.service.HomeMoveApiService
 import io.logisticos.driver.feature.pickup.data.BoxChoices
 import io.logisticos.driver.feature.pickup.data.BoxPricing
 import io.logisticos.driver.feature.pickup.data.PickupRepository
+import io.logisticos.driver.feature.pickup.ui.priceLine
 import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
@@ -133,9 +134,36 @@ class PickupRepriceTest {
 
     @Test
     fun `nothing to collect, nothing to reprice`() = runTest {
-        task.value = task.value.copy(pickupDueCents = 0, pickupPaidOnline = true)
+        task.value = task.value.copy(pickupDueCents = 0)
         val vm = PickupViewModel(repo, location, home)
         vm.load("t1")
         assertFalse(vm.uiState.value.canReprice)
+    }
+
+    @Test
+    fun `a box paid online can be given another size`() = runTest {
+        task.value = task.value.copy(pickupDueCents = 0, pickupPaidOnline = true)
+        val vm = PickupViewModel(repo, location, home)
+        vm.load("t1")
+        assertTrue(vm.uiState.value.canReprice)
+        vm.openReprice()
+        assertEquals("pop-1", vm.uiState.value.reprice!!.popId)
+    }
+
+    private fun line(total: Long, due: Long? = null, paid: Long? = null) =
+        priceLine(BoxPriceData(total, "AED", dueCents = due, paidCents = paid))
+
+    @Test
+    fun `the new price says what is collected or goes back to the card`() {
+        assertEquals(
+            "New price AED 600.00 · paid by card AED 485.00 · collect AED 115.00",
+            line(60_000, due = 11_500, paid = 48_500),
+        )
+        assertEquals("AED 85.00 goes back to the customer's card", line(40_000, due = 0, paid = 48_500))
+        assertEquals("New price AED 485.00 · paid by card AED 485.00 · collect nothing", line(48_500, due = 0, paid = 48_500))
+        assertEquals("New price AED 600.00 · collect AED 600.00", line(60_000, due = 60_000, paid = 0))
+        assertEquals("New price AED 600.00 · nothing to collect", line(60_000, due = 0))
+        // An older server sends neither: nothing is added.
+        assertNull(line(60_000))
     }
 }

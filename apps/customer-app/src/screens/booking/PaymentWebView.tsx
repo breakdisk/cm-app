@@ -39,6 +39,10 @@ interface PaymentWebViewScreenProps {
       /** UUID from `ShipmentResponse.id` — used to recognize the gateway's
        *  return redirect and to hand off to the polling screen. */
       shipmentId: string;
+      /** A box order's payment: the return goes to its own screen. */
+      orderId?: string;
+      /** Passed on for a ready box's confirmation. */
+      confirm?: { day: string; phone: string };
     };
   };
   navigation: any;
@@ -46,7 +50,7 @@ interface PaymentWebViewScreenProps {
 
 export function PaymentWebViewScreen({ route, navigation }: PaymentWebViewScreenProps) {
   const insets = useSafeAreaInsets();
-  const { checkoutUrl, shipmentId } = route.params;
+  const { checkoutUrl, shipmentId, orderId, confirm } = route.params;
   // Guards against firing the hand-off twice — NI's checkout can touch the
   // return_url path more than once while it settles (e.g. an intermediate
   // 3DS bounce), and onNavigationStateChange fires on every navigation.
@@ -56,9 +60,10 @@ export function PaymentWebViewScreen({ route, navigation }: PaymentWebViewScreen
     if (handedOff.current) return;
     if (navState.url.includes("/payment/return") && navState.url.includes(`shipment_id=${shipmentId}`)) {
       handedOff.current = true;
-      navigation.replace("BookingConfirmationPending", { shipmentId });
+      if (orderId) navigation.replace("BoxPayment", { orderId, shipmentId, confirm });
+      else navigation.replace("BookingConfirmationPending", { shipmentId });
     }
-  }, [navigation, shipmentId]);
+  }, [navigation, shipmentId, orderId, confirm]);
 
   return (
     <View style={styles.container}>

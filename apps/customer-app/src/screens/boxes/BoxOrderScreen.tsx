@@ -8,7 +8,9 @@ import type { RootState } from '../../store';
 import AddressInput from '../booking/AddressInput';
 import { CountryPickerRN } from '../booking/BookingScreen';
 import { DayPicker } from '../booking/DayPicker';
-import { createBoxOrder, getPackingOffers, refusalCode, type PackingPartner } from '../../services/api/boxOrders';
+import {
+  createBoxOrder, getPackingOffers, refusalCode, type PackingPartner, type PaymentMethod,
+} from '../../services/api/boxOrders';
 import { money } from '../../services/api/price';
 import { getMyTenant } from '../../services/api/tenant';
 import { COUNTRY_FOR_CURRENCY } from '../../services/api/move';
@@ -16,6 +18,7 @@ import { hasPostalCodes } from '../move/intakeDetails';
 import { NoPlaceError, currentPlace, pinFits, type Place } from '../../lib/currentPlace';
 import { makeIdempotencyKey } from '../../utils/idempotency';
 import { addDays, dayKey, dayLabel } from '../../utils/localDate';
+import { PayChoice, bankPage } from './PayChoice';
 import { Button, Card, Choice, Failed, Loading, Notice, Rows, Screen, Stepper, s } from './ui';
 
 const MAX_BOXES = 20;
@@ -26,6 +29,10 @@ const partnerKey = (p: PackingPartner) => `${p.carrier_id}|${p.origin_name}`;
 export function BoxOrderScreen({ route }: { route?: any }) {
   const navigation = useNavigation<any>();
   const prefill = route?.params?.prefill ?? {};
+  /** "Order again": what the ended order held, by size id and extra name. */
+  const again: {
+    carrier_id: string; origin_name: string; sizes: Record<string, number>; extras: Record<string, number>;
+  } | undefined = route?.params?.again;
   const auth = useSelector((state: RootState) => state.auth);
 
   const [name, setName] = useState<string>(prefill.from_name ?? auth.name ?? '');
@@ -37,10 +44,15 @@ export function BoxOrderScreen({ route }: { route?: any }) {
   const [visitOn, setVisitOn] = useState<string | null>(null);
 
   // ── The pin: where the customer is now ─────────────────────────────────────
-  const [place, setPlace] = useState<Place | null>(null);
+  const [place, setPlace] = useState<Place | null>(prefill.pin_lat != null && prefill.pin_lng != null ? {
+    lat: prefill.pin_lat, lng: prefill.pin_lng, line1: prefill.from_line ?? '', city: prefill.from_city ?? '',
+    zip: prefill.from_zip ?? '', country: prefill.from_country ?? '',
+  } : null);
   const [locating, setLocating] = useState(false);
   const [placeError, setPlaceError] = useState<string | null>(null);
   const pin = place && pinFits(place, { line1: street, city, country }) ? place : null;
+  /** The pin brought over by "Order again", not where the phone is now. */
+  const lastPin = useRef(prefill.pin_lat != null ? place : null);
   // Typed while the phone was still looking: what was typed stays.
   const typed = useRef(false);
   typed.current = !!(street.trim() || city.trim());
@@ -104,6 +116,21 @@ export function BoxOrderScreen({ route }: { route?: any }) {
   const [extras, setExtras] = useState<Record<string, number>>({});
   const partner = partners.find((p) => partnerKey(p) === picked) ?? (partners.length === 1 ? partners[0] : null);
 
+  // Filled in once, with what is still offered. Prices are today's.
+  const refilled = useRef(false);
+  useEffect(() => {
+    if (!again || refilled.current) return;
+    const same = current?.partners?.find((p) => p.carrier_id === again.carrier_id && p.origin_name === again.origin_name);
+    if (!same) return;
+    refilled.current = true;
+    setPicked(partnerKey(same));
+    setCounts(Object.fromEntries(same.sizes.filter((z) => again.sizes[z.id]).map((z) => [z.id, again.sizes[z.id]])));
+    setExtras(Object.fromEntries(same.extras.filter((e) => again.extras[e.name]).map((e) => [e.id, again.extras[e.name]])));
+  }, [current]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const [method, setMethod] = useState<PaymentMethod>('cash');
+  const byCard = !!partner?.card_available && method === 'card';
+
   const boxes = (partner?.sizes ?? []).filter((z) => counts[z.id] > 0);
   const chosenExtras = (partner?.extras ?? []).filter((e) => extras[e.id] > 0);
   const boxCount = boxes.reduce((sum, z) => sum + counts[z.id], 0);
@@ -120,6 +147,8 @@ export function BoxOrderScreen({ route }: { route?: any }) {
 
   // ── Order ──────────────────────────────────────────────────────────────────
   const [sending, setSending] = useState(false);
+  const here = useRef(true);
+  useEffect(() => { here.current = true; return () => { here.current = false; }; }, []);
   const [notice, setNotice] = useState<string | null>(null);
   const key = useRef(makeIdempotencyKey());
   const sentBody = useRef<string | null>(null);
@@ -153,6 +182,7 @@ export function BoxOrderScreen({ route }: { route?: any }) {
       customer_phone: phone.trim(),
       customer_email: auth.email ?? undefined,
       expected_total_cents: total,
+      ...(partner.card_available ? { payment_method: method } : {}),
     };
     // The same order again (answer lost) keeps its key.
     const text = JSON.stringify(body);
@@ -160,8 +190,19 @@ export function BoxOrderScreen({ route }: { route?: any }) {
     sentBody.current = text;
     try {
       const order = await createBoxOrder({ ...body, idempotency_key: key.current });
-      if (order?.id) navigation.replace('BoxOrderDetail', { id: order.id });
-      else navigation.replace('BoxOrders');
+      // Left while it was being sent: nothing is opened over where the customer is now.
+      if (!here.current || navigation.isFocused?.() === false) return;
+      if (!order?.id) {
+        navigation.replace('BoxOrders');
+        return;
+      }
+      // The order first, so that leaving the bank page lands on it.
+      navigation.replace('BoxOrderDetail', { id: order.id });
+      const url = byCard ? bankPage(order.packing?.payment) : null;
+      const shipmentId = order.packing?.shipment_id;
+      if (url && shipmentId) {
+        navigation.navigate('PaymentWebView', { checkoutUrl: url, shipmentId, orderId: order.id });
+      }
     } catch (error: any) {
       const code = refusalCode(error);
       if (code === 'PRICE_CHANGED' || code === 'PARTNER_UNAVAILABLE') {
@@ -169,6 +210,10 @@ export function BoxOrderScreen({ route }: { route?: any }) {
           ? 'Prices have changed. Please check the new total, then order again. Nothing is ordered yet.'
           : "This partner can't take the order now. Please choose again.");
         setAttempt((a) => a + 1);
+      } else if (code === 'CARD_NOT_AVAILABLE') {
+        setMethod('cash');
+        setAttempt((a) => a + 1);
+        setNotice('Card is not available right now. Nothing is ordered yet. You can pay in cash.');
       } else {
         setNotice(error?.message ?? "We couldn't place the order. Please try again.");
       }
@@ -178,14 +223,17 @@ export function BoxOrderScreen({ route }: { route?: any }) {
   }
 
   return (
-    <Screen title="Order packing" sub="We bring the packing. You pay for it in cash when it arrives.">
+    <Screen title="Order packing"
+      sub={byCard ? 'We bring the packing. You pay for it by card now.'
+        : 'We bring the packing. You pay for it in cash when it arrives.'}>
       <Card title="Where to bring it">
         <AddressInput label="Your name" value={name} onChange={setName} />
         <AddressInput label="Your phone" value={phone} onChange={setPhone} keyboardType="phone-pad" />
         {pin ? (
           <View style={s.line}>
             <Text style={[s.text, s.grow]} accessibilityLiveRegion="polite">
-              📍 Pinned where you are now. The driver comes to this pin.
+              📍 {pin === lastPin.current ? 'Pinned at the address of your last order'
+                : 'Pinned where you are now. The driver comes to this pin.'}
             </Text>
             <Pressable onPress={() => setPlace(null)} hitSlop={12} accessibilityRole="button" accessibilityLabel="Remove the pin">
               <Text style={s.link}>Remove</Text>
@@ -255,7 +303,7 @@ export function BoxOrderScreen({ route }: { route?: any }) {
       )}
 
       {partner && boxCount > 0 && (
-        <Card title="Pay now (cash on delivery)">
+        <Card title={byCard ? 'Pay now (card)' : 'Pay now (cash on delivery)'}>
           <Rows rows={rows} totalCents={total} totalLabel="Pay now" currency={partner.currency} />
           <View>
             <Text style={s.text}>
@@ -274,6 +322,10 @@ export function BoxOrderScreen({ route }: { route?: any }) {
 
       <Notice text={notice} />
       {!!missing && <Text style={s.muted}>{missing}</Text>}
+      {boxCount > 0 && (
+        <PayChoice cashLabel="Cash on delivery" available={partner?.card_available} value={method}
+          onChange={setMethod} total={money(total, partner?.currency ?? '')} />
+      )}
       <Button label="Order packing" onPress={submit} disabled={!!missing} busy={sending} />
     </Screen>
   );

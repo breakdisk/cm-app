@@ -18,6 +18,14 @@ export type OrderState =
 
 export interface PriceRow { label: string; note: string; amount_cents: number }
 
+/** How packing or a box is paid. Absent from an older server. */
+export interface Payment {
+  method: "cash" | "card";
+  status: "due" | "waiting" | "paid" | "not_paid" | "refunded";
+  amount_cents: number;
+  pay_until: string | null;
+}
+
 export interface OrderBox {
   id: string;
   size_id: string;
@@ -25,6 +33,7 @@ export interface OrderBox {
   credit_cents: number;
   shipment_id: string | null;
   tracking_number: string | null;
+  payment?: Payment | null;
 }
 
 export interface BoxOrder {
@@ -48,6 +57,7 @@ export interface BoxOrder {
     shipment_id: string | null;
     tracking_number: string | null;
     status: string;
+    payment?: Payment | null;
   } | null;
   boxes: OrderBox[];
   can_ready: boolean;

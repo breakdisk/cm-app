@@ -42,6 +42,7 @@ import { BoxOrderScreen } from '../screens/boxes/BoxOrderScreen';
 import { BoxOrdersScreen } from '../screens/boxes/BoxOrdersScreen';
 import { BoxOrderDetailScreen } from '../screens/boxes/BoxOrderDetailScreen';
 import { BoxReadyScreen } from '../screens/boxes/BoxReadyScreen';
+import { BoxPaymentScreen } from '../screens/boxes/BoxPaymentScreen';
 import { CollectionScreen } from '../screens/collection/CollectionScreen';
 import { ReceiptScreen } from '../screens/history/ReceiptScreen';
 
@@ -89,6 +90,7 @@ export function MoveNavigator() {
       <Stack.Screen name="BoxOrders" component={BoxOrdersScreen} />
       <Stack.Screen name="BoxOrderDetail" component={BoxOrderDetailScreen} />
       <Stack.Screen name="BoxReady" component={BoxReadyScreen} />
+      <Stack.Screen name="BoxPayment" component={BoxPaymentScreen} />
       <Stack.Screen name="Collection" component={CollectionScreen} />
       <Stack.Screen name="Receipt" component={ReceiptScreen} />
       <Stack.Screen name="Tabs" component={MoveHomeScreen} />

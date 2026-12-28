@@ -243,6 +243,10 @@ data class BoxPriceData(
     val currency: String,
     val rows: List<BoxPriceRow> = emptyList(),
     val changed: Boolean = false,
+    /** Cash still to collect at this price. Absent on an older server. */
+    @SerialName("due_cents") val dueCents: Long? = null,
+    /** Already paid by card. Absent on an older server. */
+    @SerialName("paid_cents") val paidCents: Long? = null,
 )
 
 @Serializable

@@ -19,6 +19,7 @@ import { BoxOrderScreen } from "../screens/boxes/BoxOrderScreen";
 import { BoxOrdersScreen } from "../screens/boxes/BoxOrdersScreen";
 import { BoxOrderDetailScreen } from "../screens/boxes/BoxOrderDetailScreen";
 import { BoxReadyScreen } from "../screens/boxes/BoxReadyScreen";
+import { BoxPaymentScreen } from "../screens/boxes/BoxPaymentScreen";
 import { ProfileScreen }          from "../screens/profile/ProfileScreen";
 import { NotificationsScreen }    from "../screens/notifications/NotificationsScreen";
 import { HistoryScreen }          from "../screens/history/HistoryScreen";
@@ -128,6 +129,7 @@ function AuthenticatedNavigator() {
       <Stack.Screen name="BoxOrders" component={BoxOrdersScreen} />
       <Stack.Screen name="BoxOrderDetail" component={BoxOrderDetailScreen} />
       <Stack.Screen name="BoxReady" component={BoxReadyScreen} />
+      <Stack.Screen name="BoxPayment" component={BoxPaymentScreen} />
       <Stack.Screen name="Invoices"      component={InvoicesScreen}       />
       <Stack.Screen name="InvoiceDetail" component={InvoiceDetailScreen}  />
       <Stack.Screen name="Quote"         component={QuoteScreen}          />
