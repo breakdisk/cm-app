@@ -18,6 +18,7 @@ pub mod payment_intents;
 pub mod payment_webhooks;
 pub mod subscriptions;
 pub mod partner_ledger;
+pub mod card_sales;
 
 use axum::{Router, routing::{get, post}};
 use std::sync::Arc;
@@ -139,5 +140,8 @@ fn internal_router(_state: Arc<AppState>) -> Router<Arc<AppState>> {
         .route("/payments/intents/:id/void",    post(payment_intents::void_intent))
         // Refund a captured intent (a failed delivery, an ops cancel). Idempotent;
         // 409 unless the intent is captured/refunding/refunded.
-        .route("/payments/intents/:id/refund",  post(payment_intents::refund_intent)))
+        .route("/payments/intents/:id/refund",  post(payment_intents::refund_intent))
+        // End a page that may still be open, and refund by order.
+        .route("/payments/intents/:id/close",   post(payment_intents::close_intent))
+        .route("/payments/refunds",             post(payment_intents::refund_by_reference)))
 }

@@ -270,7 +270,7 @@ async fn until_it_is_required_a_pickup_without_cash_is_accepted() {
 #[tokio::test]
 async fn nothing_due_or_not_known_keeps_todays_rules() {
     let Some(pool) = pool().await else { return };
-    for (due, required) in [(due(0, true), true), (None, false)] {
+    for (due, required) in [(due(0, false), true), (None, false)] {
         let balikbayan = app(&pool, &booking("balikbayan", due.clone()), required);
         let (pop, _) = balikbayan.initiate().await;
         assert_eq!(balikbayan.submit(&pop, Some(1_234)).await.0, 200);
@@ -280,6 +280,20 @@ async fn nothing_due_or_not_known_keeps_todays_rules() {
         assert_eq!(express.submit(&pop, Some(1_234)).await.0, 422);
         assert_eq!(express.submit(&pop, None).await.0, 200);
     }
+}
+
+#[tokio::test]
+async fn a_box_paid_by_card_takes_no_cash() {
+    let Some(pool) = pool().await else { return };
+    let app = app(&pool, &booking("balikbayan", due(0, true)), true);
+    let (pop, _) = app.initiate().await;
+    let (status, body) = app.submit(&pop, Some(50_000)).await;
+    assert_eq!((status, body["error"]["code"].as_str()), (422, Some("VALIDATION_ERROR")), "{body}");
+    assert_eq!(app.stored(&pop).await, ("draft".into(), None));
+
+    let (status, body) = app.submit(&pop, None).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(app.stored(&pop).await.1.expect("event")["cash_collected_cents"].is_null());
 }
 
 /// Opened before the amount was stored, or while order-intake did not say it.
