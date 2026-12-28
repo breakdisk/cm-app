@@ -108,6 +108,8 @@ pub struct Offer {
     pub transit_days: String,
     pub total_cents:  i64,
     pub rows:         Vec<Row>,
+    /// Members' level discounts come off this price.
+    pub member_discounts: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -132,6 +134,7 @@ pub fn answer(cards: &[PartnerCard<'_>], request: &OfferRequest) -> Answer {
                 transit_days: p.transit_days,
                 total_cents:  p.total_cents,
                 rows:         p.rows,
+                member_discounts: card.rates.member_discounts,
             })),
             Err(reason) => furthest = furthest.max(Some(reason)),
         }

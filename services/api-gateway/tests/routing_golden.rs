@@ -58,6 +58,8 @@ const GOLDEN: &[(&str, Option<&str>)] = &[
         ("/v1/invitations", Some("http://identity")),
         ("/v1/team", Some("http://identity")),
         ("/v1/team/abc/role", Some("http://identity")),
+        ("/v1/platform", Some("http://identity")),
+        ("/v1/platform/companies/abc/close", Some("http://identity")),
         ("/v1/tenants/me/vendor-signup", Some("http://identity")),
         ("/v1/omnideliv/admin/vendors/abc/reject", Some("http://omnideliv")),
         ("/v1/invitations/abc/renew", Some("http://identity")),

@@ -108,6 +108,24 @@ describe("signOut", () => {
   });
 });
 
+describe("leaving the platform area", () => {
+  it.each(["/admin/platform", "/admin/platform/people", "/platform"])("from %s lets the person choose again", async (path) => {
+    location.pathname = path;
+
+    await signOut();
+
+    expect(location.href).toBe("/login");
+  });
+
+  it("is not what a company page does", async () => {
+    location.pathname = "/admin/platforms";
+
+    await signOut();
+
+    expect(location.href).toBe("/login?role=admin");
+  });
+});
+
 describe("signOut and token refresh", () => {
   it("starts no refresh once sign-out has begun, and does not report an expired session", async () => {
     let answer: (res: Answer) => void = () => {};

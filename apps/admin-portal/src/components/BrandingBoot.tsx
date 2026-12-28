@@ -10,7 +10,14 @@ import { createIdentityApi } from "@/lib/api/identity";
  */
 export function BrandingBoot({ children }: { children: React.ReactNode }) {
   return (
-    <BrandingProvider resolve={() => createIdentityApi().getBranding().catch(() => null)}>
+    <BrandingProvider
+      resolve={() =>
+        // The platform area has no company to take a brand from.
+        /\/platform(\/|$)/.test(window.location.pathname)
+          ? Promise.resolve(null)
+          : createIdentityApi().getBranding().catch(() => null)
+      }
+    >
       {children}
     </BrandingProvider>
   );

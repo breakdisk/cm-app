@@ -60,7 +60,7 @@ fn own_store(claims: &Claims) -> AppResult<Uuid> {
     }
 }
 
-fn finance(claims: &Claims) -> AppResult<()> {
+pub(super) fn finance(claims: &Claims) -> AppResult<()> {
     // Independent of the partner-scope rollout switch.
     if claims.partner_scope() != PartnerScope::NotPartner {
         return Err(AppError::Forbidden { resource: "tenant finance".into() });
@@ -75,7 +75,7 @@ pub struct PageQuery {
     per_page: Option<u64>,
 }
 
-fn pagination(page: Option<u64>, per_page: Option<u64>) -> Pagination {
+pub(super) fn pagination(page: Option<u64>, per_page: Option<u64>) -> Pagination {
     let default = Pagination::default();
     Pagination {
         page:     page.unwrap_or(default.page).clamp(1, 1_000_000),

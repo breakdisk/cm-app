@@ -105,27 +105,31 @@ pub struct OrderIntakeConfig {
     pub url: String,
 }
 
-#[derive(Debug, Deserialize, Clone)]
+/// The header name in NI's webhook guide.
+const DEFAULT_WEBHOOK_HEADER: &str = "X-Webhook-Secret";
+
+/// `Debug` is written by hand so no credential can reach a log.
+impl std::fmt::Debug for NetworkInternationalConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NetworkInternationalConfig")
+            .field("base_url", &self.base_url)
+            .field("outlet_ref", &self.outlet_ref)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Deserialize, Clone)]
 pub struct NetworkInternationalConfig {
     /// Base URL of NI's API — sandbox or production, set per environment.
     pub base_url: String,
     pub api_key: String,
-    /// Shared secret used to verify inbound webhook signatures via HMAC-SHA256
-    /// over the raw body (the `x-ni-signature` header). This is one of two
-    /// mutually exclusive webhook verification modes — see
-    /// `webhook_header_key`/`webhook_header_value` for the other. Optional
-    /// because a merchant using the static-header mode has no such secret;
-    /// `Config::load` refuses to boot if *neither* mode ends up configured
-    /// (see `NetworkInternationalConfig::has_webhook_verification_mode`).
+    /// Secret header value, used when `webhook_header_value` is unset.
     #[serde(default)]
     pub webhook_secret: Option<String>,
     /// NI outlet reference this tenant's charges post against.
     pub outlet_ref: String,
-    /// Static header NI attaches to every webhook call, configured
-    /// merchant-side in NI's portal as a "Header Key" / "Header Value" pair
-    /// (shared-secret header auth, not a body signature). When both of
-    /// these are set, this is the verification mode used instead of HMAC —
-    /// see `verify_webhook` in `network_international.rs`.
+    /// The header NI attaches to every webhook call, as entered in its portal
+    /// ("Header Key" / "Header Value"). See `webhook_header`.
     #[serde(default)]
     pub webhook_header_key: Option<String>,
     #[serde(default)]
@@ -144,51 +148,35 @@ pub struct NetworkInternationalConfig {
 }
 
 impl NetworkInternationalConfig {
-    /// Whether this config specifies a webhook verification mode
-    /// `verify_webhook` can actually use — either the static header pair or
-    /// the HMAC secret. `Config::load` calls this and refuses to boot if it
-    /// is false: accepting NI webhooks with **no** verification (silently
-    /// trusting whatever any caller POSTs to the public webhook route) would
-    /// be strictly worse than the original bug this file already guards
-    /// against (crash-looping the whole service on a partial credential
-    /// set), so the same "fail loud at boot" policy applies here.
-    ///
-    /// An empty string counts the same as absent, not "configured with a
-    /// blank value" — matching the existing convention for optional secrets
-    /// in this codebase (`order-intake`'s `GeocoderConfig::mapbox_access_token`,
-    /// checked with `Some(token) if !token.is_empty()` at its call site in
-    /// `services/order-intake/src/bootstrap.rs`). This matters here
-    /// specifically because docker-compose's `${NI_WEBHOOK_HEADER_KEY:-}`
-    /// substitution sets the container env var to an empty string, not an
-    /// absent one, when the host variable is unset — without this, a
-    /// default compose deployment with only `WEBHOOK_SECRET` set would have
-    /// `webhook_header_key`/`webhook_header_value` both `Some("")`, and
-    /// `verify_webhook` would take the (broken, empty-name) header branch
-    /// instead of the working HMAC one.
+    /// Whether there is a secret to compare the webhook header against.
+    /// `Config::load` refuses to boot without one, rather than accept whatever
+    /// anyone posts to the public webhook route.
     pub fn has_webhook_verification_mode(&self) -> bool {
-        self.webhook_secret().is_some() || self.webhook_header_pair().is_some()
+        self.webhook_header().is_some()
     }
 
-    /// The HMAC secret, if meaningfully set (present and non-empty) — see
-    /// the empty-string note on `has_webhook_verification_mode`.
-    /// `verify_webhook` uses this instead of the raw field.
-    pub fn webhook_secret(&self) -> Option<&str> {
-        self.webhook_secret.as_deref().filter(|s| !s.is_empty())
-    }
-
-    /// The static header key/value pair, if both halves are meaningfully
-    /// set (present and non-empty) — see the empty-string note on
-    /// `has_webhook_verification_mode`. `verify_webhook` uses this instead
-    /// of the raw fields.
-    pub fn webhook_header_pair(&self) -> Option<(&str, &str)> {
-        let key = self.webhook_header_key.as_deref().filter(|s| !s.is_empty())?;
-        let value = self.webhook_header_value.as_deref().filter(|s| !s.is_empty())?;
-        Some((key, value))
+    /// The header NI's portal is set to send, as `(name, value)`. The name
+    /// defaults to the one in NI's guide; the value falls back to
+    /// `webhook_secret`. Empty strings count as unset, because compose's
+    /// `${VAR:-}` passes them.
+    pub fn webhook_header(&self) -> Option<(&str, &str)> {
+        let set = |v: &'_ Option<String>| -> bool { v.as_deref().is_some_and(|s| !s.is_empty()) };
+        let value = if set(&self.webhook_header_value) {
+            self.webhook_header_value.as_deref()
+        } else {
+            self.webhook_secret.as_deref().filter(|s| !s.is_empty())
+        }?;
+        let name = self
+            .webhook_header_key
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_WEBHOOK_HEADER);
+        Some((name, value))
     }
 
     /// The webhook body encryption key, if meaningfully set (present and
     /// non-empty) — same empty-string-means-absent convention as
-    /// `webhook_secret`/`webhook_header_pair` above, for the same
+    /// `webhook_header` above, for the same
     /// docker-compose `${VAR:-}` reason. `verify_webhook` uses this instead
     /// of the raw field.
     pub fn webhook_encryption_key(&self) -> Option<&str> {
@@ -251,12 +239,12 @@ impl NetworkInternationalConfig {
         if is_placeholder(&self.outlet_ref) {
             keys.push("NETWORK_INTERNATIONAL__OUTLET_REF");
         }
-        if let Some(s) = self.webhook_secret() {
+        if let Some(s) = self.webhook_secret.as_deref().filter(|s| !s.is_empty()) {
             if is_placeholder(s) {
                 keys.push("NETWORK_INTERNATIONAL__WEBHOOK_SECRET");
             }
         }
-        if let Some((_, v)) = self.webhook_header_pair() {
+        if let Some(v) = self.webhook_header_value.as_deref().filter(|v| !v.is_empty()) {
             if is_placeholder(v) {
                 keys.push("NETWORK_INTERNATIONAL__WEBHOOK_HEADER_VALUE");
             }
@@ -269,25 +257,25 @@ impl NetworkInternationalConfig {
         self.base_url.to_ascii_lowercase().contains(NI_SANDBOX_HOST_MARKER)
     }
 
-    /// Production guard. Errors name the offending keys, never their values.
-    /// Outside production returns the placeholder keys for the caller to warn on.
+    /// Startup guard. Errors name the offending keys, never their values.
+    /// Placeholders are refused in production and, in any environment, against
+    /// the live gateway; the sandbox is refused in production. Otherwise the
+    /// placeholder keys are returned for the caller to warn on.
     pub fn check_credentials(&self, production: bool) -> anyhow::Result<Vec<&'static str>> {
         let keys = self.placeholder_keys();
-        if production {
-            if !keys.is_empty() {
-                anyhow::bail!(
-                    "Network International credentials are empty or placeholders in a production \
-                     environment: {} — set real values from NI's portal (via Vault). Refusing to \
-                     start.",
-                    keys.join(", ")
-                );
-            }
-            if self.base_url_is_sandbox() {
-                anyhow::bail!(
-                    "NETWORK_INTERNATIONAL__BASE_URL points at NI's sandbox gateway in a \
-                     production environment. Refusing to start."
-                );
-            }
+        if !keys.is_empty() && (production || !self.base_url_is_sandbox()) {
+            anyhow::bail!(
+                "Network International credentials are empty or placeholders in a production \
+                 environment or against the live gateway: {} — set real values from NI's \
+                 portal (via Vault). Refusing to start.",
+                keys.join(", ")
+            );
+        }
+        if production && self.base_url_is_sandbox() {
+            anyhow::bail!(
+                "NETWORK_INTERNATIONAL__BASE_URL points at NI's sandbox gateway in a \
+                 production environment. Refusing to start."
+            );
         }
         Ok(keys)
     }
@@ -320,10 +308,18 @@ pub struct KafkaConfig {
 impl Config {
     pub fn load() -> anyhow::Result<Self> {
         dotenvy::dotenv().ok();
-        let cfg: Config = config::Config::builder()
+        let mut cfg: Config = config::Config::builder()
             .add_source(config::Environment::default().separator("__"))
             .build()?
             .try_deserialize()?;
+
+        // Compose always passes a base URL, with empty credentials when none
+        // are set: that is "not configured", not a broken configuration.
+        if cfg.network_international.as_ref().is_some_and(|ni| {
+            ni.api_key.trim().is_empty() && ni.outlet_ref.trim().is_empty()
+        }) {
+            cfg.network_international = None;
+        }
 
         // Enforced here, not at `NetworkInternationalGateway::new` /
         // `NetworkInternationalGateway::verify_webhook`, for the same reason
@@ -339,11 +335,8 @@ impl Config {
                 anyhow::bail!(
                     "Network International is configured (NETWORK_INTERNATIONAL__BASE_URL / \
                      API_KEY / OUTLET_REF are set) but no webhook verification mode is: set \
-                     NETWORK_INTERNATIONAL__WEBHOOK_SECRET (HMAC-signature mode), or both \
-                     NETWORK_INTERNATIONAL__WEBHOOK_HEADER_KEY and \
-                     NETWORK_INTERNATIONAL__WEBHOOK_HEADER_VALUE (static-header mode). \
-                     Booting with neither would accept every inbound NI webhook unverified — \
-                     refusing to start instead."
+                     NETWORK_INTERNATIONAL__WEBHOOK_HEADER_VALUE (or WEBHOOK_SECRET) to the \
+                     header value entered in NI's portal. Refusing to start."
                 );
             }
 
@@ -354,8 +347,8 @@ impl Config {
             // than refusing to boot once, up front. NI's
             // webhook-encryption-decryption-guide specifies AES-256-CBC,
             // which requires an exactly-32-ASCII-character key.
-            // Production: refuse to boot on placeholders. Other environments
-            // are warned by `warn_on_ni_placeholders`, called from bootstrap
+            // Refuse to boot on placeholders where they matter. Elsewhere
+            // they are warned by `warn_on_ni_placeholders`, called from bootstrap
             // once tracing is initialised (a warn here would be dropped).
             ni.check_credentials(cfg.app.is_production())?;
 
@@ -431,6 +424,21 @@ mod config_tests {
         // Case 1: NI entirely unset.
         let entirely_unset = Config::load();
 
+        // What compose passes when nothing is set: a default URL, empty values.
+        unsafe {
+            for name in [
+                "API_KEY", "OUTLET_REF", "WEBHOOK_SECRET", "WEBHOOK_HEADER_KEY",
+                "WEBHOOK_HEADER_VALUE", "WEBHOOK_ENCRYPTION_KEY",
+            ] {
+                std::env::set_var(format!("NETWORK_INTERNATIONAL__{name}"), "");
+            }
+            std::env::set_var(
+                "NETWORK_INTERNATIONAL__BASE_URL",
+                "https://api-gateway.sandbox.ngenius-payments.com",
+            );
+        }
+        let empty_pair = Config::load();
+
         // Case 2: NI's non-verification fields set, neither verification
         // mode configured -> must refuse to boot.
         unsafe {
@@ -505,6 +513,9 @@ mod config_tests {
             "absent NI env vars must deserialize to None, not error and not \
              fabricate a config with empty-string fields"
         );
+
+        let empty = empty_pair.expect("an empty credential pair must not stop the service");
+        assert!(empty.network_international.is_none(), "empty API_KEY and OUTLET_REF mean not configured");
 
         let err = neither_mode.expect_err(
             "Config::load() must refuse to boot when NI is configured with no webhook \
@@ -628,6 +639,26 @@ mod ni_guard_tests {
     fn sandbox_base_url_refused_in_production() {
         let c = ni("k", "o", Some("w"), SANDBOX);
         assert!(c.check_credentials(true).unwrap_err().to_string().contains("BASE_URL"));
+    }
+
+    #[test]
+    fn placeholders_against_the_live_gateway_are_refused_in_every_environment() {
+        for c in [
+            ni("sandbox-key", "outlet-uuid", Some("whsec-1"), LIVE),
+            ni("k", "", Some("whsec-1"), LIVE),
+            ni("k", "o", Some("changeme"), LIVE),
+        ] {
+            assert!(c.check_credentials(false).is_err());
+        }
+        assert!(ni("k-9f3a", "outlet-uuid", Some("whsec-1"), LIVE).check_credentials(false).is_ok());
+    }
+
+    #[test]
+    fn a_header_value_alone_is_checked_for_placeholders() {
+        let mut c = ni("k", "o", None, LIVE);
+        c.webhook_header_value = Some("sandbox-hdr".into());
+        assert!(c.has_webhook_verification_mode());
+        assert!(c.check_credentials(true).unwrap_err().to_string().contains("WEBHOOK_HEADER_VALUE"));
     }
 
     #[test]

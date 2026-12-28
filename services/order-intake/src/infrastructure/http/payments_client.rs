@@ -35,7 +35,53 @@ pub struct CreatedIntent {
     pub checkout_url: String,
 }
 
+/// What payments found when asked to close a bank page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CloseOutcome {
+    Closed,
+    /// The money was already taken.
+    Paid,
+}
+
+#[derive(Deserialize)]
+struct Closed {
+    outcome: CloseOutcome,
+}
+
 impl PaymentsClient {
+    /// Ends a payment page that may still be open.
+    pub async fn close_intent(&self, intent_id: Uuid) -> anyhow::Result<CloseOutcome> {
+        let url = format!(
+            "{}/v1/internal/payments/intents/{intent_id}/close",
+            self.base_url.trim_end_matches('/')
+        );
+        let resp = self.http
+            .post(&url)
+            .header(logisticos_auth::internal::HEADER, logisticos_auth::internal::secret())
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(resp.json::<Closed>().await?.outcome)
+    }
+
+    /// Returns everything paid by card for a shipment. Succeeds when nothing was.
+    pub async fn refund_shipment(&self, shipment_id: Uuid) -> anyhow::Result<()> {
+        let url = format!("{}/v1/internal/payments/refunds", self.base_url.trim_end_matches('/'));
+        self.http
+            .post(&url)
+            .header(logisticos_auth::internal::HEADER, logisticos_auth::internal::secret())
+            .json(&serde_json::json!({
+                "purpose": "shipping_fee",
+                "reference_type": "shipment",
+                "reference_id": shipment_id,
+            }))
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(())
+    }
+
     pub async fn create_shipping_fee_intent(
         &self,
         tenant_id:    Uuid,

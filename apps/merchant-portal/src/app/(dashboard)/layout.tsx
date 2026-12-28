@@ -28,6 +28,7 @@ import {
 import { cn } from "@/lib/design-system/cn";
 import { useBranding } from "@/lib/branding";
 import { NoAccess } from "@/components/no-access";
+import { RestrictedNotice } from "@/components/restricted-notice";
 import { identityApi, type Me, type Tenant } from "@/lib/api/identity";
 import { useHasStorefront } from "@/lib/api/storefront";
 import { isVendorOnly, pageAccess, usePermissions, visibleMenu } from "@/lib/auth/permissions";
@@ -570,6 +571,7 @@ export default function DashboardLayout({ children }: DashboardLayoutProps) {
 
         {/* ── Page content ──────────────────────────────────────────────── */}
         <main className="flex-1 overflow-auto bg-canvas p-4 md:p-6">
+          <RestrictedNotice standing={tenant?.standing} />
           <motion.div
             key={pathname}
             initial={{ opacity: 0, y: 8 }}

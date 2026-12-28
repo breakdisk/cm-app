@@ -72,7 +72,7 @@ impl PgPushTokenRepository {
                  JOIN identity.users u ON u.id = pt.user_id
                 WHERE u.tenant_id = $1 AND pt.app = $2 AND u.is_active
                   AND ((($3::text IS NOT NULL) AND lower(u.email) = lower($3))
-                       OR u.phone_number = ANY($4))"#
+                       OR (u.phone_confirmed AND u.phone_number = ANY($4)))"#
         )
         .bind(tenant_id)
         .bind(app)

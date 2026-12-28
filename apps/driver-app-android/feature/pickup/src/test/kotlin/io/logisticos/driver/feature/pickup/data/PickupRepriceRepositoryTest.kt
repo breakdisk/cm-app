@@ -55,6 +55,19 @@ class PickupRepriceRepositoryTest {
     }
 
     @Test
+    fun `an agreed new price stores what is due, not the total`() = runTest {
+        coEvery { podApi.boxPrice("pop-1", BoxPriceRequest(listOf("xl"), 60_000)) } returns
+            BoxPriceResponse(BoxPriceData(60_000, "AED", dueCents = 11_500, paidCents = 48_500))
+        repo.agreeBoxPrice("t1", "pop-1", listOf("xl"), 60_000)
+        coVerify { taskDao.setPickupPayment("t1", 11_500, "AED", true) }
+
+        coEvery { podApi.boxPrice("pop-1", BoxPriceRequest(listOf("m"), 40_000)) } returns
+            BoxPriceResponse(BoxPriceData(40_000, "AED", dueCents = 0, paidCents = 48_500))
+        repo.agreeBoxPrice("t1", "pop-1", listOf("m"), 40_000)
+        coVerify { taskDao.setPickupPayment("t1", 0, "AED", true) }
+    }
+
+    @Test
     fun `a refused agreement stores nothing`() = runTest {
         coEvery { podApi.boxPrice(any(), any()) } throws refusal(409, "PRICE_CHANGED")
         assertEquals(BoxPricing.PriceChanged, repo.agreeBoxPrice("t1", "pop-1", listOf("xl"), 70_000))

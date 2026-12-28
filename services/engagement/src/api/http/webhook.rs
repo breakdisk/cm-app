@@ -27,11 +27,13 @@ use axum::{
     Json, Router,
 };
 use hmac::{Hmac, Mac};
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 use serde::Deserialize;
+use uuid::Uuid;
 
 use crate::application::services::event_consumer::EngagementPublisher;
-use crate::infrastructure::db::{NotificationDb, ReceiptTransition};
+use crate::infrastructure::channels::ChannelAdapter;
+use crate::infrastructure::db::{consent::ConsentDb, NotificationDb, ReceiptTransition};
 use logisticos_events::topics;
 
 // ---------------------------------------------------------------------------
@@ -49,7 +51,12 @@ pub struct WebhookState {
     pub twilio_token: String,
     pub publisher:    Arc<dyn EngagementPublisher>,
     pub db:           Arc<NotificationDb>,
+    pub consents:     ConsentDb,
+    /// Answers a STOP reply.
+    pub whatsapp:     Arc<dyn ChannelAdapter>,
 }
+
+const STOP_ANSWER: &str = "You will get no more offers. Messages about your orders continue.";
 
 // ---------------------------------------------------------------------------
 // HMAC-SHA256 signature verification (Meta / general)
@@ -147,6 +154,19 @@ async fn handle_whatsapp_inbound(
         }
     };
 
+    // Stops come before anything is published: one that cannot be stored makes
+    // Meta deliver the whole body again.
+    for msg in stop_requests(&payload) {
+        // Unsigned, it could be anybody's word, and it changes what is stored.
+        if state.app_secret.is_empty() {
+            tracing::error!("WhatsApp STOP refused: META_WHATSAPP_APP_SECRET is not set");
+            return (StatusCode::SERVICE_UNAVAILABLE, "Not configured").into_response();
+        }
+        if handle_stop(msg, &state).await.is_err() {
+            return (StatusCode::SERVICE_UNAVAILABLE, "Try again").into_response();
+        }
+    }
+
     if let Some(entries) = payload["entry"].as_array() {
         for entry in entries {
             let Some(changes) = entry["changes"].as_array() else { continue };
@@ -158,7 +178,9 @@ async fn handle_whatsapp_inbound(
                 // Inbound messages from customers
                 if let Some(msgs) = value["messages"].as_array() {
                     for msg in msgs {
-                        publish_inbound_event(msg, phone_num_id, value, &state.publisher).await;
+                        if !is_stop_request(msg) {
+                            publish_inbound_event(msg, phone_num_id, value, &state.publisher).await;
+                        }
                     }
                 }
 
@@ -172,7 +194,7 @@ async fn handle_whatsapp_inbound(
         }
     }
 
-    // Meta requires 200 OK — any other status triggers a retry storm.
+    // Meta delivers again on any other status.
     (StatusCode::OK, "EVENT_RECEIVED").into_response()
 }
 
@@ -208,6 +230,70 @@ async fn handle_whatsapp_status(status_obj: &serde_json::Value, db: &Notificatio
             tracing::warn!(msg_id, err = %e, "WhatsApp: DB lookup failed for receipt");
         }
     }
+}
+
+/// A text that is nothing but a stop word, whatever its case or full stop.
+fn is_stop_word(body: &str) -> bool {
+    let word = body.trim().trim_matches(['.', '!']).trim().to_lowercase();
+    // The second Arabic spelling is how the word is often typed.
+    matches!(word.as_str(), "stop" | "unsubscribe" | "إلغاء" | "الغاء")
+}
+
+fn is_stop_request(msg: &serde_json::Value) -> bool {
+    msg["type"].as_str().unwrap_or("text") == "text"
+        && msg["text"]["body"].as_str().is_some_and(is_stop_word)
+}
+
+/// Every STOP in one delivery from Meta.
+fn stop_requests(payload: &serde_json::Value) -> Vec<&serde_json::Value> {
+    fn list<'a>(v: &'a serde_json::Value, key: &str) -> &'a [serde_json::Value] {
+        v[key].as_array().map(Vec::as_slice).unwrap_or_default()
+    }
+    list(payload, "entry")
+        .iter()
+        .flat_map(|entry| list(entry, "changes"))
+        .filter(|change| change["field"].as_str() == Some("messages"))
+        .flat_map(|change| list(&change["value"], "messages"))
+        .filter(|msg| is_stop_request(msg))
+        .collect()
+}
+
+/// The same Meta message always gives the same id.
+fn stop_event_id(message_id: &str) -> Uuid {
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&Sha256::digest(message_id.as_bytes())[..16]);
+    Uuid::from_bytes(bytes)
+}
+
+/// Stores the stop, then answers; an error means it is not stored. The number is shared by every company, so the
+/// stop covers all of them. Neither the sender nor Meta's message id (which
+/// encodes the sender's number) is logged.
+async fn handle_stop(msg: &serde_json::Value, state: &WebhookState) -> anyhow::Result<()> {
+    let from = msg["from"].as_str().unwrap_or("");
+    if from.is_empty() {
+        return Ok(());
+    }
+    let event = msg["id"].as_str().filter(|id| !id.is_empty()).map(stop_event_id);
+    let stored = match event {
+        Some(event) => state.consents.stop_once(event, from).await,
+        None => state.consents.stop_everywhere(from).await.map(Some),
+    };
+    match stored {
+        Ok(Some(rows)) => tracing::info!(?event, rows, "WhatsApp STOP stored"),
+        Ok(None) => {
+            tracing::info!(?event, "WhatsApp STOP already handled");
+            return Ok(());
+        }
+        Err(e) => {
+            tracing::error!(?event, err = %e, "WhatsApp STOP could not be stored");
+            return Err(e);
+        }
+    }
+    // The provider's error is left out: it can quote the number.
+    if state.whatsapp.send(from, STOP_ANSWER, None, None).await.is_err() {
+        tracing::warn!(?event, "WhatsApp STOP stored, but the answer was not sent");
+    }
+    Ok(())
 }
 
 async fn publish_inbound_event(
@@ -446,4 +532,35 @@ pub fn webhook_router(state: WebhookState) -> Router {
         .route("/v1/webhooks/sms/status",     post(handle_sms_status))
         .route("/v1/webhooks/email/delivery", post(handle_email_delivery))
         .with_state(state)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_stop_word_on_its_own_stops() {
+        for text in ["STOP", "stop. ", " Stop!", "unsubscribe", "UNSUBSCRIBE.", "إلغاء", " إلغاء! ", "الغاء"] {
+            assert!(is_stop_word(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_sentence_with_a_stop_word_does_not() {
+        for text in ["please stop", "stop by at 5", "stopped", "st.op", "", "!", "stop?"] {
+            assert!(!is_stop_word(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn only_a_text_message_stops() {
+        let caption = serde_json::json!({ "type": "image", "text": { "body": "stop" } });
+        assert!(!is_stop_request(&caption));
+    }
+
+    #[test]
+    fn a_message_keeps_its_id() {
+        assert_eq!(stop_event_id("wamid.a"), stop_event_id("wamid.a"));
+        assert_ne!(stop_event_id("wamid.a"), stop_event_id("wamid.b"));
+    }
 }

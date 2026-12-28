@@ -58,6 +58,7 @@ mod campaign_construction {
         assert_eq!(c.total_sent, 0);
         assert_eq!(c.total_delivered, 0);
         assert_eq!(c.total_failed, 0);
+        assert_eq!(c.total_skipped, 0);
     }
 
     #[test]
@@ -132,7 +133,7 @@ mod campaign_schedule {
     fn schedule_fails_for_completed_campaign() {
         let mut c = make_campaign();
         c.activate().unwrap();
-        c.complete(100, 95, 5);
+        c.complete(100, 95, 5, 0);
         let err = c.schedule(Utc::now() + Duration::hours(1)).unwrap_err();
         assert!(err.to_string().contains("Draft"));
     }
@@ -179,7 +180,7 @@ mod campaign_activate {
     fn completed_campaign_cannot_be_activated() {
         let mut c = make_campaign();
         c.activate().unwrap();
-        c.complete(50, 45, 5);
+        c.complete(50, 45, 5, 0);
         let err = c.activate().unwrap_err();
         assert!(
             err.to_string().contains("Cannot activate"),
@@ -215,7 +216,7 @@ mod campaign_complete {
     fn complete_transitions_to_completed_status() {
         let mut c = make_campaign();
         c.activate().unwrap();
-        c.complete(1000, 980, 20);
+        c.complete(1000, 980, 20, 7);
         assert_eq!(c.status, CampaignStatus::Completed);
     }
 
@@ -223,17 +224,18 @@ mod campaign_complete {
     fn complete_records_send_metrics() {
         let mut c = make_campaign();
         c.activate().unwrap();
-        c.complete(1000, 980, 20);
+        c.complete(1000, 980, 20, 7);
         assert_eq!(c.total_sent, 1000);
         assert_eq!(c.total_delivered, 980);
         assert_eq!(c.total_failed, 20);
+        assert_eq!(c.total_skipped, 7);
     }
 
     #[test]
     fn complete_records_completed_at_timestamp() {
         let mut c = make_campaign();
         c.activate().unwrap();
-        c.complete(10, 10, 0);
+        c.complete(10, 10, 0, 0);
         assert!(c.completed_at.is_some());
     }
 }
@@ -276,7 +278,7 @@ mod campaign_cancel {
     fn completed_campaign_cannot_be_cancelled() {
         let mut c = make_campaign();
         c.activate().unwrap();
-        c.complete(100, 95, 5);
+        c.complete(100, 95, 5, 0);
         let err = c.cancel().unwrap_err();
         assert!(
             err.to_string().contains("already completed"),

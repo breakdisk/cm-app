@@ -3,7 +3,17 @@
 import { useState } from "react";
 import { button, field } from "@/components/dialog";
 
-export function CopyButton({ text, label, className, autoFocus }: { text: string; label: string; className?: string; autoFocus?: boolean }) {
+export function CopyButton({
+  text, label, className, autoFocus,
+  copiedLabel = "Copied", failedLabel = "Could not copy. Select the text and copy it.",
+}: {
+  text: string;
+  label: string;
+  className?: string;
+  autoFocus?: boolean;
+  copiedLabel?: string;
+  failedLabel?: string;
+}) {
   const [state, setState] = useState<"idle" | "copied" | "failed">("idle");
   async function copy() {
     try {
@@ -19,7 +29,7 @@ export function CopyButton({ text, label, className, autoFocus }: { text: string
         {label}
       </button>
       <span role="status" className="text-xs text-white/60">
-        {state === "copied" ? "Copied" : state === "failed" ? "Could not copy. Select the text and copy it." : ""}
+        {state === "copied" ? copiedLabel : state === "failed" ? failedLabel : ""}
       </span>
     </>
   );

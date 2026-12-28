@@ -960,3 +960,49 @@ mod another_tenants_campaign {
         untouched(&app, &id).await;
     }
 }
+
+// ---------------------------------------------------------------------------
+// CAMPAIGN_COMPLETED
+// ---------------------------------------------------------------------------
+
+mod campaign_completed {
+    use super::*;
+    use logisticos_marketing::{
+        bootstrap::handle_campaign_completed,
+        domain::entities::{Channel, MessageTemplate, TargetingRule},
+    };
+
+    /// The campaign as stored after the engagement service reported `event`.
+    async fn completed_by(mut event: Value) -> Campaign {
+        let repo = Arc::new(MockCampaignRepo::default());
+        let svc = CampaignService::new(repo.clone(), Arc::new(MockPublisher::default()));
+        let campaign = Campaign::new(
+            TenantId::new(),
+            "Sale".into(),
+            None,
+            Channel::Sms,
+            MessageTemplate { template_id: "t".into(), subject: None, variables: json!({}) },
+            TargetingRule::default(),
+            Uuid::new_v4(),
+        );
+        repo.save(&campaign).await.expect("save");
+        event["campaign_id"] = campaign.id.inner().to_string().into();
+
+        handle_campaign_completed(&event, &svc).await;
+
+        repo.find_by_id(&campaign.id).await.expect("find").expect("campaign")
+    }
+
+    #[tokio::test]
+    async fn stores_how_many_were_skipped() {
+        let stored = completed_by(json!({ "total_sent": 1, "total_skipped": 2 })).await;
+        assert_eq!(stored.status, CampaignStatus::Completed);
+        assert_eq!((stored.total_sent, stored.total_skipped), (1, 2));
+    }
+
+    #[tokio::test]
+    async fn an_event_without_the_number_stores_none_skipped() {
+        let stored = completed_by(json!({ "total_sent": 3 })).await;
+        assert_eq!((stored.total_sent, stored.total_skipped), (3, 0));
+    }
+}

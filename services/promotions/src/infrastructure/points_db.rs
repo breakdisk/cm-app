@@ -9,7 +9,9 @@ use serde::{Deserialize, Serialize};
 use sqlx::{PgConnection, PgPool, Row};
 use uuid::Uuid;
 
-use crate::domain::points::{earned_for, next_tier_of, quote, tier_of, PointsQuote};
+use crate::domain::points::{
+    earned_for, next_tier_of, quote, tier_of, PointsQuote, MIN_BALANCE_TO_REDEEM, POINT_VALUES,
+};
 
 pub const IMPORT_MAX_RECORDS: usize = 5_000;
 /// Far above any real price; keeps the percentage arithmetic from overflowing.
@@ -23,6 +25,9 @@ pub struct PriceRequest {
     pub currency: String,
     #[serde(default)]
     pub redeem: bool,
+    /// False where the member level discount does not apply to this price.
+    #[serde(default = "yes")]
+    pub member_discount: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -105,6 +110,9 @@ pub struct MyPoints {
     pub tier: &'static str,
     pub percent: i64,
     pub next_tier: Option<NextTier>,
+    /// What one point takes off, in the smallest unit of each currency that takes points.
+    pub cents_per_point: BTreeMap<&'static str, i64>,
+    pub min_to_redeem: i64,
     pub entries: Vec<Entry>,
 }
 
@@ -289,7 +297,7 @@ impl PgPoints {
         let mut c = self.pool.acquire().await.map_err(db)?;
         let on = enabled(&mut c, req.tenant_id).await.map_err(db)?;
         let (balance, earned, _) = totals(&mut c, req.tenant_id, req.account_id).await.map_err(db)?;
-        Ok(quote(on, req.gross_cents, &currency, req.redeem, earned, balance))
+        Ok(quote(on, req.member_discount, req.gross_cents, &currency, req.redeem, earned, balance))
     }
 
     /// Take the points for a booking. The same shipment gets the same answer;
@@ -350,7 +358,7 @@ impl PgPoints {
 
         let on = enabled(&mut tx, p.tenant_id).await.map_err(db)?;
         let (balance, earned, _) = totals(&mut tx, p.tenant_id, p.account_id).await.map_err(db)?;
-        let mut answer = quote(on, p.gross_cents, &currency, p.redeem, earned, balance);
+        let mut answer = quote(on, p.member_discount, p.gross_cents, &currency, p.redeem, earned, balance);
         answer.balance -= answer.points_spent;
         let stored = sqlx::query(
             "INSERT INTO promotions.point_spends
@@ -421,6 +429,8 @@ impl PgPoints {
                 percent: n.percent,
                 points_to_go: n.min_points - earned_total,
             }),
+            cents_per_point: POINT_VALUES.into_iter().collect(),
+            min_to_redeem: MIN_BALANCE_TO_REDEEM,
             entries: rows
                 .iter()
                 .map(|r| Entry {

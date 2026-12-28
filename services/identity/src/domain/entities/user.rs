@@ -64,6 +64,10 @@ pub struct User {
     /// Set when a driver is pre-registered by a Partner portal admin so the
     /// Driver App OTP login can resolve the correct identity user by phone.
     pub phone_number: Option<String>,
+    /// The owner entered a code sent to `phone_number`, or staff set it on a
+    /// login they created. An unconfirmed number is shown, and nothing else.
+    #[serde(default)]
+    pub phone_confirmed: bool,
     pub last_login_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -90,6 +94,7 @@ impl User {
             is_active: true,
             email_verified: false,
             phone_number: None,
+            phone_confirmed: false,
             last_login_at: None,
             created_at: now,
             updated_at: now,
@@ -98,6 +103,11 @@ impl User {
 
     pub fn full_name(&self) -> String {
         format!("{} {}", self.first_name, self.last_name)
+    }
+
+    /// The number, if it may stand for this person.
+    pub fn confirmed_phone(&self) -> Option<&str> {
+        self.phone_number.as_deref().filter(|_| self.phone_confirmed)
     }
 
     /// Business rule: deactivated users cannot log in.

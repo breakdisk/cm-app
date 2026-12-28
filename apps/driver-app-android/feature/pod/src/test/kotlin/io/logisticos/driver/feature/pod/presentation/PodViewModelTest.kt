@@ -194,6 +194,29 @@ class PodViewModelTest {
     }
 
     @Test
+    fun `packing without cash shows Paid by card and can be submitted with a photo`() = runTest {
+        every { repo.observeTask("p1") } returns flowOf(
+            task().copy(id = "p1", deliveryCategory = "packing")
+        )
+        vm = PodViewModel(repo, locationRepo)
+        vm.setRequirements("p1", "s1", "Ana Cruz", requiresPhoto = true, requiresSignature = false, requiresOtp = true)
+        vm.loadTaskMeta("p1")
+        assertTrue(vm.uiState.value.paidByCard)
+        assertFalse(vm.uiState.value.canSubmit)
+        vm.onPhotoCaptured("/path/photo.jpg")
+        assertTrue(vm.uiState.value.canSubmit)
+    }
+
+    @Test
+    fun `only a packing delivery with no cash is shown as paid by card`() = runTest {
+        // An ordinary delivery with no COD.
+        vm.loadTaskMeta("t1")
+        assertFalse(vm.uiState.value.paidByCard)
+        openPacking()
+        assertFalse(vm.uiState.value.paidByCard)
+    }
+
+    @Test
     fun `packing sends exactly the task's amount and takes no partial`() = runTest {
         coEvery { locationRepo.getCurrentOrLastKnownLocation() } returns null
         openPacking()

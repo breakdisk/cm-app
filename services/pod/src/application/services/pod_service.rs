@@ -714,7 +714,8 @@ impl PodService {
             let (Some(total), Some(currency)) = (price["total_cents"].as_i64(), price["currency"].as_str()) else {
                 return Err(pricing_down(anyhow::anyhow!("order-intake's price names no total")));
             };
-            pop.due_cents = Some(total);
+            // Less than the total when part is paid by card.
+            pop.due_cents = Some(price["due_cents"].as_i64().unwrap_or(total));
             pop.due_currency = Some(currency.to_owned());
             self.pickup_repo.save(&pop).await.map_err(save_error)?;
         }
@@ -835,6 +836,8 @@ impl PodService {
             return Err(AppError::BusinessRule("POP has already been submitted".into()));
         }
         self.check_holder(tenant_id.inner(), pop.shipment_id, driver_id.inner(), JobLeg::Pickup, Some(pop.task_id)).await?;
+        // A stored amount is read again when cash is reported, or payment is required.
+        let read_again = pop.due_cents.is_some() && (cmd.cash_collected_cents.is_some() || self.require_box_payment);
         // Required, and not known when the pickup was opened: ask again, and
         // refuse for now rather than let an unpaid box through.
         if self.require_box_payment && pop.due_cents.is_none() {
@@ -848,25 +851,38 @@ impl PodService {
         }
 
         // A price agreed at the door may be in order-intake and not stored here,
-        // so cash is compared with what the booking says now.
-        if let (Some(cents), Some(stored)) = (cmd.cash_collected_cents, pop.due_cents) {
+        // so what was collected is compared with what the booking says now.
+        let mut paid_in_full = false;
+        if let Some(stored) = pop.due_cents.filter(|_| read_again) {
             match self.verified_booking(tenant_id.inner(), pop.shipment_id).await {
                 Ok(ctx) => {
                     if let Some(due) = ctx.due {
+                        paid_in_full = due.paid_online && due.cents == 0;
                         pop.due_cents = Some(due.cents);
                         pop.due_currency = Some(due.currency);
                     }
                 }
-                // Another amount and no way to confirm what is owed: retry.
-                Err(e) if cents != stored && stored > 0 => return Err(e),
-                // The stored amount stands while order-intake is away.
-                Err(_) => {}
+                // An answer, not an outage: the booking is gone or not this company's.
+                Err(e @ AppError::NotFound { .. }) => return Err(e),
+                Err(e) => match cmd.cash_collected_cents {
+                    // Another amount and no way to confirm what is owed: retry.
+                    Some(cents) if cents != stored && stored > 0 => return Err(e),
+                    // An outage must not stop every ordinary pickup.
+                    None if stored == 0 => tracing::warn!(pop_id = %pop.id, shipment_id = %pop.shipment_id, error = %e,
+                        "amount due not confirmed with order-intake; nothing was due when stored"),
+                    // The stored amount stands while order-intake is away.
+                    _ => {}
+                },
             }
         }
 
         // An air box is booked as `express`, so an amount due takes cash whatever
         // the service; it must be exactly that amount.
         match (cmd.cash_collected_cents, pop.due_cents.filter(|d| *d > 0)) {
+            (Some(0), _) if paid_in_full => {}
+            (Some(_), _) if paid_in_full => {
+                return Err(AppError::Validation("Paid by card. Collect nothing.".into()));
+            }
             (Some(cents), Some(due)) if cents != due => {
                 return Err(AppError::Validation(format!("cash_collected_cents must be {due}, the amount due")));
             }

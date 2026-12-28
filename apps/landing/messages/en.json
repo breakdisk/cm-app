@@ -4,5 +4,9 @@
     "loading": "Loading…",
     "error": "Something went wrong.",
     "retry": "Try again"
+  },
+  "paymentReturn": {
+    "title": "Go back to the app",
+    "text": "You can close this page. Your order in the app shows whether the payment went through."
   }
 }

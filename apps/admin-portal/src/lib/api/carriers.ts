@@ -106,6 +106,18 @@ export function createCarriersApi() {
         .get<{ carriers?: Carrier[]; data?: Carrier[] }>("/v1/carriers", { params })
         .then((r) => r.data),
 
+    // Every carrier. The service pages by limit/offset and has no total: stop at a short page.
+    listAllCarriers: async (): Promise<Carrier[]> => {
+      const limit = 100;
+      const all: Carrier[] = [];
+      for (let offset = 0; ; offset += limit) {
+        const { data } = await client.get<{ carriers?: Carrier[] }>("/v1/carriers", { params: { limit, offset } });
+        const page = data.carriers ?? [];
+        all.push(...page);
+        if (page.length < limit) return all;
+      }
+    },
+
     // Carrier service returns raw Carrier bodies (no { data: } wrapper).
     getCarrier: (carrierId: string) =>
       client.get<Carrier>(`/v1/carriers/${carrierId}`).then((r) => r.data),

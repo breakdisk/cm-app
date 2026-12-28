@@ -1,5 +1,5 @@
 import axios, { AxiosInstance } from "axios";
-import { getAccessToken } from "@/lib/auth/auth-fetch";
+import { getAccessToken, goToApplication, isUnderReview, leaveIfPlatform, noteRestriction, tokenAfter } from "@/lib/auth/auth-fetch";
 
 const API_BASE = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
 
@@ -42,6 +42,17 @@ export function createApiClient(_legacyToken?: string): AxiosInstance {
           error.config.headers.Authorization = `Bearer ${fresh}`;
           return client.request(error.config);
         }
+      }
+      noteRestriction(error.response?.status, error.response?.data);
+      leaveIfPlatform(error.response?.status, error.response?.data);
+      // Under review: the token may predate an approval, so renew it once.
+      if (isUnderReview(error.response?.status, error.response?.data)) {
+        const sent = String(error.config?.headers?.Authorization ?? "").replace("Bearer ", "");
+        if (!error.config?._reviewed && (await tokenAfter(sent))) {
+          error.config._reviewed = true;
+          return client.request(error.config);
+        }
+        goToApplication();
       }
       const message =
         error.response?.data?.error?.message ?? error.message ?? "An unexpected error occurred";

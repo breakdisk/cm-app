@@ -28,6 +28,7 @@ import io.logisticos.driver.core.designsystem.MoveDivider
 import io.logisticos.driver.core.designsystem.MovePanel
 import io.logisticos.driver.core.designsystem.MoveScreenHeader
 import io.logisticos.driver.core.designsystem.MoveTone
+import io.logisticos.driver.core.network.service.BoxPriceData
 import io.logisticos.driver.core.network.service.BoxSize
 import io.logisticos.driver.feature.pickup.presentation.RepriceState
 import kotlinx.serialization.json.JsonNull
@@ -87,6 +88,9 @@ internal fun RepriceScreen(
                         formatMoney(quote.totalCents, quote.currency),
                         color = c.ink, fontFamily = Condensed, fontWeight = FontWeight.Bold, fontSize = 40.sp, lineHeight = 44.sp,
                     )
+                    priceLine(quote)?.let {
+                        Text(it, color = c.ink, fontSize = 16.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(top = 8.dp))
+                    }
                 }
             }
         }
@@ -153,6 +157,17 @@ private fun PriceRow(label: String, amount: String, note: String? = null, muted:
         }
         Text(amount, color = if (muted) c.muted else c.ink, fontSize = 16.sp, textAlign = TextAlign.End)
     }
+}
+
+/** What the new price means for the money. Null when the server does not say. */
+internal fun priceLine(quote: BoxPriceData): String? {
+    val due = quote.dueCents ?: return null
+    val paid = quote.paidCents ?: 0
+    fun money(cents: Long) = formatMoney(cents, quote.currency)
+    if (paid > quote.totalCents) return "${money(paid - quote.totalCents)} goes back to the customer's card"
+    val collect = if (due > 0) "collect ${money(due)}" else if (paid > 0) "collect nothing" else "nothing to collect"
+    val card = if (paid > 0) "paid by card ${money(paid)} · " else ""
+    return "New price ${money(quote.totalCents)} · $card$collect"
 }
 
 /** A discount reads "-AED 5.00", not a sign lost inside the figure. */

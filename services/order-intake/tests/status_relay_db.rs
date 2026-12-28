@@ -314,6 +314,18 @@ async fn cancel_reschedule_override_stop_and_expiry_are_each_announced_once() {
     let timeline = repo(&pool);
     assert!(timeline.reached(s.id.inner(), &["picked_up", "at_hub"]).await.expect("reached"));
     assert!(!timeline.reached(s.id.inner(), &["cancelled"]).await.expect("reached"));
+
+    // Cancelled by hand: `shipment.cancelled` is stored with the change.
+    let hand = seed(&pool, "at_hub").await;
+    svc.override_status(hand.id.inner(), ShipmentStatus::Cancelled, "staff", &ActingAs::System, None).await.expect("cancel");
+    let stored: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM order_intake.shipment_events WHERE shipment_id = $1 AND cancel_event IS NOT NULL",
+    )
+    .bind(hand.id.inner())
+    .fetch_one(&pool)
+    .await
+    .expect("stored");
+    assert_eq!(stored, 1);
     let (actor_id, actor_type, metadata): (Option<Uuid>, String, Value) = sqlx::query_as(
         "SELECT actor_id, actor_type, metadata FROM order_intake.shipment_events WHERE shipment_id = $1",
     )
@@ -384,6 +396,7 @@ async fn a_change_is_refused_once_the_shipment_has_moved_on() {
         reason: None,
         is_override: false,
         only_from: Some(ShipmentStatus::Pending),
+        cancel_event: None,
     };
     assert!(!repo(&pool).save_status(&s, change).await.expect("refused"));
     assert_eq!(status_of(&pool, s.id.inner()).await, "picked_up");

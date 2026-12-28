@@ -84,6 +84,9 @@ pub struct BoxOffer {
     pub transit_days: String,
     pub total_cents: i64,
     pub rows: Vec<PriceRow>,
+    /// The partner accepts level discounts; a carrier that does not say, does not.
+    #[serde(default)]
+    pub member_discounts: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -147,6 +150,9 @@ pub struct PackingPartner {
     pub delivery_fee_cents: i64,
     pub sizes: Vec<PackingSize>,
     pub extras: Vec<PackingExtra>,
+    /// Set here for the caller; carrier knows nothing of it.
+    #[serde(default, skip_deserializing)]
+    pub card_available: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

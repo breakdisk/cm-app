@@ -315,7 +315,7 @@ impl RouteTable {
         rules.extend(plain(Identity, &[
             "/v1/auth", "/v1/users", "/v1/tenants", "/v1/api-keys", "/v1/audit-log",
             "/v1/push-tokens", "/v1/public", "/v1/pickup-addresses", "/v1/pricing/features",
-            "/v1/invitations", "/v1/team",
+            "/v1/invitations", "/v1/team", "/v1/platform",
         ]));
         rules.extend(plain(OrderIntake, &[
             "/v1/shipments", "/v1/box-orders", "/v1/orders", "/v1/address", "/v1/accessorials",
@@ -337,7 +337,7 @@ impl RouteTable {
         rules.extend(plain(Pod, &["/v1/pod", "/v1/pops", "/v1/pickups", "/v1/otps"]));
         rules.extend(plain(Payments, &[
             "/v1/payments", "/v1/invoices", "/v1/wallet", "/v1/cod", "/v1/subscriptions",
-            "/v1/partner-ledger", "/v1/partner-settlements",
+            "/v1/partner-ledger", "/v1/partner-settlements", "/v1/card-sales",
         ]));
         rules.extend(plain(Analytics, &["/v1/analytics"]));
         rules.extend(plain(Payments, &["/v1/driver-cash"]));
@@ -454,6 +454,16 @@ mod tests {
                 if a.prefix != b.prefix && b.prefix.starts_with(&a.prefix) {
                     assert_eq!(a.upstream, b.upstream, "{} shadows {}", a.prefix, b.prefix);
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn card_sales_reach_payments() {
+        let file = RouteTable::from_file(&infra("logistics.routes.toml")).expect("loads");
+        for table in [RouteTable::logistics_default(), file] {
+            for path in ["/v1/card-sales", "/v1/card-sales/me"] {
+                assert_eq!(table.resolve(path), Some(Upstream::Payments), "{path}");
             }
         }
     }

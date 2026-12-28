@@ -5,6 +5,7 @@
 //! appropriate RBAC permissions.  Prometheus metrics are served at `/metrics`;
 //! liveness and readiness probes at `/health` and `/ready`.
 
+pub mod consent;
 pub mod inbox;
 mod internal_send;
 pub mod job_call;
@@ -29,12 +30,15 @@ use logisticos_auth::middleware::AuthClaims;
 use logisticos_errors::AppError;
 
 use crate::{
-    application::services::notification_service::NotificationService,
+    application::services::notification_service::{consent_addresses, NotificationService},
     domain::entities::{
         notification::NotificationPriority,
-        template::{NotificationChannel, NotificationTemplate},
+        template::{NotificationChannel, NotificationTemplate, TemplatePurpose},
     },
-    infrastructure::db::NotificationDb,
+    infrastructure::{
+        channels::push::Recipient as PushRecipient,
+        db::{consent::ConsentDb, NotificationDb},
+    },
 };
 
 // ---------------------------------------------------------------------------
@@ -134,6 +138,9 @@ pub struct CreateTemplateRequest {
     /// Handlebars-style body template — variables delimited by `{{var}}`
     pub body_template: String,
     pub variables:     Vec<String>,
+    /// "order" | "marketing". Required; optional here so that leaving it out is
+    /// answered with the choices.
+    pub purpose:       Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -143,6 +150,7 @@ pub struct UpdateTemplateRequest {
     pub body_template: Option<String>,
     pub variables:     Option<Vec<String>>,
     pub is_active:     Option<bool>,
+    pub purpose:       Option<String>,
 }
 
 /// Query parameters for `GET /v1/notifications`
@@ -204,6 +212,34 @@ fn parse_priority(s: &str) -> NotificationPriority {
         "low"  => NotificationPriority::Low,
         _      => NotificationPriority::Normal,
     }
+}
+
+fn parse_purpose(s: Option<&str>) -> Result<TemplatePurpose, AppError> {
+    match s {
+        Some("order")     => Ok(TemplatePurpose::Order),
+        Some("marketing") => Ok(TemplatePurpose::Marketing),
+        _ => Err(AppError::Validation("purpose must be 'order' or 'marketing'".into())),
+    }
+}
+
+/// The answer to give instead of sending, when `template` is marketing and the
+/// company does not hold a yes for `recipient`. Order templates are never looked up.
+async fn refused_without_consent(
+    pool:      &PgPool,
+    template:  &NotificationTemplate,
+    tenant_id: Uuid,
+    recipient: &str,
+) -> Result<Option<serde_json::Value>, AppError> {
+    if template.purpose == TemplatePurpose::Order {
+        return Ok(None);
+    }
+    let addresses = consent_addresses(template.channel, recipient);
+    let yes = ConsentDb::new(pool.clone())
+        .yes_among(tenant_id, &addresses)
+        .await
+        .map_err(AppError::Internal)?;
+    let allowed = !addresses.is_empty() && yes.len() == addresses.len();
+    Ok((!allowed).then(|| serde_json::json!({ "status": "skipped", "reason": "no_consent" })))
 }
 
 // ---------------------------------------------------------------------------
@@ -268,6 +304,16 @@ async fn send_notification(
         return Err(AppError::Validation(
             "template_vars must include 'recipient' (phone or email address)".into(),
         ));
+    }
+
+    if let Ok(PushRecipient::Contact { tenant_id, .. }) = PushRecipient::parse(&recipient) {
+        if tenant_id != tenant_uuid {
+            return Err(AppError::Forbidden { resource: "recipient".into() });
+        }
+    }
+
+    if let Some(skipped) = refused_without_consent(&state.db, &template, tenant_uuid, &recipient).await? {
+        return Ok((StatusCode::OK, Json(skipped)));
     }
 
     let mut notification = NotificationService::build_from_template(
@@ -390,6 +436,7 @@ async fn create_template(
     claims.require_permission(PERM_TEMPLATES_WRITE)?;
 
     let channel = parse_channel(&req.channel)?;
+    let purpose = parse_purpose(req.purpose.as_deref())?;
 
     if req.body_template.trim().is_empty() {
         return Err(AppError::Validation("body_template must not be empty".into()));
@@ -405,6 +452,7 @@ async fn create_template(
         body:        req.body_template,
         variables:   req.variables,
         is_active:   true,
+        purpose,
     };
 
     let db = NotificationDb::new(state.db.clone());
@@ -496,6 +544,9 @@ async fn update_template(
     }
     if let Some(active) = req.is_active {
         template.is_active = active;
+    }
+    if let Some(purpose) = req.purpose {
+        template.purpose = parse_purpose(Some(&purpose))?;
     }
 
     db.update_template(&template)
@@ -722,6 +773,10 @@ pub fn router(state: AppState) -> Router {
         // Masked call: the platform rings the caller, then dials the other
         // side showing its own number. Neither app is given the other line.
         .route("/v1/engagement/jobs/:shipment_id/call", post(job_call::start_call))
+        // ── Consent to marketing messages ──
+        .route("/v1/engagement/consent/me", get(consent::mine).put(consent::set_mine))
+        .route("/v1/engagement/consent", get(consent::look_up))
+        .route("/v1/engagement/consent/stop", post(consent::stop))
         // ── The customer's campaign inbox (always the caller's own) ──
         .route("/v1/engagement/inbox", get(inbox::list))
         .route("/v1/engagement/inbox/read-all", post(inbox::mark_all_read))

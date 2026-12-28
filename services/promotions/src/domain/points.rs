@@ -23,8 +23,14 @@ pub const TIERS: [PointTier; 4] = [
 const BOX_POINTS: i64 = 150;
 const COD_BONUS: i64 = 20;
 const FIRST_BONUS: i64 = 100;
-const MIN_BALANCE_TO_REDEEM: i64 = 100;
-const CENTS_PER_POINT: i64 = 10;
+pub const MIN_BALANCE_TO_REDEEM: i64 = 100;
+/// What one point takes off, in the smallest unit of each currency that takes
+/// points: 1 fils, 10 centavos.
+pub const POINT_VALUES: [(&str, i64); 2] = [("AED", 1), ("PHP", 10)];
+
+pub fn cents_per_point(currency: &str) -> Option<i64> {
+    POINT_VALUES.iter().find(|(c, _)| *c == currency).map(|(_, value)| *value)
+}
 
 pub fn tier_of(earned_total: i64) -> &'static PointTier {
     TIERS.iter().rev().find(|t| earned_total >= t.min_points).unwrap_or(&TIERS[0])
@@ -57,22 +63,28 @@ pub struct PointsQuote {
     pub balance: i64,
 }
 
-/// The tier percentage first, in any currency; then points, in pesos only, for
-/// at most half of what is left. `balance` in the answer is the one passed in.
-pub fn quote(enabled: bool, gross_cents: i64, currency: &str, redeem: bool, earned_total: i64, balance: i64) -> PointsQuote {
+/// The tier percentage first, in any currency and only when `member_discount`
+/// applies; then points, in a currency that takes them, for at most half of
+/// what is left. `balance` in the answer is the one passed in.
+pub fn quote(
+    enabled: bool,
+    member_discount: bool,
+    gross_cents: i64,
+    currency: &str,
+    redeem: bool,
+    earned_total: i64,
+    balance: i64,
+) -> PointsQuote {
     let tier = tier_of(earned_total);
-    let percent = if enabled { tier.percent } else { 0 };
+    let percent = if enabled && member_discount { tier.percent } else { 0 };
     let tier_off_cents = (gross_cents * percent + 50) / 100;
-    let points_spent = if enabled && redeem && currency == "PHP" && balance >= MIN_BALANCE_TO_REDEEM {
-        balance.min((gross_cents - tier_off_cents) / 2 / CENTS_PER_POINT).max(0)
-    } else {
-        0
-    };
+    let value = cents_per_point(currency).filter(|_| enabled && redeem && balance >= MIN_BALANCE_TO_REDEEM);
+    let points_spent = value.map_or(0, |v| balance.min((gross_cents - tier_off_cents) / 2 / v).max(0));
     PointsQuote {
         tier: tier.name.to_owned(),
         percent,
         tier_off_cents,
-        points_off_cents: points_spent * CENTS_PER_POINT,
+        points_off_cents: points_spent * value.unwrap_or(0),
         points_spent,
         balance,
     }
@@ -109,14 +121,32 @@ mod tests {
 
     #[test]
     fn redemption_has_a_floor_a_ceiling_and_a_currency() {
-        assert_eq!(quote(true, 100_000, "PHP", true, 0, 99).points_spent, 0, "below 100 points");
-        assert_eq!(quote(true, 100_000, "PHP", true, 0, 100).points_off_cents, 1_000);
+        assert_eq!(quote(true, true, 100_000, "PHP", true, 0, 99).points_spent, 0, "below 100 points");
+        assert_eq!(quote(true, true, 100_000, "PHP", true, 0, 100).points_off_cents, 1_000);
         // Half of the price after the 5 % tier discount: 9500 / 2.
-        let q = quote(true, 10_000, "PHP", true, 200, 10_000);
+        let q = quote(true, true, 10_000, "PHP", true, 200, 10_000);
         assert_eq!((q.tier_off_cents, q.points_spent, q.points_off_cents), (500, 475, 4_750));
-        let aed = quote(true, 10_000, "AED", true, 500, 10_000);
-        assert_eq!((aed.tier_off_cents, aed.points_spent), (1_000, 0));
-        let off = quote(false, 10_000, "PHP", true, 500, 10_000);
+        let usd = quote(true, true, 10_000, "USD", true, 500, 10_000);
+        assert_eq!((usd.tier_off_cents, usd.points_spent, usd.points_off_cents), (1_000, 0, 0));
+        let off = quote(false, true, 10_000, "PHP", true, 500, 10_000);
         assert_eq!((off.percent, off.tier_off_cents, off.points_spent), (0, 0, 0));
+    }
+
+    #[test]
+    fn a_point_is_one_fils_in_dirhams() {
+        assert_eq!((cents_per_point("AED"), cents_per_point("PHP"), cents_per_point("USD")), (Some(1), Some(10), None));
+        let q = quote(true, true, 30_000, "AED", true, 200, 450);
+        assert_eq!((q.tier_off_cents, q.points_off_cents, q.points_spent), (1_500, 450, 450));
+        assert_eq!(quote(true, true, 30_000, "AED", true, 0, 99).points_spent, 0, "below 100 points");
+        let half = quote(true, true, 500, "AED", true, 0, 1_000);
+        assert_eq!((half.points_spent, half.points_off_cents), (250, 250));
+    }
+
+    #[test]
+    fn without_the_member_discount_points_still_count() {
+        let q = quote(true, false, 30_000, "AED", true, 1_000, 450);
+        assert_eq!((q.tier.as_str(), q.percent, q.tier_off_cents, q.points_spent), ("Platinum", 0, 0, 450));
+        // Half of the full price, as nothing came off first.
+        assert_eq!(quote(true, false, 500, "AED", true, 1_000, 1_000).points_spent, 250);
     }
 }

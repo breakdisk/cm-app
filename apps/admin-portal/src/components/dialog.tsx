@@ -20,7 +20,17 @@ export const field =
   "mt-1 min-h-11 w-full rounded-lg border border-glass-border bg-canvas-100 px-3 text-sm text-white " +
   "placeholder:text-white/30 focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-neon";
 
-export function Dialog({ title, onClose, children }: { title: string; onClose: () => void; children: ReactNode }) {
+/** The button is disabled while sending and loses the focus; the refusal takes it. */
+export const focusRefusal = (node: HTMLElement | null) => node?.focus();
+
+export function Dialog({
+  title, onClose, closeLabel = "Close", children,
+}: {
+  title: ReactNode;
+  onClose: () => void;
+  closeLabel?: string;
+  children: ReactNode;
+}) {
   const ref = useDialogA11y<HTMLDivElement>(true, onClose);
   const id = useId();
   return createPortal(
@@ -35,7 +45,7 @@ export function Dialog({ title, onClose, children }: { title: string; onClose: (
       >
         <div className="mb-4 flex items-start justify-between gap-3">
           <h2 id={id} className="min-w-0 break-words font-heading text-lg font-semibold text-white">{title}</h2>
-          <button type="button" onClick={onClose} aria-label="Close" className="-m-2 flex h-11 w-11 shrink-0 items-center justify-center rounded-md text-white/50 hover:text-white focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-neon">
+          <button type="button" onClick={onClose} aria-label={closeLabel} className="-m-2 flex h-11 w-11 shrink-0 items-center justify-center rounded-md text-white/50 hover:text-white focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-neon">
             <X size={16} aria-hidden />
           </button>
         </div>
@@ -48,6 +58,7 @@ export function Dialog({ title, onClose, children }: { title: string; onClose: (
 
 export function ConfirmDialog({
   title, body, confirmLabel, danger, onConfirm, onClose,
+  backLabel = "Back", workingLabel = "Working…", closeLabel,
 }: {
   title: string;
   body: ReactNode;
@@ -56,6 +67,9 @@ export function ConfirmDialog({
   /** Throws with a sentence to show when it is refused. */
   onConfirm: () => Promise<void>;
   onClose: () => void;
+  backLabel?: string;
+  workingLabel?: string;
+  closeLabel?: string;
 }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -72,14 +86,14 @@ export function ConfirmDialog({
   }
 
   return (
-    <Dialog title={title} onClose={onClose}>
+    <Dialog title={title} onClose={onClose} closeLabel={closeLabel}>
       <div className="space-y-4 text-sm text-white/70">
-        <p>{body}</p>
-        {error && <p role="alert" className="text-red-signal">{error}</p>}
+        <p className="break-words">{body}</p>
+        {error && <p role="alert" tabIndex={-1} ref={focusRefusal} className="text-red-signal focus:outline-none">{error}</p>}
         <div className="flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
-          <button type="button" className={button.plain} onClick={onClose}>Back</button>
+          <button type="button" className={button.plain} onClick={onClose}>{backLabel}</button>
           <button type="button" className={danger ? button.danger : button.primary} disabled={busy} onClick={() => void confirm()}>
-            {busy ? "Working…" : confirmLabel}
+            {busy ? workingLabel : confirmLabel}
           </button>
         </div>
       </div>

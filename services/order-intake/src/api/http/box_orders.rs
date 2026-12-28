@@ -22,7 +22,7 @@ use crate::domain::value_objects::box_offer::{OfferFrom, PackingOffers};
 /// What the caller is doing: creating a shipment or order needs more than
 /// reading or acting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Doing {
+pub(super) enum Doing {
     Creating,
     Acting,
 }
@@ -30,7 +30,7 @@ enum Doing {
 /// Who may do this, and whose orders they see. A token that only drives or
 /// scans gets nothing; a partner is held to its own `pid` whether or not scoping is
 /// enforced elsewhere.
-fn caller_of(claims: &AuthClaims, doing: Doing) -> Result<Caller, AppError> {
+pub(super) fn caller_of(claims: &AuthClaims, doing: Doing) -> Result<Caller, AppError> {
     let has = |role: &str| claims.roles.iter().any(|r| r == role);
     let refused = || AppError::Forbidden { resource: "box orders".into() };
     if !claims.roles.is_empty() && claims.roles.iter().all(|r| matches!(r.as_str(), "driver" | "courier" | "hub_scanner")) {
@@ -173,6 +173,24 @@ pub async fn cancel(
 ) -> Result<Json<BoxOrderView>, AppError> {
     let asker = asker(&claims, Doing::Acting)?;
     Ok(Json(s.box_orders().cancel(&asker, id).await?))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PayCash {
+    pub shipment_id: Uuid,
+}
+
+pub async fn pay_cash(
+    State(s): State<AppState>,
+    claims: AuthClaims,
+    Path(id): Path<Uuid>,
+    Json(req): Json<PayCash>,
+) -> Result<Response, AppError> {
+    let asker = asker(&claims, Doing::Creating)?;
+    match s.box_orders().pay_cash(&asker, id, req.shipment_id).await {
+        Ok(order) => Ok(Json(order).into_response()),
+        Err(e) => refusal_response(e),
+    }
 }
 
 pub async fn close(

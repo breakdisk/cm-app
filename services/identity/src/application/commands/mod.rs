@@ -228,6 +228,16 @@ pub struct ExchangeFirebaseCommand {
     pub vendor_company: Option<String>,
 }
 
+/// A verified identity token of someone signing in as platform staff.
+#[derive(Debug, Deserialize)]
+pub struct ExchangePlatformCommand {
+    pub firebase_uid: String,
+    pub email: String,
+    pub email_verified: bool,
+    /// The sign-in provider named in the identity token.
+    pub provider: String,
+}
+
 #[derive(Debug, Serialize)]
 pub struct ExchangeFirebaseResult {
     pub access_token:  String,
@@ -320,8 +330,89 @@ pub struct UpdateUserSelfCommand {
     #[validate(length(min = 0, max = 100))]
     #[serde(default)]
     pub last_name: Option<String>,
+    /// Empty removes the number.
     #[serde(default)]
     pub phone_number: Option<String>,
+    /// The code sent to a new `phone_number`; without it the number is refused.
+    #[serde(default)]
+    pub phone_code: Option<String>,
+}
+
+/// Ask for the code that lets the signed-in user save this number.
+#[derive(Debug, Deserialize)]
+pub struct SendPhoneCodeCommand {
+    pub phone_number: String,
+}
+
+// ── Platform staff ───────────────────────────────────────────
+
+/// All fields are optional; only an owner may send any of them.
+#[derive(Debug, Deserialize, Validate)]
+#[serde(deny_unknown_fields)]
+pub struct ApproveCompanyCommand {
+    pub plan: Option<String>,
+    /// `YYYY-MM-DD`; the trial runs to the end of that day, UTC.
+    pub trial_ends_on: Option<String>,
+    #[validate(length(equal = 3))]
+    pub currency: Option<String>,
+}
+
+/// The first admin of a company, invited by the platform.
+#[derive(Debug, Deserialize, Validate)]
+#[serde(deny_unknown_fields)]
+pub struct InviteAdminCommand {
+    #[validate(email)]
+    pub email: String,
+    #[serde(default)]
+    #[validate(length(max = 100))]
+    pub first_name: String,
+    #[serde(default)]
+    #[validate(length(max = 100))]
+    pub last_name: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReasonCommand {
+    pub reason: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CloseCompanyCommand {
+    pub reason: String,
+    pub confirm_name: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetPlanCommand {
+    pub plan: String,
+    /// Must be sent; `null` means no trial end.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub trial_ends_on: Option<String>,
+    pub reason: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AddStaffCommand {
+    pub email: String,
+    pub level: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChangeStaffCommand {
+    pub level: String,
+    pub active: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlatformSettingsCommand {
+    pub review_new_companies: bool,
 }
 
 #[cfg(test)]

@@ -13,8 +13,31 @@ use crate::{
         notification::{Notification, NotificationPriority, NotificationStatus},
         template::{NotificationChannel, NotificationTemplate},
     },
-    infrastructure::channels::ChannelAdapter,
+    infrastructure::channels::{push::Recipient, ChannelAdapter},
 };
+
+/// The addresses a marketing message to `recipient` needs a yes for, each. A social
+/// id or an app user id is not one a customer says yes for, so it has none.
+pub fn consent_addresses(channel: NotificationChannel, recipient: &str) -> Vec<String> {
+    match channel {
+        NotificationChannel::WhatsApp | NotificationChannel::Sms | NotificationChannel::Email => {
+            vec![recipient.to_owned()]
+        }
+        NotificationChannel::Push => match Recipient::parse(recipient) {
+            Ok(Recipient::Contact { phone, email, .. }) => {
+                [phone, email].into_iter().filter(|a| !a.is_empty()).collect()
+            }
+            _ => vec![],
+        },
+        NotificationChannel::Messenger
+        | NotificationChannel::Telegram
+        | NotificationChannel::X
+        | NotificationChannel::Viber
+        | NotificationChannel::WeChat
+        | NotificationChannel::Line
+        | NotificationChannel::Slack => vec![],
+    }
+}
 
 pub struct NotificationService {
     whatsapp: Arc<dyn ChannelAdapter>,

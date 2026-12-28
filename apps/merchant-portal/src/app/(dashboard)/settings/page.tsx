@@ -12,6 +12,7 @@ import {
 import { identityApi, type Me, type Tenant } from "@/lib/api/identity";
 import { addressesApi, addressLookupApi, type AddressCode, type PickupAddress, type CreatePickupAddressPayload } from "@/lib/api/addresses";
 import { BillingTab } from "@/components/settings/BillingTab";
+import { ProfileCard } from "@/components/settings/ProfileCard";
 
 const TABS = ["Profile", "Billing", "Pickup Addresses", "Notifications", "API Access"] as const;
 type Tab = (typeof TABS)[number];
@@ -81,44 +82,16 @@ function ProfileTab() {
   const [tenant, setTenant]   = useState<Tenant | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError]     = useState<string | null>(null);
-  const [editing, setEditing] = useState(false);
-  const [saving, setSaving]   = useState(false);
-  const [form, setForm]       = useState({ first_name: "", last_name: "", phone_number: "" });
 
   useEffect(() => {
     Promise.all([identityApi.getMe(), identityApi.getTenant()])
       .then(([meData, tenantData]) => {
         setMe(meData);
         setTenant(tenantData);
-        setForm({
-          first_name:   meData.first_name,
-          last_name:    meData.last_name,
-          phone_number: meData.phone_number ?? "",
-        });
       })
       .catch((e) => setError(e?.message ?? "Failed to load profile"))
       .finally(() => setLoading(false));
   }, []);
-
-  async function handleSave() {
-    if (!me) return;
-    setSaving(true);
-    setError(null);
-    try {
-      const updated = await identityApi.updateMe({
-        first_name:   form.first_name || undefined,
-        last_name:    form.last_name  || undefined,
-        phone_number: form.phone_number || undefined,
-      });
-      setMe(updated);
-      setEditing(false);
-    } catch (e) {
-      const err = e as { message?: string };
-      setError(err?.message ?? "Save failed");
-    } finally {
-      setSaving(false);
-    }
-  }
 
   if (loading) {
     return (
@@ -130,65 +103,13 @@ function ProfileTab() {
 
   return (
     <motion.div variants={variants.fadeInUp} className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-      <GlassCard title="Your Profile">
-        {error && <p className="text-xs text-red-400 font-mono mb-4">{error}</p>}
-        {editing ? (
-          <div className="space-y-4">
-            {(["first_name", "last_name", "phone_number"] as const).map((field) => (
-              <div key={field} className="space-y-1">
-                <label className="text-xs text-white/40 uppercase tracking-widest font-mono">
-                  {field.replace(/_/g, " ")}
-                </label>
-                <input
-                  value={form[field]}
-                  onChange={(e) => setForm((f) => ({ ...f, [field]: e.target.value }))}
-                  className="w-full rounded-lg border border-white/10 bg-white/[0.03] px-3 py-2 text-sm text-white placeholder-white/25 outline-none focus:border-cyan-neon/40"
-                />
-              </div>
-            ))}
-            <div className="flex gap-3 pt-2">
-              <button
-                onClick={handleSave}
-                disabled={saving}
-                className="px-4 py-2 text-sm font-semibold text-black bg-[#00FF88] rounded-lg disabled:opacity-40"
-              >
-                {saving ? "Saving…" : "Save"}
-              </button>
-              <button
-                onClick={() => { setEditing(false); setError(null); }}
-                className="px-4 py-2 text-sm text-white/60 border border-white/10 rounded-lg"
-              >
-                Cancel
-              </button>
-            </div>
-          </div>
-        ) : (
-          <div className="space-y-4">
-            {[
-              { label: "Name",   value: me ? `${me.first_name} ${me.last_name}` : "—" },
-              { label: "Email",  value: me?.email ?? "—" },
-              { label: "Phone",  value: me?.phone_number ?? "—" },
-              { label: "Roles",  value: me?.roles.join(", ") ?? "—" },
-              { label: "User ID",value: me?.id ?? "—", mono: true },
-            ].map((row) => (
-              <div key={row.label} className="flex justify-between items-center py-2 border-b border-white/[0.06]">
-                <span className="text-xs text-white/40 uppercase tracking-widest font-mono">{row.label}</span>
-                <span className={`text-sm text-white font-medium ${row.mono ? "font-mono text-[#00FF88]" : ""}`}>
-                  {row.value}
-                </span>
-              </div>
-            ))}
-            <div className="pt-2">
-              <button
-                onClick={() => setEditing(true)}
-                className="px-4 py-2 text-sm font-medium text-[#00E5FF] border border-[#00E5FF]/20 rounded-lg hover:bg-[#00E5FF]/5"
-              >
-                Edit Profile
-              </button>
-            </div>
-          </div>
-        )}
-      </GlassCard>
+      {me ? (
+        <ProfileCard me={me} onChange={setMe} />
+      ) : (
+        <GlassCard title="Your Profile">
+          <p role="alert" className="text-xs text-red-400 font-mono">{error ?? "Failed to load profile"}</p>
+        </GlassCard>
+      )}
 
       <GlassCard title="Tenant & Plan">
         <div className="space-y-4">

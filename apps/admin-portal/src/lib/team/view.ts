@@ -73,9 +73,19 @@ function sentence(text: string): string {
   return /[.!?]$/.test(s) ? s : `${s}.`;
 }
 
+/** The gateway's own sentence for a company that cannot take new orders. */
+function restrictedSentence(body: string): string | null {
+  try {
+    const error = JSON.parse(body)?.error;
+    return error?.code === "COMPANY_RESTRICTED" ? error.message ?? null : null;
+  } catch {
+    return null;
+  }
+}
+
 /** A refused request in plain words. The server answers JSON or plain text. */
 export function refusalText(status: number, body: string): string {
-  if (status === 403) return "You don't have permission to do this.";
+  if (status === 403) return restrictedSentence(body) ?? "You don't have permission to do this.";
   if (status === 404) return "That is no longer there. Refresh and try again.";
   if (status === 422) return "Check what you typed and try again.";
   if (status === 429) return "Too many tries. Wait a while, then try again.";

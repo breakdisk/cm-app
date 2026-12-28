@@ -8,7 +8,10 @@
  *      the `X-LogisticOS-Client: web` CSRF header.
  *   3. On 401, POST `/api/auth/refresh` to rotate the cookies, then retry.
  *   4. If refresh fails, redirect the tab to `/login?error=expired` — the
- *      landing app's login page knows how to handle that.
+ *      landing app's login page knows how to handle that. Not when the
+ *      renewal only could not be answered (5xx): the session is kept.
+ *   5. On a 403 saying the company is under review, refresh once and retry;
+ *      if it still says so, go to the landing app's application page.
  *
  * The token cache is a single module-level promise: every concurrent caller
  * awaits the same inflight fetch, so we never spam `/api/token` or kick off
@@ -22,6 +25,8 @@ let cachedTokenPromise: Promise<string | null> | null = null;
 let refreshInFlight: Promise<string | null> | null = null;
 let refreshAbort: AbortController | null = null;
 let refreshStopped = false;
+let refreshUnavailable = false;
+const restrictedListeners = new Set<() => void>();
 
 export function basePathPrefix(): string {
   // basePath is set in next.config — prefer the runtime-exposed value so
@@ -57,11 +62,15 @@ async function runRefresh(): Promise<string | null> {
       signal:      refreshAbort.signal,
     })
       .then(async (res) => {
+        refreshUnavailable = res.status >= 500;
         if (!res.ok) return null;
         const body = (await res.json()) as { access_token?: string };
         return body.access_token ?? null;
       })
-      .catch(() => null)
+      .catch(() => {
+        refreshUnavailable = true;
+        return null;
+      })
       .finally(() => {
         refreshInFlight = null;
       });
@@ -95,10 +104,53 @@ function redirectToLogin(): void {
   window.location.href = `/login?error=expired&returnTo=${returnTo}`;
 }
 
+/** Another tab signed in to the platform area: the cookies are no longer this portal's. */
+export function leaveIfPlatform(status: number | undefined, body: unknown): void {
+  const code = (body as { error?: { code?: string } } | null)?.error?.code;
+  if (status !== 403 || code !== "PLATFORM_SESSION") return;
+  if (typeof window !== "undefined" && !refreshStopped) window.location.assign("/login?role=merchant");
+}
+
 export interface AuthFetchOptions extends RequestInit {
   /** Skip the 401 → refresh retry dance. Used internally to avoid loops. */
   _noRetry?: boolean;
 }
+
+/**
+ * The token to retry with after a refusal of `sent`: a newer one if another
+ * request already renewed it, otherwise a renewed one.
+ */
+export async function tokenAfter(sent: string | null): Promise<string | null> {
+  const current = await getAccessToken();
+  return current && current !== sent ? current : getAccessToken(true);
+}
+
+export const isUnderReview = (status: number | undefined, body: unknown): boolean =>
+  status === 403 && (body as { error?: { code?: string } } | null)?.error?.code === "COMPANY_UNDER_REVIEW";
+
+/** Tells the restricted notice that a request was refused for it. */
+export function noteRestriction(status: number | undefined, body: unknown): void {
+  const code = (body as { error?: { code?: string } } | null)?.error?.code;
+  if (status === 403 && code === "COMPANY_RESTRICTED") restrictedListeners.forEach((heard) => heard());
+}
+
+export function onRestricted(heard: () => void): () => void {
+  restrictedListeners.add(heard);
+  return () => { restrictedListeners.delete(heard); };
+}
+
+/** The application page belongs to the landing app, so no basePath: a full load. */
+export function goToApplication(): void {
+  if (typeof window !== "undefined" && !refreshStopped) window.location.assign("/setup?role=merchant");
+}
+
+const refusedForReview = async (res: Response): Promise<boolean> => {
+  if (res.status !== 403) return false;
+  const body = await res.clone().json().catch(() => null);
+  noteRestriction(res.status, body);
+  leaveIfPlatform(res.status, body);
+  return isUnderReview(res.status, body);
+};
 
 /**
  * Drop-in replacement for `fetch` that stamps the LogisticOS access JWT and
@@ -106,6 +158,18 @@ export interface AuthFetchOptions extends RequestInit {
  * against LogisticOS services.
  */
 export async function authFetch(input: RequestInfo | URL, init: AuthFetchOptions = {}): Promise<Response> {
+  const sent = await getAccessToken();
+  const res = await fetchWithSession(input, init);
+  if (!(await refusedForReview(res))) return res;
+
+  // The company may have been approved since this token was issued.
+  const fresh = await tokenAfter(sent);
+  const again = fresh ? await fetchWithSession(input, init) : res;
+  if (await refusedForReview(again)) goToApplication();
+  return again;
+}
+
+async function fetchWithSession(input: RequestInfo | URL, init: AuthFetchOptions): Promise<Response> {
   const token = await getAccessToken();
 
   const headers = new Headers(init.headers);
@@ -123,7 +187,7 @@ export async function authFetch(input: RequestInfo | URL, init: AuthFetchOptions
   const refreshed = await getAccessToken(true);
   if (!refreshed) {
     // While signing out there is no token on purpose: the session has not expired.
-    if (!refreshStopped) redirectToLogin();
+    if (!refreshStopped && !refreshUnavailable) redirectToLogin();
     return res;
   }
 
@@ -157,4 +221,5 @@ export function allowRefreshes(): void {
 export function clearAuthCache(): void {
   cachedTokenPromise = null;
   refreshInFlight    = null;
+  refreshUnavailable = false;
 }

@@ -8,7 +8,7 @@ use logisticos_order_intake::{
         box_offer::{BoxOffer, BoxOfferQuery, BoxOffers, BoxPricer, BoxPricerError},
         customer_price::{DiscountRequest, Discounter, Discounts, PriceRow},
     },
-    infrastructure::http::CarrierClient,
+    infrastructure::http::{CarrierClient, PromotionsClient},
 };
 
 use super::*;
@@ -23,6 +23,7 @@ fn offer(total: i64, currency: &str) -> BoxOffer {
         carrier_name: "Atlas".into(),
         origin_name: ORIGIN.into(),
         rate_version: 3,
+        member_discounts: true,
         currency: currency.into(),
         transit_days: "18-28".into(),
         total_cents: total,
@@ -88,6 +89,14 @@ struct Ctx {
 }
 
 fn ctx_with(box_pricer: Option<Arc<dyn BoxPricer>>) -> Ctx {
+    ctx_of(box_pricer, None)
+}
+
+fn ctx_discounted(discounter: Arc<dyn Discounter>) -> Ctx {
+    ctx_of(None, Some(discounter))
+}
+
+fn ctx_of(box_pricer: Option<Arc<dyn BoxPricer>>, discounter: Option<Arc<dyn Discounter>>) -> Ctx {
     std::env::set_var(logisticos_auth::internal::SECRET_ENV, INTERNAL_SECRET);
     let repo = Arc::new(InMemoryShipmentRepository::new());
     let events = Arc::new(RecordingEventPublisher::new());
@@ -108,7 +117,7 @@ fn ctx_with(box_pricer: Option<Arc<dyn BoxPricer>>) -> Ctx {
         Default::default(),
     );
     svc.box_pricer = box_pricer.unwrap_or_else(|| Arc::clone(&pricer) as Arc<dyn BoxPricer>);
-    svc.discounter = Arc::clone(&loyalty) as Arc<dyn Discounter>;
+    svc.discounter = discounter.unwrap_or_else(|| Arc::clone(&loyalty) as Arc<dyn Discounter>);
     let state = AppState {
         query: Arc::new(ShipmentQueryService::new(Arc::clone(&repo) as Arc<dyn ShipmentRepository>)),
         svc: Arc::new(svc),
@@ -493,4 +502,120 @@ async fn the_carrier_client_sends_the_secret_and_maps_each_answer() {
         assert_eq!(seen[0].0, INTERNAL_SECRET);
         assert_eq!(seen[0].1["boxes"][0]["height_cm"], 62);
     }
+}
+
+// ── Level discounts, only where the partner accepts them ─────────────────────
+
+/// A promotions that ignores `member_discount`, as an older one does: always
+/// 15 % off by level, and 100 points worth 1 000 when asked to redeem.
+async fn promotions() -> (Arc<Mutex<Vec<(&'static str, Value)>>>, Arc<dyn Discounter>) {
+    let seen: Arc<Mutex<Vec<(&'static str, Value)>>> = Default::default();
+    let route = |step: &'static str| {
+        let record = Arc::clone(&seen);
+        axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+            let points = if body["redeem"] == true { 100 } else { 0 };
+            let tier = body["gross_cents"].as_i64().unwrap_or_default() * 15 / 100;
+            record.lock().expect("seen").push((step, body));
+            async move {
+                axum::Json(json!({ "data": {
+                    "tier_off_cents": tier, "points_off_cents": points * 10, "points_spent": points,
+                } }))
+            }
+        })
+    };
+    let app = axum::Router::new()
+        .route("/v1/internal/promotions/points/price", route("price"))
+        .route("/v1/internal/promotions/points/spend", route("spend"));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let url = format!("http://{}", listener.local_addr().expect("addr"));
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (seen, Arc::new(PromotionsClient::new(url)))
+}
+
+/// What promotions was asked at each step.
+fn asked_level(seen: &Mutex<Vec<(&'static str, Value)>>) -> Vec<(&'static str, Value, Value)> {
+    let seen = seen.lock().expect("seen");
+    seen.iter().map(|(step, b)| (*step, b["member_discount"].clone(), b["redeem"].clone())).collect()
+}
+
+#[tokio::test]
+async fn a_level_discount_comes_off_a_partners_price_only_where_the_partner_accepts_it() {
+    // (accepts, redeem, currency, level off, points off)
+    for (accepts, redeem, currency, tier, points) in [
+        (false, false, "PHP", 0, 0),
+        (true, false, "PHP", 7_500, 0),
+        (false, true, "PHP", 0, 1_000),
+        (false, true, "AED", 0, 1_000),
+        (true, true, "AED", 7_500, 1_000),
+    ] {
+        let (seen, discounter) = promotions().await;
+        let c = ctx_discounted(discounter);
+        let mut o = offer(50_000, currency);
+        o.member_discounts = accepts;
+        c.pricer.set(offers(vec![o]));
+        let t = token(&c, "customer", Some(currency));
+        let net = 50_000 - tier - points;
+        let mut body = partner_body(net);
+        body["partner"]["currency"] = json!(currency);
+        body["redeem_points"] = json!(redeem);
+
+        let (status, price) = post(&c, &t, "/v1/shipments/price", &body).await;
+        assert_eq!(status, 200, "{price}");
+        assert_eq!(
+            (&price["tier_discount_cents"], &price["points_discount_cents"], &price["amount_cents"]),
+            (&json!(tier), &json!(points), &json!(net)),
+            "{accepts} {redeem} {currency}",
+        );
+        let (status, created) = post(&c, &t, "/v1/shipments", &body).await;
+        assert_eq!((status, &created["fee_cents"]), (201, &json!(net)), "{created}");
+
+        // Both steps of the booking say the same; so does the price before it.
+        let mut expected = vec![("price", json!(accepts), json!(redeem)); 2];
+        if redeem {
+            expected.push(("spend", json!(accepts), json!(true)));
+        }
+        assert_eq!(asked_level(&seen), expected, "{currency}");
+    }
+}
+
+#[tokio::test]
+async fn the_companys_own_price_keeps_the_level_discount() {
+    let (seen, discounter) = promotions().await;
+    let c = ctx_discounted(discounter);
+    let t = customer(&c);
+    // 50 000 less 15 % and the points.
+    let net = 41_500;
+    let mut body = box_body();
+    body["redeem_points"] = json!(true);
+    body["expected_fee_cents"] = json!(net);
+    let (status, price) = post(&c, &t, "/v1/shipments/price", &body).await;
+    assert_eq!((status, &price["tier_discount_cents"], &price["amount_cents"]), (200, &json!(7_500), &json!(net)), "{price}");
+    let (status, created) = post(&c, &t, "/v1/shipments", &body).await;
+    assert_eq!((status, &created["fee_cents"]), (201, &json!(net)), "{created}");
+    assert_eq!(
+        asked_level(&seen),
+        [("price", json!(true), json!(true)), ("price", json!(true), json!(true)), ("spend", json!(true), json!(true))],
+    );
+}
+
+#[tokio::test]
+async fn an_aed_parcel_quote_asks_for_the_level_discount() {
+    let (seen, discounter) = promotions().await;
+    let c = ctx_discounted(discounter);
+    let body = json!({ "service_type": "standard", "weight_grams": 1_500 });
+    let (status, out) = post(&c, &token(&c, "customer", Some("AED")), "/v1/shipments/quote", &body).await;
+    assert_eq!(status, 200, "{out}");
+    assert_eq!(asked_level(&seen), [("price", json!(true), json!(false))]);
+}
+
+#[tokio::test]
+async fn a_carrier_that_says_nothing_about_level_discounts_gives_none() {
+    let mut answer = serde_json::to_value(offers(vec![offer(50_000, "PHP")]).unwrap()).unwrap();
+    answer["offers"][0].as_object_mut().unwrap().remove("member_discounts");
+    let (_, client) = carrier(200, answer.to_string()).await;
+    let c = ctx_with(Some(client));
+    let (status, out) = post(&c, &customer(&c), "/v1/shipments/box-offers", &box_body()).await;
+    assert_eq!((status, &out["offers"][0]["member_discounts"]), (200, &json!(false)), "{out}");
 }
