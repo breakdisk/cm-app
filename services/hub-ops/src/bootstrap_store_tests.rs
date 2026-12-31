@@ -236,7 +236,6 @@ async fn build_world(dispatch_url: Option<&str>, gates: Gates) -> Option<World> 
             stores.clone(),
         )),
         hub_broadcaster: bc,
-        kafka,
         gates: gates.clone(),
         dock: Dock {
             loading: Arc::new(ContainerLoading::new(pool.clone(), gates)),
@@ -877,6 +876,8 @@ async fn a_parcel_a_store_holds_is_not_loaded_or_shipped() {
     // Loaded first and given to a store afterwards: it does not leave.
     sqlx::query("INSERT INTO hub_ops.container_pallets (container_id, pallet_id, tenant_id) VALUES ($1, $2, $3)")
         .bind(container).bind(pallet).bind(w.tenant).execute(&w.db.pool).await.expect("loaded");
+    let closed = "UPDATE hub_ops.containers SET status = 'manifested'";
+    sqlx::query(closed).execute(&w.db.pool).await.expect("closed");
     let depart = format!("/v1/containers/{container}/depart");
     let (st, body) = w.send(w.tenant, Who::Hub, "PUT", &depart, Some(json!({}))).await;
     assert_eq!((st, code(&body)), (StatusCode::CONFLICT, "parcel_with_store"), "{body}");
@@ -894,6 +895,7 @@ async fn a_parcel_a_store_holds_is_not_loaded_or_shipped() {
         .bind(plan).bind(w.tenant).bind(w.hub).bind(planned).execute(&w.db.pool).await.expect("plan");
     sqlx::query("INSERT INTO hub_ops.consolidation_plan_loadings (plan_id, tenant_id, awb) VALUES ($1, $2, $3)")
         .bind(plan).bind(w.tenant).bind(master).execute(&w.db.pool).await.expect("scanned");
+    sqlx::query(closed).execute(&w.db.pool).await.expect("closed");
     let (st, body) = w.send(w.tenant, Who::Hub, "PUT", &format!("/v1/containers/{planned}/depart"), Some(json!({}))).await;
     assert_eq!((st, code(&body)), (StatusCode::CONFLICT, "parcel_with_store"), "{body}");
 

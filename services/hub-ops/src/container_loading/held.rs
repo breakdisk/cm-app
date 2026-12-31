@@ -1,7 +1,7 @@
 //! Which parcels of a load a MicroHub is holding. Those leave on the MicroHub's
 //! own scan, never on a pallet or in a container.
 
-use sqlx::PgPool;
+use sqlx::PgExecutor;
 use uuid::Uuid;
 
 /// What is being loaded or shipped: AWBs the caller names (master or piece),
@@ -13,7 +13,11 @@ pub struct Load<'a> {
     pub container: Option<Uuid>,
 }
 
-pub async fn store_held_awbs(pool: &PgPool, tenant_id: Uuid, load: Load<'_>) -> anyhow::Result<Vec<String>> {
+pub async fn store_held_awbs(
+    db: impl PgExecutor<'_>,
+    tenant_id: Uuid,
+    load: Load<'_>,
+) -> anyhow::Result<Vec<String>> {
     // Compared as letters and digits only: a scanner may send the compact
     // barcode. A piece AWB is its master's plus three digits.
     Ok(sqlx::query_scalar(
@@ -51,6 +55,6 @@ pub async fn store_held_awbs(pool: &PgPool, tenant_id: Uuid, load: Load<'_>) -> 
     .bind(load.awbs)
     .bind(load.pallet)
     .bind(load.container)
-    .fetch_all(pool)
+    .fetch_all(db)
     .await?)
 }

@@ -4,9 +4,10 @@ use std::sync::Arc;
 
 use axum::{
     extract::{Path, State},
-    routing::{get, post},
+    routing::{get, post, put},
     Json, Router,
 };
+use chrono::{DateTime, Utc};
 use logisticos_auth::{middleware::AuthClaims, partner::require_unscoped, rbac::permissions};
 use logisticos_events::{topics, Event};
 use serde::{Deserialize, Serialize};
@@ -34,6 +35,11 @@ pub fn routes(dock: Dock) -> Router {
         .route("/v1/containers/:id/pieces", post(load_piece))
         .route("/v1/containers/:id/unload", post(unload_piece))
         .route("/v1/containers/:id/load-loose-piece", post(load_loose_piece))
+        .route("/v1/containers/:id/load-pallet", post(load_pallet))
+        .route("/v1/pallets/:id/load", post(load_this_pallet))
+        .route("/v1/containers/:id/finalise", post(close_container))
+        .route("/v1/containers/:id/reopen", post(reopen_container))
+        .route("/v1/containers/:id/depart", put(depart_container))
         .route("/v1/consolidation/plans/:id/scan", post(scan_plan_piece))
         .with_state(dock)
 }
@@ -98,6 +104,86 @@ async fn load_loose_piece(
         "piece_awb": loaded.piece_awb,
         "master_awb": loaded.master_awb,
     })))
+}
+
+/// Callers may also send the shipments they think are on the pallet. Not read:
+/// the pallet's own boxes say so.
+#[derive(Deserialize)]
+struct PalletBody {
+    pallet_id: Uuid,
+}
+
+async fn load_pallet(
+    State(dock): State<Dock>,
+    claims: AuthClaims,
+    Path(id): Path<Uuid>,
+    Json(body): Json<PalletBody>,
+) -> Reply {
+    claims.require_permission(permissions::SHIPMENT_UPDATE)?;
+    require_unscoped(&claims, "hub operations")?;
+    let awbs = dock.loading.load_pallet(claims.tenant_id, id, body.pallet_id).await?;
+    Ok(Json(json!({ "container_id": id, "pallet_id": body.pallet_id, "awbs_loaded": awbs })))
+}
+
+#[derive(Deserialize)]
+struct IntoContainerBody {
+    container_id: Uuid,
+}
+
+async fn load_this_pallet(
+    State(dock): State<Dock>,
+    claims: AuthClaims,
+    Path(id): Path<Uuid>,
+    Json(body): Json<IntoContainerBody>,
+) -> Reply {
+    claims.require_permission(permissions::SHIPMENT_UPDATE)?;
+    require_unscoped(&claims, "hub operations")?;
+    dock.loading.load_pallet(claims.tenant_id, body.container_id, id).await?;
+    Ok(Json(json!({ "container_id": body.container_id, "pallet_id": id })))
+}
+
+async fn close_container(State(dock): State<Dock>, claims: AuthClaims, Path(id): Path<Uuid>) -> Reply {
+    claims.require_permission(permissions::SHIPMENT_UPDATE)?;
+    require_unscoped(&claims, "hub operations")?;
+    dock.loading.close(claims.tenant_id, id).await?;
+    Ok(Json(json!({ "container_id": id, "status": "manifested" })))
+}
+
+async fn reopen_container(State(dock): State<Dock>, claims: AuthClaims, Path(id): Path<Uuid>) -> Reply {
+    claims.require_permission(permissions::SHIPMENT_UPDATE)?;
+    require_unscoped(&claims, "hub operations")?;
+    dock.loading.reopen(claims.tenant_id, id).await?;
+    Ok(Json(json!({ "container_id": id, "status": "planning" })))
+}
+
+#[derive(Deserialize)]
+struct DepartBody {
+    #[serde(default)]
+    eta: Option<DateTime<Utc>>,
+    /// Bill of lading. Left out, the one on the container stays.
+    #[serde(default)]
+    carrier_ref: Option<String>,
+}
+
+#[derive(Serialize)]
+struct ContainerDeparted<'a> {
+    container_id: Uuid,
+    master_awbs: &'a [String],
+}
+
+async fn depart_container(
+    State(dock): State<Dock>,
+    claims: AuthClaims,
+    Path(id): Path<Uuid>,
+    Json(body): Json<DepartBody>,
+) -> Reply {
+    claims.require_permission(permissions::SHIPMENT_UPDATE)?;
+    require_unscoped(&claims, "hub operations")?;
+    let left = dock.loading.depart(claims.tenant_id, id, body.eta, body.carrier_ref).await?;
+    // Order-intake moves the shipments to "in transit" on this.
+    let news = ContainerDeparted { container_id: id, master_awbs: &left.master_awbs };
+    dock.publish(topics::CONTAINER_DEPARTED, claims.tenant_id, news).await;
+    Ok(Json(json!({ "container_id": id, "status": "in_transit", "departed_at": left.departed_at })))
 }
 
 /// A scan on the 3D packing plan: the box goes into the plan's container.

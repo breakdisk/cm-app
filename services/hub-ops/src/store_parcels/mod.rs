@@ -6,6 +6,7 @@ pub mod http;
 mod outbox;
 mod reservation;
 mod service;
+pub(crate) use service::{adjust_load, lock_shipment};
 
 use std::collections::HashSet;
 

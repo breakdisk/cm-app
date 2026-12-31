@@ -154,6 +154,39 @@ impl Dock {
         self.w.post(Who::Hub, &format!("/v1/containers/{}/unload", self.container), json!({"awb": scan})).await
     }
 
+    /// A pallet at this hub.
+    async fn pallet(&self, status: &str, pieces: &[String]) -> Uuid {
+        let id = Uuid::new_v4();
+        self.run(&format!("INSERT INTO hub_ops.pallets (id, tenant_id, origin_hub_id, status, total_weight_grams)
+            VALUES ('{id}', '{}', '{}', '{status}', 1)", self.w.tenant, self.w.hub)).await;
+        for piece in pieces {
+            self.run(&format!("INSERT INTO hub_ops.pallet_pieces (pallet_id, tenant_id, piece_awb)
+                VALUES ('{id}', '{}', '{piece}')", self.w.tenant)).await;
+        }
+        id
+    }
+
+    /// Through both routes that load a pallet.
+    async fn load_pallet_both_ways(&self, pallet: Uuid) -> [(StatusCode, Value); 2] {
+        let by_container = format!("/v1/containers/{}/load-pallet", self.container);
+        [
+            self.w.post(Who::Hub, &by_container, json!({"pallet_id": pallet, "master_awbs": []})).await,
+            self.w.post(Who::Hub, &format!("/v1/pallets/{pallet}/load"), json!({"container_id": self.container})).await,
+        ]
+    }
+
+    async fn close(&self) -> (StatusCode, Value) {
+        self.w.send(self.w.tenant, Who::Hub, "POST", &format!("/v1/containers/{}/finalise", self.container), None).await
+    }
+
+    async fn reopen(&self) -> (StatusCode, Value) {
+        self.w.send(self.w.tenant, Who::Hub, "POST", &format!("/v1/containers/{}/reopen", self.container), None).await
+    }
+
+    async fn depart(&self, body: Value) -> (StatusCode, Value) {
+        self.w.send(self.w.tenant, Who::Hub, "PUT", &format!("/v1/containers/{}/depart", self.container), Some(body)).await
+    }
+
     async fn view(&self) -> Value {
         let uri = format!("/v1/containers/{}/loading", self.container);
         let (st, body) = self.w.send(self.w.tenant, Who::Hub, "GET", &uri, None).await;
@@ -397,13 +430,24 @@ async fn another_company_sees_404_and_writes_nothing() {
     let Some(d) = dock().await else { return };
     let (m, _) = d.shipment(1, 1).await;
     let base = format!("/v1/containers/{}", d.container);
-    let body = json!({"awb": piece(&m, 1), "piece_awb": piece(&m, 1), "master_awb": m.as_str()});
-    for (method, path) in [("GET", "loading"), ("POST", "pieces"), ("POST", "unload"), ("POST", "load-loose-piece")] {
-        let body = (method == "POST").then(|| body.clone());
+    let pallet = d.pallet("sealed", &[piece(&m, 1)]).await;
+    let body = json!({"awb": piece(&m, 1), "piece_awb": piece(&m, 1), "master_awb": m.as_str(), "pallet_id": pallet, "master_awbs": []});
+    for (method, path) in [
+        ("GET", "loading"), ("POST", "pieces"), ("POST", "unload"), ("POST", "load-loose-piece"),
+        ("POST", "load-pallet"), ("POST", "finalise"), ("POST", "reopen"), ("PUT", "depart"),
+    ] {
+        let body = (method != "GET").then(|| body.clone());
         let (st, reply) = d.w.send(Uuid::new_v4(), Who::Hub, method, &format!("{base}/{path}"), body).await;
         assert_eq!((st, code(&reply)), (StatusCode::NOT_FOUND, "NOT_FOUND"), "{path}: {reply}");
     }
+    let (st, reply) = d.w.send(Uuid::new_v4(), Who::Hub, "POST", &format!("/v1/pallets/{pallet}/load"), Some(json!({"container_id": d.container}))).await;
+    assert_eq!((st, code(&reply)), (StatusCode::NOT_FOUND, "NOT_FOUND"), "{reply}");
+    // A pallet that is not the caller's, into the caller's own container.
+    let (st, reply) = d.w.post(Who::Hub, &format!("{base}/load-pallet"), json!({"pallet_id": Uuid::new_v4(), "master_awbs": []})).await;
+    assert_eq!((st, code(&reply)), (StatusCode::NOT_FOUND, "NOT_FOUND"), "{reply}");
     assert_eq!(d.on_board(d.container).await, 0);
+    assert_eq!(d.w.count("SELECT count(*) FROM hub_ops.container_pallets").await, 0);
+    assert_eq!(d.status(d.container).await, "planning");
     d.done().await;
 }
 
@@ -411,7 +455,7 @@ async fn another_company_sees_404_and_writes_nothing() {
 async fn a_partner_login_is_refused() {
     let Some(d) = dock().await else { return };
     let base = format!("/v1/containers/{}", d.container);
-    for (method, path) in [("GET", "loading"), ("POST", "pieces"), ("POST", "unload")] {
+    for (method, path) in [("GET", "loading"), ("POST", "pieces"), ("POST", "unload"), ("POST", "reopen")] {
         let body = (method == "POST").then(|| json!({"awb": "x"}));
         for who in [Who::Partner(Uuid::new_v4()), Who::Driver] {
             let st = d.w.send(d.w.tenant, who, method, &format!("{base}/{path}"), body.clone()).await.0;
@@ -437,19 +481,292 @@ async fn the_older_route_checks_the_same() {
     d.done().await;
 }
 
+// ── pallets ──────────────────────────────────────────────────────────────────
+
 #[tokio::test]
 async fn a_pallet_joins_only_an_open_container() {
     let Some(d) = dock().await else { return };
-    let pallet = Uuid::new_v4();
-    d.run(&format!("INSERT INTO hub_ops.pallets (id, tenant_id, origin_hub_id, status, total_weight_grams)
-        VALUES ('{pallet}', '{}', '{}', 'sealed', 1)", d.w.tenant, d.w.hub)).await;
+    let (m, _) = d.shipment(1, 1).await;
+    let pallet = d.pallet("sealed", &[piece(&m, 1)]).await;
     for status in ["manifested", "sealed", "arrived_at_port", "deconsolidated"] {
         d.set_status(d.container, status).await;
-        let load = json!({"pallet_id": pallet, "master_awbs": []});
-        let st = d.w.post(Who::Hub, &format!("/v1/containers/{}/load-pallet", d.container), load).await.0;
-        assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{status}");
+        for (st, body) in d.load_pallet_both_ways(pallet).await {
+            assert_eq!((st, code(&body)), (StatusCode::CONFLICT, "container_closed"), "{status}: {body}");
+        }
     }
     assert_eq!(d.w.count("SELECT count(*) FROM hub_ops.container_pallets").await, 0);
+    d.done().await;
+}
+
+/// What the pallet carries is checked, whatever the caller says is on it.
+#[tokio::test]
+async fn a_pallet_is_checked_by_what_it_carries() {
+    let Some(d) = dock().await else { return };
+    let (owing, owing_id) = d.shipment(1, 1).await;
+    let (unproven, unproven_id) = d.shipment(2, 1).await;
+    d.n.unpaid.lock().unwrap().insert(owing_id);
+    d.n.no_pickup.lock().unwrap().insert(unproven_id);
+    let (never, elsewhere) = (awb(3), d.shipment(4, 1).await.0);
+    let other = d.container("in_transit").await;
+    d.run(&format!("INSERT INTO hub_ops.container_loose_pieces (container_id, tenant_id, piece_awb)
+        VALUES ('{other}', '{}', '{}')", d.w.tenant, piece(&elsewhere, 1))).await;
+    for (master, status, reason) in [
+        (&owing, StatusCode::PAYMENT_REQUIRED, "billing_clearance_required"),
+        (&unproven, StatusCode::UNPROCESSABLE_ENTITY, "pop_required"),
+        (&never, StatusCode::CONFLICT, "not_in_hub"),
+        (&elsewhere, StatusCode::CONFLICT, "loaded_elsewhere"),
+    ] {
+        let pallet = d.pallet("sealed", &[piece(master, 1)]).await;
+        for (st, body) in d.load_pallet_both_ways(pallet).await {
+            assert_eq!((st, code(&body)), (status, reason), "{body}");
+        }
+    }
+    let (fine, _) = d.shipment(5, 1).await;
+    for (st, body) in d.load_pallet_both_ways(d.pallet("open", &[piece(&fine, 1)]).await).await {
+        assert_eq!((st, code(&body)), (StatusCode::CONFLICT, "pallet_not_sealed"), "{body}");
+    }
+    assert_eq!(d.w.count(&format!("SELECT count(*) FROM hub_ops.container_pallets WHERE container_id = '{}'", d.container)).await, 0);
+    d.done().await;
+}
+
+#[tokio::test]
+async fn a_loaded_pallet_lists_its_shipments() {
+    let Some(d) = dock().await else { return };
+    let (m, _) = d.shipment(1, 1).await;
+    let pallet = d.pallet("sealed", &[piece(&m, 1)]).await;
+    let [(first, _), (second, body)] = d.load_pallet_both_ways(pallet).await;
+    assert_eq!(first, StatusCode::OK);
+    assert_eq!((second, code(&body)), (StatusCode::CONFLICT, "already_loaded"), "{body}");
+    assert_eq!(d.masters(d.container).await, [m.as_str()]);
+    d.done().await;
+}
+
+// ── closing ──────────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn closing_needs_every_box() {
+    let Some(d) = dock().await else { return };
+    let (m, _) = d.shipment(1, 3).await;
+    d.load(&piece(&m, 1)).await;
+    d.load(&piece(&m, 2)).await;
+    let (st, body) = d.close().await;
+    assert_eq!((st, code(&body)), (StatusCode::CONFLICT, "part_loaded"), "{body}");
+    assert_eq!(body["error"]["awbs"], json!([m.as_str()]));
+    assert_eq!(body["error"]["message"], "Some shipments are missing boxes.");
+    assert_eq!(d.status(d.container).await, "planning");
+    d.load(&piece(&m, 3)).await;
+    let (st, body) = d.close().await;
+    assert_eq!((st, &body["status"]), (StatusCode::OK, &json!("manifested")), "{body}");
+    assert_eq!(d.status(d.container).await, "manifested");
+    let (st, body) = d.close().await;
+    assert_eq!((st, code(&body)), (StatusCode::CONFLICT, "not_open"), "{body}");
+    d.done().await;
+}
+
+#[tokio::test]
+async fn an_empty_container_cannot_close() {
+    let Some(d) = dock().await else { return };
+    let (st, body) = d.close().await;
+    assert_eq!((st, code(&body)), (StatusCode::CONFLICT, "container_empty"), "{body}");
+    d.done().await;
+}
+
+#[tokio::test]
+async fn closing_checks_payment_and_pickup_again() {
+    let Some(d) = dock().await else { return };
+    let (m, id) = d.shipment(1, 1).await;
+    d.load(m.as_str()).await;
+    d.n.unpaid.lock().unwrap().insert(id);
+    let (st, body) = d.close().await;
+    assert_eq!((st, code(&body)), (StatusCode::PAYMENT_REQUIRED, "billing_clearance_required"), "{body}");
+    assert_eq!(body["error"]["awbs"], json!([m.as_str()]));
+    d.n.unpaid.lock().unwrap().clear();
+    d.n.no_pickup.lock().unwrap().insert(id);
+    let (st, body) = d.close().await;
+    assert_eq!((st, code(&body)), (StatusCode::UNPROCESSABLE_ENTITY, "pop_required"), "{body}");
+    assert_eq!(body["error"]["awbs"], json!([m.as_str()]));
+    d.n.no_pickup.lock().unwrap().clear();
+    assert_eq!(d.w.assign(m.as_str(), "a").await.0, StatusCode::CREATED);
+    let (st, body) = d.close().await;
+    assert_eq!((st, code(&body)), (StatusCode::CONFLICT, "parcel_with_store"), "{body}");
+    assert_eq!(d.status(d.container).await, "planning");
+    d.done().await;
+}
+
+#[tokio::test]
+async fn a_scan_during_closing_is_refused_or_included() {
+    let Some(d) = dock().await else { return };
+    let (first, _) = d.shipment(1, 1).await;
+    for round in 0..20 {
+        let container = d.container("planning").await;
+        // Kept in finished containers, so it can start every round.
+        assert_eq!(d.load_into(container, first.as_str()).await.0, StatusCode::OK);
+        let (late, _) = d.shipment(100 + round, 1).await;
+        let close = format!("/v1/containers/{container}/finalise");
+        let ((loaded, body), (closed, reply)) = tokio::join!(
+            d.load_into(container, late.as_str()),
+            d.w.post(Who::Hub, &close, json!({})),
+        );
+        assert_eq!(closed, StatusCode::OK, "{reply}");
+        if loaded == StatusCode::OK {
+            assert_eq!(d.on_board(container).await, 2);
+            assert_eq!(d.masters(container).await.len(), 2);
+        } else {
+            assert_eq!(code(&body), "container_closed", "{body}");
+            assert_eq!(d.on_board(container).await, 1);
+        }
+        d.set_status(container, "delivered").await;
+    }
+    d.done().await;
+}
+
+#[tokio::test]
+async fn reopen_then_take_off_then_close() {
+    let Some(d) = dock().await else { return };
+    let (stuck, id) = d.shipment(1, 1).await;
+    let (fine, _) = d.shipment(2, 1).await;
+    d.load(stuck.as_str()).await;
+    d.load(fine.as_str()).await;
+    assert_eq!(d.close().await.0, StatusCode::OK);
+    d.n.unpaid.lock().unwrap().insert(id);
+    let (st, body) = d.depart(json!({})).await;
+    assert_eq!((st, code(&body)), (StatusCode::PAYMENT_REQUIRED, "billing_clearance_required"), "{body}");
+    assert_eq!(body["error"]["awbs"], json!([stuck.as_str()]));
+    let (st, body) = d.reopen().await;
+    assert_eq!((st, &body["status"]), (StatusCode::OK, &json!("planning")), "{body}");
+    assert_eq!(d.unload(&piece(&stuck, 1)).await.0, StatusCode::OK);
+    assert_eq!(d.close().await.0, StatusCode::OK);
+    assert_eq!(d.depart(json!({})).await.0, StatusCode::OK);
+    d.done().await;
+}
+
+// ── departing ────────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn a_container_that_left_cannot_reopen() {
+    let Some(d) = dock().await else { return };
+    for status in ["planning", "sealed", "in_transit", "delivered"] {
+        d.set_status(d.container, status).await;
+        let (st, body) = d.reopen().await;
+        assert_eq!((st, code(&body)), (StatusCode::CONFLICT, "not_closed"), "{status}: {body}");
+        assert_eq!(d.status(d.container).await, status);
+    }
+    d.done().await;
+}
+
+#[tokio::test]
+async fn departing_clears_the_origin_hub() {
+    let Some(d) = dock().await else { return };
+    let (a, a_id) = d.shipment(1, 1).await;
+    let (b, _) = d.shipment(2, 1).await;
+    let (stays, _) = d.shipment(3, 1).await;
+    let sharjah = Uuid::from_u128(7);
+    d.run(&format!("INSERT INTO hub_ops.hubs (id, tenant_id, name, current_load) VALUES ('{sharjah}', '{}', 'Sharjah', 5)", d.w.tenant)).await;
+    d.run(&format!("INSERT INTO hub_ops.parcel_inductions (id, tenant_id, hub_id, shipment_id, tracking_number, status)
+        VALUES (gen_random_uuid(), '{}', '{sharjah}', '{a_id}', '{a}', 'inducted')", d.w.tenant)).await;
+    d.run(&format!("UPDATE hub_ops.hubs SET current_load = 3 WHERE id = '{}'", d.w.hub)).await;
+    d.load(a.as_str()).await;
+    d.load(b.as_str()).await;
+    let (st, body) = d.depart(json!({})).await;
+    assert_eq!((st, code(&body)), (StatusCode::CONFLICT, "not_closed"), "{body}");
+    d.close().await;
+    let (st, body) = d.depart(json!({})).await;
+    assert_eq!((st, &body["status"]), (StatusCode::OK, &json!("in_transit")), "{body}");
+    assert!(body["departed_at"].is_string());
+
+    let here = format!("hub_id = '{}'", d.w.hub);
+    let gone = format!("SELECT count(*) FROM hub_ops.parcel_inductions WHERE {here} AND status = 'dispatched' AND dispatched_at IS NOT NULL");
+    assert_eq!(d.w.count(&gone).await, 2);
+    assert_eq!(d.w.count(&format!("SELECT count(*) FROM hub_ops.parcel_inductions WHERE tracking_number = '{stays}' AND status = 'inducted'")).await, 1);
+    assert_eq!(d.w.count(&format!("SELECT count(*) FROM hub_ops.parcel_inductions WHERE hub_id = '{sharjah}' AND status = 'inducted'")).await, 1);
+    let load = |hub: Uuid| format!("SELECT current_load::bigint FROM hub_ops.hubs WHERE id = '{hub}'");
+    assert_eq!(d.w.count(&load(d.w.hub)).await, 1);
+    assert_eq!(d.w.count(&load(sharjah)).await, 5);
+    assert_eq!(d.sent(topics::CONTAINER_DEPARTED), 1);
+
+    // Twice: refused, and nothing is counted again.
+    let (st, body) = d.depart(json!({})).await;
+    assert_eq!((st, code(&body)), (StatusCode::CONFLICT, "not_closed"), "{body}");
+    assert_eq!(d.w.count(&load(d.w.hub)).await, 1);
+    assert_eq!(d.sent(topics::CONTAINER_DEPARTED), 1);
+    d.done().await;
+}
+
+#[tokio::test]
+async fn a_bill_of_lading_is_kept() {
+    let Some(d) = dock().await else { return };
+    for (seq, sent, kept) in [
+        (1, json!({}), "MBL-1"),
+        (2, json!({"carrier_ref": "  "}), "MBL-1"),
+        (3, json!({"carrier_ref": " MBL-2 ", "eta": "2027-01-20T00:00:00Z"}), "MBL-2"),
+    ] {
+        d.set_status(d.container, "planning").await;
+        d.run(&format!("UPDATE hub_ops.containers SET carrier_ref = 'MBL-1' WHERE id = '{}'", d.container)).await;
+        let (m, _) = d.shipment(seq, 1).await;
+        d.load(m.as_str()).await;
+        d.close().await;
+        let (st, body) = d.depart(sent).await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        assert_eq!(d.view().await["carrier_ref"], kept);
+    }
+    assert_eq!(d.view().await["estimated_arrival"], "2027-01-20T00:00:00Z");
+    d.done().await;
+}
+
+/// A container filled before its boxes were checked: a box no hub received is
+/// not waved through.
+#[tokio::test]
+async fn a_box_never_received_does_not_depart() {
+    let Some(d) = dock().await else { return };
+    let never = awb(1);
+    d.run(&format!("INSERT INTO hub_ops.container_loose_pieces (container_id, tenant_id, piece_awb)
+        VALUES ('{}', '{}', '{}')", d.container, d.w.tenant, piece(&never, 1))).await;
+    d.set_status(d.container, "manifested").await;
+    let (st, body) = d.depart(json!({})).await;
+    assert_eq!((st, code(&body)), (StatusCode::CONFLICT, "not_in_hub"), "{body}");
+    assert_eq!(body["error"]["awbs"], json!([never.as_str()]));
+    d.done().await;
+}
+
+/// Given to a MicroHub at the same moment: it leaves one way, not both.
+#[tokio::test]
+async fn a_parcel_leaves_in_the_container_or_with_the_microhub() {
+    let Some(d) = dock().await else { return };
+    for round in 1..=8 {
+        let container = d.container("planning").await;
+        let (m, _) = d.shipment(round, 1).await;
+        assert_eq!(d.load_into(container, m.as_str()).await.0, StatusCode::OK);
+        d.set_status(container, "manifested").await;
+        let uri = format!("/v1/containers/{container}/depart");
+        let name = format!("r{round}");
+        let (left, given) = tokio::join!(
+            d.w.send(d.w.tenant, Who::Hub, "PUT", &uri, Some(json!({}))),
+            d.w.assign(m.as_str(), &name),
+        );
+        assert!((left.0 == StatusCode::OK) != (given.0 == StatusCode::CREATED), "{left:?} {given:?}");
+    }
+    d.done().await;
+}
+
+#[tokio::test]
+async fn a_loaded_container_goes_the_whole_way() {
+    let Some(d) = dock().await else { return };
+    let (m, _) = d.shipment(1, 2).await;
+    d.load(&piece(&m, 1)).await;
+    d.load(&piece(&m, 2)).await;
+    assert_eq!(d.close().await.0, StatusCode::OK);
+    assert_eq!(d.depart(json!({})).await.0, StatusCode::OK);
+    for (step, body) in [
+        ("arrive-at-port", json!({})),
+        ("enter-customs", json!({})),
+        ("clear-customs", json!({})),
+        ("deconsolidate", json!({"destination_zone": "NCR"})),
+    ] {
+        let (st, reply) = d.w.post(Who::Hub, &format!("/v1/containers/{}/{step}", d.container), body).await;
+        assert_eq!(st, StatusCode::OK, "{step}: {reply}");
+    }
+    assert_eq!(d.status(d.container).await, "deconsolidated");
+    assert_eq!(d.on_board(d.container).await, 2);
     d.done().await;
 }
 

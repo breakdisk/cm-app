@@ -13,9 +13,9 @@ use axum::{http::StatusCode, response::IntoResponse, Json};
 use logisticos_errors::AppError;
 use uuid::Uuid;
 
-pub use service::{ContainerLoading, Loaded, LoadingView, PlanProgress};
+pub use service::{ContainerLoading, Departed, Loaded, LoadingView, PlanProgress};
 
-/// Why a scan was refused. The message is what hub staff read.
+/// Why loading, closing or departing was refused. The message is what hub staff read.
 #[derive(Debug, thiserror::Error)]
 pub enum LoadError {
     #[error("That is not a CargoMarket label.")]
@@ -42,6 +42,24 @@ pub enum LoadError {
     LoadedElsewhere { piece: String, container: Uuid },
     #[error("{0} is not in this container.")]
     NotLoaded(String),
+    #[error("Seal the pallet before loading it.")]
+    PalletNotSealed,
+    #[error("Some shipments are missing boxes.")]
+    PartLoaded(Vec<String>),
+    #[error("Some shipments have not been received at this hub.")]
+    NeverReceived(Vec<String>),
+    #[error("Some shipments have an unpaid invoice.")]
+    SomeUnpaid(Vec<String>),
+    #[error("Some shipments have no completed proof of pickup.")]
+    SomeWithoutPickup(Vec<String>),
+    #[error("Some shipments are held by a MicroHub.")]
+    SomeWithStore(Vec<String>),
+    #[error("This container is empty.")]
+    Empty,
+    #[error("This container is already closed.")]
+    NotOpen,
+    #[error("Close the container first.")]
+    NotClosed,
     #[error("Confirm the packing plan before scanning.")]
     PlanNotConfirmed,
     #[error("{0} is not in this packing plan.")]
@@ -67,16 +85,21 @@ impl LoadError {
         match self {
             Self::NotALabel => (StatusCode::UNPROCESSABLE_ENTITY, "not_a_label"),
             Self::ContainerClosed => (StatusCode::CONFLICT, "container_closed"),
-            Self::NotInHub(_) => (StatusCode::CONFLICT, "not_in_hub"),
+            Self::NotInHub(_) | Self::NeverReceived(_) => (StatusCode::CONFLICT, "not_in_hub"),
             Self::ScanEachBox(_) => (StatusCode::CONFLICT, "scan_each_box"),
             Self::NoSuchBox(_) => (StatusCode::UNPROCESSABLE_ENTITY, "no_such_box"),
             Self::PieceCountUnavailable => (StatusCode::SERVICE_UNAVAILABLE, "piece_count_unavailable"),
-            Self::WithStore(_) => (StatusCode::CONFLICT, "parcel_with_store"),
-            Self::Unpaid(_) => (StatusCode::PAYMENT_REQUIRED, "billing_clearance_required"),
-            Self::NoPickup(_) => (StatusCode::UNPROCESSABLE_ENTITY, "pop_required"),
+            Self::WithStore(_) | Self::SomeWithStore(_) => (StatusCode::CONFLICT, "parcel_with_store"),
+            Self::Unpaid(_) | Self::SomeUnpaid(_) => (StatusCode::PAYMENT_REQUIRED, "billing_clearance_required"),
+            Self::NoPickup(_) | Self::SomeWithoutPickup(_) => (StatusCode::UNPROCESSABLE_ENTITY, "pop_required"),
             Self::AlreadyLoaded(_) => (StatusCode::CONFLICT, "already_loaded"),
             Self::LoadedElsewhere { .. } => (StatusCode::CONFLICT, "loaded_elsewhere"),
             Self::NotLoaded(_) => (StatusCode::NOT_FOUND, "not_loaded"),
+            Self::PalletNotSealed => (StatusCode::CONFLICT, "pallet_not_sealed"),
+            Self::PartLoaded(_) => (StatusCode::CONFLICT, "part_loaded"),
+            Self::Empty => (StatusCode::CONFLICT, "container_empty"),
+            Self::NotOpen => (StatusCode::CONFLICT, "not_open"),
+            Self::NotClosed => (StatusCode::CONFLICT, "not_closed"),
             Self::PlanNotConfirmed => (StatusCode::CONFLICT, "PLAN_NOT_CONFIRMED"),
             Self::NotInPlan(_) => (StatusCode::UNPROCESSABLE_ENTITY, "AWB_NOT_IN_PLAN"),
             Self::App(e) => (e.status_code(), e.error_code()),
@@ -86,7 +109,12 @@ impl LoadError {
     /// The shipments the refusal is about, for a screen to list.
     fn awbs(&self) -> &[String] {
         match self {
-            Self::WithStore(awbs) => awbs,
+            Self::WithStore(awbs)
+            | Self::SomeWithStore(awbs)
+            | Self::PartLoaded(awbs)
+            | Self::NeverReceived(awbs)
+            | Self::SomeUnpaid(awbs)
+            | Self::SomeWithoutPickup(awbs) => awbs,
             _ => &[],
         }
     }

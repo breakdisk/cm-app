@@ -2,7 +2,7 @@ use chrono::{DateTime, Utc};
 use logisticos_errors::AppError;
 use logisticos_types::awb::{Awb, ChildAwb};
 use serde::Serialize;
-use sqlx::{PgConnection, PgPool};
+use sqlx::{PgConnection, PgExecutor, PgPool};
 use uuid::Uuid;
 
 use super::{
@@ -11,6 +11,7 @@ use super::{
     label::{self, Label},
     LoadError,
 };
+use crate::store_parcels::{adjust_load, lock_shipment};
 
 /// A box now in the container.
 #[derive(Debug, Serialize)]
@@ -69,6 +70,16 @@ pub struct LoadedShipment {
     pub pieces: Vec<String>,
 }
 
+/// A container on its way.
+#[derive(Debug)]
+pub struct Departed {
+    pub master_awbs: Vec<String>,
+    pub departed_at: DateTime<Utc>,
+}
+
+/// A shipment by its label, and its id when the hub has received it.
+type Named = (String, Option<Uuid>);
+
 pub struct ContainerLoading {
     pool: PgPool,
     gates: Gates,
@@ -82,16 +93,20 @@ impl ContainerLoading {
     /// Puts the scanned box in the container.
     pub async fn load(&self, tenant: Uuid, user: Uuid, container: Uuid, raw: &str) -> Result<Loaded, LoadError> {
         let label = label::read(raw).ok_or(LoadError::NotALabel)?;
-        let hub = self.open_container(tenant, container).await?;
+        let (status, hub) = self.container(tenant, container).await?;
+        if status != "planning" {
+            return Err(LoadError::ContainerClosed);
+        }
         let master = label.master();
 
         let held = store_held_awbs(&self.pool, tenant, Load { awbs: &[master.as_str()], ..Load::default() }).await?;
         if !held.is_empty() {
             return Err(LoadError::WithStore(held));
         }
-        let shipment = self
-            .shipment_in_hub(tenant, hub, &master)
+        let shipment = received(&self.pool, tenant, hub, &[master.to_string()], true)
             .await?
+            .into_iter()
+            .find_map(|(_, id)| id)
             .ok_or_else(|| LoadError::NotInHub(master.to_string()))?;
 
         let boxes = match self.gates.box_count(shipment).await {
@@ -113,16 +128,7 @@ impl ContainerLoading {
 
         let mut tx = self.pool.begin().await?;
         lock_open(&mut tx, tenant, container).await?;
-        // Two containers cannot take one box at the same moment.
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
-            .bind(piece.as_str())
-            .execute(&mut *tx)
-            .await?;
-        match unfinished_container_with(&mut tx, tenant, container, &piece).await? {
-            Some(id) if id == container => return Err(LoadError::AlreadyLoaded(piece.to_string())),
-            Some(id) => return Err(LoadError::LoadedElsewhere { piece: piece.to_string(), container: id }),
-            None => {}
-        }
+        claim_boxes(&mut tx, tenant, container, &[piece.to_string()]).await?;
         sqlx::query(
             "INSERT INTO hub_ops.container_loose_pieces
                  (container_id, tenant_id, piece_awb, master_awb, expected_pieces, loaded_by)
@@ -262,33 +268,222 @@ impl ContainerLoading {
         Ok(LoadingView { container: head, pallet_count, shipments })
     }
 
-    /// The origin hub of a container that can still be loaded.
-    async fn open_container(&self, tenant: Uuid, container: Uuid) -> Result<Uuid, LoadError> {
-        let (status, hub): (String, Uuid) = sqlx::query_as(
-            "SELECT status, origin_hub_id FROM hub_ops.containers WHERE id = $1 AND tenant_id = $2",
+    /// Puts a sealed pallet in the container. What it carries is read here, never
+    /// taken from the caller.
+    pub async fn load_pallet(&self, tenant: Uuid, container: Uuid, pallet: Uuid) -> Result<Vec<String>, LoadError> {
+        let (status, hub) = self.container(tenant, container).await?;
+        let sealed: String = sqlx::query_scalar("SELECT status FROM hub_ops.pallets WHERE id = $1 AND tenant_id = $2")
+            .bind(pallet)
+            .bind(tenant)
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or_else(|| AppError::NotFound { resource: "pallet", id: pallet.to_string() })?;
+        if status != "planning" {
+            return Err(LoadError::ContainerClosed);
+        }
+        if sealed != "sealed" {
+            return Err(LoadError::PalletNotSealed);
+        }
+        let held = store_held_awbs(&self.pool, tenant, Load { pallet: Some(pallet), ..Load::default() }).await?;
+        if !held.is_empty() {
+            return Err(LoadError::WithStore(held));
+        }
+        let pieces: Vec<String> = sqlx::query_scalar(
+            "SELECT piece_awb FROM hub_ops.pallet_pieces WHERE pallet_id = $1 AND tenant_id = $2 ORDER BY piece_awb",
+        )
+        .bind(pallet)
+        .bind(tenant)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut masters: Vec<String> = pieces.iter().map(|p| p.chars().take(16).collect()).collect();
+        masters.dedup();
+        let shipments = received(&self.pool, tenant, hub, &masters, true).await?;
+        self.require_cleared(tenant, &shipments).await?;
+
+        let mut tx = self.pool.begin().await?;
+        lock_open(&mut tx, tenant, container).await?;
+        claim_boxes(&mut tx, tenant, container, &pieces).await?;
+        sqlx::query(
+            "INSERT INTO hub_ops.container_pallets (container_id, pallet_id, tenant_id) VALUES ($1, $2, $3)
+             ON CONFLICT (container_id, pallet_id) DO NOTHING",
+        )
+        .bind(container)
+        .bind(pallet)
+        .bind(tenant)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "UPDATE hub_ops.containers
+                SET master_awbs = ARRAY(SELECT DISTINCT unnest(master_awbs || $3::text[])), updated_at = NOW()
+              WHERE id = $1 AND tenant_id = $2",
         )
         .bind(container)
         .bind(tenant)
-        .fetch_optional(&self.pool)
-        .await?
-        .ok_or_else(|| no_container(container))?;
-        if status == "planning" { Ok(hub) } else { Err(LoadError::ContainerClosed) }
+        .bind(&masters)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(masters)
     }
 
-    async fn shipment_in_hub(&self, tenant: Uuid, hub: Uuid, master: &Awb) -> Result<Option<Uuid>, sqlx::Error> {
-        // Compared as letters and digits: a parcel may have been received with
-        // its compact barcode, or with one box's label.
-        sqlx::query_scalar(
-            "SELECT shipment_id FROM hub_ops.parcel_inductions
-              WHERE tenant_id = $1 AND hub_id = $2 AND status IN ('inducted', 'sorted')
-                AND left(regexp_replace(upper(tracking_number), '[^A-Z0-9]', '', 'g'), 14) = $3
-              LIMIT 1",
+    /// Nothing more goes in or comes off.
+    pub async fn close(&self, tenant: Uuid, container: Uuid) -> Result<(), LoadError> {
+        let (status, hub) = self.container(tenant, container).await?;
+        if status != "planning" {
+            return Err(LoadError::NotOpen);
+        }
+        self.require_ready(tenant, container, hub).await?;
+
+        let mut tx = self.pool.begin().await?;
+        if lock_status(&mut tx, tenant, container).await? != "planning" {
+            return Err(LoadError::NotOpen);
+        }
+        if on_board(&mut *tx, tenant, container).await?.is_empty() {
+            return Err(LoadError::Empty);
+        }
+        let short: Vec<String> = sqlx::query_scalar(
+            "SELECT l.awb
+               FROM (SELECT left(piece_awb, 16) AS awb, max(expected_pieces) AS expected, count(*) AS boxes
+                       FROM hub_ops.container_loose_pieces
+                      WHERE container_id = $1 AND tenant_id = $2
+                      GROUP BY left(piece_awb, 16)) l
+              WHERE l.expected <> l.boxes + (
+                    SELECT count(*) FROM hub_ops.container_pallets c
+                      JOIN hub_ops.pallet_pieces p ON p.pallet_id = c.pallet_id AND p.tenant_id = $2
+                     WHERE c.container_id = $1 AND c.tenant_id = $2 AND left(p.piece_awb, 16) = l.awb)
+              ORDER BY l.awb",
+        )
+        .bind(container)
+        .bind(tenant)
+        .fetch_all(&mut *tx)
+        .await?;
+        if !short.is_empty() {
+            return Err(LoadError::PartLoaded(short));
+        }
+        set_status(&mut tx, tenant, container, "manifested").await?;
+        tx.commit().await?;
+        tracing::info!(%container, "container closed");
+        Ok(())
+    }
+
+    /// Open again, until it leaves.
+    pub async fn reopen(&self, tenant: Uuid, container: Uuid) -> Result<(), LoadError> {
+        let mut tx = self.pool.begin().await?;
+        if lock_status(&mut tx, tenant, container).await? != "manifested" {
+            return Err(LoadError::NotClosed);
+        }
+        set_status(&mut tx, tenant, container, "planning").await?;
+        tx.commit().await?;
+        tracing::info!(%container, "container reopened");
+        Ok(())
+    }
+
+    /// The container leaves its origin hub, and its shipments with it.
+    pub async fn depart(
+        &self,
+        tenant: Uuid,
+        container: Uuid,
+        eta: Option<DateTime<Utc>>,
+        carrier_ref: Option<String>,
+    ) -> Result<Departed, LoadError> {
+        let (status, hub) = self.container(tenant, container).await?;
+        if !is_closed(&status) {
+            return Err(LoadError::NotClosed);
+        }
+        self.require_ready(tenant, container, hub).await?;
+
+        let mut tx = self.pool.begin().await?;
+        if !is_closed(&lock_status(&mut tx, tenant, container).await?) {
+            return Err(LoadError::NotClosed);
+        }
+        let master_awbs = on_board(&mut *tx, tenant, container).await?;
+        let shipments = received(&mut *tx, tenant, hub, &master_awbs, false).await?;
+        let mut ids: Vec<Uuid> = shipments.iter().filter_map(|(_, id)| *id).collect();
+        ids.sort_unstable();
+        // With the shipments locked, none can be given to a MicroHub meanwhile.
+        for id in &ids {
+            lock_shipment(&mut tx, *id).await?;
+        }
+        let held = store_held_awbs(&mut *tx, tenant, Load { container: Some(container), ..Load::default() }).await?;
+        if !held.is_empty() {
+            return Err(LoadError::SomeWithStore(held));
+        }
+        let departed_at: DateTime<Utc> = sqlx::query_scalar(
+            "UPDATE hub_ops.containers
+                SET status = 'in_transit', departed_at = NOW(), updated_at = NOW(), master_awbs = $3,
+                    estimated_arrival = COALESCE($4, estimated_arrival), carrier_ref = COALESCE($5, carrier_ref)
+              WHERE id = $1 AND tenant_id = $2
+          RETURNING departed_at",
+        )
+        .bind(container)
+        .bind(tenant)
+        .bind(&master_awbs)
+        .bind(eta)
+        .bind(carrier_ref.map(|r| r.trim().to_owned()).filter(|r| !r.is_empty()))
+        .fetch_one(&mut *tx)
+        .await?;
+        let left = sqlx::query(
+            "UPDATE hub_ops.parcel_inductions SET status = 'dispatched', dispatched_at = NOW()
+              WHERE tenant_id = $1 AND hub_id = $2 AND shipment_id = ANY($3) AND status IN ('inducted', 'sorted')",
         )
         .bind(tenant)
         .bind(hub)
-        .bind(master.barcode_str())
-        .fetch_optional(&self.pool)
-        .await
+        .bind(&ids)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        adjust_load(&mut tx, tenant, hub, -i64::try_from(left).unwrap_or(0)).await?;
+        tx.commit().await?;
+        tracing::info!(%container, shipments = master_awbs.len(), "container departed");
+        Ok(Departed { master_awbs, departed_at })
+    }
+
+    /// Every shipment on board may leave: checked at closing and again at
+    /// departure, because either can change in between.
+    async fn require_ready(&self, tenant: Uuid, container: Uuid, hub: Uuid) -> Result<(), LoadError> {
+        let held =
+            store_held_awbs(&self.pool, tenant, Load { container: Some(container), ..Load::default() }).await?;
+        if !held.is_empty() {
+            return Err(LoadError::SomeWithStore(held));
+        }
+        let awbs = on_board(&self.pool, tenant, container).await?;
+        if awbs.is_empty() {
+            return Err(LoadError::Empty);
+        }
+        let shipments = received(&self.pool, tenant, hub, &awbs, false).await?;
+        self.require_cleared(tenant, &shipments).await
+    }
+
+    /// Received here, paid and picked up. A shipment the hub does not know cannot
+    /// be checked, so it is refused.
+    async fn require_cleared(&self, tenant: Uuid, shipments: &[Named]) -> Result<(), LoadError> {
+        let unknown: Vec<String> = shipments.iter().filter(|(_, id)| id.is_none()).map(|(a, _)| a.clone()).collect();
+        if !unknown.is_empty() {
+            return Err(LoadError::NeverReceived(unknown));
+        }
+        let ids: Vec<Uuid> = shipments.iter().filter_map(|(_, id)| *id).collect();
+        let named = |blocked: Vec<Uuid>| -> Vec<String> {
+            shipments.iter().filter(|(_, id)| id.is_some_and(|id| blocked.contains(&id))).map(|(a, _)| a.clone()).collect()
+        };
+        let unpaid = self.gates.unpaid(&ids).await?;
+        if !unpaid.is_empty() {
+            return Err(LoadError::SomeUnpaid(named(unpaid)));
+        }
+        let missing = self.gates.missing_pickup(tenant, &ids).await?;
+        if !missing.is_empty() {
+            return Err(LoadError::SomeWithoutPickup(named(missing)));
+        }
+        Ok(())
+    }
+
+    /// Status and origin hub.
+    async fn container(&self, tenant: Uuid, container: Uuid) -> Result<(String, Uuid), LoadError> {
+        Ok(sqlx::query_as("SELECT status, origin_hub_id FROM hub_ops.containers WHERE id = $1 AND tenant_id = $2")
+            .bind(container)
+            .bind(tenant)
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or_else(|| no_container(container))?)
     }
 }
 
@@ -308,44 +503,118 @@ fn which_box(label: &Label, boxes: i16) -> Result<ChildAwb, LoadError> {
     }
 }
 
-/// Locks the container row until the transaction ends, so nothing is loaded
-/// while it is being closed.
-async fn lock_open(conn: &mut PgConnection, tenant: Uuid, container: Uuid) -> Result<(), LoadError> {
-    let status: String =
-        sqlx::query_scalar("SELECT status FROM hub_ops.containers WHERE id = $1 AND tenant_id = $2 FOR UPDATE")
-            .bind(container)
-            .bind(tenant)
-            .fetch_optional(conn)
-            .await?
-            .ok_or_else(|| no_container(container))?;
-    if status == "planning" { Ok(()) } else { Err(LoadError::ContainerClosed) }
+/// `sealed` is not set by anything today, but the table allows it.
+fn is_closed(status: &str) -> bool {
+    matches!(status, "manifested" | "sealed")
 }
 
-/// The container still on its way that has this box, loose or on a pallet. This
-/// one first.
-async fn unfinished_container_with(
+/// Locks the container row until the transaction ends, so nothing is loaded
+/// while it is being closed.
+async fn lock_status(conn: &mut PgConnection, tenant: Uuid, container: Uuid) -> Result<String, LoadError> {
+    Ok(sqlx::query_scalar("SELECT status FROM hub_ops.containers WHERE id = $1 AND tenant_id = $2 FOR UPDATE")
+        .bind(container)
+        .bind(tenant)
+        .fetch_optional(conn)
+        .await?
+        .ok_or_else(|| no_container(container))?)
+}
+
+async fn lock_open(conn: &mut PgConnection, tenant: Uuid, container: Uuid) -> Result<(), LoadError> {
+    if lock_status(conn, tenant, container).await? == "planning" { Ok(()) } else { Err(LoadError::ContainerClosed) }
+}
+
+async fn set_status(conn: &mut PgConnection, tenant: Uuid, container: Uuid, to: &str) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE hub_ops.containers SET status = $3, updated_at = NOW() WHERE id = $1 AND tenant_id = $2")
+        .bind(container)
+        .bind(tenant)
+        .bind(to)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+/// Refuses boxes that are in a container still on its way, loose or on a pallet.
+/// They stay locked, so two containers cannot take one box at the same moment.
+async fn claim_boxes(
     conn: &mut PgConnection,
     tenant: Uuid,
     container: Uuid,
-    piece: &ChildAwb,
-) -> Result<Option<Uuid>, sqlx::Error> {
-    sqlx::query_scalar(
-        "SELECT c.id FROM hub_ops.containers c
-          WHERE c.tenant_id = $1 AND c.status NOT IN ('delivered', 'deconsolidated')
-            AND c.id IN (
-                SELECT l.container_id FROM hub_ops.container_loose_pieces l
-                 WHERE l.tenant_id = $1 AND l.piece_awb = $2
-                UNION
-                SELECT cp.container_id FROM hub_ops.container_pallets cp
-                  JOIN hub_ops.pallet_pieces p ON p.pallet_id = cp.pallet_id AND p.tenant_id = $1
-                 WHERE cp.tenant_id = $1 AND p.piece_awb = $2)
-          ORDER BY (c.id = $3) DESC
+    pieces: &[String],
+) -> Result<(), LoadError> {
+    // One order for everyone, so two pallets cannot wait for each other.
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock(hashtextextended(b.piece, 0))
+           FROM (SELECT DISTINCT unnest($1::text[]) AS piece ORDER BY 1) b",
+    )
+    .bind(pieces)
+    .execute(&mut *conn)
+    .await?;
+    let taken: Option<(Uuid, String)> = sqlx::query_as(
+        "SELECT c.id, b.piece_awb
+           FROM (SELECT container_id, piece_awb FROM hub_ops.container_loose_pieces
+                  WHERE tenant_id = $1 AND piece_awb = ANY($2)
+                 UNION ALL
+                 SELECT cp.container_id, p.piece_awb FROM hub_ops.container_pallets cp
+                   JOIN hub_ops.pallet_pieces p ON p.pallet_id = cp.pallet_id AND p.tenant_id = $1
+                  WHERE cp.tenant_id = $1 AND p.piece_awb = ANY($2)) b
+           JOIN hub_ops.containers c ON c.id = b.container_id AND c.tenant_id = $1
+          WHERE c.status NOT IN ('delivered', 'deconsolidated')
+          ORDER BY (c.id = $3) DESC, b.piece_awb
           LIMIT 1",
     )
     .bind(tenant)
-    .bind(piece.as_str())
+    .bind(pieces)
     .bind(container)
     .fetch_optional(conn)
+    .await?;
+    match taken {
+        None => Ok(()),
+        Some((id, piece)) if id == container => Err(LoadError::AlreadyLoaded(piece)),
+        Some((id, piece)) => Err(LoadError::LoadedElsewhere { piece, container: id }),
+    }
+}
+
+/// The shipments with a box in the container, loose or on a pallet.
+async fn on_board(db: impl PgExecutor<'_>, tenant: Uuid, container: Uuid) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT left(piece_awb, 16) AS awb FROM hub_ops.container_loose_pieces
+          WHERE container_id = $1 AND tenant_id = $2
+         UNION
+         SELECT left(p.piece_awb, 16) FROM hub_ops.container_pallets c
+           JOIN hub_ops.pallet_pieces p ON p.pallet_id = c.pallet_id AND p.tenant_id = $2
+          WHERE c.container_id = $1 AND c.tenant_id = $2
+          ORDER BY awb",
+    )
+    .bind(container)
+    .bind(tenant)
+    .fetch_all(db)
+    .await
+}
+
+/// The shipment ids the hub received these labels under; `still_here` leaves out
+/// those that already left. Compared as letters and digits: a parcel may have
+/// been received with its compact barcode, or with one box's label.
+async fn received(
+    db: impl PgExecutor<'_>,
+    tenant: Uuid,
+    hub: Uuid,
+    awbs: &[String],
+    still_here: bool,
+) -> Result<Vec<Named>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT DISTINCT a.awb, i.shipment_id
+           FROM unnest($3::text[]) AS a(awb)
+           LEFT JOIN hub_ops.parcel_inductions i
+             ON i.tenant_id = $1 AND i.hub_id = $2 AND (NOT $4 OR i.status IN ('inducted', 'sorted'))
+            AND left(regexp_replace(upper(i.tracking_number), '[^A-Z0-9]', '', 'g'), 14)
+              = regexp_replace(a.awb, '-', '', 'g')
+          ORDER BY a.awb",
+    )
+    .bind(tenant)
+    .bind(hub)
+    .bind(awbs)
+    .bind(still_here)
+    .fetch_all(db)
     .await
 }
 
