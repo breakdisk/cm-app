@@ -571,5 +571,44 @@
   "restricted": {
     "message": "تستطيع شركتك إنهاء أعمالها الحالية لكنها لا تستطيع استلام طلبات جديدة.",
     "reason": "السبب: <v>{reason}</v>"
+  },
+  "containers": {
+    "title": "الحاوية",
+    "allContainers": "كل الحاويات",
+    "route": "من {from} إلى {to}",
+    "arrives": "الوصول {date}",
+    "status": {
+      "planning": "مفتوحة",
+      "manifested": "مغلقة",
+      "loading": "قيد التحميل",
+      "sealed": "مختومة",
+      "in_transit": "في الطريق",
+      "arrived_at_port": "في الميناء",
+      "customs": "في الجمارك",
+      "released": "تم الإفراج عنها",
+      "deconsolidated": "تم تفريغها",
+      "delivered": "تم التسليم"
+    },
+    "scanTitle": "مسح الصناديق للتحميل",
+    "boxLabel": "ملصق الصندوق",
+    "loaded": "تم التحميل",
+    "notSaved": "لم يُحفظ. امسحه مرة أخرى.",
+    "noAnswer": "لا يوجد رد من الخادم. حاول مرة أخرى.",
+    "waiting": "{count, plural, zero {لا عمليات مسح في الانتظار} one {عملية مسح واحدة في الانتظار} two {عمليتا مسح في الانتظار} few {# عمليات مسح في الانتظار} many {# عملية مسح في الانتظار} other {# عملية مسح في الانتظار}}",
+    "close": "إغلاق الحاوية",
+    "reopen": "إعادة الفتح",
+    "depart": "مغادرة",
+    "takeOff": "إنزال",
+    "back": "رجوع",
+    "onBoard": "على متنها: {boxes, plural, zero {لا صناديق} one {صندوق واحد} two {صندوقان} few {# صناديق} many {# صندوقاً} other {# صندوق}}، {shipments, plural, zero {لا شحنات} one {شحنة واحدة} two {شحنتان} few {# شحنات} many {# شحنة} other {# شحنة}}",
+    "pallets": "{count, plural, zero {لا منصات} one {ومنصة واحدة} two {ومنصتان} few {و# منصات} many {و# منصة} other {و# منصة}}",
+    "empty": "لم يُحمَّل شيء بعد.",
+    "boxes": "{count, plural, zero {لا صناديق} one {صندوق واحد} two {صندوقان} few {# صناديق} many {# صندوقاً} other {# صندوق}}",
+    "boxesOf": "{loaded} من {count, plural, zero {# صندوق} one {صندوق واحد} two {صندوقين} few {# صناديق} many {# صندوقاً} other {# صندوق}}",
+    "departTitle": "مغادرة الحاوية",
+    "departEffect": "سيرى العملاء أن شحنتهم في الطريق. لا يمكن التراجع عن هذا الإجراء.",
+    "eta": "الوصول المتوقع (اختياري)",
+    "billOfLading": "بوليصة الشحن (اختياري)",
+    "reference": "مرجع النقل (اختياري)"
   }
 }
