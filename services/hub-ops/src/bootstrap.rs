@@ -53,8 +53,11 @@ use crate::{
     },
     config::Config,
     container_loading::{
+        self,
         gates::Gates,
         held::{store_held_awbs, Load},
+        http::Dock,
+        ContainerLoading,
     },
     store_parcels::{self, ReservationClient, StoreParcels},
 };
@@ -311,13 +314,6 @@ trait ContainerOps: Send + Sync {
         tenant_id: Uuid,
         master_awbs: &[String],
     ) -> anyhow::Result<()>;
-    async fn add_loose_piece(
-        &self,
-        container_id: Uuid,
-        tenant_id: Uuid,
-        piece_awb: &str,
-        master_awb: &str,
-    ) -> anyhow::Result<()>;
     async fn finalise(&self, container_id: Uuid, tenant_id: Uuid) -> anyhow::Result<()>;
     /// The AWBs among `load` that a store holds.
     async fn store_held_awbs(&self, tenant_id: Uuid, load: Load<'_>) -> anyhow::Result<Vec<String>>;
@@ -420,13 +416,15 @@ impl ContainerOps for PgContainerRepository {
         tenant_id:    Uuid,
         master_awbs:  &[String],
     ) -> anyhow::Result<()> {
+        // Locked, so the container is not closed while the pallet goes in.
+        let mut tx = self.pool.begin().await?;
         let status: Option<(String,)> = sqlx::query_as(
-            "SELECT status FROM hub_ops.containers WHERE id = $1 AND tenant_id = $2"
-        ).bind(container_id).bind(tenant_id).fetch_optional(&self.pool).await?;
+            "SELECT status FROM hub_ops.containers WHERE id = $1 AND tenant_id = $2 FOR UPDATE"
+        ).bind(container_id).bind(tenant_id).fetch_optional(&mut *tx).await?;
 
         match status {
             None => anyhow::bail!("Container {} not found", container_id),
-            Some((s,)) if matches!(s.as_str(), "in_transit" | "delivered" | "customs" | "released") => {
+            Some((s,)) if s != "planning" => {
                 anyhow::bail!("Container {} is '{}' and cannot be modified", container_id, s);
             }
             _ => {}
@@ -435,7 +433,7 @@ impl ContainerOps for PgContainerRepository {
         // The pallet id is a request-body value: it must be the caller's pallet.
         let pallet_owned: Option<(bool,)> = sqlx::query_as(
             "SELECT true FROM hub_ops.pallets WHERE id = $1 AND tenant_id = $2"
-        ).bind(pallet_id).bind(tenant_id).fetch_optional(&self.pool).await?;
+        ).bind(pallet_id).bind(tenant_id).fetch_optional(&mut *tx).await?;
         if pallet_owned.is_none() {
             anyhow::bail!("Pallet {} not found", pallet_id);
         }
@@ -443,14 +441,14 @@ impl ContainerOps for PgContainerRepository {
         let already_loaded: Option<(bool,)> = sqlx::query_as(
             "SELECT true FROM hub_ops.container_pallets \
               WHERE container_id = $1 AND pallet_id = $2 AND tenant_id = $3"
-        ).bind(container_id).bind(pallet_id).bind(tenant_id).fetch_optional(&self.pool).await?;
+        ).bind(container_id).bind(pallet_id).bind(tenant_id).fetch_optional(&mut *tx).await?;
         if already_loaded.is_some() {
             anyhow::bail!("Pallet {} is already loaded in container {}", pallet_id, container_id);
         }
 
         sqlx::query(
             "INSERT INTO hub_ops.container_pallets (container_id, pallet_id, tenant_id) VALUES ($1, $2, $3)"
-        ).bind(container_id).bind(pallet_id).bind(tenant_id).execute(&self.pool).await?;
+        ).bind(container_id).bind(pallet_id).bind(tenant_id).execute(&mut *tx).await?;
 
         if !master_awbs.is_empty() {
             sqlx::query(
@@ -458,43 +456,9 @@ impl ContainerOps for PgContainerRepository {
                    SET master_awbs = ARRAY(SELECT DISTINCT unnest(array_cat(master_awbs, $1::text[]))),
                        updated_at  = NOW()
                    WHERE id = $2 AND tenant_id = $3"#
-            ).bind(master_awbs).bind(container_id).bind(tenant_id).execute(&self.pool).await?;
+            ).bind(master_awbs).bind(container_id).bind(tenant_id).execute(&mut *tx).await?;
         }
-        Ok(())
-    }
-
-    async fn add_loose_piece(
-        &self,
-        container_id: Uuid,
-        tenant_id:    Uuid,
-        piece_awb:    &str,
-        master_awb:   &str,
-    ) -> anyhow::Result<()> {
-        let status: Option<(String,)> = sqlx::query_as(
-            "SELECT status FROM hub_ops.containers WHERE id = $1 AND tenant_id = $2"
-        ).bind(container_id).bind(tenant_id).fetch_optional(&self.pool).await?;
-
-        match status {
-            None => anyhow::bail!("Container {} not found", container_id),
-            Some((s,)) if matches!(s.as_str(), "in_transit" | "delivered" | "customs" | "released") => {
-                anyhow::bail!("Container {} is '{}' and cannot be modified", container_id, s);
-            }
-            _ => {}
-        }
-
-        sqlx::query(
-            "INSERT INTO hub_ops.container_loose_pieces (container_id, tenant_id, piece_awb) VALUES ($1, $2, $3)"
-        ).bind(container_id).bind(tenant_id).bind(piece_awb).execute(&self.pool).await?;
-
-        sqlx::query(
-            r#"UPDATE hub_ops.containers
-               SET master_awbs = CASE WHEN NOT ($1 = ANY(master_awbs))
-                                      THEN array_append(master_awbs, $1)
-                                      ELSE master_awbs END,
-                   updated_at  = NOW()
-               WHERE id = $2 AND tenant_id = $3"#
-        ).bind(master_awb).bind(container_id).bind(tenant_id).execute(&self.pool).await?;
-
+        tx.commit().await?;
         Ok(())
     }
 
@@ -767,43 +731,6 @@ impl ConsolidationPlanRepository for PgConsolidationPlanRepository {
         self.find(id, tenant_id).await?
             .ok_or_else(|| anyhow::anyhow!("plan not found after confirm"))
     }
-
-    async fn mark_loaded(&self, id: Uuid, tenant_id: Uuid) -> anyhow::Result<bool> {
-        let now = chrono::Utc::now();
-        let result = sqlx::query(
-            "UPDATE hub_ops.consolidation_plans
-                SET status = 'loaded', updated_at = $1
-              WHERE id = $2 AND tenant_id = $3 AND status = 'confirmed'"
-        )
-        .bind(now).bind(id).bind(tenant_id)
-        .execute(&self.pool).await?;
-        Ok(result.rows_affected() > 0)
-    }
-
-    async fn insert_loading(
-        &self, plan_id: Uuid, tenant_id: Uuid, awb: &str, scanned_by: Option<Uuid>,
-    ) -> anyhow::Result<bool> {
-        let result = sqlx::query(
-            r#"INSERT INTO hub_ops.consolidation_plan_loadings
-               (plan_id, tenant_id, awb, scanned_by)
-               VALUES ($1, $2, $3, $4)
-               ON CONFLICT (plan_id, awb) DO NOTHING"#
-        )
-        .bind(plan_id).bind(tenant_id).bind(awb).bind(scanned_by)
-        .execute(&self.pool).await?;
-        Ok(result.rows_affected() > 0)
-    }
-
-    async fn loading_count(&self, plan_id: Uuid, tenant_id: Uuid) -> anyhow::Result<i64> {
-        let row: (i64,) = sqlx::query_as(
-            "SELECT COUNT(*) FROM hub_ops.consolidation_plan_loadings \
-              WHERE plan_id = $1 AND tenant_id = $2"
-        )
-        .bind(plan_id)
-        .bind(tenant_id)
-        .fetch_one(&self.pool).await?;
-        Ok(row.0)
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -899,6 +826,7 @@ struct AppState {
     hub_broadcaster:   HubBroadcaster,
     kafka:             Arc<KafkaProducer>,
     gates:             Gates,
+    dock:              Dock,
     store_parcels:     Arc<StoreParcels>,
     /// Raw pool kept for ad-hoc analytical queries (e.g. throughput buckets)
     /// that don't fit neatly behind a domain repository trait.
@@ -1194,61 +1122,6 @@ async fn load_pallet_handler(
             "container_id": container_id,
             "pallet_id":    req.pallet_id,
             "awbs_loaded":  req.master_awbs,
-        })),
-    ))
-}
-
-#[derive(serde::Deserialize)]
-struct LoadLoosePieceRequest {
-    piece_awb:  String,
-    master_awb: String,
-}
-
-/// `POST /v1/containers/:id/load-loose-piece`
-///
-/// Same billing clearance and POP guards as load-pallet, applied per-piece.
-async fn load_loose_piece_handler(
-    State(s): State<AppState>,
-    claims: AuthClaims,
-    Path(container_id): Path<Uuid>,
-    Json(req): Json<LoadLoosePieceRequest>,
-) -> impl IntoResponse {
-    claims.require_permission(permissions::SHIPMENT_UPDATE)?;
-    logisticos_auth::partner::require_unscoped(&claims, "hub operations")?;
-
-    require_own_container(&s, &claims, container_id).await?;
-    if let Some(refused) =
-        refuse_store_held(&s, &claims, Load { awbs: &[&req.piece_awb, &req.master_awb], ..Load::default() }).await?
-    {
-        return Ok::<_, AppError>(refused);
-    }
-
-    let shipment_ids = s.containers
-        .resolve_awbs_to_shipment_ids(claims.tenant_id, std::slice::from_ref(&req.master_awb))
-        .await
-        .map_err(AppError::internal)?;
-
-    if let Some(refused) = refuse_uncleared(&s, &claims, &shipment_ids).await? {
-        return Ok(refused);
-    }
-
-    s.containers
-        .add_loose_piece(container_id, claims.tenant_id, &req.piece_awb, &req.master_awb)
-        .await
-        .map_err(|e| AppError::BusinessRule(e.to_string()))?;
-
-    tracing::info!(
-        container_id = %container_id,
-        piece_awb    = %req.piece_awb,
-        "Loose piece loaded into container"
-    );
-
-    Ok((
-        StatusCode::OK,
-        Json(serde_json::json!({
-            "container_id": container_id,
-            "piece_awb":    req.piece_awb,
-            "master_awb":   req.master_awb,
         })),
     ))
 }
@@ -1778,186 +1651,6 @@ async fn confirm_plan_handler(
 }
 
 // ---------------------------------------------------------------------------
-// Consolidation scan handler
-// ---------------------------------------------------------------------------
-
-#[derive(serde::Deserialize)]
-struct ScanConsolidationPieceBody {
-    awb: String,
-}
-
-/// `POST /v1/consolidation/plans/:id/scan`
-///
-/// Validates that `awb` is in the plan's placements list, inserts a loading
-/// record, and transitions the plan to `loaded` (auto-finalising the container)
-/// once every placed AWB has been scanned.
-///
-/// Returns:
-///   409 PLAN_NOT_CONFIRMED  — plan is not in confirmed status
-///   422 AWB_NOT_IN_PLAN     — awb not found in plan.placements
-///   409 ALREADY_SCANNED     — this awb already has a loading record
-async fn scan_consolidation_piece_handler(
-    State(s): State<AppState>,
-    claims: AuthClaims,
-    Path(id): Path<Uuid>,
-    Json(body): Json<ScanConsolidationPieceBody>,
-) -> impl IntoResponse {
-    use crate::domain::algorithms::bin_pack::Placement;
-    claims.require_permission(permissions::SHIPMENT_UPDATE)?;
-    logisticos_auth::partner::require_unscoped(&claims, "hub operations")?;
-
-    let plan = s.consolidation_svc
-        .get_plan(id, claims.tenant_id).await
-        .map_err(AppError::internal)?
-        .ok_or_else(|| AppError::NotFound { resource: "consolidation_plan", id: id.to_string() })?;
-
-    if plan.status != "confirmed" {
-        return Ok::<_, AppError>((
-            StatusCode::CONFLICT,
-            Json(serde_json::json!({
-                "error":   "PLAN_NOT_CONFIRMED",
-                "message": "Scanning requires the plan to be in confirmed status.",
-                "status":  plan.status,
-            })),
-        ));
-    }
-
-    // Validate AWB is in the plan's placements.
-    let placements: Vec<Placement> = serde_json::from_value(plan.placements.clone())
-        .map_err(|e| AppError::internal(anyhow::anyhow!(e)))?;
-
-    if !placements.iter().any(|p| p.awb == body.awb) {
-        return Ok((
-            StatusCode::UNPROCESSABLE_ENTITY,
-            Json(serde_json::json!({
-                "error":   "AWB_NOT_IN_PLAN",
-                "message": "The scanned AWB is not in this load plan.",
-                "awb":     body.awb,
-            })),
-        ));
-    }
-
-    if let Some(refused) = refuse_store_held(&s, &claims, Load { awbs: &[&body.awb], ..Load::default() }).await? {
-        return Ok(refused);
-    }
-
-    // Insert the loading record. `false` means UNIQUE conflict → already scanned.
-    let inserted = s.consolidation_svc
-        .insert_loading(id, claims.tenant_id, &body.awb, Some(claims.user_id)).await
-        .map_err(AppError::internal)?;
-
-    if !inserted {
-        return Ok((
-            StatusCode::CONFLICT,
-            Json(serde_json::json!({
-                "error":   "ALREADY_SCANNED",
-                "message": "This AWB has already been loaded against this plan.",
-                "awb":     body.awb,
-            })),
-        ));
-    }
-
-    let loaded_count = s.consolidation_svc
-        .loading_count(id, claims.tenant_id).await
-        .map_err(AppError::internal)?;
-    let total_count = plan.piece_count;
-
-    // Broadcast box_scanned for live 3D viewer update.
-    let box_event = serde_json::json!({
-        "type":         "box_scanned",
-        "awb":          body.awb,
-        "plan_id":      id,
-        "hub_id":       plan.hub_id,
-        "loaded_count": loaded_count,
-        "total_count":  total_count,
-    });
-    s.hub_broadcaster.broadcast(plan.hub_id, box_event.to_string()).await;
-
-    let plan_status = if loaded_count >= total_count as i64 {
-        let transitioned = s.consolidation_svc
-            .mark_loaded(id, claims.tenant_id).await
-            .map_err(AppError::internal)?;
-
-        // Only finalise and broadcast plan_loaded if this call was the one that
-        // actually transitioned the status (concurrent last-scan safety).
-        if transitioned {
-            if let Some(container_id) = plan.container_id {
-                s.containers.finalise(container_id, claims.tenant_id).await
-                    .map_err(|e| AppError::BusinessRule(e.to_string()))?;
-
-                let loaded_event = serde_json::json!({
-                    "type":         "plan_loaded",
-                    "plan_id":      id,
-                    "container_id": container_id,
-                    "hub_id":       plan.hub_id,
-                });
-                s.hub_broadcaster.broadcast(plan.hub_id, loaded_event.to_string()).await;
-
-                // Emit Kafka event so order-intake can flip shipment statuses to at_hub.
-                // Extract placed AWBs from the plan's placements array.
-                let master_awbs: Vec<String> = {
-                    #[derive(serde::Deserialize)]
-                    struct AwbOnly { awb: String }
-                    serde_json::from_value::<Vec<AwbOnly>>(plan.placements.clone())
-                        .unwrap_or_default()
-                        .into_iter()
-                        .map(|p| p.awb)
-                        .collect()
-                };
-
-                if !master_awbs.is_empty() {
-                    #[derive(serde::Serialize)]
-                    struct ConsolidationPlanLoadedEvt {
-                        plan_id:      uuid::Uuid,
-                        container_id: uuid::Uuid,
-                        master_awbs:  Vec<String>,
-                    }
-                    let evt = logisticos_events::Event::new(
-                        "logisticos/hub-ops",
-                        logisticos_events::topics::CONSOLIDATION_PLAN_LOADED,
-                        claims.tenant_id,
-                        ConsolidationPlanLoadedEvt { plan_id: id, container_id, master_awbs },
-                    );
-                    if let Err(e) = s.kafka
-                        .publish_event(logisticos_events::topics::CONSOLIDATION_PLAN_LOADED, &evt)
-                        .await
-                    {
-                        // Non-fatal — log and continue. Kafka unavailability must
-                        // not block the scan response. The container is already sealed.
-                        tracing::warn!(
-                            plan_id      = %id,
-                            container_id = %container_id,
-                            err          = %e,
-                            "CONSOLIDATION_PLAN_LOADED Kafka emit failed (non-fatal)"
-                        );
-                    }
-                }
-
-                tracing::info!(
-                    plan_id      = %id,
-                    container_id = %container_id,
-                    tenant_id    = %claims.tenant_id,
-                    "Consolidation plan fully loaded — container finalised"
-                );
-            }
-        }
-        "loaded"
-    } else {
-        "confirmed"
-    };
-
-    Ok((
-        StatusCode::OK,
-        Json(serde_json::json!({
-            "awb":          body.awb,
-            "loaded_count": loaded_count,
-            "total_count":  total_count,
-            "plan_status":  plan_status,
-        })),
-    ))
-}
-
-// ---------------------------------------------------------------------------
 // WebSocket handler — hub event bus
 // ---------------------------------------------------------------------------
 
@@ -2048,7 +1741,6 @@ fn build_router(state: AppState, jwt: Arc<JwtService>) -> Router {
         // Container CRUD — create, load, finalise, depart (billing clearance + POP guard)
         .route("/v1/containers",                      get(list_containers_handler).post(create_container_handler))
         .route("/v1/containers/:id/load-pallet",      post(load_pallet_handler))
-        .route("/v1/containers/:id/load-loose-piece", post(load_loose_piece_handler))
         .route("/v1/containers/:id/finalise",         post(finalise_manifest_handler))
         .route("/v1/containers/:id/depart",           axum::routing::put(depart_container))
         // Pallet lifecycle — piece scanning, sealing, container loading
@@ -2080,9 +1772,10 @@ fn build_router(state: AppState, jwt: Arc<JwtService>) -> Router {
         .route("/v1/consolidation/plans",                       post(compute_plan))
         .route("/v1/consolidation/plans/:id",                   get(get_plan))
         .route("/v1/consolidation/plans/:id/confirm",           post(confirm_plan_handler))
-        .route("/v1/consolidation/plans/:id/scan",              post(scan_consolidation_piece_handler))
         .route("/v1/consolidation/plans/:id/placements",        axum::routing::put(update_placements_handler))
         .route("/v1/hubs/:hub_id/consolidation/plans",          get(list_hub_plans))
+        // Scanning boxes into a container, from its own page or a packing plan
+        .merge(container_loading::http::routes(state.dock.clone()).with_state(()))
         // Parcels handed to neighborhood stores
         .merge(store_parcels::http::routes(state.store_parcels.clone()).with_state(()))
         .layer(axum::middleware::from_fn_with_state(jwt.clone(), logisticos_auth::middleware::require_auth));
@@ -2175,6 +1868,11 @@ pub async fn run() -> anyhow::Result<()> {
         pod_url: cfg.pod.url.clone(),
         order_intake_url: cfg.order_intake.url.clone(),
     };
+    let dock = Dock {
+        loading: Arc::new(ContainerLoading::new(pool.clone(), gates.clone())),
+        screens: hub_broadcaster.clone(),
+        events: kafka.clone(),
+    };
     let state = AppState {
         svc, containers: container_repo,
         consolidation_svc, pallet_svc,
@@ -2182,6 +1880,7 @@ pub async fn run() -> anyhow::Result<()> {
         hub_broadcaster,
         kafka,
         gates,
+        dock,
         store_parcels,
         pool: pool.clone(),
     };
@@ -2819,3 +2518,7 @@ mod tenant_http_tests;
 #[cfg(test)]
 #[path = "bootstrap_store_tests.rs"]
 mod store_http_tests;
+
+#[cfg(test)]
+#[path = "bootstrap_loading_tests.rs"]
+mod loading_http_tests;

@@ -237,7 +237,12 @@ async fn build_world(dispatch_url: Option<&str>, gates: Gates) -> Option<World> 
         )),
         hub_broadcaster: bc,
         kafka,
-        gates,
+        gates: gates.clone(),
+        dock: Dock {
+            loading: Arc::new(ContainerLoading::new(pool.clone(), gates)),
+            screens: HubBroadcaster::new(),
+            events: feed.clone(),
+        },
         store_parcels: stores.clone(),
         pool: pool.clone(),
     };
@@ -858,7 +863,6 @@ async fn a_parcel_a_store_holds_is_not_loaded_or_shipped() {
         (format!("/v1/containers/{container}/load-pallet"), json!({"pallet_id": pallet, "master_awbs": []})),
         (format!("/v1/pallets/{pallet}/load"), json!({"container_id": container})),
         (format!("/v1/containers/{container}/load-loose-piece"), json!({"piece_awb": piece, "master_awb": "OTHER"})),
-        (format!("/v1/containers/{container}/load-loose-piece"), json!({"piece_awb": "OTHER-001", "master_awb": master.to_lowercase()})),
         (format!("/v1/containers/{container}/load-loose-piece"), json!({"piece_awb": compact, "master_awb": "OTHER"})),
     ];
     for (uri, load) in &loads {

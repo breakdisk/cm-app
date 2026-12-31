@@ -176,9 +176,6 @@ impl ConsolidationPlanRepository for NoPlans {
     async fn upsert(&self, _: &ConsolidationPlan) -> anyhow::Result<ConsolidationPlan> { unimplemented!("reached plans") }
     async fn update_placements(&self, _: Uuid, _: Uuid, _: Value) -> anyhow::Result<ConsolidationPlan> { unimplemented!("reached plans") }
     async fn confirm(&self, _: Uuid, _: Uuid, _: Uuid) -> anyhow::Result<ConsolidationPlan> { unimplemented!("reached plans") }
-    async fn mark_loaded(&self, _: Uuid, _: Uuid) -> anyhow::Result<bool> { unimplemented!("reached plans") }
-    async fn insert_loading(&self, _: Uuid, _: Uuid, _: &str, _: Option<Uuid>) -> anyhow::Result<bool> { unimplemented!("reached plans") }
-    async fn loading_count(&self, _: Uuid, _: Uuid) -> anyhow::Result<i64> { unimplemented!("reached plans") }
 }
 
 /// The direct-SQL container surface used by the HTTP handlers.
@@ -202,7 +199,6 @@ impl ContainerOps for FakeOps {
     }
     async fn resolve_awbs_to_shipment_ids(&self, _: Uuid, _: &[String]) -> anyhow::Result<Vec<Uuid>> { Ok(vec![]) }
     async fn add_pallet(&self, _: Uuid, _: Uuid, _: Uuid, _: &[String]) -> anyhow::Result<()> { self.w.note("ops.add_pallet"); Ok(()) }
-    async fn add_loose_piece(&self, _: Uuid, _: Uuid, _: &str, _: &str) -> anyhow::Result<()> { self.w.note("ops.add_loose"); Ok(()) }
     async fn finalise(&self, id: Uuid, t: Uuid) -> anyhow::Result<()> {
         if self.rows.iter().any(|r| r.id == id && r.tenant_id == t) { self.w.note("ops.finalise"); Ok(()) }
         else { anyhow::bail!("not found") }
@@ -278,6 +274,16 @@ fn world() -> World {
         hub_broadcaster: bc,
         kafka,
         gates: Gates::default(),
+        dock: Dock {
+            loading: Arc::new(ContainerLoading::new(
+                sqlx::postgres::PgPoolOptions::new()
+                    .connect_lazy("postgres://unused@127.0.0.1:1/unused")
+                    .expect("lazy pool"),
+                Gates::default(),
+            )),
+            screens: HubBroadcaster::new(),
+            events: Arc::new(KafkaProducer::new("127.0.0.1:1").expect("producer")),
+        },
         store_parcels: Arc::new(crate::store_parcels::StoreParcels::new(
             sqlx::postgres::PgPoolOptions::new()
                 .connect_lazy("postgres://unused@127.0.0.1:1/unused")
@@ -485,10 +491,12 @@ fn write_cases(w: &World) -> Vec<(&'static str, String, Option<Value>)> {
         ("POST", format!("/v1/consolidation/plans/{id}/confirm"), Some(json!({"destination_hub_id": hub, "transport_mode": "road"}))),
         ("POST", format!("/v1/consolidation/plans/{id}/scan"), Some(json!({"awb": "a"}))),
         ("POST", "/v1/hubs".into(), Some(json!({"name": "h", "address": "a", "lat": 0.0, "lng": 0.0, "capacity": 1, "serving_zones": []}))),
+        ("POST", format!("/v1/containers/{ctr}/load-loose-piece"), Some(json!({"piece_awb": "a", "master_awb": "b"}))),
+        ("POST", format!("/v1/containers/{ctr}/pieces"), Some(json!({"awb": "a"}))),
+        ("POST", format!("/v1/containers/{ctr}/unload"), Some(json!({"awb": "a"}))),
         ("PUT",  format!("/v1/containers/{ctr}/depart"), Some(json!({}))),
         ("POST", format!("/v1/containers/{ctr}/finalise"), None),
         ("POST", format!("/v1/containers/{ctr}/load-pallet"), Some(json!({"pallet_id": pallet, "master_awbs": []}))),
-        ("POST", format!("/v1/containers/{ctr}/load-loose-piece"), Some(json!({"piece_awb": "a", "master_awb": "b"}))),
         ("POST", format!("/v1/pallets/{pallet}/seal"), None),
         ("POST", format!("/v1/pallets/{pallet}/load"), Some(json!({"container_id": ctr}))),
         ("POST", format!("/v1/containers/{ctr}/arrive"), None),
@@ -509,8 +517,9 @@ fn write_cases(w: &World) -> Vec<(&'static str, String, Option<Value>)> {
 }
 
 /// Cases at the head of `write_cases` that are not hub-scoped (specs, hub
-/// creation, ...) and so have no "foreign tenant" form.
-const NON_TENANT_CASES: usize = 9;
+/// creation, ...) and so have no "foreign tenant" form, or that need a database
+/// (loading: see `bootstrap_loading_tests.rs`).
+const NON_TENANT_CASES: usize = 12;
 
 #[tokio::test]
 async fn foreign_tenant_writes_are_404_and_write_nothing() {
@@ -702,6 +711,7 @@ fn sql_literals(src: &str) -> Vec<String> {
 fn every_hub_ops_statement_mentions_tenant_id() {
     let files = [
         ("bootstrap.rs", include_str!("bootstrap.rs")),
+        ("container_loading/service.rs", include_str!("container_loading/service.rs")),
         ("container_loading/held.rs", include_str!("container_loading/held.rs")),
         ("infrastructure/db/mod.rs", include_str!("infrastructure/db/mod.rs")),
         ("infrastructure/db/hub_transfer.rs", include_str!("infrastructure/db/hub_transfer.rs")),

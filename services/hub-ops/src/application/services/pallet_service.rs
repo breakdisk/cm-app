@@ -307,6 +307,7 @@ impl PalletService {
                 ContainerError::AlreadyDeparted => AppError::BusinessRule(
                     "Container has already departed".into(),
                 ),
+                ContainerError::Closed => AppError::BusinessRule(e.to_string()),
                 ContainerError::AlreadyLoaded => AppError::BusinessRule(
                     "Pallet is already loaded in this container".into(),
                 ),
