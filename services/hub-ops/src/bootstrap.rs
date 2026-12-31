@@ -217,7 +217,8 @@ impl InductionRepository for PgInductionRepository {
         let row = sqlx::query_as::<_, InductionRow>(
             r#"SELECT id, hub_id, tenant_id, shipment_id, tracking_number, status,
                       zone, bay, inducted_by, inducted_at, sorted_at, dispatched_at
-               FROM hub_ops.parcel_inductions WHERE shipment_id = $1 AND tenant_id = $2
+               FROM hub_ops.parcel_inductions
+               WHERE shipment_id = $1 AND tenant_id = $2 AND status NOT IN ('dispatched', 'returned')
                LIMIT 1"#
         ).bind(shipment_id).bind(tenant_id.inner()).fetch_optional(&self.pool).await?;
         Ok(row.map(row_to_induction))
@@ -1437,11 +1438,11 @@ pub async fn run() -> anyhow::Result<()> {
         store_parcels.clone(),
     ));
 
-    let gates = Gates {
-        payments_url: cfg.payments.url.clone(),
-        pod_url: cfg.pod.url.clone(),
-        order_intake_url: cfg.order_intake.url.clone(),
-    };
+    let gates = cfg.gates();
+    let off = gates.off();
+    if !off.is_empty() {
+        tracing::error!(checks = ?off, "container checks are off: no address for their service");
+    }
     let dock = Dock {
         loading: Arc::new(ContainerLoading::new(pool.clone(), gates.clone())),
         screens: hub_broadcaster.clone(),

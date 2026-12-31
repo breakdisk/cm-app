@@ -6,7 +6,7 @@ import { useTranslations } from "next-intl";
 import { AlertTriangle, ArrowLeft, CheckCircle2, ChevronDown, Info, Loader2, XCircle } from "lucide-react";
 import { createContainerLoadingApi, type LoadedShipment, type LoadingView, type Refusal } from "@/lib/api/container-loading";
 import { transportModeLabel } from "@/lib/api/hub-transfer";
-import { enqueue, outcomeOf, type Outcome } from "@/lib/containers/scan-queue";
+import { outcomeOf, remember, scanLine, type Outcome } from "@/lib/containers/scan-queue";
 import { cn } from "@/lib/design-system/cn";
 import { ScanField } from "@/components/stores/ScanField";
 import { Empty, LoadFailure, Loading, Panel, StateTag, btn, useDates, useLoad } from "@/components/stores/ui";
@@ -16,29 +16,27 @@ import { RefusalNote } from "./RefusalNote";
 export function ContainerLoading({ containerId }: { containerId: string }) {
   const api = useMemo(() => createContainerLoadingApi(), []);
   const { data: view, failure, reload } = useLoad(() => api.view(containerId), containerId);
-  const queue = useRef<string[]>([]);
   const [waiting, setWaiting] = useState(0);
   const [last, setLast] = useState<Outcome>();
+  const [refused, setRefused] = useState<Outcome[]>([]);
   const [busy, setBusy] = useState(false);
   const [refusal, setRefusal] = useState<Refusal>();
   const [departing, setDeparting] = useState(false);
   const [taps, setTaps] = useState(0);
 
-  /** One request at a time. The first in the queue is the one being sent. */
-  async function scan(raw: string) {
-    const idle = queue.current.length === 0;
-    queue.current = enqueue(queue.current, raw);
-    setWaiting(queue.current.length);
-    if (!idle) return;
-    while (queue.current.length > 0) {
-      const awb = queue.current[0];
-      setLast(await api.load(containerId, awb).then(() => outcomeOf(awb), (e) => outcomeOf(awb, e)));
-      setRefusal(undefined);
-      queue.current = queue.current.slice(1);
-      setWaiting(queue.current.length);
-    }
-    await reload();
+  async function send(awb: string) {
+    const outcome = await api.load(containerId, awb).then(() => outcomeOf(awb), (e) => outcomeOf(awb, e));
+    setLast(outcome);
+    setRefused((list) => remember(list, outcome));
+    setRefusal(undefined);
   }
+  const latest = useRef({ send, reload });
+  latest.current = { send, reload };
+  const scan = useMemo(() => scanLine({
+    send: (awb) => latest.current.send(awb),
+    onWaiting: setWaiting,
+    onIdle: () => void latest.current.reload(),
+  }), []);
 
   async function act(step: () => Promise<void>) {
     if (busy) return;
@@ -66,8 +64,13 @@ export function ContainerLoading({ containerId }: { containerId: string }) {
         taps={taps}
         waiting={waiting}
         last={last}
+        refused={refused}
         refusal={refusal}
-        onScan={(awb) => void scan(awb)}
+        onScan={scan}
+        onRemoved={(awb) => {
+          setRefused((list) => list.filter((r) => r.awb !== awb));
+          setTaps((n) => n + 1);
+        }}
         onUnload={(awb) => void act(() => api.unload(containerId, awb))}
         onClose={() => void act(() => api.close(containerId))}
         onReopen={() => void act(() => api.reopen(containerId))}
@@ -90,7 +93,7 @@ export function ContainerLoading({ containerId }: { containerId: string }) {
 const missing = (s: LoadedShipment) => (s.expected_pieces === null ? 0 : s.expected_pieces - s.loaded_pieces);
 
 export function ContainerLoadingView({
-  view, busy, taps = 0, waiting, last, refusal, onScan, onUnload, onClose, onReopen, onDepart,
+  view, busy, taps = 0, waiting, last, refused = [], refusal, onScan, onRemoved, onUnload, onClose, onReopen, onDepart,
 }: {
   view: LoadingView;
   /** Closing, reopening or taking a box off. */
@@ -100,8 +103,11 @@ export function ContainerLoadingView({
   /** Scans not answered yet. */
   waiting: number;
   last?: Outcome;
+  /** Boxes that did not go in. Listed until loaded or taken out, so a later scan cannot hide one. */
+  refused?: Outcome[];
   refusal?: Refusal;
   onScan: (awb: string) => void;
+  onRemoved?: (awb: string) => void;
   onUnload: (awb: string) => void;
   onClose: () => void;
   onReopen: () => void;
@@ -150,12 +156,13 @@ export function ContainerLoadingView({
         </Panel>
       )}
 
+      {refused.length > 0 && <Refused boxes={refused} onRemoved={onRemoved} />}
       <RefusalNote refusal={refusal} />
 
       {(open || closed) && (
         <div className="flex flex-col gap-2 sm:flex-row">
           {open && (
-            <button type="button" className={btn.primary} disabled={busy || waiting > 0} onClick={onClose}>
+            <button type="button" className={btn.primary} disabled={busy || waiting > 0 || refused.length > 0} onClick={onClose}>
               {busy && <Loader2 size={14} className="animate-spin" aria-hidden />}
               {t("close")}
             </button>
@@ -216,6 +223,29 @@ function Result({ last, waiting }: { last?: Outcome; waiting: number }) {
         </p>
       )}
     </div>
+  );
+}
+
+/** Outside the scan panel: these stay when the container is closed meanwhile. */
+function Refused({ boxes, onRemoved }: { boxes: Outcome[]; onRemoved?: (awb: string) => void }) {
+  const t = useTranslations("containers");
+  return (
+    <Panel title={t("refusedTitle", { count: boxes.length })}>
+      <p className="mb-3 text-sm text-white/70">{t("refusedHint")}</p>
+      <ul className="space-y-2">
+        {boxes.map((box) => (
+          <li key={box.awb} className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-red-signal/30 bg-red-surface p-3">
+            <div className="min-w-0 flex-1 basis-48">
+              <p className="break-all font-mono text-sm text-white" dir="ltr">{box.awb}</p>
+              <p className="text-sm text-red-signal" dir="auto">{box.lost ? t("notSaved") : box.message}</p>
+            </div>
+            <button type="button" className={btn.secondary} aria-label={`${t("removed")} ${box.awb}`} onClick={() => onRemoved?.(box.awb)}>
+              {t("removed")}
+            </button>
+          </li>
+        ))}
+      </ul>
+    </Panel>
   );
 }
 

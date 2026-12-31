@@ -655,6 +655,33 @@ async fn a_container_that_left_cannot_reopen() {
 }
 
 #[tokio::test]
+async fn a_parcel_that_comes_back_can_be_received_and_loaded_again() {
+    let Some(mut d) = dock().await else { return };
+    let (a, a_id) = d.shipment(1, 1).await;
+    d.load(a.as_str()).await;
+    d.close().await;
+    assert_eq!(d.depart(json!({})).await.0, StatusCode::OK);
+
+    // Twice: one parcel, received once more.
+    let scan = json!({"hub_id": d.w.hub, "shipment_id": a_id, "tracking_number": a.as_str()});
+    for _ in 0..2 {
+        let (st, body) = d.w.post(Who::Hub, "/v1/hubs/induct", scan.clone()).await;
+        assert_eq!(st, StatusCode::CREATED, "{body}");
+    }
+    let here = format!("SELECT count(*) FROM hub_ops.parcel_inductions WHERE shipment_id = '{a_id}' AND status = 'inducted'");
+    assert_eq!(d.w.count(&here).await, 1);
+
+    d.set_status(d.container, "delivered").await;
+    d.container = d.container("planning").await;
+    let (st, body) = d.load(a.as_str()).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    d.close().await;
+    let (st, body) = d.depart(json!({})).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    d.done().await;
+}
+
+#[tokio::test]
 async fn departing_clears_the_origin_hub() {
     let Some(d) = dock().await else { return };
     let (a, a_id) = d.shipment(1, 1).await;

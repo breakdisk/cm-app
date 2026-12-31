@@ -99,3 +99,25 @@ describe("a container that left", () => {
     expect(html).not.toContain("<button");
   });
 });
+
+describe("boxes that were refused", () => {
+  const refused = [
+    { awb: "CM-AE1-B0000003Z-001", tone: "error" as const, message: "Some shipments have an unpaid invoice." },
+    { awb: "CM-AE1-B0000004A-001", tone: "error" as const, lost: true as const },
+  ];
+
+  it("stay on screen after a later box is loaded, and hold up closing", () => {
+    const html = render({ view: view("planning"), refused, last: { awb: "X", tone: "ok" } });
+    expect(html).toContain("CM-AE1-B0000003Z-001");
+    expect(html).toContain("Some shipments have an unpaid invoice.");
+    expect(html).toContain("CM-AE1-B0000004A-001");
+    expect(html).toContain("Not saved. Scan it again.");
+    expect(html).toMatch(new RegExp(`<button[^>]*disabled=""[^>]*>${t.close}`));
+  });
+
+  it("stay on screen when someone else closed the container", () => {
+    const html = render({ view: view("manifested"), refused });
+    expect(html).toContain("CM-AE1-B0000003Z-001");
+    expect(html).toContain("Some shipments have an unpaid invoice.");
+  });
+});

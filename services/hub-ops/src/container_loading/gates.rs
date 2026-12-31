@@ -57,6 +57,19 @@ struct Dim {
 }
 
 impl Gates {
+    /// The checks that are skipped because their service has no address.
+    pub fn off(&self) -> Vec<&'static str> {
+        [
+            (&self.order_intake_url, "box count"),
+            (&self.payments_url, "unpaid invoice"),
+            (&self.pod_url, "proof of pickup"),
+        ]
+        .into_iter()
+        .filter(|(url, _)| url.is_empty())
+        .map(|(_, check)| check)
+        .collect()
+    }
+
     /// The shipments among `shipments` with an unpaid invoice. An answer that
     /// leaves one out is an error: silence is not payment.
     pub async fn unpaid(&self, shipments: &[Uuid]) -> anyhow::Result<Vec<Uuid>> {

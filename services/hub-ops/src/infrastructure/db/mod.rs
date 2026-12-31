@@ -120,7 +120,8 @@ pub async fn insert_induction(
     i: &ParcelInduction,
 ) -> anyhow::Result<Option<ParcelInduction>> {
     let mut tx = pool.begin().await?;
-    // Two scans of one parcel write one induction.
+    // Two scans of one parcel write one induction. One that left and came back
+    // gets a new one, as `hub_parcel_unique` allows.
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1::text, 2))")
         .bind(i.shipment_id)
         .execute(&mut *tx)
@@ -129,7 +130,8 @@ pub async fn insert_induction(
         "SELECT id, hub_id, tenant_id, shipment_id, tracking_number, status, zone, bay,
                 inducted_by, inducted_at, sorted_at, dispatched_at
            FROM hub_ops.parcel_inductions
-          WHERE tenant_id = $1 AND shipment_id = $2 AND hub_id = $3 LIMIT 1",
+          WHERE tenant_id = $1 AND shipment_id = $2 AND hub_id = $3
+            AND status NOT IN ('dispatched', 'returned') LIMIT 1",
     )
     .bind(i.tenant_id.inner())
     .bind(i.shipment_id)
@@ -400,6 +402,7 @@ impl InductionRepository for PgInductionRepository {
                    inducted_at, sorted_at, dispatched_at
             FROM hub_ops.parcel_inductions
             WHERE shipment_id = $1 AND tenant_id = $2
+              AND status NOT IN ('dispatched', 'returned')
             ORDER BY inducted_at DESC
             LIMIT 1
             "#

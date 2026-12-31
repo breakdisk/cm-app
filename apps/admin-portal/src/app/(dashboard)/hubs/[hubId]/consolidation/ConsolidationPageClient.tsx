@@ -19,6 +19,7 @@ import type {
 } from '@/lib/api/consolidation';
 import { createHubsApi, hubIdOf, type Hub } from '@/lib/api/hubs';
 import { useHubEvents } from '@/hooks/useHubEvents';
+import { scanLine } from '@/lib/containers/scan-queue';
 import { cn } from '@/lib/utils';
 
 // R3F Canvas — SSR-disabled (WebGL needs browser).
@@ -224,7 +225,6 @@ export default function ConsolidationPageClient({ hubId, token, heightClass }: P
   const [confirming,      setConfirming]       = useState(false);
   const [loadedAwbs,      setLoadedAwbs]       = useState<Set<string>>(new Set());
   const [scanInput,       setScanInput]        = useState('');
-  const [scanning,        setScanning]         = useState(false);
   const scanInputRef = useRef<HTMLInputElement>(null);
 
   // Initialise — load specs and latest plan together, then fetch the manifest
@@ -516,12 +516,10 @@ export default function ConsolidationPageClient({ hubId, token, heightClass }: P
   }
 
   async function handleScan(awb: string) {
-    if (!currentPlan || !awb.trim()) return;
-    setScanning(true);
+    if (!currentPlan) return;
     try {
-      const result = await consolidationApi.scanPiece(currentPlan.id, awb.trim());
+      const result = await consolidationApi.scanPiece(currentPlan.id, awb);
       if (result.awb_complete) setLoadedAwbs(prev => new Set([...prev, result.awb]));
-      setScanInput('');
       if (result.plan_status === 'loaded') {
         setCurrentPlan(prev => prev ? { ...prev, status: 'loaded' } : prev);
         toast.success('All parcels loaded. Close the container to send it.');
@@ -535,14 +533,14 @@ export default function ConsolidationPageClient({ hubId, token, heightClass }: P
       if (code === 'already_loaded') {
         toast(message);
       } else {
-        toast.error(status === undefined ? 'Not saved. Scan it again.' : (message ?? 'Scan failed.'));
+        toast.error(status === undefined ? `${awb}: not saved. Scan it again.` : (message ?? 'Scan failed.'));
       }
-      setScanInput('');
-    } finally {
-      setScanning(false);
-      scanInputRef.current?.focus();
     }
   }
+  const handleScanRef = useRef(handleScan);
+  handleScanRef.current = handleScan;
+  // A hand scanner is faster than the server: later scans wait their turn.
+  const scan = useMemo(() => scanLine({ send: awb => handleScanRef.current(awb) }), []);
 
   // ── Nudge (keyboard + buttons) ───────────────────────────────────────────────
   const handleNudge = useCallback(async (awb: string, axis: 'x' | 'y' | 'z', delta: number) => {
@@ -836,11 +834,10 @@ export default function ConsolidationPageClient({ hubId, token, heightClass }: P
                   type="text"
                   value={scanInput}
                   onChange={e => setScanInput(e.target.value)}
-                  onKeyDown={e => { if (e.key === 'Enter') handleScan(scanInput); }}
+                  onKeyDown={e => { if (e.key === 'Enter') { scan(scanInput); setScanInput(''); } }}
                   placeholder="Scan or type AWB…"
-                  readOnly={scanning}
                   autoFocus
-                  className="rounded-lg border border-white/10 bg-white/5 px-3 py-2 text-sm font-mono text-white placeholder-white/20 focus:border-green-400 focus:outline-none read-only:opacity-40"
+                  className="rounded-lg border border-white/10 bg-white/5 px-3 py-2 text-sm font-mono text-white placeholder-white/20 focus:border-green-400 focus:outline-none"
                 />
               </div>
 
