@@ -9,6 +9,7 @@
 //! means "say so", not "pretend": the apps fall back to a normal dial where
 //! they have a number to dial, and hide the button where they do not.
 
+use logisticos_common::mask::mask_text;
 use logisticos_errors::{AppError, AppResult};
 use serde::Serialize;
 
@@ -88,7 +89,7 @@ impl MaskedCalls {
         let status = response.status();
         let body = response.text().await.unwrap_or_default();
         if !status.is_success() {
-            return Err(AppError::Internal(anyhow::anyhow!("Twilio answered {status}: {body}")));
+            return Err(AppError::Internal(anyhow::anyhow!("Twilio answered {status}: {}", mask_text(&body))));
         }
 
         let call_sid = serde_json::from_str::<serde_json::Value>(&body)

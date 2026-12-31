@@ -122,7 +122,9 @@ impl IntoResponse for AppError {
         let status = self.status_code();
         // Log server-side errors so they appear in container logs
         if status.is_server_error() {
-            tracing::error!(error = ?self, code = self.error_code(), "returning 5xx response");
+            // Masked: a database or provider error quotes the row or number it refused.
+            let error = logisticos_common::mask::mask_text(&format!("{self:?}"));
+            tracing::error!(%error, code = self.error_code(), "returning 5xx response");
         }
         let body = json!({
             "error": {
@@ -145,5 +147,33 @@ mod tests {
         let e = AppError::PartnerMembershipInactive;
         assert_eq!(e.status_code(), StatusCode::FORBIDDEN);
         assert_eq!(e.error_code(), "PARTNER_MEMBERSHIP_INACTIVE");
+    }
+
+    /// Database and provider errors quote the row or the number they refused.
+    #[test]
+    fn the_5xx_log_line_holds_no_phone_or_email() {
+        let logs = Logs::default();
+        let writer = logs.clone();
+        let subscriber = tracing_subscriber::fmt().with_writer(move || writer.clone()).finish();
+        tracing::subscriber::with_default(subscriber, || {
+            let e = anyhow::anyhow!("Key (email)=(ana@example.com) exists; To +639171234567 refused");
+            let _ = AppError::Internal(e).into_response();
+        });
+        let line = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        assert!(line.contains("returning 5xx response") && line.contains("refused"), "{line}");
+        assert!(!line.contains("ana@") && !line.contains("639171234567"), "{line}");
+    }
+
+    #[derive(Clone, Default)]
+    struct Logs(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Logs {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
     }
 }

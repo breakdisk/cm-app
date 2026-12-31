@@ -81,7 +81,7 @@ pub async fn run() -> anyhow::Result<()> {
             meta_phone_id,
         ))
     } else {
-        tracing::warn!("engagement: WhatsApp using LogChannelAdapter (META_WHATSAPP_* not set) — messages printed to stdout");
+        tracing::warn!("engagement: WhatsApp using LogChannelAdapter (META_WHATSAPP_* not set) — messages are not sent");
         Arc::new(LogChannelAdapter::new("whatsapp"))
     };
 

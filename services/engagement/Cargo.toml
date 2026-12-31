@@ -46,6 +46,9 @@ aws-config.workspace    = true
 hmac.workspace  = true
 sha2.workspace  = true
 
+[dev-dependencies]
+tracing-subscriber.workspace = true
+
 # Cargo discovers tests/*.rs and tests/<dir>/main.rs — but NOT tests/<dir>/mod.rs,
 # which is the layout here. Without these the suite is not a target: it never
 # compiles, never runs, and `cargo test` reports a clean pass.

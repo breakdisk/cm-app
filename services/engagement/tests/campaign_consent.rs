@@ -4,6 +4,8 @@
 //! Tests that read or write rows need Postgres: skipped locally without
 //! DATABASE_URL, fatal in CI. The ones over a store that fails do not.
 
+mod support;
+
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -259,6 +261,21 @@ async fn only_a_yes_is_sent_to_and_the_others_find_nothing() {
     let id: Uuid = event["campaign_id"].as_str().expect("id").parse().expect("uuid");
     let read = NotificationDb::new(pool).find_campaign_by_id(id, tenant).await.expect("read").expect("campaign");
     assert_eq!((&read["total_sent"], &read["total_skipped"]), (&json!(1), &json!(2)));
+}
+
+#[tokio::test]
+async fn a_campaign_does_not_log_who_it_went_to() {
+    let Some(pool) = database().await else { return };
+    support::capture_logs();
+    let (tenant, mail) = (Uuid::new_v4(), email());
+    answer(&ConsentDb::new(pool.clone()), tenant, None, Some(&mail), true).await;
+    let event = campaign(tenant, "email", &[recipient(None, Some(&mail))]);
+
+    let ran = run(&event, pool.clone(), pool, Tickets::default()).await;
+
+    assert_eq!(ran.sent, std::slice::from_ref(&mail));
+    assert!(support::logs().contains("Campaign send dispatched"));
+    assert_eq!(support::lines_with(&mail), Vec::<String>::new());
 }
 
 #[tokio::test]

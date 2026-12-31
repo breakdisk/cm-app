@@ -76,7 +76,7 @@ pub struct LogEmailAdapter;
 #[async_trait]
 impl EmailAdapter for LogEmailAdapter {
     async fn send(&self, to: &str, subject: &str, html_body: &str) -> anyhow::Result<()> {
-        tracing::info!(to, subject, body_len = html_body.len(), "[DEV] email not sent — configure EMAIL__FROM_ADDRESS to enable SES");
+        tracing::info!(to = %logisticos_common::mask::mask_contact(to), subject, body_len = html_body.len(), "[DEV] email not sent — configure EMAIL__FROM_ADDRESS to enable SES");
         Ok(())
     }
 }

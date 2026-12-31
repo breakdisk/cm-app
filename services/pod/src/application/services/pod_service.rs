@@ -1114,7 +1114,7 @@ impl PodService {
             Ok(()) => {
                 tracing::info!(
                     shipment_id = %cmd.shipment_id,
-                    phone       = %crate::infrastructure::external::sms::mask_recipient(&cmd.recipient_phone),
+                    phone       = %logisticos_common::mask::mask_contact(&cmd.recipient_phone),
                     "OTP dispatched via SMS"
                 );
                 true
@@ -1123,7 +1123,7 @@ impl PodService {
                 tracing::error!(
                     error       = %e,
                     shipment_id = %cmd.shipment_id,
-                    phone       = %crate::infrastructure::external::sms::mask_recipient(&cmd.recipient_phone),
+                    phone       = %logisticos_common::mask::mask_contact(&cmd.recipient_phone),
                     "SMS delivery failed — delivery PIN still issued"
                 );
                 false
