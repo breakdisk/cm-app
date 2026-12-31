@@ -321,7 +321,7 @@ function ContainerBoard({ hubId, hubs }: { hubId: string; hubs: Hub[] }) {
                           <button
                             onClick={next.run}
                             disabled={busy === c.id}
-                            className="mt-2 flex w-full items-center justify-center gap-1.5 rounded-lg border border-cyan-500/40 bg-cyan-500/10 px-2 py-1.5 text-2xs font-semibold text-cyan-300 transition-colors hover:bg-cyan-500/20 disabled:opacity-40"
+                            className="mt-2 flex min-h-[44px] w-full items-center justify-center gap-1.5 rounded-lg border border-cyan-500/40 bg-cyan-500/10 px-2 text-xs font-semibold text-cyan-300 transition-colors hover:bg-cyan-500/20 disabled:opacity-40"
                           >
                             {busy === c.id ? <Loader2 size={11} className="animate-spin" /> : <ChevronRight size={11} />}
                             {next.label}

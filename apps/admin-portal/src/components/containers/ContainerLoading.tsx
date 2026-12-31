@@ -22,6 +22,7 @@ export function ContainerLoading({ containerId }: { containerId: string }) {
   const [busy, setBusy] = useState(false);
   const [refusal, setRefusal] = useState<Refusal>();
   const [departing, setDeparting] = useState(false);
+  const [taps, setTaps] = useState(0);
 
   /** One request at a time. The first in the queue is the one being sent. */
   async function scan(raw: string) {
@@ -43,15 +44,16 @@ export function ContainerLoading({ containerId }: { containerId: string }) {
     if (busy) return;
     setBusy(true);
     setRefusal(undefined);
+    setLast(undefined);
     try {
       await step();
-      setLast(undefined);
     } catch (e) {
       setRefusal(e as Refusal);
     }
     // After a refusal too: someone else may have changed the container.
     await reload();
     setBusy(false);
+    setTaps((n) => n + 1);
   }
 
   if (!view) return failure ? <LoadFailure failure={failure} onRetry={() => void reload()} /> : <Loading />;
@@ -61,6 +63,7 @@ export function ContainerLoading({ containerId }: { containerId: string }) {
       <ContainerLoadingView
         view={view}
         busy={busy}
+        taps={taps}
         waiting={waiting}
         last={last}
         refusal={refusal}
@@ -87,11 +90,13 @@ export function ContainerLoading({ containerId }: { containerId: string }) {
 const missing = (s: LoadedShipment) => (s.expected_pieces === null ? 0 : s.expected_pieces - s.loaded_pieces);
 
 export function ContainerLoadingView({
-  view, busy, waiting, last, refusal, onScan, onUnload, onClose, onReopen, onDepart,
+  view, busy, taps = 0, waiting, last, refusal, onScan, onUnload, onClose, onReopen, onDepart,
 }: {
   view: LoadingView;
   /** Closing, reopening or taking a box off. */
   busy?: boolean;
+  /** Buttons pressed so far: after each, the scan field takes focus back. */
+  taps?: number;
   /** Scans not answered yet. */
   waiting: number;
   last?: Outcome;
@@ -140,7 +145,7 @@ export function ContainerLoadingView({
 
       {open && (
         <Panel title={t("scanTitle")}>
-          <ScanField label={t("boxLabel")} onScan={onScan} />
+          <ScanField label={t("boxLabel")} focusKey={String(taps)} onScan={onScan} />
           <Result last={last} waiting={waiting} />
         </Panel>
       )}
@@ -227,7 +232,8 @@ function Shipment({
   const short = missing(shipment) !== 0;
   return (
     <details className="group rounded-lg border border-glass-border bg-glass-100">
-      <summary className="flex min-h-[44px] cursor-pointer list-none flex-wrap items-center justify-between gap-x-3 gap-y-1 rounded-lg px-3 py-2 focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-neon">
+      {/* A tap must not take focus from the scan field. The keyboard still reaches this. */}
+      <summary onMouseDown={(e) => e.preventDefault()} className="flex min-h-[44px] cursor-pointer list-none flex-wrap items-center justify-between gap-x-3 gap-y-1 rounded-lg px-3 py-2 focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-neon">
         <span className="font-mono text-sm text-white" dir="ltr">{master_awb}</span>
         <span className={cn("flex items-center gap-2 text-sm", short ? "text-amber-signal" : "text-white/60")}>
           {short && <AlertTriangle size={14} aria-hidden />}
