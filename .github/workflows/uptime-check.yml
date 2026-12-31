@@ -1,0 +1,26 @@
+name: Uptime check
+
+# Calls production from outside. A failed run makes GitHub e-mail the person who last
+# changed the schedule below, if they have Actions e-mails on for failed workflows.
+on:
+  schedule:
+    - cron: "7,22,37,52 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: uptime-check
+  cancel-in-progress: false
+
+jobs:
+  production:
+    if: github.repository_owner == 'breakdisk'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          sparse-checkout: scripts
+      - run: bash scripts/check-production-up.sh
