@@ -277,9 +277,7 @@ fn world() -> World {
         )),
         hub_broadcaster: bc,
         kafka,
-        payments_url: String::new(),
-        pod_url: String::new(),
-        order_intake_url: String::new(),
+        gates: Gates::default(),
         store_parcels: Arc::new(crate::store_parcels::StoreParcels::new(
             sqlx::postgres::PgPoolOptions::new()
                 .connect_lazy("postgres://unused@127.0.0.1:1/unused")
@@ -704,6 +702,7 @@ fn sql_literals(src: &str) -> Vec<String> {
 fn every_hub_ops_statement_mentions_tenant_id() {
     let files = [
         ("bootstrap.rs", include_str!("bootstrap.rs")),
+        ("container_loading/held.rs", include_str!("container_loading/held.rs")),
         ("infrastructure/db/mod.rs", include_str!("infrastructure/db/mod.rs")),
         ("infrastructure/db/hub_transfer.rs", include_str!("infrastructure/db/hub_transfer.rs")),
     ];

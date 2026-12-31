@@ -27,16 +27,16 @@ pub fn read(raw: &str) -> Option<Label> {
     if !s.is_ascii() {
         return None;
     }
-    // A box label without its dashes: 14 for the shipment, 3 for the box.
-    if s.len() == 17 && !s.contains('-') {
-        let (master, number) = s.split_at(14);
-        let master = Awb::parse(master).ok()?;
-        return ChildAwb::new(&master, number.parse().ok()?).ok().map(Label::Piece);
+    // Rebuilt from its two parts, so one box is always stored under one name.
+    let (master, number) = match s.len() {
+        17 if !s.contains('-') => s.split_at(14),
+        20 if s.as_bytes()[16] == b'-' => (&s[..16], &s[17..]),
+        _ => return Awb::parse(&s).ok().map(Label::Shipment),
+    };
+    if !number.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
     }
-    ChildAwb::parse(&s)
-        .map(Label::Piece)
-        .or_else(|_| Awb::parse(&s).map(Label::Shipment))
-        .ok()
+    ChildAwb::new(&Awb::parse(master).ok()?, number.parse().ok()?).ok().map(Label::Piece)
 }
 
 #[cfg(test)]
@@ -71,6 +71,16 @@ mod tests {
     fn anything_else_is_refused() {
         for raw in ["", "hello", "CM-PH1-B0009012", "CMPH1B0009012Z000", "ÀÀÀÀÀÀÀÀÀÀÀÀÀÀÀÀÀ"] {
             assert_eq!(read(raw), None, "{raw:?}");
+        }
+    }
+
+    /// `u16` parsing accepts a sign and extra zeros, so these would otherwise be
+    /// second names for box 2.
+    #[test]
+    fn a_box_has_no_second_name() {
+        let (dashed, compact) = (m().as_str().to_owned(), m().barcode_str());
+        for raw in [format!("{dashed}-+02"), format!("{compact}-00002"), format!("{compact}+02")] {
+            assert_eq!(read(&raw), None, "{raw:?}");
         }
     }
 }

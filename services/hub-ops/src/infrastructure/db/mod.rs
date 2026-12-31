@@ -883,7 +883,7 @@ impl ContainerRepository for PgPalletContainerRepository {
             sqlx::query(
                 "INSERT INTO hub_ops.container_loose_pieces (container_id, tenant_id, piece_awb)
                  VALUES ($1,$2,$3)
-                 ON CONFLICT (piece_awb) DO NOTHING"
+                 ON CONFLICT (container_id, piece_awb) DO NOTHING"
             )
             .bind(c.id.inner())
             .bind(c.tenant_id.inner())

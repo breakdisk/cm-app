@@ -52,6 +52,10 @@ use crate::{
         },
     },
     config::Config,
+    container_loading::{
+        gates::Gates,
+        held::{store_held_awbs, Load},
+    },
     store_parcels::{self, ReservationClient, StoreParcels},
 };
 
@@ -270,15 +274,6 @@ struct ContainerRow {
     estimated_arrival: Option<chrono::DateTime<chrono::Utc>>,
     // master_awbs TEXT[] — we use these to look up shipment IDs via inductions.
     master_awbs:      Vec<String>,
-}
-
-/// What is being loaded or shipped: AWBs the caller names (master or piece),
-/// what a pallet really carries, or everything in a container.
-#[derive(Default)]
-struct Load<'a> {
-    awbs: &'a [&'a str],
-    pallet: Option<Uuid>,
-    container: Option<Uuid>,
 }
 
 /// What the container HTTP handlers need from storage. Every method takes the
@@ -504,45 +499,7 @@ impl ContainerOps for PgContainerRepository {
     }
 
     async fn store_held_awbs(&self, tenant_id: Uuid, load: Load<'_>) -> anyhow::Result<Vec<String>> {
-        // Compared as letters and digits only: a scanner may send the compact
-        // barcode. A piece AWB is its master's plus three digits.
-        Ok(sqlx::query_scalar(
-            r#"WITH pallets AS (
-                   SELECT $3::uuid AS id
-                   UNION
-                   SELECT pallet_id FROM hub_ops.container_pallets
-                    WHERE container_id = $4 AND tenant_id = $1
-               ), loaded AS (
-                   SELECT unnest($2::text[]) AS awb
-                   UNION
-                   SELECT piece_awb FROM hub_ops.pallet_pieces
-                    WHERE tenant_id = $1 AND pallet_id IN (SELECT id FROM pallets)
-                   UNION
-                   SELECT piece_awb FROM hub_ops.container_loose_pieces
-                    WHERE tenant_id = $1 AND container_id = $4
-                   UNION
-                   SELECT unnest(master_awbs) FROM hub_ops.containers
-                    WHERE id = $4 AND tenant_id = $1
-                   UNION
-                   SELECT s.awb FROM hub_ops.consolidation_plan_loadings s
-                     JOIN hub_ops.consolidation_plans c ON c.id = s.plan_id AND c.tenant_id = $1
-                    WHERE s.tenant_id = $1 AND c.container_id = $4
-               ), plain AS (
-                   SELECT regexp_replace(upper(awb), '[^A-Z0-9]', '', 'g') AS awb FROM loaded
-               )
-               SELECT DISTINCT p.awb
-                 FROM hub_ops.store_parcels p
-                 JOIN plain l ON regexp_replace(upper(p.awb), '[^A-Z0-9]', '', 'g')
-                                 IN (l.awb, regexp_replace(l.awb, '[0-9]{3}$', ''))
-                WHERE p.tenant_id = $1 AND p.status NOT IN ('delivered', 'returned')
-                ORDER BY p.awb"#,
-        )
-        .bind(tenant_id)
-        .bind(load.awbs)
-        .bind(load.pallet)
-        .bind(load.container)
-        .fetch_all(&self.pool)
-        .await?)
+        store_held_awbs(&self.pool, tenant_id, load).await
     }
 
     async fn finalise(&self, container_id: Uuid, tenant_id: Uuid) -> anyhow::Result<()> {
@@ -850,138 +807,6 @@ impl ConsolidationPlanRepository for PgConsolidationPlanRepository {
 }
 
 // ---------------------------------------------------------------------------
-// Billing clearance HTTP client
-// ---------------------------------------------------------------------------
-
-/// Calls payments service `GET /v1/internal/billing-clearance?shipment_ids=...`
-/// Returns (all_cleared, blocked_shipment_ids, unpaid_invoice_ids).
-async fn check_billing_clearance(
-    payments_url: &str,
-    shipment_ids: &[Uuid],
-) -> anyhow::Result<(bool, Vec<Uuid>, Vec<Uuid>)> {
-    if payments_url.is_empty() || shipment_ids.is_empty() {
-        return Ok((true, vec![], vec![]));
-    }
-
-    let client = reqwest::Client::new();
-
-    // Build query string: ?shipment_ids=uuid&shipment_ids=uuid...
-    let qs: String = shipment_ids.iter()
-        .map(|id| format!("shipment_ids={id}"))
-        .collect::<Vec<_>>()
-        .join("&");
-
-    let url = format!("{payments_url}/v1/internal/billing-clearance?{qs}");
-
-    let resp = client.get(&url)
-        .header(logisticos_auth::internal::HEADER, logisticos_auth::internal::secret())
-        .send().await
-        .map_err(|e| anyhow::anyhow!("Failed to call payments billing-clearance: {e}"))?;
-
-    if !resp.status().is_success() {
-        let status = resp.status();
-        anyhow::bail!("Payments billing-clearance returned HTTP {status}");
-    }
-
-    let body: serde_json::Value = resp.json().await
-        .map_err(|e| anyhow::anyhow!("Failed to parse billing-clearance response: {e}"))?;
-
-    let all_cleared = body["all_cleared"].as_bool().unwrap_or(true);
-
-    let mut blocked_shipments = vec![];
-    let mut unpaid_invoices   = vec![];
-    if let Some(clearances) = body["clearances"].as_array() {
-        for c in clearances {
-            if !c["is_cleared"].as_bool().unwrap_or(true) {
-                if let Some(sid) = c["shipment_id"].as_str().and_then(|s| s.parse().ok()) {
-                    blocked_shipments.push(sid);
-                }
-                if let Some(invoice_ids) = c["unpaid_invoice_ids"].as_array() {
-                    for iid in invoice_ids {
-                        if let Some(iid_str) = iid.as_str().and_then(|s| s.parse().ok()) {
-                            unpaid_invoices.push(iid_str);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    Ok((all_cleared, blocked_shipments, unpaid_invoices))
-}
-
-// ---------------------------------------------------------------------------
-// POP status HTTP client
-// ---------------------------------------------------------------------------
-
-/// Calls pod service `GET /v1/internal/pop-status?tenant_id=...&shipment_ids=...`
-/// Returns (all_completed, shipment_ids_missing_pop).
-///
-/// If the pod service returns 404 the `/v1/internal/pop-status` route does not
-/// exist on that image (pre-POP deployment). In that case we emit a warning and
-/// return `(true, [])` — allowing the load to proceed rather than blocking all
-/// container operations with a 500. A proper POP gate is enforced once the pod
-/// image is redeployed with the POP endpoints.
-async fn check_pop_status(
-    pod_url:      &str,
-    tenant_id:    Uuid,
-    shipment_ids: &[Uuid],
-) -> anyhow::Result<(bool, Vec<Uuid>)> {
-    if pod_url.is_empty() || shipment_ids.is_empty() {
-        return Ok((true, vec![]));
-    }
-
-    let client = reqwest::Client::new();
-    let qs: String = shipment_ids.iter()
-        .map(|id| format!("shipment_ids={id}"))
-        .collect::<Vec<_>>()
-        .join("&");
-
-    let url = format!("{pod_url}/v1/internal/pop-status?tenant_id={tenant_id}&{qs}");
-
-    let resp = client.get(&url)
-        .header(logisticos_auth::internal::HEADER, logisticos_auth::internal::secret())
-        .send().await
-        .map_err(|e| anyhow::anyhow!("Failed to call pod pop-status: {e}"))?;
-
-    let status = resp.status();
-
-    // 404 means the pod image pre-dates the POP routing fix.
-    // Degrade gracefully: allow the load but emit a prominent warning.
-    if status == reqwest::StatusCode::NOT_FOUND {
-        tracing::warn!(
-            pod_url = %pod_url,
-            "Pod service returned 404 on /v1/internal/pop-status — \
-             image is outdated and does not have POP endpoints. \
-             POP gate bypassed. Redeploy the pod service to enforce POP checks."
-        );
-        return Ok((true, vec![]));
-    }
-
-    if !status.is_success() {
-        anyhow::bail!("Pod service pop-status returned HTTP {status}");
-    }
-
-    let body: serde_json::Value = resp.json().await
-        .map_err(|e| anyhow::anyhow!("Failed to parse pop-status response: {e}"))?;
-
-    let all_completed = body["all_completed"].as_bool().unwrap_or(true);
-    let mut missing_pop = vec![];
-
-    if let Some(statuses) = body["statuses"].as_array() {
-        for s in statuses {
-            if !s["has_completed_pop"].as_bool().unwrap_or(true) {
-                if let Some(sid) = s["shipment_id"].as_str().and_then(|s| s.parse().ok()) {
-                    missing_pop.push(sid);
-                }
-            }
-        }
-    }
-
-    Ok((all_completed, missing_pop))
-}
-
-// ---------------------------------------------------------------------------
 // Shipment dims HTTP client — calls order-intake internal endpoint
 // ---------------------------------------------------------------------------
 
@@ -1073,9 +898,7 @@ struct AppState {
     hub_transfer_svc:  Arc<HubTransferService>,
     hub_broadcaster:   HubBroadcaster,
     kafka:             Arc<KafkaProducer>,
-    payments_url:      String,
-    pod_url:           String,
-    order_intake_url:  String,
+    gates:             Gates,
     store_parcels:     Arc<StoreParcels>,
     /// Raw pool kept for ad-hoc analytical queries (e.g. throughput buckets)
     /// that don't fit neatly behind a domain repository trait.
@@ -1131,6 +954,29 @@ async fn refuse_store_held(
     )))
 }
 
+/// The refusal for a load with an unpaid shipment, or one with no completed
+/// proof of pickup.
+async fn refuse_uncleared(
+    s: &AppState,
+    claims: &AuthClaims,
+    shipment_ids: &[Uuid],
+) -> Result<Option<(StatusCode, Json<serde_json::Value>)>, AppError> {
+    let unpaid = s.gates.unpaid(shipment_ids).await.map_err(AppError::internal)?;
+    let (status, code, message, blocked) = if unpaid.is_empty() {
+        let missing = s.gates.missing_pickup(claims.tenant_id, shipment_ids).await.map_err(AppError::internal)?;
+        if missing.is_empty() {
+            return Ok(None);
+        }
+        (StatusCode::UNPROCESSABLE_ENTITY, "pop_required", "Some shipments have no completed proof of pickup.", missing)
+    } else {
+        (StatusCode::PAYMENT_REQUIRED, "billing_clearance_required", "Some shipments have an unpaid invoice.", unpaid)
+    };
+    tracing::warn!(code, blocked = blocked.len(), "load refused");
+    Ok(Some((status, Json(serde_json::json!({"error": {
+        "code": code, "message": message, "shipment_ids": blocked,
+    }})))))
+}
+
 // ---------------------------------------------------------------------------
 // HTTP handlers
 // ---------------------------------------------------------------------------
@@ -1179,34 +1025,10 @@ async fn depart_container(
         return Ok::<_, AppError>(refused);
     }
 
-    // Billing clearance guard — only applies to sea/air containers where Balikbayan
-    // boxes are loaded (Track A billing). Road containers for last-mile skip this.
-    if !s.payments_url.is_empty() {
-        let shipment_ids = s.containers.shipment_ids_for_container(container_id, claims.tenant_id).await
-            .map_err(AppError::Internal)?;
-
-        if !shipment_ids.is_empty() {
-            let (all_cleared, blocked_shipments, unpaid_invoice_ids) =
-                check_billing_clearance(&s.payments_url, &shipment_ids).await
-                    .map_err(AppError::Internal)?;
-
-            if !all_cleared {
-                tracing::warn!(
-                    container_id    = %container_id,
-                    blocked_count   = %blocked_shipments.len(),
-                    "Container departure blocked — unpaid invoices outstanding"
-                );
-                return Ok::<_, AppError>((
-                    StatusCode::PAYMENT_REQUIRED,
-                    Json(serde_json::json!({
-                        "error": "BILLING_CLEARANCE_REQUIRED",
-                        "message": "Container cannot depart: some shipments have outstanding invoices.",
-                        "blocked_shipment_ids": blocked_shipments,
-                        "unpaid_invoice_ids":   unpaid_invoice_ids,
-                    })),
-                ));
-            }
-        }
+    let shipment_ids = s.containers.shipment_ids_for_container(container_id, claims.tenant_id).await
+        .map_err(AppError::Internal)?;
+    if let Some(refused) = refuse_uncleared(&s, &claims, &shipment_ids).await? {
+        return Ok(refused);
     }
 
     // All clear — mark the container as departed.
@@ -1350,51 +1172,8 @@ async fn load_pallet_handler(
         .await
         .map_err(AppError::internal)?;
 
-    if !s.payments_url.is_empty() && !shipment_ids.is_empty() {
-        let (all_cleared, blocked_shipments, unpaid_invoice_ids) =
-            check_billing_clearance(&s.payments_url, &shipment_ids).await
-                .map_err(AppError::internal)?;
-
-        if !all_cleared {
-            tracing::warn!(
-                container_id  = %container_id,
-                pallet_id     = %req.pallet_id,
-                blocked_count = %blocked_shipments.len(),
-                "Pallet load blocked — unpaid invoices outstanding"
-            );
-            return Ok::<_, AppError>((
-                StatusCode::PAYMENT_REQUIRED,
-                Json(serde_json::json!({
-                    "error":                "BILLING_CLEARANCE_REQUIRED",
-                    "message":              "Pallet cannot be loaded: some shipments have outstanding invoices.",
-                    "blocked_shipment_ids": blocked_shipments,
-                    "unpaid_invoice_ids":   unpaid_invoice_ids,
-                })),
-            ));
-        }
-    }
-
-    if !s.pod_url.is_empty() && !shipment_ids.is_empty() {
-        let (all_completed, missing_pop) =
-            check_pop_status(&s.pod_url, claims.tenant_id, &shipment_ids).await
-                .map_err(AppError::internal)?;
-
-        if !all_completed {
-            tracing::warn!(
-                container_id = %container_id,
-                pallet_id    = %req.pallet_id,
-                missing_count = %missing_pop.len(),
-                "Pallet load blocked — POP not completed for some shipments"
-            );
-            return Ok::<_, AppError>((
-                StatusCode::UNPROCESSABLE_ENTITY,
-                Json(serde_json::json!({
-                    "error":                    "POP_REQUIRED",
-                    "message":                  "Pallet cannot be loaded: some shipments do not have a completed Proof of Pickup.",
-                    "shipment_ids_missing_pop": missing_pop,
-                })),
-            ));
-        }
+    if let Some(refused) = refuse_uncleared(&s, &claims, &shipment_ids).await? {
+        return Ok(refused);
     }
 
     s.containers
@@ -1449,39 +1228,8 @@ async fn load_loose_piece_handler(
         .await
         .map_err(AppError::internal)?;
 
-    if !s.payments_url.is_empty() && !shipment_ids.is_empty() {
-        let (all_cleared, blocked_shipments, unpaid_invoice_ids) =
-            check_billing_clearance(&s.payments_url, &shipment_ids).await
-                .map_err(AppError::internal)?;
-
-        if !all_cleared {
-            return Ok::<_, AppError>((
-                StatusCode::PAYMENT_REQUIRED,
-                Json(serde_json::json!({
-                    "error":                "BILLING_CLEARANCE_REQUIRED",
-                    "message":              "Piece cannot be loaded: shipment has outstanding invoices.",
-                    "blocked_shipment_ids": blocked_shipments,
-                    "unpaid_invoice_ids":   unpaid_invoice_ids,
-                })),
-            ));
-        }
-    }
-
-    if !s.pod_url.is_empty() && !shipment_ids.is_empty() {
-        let (all_completed, missing_pop) =
-            check_pop_status(&s.pod_url, claims.tenant_id, &shipment_ids).await
-                .map_err(AppError::internal)?;
-
-        if !all_completed {
-            return Ok::<_, AppError>((
-                StatusCode::UNPROCESSABLE_ENTITY,
-                Json(serde_json::json!({
-                    "error":                    "POP_REQUIRED",
-                    "message":                  "Piece cannot be loaded: shipment does not have a completed Proof of Pickup.",
-                    "shipment_ids_missing_pop": missing_pop,
-                })),
-            ));
-        }
+    if let Some(refused) = refuse_uncleared(&s, &claims, &shipment_ids).await? {
+        return Ok(refused);
     }
 
     s.containers
@@ -1594,7 +1342,7 @@ async fn manifest(State(s): State<AppState>, claims: AuthClaims, Path(hub_id): P
     // the 3D load planner can render accurate box sizes instead of using a
     // 10 kg DIM-factor placeholder for every parcel.
     let shipment_ids: Vec<Uuid> = parcels.iter().map(|p| p.shipment_id).collect();
-    let dims_map = fetch_shipment_dims(&s.order_intake_url, &shipment_ids).await;
+    let dims_map = fetch_shipment_dims(&s.gates.order_intake_url, &shipment_ids).await;
 
     let enriched: Vec<serde_json::Value> = parcels.iter().map(|p| {
         let d = dims_map.get(&p.shipment_id);
@@ -2422,16 +2170,18 @@ pub async fn run() -> anyhow::Result<()> {
         store_parcels.clone(),
     ));
 
-    let payments_url      = cfg.payments.url.clone();
-    let pod_url           = cfg.pod.url.clone();
-    let order_intake_url  = cfg.order_intake.url.clone();
+    let gates = Gates {
+        payments_url: cfg.payments.url.clone(),
+        pod_url: cfg.pod.url.clone(),
+        order_intake_url: cfg.order_intake.url.clone(),
+    };
     let state = AppState {
         svc, containers: container_repo,
         consolidation_svc, pallet_svc,
         hub_transfer_svc,
         hub_broadcaster,
         kafka,
-        payments_url, pod_url, order_intake_url,
+        gates,
         store_parcels,
         pool: pool.clone(),
     };
@@ -2495,10 +2245,9 @@ async fn record_scan_handler(
     logisticos_auth::partner::require_unscoped(&claims, "hub operations")?;
 
     // POP-before-InboundReceive gate.
-    if matches!(req.scan_type, ScanType::InboundReceive) && !s.pod_url.is_empty() {
-        let (all_completed, missing_pop) =
-            check_pop_status(&s.pod_url, claims.tenant_id, &[req.shipment_id]).await.map_err(AppError::internal)?;
-        if !all_completed {
+    if matches!(req.scan_type, ScanType::InboundReceive) {
+        let missing_pop = s.gates.missing_pickup(claims.tenant_id, &[req.shipment_id]).await.map_err(AppError::internal)?;
+        if !missing_pop.is_empty() {
             return Ok::<_, AppError>((
                 StatusCode::UNPROCESSABLE_ENTITY,
                 Json(serde_json::json!({
