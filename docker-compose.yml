@@ -292,9 +292,15 @@ services:
     # The landing app is a separate Dokploy application and signs people in through
     # identity's internal exchange route. It has no public route to it, so it
     # needs this network and IDENTITY_SERVICE_URL=http://logisticos-identity:8001.
+    #
+    # Keep logisticos first. Without the priority, Compose makes dokploy-network the
+    # main network (alphabetical order). It is a swarm network and does not exist yet
+    # when Docker starts containers after a server restart, so the start can fail, and
+    # Docker does not try again. See docs/runbooks/server-restart.md.
     networks:
-      - logisticos
-      - dokploy-network
+      logisticos:
+        priority: 1000
+      dokploy-network:
     healthcheck:
       test:
         - CMD-SHELL
@@ -940,11 +946,13 @@ services:
       redis:
         condition: service_healthy
     networks:
-      - logisticos
+      # Keep logisticos first, for the reason given on identity.
+      logisticos:
+        priority: 1000
       # dokploy-network lets the admin-portal Next.js container reach pod
       # directly at http://logisticos-pod:8011, bypassing the API gateway.
       # This is the resolution path for the /api/pops server-side proxy route.
-      - dokploy-network
+      dokploy-network:
     healthcheck:
       test:
         - CMD-SHELL
