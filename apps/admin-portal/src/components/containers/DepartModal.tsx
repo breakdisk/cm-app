@@ -10,7 +10,7 @@ import { RefusalNote } from "./RefusalNote";
 export function DepartModal({
   view, onDepart, onClose,
 }: {
-  view: LoadingView;
+  view: Pick<LoadingView, "transport_mode" | "estimated_arrival"> & Partial<Pick<LoadingView, "carrier_ref">>;
   onDepart: (departure: Departure) => Promise<void>;
   onClose: () => void;
 }) {
