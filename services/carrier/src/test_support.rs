@@ -520,6 +520,8 @@ pub struct PartnerServices {
     pub work:     Mutex<Vec<(Uuid, Uuid, OpenWork)>>,
     /// Every read fails once something has been saved -- a database blip.
     pub reads_fail_after_save: std::sync::atomic::AtomicBool,
+    /// The next N `save` calls find the version old.
+    pub lose_saves: std::sync::atomic::AtomicUsize,
 }
 
 impl PartnerServices {
@@ -551,6 +553,9 @@ impl PartnerServiceRepository for PartnerServices {
             .collect())
     }
     async fn save(&self, next: &PartnerService, expected: i32, action: &str, by: Uuid) -> anyhow::Result<bool> {
+        if take_one(&self.lose_saves) {
+            return Ok(false);
+        }
         let mut rows = self.rows.lock().unwrap();
         let at = rows.iter().position(|s| s.carrier_id == next.carrier_id && s.service == next.service);
         let current = at.map(|i| &rows[i]);
@@ -616,6 +621,15 @@ impl PartnerServiceRepository for PartnerServices {
         });
         let total = i64::try_from(all.len())?;
         Ok((page(all, LIST_LIMIT, 0), total))
+    }
+    async fn carriers_with_proof(&self) -> anyhow::Result<Vec<(Uuid, Uuid)>> {
+        let mut pairs: Vec<(Uuid, Uuid)> = self.rows.lock().unwrap().iter()
+            .filter(|s| s.status == Status::Approved && !s.proof.is_empty())
+            .map(|s| (s.tenant_id, s.carrier_id))
+            .collect();
+        pairs.sort_unstable();
+        pairs.dedup();
+        Ok(pairs)
     }
     async fn open_work(&self, t: Uuid, c: Uuid) -> anyhow::Result<OpenWork> {
         Ok(self.work.lock().unwrap().iter()

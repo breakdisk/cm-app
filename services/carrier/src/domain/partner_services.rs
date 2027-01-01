@@ -47,6 +47,9 @@ pub struct Details {
     pub routes:  String,
 }
 
+/// The longest reason a partner is shown.
+pub const MAX_REASON_CHARS: usize = 500;
+
 /// A document the service was approved on.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Proof {

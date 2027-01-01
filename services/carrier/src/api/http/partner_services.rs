@@ -19,7 +19,7 @@ use super::load_readable_carrier;
 use crate::domain::entities::Carrier;
 use crate::domain::partner_services::{
     today, Closed, Country, Details, Facts, Move, PartnerService, Proof, ProofRule, Service, ServiceEvent,
-    Status,
+    Status, MAX_REASON_CHARS,
 };
 use crate::infrastructure::compliance_client::PartnerDocument;
 use crate::AppState;
@@ -27,7 +27,6 @@ use crate::AppState;
 const MAX_CITIES: usize = 50;
 const MAX_CITY_CHARS: usize = 80;
 const MAX_ROUTES_CHARS: usize = 1000;
-const MAX_REASON_CHARS: usize = 500;
 /// Far above what details within those limits need.
 pub(super) const MAX_BODY_BYTES: usize = 64 * 1024;
 /// The history actions a partner takes; any other is the company's decision.

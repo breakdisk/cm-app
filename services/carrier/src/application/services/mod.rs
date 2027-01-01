@@ -1,4 +1,5 @@
 pub mod marketplace;
+pub mod proof_refresh;
 
 pub use marketplace::{
     AcceptBookingInput, AcceptedBooking, AssignedDispatch, AuthorizedIntent, BookingError, BookingPayments, CreateBookingCommand, CreateListingCommand,

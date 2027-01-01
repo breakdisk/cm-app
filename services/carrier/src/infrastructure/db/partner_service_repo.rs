@@ -32,6 +32,11 @@ pub trait PartnerServiceRepository: Send + Sync {
     /// most `LIST_LIMIT` of them, and how many there are.
     async fn waiting(&self, tenant: Uuid) -> anyhow::Result<(Vec<Application>, i64)>;
 
+    /// `(tenant, carrier)` of every approved service that has proof.
+    /// Crosses companies on purpose, for the system's own daily check; every
+    /// query about a pair it returns is within that one tenant.
+    async fn carriers_with_proof(&self) -> anyhow::Result<Vec<(Uuid, Uuid)>>;
+
     /// The work a partner has not finished.
     async fn open_work(&self, tenant: Uuid, carrier: Uuid) -> anyhow::Result<OpenWork>;
 }
@@ -327,6 +332,16 @@ impl PartnerServiceRepository for PgPartnerServiceRepository {
             })
             .collect::<anyhow::Result<_>>()?;
         Ok((applications, total))
+    }
+
+    async fn carriers_with_proof(&self) -> anyhow::Result<Vec<(Uuid, Uuid)>> {
+        Ok(sqlx::query_as(
+            "SELECT DISTINCT tenant_id, carrier_id FROM carrier.partner_services
+             WHERE status = 'approved' AND proof <> '[]'::jsonb
+             ORDER BY tenant_id, carrier_id",
+        )
+        .fetch_all(&self.pool)
+        .await?)
     }
 
     async fn open_work(&self, tenant: Uuid, carrier: Uuid) -> anyhow::Result<OpenWork> {

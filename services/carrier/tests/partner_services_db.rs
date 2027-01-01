@@ -1,7 +1,10 @@
 //! A partner's services against a real database. Needs carrier's migrations
 //! applied; skipped locally without DATABASE_URL, fatal in CI.
 
+use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
+use logisticos_carrier::application::services::proof_refresh::refresh;
+use logisticos_carrier::infrastructure::compliance_client::{PartnerDocument, PartnerDocuments};
 use logisticos_carrier::domain::entities::{Carrier, SlaCommitment};
 use logisticos_carrier::domain::partner_services::{
     Closed, Country, Details, Move, PartnerService, Proof, Service, Status,
@@ -471,4 +474,80 @@ async fn partners_working_before_the_release_are_carried_over() {
     assert_eq!(open.check(Service::BalikbayanBox, now()), Err(Closed::PartnerNotActive));
     open.active = true;
     assert_eq!(open.check(Service::BalikbayanBox, now()), Ok(()));
+}
+
+/// One approved pickup application resting on `document`.
+async fn approved_on(repo: &PgPartnerServiceRepository, tenant: Uuid, carrier: Uuid, document: Uuid) {
+    let by = Uuid::new_v4();
+    let applied = application(tenant, carrier, by);
+    assert!(repo.save(&applied, 0, "submitted", by).await.expect("apply"));
+    let proof = vec![Proof { code: "UAE_PARTNER_TRADE_LICENSE".into(), document_id: document, expiry_date: None }];
+    let approved = applied.apply(Move::Approve { proof }, by, now()).expect("approve");
+    assert!(repo.save(&approved, 1, "approved", by).await.expect("save"));
+}
+
+#[tokio::test]
+async fn only_approved_services_with_proof_are_listed_for_the_daily_check() {
+    let Some(pool) = pool().await else { return };
+    let tenant = Uuid::new_v4();
+    let repo = PgPartnerServiceRepository::new(pool.clone());
+    let proven = partner(&pool, tenant).await;
+    approved_on(&repo, tenant, proven, Uuid::new_v4()).await;
+
+    let waiting = partner(&pool, tenant).await;
+    let by = Uuid::new_v4();
+    assert!(repo.save(&application(tenant, waiting, by), 0, "submitted", by).await.expect("save"));
+
+    let carried = partner(&pool, tenant).await;
+    let service = PartnerService {
+        status: Status::Approved, carried_over: true, version: 1,
+        ..PartnerService::new(tenant, carried, Service::Pickup)
+    };
+    assert!(repo.save(&service, 0, "carried_over", by).await.expect("save"));
+
+    // Other tests share the database.
+    let listed: Vec<(Uuid, Uuid)> = repo.carriers_with_proof().await.expect("list")
+        .into_iter()
+        .filter(|(t, _)| *t == tenant)
+        .collect();
+    assert_eq!(listed, vec![(tenant, proven)]);
+}
+
+struct Documents(Vec<PartnerDocument>);
+
+#[async_trait]
+impl PartnerDocuments for Documents {
+    async fn list(&self, _t: Uuid, _c: Uuid) -> logisticos_errors::AppResult<Vec<PartnerDocument>> {
+        Ok(self.0.clone())
+    }
+}
+
+#[tokio::test]
+async fn a_refused_document_sends_the_stored_service_back_once() {
+    let Some(pool) = pool().await else { return };
+    let tenant = Uuid::new_v4();
+    let repo = PgPartnerServiceRepository::new(pool.clone());
+    let carrier = partner(&pool, tenant).await;
+    let document = Uuid::new_v4();
+    approved_on(&repo, tenant, carrier, document).await;
+    let docs = Documents(vec![PartnerDocument {
+        id: document,
+        code: "UAE_PARTNER_TRADE_LICENSE".into(),
+        name: "Trade licence".into(),
+        status: "rejected".into(),
+        expiry_date: None,
+        rejection_reason: None,
+        submitted_at: now(),
+    }]);
+
+    assert_eq!(refresh(&repo, &docs, tenant, carrier).await.expect("first"), 1);
+    assert_eq!(refresh(&repo, &docs, tenant, carrier).await.expect("second"), 0);
+
+    let facts = repo.facts(tenant, Some(carrier)).await.expect("facts");
+    let row = &facts[0].services[0];
+    assert_eq!((row.status, row.version), (Status::SentBack, 3));
+    let events = repo.events(tenant, carrier, Service::Pickup).await.expect("events");
+    let last = events.last().expect("entry");
+    assert_eq!((events.len(), last.action.as_str(), last.actor_id), (3, "proof_rejected", Uuid::nil()));
+    assert_eq!(last.reason.as_deref(), Some("Trade licence was refused"));
 }
