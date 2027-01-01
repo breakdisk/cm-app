@@ -10,6 +10,11 @@ use uuid::Uuid;
 pub enum Service { BalikbayanBox, Pickup, LastMile, Freight, Microhub, Hub, Relocation, Fulfillment }
 
 impl Service {
+    pub const ALL: [Service; 8] = [
+        Self::BalikbayanBox, Self::Pickup, Self::LastMile, Self::Freight,
+        Self::Microhub, Self::Hub, Self::Relocation, Self::Fulfillment,
+    ];
+
     /// The others are shown as "Not open yet": the system cannot use them.
     pub fn can_apply(self) -> bool {
         matches!(self, Self::BalikbayanBox | Self::Pickup | Self::LastMile | Self::Freight)
@@ -150,7 +155,7 @@ impl Facts {
 }
 
 /// The date where the partner is. Neither country moves its clocks.
-fn today(country: Option<Country>, now: DateTime<Utc>) -> NaiveDate {
+pub(crate) fn today(country: Option<Country>, now: DateTime<Utc>) -> NaiveDate {
     let hours = match country {
         Some(Country::Uae) => 4,
         Some(Country::Ph) => 8,

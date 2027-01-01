@@ -28,10 +28,13 @@ pub mod admin_marketplace;
 pub mod box_offers;
 pub mod box_rates;
 pub mod internal_quote;
+pub mod partner_services;
 #[cfg(test)]
 mod box_rates_tests;
 #[cfg(test)]
 mod partner_identity_tests;
+#[cfg(test)]
+mod partner_services_tests;
 
 // ── Carrier authorization helpers ─────────────────────────────────────────────
 //
@@ -134,6 +137,12 @@ pub fn router() -> Router<AppState> {
         .route("/v1/carriers/:id/members",                     post(link_member))
         .route("/v1/carriers/:id/compliance-documents",        post(upload_compliance_document))
         .route("/v1/carriers/:id/balikbayan-rates",            get(box_rates::get_box_rates).put(box_rates::put_box_rates))
+        // The services a partner applies for
+        .route("/v1/carriers/:id/services",                    get(partner_services::list_services))
+        .route("/v1/carriers/:id/services/:service",           put(partner_services::save_service))
+        .route("/v1/carriers/:id/services/:service/pause",     post(partner_services::pause_service))
+        .route("/v1/carriers/:id/services/:service/resume",    post(partner_services::resume_service))
+        .route("/v1/carriers/:id/services/:service/events",    get(partner_services::list_service_events))
         // SLA reporting
         .route("/v1/carriers/:id/sla-summary",                 get(sla_summary))
         .route("/v1/carriers/:id/sla-history",                 get(sla_history))

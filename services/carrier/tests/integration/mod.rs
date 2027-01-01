@@ -114,6 +114,11 @@ fn make_app(repo: InMemoryCarrierRepo) -> Router {
         booking_repo: None,
         box_rates: Arc::new(PgBoxRateRepository::new(pool.clone())),
         partner_services: Arc::new(PgPartnerServiceRepository::new(pool)),
+        // Nothing listens here: no integration test reads documents.
+        partner_documents: Arc::new(logisticos_carrier::infrastructure::compliance_client::ComplianceClient::new(
+            "http://127.0.0.1:1", "test-internal",
+        )),
+        enforce_partner_services: false,
         identity: Arc::new(logisticos_carrier::infrastructure::identity_client::IdentityClient::new(
             "http://127.0.0.1:1", "test-internal",
         )),

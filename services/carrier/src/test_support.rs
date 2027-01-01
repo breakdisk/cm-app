@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use chrono::Utc;
 use logisticos_auth::jwt::JwtService;
+use logisticos_errors::{AppError, AppResult};
 use logisticos_events::producer::KafkaProducer;
 use logisticos_types::TenantId;
 use uuid::Uuid;
@@ -18,6 +19,7 @@ use crate::domain::repositories::{
     BreachReasonRow, CarrierRepository, MarketplaceRepository, SlaRecordRepository,
 };
 use crate::infrastructure::adapters::AdapterRegistry;
+use crate::infrastructure::compliance_client::{PartnerDocument, PartnerDocuments};
 use crate::infrastructure::identity_client::IdentityClient;
 use crate::infrastructure::{external::ExternalCarrierClient, messaging::CarrierPublisher};
 use crate::domain::box_rates::BoxRates;
@@ -576,6 +578,28 @@ impl PartnerServiceRepository for PartnerServices {
     }
 }
 
+/// Partners' documents as compliance holds them. `unreadable` stands for
+/// compliance being down.
+#[derive(Default)]
+pub struct PartnerDocs {
+    /// `(tenant, carrier, document)`.
+    pub docs:       Mutex<Vec<(Uuid, Uuid, PartnerDocument)>>,
+    pub unreadable: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait]
+impl PartnerDocuments for PartnerDocs {
+    async fn list(&self, t: Uuid, c: Uuid) -> AppResult<Vec<PartnerDocument>> {
+        if self.unreadable.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(AppError::ServiceUnavailable("the documents cannot be read right now".into()));
+        }
+        Ok(self.docs.lock().unwrap().iter()
+            .filter(|(dt, dc, _)| *dt == t && *dc == c)
+            .map(|(_, _, d)| d.clone())
+            .collect())
+    }
+}
+
 pub fn noop_kafka() -> Arc<KafkaProducer> {
     let cluster = rdkafka::mocking::MockCluster::new(1).expect("mock kafka cluster");
     let brokers = cluster.bootstrap_servers();
@@ -610,6 +634,8 @@ pub fn app_state(
         booking_repo:     bookings.map(|b| b as Arc<dyn CarrierBookingStore>),
         box_rates:        Arc::new(BoxRateCards::default()),
         partner_services: Arc::new(PartnerServices::default()),
+        partner_documents: Arc::new(PartnerDocs::default()),
+        enforce_partner_services: false,
         // Nothing listens here; tests that link a user replace it.
         identity:         Arc::new(IdentityClient::new("http://127.0.0.1:1", "test-internal")),
     }

@@ -451,6 +451,155 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "403":
           $ref: "#/components/responses/Forbidden"
+  /carriers/{id}/services:
+    get:
+      operationId: listPartnerServices
+      tags: [Carriers]
+      summary: The services a partner offers, and why each is or is not open
+      description: |
+        All eight services, in a fixed order. A partner reads only its own;
+        company staff with `carriers:read` read any partner of the company.
+        A MicroHub is not a partner and answers 404.
+      parameters:
+        - $ref: "#/components/parameters/CarrierId"
+      responses:
+        "200":
+          description: The services
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      partner_active: { type: boolean }
+                      enforced:
+                        type: boolean
+                        description: Whether a closed service refuses new work
+                      documents_available:
+                        type: boolean
+                        description: False when the documents cannot be read; every `documents` list is then empty
+                      services:
+                        type: array
+                        items: { $ref: "#/components/schemas/PartnerServiceView" }
+        "404":
+          description: No such partner for this caller
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+  /carriers/{id}/services/{service}:
+    put:
+      operationId: savePartnerService
+      tags: [Carriers]
+      summary: Save a draft, or send a service for approval
+      description: |
+        Only the partner itself (`carriers:manage-own`, token `pid`). A draft
+        needs no documents. `submit` needs every document of the service and
+        country, uploaded and neither rejected nor expired. A change to an
+        approved service is sent, and waits while the service stays open.
+      parameters:
+        - $ref: "#/components/parameters/CarrierId"
+        - $ref: "#/components/parameters/ServiceName"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [version, details, submit]
+              properties:
+                version:
+                  type: integer
+                  description: The version the page loaded; 0 when not offered
+                details: { $ref: "#/components/schemas/ServiceDetails" }
+                submit: { type: boolean }
+      responses:
+        "200":
+          description: Saved
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PartnerServiceView" }
+        "404":
+          description: No such partner or service for this caller
+        "409":
+          description: The version is old; nothing was written
+        "422":
+          description: A rule is broken, or documents are missing (the message names them)
+        "503":
+          description: Sending only - the documents could not be read
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+  /carriers/{id}/services/{service}/pause:
+    post:
+      operationId: pausePartnerService
+      tags: [Carriers]
+      summary: The partner switches an approved service off
+      parameters:
+        - $ref: "#/components/parameters/CarrierId"
+        - $ref: "#/components/parameters/ServiceName"
+      requestBody: { $ref: "#/components/requestBodies/LoadedVersion" }
+      responses:
+        "200":
+          description: Paused
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PartnerServiceView" }
+        "404":
+          description: No such partner or service for this caller
+        "409":
+          description: The version is old
+        "422":
+          description: The service is not approved
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+  /carriers/{id}/services/{service}/resume:
+    post:
+      operationId: resumePartnerService
+      tags: [Carriers]
+      summary: The partner switches a paused service on again
+      parameters:
+        - $ref: "#/components/parameters/CarrierId"
+        - $ref: "#/components/parameters/ServiceName"
+      requestBody: { $ref: "#/components/requestBodies/LoadedVersion" }
+      responses:
+        "200":
+          description: Resumed
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PartnerServiceView" }
+        "404":
+          description: No such partner or service for this caller
+        "409":
+          description: The version is old
+        "422":
+          description: The service is not approved
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+  /carriers/{id}/services/{service}/events:
+    get:
+      operationId: listPartnerServiceEvents
+      tags: [Carriers]
+      summary: The history of one service, oldest first
+      parameters:
+        - $ref: "#/components/parameters/CarrierId"
+        - $ref: "#/components/parameters/ServiceName"
+      responses:
+        "200":
+          description: "`data` is the list of entries: version, action, reason, actor_id, before, after, created_at"
+        "404":
+          description: No such partner or service for this caller
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
   /internal/box-offers:
     post:
       operationId: internalBoxOffers
@@ -894,6 +1043,22 @@ components:
         format: uuid
       description: Carrier UUID
       example: "c1a2r3r4-i5e6-7890-abcd-ef1234567890"
+    ServiceName:
+      name: service
+      in: path
+      required: true
+      schema: { $ref: "#/components/schemas/ServiceName" }
+
+  requestBodies:
+    LoadedVersion:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [version]
+            properties:
+              version: { type: integer }
 
   responses:
     BadRequest:
@@ -934,6 +1099,59 @@ components:
             $ref: "#/components/schemas/ErrorResponse"
 
   schemas:
+    ServiceName:
+      type: string
+      enum: [balikbayan_box, pickup, last_mile, freight, microhub, hub, relocation, fulfillment]
+
+    ServiceDetails:
+      type: object
+      properties:
+        country: { type: string, nullable: true, enum: [UAE, PH] }
+        cities:
+          type: array
+          maxItems: 50
+          items: { type: string, maxLength: 80 }
+        modes:
+          type: array
+          items: { type: string, enum: [road, sea, air] }
+        routes: { type: string, maxLength: 1000 }
+
+    PartnerServiceView:
+      type: object
+      properties:
+        service: { $ref: "#/components/schemas/ServiceName" }
+        can_apply: { type: boolean }
+        state:
+          type: string
+          enum: [not_offered, draft, waiting, open, sent_back, paused, stopped, expired]
+          description: About this service alone
+        paused: { type: boolean }
+        details: { $ref: "#/components/schemas/ServiceDetails" }
+        pending_details:
+          nullable: true
+          allOf: [{ $ref: "#/components/schemas/ServiceDetails" }]
+        valid_until: { type: string, format: date, nullable: true }
+        carried_over: { type: boolean }
+        reason: { type: string, nullable: true }
+        version: { type: integer, description: 0 when not offered }
+        closed_because:
+          type: string
+          nullable: true
+          enum: [partner_not_active, not_offered, not_approved, stopped, paused, proof_expired, pickup_not_open, no_price_card]
+          description: Why it brings no new work; null when open
+        documents:
+          type: array
+          items:
+            type: object
+            properties:
+              code: { type: string }
+              name: { type: string }
+              needs_end_date: { type: boolean }
+              state: { type: string, enum: [missing, waiting, approved, rejected, expired] }
+              document_id: { type: string, format: uuid, nullable: true }
+              expiry_date: { type: string, format: date, nullable: true }
+              rejection_reason: { type: string, nullable: true }
+
     CarrierStatus:
       type: string
       enum: [pending_verification, active, suspended, deactivated]

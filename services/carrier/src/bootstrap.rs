@@ -378,6 +378,11 @@ pub async fn run() -> anyhow::Result<()> {
         booking_repo: Some(booking_repo as Arc<dyn crate::infrastructure::db::CarrierBookingStore>),
         box_rates: Arc::new(PgBoxRateRepository::new(pool.clone())),
         partner_services: Arc::new(PgPartnerServiceRepository::new(pool.clone())),
+        partner_documents: Arc::new(crate::infrastructure::compliance_client::ComplianceClient::new(
+            cfg.services.compliance_url.clone(),
+            logisticos_auth::internal::secret(),
+        )),
+        enforce_partner_services: cfg.partner_services.enforce,
         identity: Arc::new(crate::infrastructure::identity_client::IdentityClient::new(
             cfg.services.identity_url.clone(),
             logisticos_auth::internal::secret(),

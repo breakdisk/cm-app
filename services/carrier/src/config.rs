@@ -19,6 +19,16 @@ pub struct Config {
     /// Marketplace booking behaviour. Env vars: MARKETPLACE__DISPUTE_WINDOW_HOURS
     #[serde(default)]
     pub marketplace: MarketplaceConfig,
+    /// Env var: PARTNER_SERVICES__ENFORCE
+    #[serde(default)]
+    pub partner_services: PartnerServicesConfig,
+}
+
+#[derive(Debug, Deserialize, Clone, Default)]
+pub struct PartnerServicesConfig {
+    /// Whether new work is given only to partners whose service is open.
+    #[serde(default)]
+    pub enforce: bool,
 }
 
 /// How long after delivery a merchant may dispute a marketplace booking.
@@ -95,6 +105,11 @@ pub struct ServicesConfig {
     #[serde(default = "default_driver_ops_url")]
     pub driver_ops_url: String,
 
+    /// `services/compliance`, which keeps partners' documents.
+    /// Env: SERVICES__COMPLIANCE_URL.
+    #[serde(default = "default_compliance_url")]
+    pub compliance_url: String,
+
     /// `services/payments`, for marketplace booking holds.
     ///
     /// Empty disables the `online` payment method entirely: booking still works
@@ -121,6 +136,7 @@ pub struct ServicesConfig {
 
 fn default_identity_url() -> String { "http://localhost:8001".into() }
 fn default_driver_ops_url() -> String { "http://localhost:8006".into() }
+fn default_compliance_url() -> String { "http://localhost:8017".into() }
 fn default_order_intake_url() -> String { "http://localhost:8004".into() }
 fn default_booking_currency() -> String { "AED".into() }
 fn default_booking_return_url() -> String {
@@ -235,6 +251,22 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn enforcing_partner_services_is_off_unless_the_text_says_so() {
+        let load = |v: Option<&str>| -> bool {
+            let mut b = config::Config::builder();
+            if let Some(v) = v {
+                b = b.set_override("partner_services.enforce", v).expect("override");
+            }
+            #[derive(Deserialize)]
+            struct Only { #[serde(default)] partner_services: PartnerServicesConfig }
+            b.build().expect("config").try_deserialize::<Only>().expect("load").partner_services.enforce
+        };
+        assert!(!load(None));
+        assert!(!load(Some("false")));
+        assert!(load(Some("true")));
+    }
 
     #[test]
     fn dispute_window_in_range_is_kept() {

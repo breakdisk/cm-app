@@ -48,6 +48,9 @@ SCOPE_MARKERS = (
     "PartnerAccess", "require_unscoped(",
     # carrier resolves a partner to its own carrier record from the pid claim.
     "own_carrier(", "load_readable_carrier(", "load_writable_carrier(", "CarrierAuthority",
+    # carrier's partner-service routes: 404 for any record but the token's own,
+    # and own_record writes only for the token's pid.
+    "partner_record(", "own_record(",
 )
 
 FN_RE = re.compile(r"^[ \t]*(?:pub(?:\([a-z: ]+\))?\s+)?(?:const\s+)?(?:async\s+)?(?:unsafe\s+)?fn\s+(\w+)", re.M)

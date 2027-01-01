@@ -39,6 +39,10 @@ pub struct AppState {
     pub box_rates:        Arc<dyn BoxRateRepository>,
     /// The services each partner offers, and their history.
     pub partner_services: Arc<dyn PartnerServiceRepository>,
+    /// Partners' documents, which compliance keeps.
+    pub partner_documents: Arc<dyn infrastructure::compliance_client::PartnerDocuments>,
+    /// `PARTNER_SERVICES__ENFORCE`: whether a closed service refuses new work.
+    pub enforce_partner_services: bool,
     /// Records which carrier a portal user acts for.
     pub identity:         Arc<infrastructure::identity_client::IdentityClient>,
 }

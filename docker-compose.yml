@@ -864,6 +864,8 @@ services:
       SERVICES__AI_LAYER_URL: http://ai-layer:8016
       SERVICES__FIELD_OPS_URL: http://field-ops:8090
       SERVICES__OMNIDELIV_URL: http://omnideliv:8091
+      SERVICES__COMPLIANCE_URL: http://compliance:8017
+      PARTNER_SERVICES__ENFORCE: ${PARTNER_SERVICES__ENFORCE:-false}
       RUST_LOG: info
     depends_on:
       postgres:
