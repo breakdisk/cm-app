@@ -1,4 +1,5 @@
-//! `/v1/carriers/:id/services`: a partner applies for the services it can do.
+//! `/v1/carriers/:id/services`: a partner applies for the services it can do,
+//! and its company decides.
 
 use axum::{
     extract::{rejection::JsonRejection, Path, State},
@@ -10,13 +11,15 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use logisticos_auth::middleware::AuthClaims;
+use logisticos_auth::partner::require_unscoped_when;
 use logisticos_auth::rbac::permissions;
 use logisticos_errors::AppError;
 
 use super::load_readable_carrier;
 use crate::domain::entities::Carrier;
 use crate::domain::partner_services::{
-    today, Closed, Country, Details, Facts, Move, PartnerService, ProofRule, Service, ServiceEvent, Status,
+    today, Closed, Country, Details, Facts, Move, PartnerService, Proof, ProofRule, Service, ServiceEvent,
+    Status,
 };
 use crate::infrastructure::compliance_client::PartnerDocument;
 use crate::AppState;
@@ -24,6 +27,7 @@ use crate::AppState;
 const MAX_CITIES: usize = 50;
 const MAX_CITY_CHARS: usize = 80;
 const MAX_ROUTES_CHARS: usize = 1000;
+const MAX_REASON_CHARS: usize = 500;
 /// Far above what details within those limits need.
 pub(super) const MAX_BODY_BYTES: usize = 64 * 1024;
 /// The history actions a partner takes; any other is the company's decision.
@@ -86,6 +90,18 @@ impl DocumentState {
     /// Whether it is enough to send the service for approval.
     fn enough_to_send(self) -> bool {
         matches!(self, Self::Waiting | Self::Approved)
+    }
+
+    /// Why the service cannot be approved on it; `None` when it can.
+    fn not_approved_because(self) -> Option<&'static str> {
+        match self {
+            Self::Approved => None,
+            Self::Missing => Some("not uploaded"),
+            Self::Waiting => Some("waiting for review"),
+            Self::Rejected => Some("rejected"),
+            Self::Expired => Some("past its end date"),
+            Self::Unknown => Some("status not known"),
+        }
     }
 }
 
@@ -334,8 +350,48 @@ pub(super) async fn resume_service(
     make_move(&state, &claims, id, service_named(&name)?, version, Move::Resume, "resumed").await
 }
 
-/// Applies a partner's move to the version it loaded. The caller has checked
-/// who is asking.
+/// The service at the version the caller loaded, and what the rule knows about
+/// its partner.
+async fn loaded_service(
+    state: &AppState,
+    tenant: Uuid,
+    id: Uuid,
+    service: Service,
+    version: i32,
+) -> Result<(Facts, PartnerService), AppError> {
+    let facts = facts_of(state, tenant, id).await?;
+    let current = facts.services.iter()
+        .find(|s| s.service == service)
+        .cloned()
+        .unwrap_or_else(|| PartnerService::new(tenant, id, service));
+    if current.version != version {
+        return Err(stale());
+    }
+    Ok((facts, current))
+}
+
+/// Saves a moved service and answers with it. Everything the answer needs was
+/// read before: once the change is written, nothing is left that can fail.
+async fn save_move(
+    state: &AppState,
+    claims: &AuthClaims,
+    mut facts: Facts,
+    next: PartnerService,
+    action: &str,
+    rules: &[(Country, ProofRule)],
+    documents: Option<&[PartnerDocument]>,
+) -> Result<Json<ServiceView>, AppError> {
+    let service = next.service;
+    if !state.partner_services.save(&next, next.version - 1, action, claims.user_id).await? {
+        return Err(stale());
+    }
+    facts.services.retain(|s| s.service != service);
+    facts.services.push(next);
+    Ok(Json(service_view(&facts, service, rules, documents)))
+}
+
+/// Applies a move to the version the caller loaded. The caller has checked who
+/// is asking. An approval needs proof first: see `approve_service`.
 async fn make_move(
     state: &AppState,
     claims: &AuthClaims,
@@ -346,16 +402,7 @@ async fn make_move(
     action: &str,
 ) -> Result<Json<ServiceView>, AppError> {
     let tenant = claims.tenant_id;
-    // Everything the answer needs is read before the save: once the change is
-    // written, nothing is left that can fail.
-    let mut facts = facts_of(state, tenant, id).await?;
-    let current = facts.services.iter()
-        .find(|s| s.service == service)
-        .cloned()
-        .unwrap_or_else(|| PartnerService::new(tenant, id, service));
-    if current.version != version {
-        return Err(stale());
-    }
+    let (facts, current) = loaded_service(state, tenant, id, service, version).await?;
     let sent = match &asked {
         Move::Save { details, submit: true } => details.country,
         _ => None,
@@ -382,12 +429,160 @@ async fn make_move(
         None => state.partner_documents.list(tenant, id).await.ok(),
     };
 
-    if !state.partner_services.save(&next, version, action, claims.user_id).await? {
-        return Err(stale());
+    save_move(state, claims, facts, next, action, &rules, documents.as_deref()).await
+}
+
+/// Deciding is the company's own work: a partner login is refused whatever roles
+/// it holds, with no rollout switch.
+fn require_unscoped(claims: &AuthClaims, what: &'static str) -> Result<(), AppError> {
+    require_unscoped_when(&claims.0, true, what)
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct Decision {
+    /// The version the page loaded.
+    version: i32,
+    /// For send-back and stop; the partner reads it.
+    reason:  Option<String>,
+}
+
+fn decision(body: Result<Json<Decision>, JsonRejection>) -> Result<Decision, AppError> {
+    body.map(|Json(d)| d).map_err(|e| AppError::Validation(e.body_text()))
+}
+
+/// The reason, trimmed and not too long. A missing one is refused by the move.
+fn reason_given(reason: Option<String>) -> Result<String, AppError> {
+    let reason = reason.unwrap_or_default().trim().to_owned();
+    if reason.chars().count() > MAX_REASON_CHARS {
+        return Err(AppError::Validation(format!("A reason can have at most {MAX_REASON_CHARS} characters.")));
     }
-    facts.services.retain(|s| s.service != service);
-    facts.services.push(next);
-    Ok(Json(service_view(&facts, service, &rules, documents.as_deref())))
+    Ok(reason)
+}
+
+/// Approves what waits, on the documents as they are now: the request carries
+/// no proof.
+pub(super) async fn approve_service(
+    State(state): State<AppState>,
+    claims: AuthClaims,
+    Path((id, name)): Path<(Uuid, String)>,
+    body: Result<Json<Decision>, JsonRejection>,
+) -> Result<Json<ServiceView>, AppError> {
+    require_unscoped(&claims, "service approval")?;
+    claims.require_permission(permissions::CARRIERS_MANAGE)?;
+    partner_record(&state, &claims, id).await?;
+    let version = decision(body)?.version;
+    let service = service_named(&name)?;
+    let tenant = claims.tenant_id;
+    let (facts, current) = loaded_service(&state, tenant, id, service, version).await?;
+    let rules = proof_rules(&state, service).await?;
+
+    let (proof, documents) = match current.country_to_prove() {
+        Some(country) => {
+            let documents = state.partner_documents.list(tenant, id).await?;
+            (proof_of(country, &rules, &documents)?, Some(documents))
+        }
+        None => (Vec::new(), state.partner_documents.list(tenant, id).await.ok()),
+    };
+    let next = current.apply(Move::Approve { proof }, claims.user_id, Utc::now())
+        .map_err(AppError::BusinessRule)?;
+    save_move(&state, &claims, facts, next, "approved", &rules, documents.as_deref()).await
+}
+
+/// The documents an approval rests on. Every one the country asks for must be
+/// approved and not past its end date.
+fn proof_of(
+    country: Country,
+    rules: &[(Country, ProofRule)],
+    documents: &[PartnerDocument],
+) -> Result<Vec<Proof>, AppError> {
+    let now = Utc::now();
+    let needed: Vec<DocumentView> = rules.iter()
+        .filter(|(of, _)| *of == country)
+        .map(|(of, rule)| document_view(*of, rule, Some(documents), now))
+        .collect();
+    let not_ready: Vec<String> = needed.iter()
+        .filter_map(|d| d.state.not_approved_because().map(|why| format!("{} ({why})", d.name)))
+        .collect();
+    if !not_ready.is_empty() {
+        return Err(AppError::Conflict(format!("These documents are not approved: {}.", not_ready.join(", "))));
+    }
+    Ok(needed.into_iter()
+        .filter_map(|d| Some(Proof { code: d.code, document_id: d.document_id?, expiry_date: d.expiry_date }))
+        .collect())
+}
+
+pub(super) async fn send_back_service(
+    State(state): State<AppState>,
+    claims: AuthClaims,
+    Path((id, name)): Path<(Uuid, String)>,
+    body: Result<Json<Decision>, JsonRejection>,
+) -> Result<Json<ServiceView>, AppError> {
+    require_unscoped(&claims, "service approval")?;
+    claims.require_permission(permissions::CARRIERS_MANAGE)?;
+    partner_record(&state, &claims, id).await?;
+    let Decision { version, reason } = decision(body)?;
+    let sent_back = Move::SendBack { reason: reason_given(reason)? };
+    make_move(&state, &claims, id, service_named(&name)?, version, sent_back, "sent_back").await
+}
+
+pub(super) async fn stop_service(
+    State(state): State<AppState>,
+    claims: AuthClaims,
+    Path((id, name)): Path<(Uuid, String)>,
+    body: Result<Json<Decision>, JsonRejection>,
+) -> Result<Json<ServiceView>, AppError> {
+    require_unscoped(&claims, "service approval")?;
+    claims.require_permission(permissions::CARRIERS_MANAGE)?;
+    partner_record(&state, &claims, id).await?;
+    let Decision { version, reason } = decision(body)?;
+    let stopped = Move::Stop { reason: reason_given(reason)? };
+    make_move(&state, &claims, id, service_named(&name)?, version, stopped, "stopped").await
+}
+
+/// What waits for the company, oldest first. `total` counts all of it.
+pub(super) async fn list_applications(
+    State(state): State<AppState>,
+    claims: AuthClaims,
+) -> Result<Json<Value>, AppError> {
+    require_unscoped(&claims, "service applications")?;
+    claims.require_permission(permissions::CARRIERS_MANAGE)?;
+    let (applications, total) = state.partner_services.waiting(claims.tenant_id).await?;
+    Ok(Json(json!({ "data": applications, "total": total })))
+}
+
+/// The partners to choose from for new work of one service. A choice list, not
+/// a refusal, so it follows the rule whatever the enforce setting says.
+pub(super) async fn list_open_partners(
+    State(state): State<AppState>,
+    claims: AuthClaims,
+    Path(name): Path<String>,
+) -> Result<Json<Value>, AppError> {
+    require_unscoped(&claims, "the partners open for a service")?;
+    claims.require_permission(permissions::CARRIERS_MANAGE)?;
+    let service = service_named(&name)?;
+    let now = Utc::now();
+    let mut open = state.partner_services.facts(claims.tenant_id, None).await?;
+    open.retain(|partner| partner.check(service, now).is_ok());
+    open.sort_by_cached_key(|partner| (partner.name.to_lowercase(), partner.carrier_id));
+    let open: Vec<Value> = open.into_iter()
+        .map(|p| json!({ "carrier_id": p.carrier_id, "name": p.name }))
+        .collect();
+    Ok(Json(json!({ "data": open })))
+}
+
+/// What a partner still has to finish, for the company to see before it stops a
+/// service.
+pub(super) async fn list_open_work(
+    State(state): State<AppState>,
+    claims: AuthClaims,
+    Path(id): Path<Uuid>,
+) -> Result<Json<Value>, AppError> {
+    require_unscoped(&claims, "a partner's open work")?;
+    claims.require_permission(permissions::CARRIERS_MANAGE)?;
+    partner_record(&state, &claims, id).await?;
+    facts_of(&state, claims.tenant_id, id).await?;
+    let work = state.partner_services.open_work(claims.tenant_id, id).await?;
+    Ok(Json(json!({ "data": work })))
 }
 
 /// One history entry. A partner login is told who acted only as `partner`,

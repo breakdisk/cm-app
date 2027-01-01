@@ -146,6 +146,16 @@ pub fn router() -> Router<AppState> {
         .route("/v1/carriers/:id/services/:service/resume",    post(partner_services::resume_service)
                                                         .layer(DefaultBodyLimit::max(partner_services::MAX_BODY_BYTES)))
         .route("/v1/carriers/:id/services/:service/events",    get(partner_services::list_service_events))
+        // The company's decisions about them
+        .route("/v1/carriers/:id/services/:service/approve",   post(partner_services::approve_service)
+                                                        .layer(DefaultBodyLimit::max(partner_services::MAX_BODY_BYTES)))
+        .route("/v1/carriers/:id/services/:service/send-back", post(partner_services::send_back_service)
+                                                        .layer(DefaultBodyLimit::max(partner_services::MAX_BODY_BYTES)))
+        .route("/v1/carriers/:id/services/:service/stop",      post(partner_services::stop_service)
+                                                        .layer(DefaultBodyLimit::max(partner_services::MAX_BODY_BYTES)))
+        .route("/v1/carriers/service-applications",            get(partner_services::list_applications))
+        .route("/v1/carriers/open-for/:service",               get(partner_services::list_open_partners))
+        .route("/v1/carriers/:id/open-work",                   get(partner_services::list_open_work))
         // SLA reporting
         .route("/v1/carriers/:id/sla-summary",                 get(sla_summary))
         .route("/v1/carriers/:id/sla-history",                 get(sla_history))

@@ -240,19 +240,11 @@ impl PartnerService {
                 next.paused = matches!(m, Move::Pause);
             }
             Move::Approve { proof } => {
-                let waiting = match self.status {
-                    Status::Submitted | Status::Stopped => true,
-                    Status::Approved => self.pending_details.is_some(),
-                    Status::Draft | Status::SentBack => false,
-                };
-                if !waiting {
+                if !self.awaits_approval() {
                     return Err("There is nothing to approve.".into());
                 }
                 if proof.is_empty() {
-                    let reopening = self.status == Status::Stopped
-                        && self.carried_over
-                        && self.pending_details.is_none();
-                    if !reopening {
+                    if !self.reopens_without_proof() {
                         return Err("Approve the documents before you approve the service.".into());
                     }
                 } else {
@@ -307,6 +299,29 @@ impl PartnerService {
             }
         }
         Ok(next)
+    }
+
+    /// The country whose documents an approval rests on. `None` when it needs
+    /// none, or there is nothing to approve.
+    pub fn country_to_prove(&self) -> Option<Country> {
+        if !self.awaits_approval() || self.reopens_without_proof() {
+            return None;
+        }
+        self.pending_details.as_ref().unwrap_or(&self.details).country
+    }
+
+    fn awaits_approval(&self) -> bool {
+        match self.status {
+            Status::Submitted | Status::Stopped => true,
+            Status::Approved => self.pending_details.is_some(),
+            Status::Draft | Status::SentBack => false,
+        }
+    }
+
+    /// A carried-over service was approved on no documents, and is opened again
+    /// the same way unless a change was asked for since.
+    fn reopens_without_proof(&self) -> bool {
+        self.status == Status::Stopped && self.carried_over && self.pending_details.is_none()
     }
 
     fn set_proof(&mut self, proof: Vec<Proof>) {

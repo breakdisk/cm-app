@@ -27,6 +27,43 @@ pub trait PartnerServiceRepository: Send + Sync {
     async fn events(&self, tenant: Uuid, carrier: Uuid, service: Service) -> anyhow::Result<Vec<ServiceEvent>>;
 
     async fn proof_rules(&self, service: Service, country: Country) -> anyhow::Result<Vec<ProofRule>>;
+
+    /// The applications and changes waiting for the company, oldest first: at
+    /// most `LIST_LIMIT` of them, and how many there are.
+    async fn waiting(&self, tenant: Uuid) -> anyhow::Result<(Vec<Application>, i64)>;
+
+    /// The work a partner has not finished.
+    async fn open_work(&self, tenant: Uuid, carrier: Uuid) -> anyhow::Result<OpenWork>;
+}
+
+/// The most rows one list answers with.
+pub const LIST_LIMIT: i64 = 200;
+
+/// A service waiting for the company's decision.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Application {
+    pub carrier_id:   Uuid,
+    pub carrier_name: String,
+    pub service:      Service,
+    pub submitted_at: Option<DateTime<Utc>>,
+    /// A change to a service that stays approved meanwhile.
+    pub is_change:    bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct OpenWork {
+    /// Parcels handed to the partner and still on the way.
+    pub parcels:              i64,
+    /// Oldest first, at most `LIST_LIMIT`.
+    pub truck_bookings:       Vec<OpenBooking>,
+    pub truck_bookings_total: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct OpenBooking {
+    pub id:     Uuid,
+    pub awb:    String,
+    pub status: String,
 }
 
 /// The reason a history entry records: only what this move brought. The row
@@ -262,5 +299,68 @@ impl PartnerServiceRepository for PgPartnerServiceRepository {
             .into_iter()
             .map(|(code, name, needs_end_date)| ProofRule { code, name, needs_end_date })
             .collect())
+    }
+
+    async fn waiting(&self, tenant: Uuid) -> anyhow::Result<(Vec<Application>, i64)> {
+        type WaitingRow = (Uuid, String, String, Option<DateTime<Utc>>, bool, i64);
+        let rows: Vec<WaitingRow> = sqlx::query_as(&format!(
+            "SELECT s.carrier_id, carriers.name, s.service, s.submitted_at, s.status = 'approved',
+                    count(*) OVER ()
+             FROM carrier.partner_services s
+             JOIN carrier.carriers ON carriers.id = s.carrier_id AND carriers.tenant_id = s.tenant_id
+             WHERE s.tenant_id = $1
+               AND (s.status = 'submitted' OR (s.status = 'approved' AND s.pending_details IS NOT NULL))
+               AND {NOT_A_STORE}
+             ORDER BY s.submitted_at, s.carrier_id, s.service
+             LIMIT $2"
+        ))
+        .bind(tenant)
+        .bind(LIST_LIMIT)
+        .fetch_all(&self.pool)
+        .await?;
+
+        let total = rows.first().map_or(0, |row| row.5);
+        let applications = rows
+            .into_iter()
+            .map(|(carrier_id, carrier_name, service, submitted_at, is_change, _)| {
+                Ok(Application { carrier_id, carrier_name, service: from_word(service)?, submitted_at, is_change })
+            })
+            .collect::<anyhow::Result<_>>()?;
+        Ok((applications, total))
+    }
+
+    async fn open_work(&self, tenant: Uuid, carrier: Uuid) -> anyhow::Result<OpenWork> {
+        let parcels: i64 = sqlx::query_scalar(&format!(
+            "SELECT count(*)
+             FROM carrier.sla_records r
+             JOIN carrier.carriers ON carriers.id = r.carrier_id AND carriers.tenant_id = r.tenant_id
+             WHERE r.tenant_id = $1 AND r.carrier_id = $2 AND r.status = 'in_transit' AND {NOT_A_STORE}"
+        ))
+        .bind(tenant)
+        .bind(carrier)
+        .fetch_one(&self.pool)
+        .await?;
+
+        let rows: Vec<(Uuid, String, String, i64)> = sqlx::query_as(&format!(
+            "SELECT b.id, b.awb, b.status, count(*) OVER ()
+             FROM carrier.marketplace_bookings b
+             JOIN carrier.carriers ON carriers.id = b.carrier_id AND carriers.tenant_id = b.tenant_id
+             WHERE b.tenant_id = $1 AND b.carrier_id = $2
+               AND b.status IN ('pending', 'accepted', 'in_transit', 'disputed')
+               AND {NOT_A_STORE}
+             ORDER BY b.created_at, b.id
+             LIMIT $3"
+        ))
+        .bind(tenant)
+        .bind(carrier)
+        .bind(LIST_LIMIT)
+        .fetch_all(&self.pool)
+        .await?;
+
+        Ok(OpenWork {
+            parcels,
+            truck_bookings_total: rows.first().map_or(0, |row| row.3),
+            truck_bookings: rows.into_iter().map(|(id, awb, status, _)| OpenBooking { id, awb, status }).collect(),
+        })
     }
 }

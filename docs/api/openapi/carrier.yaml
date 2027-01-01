@@ -626,6 +626,202 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "403":
           $ref: "#/components/responses/Forbidden"
+  /carriers/{id}/services/{service}/approve:
+    post:
+      operationId: approvePartnerService
+      tags: [Carriers]
+      summary: Approve an application or a change, or reopen a stopped service
+      description: |
+        Company staff with `carriers:manage`. A partner login (token with `pid`)
+        is refused, whatever roles it holds.
+        The server reads the documents again; no proof is sent. Every document of
+        the service and country (`pending_details`, else `details`) must be
+        approved and not past its end date. A stopped service that was carried
+        over, with no change waiting, is reopened without documents. The body is
+        limited to 64 KB.
+      parameters:
+        - $ref: "#/components/parameters/CarrierId"
+        - $ref: "#/components/parameters/ServiceName"
+      requestBody: { $ref: "#/components/requestBodies/LoadedVersion" }
+      responses:
+        "200":
+          description: Approved
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PartnerServiceView" }
+        "404":
+          description: No such partner of the company (a MicroHub is none), or no such service
+        "409":
+          description: The version is old, or documents are not approved (each is named, with why)
+        "422":
+          description: There is nothing to approve
+        "503":
+          description: The documents cannot be read; nothing was changed
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+  /carriers/{id}/services/{service}/send-back:
+    post:
+      operationId: sendBackPartnerService
+      tags: [Carriers]
+      summary: Send an application or a change back with a reason
+      description: |
+        Company staff with `carriers:manage`. A partner login (token with `pid`)
+        is refused, whatever roles it holds.
+        An approved service stays open; only its waiting change is dropped.
+      parameters:
+        - $ref: "#/components/parameters/CarrierId"
+        - $ref: "#/components/parameters/ServiceName"
+      requestBody: { $ref: "#/components/requestBodies/ReasonedVersion" }
+      responses:
+        "200":
+          description: Sent back
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PartnerServiceView" }
+        "404":
+          description: No such partner of the company (a MicroHub is none), or no such service
+        "409":
+          description: The version is old
+        "422":
+          description: No reason, a reason over 500 characters, or nothing to send back
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+  /carriers/{id}/services/{service}/stop:
+    post:
+      operationId: stopPartnerService
+      tags: [Carriers]
+      summary: Stop an approved service with a reason
+      description: |
+        Company staff with `carriers:manage`. A partner login (token with `pid`)
+        is refused, whatever roles it holds.
+        Work already accepted continues.
+      parameters:
+        - $ref: "#/components/parameters/CarrierId"
+        - $ref: "#/components/parameters/ServiceName"
+      requestBody: { $ref: "#/components/requestBodies/ReasonedVersion" }
+      responses:
+        "200":
+          description: Stopped
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PartnerServiceView" }
+        "404":
+          description: No such partner of the company (a MicroHub is none), or no such service
+        "409":
+          description: The version is old
+        "422":
+          description: No reason, a reason over 500 characters, or the service is not approved
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+  /carriers/service-applications:
+    get:
+      operationId: listPartnerServiceApplications
+      tags: [Carriers]
+      summary: Applications and changes waiting for the company, oldest first
+      description: Company staff with `carriers:manage`; partner logins are refused.
+      responses:
+        "200":
+          description: At most 200 entries; `total` counts all that wait
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  total: { type: integer }
+                  data:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        carrier_id: { type: string, format: uuid }
+                        carrier_name: { type: string }
+                        service: { $ref: "#/components/schemas/ServiceName" }
+                        submitted_at: { type: string, format: date-time }
+                        is_change:
+                          type: boolean
+                          description: A change to a service that stays approved meanwhile
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+  /carriers/open-for/{service}:
+    get:
+      operationId: listPartnersOpenFor
+      tags: [Carriers]
+      summary: The partners open for new work of one service, by name
+      description: |
+        Company staff with `carriers:manage`; partner logins are refused. A list
+        to choose from, so it follows the rule for open whether or not closed
+        services are refused elsewhere.
+      parameters:
+        - $ref: "#/components/parameters/ServiceName"
+      responses:
+        "200":
+          description: The partners
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        carrier_id: { type: string, format: uuid }
+                        name: { type: string }
+        "404":
+          description: No such service
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+  /carriers/{id}/open-work:
+    get:
+      operationId: getPartnerOpenWork
+      tags: [Carriers]
+      summary: The work a partner has not finished
+      description: Company staff with `carriers:manage`; partner logins are refused.
+      parameters:
+        - $ref: "#/components/parameters/CarrierId"
+      responses:
+        "200":
+          description: The open work
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      parcels:
+                        type: integer
+                        description: Parcels handed to the partner and in transit
+                      truck_bookings:
+                        type: array
+                        description: Pending, accepted, in transit or disputed; oldest first, at most 200
+                        items:
+                          type: object
+                          properties:
+                            id: { type: string, format: uuid }
+                            awb: { type: string }
+                            status: { type: string, enum: [pending, accepted, in_transit, disputed] }
+                      truck_bookings_total:
+                        type: integer
+                        description: All of them, including any beyond the 200 listed
+        "404":
+          description: No such partner of the company (a MicroHub is none)
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
   /internal/box-offers:
     post:
       operationId: internalBoxOffers
@@ -1085,6 +1281,19 @@ components:
             required: [version]
             properties:
               version: { type: integer }
+    ReasonedVersion:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [version, reason]
+            properties:
+              version: { type: integer }
+              reason:
+                type: string
+                maxLength: 500
+                description: Trimmed, not empty; the partner reads it
 
   responses:
     BadRequest:

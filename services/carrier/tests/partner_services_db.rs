@@ -7,6 +7,7 @@ use logisticos_carrier::domain::partner_services::{
     Closed, Country, Details, Move, PartnerService, Proof, Service, Status,
 };
 use logisticos_carrier::domain::repositories::CarrierRepository;
+use logisticos_carrier::infrastructure::db::partner_service_repo::{OpenWork, LIST_LIMIT};
 use logisticos_carrier::infrastructure::db::{
     PartnerServiceRepository, PgCarrierRepository, PgPartnerServiceRepository,
 };
@@ -213,6 +214,161 @@ async fn another_company_sees_nothing() {
     theirs.tenant_id = other;
     theirs.version = 2;
     assert!(!repo.save(&theirs, 1, "submitted", by).await.expect("save"));
+}
+
+#[tokio::test]
+async fn waiting_lists_applications_and_changes_oldest_first() {
+    let Some(pool) = pool().await else { return };
+    let (tenant, other, by) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+    let (new, changed) = (partner(&pool, tenant).await, partner(&pool, tenant).await);
+    let (hub, theirs) = (partner(&pool, tenant).await, partner(&pool, other).await);
+    let repo = PgPartnerServiceRepository::new(pool.clone());
+    let sent = |tenant, carrier, hours| {
+        let mut s = application(tenant, carrier, by);
+        s.submitted_at = Some(now() + Duration::hours(hours));
+        s
+    };
+    assert!(repo.save(&sent(tenant, new, 2), 0, "submitted", by).await.expect("save"));
+    assert!(repo.save(&sent(other, theirs, 0), 0, "submitted", by).await.expect("save"));
+    assert!(repo.save(&sent(tenant, hub, 0), 0, "submitted", by).await.expect("save"));
+    make_microhub(&pool, tenant, hub).await;
+
+    // Approved without a change is not waiting; with one it is.
+    let proof = vec![Proof { code: "UAE_PARTNER_TRADE_LICENSE".into(), document_id: Uuid::new_v4(), expiry_date: None }];
+    let first = sent(tenant, changed, 0);
+    assert!(repo.save(&first, 0, "submitted", by).await.expect("save"));
+    let approved = first.apply(Move::Approve { proof }, by, now()).expect("approve");
+    assert!(repo.save(&approved, 1, "approved", by).await.expect("save"));
+    assert_eq!(repo.waiting(tenant).await.expect("waiting").1, 1);
+    let change = Move::Save { details: approved.details.clone(), submit: true };
+    let asked = approved.apply(change, by, now() + Duration::hours(1)).expect("change");
+    assert!(repo.save(&asked, 2, "submitted", by).await.expect("save"));
+
+    let (list, total) = repo.waiting(tenant).await.expect("waiting");
+    assert_eq!(total, 2);
+    let seen: Vec<_> = list.iter().map(|a| (a.carrier_id, a.service, a.is_change, a.submitted_at)).collect();
+    assert_eq!(seen, [
+        (changed, Service::Pickup, true, Some(now() + Duration::hours(1))),
+        (new, Service::Pickup, false, Some(now() + Duration::hours(2))),
+    ]);
+    assert_eq!(list[0].carrier_name, "Partner");
+}
+
+#[tokio::test]
+async fn waiting_is_cut_at_the_limit_and_counts_everything() {
+    let Some(pool) = pool().await else { return };
+    let tenant = Uuid::new_v4();
+    let carrier = partner(&pool, tenant).await;
+    // Copies of one partner, each with a waiting application.
+    sqlx::query(
+        "WITH copies AS (
+            INSERT INTO carrier.carriers
+            SELECT (jsonb_populate_record(c, jsonb_build_object(
+                        'id', gen_random_uuid(), 'code', gen_random_uuid(),
+                        'contact_email', gen_random_uuid() || '@partner.test'))).*
+              FROM carrier.carriers c, generate_series(1, $2) WHERE c.id = $1
+            RETURNING id, tenant_id
+        )
+        INSERT INTO carrier.partner_services (tenant_id, carrier_id, service, status, version, submitted_at)
+        SELECT tenant_id, id, 'freight', 'submitted', 1, now() FROM copies",
+    )
+    .bind(carrier)
+    .bind(i32::try_from(LIST_LIMIT + 1).expect("small"))
+    .execute(&pool)
+    .await
+    .expect("partners");
+
+    let (list, total) = PgPartnerServiceRepository::new(pool).waiting(tenant).await.expect("waiting");
+    assert_eq!((i64::try_from(list.len()).expect("small"), total), (LIST_LIMIT, LIST_LIMIT + 1));
+}
+
+/// A truck booking of the carrier, `age` minutes old.
+async fn booking(pool: &PgPool, tenant: Uuid, carrier: Uuid, status: &str, age: i32) -> Uuid {
+    sqlx::query_scalar(
+        "WITH listing AS (
+            INSERT INTO carrier.vehicle_listings
+                (tenant_id, carrier_id, vehicle_plate, size_class, idle_from, idle_until)
+            VALUES ($1, $2, 'TEST', 'van', now(), now()) RETURNING id
+        )
+        INSERT INTO carrier.marketplace_bookings
+            (tenant_id, listing_id, carrier_id, shipment_id, awb, status, pickup_at, created_at)
+        SELECT $1, id, $2, gen_random_uuid(), $3, $3, now(), now() - make_interval(mins => $4)
+          FROM listing RETURNING id",
+    )
+    .bind(tenant)
+    .bind(carrier)
+    .bind(status)
+    .bind(age)
+    .fetch_one(pool)
+    .await
+    .expect("booking")
+}
+
+async fn parcel(pool: &PgPool, tenant: Uuid, carrier: Uuid, status: &str) {
+    sqlx::query(
+        "INSERT INTO carrier.sla_records (tenant_id, carrier_id, shipment_id, zone, promised_by, status)
+         VALUES ($1, $2, gen_random_uuid(), 'north', now(), $3)",
+    )
+    .bind(tenant).bind(carrier).bind(status).execute(pool).await.expect("sla");
+}
+
+#[tokio::test]
+async fn open_work_is_what_is_not_finished() {
+    let Some(pool) = pool().await else { return };
+    let (tenant, other) = (Uuid::new_v4(), Uuid::new_v4());
+    let (carrier, rival, hub) =
+        (partner(&pool, tenant).await, partner(&pool, tenant).await, partner(&pool, tenant).await);
+
+    for status in ["in_transit", "in_transit", "delivered", "failed"] {
+        parcel(&pool, tenant, carrier, status).await;
+    }
+    parcel(&pool, tenant, rival, "in_transit").await;
+
+    let mut open = Vec::new();
+    for (status, age) in [("pending", 40), ("accepted", 30), ("in_transit", 20), ("disputed", 10)] {
+        open.push((booking(&pool, tenant, carrier, status, age).await, status));
+    }
+    for status in ["rejected", "delivered", "cancelled"] {
+        booking(&pool, tenant, carrier, status, 5).await;
+    }
+    booking(&pool, tenant, rival, "pending", 5).await;
+    booking(&pool, tenant, hub, "pending", 5).await;
+    parcel(&pool, tenant, hub, "in_transit").await;
+    make_microhub(&pool, tenant, hub).await;
+
+    let repo = PgPartnerServiceRepository::new(pool.clone());
+    let work = repo.open_work(tenant, carrier).await.expect("work");
+    assert_eq!((work.parcels, work.truck_bookings_total), (2, 4));
+    let seen: Vec<_> = work.truck_bookings.iter().map(|b| (b.id, b.status.as_str())).collect();
+    assert_eq!(seen, open, "oldest first");
+    assert_eq!(work.truck_bookings[0].awb, "pending");
+
+    assert_eq!(repo.open_work(other, carrier).await.expect("work"), OpenWork::default());
+    assert_eq!(repo.open_work(tenant, hub).await.expect("work"), OpenWork::default());
+}
+
+#[tokio::test]
+async fn open_bookings_are_cut_at_the_limit_and_counted() {
+    let Some(pool) = pool().await else { return };
+    let tenant = Uuid::new_v4();
+    let carrier = partner(&pool, tenant).await;
+    booking(&pool, tenant, carrier, "pending", 0).await;
+    sqlx::query(
+        "INSERT INTO carrier.marketplace_bookings (tenant_id, listing_id, carrier_id, shipment_id, awb, pickup_at)
+         SELECT b.tenant_id, b.listing_id, b.carrier_id, gen_random_uuid(), 'more', now()
+           FROM carrier.marketplace_bookings b, generate_series(1, $2) WHERE b.carrier_id = $1",
+    )
+    .bind(carrier)
+    .bind(i32::try_from(LIST_LIMIT).expect("small"))
+    .execute(&pool)
+    .await
+    .expect("bookings");
+
+    let work = PgPartnerServiceRepository::new(pool).open_work(tenant, carrier).await.expect("work");
+    assert_eq!(
+        (i64::try_from(work.truck_bookings.len()).expect("small"), work.truck_bookings_total),
+        (LIST_LIMIT, LIST_LIMIT + 1),
+    );
 }
 
 #[tokio::test]

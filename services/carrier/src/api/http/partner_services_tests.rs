@@ -15,6 +15,7 @@ use tower::ServiceExt;
 use uuid::Uuid;
 
 use crate::domain::entities::{Carrier, SlaCommitment};
+use crate::infrastructure::db::partner_service_repo::{OpenBooking, OpenWork};
 use crate::infrastructure::db::PartnerServiceRepository;
 use crate::domain::partner_services::{Country, Facts, PartnerService, ProofRule, Service, Status};
 use crate::infrastructure::adapters::AdapterRegistry;
@@ -652,4 +653,355 @@ async fn cities_and_modes_are_kept_once_and_trimmed() {
     assert_eq!(s, StatusCode::OK, "{b}");
     assert_eq!(b["details"]["cities"], json!(["Dubai", "Sharjah"]));
     assert_eq!(b["details"]["modes"], json!(["sea", "air"]));
+}
+
+// ── The company's decisions ─────────────────────────────────────────────────
+
+impl World {
+    /// `approve`, `send-back` or `stop`.
+    async fn decide(&self, claims: Claims, carrier: Uuid, service: &str, to: &str, body: Value) -> (StatusCode, Value) {
+        let path = format!("/v1/carriers/{carrier}/services/{service}/{to}");
+        self.send(claims, Method::POST, path, body).await
+    }
+
+    async fn get(&self, claims: Claims, path: &str) -> (StatusCode, Value) {
+        self.send(claims, Method::GET, path.to_owned(), Value::Null).await
+    }
+
+    /// The partner sends pickup with both documents in the given states.
+    async fn apply_for_pickup(&self, licence: &str, insurance: &str) -> (Uuid, Uuid) {
+        let licence = self.upload(LICENCE, licence, 90, 2);
+        let insurance = self.upload(INSURANCE, insurance, 40, 2);
+        let (s, b) = self.put(self.partner(), self.mine, "pickup", save(0, true)).await;
+        assert_eq!(s, StatusCode::OK, "{b}");
+        (licence, insurance)
+    }
+
+    /// The company's review of one document.
+    fn review(&self, document: Uuid, status: &str) {
+        self.docs.docs.lock().expect("lock").iter_mut()
+            .find(|(_, _, d)| d.id == document).expect("document").2.status = status.into();
+    }
+
+    fn row(&self) -> PartnerService { self.services.rows.lock().expect("lock")[0].clone() }
+}
+
+fn at_version(version: i32) -> Value { json!({ "version": version }) }
+
+#[tokio::test]
+async fn approval_needs_every_document_approved() {
+    let w = world();
+    let (_, insurance) = w.apply_for_pickup("approved", "submitted").await;
+    let (s, b) = w.decide(w.admin(), w.mine, "pickup", "approve", at_version(1)).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{b}");
+    assert!(message(&b).contains("Goods in transit insurance (waiting for review)"), "{b}");
+    assert!(!message(&b).contains("Trade licence"), "{b}");
+
+    for (status, why) in [("rejected", "rejected"), ("expired", "past its end date"), ("superseded", "not uploaded")] {
+        w.review(insurance, status);
+        let (s, b) = w.decide(w.admin(), w.mine, "pickup", "approve", at_version(1)).await;
+        assert_eq!(s, StatusCode::CONFLICT, "{b}");
+        assert!(message(&b).contains(&format!("Goods in transit insurance ({why})")), "{b}");
+    }
+    assert_eq!((w.row().status, w.row().version), (Status::Submitted, 1));
+}
+
+#[tokio::test]
+async fn approval_keeps_what_it_was_based_on() {
+    let w = world();
+    let (licence, insurance) = w.apply_for_pickup("approved", "approved").await;
+    // A proof sent with the request is not read.
+    let body = json!({ "version": 1, "proof": [{ "code": LICENCE, "document_id": Uuid::new_v4() }] });
+    let (s, b) = w.decide(w.admin(), w.mine, "pickup", "approve", body).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let earliest = (Utc::now() + Duration::days(40)).date_naive();
+    assert_eq!((&b["state"], &b["version"], &b["valid_until"]), (&json!("open"), &json!(2), &json!(earliest)));
+    let proof: Vec<(String, Uuid)> = w.row().proof.into_iter().map(|p| (p.code, p.document_id)).collect();
+    assert_eq!(proof, [(INSURANCE.to_owned(), insurance), (LICENCE.to_owned(), licence)]);
+
+    let (_, history) = w.events(w.admin(), w.mine, "pickup").await;
+    assert_eq!((&history["data"][1]["action"], &history["data"][1]["actor"]), (&json!("approved"), &json!("company")));
+}
+
+#[tokio::test]
+async fn a_change_is_approved_on_the_documents_of_its_own_country() {
+    let w = world();
+    w.approved(Service::Pickup);
+    w.upload(PH_REGISTRATION, "approved", 90, 1);
+    w.upload(PH_INSURANCE, "approved", 90, 1);
+    let body = json!({ "version": 1, "submit": true, "details": { "country": "PH", "cities": ["Cebu"] } });
+    let (s, b) = w.put(w.partner(), w.mine, "pickup", body).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+
+    let (s, b) = w.decide(w.admin(), w.mine, "pickup", "approve", at_version(2)).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!((&b["details"]["country"], &b["pending_details"]), (&json!("PH"), &Value::Null));
+}
+
+#[tokio::test]
+async fn approving_an_old_version_is_refused() {
+    let w = world();
+    w.apply_for_pickup("approved", "approved").await;
+    // The partner saves after the company loaded the page.
+    let (s, b) = w.put(w.partner(), w.mine, "pickup", save(1, true)).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    for (to, body) in [
+        ("approve", at_version(1)),
+        ("send-back", json!({ "version": 1, "reason": "Which city?" })),
+        ("stop", json!({ "version": 1, "reason": "Complaints" })),
+    ] {
+        let (s, b) = w.decide(w.admin(), w.mine, "pickup", to, body).await;
+        assert_eq!(s, StatusCode::CONFLICT, "{to} {b}");
+    }
+    assert_eq!((w.row().status, w.row().version), (Status::Submitted, 2));
+}
+
+#[tokio::test]
+async fn approval_is_refused_when_documents_cannot_be_read() {
+    let w = world();
+    w.apply_for_pickup("approved", "approved").await;
+    w.docs.unreadable.store(true, Ordering::SeqCst);
+    let (s, b) = w.decide(w.admin(), w.mine, "pickup", "approve", at_version(1)).await;
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{b}");
+    assert_eq!((w.row().status, w.row().version), (Status::Submitted, 1));
+}
+
+#[tokio::test]
+async fn a_saved_decision_is_answered_even_when_reading_fails_afterwards() {
+    let w = world();
+    w.approved(Service::Pickup);
+    w.services.reads_fail_after_save.store(true, Ordering::SeqCst);
+    let body = json!({ "version": 1, "reason": "Complaints" });
+    let (s, b) = w.decide(w.admin(), w.mine, "pickup", "stop", body).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!((&b["state"], &b["version"]), (&json!("stopped"), &json!(2)));
+}
+
+#[tokio::test]
+async fn there_must_be_something_to_approve() {
+    let w = world();
+    let (s, b) = w.put(w.partner(), w.mine, "pickup", save(0, false)).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    // A draft with no documents is not a matter of documents.
+    for (service, version) in [("pickup", 1), ("last_mile", 0)] {
+        let (s, b) = w.decide(w.admin(), w.mine, service, "approve", at_version(version)).await;
+        assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{b}");
+        assert!(message(&b).ends_with("There is nothing to approve."), "{b}");
+    }
+}
+
+#[tokio::test]
+async fn a_carried_over_service_that_was_stopped_is_reopened_without_documents() {
+    let w = world();
+    w.services.rows.lock().expect("lock").push(PartnerService {
+        status: Status::Approved,
+        carried_over: true,
+        version: 1,
+        ..PartnerService::new(w.tenant, w.mine, Service::Pickup)
+    });
+    let body = json!({ "version": 1, "reason": "Complaints" });
+    let (s, b) = w.decide(w.admin(), w.mine, "pickup", "stop", body).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    w.docs.unreadable.store(true, Ordering::SeqCst);
+    let (s, b) = w.decide(w.admin(), w.mine, "pickup", "approve", at_version(2)).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!((&b["state"], &b["carried_over"]), (&json!("open"), &json!(true)));
+    assert!(w.row().proof.is_empty());
+}
+
+#[tokio::test]
+async fn a_partner_cannot_approve_itself_even_as_admin() {
+    let w = world();
+    w.apply_for_pickup("approved", "approved").await;
+    let reason = json!({ "version": 1, "reason": "x" });
+    // Its own role, and an admin's: neither decides, whatever the rollout switch says.
+    for claims in [w.partner(), w.claims("admin", Some(w.mine)), w.claims("partner", None)] {
+        for to in ["approve", "send-back", "stop"] {
+            let (s, b) = w.decide(claims.clone(), w.mine, "pickup", to, reason.clone()).await;
+            assert_eq!(s, StatusCode::FORBIDDEN, "{to} {b}");
+        }
+        for path in [
+            "/v1/carriers/service-applications".to_owned(),
+            "/v1/carriers/open-for/pickup".to_owned(),
+            format!("/v1/carriers/{}/open-work", w.mine),
+        ] {
+            let (s, b) = w.get(claims.clone(), &path).await;
+            assert_eq!(s, StatusCode::FORBIDDEN, "{path} {b}");
+        }
+    }
+    assert_eq!((w.row().status, w.row().version), (Status::Submitted, 1));
+}
+
+#[tokio::test]
+async fn staff_without_carriers_manage_cannot_decide() {
+    let w = world();
+    for role in ["dispatcher", "merchant", "driver"] {
+        let (s, b) = w.decide(w.claims(role, None), w.mine, "pickup", "approve", at_version(0)).await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "{role} {b}");
+        let (s, b) = w.get(w.claims(role, None), "/v1/carriers/service-applications").await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "{role} {b}");
+    }
+}
+
+#[tokio::test]
+async fn another_companys_admin_gets_not_found() {
+    let w = world();
+    let reason = json!({ "version": 0, "reason": "x" });
+    for id in [w.foreign, w.hub, Uuid::new_v4()] {
+        for to in ["approve", "send-back", "stop"] {
+            let (s, b) = w.decide(w.admin(), id, "pickup", to, reason.clone()).await;
+            assert_eq!((s, &b["error"]["code"]), (StatusCode::NOT_FOUND, &json!("NOT_FOUND")), "{to} {b}");
+        }
+        let (s, b) = w.get(w.admin(), &format!("/v1/carriers/{id}/open-work")).await;
+        assert_eq!((s, &b["error"]["code"]), (StatusCode::NOT_FOUND, &json!("NOT_FOUND")), "{b}");
+    }
+    assert_eq!(w.rows(), 0);
+}
+
+#[tokio::test]
+async fn sending_back_and_stopping_need_a_reason() {
+    let w = world();
+    w.apply_for_pickup("approved", "approved").await;
+    for to in ["send-back", "stop"] {
+        for body in [at_version(1), json!({ "version": 1, "reason": "  " }), json!({ "version": 1, "reason": "a".repeat(501) })] {
+            let (s, b) = w.decide(w.admin(), w.mine, "pickup", to, body).await;
+            assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{to} {b}");
+        }
+    }
+    assert_eq!(w.row().version, 1);
+    // The limit counts what is left after trimming.
+    let body = json!({ "version": 1, "reason": format!("  {}  ", "é".repeat(500)) });
+    let (s, b) = w.decide(w.admin(), w.mine, "pickup", "send-back", body).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["reason"], json!("é".repeat(500)));
+}
+
+#[tokio::test]
+async fn a_decision_body_over_the_limit_is_refused() {
+    let w = world();
+    for to in ["approve", "send-back", "stop"] {
+        let body = json!({ "version": 0, "padding": "a".repeat(70_000) });
+        let (s, b) = w.decide(w.admin(), w.mine, "pickup", to, body).await;
+        assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{to} {b}");
+        assert!(message(&b).contains("length limit exceeded"), "{b}");
+    }
+}
+
+#[tokio::test]
+async fn the_partner_reads_the_reason() {
+    let w = world();
+    w.apply_for_pickup("approved", "approved").await;
+    let body = json!({ "version": 1, "reason": " Which city? " });
+    let (s, b) = w.decide(w.admin(), w.mine, "pickup", "send-back", body).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let view = w.view("pickup").await;
+    assert_eq!((&view["state"], &view["reason"]), (&json!("sent_back"), &json!("Which city?")));
+    let (_, history) = w.events(w.partner(), w.mine, "pickup").await;
+    let entry = &history["data"][1];
+    assert_eq!(
+        (&entry["action"], &entry["actor"], &entry["reason"]),
+        (&json!("sent_back"), &json!("company"), &json!("Which city?")),
+    );
+
+    w.put(w.partner(), w.mine, "pickup", save(2, true)).await;
+    w.decide(w.admin(), w.mine, "pickup", "approve", at_version(3)).await;
+    let body = json!({ "version": 4, "reason": "Complaints" });
+    let (s, b) = w.decide(w.admin(), w.mine, "pickup", "stop", body).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let view = w.view("pickup").await;
+    assert_eq!((&view["state"], &view["reason"]), (&json!("stopped"), &json!("Complaints")));
+    let (_, history) = w.events(w.partner(), w.mine, "pickup").await;
+    assert_eq!(history["data"][4]["action"], "stopped");
+    assert_eq!(history["data"][4]["actor"], "company");
+}
+
+// ── The company's lists ─────────────────────────────────────────────────────
+
+impl World {
+    fn row_of(&self, tenant: Uuid, carrier: Uuid, service: Service, status: Status, sent: Option<&str>) {
+        self.services.rows.lock().expect("lock").push(PartnerService {
+            status,
+            version: 1,
+            submitted_at: sent.map(|t| t.parse().expect("time")),
+            ..PartnerService::new(tenant, carrier, service)
+        });
+    }
+}
+
+#[tokio::test]
+async fn applications_are_listed_oldest_first_and_only_for_this_company() {
+    let w = world();
+    let other = w.services.partners.lock().expect("lock")[2].0;
+    w.row_of(w.tenant, w.mine, Service::Pickup, Status::Submitted, Some("2027-01-03T00:00:00Z"));
+    w.row_of(w.tenant, w.rival, Service::Freight, Status::Approved, Some("2027-01-02T00:00:00Z"));
+    w.services.rows.lock().expect("lock")[1].pending_details = Some(Default::default());
+    // Not waiting: approved without a change, a draft, sent back, stopped.
+    w.row_of(w.tenant, w.mine, Service::LastMile, Status::Approved, Some("2027-01-01T00:00:00Z"));
+    w.row_of(w.tenant, w.mine, Service::Freight, Status::Draft, None);
+    w.row_of(w.tenant, w.rival, Service::Pickup, Status::SentBack, Some("2027-01-01T00:00:00Z"));
+    w.row_of(w.tenant, w.rival, Service::LastMile, Status::Stopped, Some("2027-01-01T00:00:00Z"));
+    w.row_of(other, w.foreign, Service::Pickup, Status::Submitted, Some("2027-01-01T00:00:00Z"));
+
+    // The path is not read as a carrier id.
+    let (s, b) = w.get(w.admin(), "/v1/carriers/service-applications").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b, json!({ "total": 2, "data": [
+        { "carrier_id": w.rival, "carrier_name": "Partner", "service": "freight",
+          "submitted_at": "2027-01-02T00:00:00Z", "is_change": true },
+        { "carrier_id": w.mine, "carrier_name": "Partner", "service": "pickup",
+          "submitted_at": "2027-01-03T00:00:00Z", "is_change": false },
+    ] }));
+}
+
+#[tokio::test]
+async fn open_work_is_the_partners_own() {
+    let w = world();
+    let booking = Uuid::new_v4();
+    w.services.work.lock().expect("lock").push((w.tenant, w.mine, OpenWork {
+        parcels: 3,
+        truck_bookings: vec![OpenBooking { id: booking, awb: "CM-PH1-0000001X".into(), status: "pending".into() }],
+        truck_bookings_total: 201,
+    }));
+    let (s, b) = w.get(w.admin(), &format!("/v1/carriers/{}/open-work", w.mine)).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b, json!({ "data": {
+        "parcels": 3,
+        "truck_bookings": [{ "id": booking, "awb": "CM-PH1-0000001X", "status": "pending" }],
+        "truck_bookings_total": 201,
+    } }));
+    let (s, b) = w.get(w.admin(), &format!("/v1/carriers/{}/open-work", w.rival)).await;
+    assert_eq!((s, &b["data"]["parcels"]), (StatusCode::OK, &json!(0)), "{b}");
+}
+
+#[tokio::test]
+async fn the_choice_list_holds_only_open_partners_by_name() {
+    let w = world();
+    let other = w.services.partners.lock().expect("lock")[2].0;
+    {
+        let mut partners = w.services.partners.lock().expect("lock");
+        partners[0].1.name = "Zulu".into();
+        partners[1].1.name = "alpha".into();
+    }
+    w.row_of(w.tenant, w.mine, Service::LastMile, Status::Approved, None);
+    w.row_of(w.tenant, w.rival, Service::LastMile, Status::Approved, None);
+    w.row_of(other, w.foreign, Service::LastMile, Status::Approved, None);
+
+    // The one rule, whatever the enforce setting says.
+    for enforce in [false, true] {
+        let w = World { enforce, carriers: w.carriers.clone(), services: w.services.clone(), docs: w.docs.clone(), ..w };
+        let (s, b) = w.get(w.admin(), "/v1/carriers/open-for/last_mile").await;
+        assert_eq!(s, StatusCode::OK, "{b}");
+        assert_eq!(b, json!({ "data": [
+            { "carrier_id": w.rival, "name": "alpha" }, { "carrier_id": w.mine, "name": "Zulu" },
+        ] }));
+    }
+
+    w.services.rows.lock().expect("lock")[0].paused = true;
+    w.services.partners.lock().expect("lock")[1].1.active = false;
+    for service in ["last_mile", "pickup", "microhub"] {
+        let (s, b) = w.get(w.admin(), &format!("/v1/carriers/open-for/{service}")).await;
+        assert_eq!((s, &b["data"]), (StatusCode::OK, &json!([])), "{service} {b}");
+    }
+    let (s, b) = w.get(w.admin(), "/v1/carriers/open-for/teleport").await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "{b}");
 }

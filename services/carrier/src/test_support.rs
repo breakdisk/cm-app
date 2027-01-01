@@ -23,8 +23,10 @@ use crate::infrastructure::compliance_client::{PartnerDocument, PartnerDocuments
 use crate::infrastructure::identity_client::IdentityClient;
 use crate::infrastructure::{external::ExternalCarrierClient, messaging::CarrierPublisher};
 use crate::domain::box_rates::BoxRates;
-use crate::domain::partner_services::{Country, Facts, PartnerService, ProofRule, Service, ServiceEvent};
-use crate::infrastructure::db::partner_service_repo::reason_of_move;
+use crate::domain::partner_services::{Country, Facts, PartnerService, ProofRule, Service, ServiceEvent, Status};
+use crate::infrastructure::db::partner_service_repo::{
+    reason_of_move, Application, OpenWork, LIST_LIMIT,
+};
 use crate::infrastructure::db::{
     BoxRateRepository, CarrierBookingRecord, CarrierBookingStore, PartnerServiceRepository, StoredBoxRates,
 };
@@ -514,6 +516,8 @@ pub struct PartnerServices {
     /// `(tenant, carrier, service, entry)`.
     pub history:  Mutex<Vec<(Uuid, Uuid, Service, ServiceEvent)>>,
     pub rules:    Mutex<Vec<(Service, Country, ProofRule)>>,
+    /// `(tenant, carrier, work)`; a partner without an entry has none.
+    pub work:     Mutex<Vec<(Uuid, Uuid, OpenWork)>>,
     /// Every read fails once something has been saved -- a database blip.
     pub reads_fail_after_save: std::sync::atomic::AtomicBool,
 }
@@ -588,6 +592,32 @@ impl PartnerServiceRepository for PartnerServices {
             .filter(|(s, c, _)| *s == service && *c == country)
             .map(|(_, _, r)| r.clone())
             .collect())
+    }
+    async fn waiting(&self, t: Uuid) -> anyhow::Result<(Vec<Application>, i64)> {
+        let partners = self.partners.lock().unwrap();
+        let mut all: Vec<Application> = self.rows.lock().unwrap().iter()
+            .filter(|s| s.tenant_id == t && (s.status == Status::Submitted
+                || (s.status == Status::Approved && s.pending_details.is_some())))
+            .filter_map(|s| {
+                let (_, partner) = partners.iter().find(|(pt, f)| *pt == t && f.carrier_id == s.carrier_id)?;
+                Some(Application {
+                    carrier_id:   s.carrier_id,
+                    carrier_name: partner.name.clone(),
+                    service:      s.service,
+                    submitted_at: s.submitted_at,
+                    is_change:    s.status == Status::Approved,
+                })
+            })
+            .collect();
+        all.sort_by_key(|a| (a.submitted_at, a.carrier_id));
+        let total = i64::try_from(all.len())?;
+        Ok((page(all, LIST_LIMIT, 0), total))
+    }
+    async fn open_work(&self, t: Uuid, c: Uuid) -> anyhow::Result<OpenWork> {
+        Ok(self.work.lock().unwrap().iter()
+            .find(|(wt, wc, _)| *wt == t && *wc == c)
+            .map(|(_, _, work)| work.clone())
+            .unwrap_or_default())
     }
 }
 

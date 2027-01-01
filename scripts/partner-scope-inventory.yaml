@@ -27,13 +27,20 @@ services/analytics/src/api/http/mod.rs::sla_trend: denied  # tenant-wide SLA tre
 # ── carrier: a partner operates exactly one carrier, named by the pid claim ──
 services/carrier/src/api/http/box_rates.rs::get_box_rates: scoped  # load_readable_carrier: own carrier only
 services/carrier/src/api/http/box_rates.rs::put_box_rates: scoped  # load_writable_carrier: own carrier only
+services/carrier/src/api/http/partner_services.rs::approve_service: denied  # the company decides; partner logins refused even with an admin role
+services/carrier/src/api/http/partner_services.rs::list_applications: denied  # every partner's applications; partner logins refused
+services/carrier/src/api/http/partner_services.rs::list_open_partners: denied  # every open partner of the company; partner logins refused
+services/carrier/src/api/http/partner_services.rs::list_open_work: denied  # the company's view before it stops a service; partner logins refused
 services/carrier/src/api/http/partner_services.rs::list_service_events: scoped  # partner_record: own partner only
 services/carrier/src/api/http/partner_services.rs::list_services: scoped  # partner_record: own partner only
 services/carrier/src/api/http/partner_services.rs::own_record: scoped  # the write check: the token's pid, with carriers:manage-own
 services/carrier/src/api/http/partner_services.rs::partner_record: scoped  # a bound token reaches only its own record
 services/carrier/src/api/http/partner_services.rs::pause_service: scoped  # own_record: own partner only
 services/carrier/src/api/http/partner_services.rs::resume_service: scoped  # own_record: own partner only
+services/carrier/src/api/http/partner_services.rs::require_unscoped: denied  # the decision lock itself: refuses every partner login, with no rollout switch
 services/carrier/src/api/http/partner_services.rs::save_service: scoped  # own_record: own partner only
+services/carrier/src/api/http/partner_services.rs::send_back_service: denied  # the company decides; partner logins refused even with an admin role
+services/carrier/src/api/http/partner_services.rs::stop_service: denied  # the company decides; partner logins refused even with an admin role
 services/carrier/src/api/http/mod.rs::accept_booking: scoped  # acts only on the caller's own carrier's bookings
 services/carrier/src/api/http/mod.rs::activate_carrier: scoped  # tenant authority only (CarrierAuthority::allows_lifecycle); a partner cannot self-activate
 services/carrier/src/api/http/mod.rs::breach_reasons: scoped  # load_readable_carrier: own carrier only
