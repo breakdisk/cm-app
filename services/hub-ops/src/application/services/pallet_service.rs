@@ -58,6 +58,9 @@ pub trait ContainerRepository: Send + Sync {
     /// Tenant-scoped: another tenant's container is `None`.
     async fn find_by_id(&self, id: &ContainerId, tenant_id: &TenantId) -> anyhow::Result<Option<Container>>;
     async fn save(&self, container: &Container) -> anyhow::Result<()>;
+    /// Save a container as opened, only if it is still released. `false` means
+    /// someone else opened it first.
+    async fn claim_deconsolidation(&self, container: &Container) -> anyhow::Result<bool>;
     /// Resolve master AWB strings to shipment UUIDs via `hub_ops.parcel_inductions`,
     /// restricted to the caller's tenant.
     /// Returns an empty vec when `awbs` is empty (no query issued).

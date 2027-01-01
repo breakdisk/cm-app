@@ -22,6 +22,7 @@ use logisticos_auth::claims::Claims;
 use logisticos_events::payloads::{PartnerJobChanged, PartnerStoreUpdated};
 
 use super::*;
+use crate::partner_check::{Answer, PartnerCheck};
 use crate::application::services::TransferEvents;
 use logisticos_events::topics;
 use crate::store_parcels::{ParcelEvents, ReservationClient, StoreParcels};
@@ -151,6 +152,8 @@ pub(super) struct Feed {
     refuse_carrier: AtomicBool,
     /// Topic, and for a carrier booking whether its mark was already committed.
     pub(super) sent: Mutex<Vec<(String, bool)>>,
+    /// Topic and event body of the same publishes.
+    bodies: Mutex<Vec<(String, Value)>>,
 }
 
 #[async_trait::async_trait]
@@ -166,7 +169,35 @@ impl TransferEvents for Feed {
                 .bind(shipment).fetch_one(&self.pool).await?;
         }
         self.sent.lock().unwrap().push((topic.to_owned(), marked));
+        self.bodies.lock().unwrap().push((topic.to_owned(), serde_json::from_str(body)?));
         Ok(())
+    }
+}
+
+/// Stands in for carrier's last-mile answer. Open until a test says otherwise.
+#[derive(Default)]
+pub(super) struct Partners {
+    closed: Mutex<Option<&'static str>>,
+    down: AtomicBool,
+    /// (tenant, partner) of each question.
+    asked: Mutex<Vec<(Uuid, Uuid)>>,
+    /// Holds each question until the other one has arrived.
+    together: Mutex<Option<Arc<tokio::sync::Barrier>>>,
+}
+
+#[async_trait::async_trait]
+impl PartnerCheck for Partners {
+    async fn last_mile(&self, tenant: Uuid, carrier: Uuid) -> anyhow::Result<Answer> {
+        self.asked.lock().unwrap().push((tenant, carrier));
+        let together = self.together.lock().unwrap().clone();
+        if let Some(barrier) = together {
+            barrier.wait().await;
+        }
+        anyhow::ensure!(!self.down.load(Ordering::SeqCst), "carrier down");
+        Ok(match *self.closed.lock().unwrap() {
+            Some(reason) => Answer::Closed { partner: "Sample Partner".into(), reason: reason.into() },
+            None => Answer::Open,
+        })
     }
 }
 
@@ -183,17 +214,23 @@ pub(super) struct World {
     pub(super) tenant: Uuid,
     pub(super) hub: Uuid,
     store: Uuid,
+    partners: Arc<Partners>,
 }
 
 async fn world_with(dispatch_url: Option<&str>) -> Option<World> {
-    build_world(dispatch_url, Gates::default()).await
+    build_world(dispatch_url, Gates::default(), false).await
 }
 
 pub(super) async fn world_with_gates(gates: Gates) -> Option<World> {
-    build_world(None, gates).await
+    build_world(None, gates, false).await
 }
 
-async fn build_world(dispatch_url: Option<&str>, gates: Gates) -> Option<World> {
+/// A world where a closed partner is refused, not only logged.
+async fn enforcing_world() -> Option<World> {
+    build_world(None, Gates::default(), true).await
+}
+
+async fn build_world(dispatch_url: Option<&str>, gates: Gates, enforce: bool) -> Option<World> {
     let db = Scratch::create().await?;
     let pool = db.pool.clone();
     let dispatch = Arc::new(Dispatch::default());
@@ -208,7 +245,8 @@ async fn build_world(dispatch_url: Option<&str>, gates: Gates) -> Option<World> 
         broker.clone(),
     ));
 
-    let feed = Arc::new(Feed { pool: pool.clone(), refuse_carrier: AtomicBool::new(false), sent: Mutex::default() });
+    let feed = Arc::new(Feed { pool: pool.clone(), refuse_carrier: AtomicBool::new(false), sent: Mutex::default(), bodies: Mutex::default() });
+    let partners = Arc::new(Partners::default());
     let hub_repo: Arc<dyn HubRepository> = Arc::new(PgHubRepository { pool: pool.clone() });
     let induction_repo = Arc::new(PgInductionRepository { pool: pool.clone() });
     let kafka = Arc::new(KafkaProducer::new("127.0.0.1:1").expect("producer"));
@@ -234,6 +272,8 @@ async fn build_world(dispatch_url: Option<&str>, gates: Gates) -> Option<World> 
             Arc::new(PgHubRoutingConfigRepository::new(pool.clone())),
             feed.clone(),
             stores.clone(),
+            partners.clone(),
+            enforce,
         )),
         hub_broadcaster: bc,
         gates: gates.clone(),
@@ -253,6 +293,7 @@ async fn build_world(dispatch_url: Option<&str>, gates: Gates) -> Option<World> 
         router: build_router(state, jwt.clone()),
         db, stores, dispatch, broker, feed, jwt, tenant, hub,
         store: Uuid::new_v4(),
+        partners,
     })
 }
 
@@ -1506,5 +1547,250 @@ async fn a_failed_commit_releases_nothing() {
     }
     assert_eq!(w.assign("AWB1", "a1").await.0, StatusCode::INTERNAL_SERVER_ERROR);
     assert!(w.released().is_empty());
+    w.db.drop_db().await;
+}
+
+// ── a partner that does not do last mile ─────────────────────────────────────
+
+impl World {
+    async fn save_rule(&self, routing: &str, carrier: Option<Uuid>) -> (StatusCode, Value) {
+        self.post(Who::Hub, "/v1/hub-transfer/routing-config",
+            json!({"hub_id": self.hub, "destination_zone": "Z", "routing_type": routing, "carrier_id": carrier})).await
+    }
+
+    /// Open a fresh released container holding the two parcels AWB1 and AWB2.
+    async fn open_two(&self) -> (Uuid, StatusCode, Value) {
+        self.induct("AWB1").await;
+        self.induct("AWB2").await;
+        let container = self.released_container().await;
+        let (st, body) = self.open(container).await;
+        (container, st, body)
+    }
+
+    async fn open(&self, container: Uuid) -> (StatusCode, Value) {
+        self.post(Who::Hub, &format!("/v1/containers/{container}/deconsolidate"),
+            json!({"destination_zone": "Z", "master_awbs": ["AWB1", "AWB2"]})).await
+    }
+
+    /// The `data` of each event published on `topic`.
+    fn published(&self, topic: &str) -> Vec<Value> {
+        self.feed.bodies.lock().unwrap().iter()
+            .filter(|(t, _)| t == topic)
+            .map(|(_, e)| e["data"].clone())
+            .collect()
+    }
+
+    async fn container_status(&self, container: Uuid) -> String {
+        sqlx::query_scalar("SELECT status FROM hub_ops.containers WHERE id = $1")
+            .bind(container).fetch_one(&self.db.pool).await.expect("status")
+    }
+
+    async fn rules(&self) -> i64 {
+        self.count("SELECT count(*) FROM hub_ops.hub_routing_configs").await
+    }
+
+    fn questions(&self) -> usize {
+        self.partners.asked.lock().unwrap().len()
+    }
+
+    fn close_partner(&self) {
+        *self.partners.closed.lock().unwrap() = Some("proof_expired");
+    }
+
+    fn lose_carrier(&self) {
+        self.partners.down.store(true, Ordering::SeqCst);
+    }
+}
+
+#[tokio::test]
+async fn parcels_of_a_closed_partner_go_to_own_drivers() {
+    let Some(w) = enforcing_world().await else { return };
+    w.route_zone("carrier").await;
+    w.close_partner();
+    let (container, st, body) = w.open_two().await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert_eq!(body["not_sent_to_partner"],
+        "Sample Partner cannot take last mile work: proof expired. The parcels went to your own drivers.");
+    assert_eq!(w.container_status(container).await, "deconsolidated");
+    assert!(w.published(topics::HUB_CARRIER_BOOKING_REQUESTED).is_empty());
+    let sent = w.published(topics::HUB_DISPATCH_REQUESTED);
+    assert_eq!(sent.len(), 2, "one request each");
+    assert!(sent.iter().all(|e| e["fallback_carrier_id"].is_null() && e["auto_fallback_window_mins"] == 0), "{sent:?}");
+    assert_eq!(w.marks().await, 0);
+    assert_eq!(w.questions(), 1, "one question per container");
+    assert_eq!(w.partners.asked.lock().unwrap()[0].0, w.tenant);
+    w.db.drop_db().await;
+}
+
+#[tokio::test]
+async fn an_auto_rule_drops_a_closed_fallback_partner() {
+    let Some(w) = enforcing_world().await else { return };
+    w.route_zone("auto").await;
+    w.close_partner();
+    let (_, st, body) = w.open_two().await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert_eq!(body["not_sent_to_partner"],
+        "Sample Partner cannot take last mile work: proof expired. The parcels went to your own drivers.");
+    let sent = w.published(topics::HUB_DISPATCH_REQUESTED);
+    assert_eq!(sent.len(), 2);
+    assert!(sent.iter().all(|e| e["fallback_carrier_id"].is_null()), "{sent:?}");
+    w.db.drop_db().await;
+}
+
+#[tokio::test]
+async fn an_open_partner_gets_the_parcels_when_checks_are_on() {
+    let Some(w) = enforcing_world().await else { return };
+    w.route_zone("carrier").await;
+    let (_, st, body) = w.open_two().await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert!(body["not_sent_to_partner"].is_null(), "{body}");
+    assert_eq!(w.carrier_requests(), [true, true]);
+    assert_eq!(w.questions(), 1);
+    w.db.drop_db().await;
+}
+
+#[tokio::test]
+async fn a_container_is_not_opened_when_carrier_cannot_be_asked() {
+    let Some(w) = enforcing_world().await else { return };
+    w.route_zone("carrier").await;
+    w.lose_carrier();
+    let (container, st, body) = w.open_two().await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert!(body["error"]["message"].as_str().unwrap_or("")
+        .ends_with("The partner could not be checked, so nothing was changed. Try again."), "{body}");
+    assert_eq!(w.container_status(container).await, "released");
+    assert!(w.feed.sent.lock().unwrap().is_empty(), "nothing published");
+    assert_eq!(w.marks().await, 0);
+    // Staff try again once carrier answers.
+    w.partners.down.store(false, Ordering::SeqCst);
+    assert_eq!(w.open(container).await.0, StatusCode::OK);
+    assert_eq!(w.carrier_requests(), [true, true]);
+    w.db.drop_db().await;
+}
+
+#[tokio::test]
+async fn report_mode_routes_as_today() {
+    for (routing, down) in [("carrier", false), ("carrier", true), ("auto", false), ("auto", true)] {
+        let Some(w) = world().await else { return };
+        w.route_zone(routing).await;
+        w.close_partner();
+        if down {
+            w.lose_carrier();
+        }
+        let (_, st, body) = w.open_two().await;
+        assert_eq!(st, StatusCode::OK, "{routing} {down}: {body}");
+        assert!(body["not_sent_to_partner"].is_null(), "{body}");
+        if routing == "carrier" {
+            assert_eq!(w.carrier_requests(), [true, true], "{down}");
+        } else {
+            let sent = w.published(topics::HUB_DISPATCH_REQUESTED);
+            assert_eq!(sent.len(), 2, "{down}");
+            assert!(sent.iter().all(|e| e["fallback_carrier_id"].is_string()), "{sent:?}");
+        }
+        assert_eq!(w.questions(), 1, "asked once for the container");
+        w.db.drop_db().await;
+    }
+}
+
+#[tokio::test]
+async fn a_rule_naming_a_closed_partner_cannot_be_saved() {
+    let Some(w) = enforcing_world().await else { return };
+    w.close_partner();
+    for routing in ["carrier", "auto"] {
+        let (st, body) = w.save_rule(routing, Some(w.store)).await;
+        assert_eq!(st, StatusCode::CONFLICT, "{body}");
+        assert!(body["error"]["message"].as_str().unwrap_or("")
+            .ends_with("Sample Partner cannot take last mile work: proof expired"), "{body}");
+    }
+    assert_eq!(w.rules().await, 0);
+    assert_eq!(*w.partners.asked.lock().unwrap(), [(w.tenant, w.store), (w.tenant, w.store)]);
+
+    w.lose_carrier();
+    let (st, body) = w.save_rule("carrier", Some(w.store)).await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(w.rules().await, 0);
+    w.db.drop_db().await;
+}
+
+#[tokio::test]
+async fn report_mode_saves_a_rule_naming_a_closed_partner() {
+    let Some(w) = world().await else { return };
+    w.close_partner();
+    assert_eq!(w.save_rule("carrier", Some(w.store)).await.0, StatusCode::OK);
+    w.lose_carrier();
+    assert_eq!(w.save_rule("auto", Some(w.store)).await.0, StatusCode::OK);
+    assert_eq!(w.rules().await, 1);
+    assert_eq!(w.questions(), 2);
+    w.db.drop_db().await;
+}
+
+#[tokio::test]
+async fn a_partner_rule_must_name_a_partner() {
+    for enforce in [false, true] {
+        let Some(w) = build_world(None, Gates::default(), enforce).await else { return };
+        let (st, body) = w.save_rule("carrier", None).await;
+        assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{enforce}: {body}");
+        assert!(body["error"]["message"].as_str().unwrap_or("").ends_with("Choose the partner for this rule"), "{body}");
+        assert_eq!(w.rules().await, 0);
+        w.db.drop_db().await;
+    }
+}
+
+#[tokio::test]
+async fn an_old_partner_rule_without_a_partner_uses_own_drivers() {
+    for enforce in [true, false] {
+        let Some(w) = build_world(None, Gates::default(), enforce).await else { return };
+        w.route_zone("carrier").await;
+        sqlx::query("UPDATE hub_ops.hub_routing_configs SET carrier_id = NULL")
+            .execute(&w.db.pool).await.expect("old rule");
+        let (_, st, body) = w.open_two().await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        if enforce {
+            assert_eq!(body["not_sent_to_partner"],
+                "The rule for this zone names no partner. The parcels went to your own drivers.");
+            assert_eq!(w.published(topics::HUB_DISPATCH_REQUESTED).len(), 2);
+            assert!(w.carrier_requests().is_empty());
+        } else {
+            assert!(body["not_sent_to_partner"].is_null(), "{body}");
+            assert_eq!(w.carrier_requests(), [true, true]);
+        }
+        assert_eq!(w.questions(), 0);
+        w.db.drop_db().await;
+    }
+}
+
+#[tokio::test]
+async fn own_driver_rules_never_ask_carrier() {
+    let Some(w) = enforcing_world().await else { return };
+    w.lose_carrier();
+    // No rule at all.
+    let (_, st, body) = w.open_two().await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    for (routing, carrier) in [("own_driver", Some(w.store)), ("auto", None)] {
+        assert_eq!(w.save_rule(routing, carrier).await.0, StatusCode::OK, "{routing}");
+        let container = w.released_container().await;
+        let (st, body) = w.open(container).await;
+        assert_eq!(st, StatusCode::OK, "{routing}: {body}");
+        assert!(body["not_sent_to_partner"].is_null(), "{body}");
+    }
+    assert_eq!(w.questions(), 0);
+    w.db.drop_db().await;
+}
+
+#[tokio::test]
+async fn two_staff_opening_a_container_at_once_route_the_parcels_once() {
+    let Some(w) = enforcing_world().await else { return };
+    w.route_zone("carrier").await;
+    w.induct("AWB1").await;
+    w.induct("AWB2").await;
+    let container = w.released_container().await;
+    // Both have read the released container before either saves it.
+    *w.partners.together.lock().unwrap() = Some(Arc::new(tokio::sync::Barrier::new(2)));
+    let (a, b) = tokio::join!(w.open(container), w.open(container));
+    let mut got = [a.0, b.0];
+    got.sort();
+    assert_eq!(got, [StatusCode::OK, StatusCode::CONFLICT], "{a:?} {b:?}");
+    assert_eq!(w.carrier_requests(), [true, true]);
+    assert_eq!(w.published(topics::CONTAINER_DECONSOLIDATED).len(), 1);
     w.db.drop_db().await;
 }

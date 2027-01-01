@@ -6,4 +6,5 @@ pub mod container_loading;
 pub mod domain;
 pub mod infrastructure;
 pub mod mcp;
+pub mod partner_check;
 pub mod store_parcels;

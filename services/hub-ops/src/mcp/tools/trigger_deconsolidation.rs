@@ -35,7 +35,7 @@ pub async fn handle(args: &Value, ctx: &McpContext, state: &Arc<McpState>) -> Re
     // shipment_ids is intentionally empty here: the service auto-resolves from
     // the container's master_awbs via ContainerRepository::resolve_awbs_to_shipment_ids
     // when the slice is empty (see HubTransferService::deconsolidate).
-    let container = state
+    let opened = state
         .hub_transfer_svc
         .deconsolidate(DeconsolidateCommand {
             tenant_id:        TenantId::from_uuid(ctx.tenant_id),
@@ -50,7 +50,8 @@ pub async fn handle(args: &Value, ctx: &McpContext, state: &Arc<McpState>) -> Re
 
     Ok(json!({
         "container_id": container_id,
-        "status": format!("{:?}", container.status),
+        "status": format!("{:?}", opened.container.status),
+        "not_sent_to_partner": opened.not_sent_to_partner,
     }))
 }
 

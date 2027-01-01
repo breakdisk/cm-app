@@ -806,6 +806,21 @@ impl PgPalletContainerRepository {
 
 #[async_trait]
 impl ContainerRepository for PgPalletContainerRepository {
+    async fn claim_deconsolidation(&self, c: &Container) -> anyhow::Result<bool> {
+        let done = sqlx::query(
+            "UPDATE hub_ops.containers SET status = $3, updated_at = $4
+             WHERE id = $1 AND tenant_id = $2 AND status = $5",
+        )
+        .bind(c.id.inner())
+        .bind(c.tenant_id.inner())
+        .bind(container_status_str(&c.status))
+        .bind(c.updated_at)
+        .bind(container_status_str(&ContainerStatus::Released))
+        .execute(&self.pool)
+        .await?;
+        Ok(done.rows_affected() == 1)
+    }
+
     async fn find_by_id(&self, id: &ContainerId, tenant_id: &TenantId) -> anyhow::Result<Option<Container>> {
         let row = sqlx::query_as::<_, ContainerRow2>(
             r#"SELECT id, tenant_id, transport_mode, carrier_ref,
