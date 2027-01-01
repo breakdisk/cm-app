@@ -16,7 +16,7 @@ use logisticos_errors::AppError;
 use super::load_readable_carrier;
 use crate::domain::entities::Carrier;
 use crate::domain::partner_services::{
-    today, Closed, Country, Details, Facts, Move, PartnerService, ProofRule, Service, Status,
+    today, Closed, Country, Details, Facts, Move, PartnerService, ProofRule, Service, ServiceEvent, Status,
 };
 use crate::infrastructure::compliance_client::PartnerDocument;
 use crate::AppState;
@@ -24,6 +24,11 @@ use crate::AppState;
 const MAX_CITIES: usize = 50;
 const MAX_CITY_CHARS: usize = 80;
 const MAX_ROUTES_CHARS: usize = 1000;
+/// The history actions a partner takes; any other is the company's decision.
+const PARTNER_ACTIONS: [&str; 4] = ["saved", "submitted", "paused", "resumed"];
+
+/// The documents one service needs, in every country.
+pub(super) type Rules = Vec<(Country, ProofRule)>;
 
 /// One service as the partner and its company see it.
 #[derive(Debug, Serialize)]
@@ -42,7 +47,8 @@ pub(super) struct ServiceView {
     version:         i32,
     /// Why it brings no new work, by the whole rule.
     closed_because:  Option<Closed>,
-    /// Empty without a country, or when the documents cannot be read.
+    /// What each country asks for, so the partner sees what to upload before a
+    /// country is saved.
     documents:       Vec<DocumentView>,
 }
 
@@ -52,6 +58,7 @@ enum ViewState { NotOffered, Draft, Waiting, Open, SentBack, Paused, Stopped, Ex
 
 #[derive(Debug, Serialize)]
 struct DocumentView {
+    country:          Country,
     code:             String,
     name:             String,
     needs_end_date:   bool,
@@ -63,7 +70,15 @@ struct DocumentView {
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
-enum DocumentState { Missing, Waiting, Approved, Rejected, Expired }
+enum DocumentState {
+    Missing,
+    Waiting,
+    Approved,
+    Rejected,
+    Expired,
+    /// The documents cannot be read, or this one's status is not known here.
+    Unknown,
+}
 
 impl DocumentState {
     /// Whether it is enough to send the service for approval.
@@ -73,23 +88,36 @@ impl DocumentState {
 }
 
 /// The rule's document as the partner has it: its newest one that was not
-/// replaced.
-fn document_view(rule: ProofRule, documents: &[PartnerDocument], today: NaiveDate) -> DocumentView {
-    let newest = documents.iter()
-        .filter(|d| d.code == rule.code && d.status != "superseded")
-        .max_by_key(|d| d.submitted_at);
+/// replaced. `documents` is `None` when they cannot be read.
+fn document_view(
+    country: Country,
+    rule: &ProofRule,
+    documents: Option<&[PartnerDocument]>,
+    now: DateTime<Utc>,
+) -> DocumentView {
+    let newest = documents.and_then(|all| {
+        all.iter()
+            .filter(|d| d.code == rule.code && d.status != "superseded")
+            .max_by_key(|d| d.submitted_at)
+    });
+    let today = today(Some(country), now);
     let state = match newest {
+        None if documents.is_none() => DocumentState::Unknown,
         None => DocumentState::Missing,
         Some(d) if d.status == "rejected" => DocumentState::Rejected,
         Some(d) if d.status == "expired" || d.expiry_date.is_some_and(|last| last < today) => {
             DocumentState::Expired
         }
-        Some(d) if d.status == "approved" => DocumentState::Approved,
-        Some(_) => DocumentState::Waiting,
+        Some(d) => match d.status.as_str() {
+            "approved" => DocumentState::Approved,
+            "submitted" | "under_review" => DocumentState::Waiting,
+            _ => DocumentState::Unknown,
+        },
     };
     DocumentView {
-        code: rule.code,
-        name: rule.name,
+        country,
+        code: rule.code.clone(),
+        name: rule.name.clone(),
         needs_end_date: rule.needs_end_date,
         state,
         document_id: newest.map(|d| d.id),
@@ -98,28 +126,26 @@ fn document_view(rule: ProofRule, documents: &[PartnerDocument], today: NaiveDat
     }
 }
 
-/// The documents `service` needs in `country`, as the partner has them.
-async fn document_views(
-    state: &AppState,
-    service: Service,
-    country: Country,
-    documents: &[PartnerDocument],
-    now: DateTime<Utc>,
-) -> Result<Vec<DocumentView>, AppError> {
-    let today = today(Some(country), now);
-    Ok(state.partner_services.proof_rules(service, country).await?
-        .into_iter()
-        .map(|rule| document_view(rule, documents, today))
-        .collect())
+/// None for a service that cannot be applied for.
+pub(super) async fn proof_rules(state: &AppState, service: Service) -> Result<Rules, AppError> {
+    let mut rules = Vec::new();
+    if service.can_apply() {
+        for country in [Country::Uae, Country::Ph] {
+            let asked = state.partner_services.proof_rules(service, country).await?;
+            rules.extend(asked.into_iter().map(|rule| (country, rule)));
+        }
+    }
+    Ok(rules)
 }
 
-/// `documents` is `None` when they cannot be read.
-pub(super) async fn service_view(
-    state: &AppState,
+/// Reads nothing, so a saved change is always answered. `documents` is `None`
+/// when they cannot be read.
+pub(super) fn service_view(
     facts: &Facts,
     service: Service,
+    rules: &[(Country, ProofRule)],
     documents: Option<&[PartnerDocument]>,
-) -> Result<ServiceView, AppError> {
+) -> ServiceView {
     let now = Utc::now();
     let row = facts.services.iter().find(|s| s.service == service);
     let shown = match row {
@@ -136,12 +162,7 @@ pub(super) async fn service_view(
             Status::Approved => ViewState::Open,
         },
     };
-    let country = row.and_then(|s| s.pending_details.as_ref().unwrap_or(&s.details).country);
-    let documents = match (country, documents) {
-        (Some(country), Some(documents)) => document_views(state, service, country, documents, now).await?,
-        _ => Vec::new(),
-    };
-    Ok(ServiceView {
+    ServiceView {
         service,
         can_apply: service.can_apply(),
         state: shown,
@@ -153,8 +174,10 @@ pub(super) async fn service_view(
         reason: row.and_then(|s| s.reason.clone()),
         version: row.map_or(0, |s| s.version),
         closed_because: facts.check(service, now).err(),
-        documents,
-    })
+        documents: rules.iter()
+            .map(|(country, rule)| document_view(*country, rule, documents, now))
+            .collect(),
+    }
 }
 
 /// The partner record `id`, for a caller who may see it. Another partner's or
@@ -213,7 +236,8 @@ pub(super) async fn list_services(
 
     let mut services = Vec::with_capacity(Service::ALL.len());
     for service in Service::ALL {
-        services.push(service_view(&state, &facts, service, documents.as_deref()).await?);
+        let rules = proof_rules(&state, service).await?;
+        services.push(service_view(&facts, service, &rules, documents.as_deref()));
     }
     Ok(Json(json!({ "data": {
         "partner_active": facts.active,
@@ -231,9 +255,24 @@ pub(super) struct SaveService {
     submit:  bool,
 }
 
-/// Drops blank cities and refuses details that are too long.
+/// The first of each, in the order given.
+fn without_repeats<T: PartialEq>(all: Vec<T>) -> Vec<T> {
+    let mut kept = Vec::with_capacity(all.len());
+    for one in all {
+        if !kept.contains(&one) {
+            kept.push(one);
+        }
+    }
+    kept
+}
+
+/// Trims city names, drops blank and repeated entries, and refuses details
+/// that are too long.
 fn within_limits(mut details: Details) -> Result<Details, AppError> {
-    details.cities.retain(|c| !c.trim().is_empty());
+    details.cities = without_repeats(
+        details.cities.iter().map(|c| c.trim()).filter(|c| !c.is_empty()).map(str::to_owned).collect(),
+    );
+    details.modes = without_repeats(details.modes);
     let refuse = |text: String| Err(AppError::Validation(text));
     if details.cities.len() > MAX_CITIES {
         return refuse(format!("Add at most {MAX_CITIES} cities."));
@@ -304,9 +343,12 @@ async fn make_move(
     action: &str,
 ) -> Result<Json<ServiceView>, AppError> {
     let tenant = claims.tenant_id;
-    let current = facts_of(state, tenant, id).await?
-        .services.into_iter()
+    // Everything the answer needs is read before the save: once the change is
+    // written, nothing is left that can fail.
+    let mut facts = facts_of(state, tenant, id).await?;
+    let current = facts.services.iter()
         .find(|s| s.service == service)
+        .cloned()
         .unwrap_or_else(|| PartnerService::new(tenant, id, service));
     if current.version != version {
         return Err(stale());
@@ -316,13 +358,16 @@ async fn make_move(
         _ => None,
     };
     let next = current.apply(asked, claims.user_id, Utc::now()).map_err(AppError::BusinessRule)?;
+    let rules = proof_rules(state, service).await?;
 
-    // Sending needs every document; a draft needs none.
+    // Sending needs every document of the country sent; a draft needs none.
     let documents = match sent {
         Some(country) => {
             let documents = state.partner_documents.list(tenant, id).await?;
-            let missing: Vec<String> = document_views(state, service, country, &documents, Utc::now()).await?
-                .into_iter()
+            let now = Utc::now();
+            let missing: Vec<String> = rules.iter()
+                .filter(|(of, _)| *of == country)
+                .map(|(of, rule)| document_view(*of, rule, Some(&documents), now))
                 .filter(|d| !d.state.enough_to_send())
                 .map(|d| d.name)
                 .collect();
@@ -331,18 +376,49 @@ async fn make_move(
             }
             Some(documents)
         }
-        None => None,
+        None => state.partner_documents.list(tenant, id).await.ok(),
     };
 
     if !state.partner_services.save(&next, version, action, claims.user_id).await? {
         return Err(stale());
     }
-    let documents = match documents {
-        Some(documents) => Some(documents),
-        None => state.partner_documents.list(tenant, id).await.ok(),
+    facts.services.retain(|s| s.service != service);
+    facts.services.push(next);
+    Ok(Json(service_view(&facts, service, &rules, documents.as_deref())))
+}
+
+/// One history entry. A partner login is told who acted only as `partner`,
+/// `company` or `system`, and sees no staff or tenant ids.
+fn event_view(mut event: ServiceEvent, for_partner: bool) -> Value {
+    let actor = if event.actor_id.is_nil() {
+        "system"
+    } else if PARTNER_ACTIONS.contains(&event.action.as_str()) {
+        "partner"
+    } else {
+        "company"
     };
-    let facts = facts_of(state, tenant, id).await?;
-    Ok(Json(service_view(state, &facts, service, documents.as_deref()).await?))
+    if for_partner {
+        for snapshot in event.before.iter_mut().chain([&mut event.after]) {
+            if let Some(fields) = snapshot.as_object_mut() {
+                for hidden in ["decided_by", "tenant_id", "carrier_id"] {
+                    fields.remove(hidden);
+                }
+            }
+        }
+    }
+    let mut view = json!({
+        "version": event.version,
+        "action": event.action,
+        "reason": event.reason,
+        "actor": actor,
+        "before": event.before,
+        "after": event.after,
+        "created_at": event.created_at,
+    });
+    if !for_partner {
+        view["actor_id"] = json!(event.actor_id);
+    }
+    view
 }
 
 pub(super) async fn list_service_events(
@@ -354,5 +430,6 @@ pub(super) async fn list_service_events(
     partner_record(&state, &claims, id).await?;
     facts_of(&state, claims.tenant_id, id).await?;
     let events = state.partner_services.events(claims.tenant_id, id, service_named(&name)?).await?;
+    let events: Vec<Value> = events.into_iter().map(|e| event_view(e, claims.pid.is_some())).collect();
     Ok(Json(json!({ "data": events })))
 }

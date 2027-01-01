@@ -15,6 +15,7 @@ use tower::ServiceExt;
 use uuid::Uuid;
 
 use crate::domain::entities::{Carrier, SlaCommitment};
+use crate::infrastructure::db::PartnerServiceRepository;
 use crate::domain::partner_services::{Country, Facts, PartnerService, ProofRule, Service, Status};
 use crate::infrastructure::adapters::AdapterRegistry;
 use crate::infrastructure::compliance_client::PartnerDocument;
@@ -22,6 +23,8 @@ use crate::test_support::{app_state, Carriers, Market, PartnerDocs, PartnerServi
 
 const LICENCE: &str = "UAE_PARTNER_TRADE_LICENSE";
 const INSURANCE: &str = "UAE_PARTNER_GOODS_INSURANCE";
+const PH_REGISTRATION: &str = "PH_PARTNER_BUSINESS_REGISTRATION";
+const PH_INSURANCE: &str = "PH_PARTNER_GOODS_INSURANCE";
 
 struct World {
     carriers: Arc<Carriers>,
@@ -33,6 +36,7 @@ struct World {
     foreign:  Uuid,
     /// A MicroHub: a carrier record that is not a partner.
     hub:      Uuid,
+    enforce:  bool,
 }
 
 fn carrier(tenant: Uuid, code: &str) -> Carrier {
@@ -55,15 +59,18 @@ fn world() -> World {
             carrier_id: id, name: "Partner".into(), active: true, has_price_card: true, services: vec![],
         }));
     }
-    let rule = |code: &str, name: &str| ProofRule { code: code.into(), name: name.into(), needs_end_date: true };
-    for (service, codes) in [
-        (Service::BalikbayanBox, &[LICENCE][..]),
-        (Service::Pickup, &[INSURANCE, LICENCE][..]),
+    for (service, country, code, name) in [
+        (Service::BalikbayanBox, Country::Uae, LICENCE, "Trade licence"),
+        (Service::BalikbayanBox, Country::Ph, PH_REGISTRATION, "Business registration"),
+        (Service::Pickup, Country::Uae, INSURANCE, "Goods in transit insurance"),
+        (Service::Pickup, Country::Uae, LICENCE, "Trade licence"),
+        (Service::Pickup, Country::Ph, PH_REGISTRATION, "Business registration"),
+        (Service::Pickup, Country::Ph, PH_INSURANCE, "Goods in transit insurance"),
     ] {
-        for code in codes {
-            let name = if *code == LICENCE { "Trade licence" } else { "Goods in transit insurance" };
-            services.rules.lock().expect("lock").push((service, Country::Uae, rule(code, name)));
-        }
+        let needs_end_date = code != PH_REGISTRATION;
+        services.rules.lock().expect("lock").push((service, country, ProofRule {
+            code: code.into(), name: name.into(), needs_end_date,
+        }));
     }
 
     World {
@@ -71,6 +78,7 @@ fn world() -> World {
         services: Arc::new(services),
         docs: Arc::new(PartnerDocs::default()),
         tenant, mine, rival, foreign, hub,
+        enforce: false,
     }
 }
 
@@ -94,6 +102,7 @@ impl World {
         );
         state.partner_services = self.services.clone();
         state.partner_documents = self.docs.clone();
+        state.enforce_partner_services = self.enforce;
         let app = super::router()
             .layer(axum::middleware::from_fn(move |mut req: Request<Body>, next: Next| {
                 let claims = claims.clone();
@@ -178,6 +187,29 @@ fn entry(list: &Value, service: &str) -> Value {
         .clone()
 }
 
+fn document<'a>(view: &'a Value, code: &str) -> &'a Value {
+    view["documents"]
+        .as_array()
+        .expect("documents")
+        .iter()
+        .find(|d| d["code"] == code)
+        .expect("listed")
+}
+
+/// `(country, code, state)` of every entry.
+fn documents(view: &Value) -> Vec<(&str, &str, &str)> {
+    view["documents"]
+        .as_array()
+        .expect("documents")
+        .iter()
+        .map(|d| (
+            d["country"].as_str().expect("country"),
+            d["code"].as_str().expect("code"),
+            d["state"].as_str().expect("state"),
+        ))
+        .collect()
+}
+
 fn save(version: i32, submit: bool) -> Value {
     json!({ "version": version, "submit": submit, "details": { "country": "UAE", "cities": ["Dubai"] } })
 }
@@ -201,11 +233,18 @@ async fn all_eight_services_are_listed_and_four_cannot_be_applied_for() {
         ("balikbayan_box", true), ("pickup", true), ("last_mile", true), ("freight", true),
         ("microhub", false), ("hub", false), ("relocation", false), ("fulfillment", false),
     ]);
-    assert_eq!(entry(&body, "pickup"), json!({
+    let mut pickup = entry(&body, "pickup");
+    assert_eq!(documents(&pickup), [
+        ("UAE", INSURANCE, "missing"), ("UAE", LICENCE, "missing"),
+        ("PH", PH_REGISTRATION, "missing"), ("PH", PH_INSURANCE, "missing"),
+    ]);
+    assert_eq!(entry(&body, "microhub")["documents"], json!([]));
+    pickup.as_object_mut().expect("view").remove("documents");
+    assert_eq!(pickup, json!({
         "service": "pickup", "can_apply": true, "state": "not_offered", "paused": false,
         "details": { "country": null, "cities": [], "modes": [], "routes": "" },
         "pending_details": null, "valid_until": null, "carried_over": false, "reason": null,
-        "version": 0, "closed_because": "not_offered", "documents": [],
+        "version": 0, "closed_because": "not_offered",
     }));
 
     let (status, body) = w.put(w.partner(), w.mine, "microhub", save(0, false)).await;
@@ -223,12 +262,10 @@ async fn a_partner_saves_a_draft_and_then_sends_it() {
     assert_eq!(status, StatusCode::OK, "{draft}");
     assert_eq!((&draft["state"], &draft["version"]), (&json!("draft"), &json!(1)));
     assert_eq!(draft["closed_because"], "not_approved");
-    assert_eq!(draft["documents"], json!([
-        { "code": INSURANCE, "name": "Goods in transit insurance", "needs_end_date": true,
-          "state": "missing", "document_id": null, "expiry_date": null, "rejection_reason": null },
-        { "code": LICENCE, "name": "Trade licence", "needs_end_date": true,
-          "state": "missing", "document_id": null, "expiry_date": null, "rejection_reason": null },
-    ]));
+    assert_eq!(draft["documents"][1], json!({
+        "country": "UAE", "code": LICENCE, "name": "Trade licence", "needs_end_date": true,
+        "state": "missing", "document_id": null, "expiry_date": null, "rejection_reason": null,
+    }));
 
     let licence = w.upload(LICENCE, "approved", 90, 1);
     w.upload(INSURANCE, "submitted", 90, 1);
@@ -296,8 +333,7 @@ async fn one_trade_licence_serves_two_services() {
     for service in ["pickup", "balikbayan_box"] {
         let (status, body) = w.put(w.partner(), w.mine, service, save(0, true)).await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        let shown = body["documents"].as_array().expect("documents").last().expect("licence").clone();
-        assert_eq!(shown["document_id"], json!(licence));
+        assert_eq!(document(&body, LICENCE)["document_id"], json!(licence));
     }
 }
 
@@ -372,13 +408,18 @@ async fn services_are_listed_when_documents_cannot_be_read() {
     w.docs.unreadable.store(true, Ordering::SeqCst);
     let (s, b) = w.put(w.partner(), w.mine, "pickup", save(0, false)).await;
     assert_eq!(s, StatusCode::OK, "{b}");
-    // Nothing is claimed about documents that cannot be read.
-    assert_eq!(b["documents"], json!([]));
+    // What to upload is still listed; nothing is claimed about it.
+    let unknown = [
+        ("UAE", INSURANCE, "unknown"), ("UAE", LICENCE, "unknown"),
+        ("PH", PH_REGISTRATION, "unknown"), ("PH", PH_INSURANCE, "unknown"),
+    ];
+    assert_eq!(documents(&b), unknown);
 
     let (s, list) = w.list(w.partner(), w.mine).await;
     assert_eq!(s, StatusCode::OK, "{list}");
     assert_eq!(list["data"]["documents_available"], false);
     assert_eq!(entry(&list, "pickup")["state"], "draft");
+    assert_eq!(documents(&entry(&list, "pickup")), unknown);
 
     let (s, b) = w.put(w.partner(), w.mine, "pickup", save(1, true)).await;
     assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{b}");
@@ -429,16 +470,131 @@ async fn the_state_is_the_services_own_and_closed_because_is_the_whole_rule() {
 }
 
 #[tokio::test]
-async fn the_documents_follow_the_country_of_a_waiting_change() {
+async fn a_carried_over_service_shows_what_to_upload_and_can_be_sent() {
+    let w = world();
+    w.services.rows.lock().expect("lock").push(PartnerService {
+        status: Status::Approved,
+        carried_over: true,
+        version: 1,
+        ..PartnerService::new(w.tenant, w.mine, Service::Pickup)
+    });
+    let before = w.view("pickup").await;
+    assert_eq!((&before["state"], &before["details"]["country"]), (&json!("open"), &Value::Null));
+    let codes: Vec<&str> = documents(&before).into_iter()
+        .filter(|(country, ..)| *country == "PH")
+        .map(|(_, code, _)| code)
+        .collect();
+    assert_eq!(codes, [PH_REGISTRATION, PH_INSURANCE]);
+    for code in &codes {
+        w.upload(code, "submitted", 90, 1);
+    }
+
+    let body = json!({ "version": 1, "submit": true, "details": { "country": "PH", "cities": ["Cebu"] } });
+    let (s, sent) = w.put(w.partner(), w.mine, "pickup", body).await;
+    assert_eq!(s, StatusCode::OK, "{sent}");
+    assert_eq!((&sent["state"], &sent["pending_details"]["country"]), (&json!("open"), &json!("PH")));
+    assert_eq!(document(&sent, PH_INSURANCE)["state"], "waiting");
+    assert_eq!(w.view("pickup").await, sent);
+}
+
+#[tokio::test]
+async fn sending_needs_the_documents_of_the_country_being_sent() {
     let w = world();
     w.approved(Service::Pickup);
-    assert_eq!(w.view("pickup").await["documents"], json!([]));
     w.upload(LICENCE, "approved", 90, 1);
     w.upload(INSURANCE, "approved", 90, 1);
-    let (s, b) = w.put(w.partner(), w.mine, "pickup", save(1, true)).await;
+    let body = json!({ "version": 1, "submit": true, "details": { "country": "PH", "cities": ["Cebu"] } });
+    let (s, b) = w.put(w.partner(), w.mine, "pickup", body).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{b}");
+    assert!(message(&b).contains("Business registration, Goods in transit insurance"), "{b}");
+    assert_eq!(w.view("pickup").await["version"], 1);
+}
+
+#[tokio::test]
+async fn a_document_status_that_is_not_known_is_not_enough_to_send() {
+    let w = world();
+    w.upload(INSURANCE, "approved", 90, 1);
+    w.upload(LICENCE, "quarantined", 90, 1);
+    let (s, b) = w.put(w.partner(), w.mine, "pickup", save(0, true)).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{b}");
+    assert!(message(&b).contains("Trade licence"), "{b}");
+    assert_eq!(document(&w.view("pickup").await, LICENCE)["state"], "unknown");
+}
+
+#[tokio::test]
+async fn a_saved_change_is_answered_even_when_reading_fails_afterwards() {
+    let w = world();
+    w.services.reads_fail_after_save.store(true, Ordering::SeqCst);
+    let (s, b) = w.put(w.partner(), w.mine, "pickup", save(0, false)).await;
     assert_eq!(s, StatusCode::OK, "{b}");
-    assert_eq!((&b["state"], &b["pending_details"]["country"]), (&json!("open"), &json!("UAE")));
-    assert_eq!(b["documents"].as_array().expect("documents").len(), 2);
+    assert_eq!((&b["state"], &b["version"], &b["closed_because"]), (&json!("draft"), &json!(1), &json!("not_approved")));
+    assert_eq!(documents(&b).len(), 4);
+}
+
+#[tokio::test]
+async fn history_names_staff_only_to_the_company() {
+    let w = world();
+    w.put(w.partner(), w.mine, "pickup", save(0, false)).await;
+    let staff = Uuid::new_v4();
+    let row = w.services.rows.lock().expect("lock")[0].clone();
+    for (version, action, by) in [(2, "approved", staff), (3, "renewed", Uuid::nil())] {
+        let next = PartnerService { version, decided_by: Some(staff), ..row.clone() };
+        assert!(w.services.save(&next, version - 1, action, by).await.expect("save"));
+    }
+
+    let (s, b) = w.events(w.partner(), w.mine, "pickup").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let seen: Vec<&str> = b["data"].as_array().expect("events").iter()
+        .map(|e| e["actor"].as_str().expect("actor")).collect();
+    assert_eq!(seen, ["partner", "company", "system"]);
+    let text = b.to_string();
+    for hidden in ["actor_id", "decided_by", "tenant_id", "carrier_id", &staff.to_string()] {
+        assert!(!text.contains(hidden), "{hidden}: {text}");
+    }
+    assert_eq!(b["data"][1]["after"]["version"], 2);
+    assert_eq!(b["data"][1]["before"]["status"], "draft");
+
+    let (s, b) = w.events(w.admin(), w.mine, "pickup").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["data"][1]["actor"], "company");
+    assert_eq!(b["data"][1]["actor_id"], json!(staff));
+    assert_eq!(b["data"][1]["after"]["decided_by"], json!(staff));
+}
+
+#[tokio::test]
+async fn a_partner_login_without_a_partner_reaches_nothing() {
+    let w = world();
+    let claims = w.claims("partner", None);
+    let (s, b) = w.list(claims.clone(), w.mine).await;
+    assert_eq!((s, &b["error"]["code"]), (StatusCode::FORBIDDEN, &json!("PARTNER_CONTEXT_REQUIRED")));
+    let (s, b) = w.put(claims.clone(), w.mine, "pickup", save(0, false)).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
+    let (s, b) = w.events(claims, w.mine, "pickup").await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
+    assert_eq!(w.rows(), 0);
+}
+
+#[tokio::test]
+async fn a_login_bound_to_a_micro_hub_finds_no_partner() {
+    let w = world();
+    let claims = w.claims("partner", Some(w.hub));
+    let (s, b) = w.list(claims.clone(), w.hub).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "{b}");
+    let (s, b) = w.put(claims.clone(), w.hub, "pickup", save(0, false)).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "{b}");
+    let (s, b) = w.switch(claims.clone(), w.hub, "pickup", "resume", 0).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "{b}");
+    let (s, b) = w.events(claims, w.hub, "pickup").await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "{b}");
+    assert_eq!(w.rows(), 0);
+}
+
+#[tokio::test]
+async fn the_list_says_when_closed_services_are_refused() {
+    let w = World { enforce: true, ..world() };
+    let (s, b) = w.list(w.partner(), w.mine).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["data"]["enforced"], true);
 }
 
 #[tokio::test]
@@ -446,7 +602,7 @@ async fn details_are_kept_within_limits() {
     let w = world();
     let with = |details: Value| json!({ "version": 0, "submit": false, "details": details });
     for details in [
-        json!({ "cities": vec!["Dubai"; 51] }),
+        json!({ "cities": (0..51).map(|i| format!("City {i}")).collect::<Vec<_>>() }),
         json!({ "cities": ["a".repeat(81)] }),
         json!({ "routes": "a".repeat(1001) }),
     ] {
@@ -455,10 +611,22 @@ async fn details_are_kept_within_limits() {
     }
     assert_eq!(w.rows(), 0);
 
-    let mut cities = vec!["a".repeat(80); 50];
-    cities.extend(["".into(), "  ".into()]);
+    let mut cities: Vec<String> = (0..50).map(|i| format!("{i:0>80}")).collect();
+    cities.extend(["".into(), "  ".into(), format!(" {} ", cities[0])]);
     let (s, b) = w.put(w.partner(), w.mine, "freight",
         with(json!({ "cities": cities, "routes": "a".repeat(1000) }))).await;
     assert_eq!(s, StatusCode::OK, "{b}");
     assert_eq!(b["details"]["cities"].as_array().expect("cities").len(), 50);
+}
+
+#[tokio::test]
+async fn cities_and_modes_are_kept_once_and_trimmed() {
+    let w = world();
+    let body = json!({ "version": 0, "submit": false, "details": {
+        "cities": [" Dubai ", "Sharjah", "Dubai"], "modes": ["sea", "air", "sea"],
+    } });
+    let (s, b) = w.put(w.partner(), w.mine, "freight", body).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["details"]["cities"], json!(["Dubai", "Sharjah"]));
+    assert_eq!(b["details"]["modes"], json!(["sea", "air"]));
 }

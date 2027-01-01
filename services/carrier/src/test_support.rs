@@ -514,9 +514,20 @@ pub struct PartnerServices {
     /// `(tenant, carrier, service, entry)`.
     pub history:  Mutex<Vec<(Uuid, Uuid, Service, ServiceEvent)>>,
     pub rules:    Mutex<Vec<(Service, Country, ProofRule)>>,
+    /// Every read fails once something has been saved -- a database blip.
+    pub reads_fail_after_save: std::sync::atomic::AtomicBool,
 }
 
 impl PartnerServices {
+    fn readable(&self) -> anyhow::Result<()> {
+        if self.reads_fail_after_save.load(std::sync::atomic::Ordering::SeqCst)
+            && !self.history.lock().unwrap().is_empty()
+        {
+            anyhow::bail!("connection reset by peer");
+        }
+        Ok(())
+    }
+
     fn is_partner(&self, tenant: Uuid, carrier: Uuid) -> bool {
         self.partners.lock().unwrap().iter().any(|(t, f)| *t == tenant && f.carrier_id == carrier)
     }
@@ -525,6 +536,7 @@ impl PartnerServices {
 #[async_trait]
 impl PartnerServiceRepository for PartnerServices {
     async fn facts(&self, t: Uuid, c: Option<Uuid>) -> anyhow::Result<Vec<Facts>> {
+        self.readable()?;
         let rows = self.rows.lock().unwrap();
         Ok(self.partners.lock().unwrap().iter()
             .filter(|(pt, f)| *pt == t && c.is_none_or(|c| f.carrier_id == c))
@@ -571,6 +583,7 @@ impl PartnerServiceRepository for PartnerServices {
             .collect())
     }
     async fn proof_rules(&self, service: Service, country: Country) -> anyhow::Result<Vec<ProofRule>> {
+        self.readable()?;
         Ok(self.rules.lock().unwrap().iter()
             .filter(|(s, c, _)| *s == service && *c == country)
             .map(|(_, _, r)| r.clone())

@@ -457,7 +457,8 @@ paths:
       tags: [Carriers]
       summary: The services a partner offers, and why each is or is not open
       description: |
-        All eight services, in a fixed order. A partner reads only its own;
+        All eight services, in a fixed order. Each service that can be applied
+        for lists the documents of both countries. A partner reads only its own;
         company staff with `carriers:read` read any partner of the company.
         A MicroHub is not a partner and answers 404.
       parameters:
@@ -479,7 +480,7 @@ paths:
                         description: Whether a closed service refuses new work
                       documents_available:
                         type: boolean
-                        description: False when the documents cannot be read; every `documents` list is then empty
+                        description: False when the documents cannot be read; every document's state is then `unknown`
                       services:
                         type: array
                         items: { $ref: "#/components/schemas/PartnerServiceView" }
@@ -588,12 +589,36 @@ paths:
       operationId: listPartnerServiceEvents
       tags: [Carriers]
       summary: The history of one service, oldest first
+      description: |
+        A partner login (token with `pid`) gets no staff ids: no `actor_id`, and
+        no `decided_by`, `tenant_id` or `carrier_id` in `before` and `after`.
       parameters:
         - $ref: "#/components/parameters/CarrierId"
         - $ref: "#/components/parameters/ServiceName"
       responses:
         "200":
-          description: "`data` is the list of entries: version, action, reason, actor_id, before, after, created_at"
+          description: The entries
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        version: { type: integer }
+                        action: { type: string }
+                        reason: { type: string, nullable: true }
+                        actor: { type: string, enum: [partner, company, system] }
+                        actor_id:
+                          type: string
+                          format: uuid
+                          description: Company staff only
+                        before: { type: object, nullable: true }
+                        after: { type: object }
+                        created_at: { type: string, format: date-time }
         "404":
           description: No such partner or service for this caller
         "401":
@@ -1141,13 +1166,24 @@ components:
           description: Why it brings no new work; null when open
         documents:
           type: array
+          description: |
+            What each country asks for, both countries, whatever country is
+            saved. Empty for a service that cannot be applied for. Sending counts
+            those of the country being sent.
           items:
             type: object
             properties:
+              country: { type: string, enum: [UAE, PH] }
               code: { type: string }
               name: { type: string }
               needs_end_date: { type: boolean }
-              state: { type: string, enum: [missing, waiting, approved, rejected, expired] }
+              state:
+                type: string
+                enum: [missing, waiting, approved, rejected, expired, unknown]
+                description: |
+                  `unknown`: the documents cannot be read (in the list and in the
+                  answers of save, pause and resume), or this document's status
+                  is not one this service knows. It is not enough to send.
               document_id: { type: string, format: uuid, nullable: true }
               expiry_date: { type: string, format: date, nullable: true }
               rejection_reason: { type: string, nullable: true }
