@@ -135,6 +135,21 @@ pub fn check_expiry(
     }
 }
 
+/// What staff uploading for a partner must also meet, as the partner's own
+/// upload does. Other kinds of profile are not checked here.
+pub fn check_partner_upload(
+    profile: &ComplianceProfile,
+    t:       &DocumentType,
+    req:     &UploadDocumentRequest,
+    today:   NaiveDate,
+) -> Result<(), AppError> {
+    if profile.entity_type != "partner" {
+        return Ok(());
+    }
+    ensure_partner_type(t)?;
+    check_expiry(t, parse_date(req.expiry_date.clone())?, today)
+}
+
 /// Resolve the named type and prove it fits the profile, in one step so a
 /// caller cannot do the first and forget the second. Nothing here touches
 /// storage; the admin handler calls this before `store_upload_of_type`.
@@ -412,6 +427,26 @@ mod tests {
     fn a_driver_document_type_is_refused_for_a_partner() {
         assert!(ensure_partner_type(&driver_type()).is_err());
         assert!(ensure_partner_type(&partner_type(true)).is_ok());
+    }
+
+    #[test]
+    fn staff_uploading_for_a_partner_need_the_end_date() {
+        let today = date("2027-01-02");
+        let partner = ComplianceProfile { entity_type: "partner".into(), ..driver_profile("UAE") };
+        let ends = |expiry: Option<&str>| UploadDocumentRequest {
+            expiry_date: expiry.map(str::to_owned),
+            ..req()
+        };
+        let check = |profile, t: &DocumentType, expiry| check_partner_upload(profile, t, &ends(expiry), today);
+
+        for bad in [None, Some("2027-01-01"), Some("01/05/2027")] {
+            assert!(matches!(check(&partner, &partner_type(true), bad), Err(AppError::Validation(_))), "{bad:?}");
+        }
+        assert!(check(&partner, &partner_type(true), Some("2027-01-02")).is_ok());
+        assert!(check(&partner, &partner_type(false), None).is_ok());
+        assert!(check(&partner, &driver_type(), Some("2030-01-01")).is_err());
+        // A driver's profile is judged as before.
+        assert!(check(&driver_profile("UAE"), &driver_type(), None).is_ok());
     }
 
     #[tokio::test]

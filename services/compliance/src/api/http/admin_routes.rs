@@ -1,4 +1,5 @@
 use axum::{extract::{Path, State, Query}, Json};
+use chrono::Utc;
 use std::sync::Arc;
 use uuid::Uuid;
 use serde::Deserialize;
@@ -6,7 +7,9 @@ use logisticos_auth::{claims::Claims, middleware::AuthClaims, rbac::permissions,
 use logisticos_auth::partner::require_unscoped_when;
 use logisticos_errors::AppError;
 use crate::api::http::AppState;
-use crate::api::http::upload::{resolve_type_for_profile, store_upload_of_type, UploadDocumentRequest};
+use crate::api::http::upload::{
+    check_partner_upload, resolve_type_for_profile, store_upload_of_type, UploadDocumentRequest,
+};
 use crate::application::services::DocumentActor;
 use crate::domain::entities::{ComplianceAuditLog, ComplianceProfile, DriverDocument};
 
@@ -365,6 +368,7 @@ pub async fn upload_document_for_profile(
         req.document_type_id,
         req.document_type_code.as_deref(),
     ).await?;
+    check_partner_upload(&profile, &doc_type, &req, Utc::now().date_naive())?;
     let upload = store_upload_of_type(&state, profile.tenant_id, doc_type.id, req).await?;
 
     let doc = state.compliance.submit_document(
