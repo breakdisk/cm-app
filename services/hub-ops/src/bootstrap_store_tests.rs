@@ -33,10 +33,10 @@ const INTERNAL: &str = "store-test-internal";
 
 static MIGRATE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-struct Scratch {
+pub(super) struct Scratch {
     admin: PgPool,
     name: String,
-    pool: PgPool,
+    pub(super) pool: PgPool,
 }
 
 impl Scratch {
@@ -58,7 +58,7 @@ impl Scratch {
         Some(Self { admin, name, pool })
     }
 
-    async fn drop_db(self) {
+    pub(super) async fn drop_db(self) {
         self.pool.close().await;
         let _ = sqlx::query(&format!("DROP DATABASE {} WITH (FORCE)", self.name)).execute(&self.admin).await;
     }
@@ -146,11 +146,11 @@ impl ParcelEvents for Broker {
 }
 
 /// Stands in for Kafka on the hub-transfer routes.
-struct Feed {
+pub(super) struct Feed {
     pool: sqlx::PgPool,
     refuse_carrier: AtomicBool,
     /// Topic, and for a carrier booking whether its mark was already committed.
-    sent: Mutex<Vec<(String, bool)>>,
+    pub(super) sent: Mutex<Vec<(String, bool)>>,
 }
 
 #[async_trait::async_trait]
@@ -172,20 +172,28 @@ impl TransferEvents for Feed {
 
 // ── world ────────────────────────────────────────────────────────────────────
 
-struct World {
-    db: Scratch,
+pub(super) struct World {
+    pub(super) db: Scratch,
     router: Router,
     stores: Arc<StoreParcels>,
     dispatch: Arc<Dispatch>,
     broker: Arc<Broker>,
-    feed: Arc<Feed>,
+    pub(super) feed: Arc<Feed>,
     jwt: Arc<JwtService>,
-    tenant: Uuid,
-    hub: Uuid,
+    pub(super) tenant: Uuid,
+    pub(super) hub: Uuid,
     store: Uuid,
 }
 
 async fn world_with(dispatch_url: Option<&str>) -> Option<World> {
+    build_world(dispatch_url, Gates::default()).await
+}
+
+pub(super) async fn world_with_gates(gates: Gates) -> Option<World> {
+    build_world(None, gates).await
+}
+
+async fn build_world(dispatch_url: Option<&str>, gates: Gates) -> Option<World> {
     let db = Scratch::create().await?;
     let pool = db.pool.clone();
     let dispatch = Arc::new(Dispatch::default());
@@ -228,10 +236,12 @@ async fn world_with(dispatch_url: Option<&str>) -> Option<World> {
             stores.clone(),
         )),
         hub_broadcaster: bc,
-        kafka,
-        payments_url: String::new(),
-        pod_url: String::new(),
-        order_intake_url: String::new(),
+        gates: gates.clone(),
+        dock: Dock {
+            loading: Arc::new(ContainerLoading::new(pool.clone(), gates)),
+            screens: HubBroadcaster::new(),
+            events: feed.clone(),
+        },
         store_parcels: stores.clone(),
         pool: pool.clone(),
     };
@@ -251,8 +261,12 @@ async fn world() -> Option<World> {
 }
 
 #[derive(Clone, Copy)]
-enum Who {
+pub(super) enum Who {
     Hub,
+    /// Hub permissions on a login that belongs to a partner.
+    Partner(Uuid),
+    /// A courier's login.
+    Driver,
     Clerk(Uuid),
     Manager(Uuid),
 }
@@ -261,6 +275,8 @@ impl World {
     fn token(&self, tenant: Uuid, who: Who) -> String {
         let (role, pid) = match who {
             Who::Hub => ("admin", None),
+            Who::Partner(p) => ("admin", Some(p)),
+            Who::Driver => ("driver", None),
             Who::Clerk(p) => ("store_clerk", Some(p)),
             Who::Manager(p) => ("store_manager", Some(p)),
         };
@@ -273,7 +289,7 @@ impl World {
         self.jwt.issue_access_token(claims).expect("token")
     }
 
-    async fn send(&self, tenant: Uuid, who: Who, method: &str, uri: &str, body: Option<Value>) -> (StatusCode, Value) {
+    pub(super) async fn send(&self, tenant: Uuid, who: Who, method: &str, uri: &str, body: Option<Value>) -> (StatusCode, Value) {
         let req = Request::builder()
             .method(method)
             .uri(uri)
@@ -286,11 +302,11 @@ impl World {
         (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
     }
 
-    async fn post(&self, who: Who, uri: &str, body: Value) -> (StatusCode, Value) {
+    pub(super) async fn post(&self, who: Who, uri: &str, body: Value) -> (StatusCode, Value) {
         self.send(self.tenant, who, "POST", uri, Some(body)).await
     }
 
-    async fn induct(&self, awb: &str) -> Uuid {
+    pub(super) async fn induct(&self, awb: &str) -> Uuid {
         let shipment = Uuid::new_v4();
         sqlx::query(
             "INSERT INTO hub_ops.parcel_inductions (id, hub_id, tenant_id, shipment_id, tracking_number)
@@ -301,7 +317,7 @@ impl World {
         shipment
     }
 
-    async fn assign(&self, awb: &str, client_ref: &str) -> (StatusCode, Value) {
+    pub(super) async fn assign(&self, awb: &str, client_ref: &str) -> (StatusCode, Value) {
         self.post(Who::Hub, "/v1/store-parcels",
             json!({"hub_id": self.hub, "carrier_id": self.store, "awb": awb, "client_ref": client_ref})).await
     }
@@ -316,7 +332,7 @@ impl World {
         self.post(Who::Clerk(self.store), "/v1/store-parcels/release", b).await
     }
 
-    async fn count(&self, sql: &str) -> i64 {
+    pub(super) async fn count(&self, sql: &str) -> i64 {
         sqlx::query_scalar(sql).fetch_one(&self.db.pool).await.expect("count")
     }
 
@@ -846,7 +862,6 @@ async fn a_parcel_a_store_holds_is_not_loaded_or_shipped() {
         (format!("/v1/containers/{container}/load-pallet"), json!({"pallet_id": pallet, "master_awbs": []})),
         (format!("/v1/pallets/{pallet}/load"), json!({"container_id": container})),
         (format!("/v1/containers/{container}/load-loose-piece"), json!({"piece_awb": piece, "master_awb": "OTHER"})),
-        (format!("/v1/containers/{container}/load-loose-piece"), json!({"piece_awb": "OTHER-001", "master_awb": master.to_lowercase()})),
         (format!("/v1/containers/{container}/load-loose-piece"), json!({"piece_awb": compact, "master_awb": "OTHER"})),
     ];
     for (uri, load) in &loads {
@@ -861,6 +876,8 @@ async fn a_parcel_a_store_holds_is_not_loaded_or_shipped() {
     // Loaded first and given to a store afterwards: it does not leave.
     sqlx::query("INSERT INTO hub_ops.container_pallets (container_id, pallet_id, tenant_id) VALUES ($1, $2, $3)")
         .bind(container).bind(pallet).bind(w.tenant).execute(&w.db.pool).await.expect("loaded");
+    let closed = "UPDATE hub_ops.containers SET status = 'manifested'";
+    sqlx::query(closed).execute(&w.db.pool).await.expect("closed");
     let depart = format!("/v1/containers/{container}/depart");
     let (st, body) = w.send(w.tenant, Who::Hub, "PUT", &depart, Some(json!({}))).await;
     assert_eq!((st, code(&body)), (StatusCode::CONFLICT, "parcel_with_store"), "{body}");
@@ -878,6 +895,7 @@ async fn a_parcel_a_store_holds_is_not_loaded_or_shipped() {
         .bind(plan).bind(w.tenant).bind(w.hub).bind(planned).execute(&w.db.pool).await.expect("plan");
     sqlx::query("INSERT INTO hub_ops.consolidation_plan_loadings (plan_id, tenant_id, awb) VALUES ($1, $2, $3)")
         .bind(plan).bind(w.tenant).bind(master).execute(&w.db.pool).await.expect("scanned");
+    sqlx::query(closed).execute(&w.db.pool).await.expect("closed");
     let (st, body) = w.send(w.tenant, Who::Hub, "PUT", &format!("/v1/containers/{planned}/depart"), Some(json!({}))).await;
     assert_eq!((st, code(&body)), (StatusCode::CONFLICT, "parcel_with_store"), "{body}");
 

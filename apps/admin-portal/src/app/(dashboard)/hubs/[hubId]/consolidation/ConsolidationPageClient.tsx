@@ -2,6 +2,7 @@
 
 import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import dynamic from 'next/dynamic';
+import Link from 'next/link';
 import { AnimatePresence, motion } from 'framer-motion';
 import {
   Boxes, Truck, Weight, Package, AlertTriangle,
@@ -10,7 +11,7 @@ import {
   Info, CheckCircle2, MapPin,
 } from 'lucide-react';
 import { toast } from 'sonner';
-import { createApiClient } from '@/lib/api/client';
+import { createApiClient, type ApiError } from '@/lib/api/client';
 import { createConsolidationApi } from '@/lib/api/consolidation';
 import type {
   TruckSpec, ConsolidationPlan, Placement, UnplacedItem,
@@ -18,6 +19,7 @@ import type {
 } from '@/lib/api/consolidation';
 import { createHubsApi, hubIdOf, type Hub } from '@/lib/api/hubs';
 import { useHubEvents } from '@/hooks/useHubEvents';
+import { scanLine } from '@/lib/containers/scan-queue';
 import { cn } from '@/lib/utils';
 
 // R3F Canvas — SSR-disabled (WebGL needs browser).
@@ -223,7 +225,6 @@ export default function ConsolidationPageClient({ hubId, token, heightClass }: P
   const [confirming,      setConfirming]       = useState(false);
   const [loadedAwbs,      setLoadedAwbs]       = useState<Set<string>>(new Set());
   const [scanInput,       setScanInput]        = useState('');
-  const [scanning,        setScanning]         = useState(false);
   const scanInputRef = useRef<HTMLInputElement>(null);
 
   // Initialise — load specs and latest plan together, then fetch the manifest
@@ -367,7 +368,7 @@ export default function ConsolidationPageClient({ hubId, token, heightClass }: P
       }
       if (event.type === 'plan_loaded' && event.plan_id) {
         setCurrentPlan(prev => prev ? { ...prev, status: 'loaded' } : prev);
-        toast.success('All pieces loaded — container sealed!', { duration: 6000 });
+        toast.success('All parcels loaded. Close the container to send it.', { duration: 6000 });
       }
       if (event.type === 'plan_confirmed' && event.plan_id) {
         try {
@@ -515,35 +516,31 @@ export default function ConsolidationPageClient({ hubId, token, heightClass }: P
   }
 
   async function handleScan(awb: string) {
-    if (!currentPlan || !awb.trim()) return;
-    setScanning(true);
+    if (!currentPlan) return;
     try {
-      const result = await consolidationApi.scanPiece(currentPlan.id, awb.trim());
-      setLoadedAwbs(prev => new Set([...prev, result.awb]));
-      setScanInput('');
+      const result = await consolidationApi.scanPiece(currentPlan.id, awb);
+      if (result.awb_complete) setLoadedAwbs(prev => new Set([...prev, result.awb]));
       if (result.plan_status === 'loaded') {
         setCurrentPlan(prev => prev ? { ...prev, status: 'loaded' } : prev);
-        toast.success('All pieces loaded — container sealed!');
+        toast.success('All parcels loaded. Close the container to send it.');
+      } else if (!result.awb_complete) {
+        toast.success(`Box ${result.loaded_pieces} of ${result.expected_pieces} loaded`);
       } else {
         toast.success(`Loaded ${result.loaded_count} / ${result.total_count}`);
       }
     } catch (e: unknown) {
-      const err = e as { response?: { data?: { error?: string; message?: string } }; message?: string };
-      const code    = err.response?.data?.error;
-      const message = err.response?.data?.message ?? err.message ?? 'Scan failed.';
-      if (code === 'AWB_NOT_IN_PLAN') {
-        toast.error(`Not in plan: ${awb}`);
-      } else if (code === 'ALREADY_SCANNED') {
-        toast(message, { icon: '⚠️' });
+      const { code, message, status } = e as Partial<ApiError>;
+      if (code === 'already_loaded') {
+        toast(message);
       } else {
-        toast.error(message);
+        toast.error(status === undefined ? `${awb}: not saved. Scan it again.` : (message ?? 'Scan failed.'));
       }
-      setScanInput('');
-    } finally {
-      setScanning(false);
-      scanInputRef.current?.focus();
     }
   }
+  const handleScanRef = useRef(handleScan);
+  handleScanRef.current = handleScan;
+  // A hand scanner is faster than the server: later scans wait their turn.
+  const scan = useMemo(() => scanLine({ send: awb => handleScanRef.current(awb) }), []);
 
   // ── Nudge (keyboard + buttons) ───────────────────────────────────────────────
   const handleNudge = useCallback(async (awb: string, axis: 'x' | 'y' | 'z', delta: number) => {
@@ -837,11 +834,10 @@ export default function ConsolidationPageClient({ hubId, token, heightClass }: P
                   type="text"
                   value={scanInput}
                   onChange={e => setScanInput(e.target.value)}
-                  onKeyDown={e => { if (e.key === 'Enter') handleScan(scanInput); }}
+                  onKeyDown={e => { if (e.key === 'Enter') { scan(scanInput); setScanInput(''); } }}
                   placeholder="Scan or type AWB…"
-                  disabled={scanning}
                   autoFocus
-                  className="rounded-lg border border-white/10 bg-white/5 px-3 py-2 text-sm font-mono text-white placeholder-white/20 focus:border-green-400 focus:outline-none disabled:opacity-40"
+                  className="rounded-lg border border-white/10 bg-white/5 px-3 py-2 text-sm font-mono text-white placeholder-white/20 focus:border-green-400 focus:outline-none"
                 />
               </div>
 
@@ -878,7 +874,7 @@ export default function ConsolidationPageClient({ hubId, token, heightClass }: P
             <div className="flex flex-col gap-3 rounded-xl border border-green-500/30 bg-green-500/10 p-4">
               <div className="flex items-center gap-2 text-green-400">
                 <CheckCircle2 size={16} />
-                <span className="text-sm font-semibold">Container Sealed</span>
+                <span className="text-sm font-semibold">All parcels loaded. Close the container to send it.</span>
               </div>
               {currentPlan.container_id && (
                 <>
@@ -899,13 +895,13 @@ export default function ConsolidationPageClient({ hubId, token, heightClass }: P
                       </button>
                     </div>
                   </div>
-                  <a
-                    href={`/hub-transfer?container_id=${currentPlan.container_id}`}
+                  <Link
+                    href={`/hub-transfer/${currentPlan.container_id}`}
                     className="flex items-center justify-center gap-1.5 rounded-lg bg-white/5 py-2 text-xs text-cyan-400 hover:bg-white/10 transition-colors"
                   >
                     <MapPin size={11} />
-                    View in Hub Transfer Board
-                  </a>
+                    Open the container
+                  </Link>
                 </>
               )}
             </div>

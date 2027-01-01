@@ -31,7 +31,7 @@ use crate::{
         PalletService,
         pallet_service::{
             ArriveContainerCommand, LoadPieceCommand,
-            SealPalletCommand, LoadPalletIntoContainerCommand,
+            SealPalletCommand,
         },
         HubTransferService,
         hub_transfer_service::{ClearCustomsCommand, DeconsolidateCommand},
@@ -52,6 +52,13 @@ use crate::{
         },
     },
     config::Config,
+    container_loading::{
+        self,
+        gates::Gates,
+        held::{store_held_awbs, Load},
+        http::Dock,
+        ContainerLoading,
+    },
     store_parcels::{self, ReservationClient, StoreParcels},
 };
 
@@ -210,7 +217,8 @@ impl InductionRepository for PgInductionRepository {
         let row = sqlx::query_as::<_, InductionRow>(
             r#"SELECT id, hub_id, tenant_id, shipment_id, tracking_number, status,
                       zone, bay, inducted_by, inducted_at, sorted_at, dispatched_at
-               FROM hub_ops.parcel_inductions WHERE shipment_id = $1 AND tenant_id = $2
+               FROM hub_ops.parcel_inductions
+               WHERE shipment_id = $1 AND tenant_id = $2 AND status NOT IN ('dispatched', 'returned')
                LIMIT 1"#
         ).bind(shipment_id).bind(tenant_id.inner()).fetch_optional(&self.pool).await?;
         Ok(row.map(row_to_induction))
@@ -257,44 +265,12 @@ impl InductionRepository for PgInductionRepository {
 
 struct PgContainerRepository { pool: sqlx::PgPool }
 
-/// Fields mirror the SELECT list so `sqlx::FromRow` can populate the row;
-/// callers read only some of them. Dropping the unread ones would mean
-/// narrowing the query, which is a behaviour change, not a lint fix.
-#[derive(sqlx::FromRow)]
-#[allow(dead_code)]
-struct ContainerRow {
-    id:               Uuid,
-    tenant_id:        Uuid,
-    status:           String,
-    departed_at:      Option<chrono::DateTime<chrono::Utc>>,
-    estimated_arrival: Option<chrono::DateTime<chrono::Utc>>,
-    // master_awbs TEXT[] — we use these to look up shipment IDs via inductions.
-    master_awbs:      Vec<String>,
-}
-
-/// What is being loaded or shipped: AWBs the caller names (master or piece),
-/// what a pallet really carries, or everything in a container.
-#[derive(Default)]
-struct Load<'a> {
-    awbs: &'a [&'a str],
-    pallet: Option<Uuid>,
-    container: Option<Uuid>,
-}
-
 /// What the container HTTP handlers need from storage. Every method takes the
 /// caller's `tenant_id` (from the validated JWT) and scopes its SQL to it, so a
 /// container, pallet or AWB owned by another tenant is simply not found.
 /// A trait so the handlers can be driven in tests without a database.
 #[async_trait::async_trait]
 trait ContainerOps: Send + Sync {
-    async fn find_by_id(&self, id: Uuid, tenant_id: Uuid) -> anyhow::Result<Option<ContainerRow>>;
-    async fn shipment_ids_for_container(&self, id: Uuid, tenant_id: Uuid) -> anyhow::Result<Vec<Uuid>>;
-    async fn mark_departed(
-        &self,
-        id: Uuid,
-        tenant_id: Uuid,
-        eta: Option<chrono::DateTime<chrono::Utc>>,
-    ) -> anyhow::Result<()>;
     async fn create(
         &self,
         id: Uuid,
@@ -309,21 +285,6 @@ trait ContainerOps: Send + Sync {
         tenant_id: Uuid,
         master_awbs: &[String],
     ) -> anyhow::Result<Vec<Uuid>>;
-    async fn add_pallet(
-        &self,
-        container_id: Uuid,
-        pallet_id: Uuid,
-        tenant_id: Uuid,
-        master_awbs: &[String],
-    ) -> anyhow::Result<()>;
-    async fn add_loose_piece(
-        &self,
-        container_id: Uuid,
-        tenant_id: Uuid,
-        piece_awb: &str,
-        master_awb: &str,
-    ) -> anyhow::Result<()>;
-    async fn finalise(&self, container_id: Uuid, tenant_id: Uuid) -> anyhow::Result<()>;
     /// The AWBs among `load` that a store holds.
     async fn store_held_awbs(&self, tenant_id: Uuid, load: Load<'_>) -> anyhow::Result<Vec<String>>;
     /// Best-effort rollback of a container created by `confirm_plan_handler`.
@@ -332,58 +293,6 @@ trait ContainerOps: Send + Sync {
 
 #[async_trait::async_trait]
 impl ContainerOps for PgContainerRepository {
-    async fn find_by_id(&self, id: Uuid, tenant_id: Uuid) -> anyhow::Result<Option<ContainerRow>> {
-        let row = sqlx::query_as::<_, ContainerRow>(
-            "SELECT id, tenant_id, status, departed_at, estimated_arrival, master_awbs
-               FROM hub_ops.containers WHERE id = $1 AND tenant_id = $2"
-        ).bind(id).bind(tenant_id).fetch_optional(&self.pool).await?;
-        Ok(row)
-    }
-
-    /// Returns all shipment IDs for parcels in this container by joining
-    /// through `hub_ops.parcel_inductions` on `tracking_number = master_awb`.
-    async fn shipment_ids_for_container(&self, id: Uuid, tenant_id: Uuid) -> anyhow::Result<Vec<Uuid>> {
-        let rows: Vec<(Uuid,)> = sqlx::query_as(
-            r#"SELECT DISTINCT i.shipment_id
-               FROM hub_ops.parcel_inductions i
-              WHERE i.tenant_id = $2
-                AND i.tracking_number = ANY(
-                  SELECT unnest(master_awbs) FROM hub_ops.containers
-                   WHERE id = $1 AND tenant_id = $2
-              )"#
-        ).bind(id).bind(tenant_id).fetch_all(&self.pool).await?;
-        Ok(rows.into_iter().map(|(sid,)| sid).collect())
-    }
-
-    async fn mark_departed(
-        &self,
-        id:        Uuid,
-        tenant_id: Uuid,
-        eta:       Option<chrono::DateTime<chrono::Utc>>,
-    ) -> anyhow::Result<()> {
-        let now = chrono::Utc::now();
-        let affected = sqlx::query(
-            "UPDATE hub_ops.containers
-                SET status = 'in_transit', departed_at = $1, estimated_arrival = $2, updated_at = $3
-              WHERE id = $4 AND tenant_id = $5 AND status IN ('manifested', 'sealed')"
-        )
-        .bind(now)
-        .bind(eta)
-        .bind(now)
-        .bind(id)
-        .bind(tenant_id)
-        .execute(&self.pool)
-        .await?
-        .rows_affected();
-
-        if affected == 0 {
-            anyhow::bail!(
-                "Container {} cannot depart: not found or not in manifested/sealed status", id
-            );
-        }
-        Ok(())
-    }
-
     async fn create(
         &self,
         id:                 Uuid,
@@ -418,157 +327,8 @@ impl ContainerOps for PgContainerRepository {
         Ok(rows.into_iter().map(|(id,)| id).collect())
     }
 
-    async fn add_pallet(
-        &self,
-        container_id: Uuid,
-        pallet_id:    Uuid,
-        tenant_id:    Uuid,
-        master_awbs:  &[String],
-    ) -> anyhow::Result<()> {
-        let status: Option<(String,)> = sqlx::query_as(
-            "SELECT status FROM hub_ops.containers WHERE id = $1 AND tenant_id = $2"
-        ).bind(container_id).bind(tenant_id).fetch_optional(&self.pool).await?;
-
-        match status {
-            None => anyhow::bail!("Container {} not found", container_id),
-            Some((s,)) if matches!(s.as_str(), "in_transit" | "delivered" | "customs" | "released") => {
-                anyhow::bail!("Container {} is '{}' and cannot be modified", container_id, s);
-            }
-            _ => {}
-        }
-
-        // The pallet id is a request-body value: it must be the caller's pallet.
-        let pallet_owned: Option<(bool,)> = sqlx::query_as(
-            "SELECT true FROM hub_ops.pallets WHERE id = $1 AND tenant_id = $2"
-        ).bind(pallet_id).bind(tenant_id).fetch_optional(&self.pool).await?;
-        if pallet_owned.is_none() {
-            anyhow::bail!("Pallet {} not found", pallet_id);
-        }
-
-        let already_loaded: Option<(bool,)> = sqlx::query_as(
-            "SELECT true FROM hub_ops.container_pallets \
-              WHERE container_id = $1 AND pallet_id = $2 AND tenant_id = $3"
-        ).bind(container_id).bind(pallet_id).bind(tenant_id).fetch_optional(&self.pool).await?;
-        if already_loaded.is_some() {
-            anyhow::bail!("Pallet {} is already loaded in container {}", pallet_id, container_id);
-        }
-
-        sqlx::query(
-            "INSERT INTO hub_ops.container_pallets (container_id, pallet_id, tenant_id) VALUES ($1, $2, $3)"
-        ).bind(container_id).bind(pallet_id).bind(tenant_id).execute(&self.pool).await?;
-
-        if !master_awbs.is_empty() {
-            sqlx::query(
-                r#"UPDATE hub_ops.containers
-                   SET master_awbs = ARRAY(SELECT DISTINCT unnest(array_cat(master_awbs, $1::text[]))),
-                       updated_at  = NOW()
-                   WHERE id = $2 AND tenant_id = $3"#
-            ).bind(master_awbs).bind(container_id).bind(tenant_id).execute(&self.pool).await?;
-        }
-        Ok(())
-    }
-
-    async fn add_loose_piece(
-        &self,
-        container_id: Uuid,
-        tenant_id:    Uuid,
-        piece_awb:    &str,
-        master_awb:   &str,
-    ) -> anyhow::Result<()> {
-        let status: Option<(String,)> = sqlx::query_as(
-            "SELECT status FROM hub_ops.containers WHERE id = $1 AND tenant_id = $2"
-        ).bind(container_id).bind(tenant_id).fetch_optional(&self.pool).await?;
-
-        match status {
-            None => anyhow::bail!("Container {} not found", container_id),
-            Some((s,)) if matches!(s.as_str(), "in_transit" | "delivered" | "customs" | "released") => {
-                anyhow::bail!("Container {} is '{}' and cannot be modified", container_id, s);
-            }
-            _ => {}
-        }
-
-        sqlx::query(
-            "INSERT INTO hub_ops.container_loose_pieces (container_id, tenant_id, piece_awb) VALUES ($1, $2, $3)"
-        ).bind(container_id).bind(tenant_id).bind(piece_awb).execute(&self.pool).await?;
-
-        sqlx::query(
-            r#"UPDATE hub_ops.containers
-               SET master_awbs = CASE WHEN NOT ($1 = ANY(master_awbs))
-                                      THEN array_append(master_awbs, $1)
-                                      ELSE master_awbs END,
-                   updated_at  = NOW()
-               WHERE id = $2 AND tenant_id = $3"#
-        ).bind(master_awb).bind(container_id).bind(tenant_id).execute(&self.pool).await?;
-
-        Ok(())
-    }
-
     async fn store_held_awbs(&self, tenant_id: Uuid, load: Load<'_>) -> anyhow::Result<Vec<String>> {
-        // Compared as letters and digits only: a scanner may send the compact
-        // barcode. A piece AWB is its master's plus three digits.
-        Ok(sqlx::query_scalar(
-            r#"WITH pallets AS (
-                   SELECT $3::uuid AS id
-                   UNION
-                   SELECT pallet_id FROM hub_ops.container_pallets
-                    WHERE container_id = $4 AND tenant_id = $1
-               ), loaded AS (
-                   SELECT unnest($2::text[]) AS awb
-                   UNION
-                   SELECT piece_awb FROM hub_ops.pallet_pieces
-                    WHERE tenant_id = $1 AND pallet_id IN (SELECT id FROM pallets)
-                   UNION
-                   SELECT piece_awb FROM hub_ops.container_loose_pieces
-                    WHERE tenant_id = $1 AND container_id = $4
-                   UNION
-                   SELECT unnest(master_awbs) FROM hub_ops.containers
-                    WHERE id = $4 AND tenant_id = $1
-                   UNION
-                   SELECT s.awb FROM hub_ops.consolidation_plan_loadings s
-                     JOIN hub_ops.consolidation_plans c ON c.id = s.plan_id AND c.tenant_id = $1
-                    WHERE s.tenant_id = $1 AND c.container_id = $4
-               ), plain AS (
-                   SELECT regexp_replace(upper(awb), '[^A-Z0-9]', '', 'g') AS awb FROM loaded
-               )
-               SELECT DISTINCT p.awb
-                 FROM hub_ops.store_parcels p
-                 JOIN plain l ON regexp_replace(upper(p.awb), '[^A-Z0-9]', '', 'g')
-                                 IN (l.awb, regexp_replace(l.awb, '[0-9]{3}$', ''))
-                WHERE p.tenant_id = $1 AND p.status NOT IN ('delivered', 'returned')
-                ORDER BY p.awb"#,
-        )
-        .bind(tenant_id)
-        .bind(load.awbs)
-        .bind(load.pallet)
-        .bind(load.container)
-        .fetch_all(&self.pool)
-        .await?)
-    }
-
-    async fn finalise(&self, container_id: Uuid, tenant_id: Uuid) -> anyhow::Result<()> {
-        let has_pallet: Option<(bool,)> = sqlx::query_as(
-            "SELECT true FROM hub_ops.container_pallets \
-              WHERE container_id = $1 AND tenant_id = $2 LIMIT 1"
-        ).bind(container_id).bind(tenant_id).fetch_optional(&self.pool).await?;
-
-        let has_piece: Option<(bool,)> = sqlx::query_as(
-            "SELECT true FROM hub_ops.container_loose_pieces \
-              WHERE container_id = $1 AND tenant_id = $2 LIMIT 1"
-        ).bind(container_id).bind(tenant_id).fetch_optional(&self.pool).await?;
-
-        if has_pallet.is_none() && has_piece.is_none() {
-            anyhow::bail!("Container {} is empty — load at least one pallet or piece before finalising", container_id);
-        }
-
-        let affected = sqlx::query(
-            "UPDATE hub_ops.containers SET status = 'manifested', updated_at = NOW() \
-              WHERE id = $1 AND tenant_id = $2 AND status = 'planning'"
-        ).bind(container_id).bind(tenant_id).execute(&self.pool).await?.rows_affected();
-
-        if affected == 0 {
-            anyhow::bail!("Container {} cannot be finalised: not found or not in 'planning' status", container_id);
-        }
-        Ok(())
+        store_held_awbs(&self.pool, tenant_id, load).await
     }
 
     async fn delete_planning(&self, container_id: Uuid, tenant_id: Uuid) -> anyhow::Result<()> {
@@ -810,175 +570,6 @@ impl ConsolidationPlanRepository for PgConsolidationPlanRepository {
         self.find(id, tenant_id).await?
             .ok_or_else(|| anyhow::anyhow!("plan not found after confirm"))
     }
-
-    async fn mark_loaded(&self, id: Uuid, tenant_id: Uuid) -> anyhow::Result<bool> {
-        let now = chrono::Utc::now();
-        let result = sqlx::query(
-            "UPDATE hub_ops.consolidation_plans
-                SET status = 'loaded', updated_at = $1
-              WHERE id = $2 AND tenant_id = $3 AND status = 'confirmed'"
-        )
-        .bind(now).bind(id).bind(tenant_id)
-        .execute(&self.pool).await?;
-        Ok(result.rows_affected() > 0)
-    }
-
-    async fn insert_loading(
-        &self, plan_id: Uuid, tenant_id: Uuid, awb: &str, scanned_by: Option<Uuid>,
-    ) -> anyhow::Result<bool> {
-        let result = sqlx::query(
-            r#"INSERT INTO hub_ops.consolidation_plan_loadings
-               (plan_id, tenant_id, awb, scanned_by)
-               VALUES ($1, $2, $3, $4)
-               ON CONFLICT (plan_id, awb) DO NOTHING"#
-        )
-        .bind(plan_id).bind(tenant_id).bind(awb).bind(scanned_by)
-        .execute(&self.pool).await?;
-        Ok(result.rows_affected() > 0)
-    }
-
-    async fn loading_count(&self, plan_id: Uuid, tenant_id: Uuid) -> anyhow::Result<i64> {
-        let row: (i64,) = sqlx::query_as(
-            "SELECT COUNT(*) FROM hub_ops.consolidation_plan_loadings \
-              WHERE plan_id = $1 AND tenant_id = $2"
-        )
-        .bind(plan_id)
-        .bind(tenant_id)
-        .fetch_one(&self.pool).await?;
-        Ok(row.0)
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Billing clearance HTTP client
-// ---------------------------------------------------------------------------
-
-/// Calls payments service `GET /v1/internal/billing-clearance?shipment_ids=...`
-/// Returns (all_cleared, blocked_shipment_ids, unpaid_invoice_ids).
-async fn check_billing_clearance(
-    payments_url: &str,
-    shipment_ids: &[Uuid],
-) -> anyhow::Result<(bool, Vec<Uuid>, Vec<Uuid>)> {
-    if payments_url.is_empty() || shipment_ids.is_empty() {
-        return Ok((true, vec![], vec![]));
-    }
-
-    let client = reqwest::Client::new();
-
-    // Build query string: ?shipment_ids=uuid&shipment_ids=uuid...
-    let qs: String = shipment_ids.iter()
-        .map(|id| format!("shipment_ids={id}"))
-        .collect::<Vec<_>>()
-        .join("&");
-
-    let url = format!("{payments_url}/v1/internal/billing-clearance?{qs}");
-
-    let resp = client.get(&url)
-        .header(logisticos_auth::internal::HEADER, logisticos_auth::internal::secret())
-        .send().await
-        .map_err(|e| anyhow::anyhow!("Failed to call payments billing-clearance: {e}"))?;
-
-    if !resp.status().is_success() {
-        let status = resp.status();
-        anyhow::bail!("Payments billing-clearance returned HTTP {status}");
-    }
-
-    let body: serde_json::Value = resp.json().await
-        .map_err(|e| anyhow::anyhow!("Failed to parse billing-clearance response: {e}"))?;
-
-    let all_cleared = body["all_cleared"].as_bool().unwrap_or(true);
-
-    let mut blocked_shipments = vec![];
-    let mut unpaid_invoices   = vec![];
-    if let Some(clearances) = body["clearances"].as_array() {
-        for c in clearances {
-            if !c["is_cleared"].as_bool().unwrap_or(true) {
-                if let Some(sid) = c["shipment_id"].as_str().and_then(|s| s.parse().ok()) {
-                    blocked_shipments.push(sid);
-                }
-                if let Some(invoice_ids) = c["unpaid_invoice_ids"].as_array() {
-                    for iid in invoice_ids {
-                        if let Some(iid_str) = iid.as_str().and_then(|s| s.parse().ok()) {
-                            unpaid_invoices.push(iid_str);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    Ok((all_cleared, blocked_shipments, unpaid_invoices))
-}
-
-// ---------------------------------------------------------------------------
-// POP status HTTP client
-// ---------------------------------------------------------------------------
-
-/// Calls pod service `GET /v1/internal/pop-status?tenant_id=...&shipment_ids=...`
-/// Returns (all_completed, shipment_ids_missing_pop).
-///
-/// If the pod service returns 404 the `/v1/internal/pop-status` route does not
-/// exist on that image (pre-POP deployment). In that case we emit a warning and
-/// return `(true, [])` — allowing the load to proceed rather than blocking all
-/// container operations with a 500. A proper POP gate is enforced once the pod
-/// image is redeployed with the POP endpoints.
-async fn check_pop_status(
-    pod_url:      &str,
-    tenant_id:    Uuid,
-    shipment_ids: &[Uuid],
-) -> anyhow::Result<(bool, Vec<Uuid>)> {
-    if pod_url.is_empty() || shipment_ids.is_empty() {
-        return Ok((true, vec![]));
-    }
-
-    let client = reqwest::Client::new();
-    let qs: String = shipment_ids.iter()
-        .map(|id| format!("shipment_ids={id}"))
-        .collect::<Vec<_>>()
-        .join("&");
-
-    let url = format!("{pod_url}/v1/internal/pop-status?tenant_id={tenant_id}&{qs}");
-
-    let resp = client.get(&url)
-        .header(logisticos_auth::internal::HEADER, logisticos_auth::internal::secret())
-        .send().await
-        .map_err(|e| anyhow::anyhow!("Failed to call pod pop-status: {e}"))?;
-
-    let status = resp.status();
-
-    // 404 means the pod image pre-dates the POP routing fix.
-    // Degrade gracefully: allow the load but emit a prominent warning.
-    if status == reqwest::StatusCode::NOT_FOUND {
-        tracing::warn!(
-            pod_url = %pod_url,
-            "Pod service returned 404 on /v1/internal/pop-status — \
-             image is outdated and does not have POP endpoints. \
-             POP gate bypassed. Redeploy the pod service to enforce POP checks."
-        );
-        return Ok((true, vec![]));
-    }
-
-    if !status.is_success() {
-        anyhow::bail!("Pod service pop-status returned HTTP {status}");
-    }
-
-    let body: serde_json::Value = resp.json().await
-        .map_err(|e| anyhow::anyhow!("Failed to parse pop-status response: {e}"))?;
-
-    let all_completed = body["all_completed"].as_bool().unwrap_or(true);
-    let mut missing_pop = vec![];
-
-    if let Some(statuses) = body["statuses"].as_array() {
-        for s in statuses {
-            if !s["has_completed_pop"].as_bool().unwrap_or(true) {
-                if let Some(sid) = s["shipment_id"].as_str().and_then(|s| s.parse().ok()) {
-                    missing_pop.push(sid);
-                }
-            }
-        }
-    }
-
-    Ok((all_completed, missing_pop))
 }
 
 // ---------------------------------------------------------------------------
@@ -1072,10 +663,8 @@ struct AppState {
     pallet_svc:        Arc<PalletService>,
     hub_transfer_svc:  Arc<HubTransferService>,
     hub_broadcaster:   HubBroadcaster,
-    kafka:             Arc<KafkaProducer>,
-    payments_url:      String,
-    pod_url:           String,
-    order_intake_url:  String,
+    gates:             Gates,
+    dock:              Dock,
     store_parcels:     Arc<StoreParcels>,
     /// Raw pool kept for ad-hoc analytical queries (e.g. throughput buckets)
     /// that don't fit neatly behind a domain repository trait.
@@ -1093,20 +682,6 @@ async fn require_own_hub(s: &AppState, claims: &AuthClaims, hub_id: Uuid) -> Res
         .get_hub(&logisticos_types::TenantId::from_uuid(claims.tenant_id), hub_id)
         .await
         .map(|_| ())
-}
-
-/// The caller's container, or 404. Handlers call this before any external
-/// call or write, so another tenant's container id never gets further.
-async fn require_own_container(
-    s: &AppState,
-    claims: &AuthClaims,
-    container_id: Uuid,
-) -> Result<ContainerRow, AppError> {
-    s.containers
-        .find_by_id(container_id, claims.tenant_id)
-        .await
-        .map_err(AppError::internal)?
-        .ok_or_else(|| AppError::NotFound { resource: "container", id: container_id.to_string() })
 }
 
 /// The refusal for a load that includes a parcel a store holds: it leaves on the
@@ -1145,121 +720,7 @@ async fn create_hub(State(s): State<AppState>, claims: AuthClaims, Json(cmd): Js
 }
 
 // ---------------------------------------------------------------------------
-// Container departure handler
-// ---------------------------------------------------------------------------
-
-#[derive(serde::Deserialize)]
-struct DepartRequest {
-    #[serde(default)]
-    eta: Option<chrono::DateTime<chrono::Utc>>,
-}
-
-/// `PUT /v1/containers/:id/depart`
-///
-/// Hard billing clearance gate: if any shipment in the container has an
-/// outstanding (draft or issued) per-shipment invoice in the payments service,
-/// the departure is blocked and HTTP 402 is returned with the unpaid invoice IDs.
-///
-/// If `PAYMENTS__URL` is not configured, the clearance check is skipped and
-/// departure is always allowed (graceful fallback for environments without
-/// payments service).
-async fn depart_container(
-    State(s): State<AppState>,
-    claims: AuthClaims,
-    Path(container_id): Path<Uuid>,
-    Json(req): Json<DepartRequest>,
-) -> impl IntoResponse {
-    claims.require_permission(permissions::SHIPMENT_UPDATE)?;
-    logisticos_auth::partner::require_unscoped(&claims, "hub operations")?;
-
-    let container = require_own_container(&s, &claims, container_id).await?;
-    if let Some(refused) =
-        refuse_store_held(&s, &claims, Load { container: Some(container_id), ..Load::default() }).await?
-    {
-        return Ok::<_, AppError>(refused);
-    }
-
-    // Billing clearance guard — only applies to sea/air containers where Balikbayan
-    // boxes are loaded (Track A billing). Road containers for last-mile skip this.
-    if !s.payments_url.is_empty() {
-        let shipment_ids = s.containers.shipment_ids_for_container(container_id, claims.tenant_id).await
-            .map_err(AppError::Internal)?;
-
-        if !shipment_ids.is_empty() {
-            let (all_cleared, blocked_shipments, unpaid_invoice_ids) =
-                check_billing_clearance(&s.payments_url, &shipment_ids).await
-                    .map_err(AppError::Internal)?;
-
-            if !all_cleared {
-                tracing::warn!(
-                    container_id    = %container_id,
-                    blocked_count   = %blocked_shipments.len(),
-                    "Container departure blocked — unpaid invoices outstanding"
-                );
-                return Ok::<_, AppError>((
-                    StatusCode::PAYMENT_REQUIRED,
-                    Json(serde_json::json!({
-                        "error": "BILLING_CLEARANCE_REQUIRED",
-                        "message": "Container cannot depart: some shipments have outstanding invoices.",
-                        "blocked_shipment_ids": blocked_shipments,
-                        "unpaid_invoice_ids":   unpaid_invoice_ids,
-                    })),
-                ));
-            }
-        }
-    }
-
-    // All clear — mark the container as departed.
-    s.containers.mark_departed(container_id, claims.tenant_id, req.eta).await
-        .map_err(|e| AppError::BusinessRule(e.to_string()))?;
-
-    // Emit CONTAINER_DEPARTED so order-intake status_consumer can flip all
-    // shipments in this container to `in_transit`.
-    {
-        #[derive(serde::Serialize)]
-        struct ContainerDepartedEvt {
-            container_id: uuid::Uuid,
-            master_awbs:  Vec<String>,
-        }
-        let master_awbs = container.master_awbs.clone();
-        if !master_awbs.is_empty() {
-            let evt = logisticos_events::Event::new(
-                "logisticos/hub-ops",
-                logisticos_events::topics::CONTAINER_DEPARTED,
-                container.tenant_id,
-                ContainerDepartedEvt { container_id, master_awbs },
-            );
-            if let Err(e) = s.kafka
-                .publish_event(logisticos_events::topics::CONTAINER_DEPARTED, &evt)
-                .await
-            {
-                tracing::warn!(
-                    container_id = %container_id,
-                    err          = %e,
-                    "CONTAINER_DEPARTED Kafka emit failed (non-fatal)"
-                );
-            }
-        }
-    }
-
-    tracing::info!(
-        container_id = %container_id,
-        tenant_id    = %container.tenant_id,
-        "Container departed"
-    );
-
-    Ok((
-        StatusCode::OK,
-        Json(serde_json::json!({
-            "container_id": container_id,
-            "status":       "in_transit",
-            "departed_at":  chrono::Utc::now(),
-        })),
-    ))
-}
-
-// ---------------------------------------------------------------------------
-// Container management handlers (create / load / finalise)
+// Container management handlers
 // ---------------------------------------------------------------------------
 
 #[derive(serde::Deserialize)]
@@ -1308,223 +769,6 @@ async fn create_container_handler(
             "origin_hub_id":      req.origin_hub_id,
             "destination_hub_id": req.destination_hub_id,
             "carrier_ref":        req.carrier_ref,
-        })),
-    ))
-}
-
-#[derive(serde::Deserialize)]
-struct LoadPalletRequest {
-    pallet_id:   Uuid,
-    /// Master AWBs carried by this pallet — used to resolve shipment IDs for guards.
-    master_awbs: Vec<String>,
-}
-
-/// `POST /v1/containers/:id/load-pallet`
-///
-/// Billing clearance gate: blocks if any pallet AWB has an outstanding invoice.
-/// POP status gate: blocks if any shipment on the pallet is missing a completed POP.
-async fn load_pallet_handler(
-    State(s): State<AppState>,
-    claims: AuthClaims,
-    Path(container_id): Path<Uuid>,
-    Json(req): Json<LoadPalletRequest>,
-) -> impl IntoResponse {
-    claims.require_permission(permissions::SHIPMENT_UPDATE)?;
-    logisticos_auth::partner::require_unscoped(&claims, "hub operations")?;
-
-    // Both ids are the caller's, or 404 — before any billing/POP round-trip.
-    require_own_container(&s, &claims, container_id).await?;
-    s.pallet_svc
-        .find_pallet(logisticos_types::PalletId::from_uuid(req.pallet_id), &logisticos_types::TenantId::from_uuid(claims.tenant_id))
-        .await?
-        .ok_or_else(|| AppError::NotFound { resource: "pallet", id: req.pallet_id.to_string() })?;
-    let named: Vec<&str> = req.master_awbs.iter().map(String::as_str).collect();
-    if let Some(refused) =
-        refuse_store_held(&s, &claims, Load { awbs: &named, pallet: Some(req.pallet_id), container: None }).await?
-    {
-        return Ok::<_, AppError>(refused);
-    }
-
-    let shipment_ids = s.containers
-        .resolve_awbs_to_shipment_ids(claims.tenant_id, &req.master_awbs)
-        .await
-        .map_err(AppError::internal)?;
-
-    if !s.payments_url.is_empty() && !shipment_ids.is_empty() {
-        let (all_cleared, blocked_shipments, unpaid_invoice_ids) =
-            check_billing_clearance(&s.payments_url, &shipment_ids).await
-                .map_err(AppError::internal)?;
-
-        if !all_cleared {
-            tracing::warn!(
-                container_id  = %container_id,
-                pallet_id     = %req.pallet_id,
-                blocked_count = %blocked_shipments.len(),
-                "Pallet load blocked — unpaid invoices outstanding"
-            );
-            return Ok::<_, AppError>((
-                StatusCode::PAYMENT_REQUIRED,
-                Json(serde_json::json!({
-                    "error":                "BILLING_CLEARANCE_REQUIRED",
-                    "message":              "Pallet cannot be loaded: some shipments have outstanding invoices.",
-                    "blocked_shipment_ids": blocked_shipments,
-                    "unpaid_invoice_ids":   unpaid_invoice_ids,
-                })),
-            ));
-        }
-    }
-
-    if !s.pod_url.is_empty() && !shipment_ids.is_empty() {
-        let (all_completed, missing_pop) =
-            check_pop_status(&s.pod_url, claims.tenant_id, &shipment_ids).await
-                .map_err(AppError::internal)?;
-
-        if !all_completed {
-            tracing::warn!(
-                container_id = %container_id,
-                pallet_id    = %req.pallet_id,
-                missing_count = %missing_pop.len(),
-                "Pallet load blocked — POP not completed for some shipments"
-            );
-            return Ok::<_, AppError>((
-                StatusCode::UNPROCESSABLE_ENTITY,
-                Json(serde_json::json!({
-                    "error":                    "POP_REQUIRED",
-                    "message":                  "Pallet cannot be loaded: some shipments do not have a completed Proof of Pickup.",
-                    "shipment_ids_missing_pop": missing_pop,
-                })),
-            ));
-        }
-    }
-
-    s.containers
-        .add_pallet(container_id, req.pallet_id, claims.tenant_id, &req.master_awbs)
-        .await
-        .map_err(|e| AppError::BusinessRule(e.to_string()))?;
-
-    tracing::info!(
-        container_id = %container_id,
-        pallet_id    = %req.pallet_id,
-        awb_count    = req.master_awbs.len(),
-        "Pallet loaded into container"
-    );
-
-    Ok((
-        StatusCode::OK,
-        Json(serde_json::json!({
-            "container_id": container_id,
-            "pallet_id":    req.pallet_id,
-            "awbs_loaded":  req.master_awbs,
-        })),
-    ))
-}
-
-#[derive(serde::Deserialize)]
-struct LoadLoosePieceRequest {
-    piece_awb:  String,
-    master_awb: String,
-}
-
-/// `POST /v1/containers/:id/load-loose-piece`
-///
-/// Same billing clearance and POP guards as load-pallet, applied per-piece.
-async fn load_loose_piece_handler(
-    State(s): State<AppState>,
-    claims: AuthClaims,
-    Path(container_id): Path<Uuid>,
-    Json(req): Json<LoadLoosePieceRequest>,
-) -> impl IntoResponse {
-    claims.require_permission(permissions::SHIPMENT_UPDATE)?;
-    logisticos_auth::partner::require_unscoped(&claims, "hub operations")?;
-
-    require_own_container(&s, &claims, container_id).await?;
-    if let Some(refused) =
-        refuse_store_held(&s, &claims, Load { awbs: &[&req.piece_awb, &req.master_awb], ..Load::default() }).await?
-    {
-        return Ok::<_, AppError>(refused);
-    }
-
-    let shipment_ids = s.containers
-        .resolve_awbs_to_shipment_ids(claims.tenant_id, std::slice::from_ref(&req.master_awb))
-        .await
-        .map_err(AppError::internal)?;
-
-    if !s.payments_url.is_empty() && !shipment_ids.is_empty() {
-        let (all_cleared, blocked_shipments, unpaid_invoice_ids) =
-            check_billing_clearance(&s.payments_url, &shipment_ids).await
-                .map_err(AppError::internal)?;
-
-        if !all_cleared {
-            return Ok::<_, AppError>((
-                StatusCode::PAYMENT_REQUIRED,
-                Json(serde_json::json!({
-                    "error":                "BILLING_CLEARANCE_REQUIRED",
-                    "message":              "Piece cannot be loaded: shipment has outstanding invoices.",
-                    "blocked_shipment_ids": blocked_shipments,
-                    "unpaid_invoice_ids":   unpaid_invoice_ids,
-                })),
-            ));
-        }
-    }
-
-    if !s.pod_url.is_empty() && !shipment_ids.is_empty() {
-        let (all_completed, missing_pop) =
-            check_pop_status(&s.pod_url, claims.tenant_id, &shipment_ids).await
-                .map_err(AppError::internal)?;
-
-        if !all_completed {
-            return Ok::<_, AppError>((
-                StatusCode::UNPROCESSABLE_ENTITY,
-                Json(serde_json::json!({
-                    "error":                    "POP_REQUIRED",
-                    "message":                  "Piece cannot be loaded: shipment does not have a completed Proof of Pickup.",
-                    "shipment_ids_missing_pop": missing_pop,
-                })),
-            ));
-        }
-    }
-
-    s.containers
-        .add_loose_piece(container_id, claims.tenant_id, &req.piece_awb, &req.master_awb)
-        .await
-        .map_err(|e| AppError::BusinessRule(e.to_string()))?;
-
-    tracing::info!(
-        container_id = %container_id,
-        piece_awb    = %req.piece_awb,
-        "Loose piece loaded into container"
-    );
-
-    Ok((
-        StatusCode::OK,
-        Json(serde_json::json!({
-            "container_id": container_id,
-            "piece_awb":    req.piece_awb,
-            "master_awb":   req.master_awb,
-        })),
-    ))
-}
-
-/// `POST /v1/containers/:id/finalise` — seal the manifest; no more loading after this.
-async fn finalise_manifest_handler(
-    State(s): State<AppState>,
-    claims: AuthClaims,
-    Path(container_id): Path<Uuid>,
-) -> impl IntoResponse {
-    claims.require_permission(permissions::SHIPMENT_UPDATE)?;
-    logisticos_auth::partner::require_unscoped(&claims, "hub operations")?;
-
-    require_own_container(&s, &claims, container_id).await?;
-    s.containers.finalise(container_id, claims.tenant_id).await
-        .map_err(|e| AppError::BusinessRule(e.to_string()))?;
-
-    tracing::info!(container_id = %container_id, "Container manifest finalised");
-
-    Ok::<_, AppError>((
-        StatusCode::OK,
-        Json(serde_json::json!({
-            "container_id": container_id,
-            "status":       "manifested",
         })),
     ))
 }
@@ -1594,7 +838,7 @@ async fn manifest(State(s): State<AppState>, claims: AuthClaims, Path(hub_id): P
     // the 3D load planner can render accurate box sizes instead of using a
     // 10 kg DIM-factor placeholder for every parcel.
     let shipment_ids: Vec<Uuid> = parcels.iter().map(|p| p.shipment_id).collect();
-    let dims_map = fetch_shipment_dims(&s.order_intake_url, &shipment_ids).await;
+    let dims_map = fetch_shipment_dims(&s.gates.order_intake_url, &shipment_ids).await;
 
     let enriched: Vec<serde_json::Value> = parcels.iter().map(|p| {
         let d = dims_map.get(&p.shipment_id);
@@ -1780,50 +1024,6 @@ async fn seal_pallet_handler(
         "weight_kg":   pallet.total_weight_kg(),
         "sealed_at":   pallet.sealed_at,
         "status":      format!("{:?}", pallet.status),
-    }))))
-}
-
-#[derive(serde::Deserialize)]
-struct LoadPalletIntoContainerBody {
-    container_id: Uuid,
-    /// Master AWBs in this pallet — used to populate container.master_awbs.
-    /// If omitted the container's AWB denorm won't be updated at load time.
-    #[serde(default)]
-    pallet_awbs: Vec<String>,
-}
-
-/// `POST /v1/pallets/:id/load` — load a sealed pallet into a container.
-async fn load_pallet_into_container_handler(
-    State(s): State<AppState>,
-    claims: AuthClaims,
-    Path(pallet_id): Path<Uuid>,
-    Json(body): Json<LoadPalletIntoContainerBody>,
-) -> impl IntoResponse {
-    claims.require_permission(permissions::SHIPMENT_UPDATE)?;
-    logisticos_auth::partner::require_unscoped(&claims, "hub operations")?;
-
-    let named: Vec<&str> = body.pallet_awbs.iter().map(String::as_str).collect();
-    if let Some(refused) =
-        refuse_store_held(&s, &claims, Load { awbs: &named, pallet: Some(pallet_id), container: None }).await?
-    {
-        return Ok::<_, AppError>(refused);
-    }
-
-    let pallet_awbs: Vec<logisticos_types::awb::Awb> = body.pallet_awbs
-        .iter()
-        .filter_map(|s| logisticos_types::awb::Awb::parse(s).ok())
-        .collect();
-
-    s.pallet_svc.load_pallet_into_container(LoadPalletIntoContainerCommand {
-        tenant_id:    logisticos_types::TenantId::from_uuid(claims.tenant_id),
-        container_id: logisticos_types::ContainerId::from_uuid(body.container_id),
-        pallet_id:    logisticos_types::PalletId::from_uuid(pallet_id),
-        pallet_awbs,
-    }).await?;
-
-    Ok::<_, AppError>((StatusCode::OK, Json(serde_json::json!({
-        "container_id": body.container_id,
-        "pallet_id":    pallet_id,
     }))))
 }
 
@@ -2030,186 +1230,6 @@ async fn confirm_plan_handler(
 }
 
 // ---------------------------------------------------------------------------
-// Consolidation scan handler
-// ---------------------------------------------------------------------------
-
-#[derive(serde::Deserialize)]
-struct ScanConsolidationPieceBody {
-    awb: String,
-}
-
-/// `POST /v1/consolidation/plans/:id/scan`
-///
-/// Validates that `awb` is in the plan's placements list, inserts a loading
-/// record, and transitions the plan to `loaded` (auto-finalising the container)
-/// once every placed AWB has been scanned.
-///
-/// Returns:
-///   409 PLAN_NOT_CONFIRMED  — plan is not in confirmed status
-///   422 AWB_NOT_IN_PLAN     — awb not found in plan.placements
-///   409 ALREADY_SCANNED     — this awb already has a loading record
-async fn scan_consolidation_piece_handler(
-    State(s): State<AppState>,
-    claims: AuthClaims,
-    Path(id): Path<Uuid>,
-    Json(body): Json<ScanConsolidationPieceBody>,
-) -> impl IntoResponse {
-    use crate::domain::algorithms::bin_pack::Placement;
-    claims.require_permission(permissions::SHIPMENT_UPDATE)?;
-    logisticos_auth::partner::require_unscoped(&claims, "hub operations")?;
-
-    let plan = s.consolidation_svc
-        .get_plan(id, claims.tenant_id).await
-        .map_err(AppError::internal)?
-        .ok_or_else(|| AppError::NotFound { resource: "consolidation_plan", id: id.to_string() })?;
-
-    if plan.status != "confirmed" {
-        return Ok::<_, AppError>((
-            StatusCode::CONFLICT,
-            Json(serde_json::json!({
-                "error":   "PLAN_NOT_CONFIRMED",
-                "message": "Scanning requires the plan to be in confirmed status.",
-                "status":  plan.status,
-            })),
-        ));
-    }
-
-    // Validate AWB is in the plan's placements.
-    let placements: Vec<Placement> = serde_json::from_value(plan.placements.clone())
-        .map_err(|e| AppError::internal(anyhow::anyhow!(e)))?;
-
-    if !placements.iter().any(|p| p.awb == body.awb) {
-        return Ok((
-            StatusCode::UNPROCESSABLE_ENTITY,
-            Json(serde_json::json!({
-                "error":   "AWB_NOT_IN_PLAN",
-                "message": "The scanned AWB is not in this load plan.",
-                "awb":     body.awb,
-            })),
-        ));
-    }
-
-    if let Some(refused) = refuse_store_held(&s, &claims, Load { awbs: &[&body.awb], ..Load::default() }).await? {
-        return Ok(refused);
-    }
-
-    // Insert the loading record. `false` means UNIQUE conflict → already scanned.
-    let inserted = s.consolidation_svc
-        .insert_loading(id, claims.tenant_id, &body.awb, Some(claims.user_id)).await
-        .map_err(AppError::internal)?;
-
-    if !inserted {
-        return Ok((
-            StatusCode::CONFLICT,
-            Json(serde_json::json!({
-                "error":   "ALREADY_SCANNED",
-                "message": "This AWB has already been loaded against this plan.",
-                "awb":     body.awb,
-            })),
-        ));
-    }
-
-    let loaded_count = s.consolidation_svc
-        .loading_count(id, claims.tenant_id).await
-        .map_err(AppError::internal)?;
-    let total_count = plan.piece_count;
-
-    // Broadcast box_scanned for live 3D viewer update.
-    let box_event = serde_json::json!({
-        "type":         "box_scanned",
-        "awb":          body.awb,
-        "plan_id":      id,
-        "hub_id":       plan.hub_id,
-        "loaded_count": loaded_count,
-        "total_count":  total_count,
-    });
-    s.hub_broadcaster.broadcast(plan.hub_id, box_event.to_string()).await;
-
-    let plan_status = if loaded_count >= total_count as i64 {
-        let transitioned = s.consolidation_svc
-            .mark_loaded(id, claims.tenant_id).await
-            .map_err(AppError::internal)?;
-
-        // Only finalise and broadcast plan_loaded if this call was the one that
-        // actually transitioned the status (concurrent last-scan safety).
-        if transitioned {
-            if let Some(container_id) = plan.container_id {
-                s.containers.finalise(container_id, claims.tenant_id).await
-                    .map_err(|e| AppError::BusinessRule(e.to_string()))?;
-
-                let loaded_event = serde_json::json!({
-                    "type":         "plan_loaded",
-                    "plan_id":      id,
-                    "container_id": container_id,
-                    "hub_id":       plan.hub_id,
-                });
-                s.hub_broadcaster.broadcast(plan.hub_id, loaded_event.to_string()).await;
-
-                // Emit Kafka event so order-intake can flip shipment statuses to at_hub.
-                // Extract placed AWBs from the plan's placements array.
-                let master_awbs: Vec<String> = {
-                    #[derive(serde::Deserialize)]
-                    struct AwbOnly { awb: String }
-                    serde_json::from_value::<Vec<AwbOnly>>(plan.placements.clone())
-                        .unwrap_or_default()
-                        .into_iter()
-                        .map(|p| p.awb)
-                        .collect()
-                };
-
-                if !master_awbs.is_empty() {
-                    #[derive(serde::Serialize)]
-                    struct ConsolidationPlanLoadedEvt {
-                        plan_id:      uuid::Uuid,
-                        container_id: uuid::Uuid,
-                        master_awbs:  Vec<String>,
-                    }
-                    let evt = logisticos_events::Event::new(
-                        "logisticos/hub-ops",
-                        logisticos_events::topics::CONSOLIDATION_PLAN_LOADED,
-                        claims.tenant_id,
-                        ConsolidationPlanLoadedEvt { plan_id: id, container_id, master_awbs },
-                    );
-                    if let Err(e) = s.kafka
-                        .publish_event(logisticos_events::topics::CONSOLIDATION_PLAN_LOADED, &evt)
-                        .await
-                    {
-                        // Non-fatal — log and continue. Kafka unavailability must
-                        // not block the scan response. The container is already sealed.
-                        tracing::warn!(
-                            plan_id      = %id,
-                            container_id = %container_id,
-                            err          = %e,
-                            "CONSOLIDATION_PLAN_LOADED Kafka emit failed (non-fatal)"
-                        );
-                    }
-                }
-
-                tracing::info!(
-                    plan_id      = %id,
-                    container_id = %container_id,
-                    tenant_id    = %claims.tenant_id,
-                    "Consolidation plan fully loaded — container finalised"
-                );
-            }
-        }
-        "loaded"
-    } else {
-        "confirmed"
-    };
-
-    Ok((
-        StatusCode::OK,
-        Json(serde_json::json!({
-            "awb":          body.awb,
-            "loaded_count": loaded_count,
-            "total_count":  total_count,
-            "plan_status":  plan_status,
-        })),
-    ))
-}
-
-// ---------------------------------------------------------------------------
 // WebSocket handler — hub event bus
 // ---------------------------------------------------------------------------
 
@@ -2299,15 +1319,10 @@ fn build_router(state: AppState, jwt: Arc<JwtService>) -> Router {
         .route("/v1/hubs/dispatch/:id",       post(dispatch))
         // Container CRUD — create, load, finalise, depart (billing clearance + POP guard)
         .route("/v1/containers",                      get(list_containers_handler).post(create_container_handler))
-        .route("/v1/containers/:id/load-pallet",      post(load_pallet_handler))
-        .route("/v1/containers/:id/load-loose-piece", post(load_loose_piece_handler))
-        .route("/v1/containers/:id/finalise",         post(finalise_manifest_handler))
-        .route("/v1/containers/:id/depart",           axum::routing::put(depart_container))
         // Pallet lifecycle — piece scanning, sealing, container loading
         .route("/v1/hubs/:id/pieces",          post(scan_piece_handler))
         .route("/v1/pallets/:id",              get(get_pallet_handler))
         .route("/v1/pallets/:id/seal",         post(seal_pallet_handler))
-        .route("/v1/pallets/:id/load",         post(load_pallet_into_container_handler))
         .route("/v1/containers/:id/arrive",    post(arrive_container_handler))
         // Cross-border hub transfer — scans, container customs lifecycle, fan-out
         .route("/v1/hub-transfer/scans",                    post(record_scan_handler))
@@ -2332,9 +1347,10 @@ fn build_router(state: AppState, jwt: Arc<JwtService>) -> Router {
         .route("/v1/consolidation/plans",                       post(compute_plan))
         .route("/v1/consolidation/plans/:id",                   get(get_plan))
         .route("/v1/consolidation/plans/:id/confirm",           post(confirm_plan_handler))
-        .route("/v1/consolidation/plans/:id/scan",              post(scan_consolidation_piece_handler))
         .route("/v1/consolidation/plans/:id/placements",        axum::routing::put(update_placements_handler))
         .route("/v1/hubs/:hub_id/consolidation/plans",          get(list_hub_plans))
+        // Scanning boxes into a container, from its own page or a packing plan
+        .merge(container_loading::http::routes(state.dock.clone()).with_state(()))
         // Parcels handed to neighborhood stores
         .merge(store_parcels::http::routes(state.store_parcels.clone()).with_state(()))
         .layer(axum::middleware::from_fn_with_state(jwt.clone(), logisticos_auth::middleware::require_auth));
@@ -2422,16 +1438,23 @@ pub async fn run() -> anyhow::Result<()> {
         store_parcels.clone(),
     ));
 
-    let payments_url      = cfg.payments.url.clone();
-    let pod_url           = cfg.pod.url.clone();
-    let order_intake_url  = cfg.order_intake.url.clone();
+    let gates = cfg.gates();
+    let off = gates.off();
+    if !off.is_empty() {
+        tracing::error!(checks = ?off, "container checks are off: no address for their service");
+    }
+    let dock = Dock {
+        loading: Arc::new(ContainerLoading::new(pool.clone(), gates.clone())),
+        screens: hub_broadcaster.clone(),
+        events: kafka,
+    };
     let state = AppState {
         svc, containers: container_repo,
         consolidation_svc, pallet_svc,
         hub_transfer_svc,
         hub_broadcaster,
-        kafka,
-        payments_url, pod_url, order_intake_url,
+        gates,
+        dock,
         store_parcels,
         pool: pool.clone(),
     };
@@ -2495,10 +1518,9 @@ async fn record_scan_handler(
     logisticos_auth::partner::require_unscoped(&claims, "hub operations")?;
 
     // POP-before-InboundReceive gate.
-    if matches!(req.scan_type, ScanType::InboundReceive) && !s.pod_url.is_empty() {
-        let (all_completed, missing_pop) =
-            check_pop_status(&s.pod_url, claims.tenant_id, &[req.shipment_id]).await.map_err(AppError::internal)?;
-        if !all_completed {
+    if matches!(req.scan_type, ScanType::InboundReceive) {
+        let missing_pop = s.gates.missing_pickup(claims.tenant_id, &[req.shipment_id]).await.map_err(AppError::internal)?;
+        if !missing_pop.is_empty() {
             return Ok::<_, AppError>((
                 StatusCode::UNPROCESSABLE_ENTITY,
                 Json(serde_json::json!({
@@ -3070,3 +2092,7 @@ mod tenant_http_tests;
 #[cfg(test)]
 #[path = "bootstrap_store_tests.rs"]
 mod store_http_tests;
+
+#[cfg(test)]
+#[path = "bootstrap_loading_tests.rs"]
+mod loading_http_tests;

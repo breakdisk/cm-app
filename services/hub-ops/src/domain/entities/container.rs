@@ -233,15 +233,10 @@ impl Container {
     pub fn loose_piece_count(&self) -> usize { self.loose_pieces.len() }
 
     fn require_mutable(&self) -> Result<(), ContainerError> {
-        if matches!(
-            self.status,
-            ContainerStatus::InTransit
-                | ContainerStatus::ArrivedAtPort
-                | ContainerStatus::Customs
-                | ContainerStatus::Released
-                | ContainerStatus::Deconsolidated
-                | ContainerStatus::Delivered
-        ) {
+        if matches!(self.status, ContainerStatus::Manifested | ContainerStatus::Loading | ContainerStatus::Sealed) {
+            return Err(ContainerError::Closed);
+        }
+        if self.status != ContainerStatus::Planning {
             return Err(ContainerError::AlreadyDeparted);
         }
         Ok(())
@@ -252,6 +247,9 @@ impl Container {
 pub enum ContainerError {
     #[error("Container has already departed and cannot be modified")]
     AlreadyDeparted,
+
+    #[error("Container is closed: nothing can be added")]
+    Closed,
 
     #[error("This pallet or piece is already loaded in this container")]
     AlreadyLoaded,
@@ -319,6 +317,14 @@ mod tests {
         c.arrive().unwrap();
         assert_eq!(c.status, ContainerStatus::Delivered);
         assert!(c.arrived_at.is_some());
+    }
+
+    #[test]
+    fn a_manifested_container_takes_no_pallet() {
+        let mut c = make_container();
+        c.load_pallet(PalletId::new(), vec![make_awb(1)]).unwrap();
+        c.finalise_manifest().unwrap();
+        assert!(c.load_pallet(PalletId::new(), vec![make_awb(2)]).is_err());
     }
 
     #[test]

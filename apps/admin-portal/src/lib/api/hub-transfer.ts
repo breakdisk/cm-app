@@ -193,6 +193,7 @@ export function isCustomsMode(mode: string): boolean {
 }
 
 export const CONTAINER_BOARD_COLUMNS: { status: ContainerStatus; label: string }[] = [
+  { status: "planning",        label: "Loading" },
   { status: "manifested",      label: "Manifested" },
   { status: "in_transit",      label: "In Transit" },
   { status: "arrived_at_port", label: "At Port" },

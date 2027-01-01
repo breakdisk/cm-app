@@ -6,7 +6,6 @@
 //! scan piece at hub
 //!     → load_piece_onto_pallet()   — adds ChildAwb to an Open pallet
 //!     → seal_pallet()              — transitions Pallet Open→Sealed, emits PalletSealed
-//!     → load_pallet_into_container() — attaches sealed pallet to a Planning/Loading container
 //!     → depart_container()         — transitions Container→InTransit, emits ContainerDeparted
 //! ```
 //!
@@ -32,7 +31,7 @@ use logisticos_events::{
 };
 
 use crate::domain::entities::{
-    container::{Container, ContainerError},
+    container::Container,
     pallet::{Pallet, PalletError},
 };
 
@@ -98,15 +97,6 @@ pub struct CreateContainerCommand {
     pub origin_hub_id:     HubId,
     pub destination_hub:   HubId,
     pub carrier_ref:       Option<String>,
-}
-
-#[derive(Debug)]
-pub struct LoadPalletIntoContainerCommand {
-    pub tenant_id:    TenantId,
-    pub container_id: ContainerId,
-    pub pallet_id:    PalletId,
-    /// AWBs carried in this pallet — for container.master_awbs denormalisation.
-    pub pallet_awbs:  Vec<Awb>,
 }
 
 #[derive(Debug)]
@@ -275,47 +265,6 @@ impl PalletService {
         container.carrier_ref = cmd.carrier_ref;
         self.container_repo.save(&container).await.map_err(AppError::Internal)?;
         tracing::info!(container_id = %container.id.inner(), "Container created");
-        Ok(container)
-    }
-
-    /// Load a sealed pallet into a container.
-    pub async fn load_pallet_into_container(
-        &self,
-        cmd: LoadPalletIntoContainerCommand,
-    ) -> AppResult<Container> {
-        let mut container = self.container_repo
-            .find_by_id(&cmd.container_id, &cmd.tenant_id)
-            .await
-            .map_err(AppError::Internal)?
-            .ok_or_else(|| AppError::NotFound {
-                resource: "Container",
-                id: cmd.container_id.inner().to_string(),
-            })?;
-
-        // The pallet id comes from the request: it must be the caller's too.
-        self.pallet_repo
-            .find_by_id(&cmd.pallet_id, &cmd.tenant_id)
-            .await
-            .map_err(AppError::Internal)?
-            .ok_or_else(|| AppError::NotFound {
-                resource: "Pallet",
-                id: cmd.pallet_id.inner().to_string(),
-            })?;
-
-        container.load_pallet(cmd.pallet_id, cmd.pallet_awbs)
-            .map_err(|e| match e {
-                ContainerError::AlreadyDeparted => AppError::BusinessRule(
-                    "Container has already departed".into(),
-                ),
-                ContainerError::AlreadyLoaded => AppError::BusinessRule(
-                    "Pallet is already loaded in this container".into(),
-                ),
-                ContainerError::Empty | ContainerError::InvalidTransition { .. } => {
-                    AppError::Internal(anyhow::anyhow!("{e}"))
-                }
-            })?;
-
-        self.container_repo.save(&container).await.map_err(AppError::Internal)?;
         Ok(container)
     }
 

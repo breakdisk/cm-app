@@ -799,10 +799,22 @@ async fn list_billing_shipments(
 /// hub-ops can enrich the consolidation manifest with real box sizes.
 ///
 /// Query params: `?shipment_ids=<uuid>&shipment_ids=<uuid>...` (up to 500)
-#[derive(Deserialize)]
 struct DimsQuery {
-    #[serde(default)]
     shipment_ids: Vec<Uuid>,
+}
+
+impl DimsQuery {
+    /// `axum::extract::Query` cannot read a repeated key into a `Vec`, so the
+    /// form hub-ops sends was a 400 on every request.
+    fn parse(raw: Option<&str>) -> Result<Self, String> {
+        let shipment_ids = raw
+            .unwrap_or_default()
+            .split('&')
+            .filter_map(|pair| pair.strip_prefix("shipment_ids="))
+            .map(|id| id.parse().map_err(|_| "shipment_ids must be UUIDs".to_owned()))
+            .collect::<Result<_, _>>()?;
+        Ok(Self { shipment_ids })
+    }
 }
 
 #[derive(sqlx::FromRow)]
@@ -813,12 +825,14 @@ struct DimsRow {
     length_cm:   Option<i32>,
     width_cm:    Option<i32>,
     height_cm:   Option<i32>,
+    piece_count: i16,
 }
 
 async fn batch_shipment_dims(
     State(s): State<AppState>,
-    Query(q): Query<DimsQuery>,
+    axum::extract::RawQuery(raw): axum::extract::RawQuery,
 ) -> impl IntoResponse {
+    let q = DimsQuery::parse(raw.as_deref()).map_err(AppError::Validation)?;
     if q.shipment_ids.is_empty() {
         return Ok::<_, AppError>((StatusCode::OK, Json(serde_json::json!({ "dims": [] }))));
     }
@@ -832,7 +846,8 @@ async fn batch_shipment_dims(
                   weight_grams AS weight_g,
                   length_cm,
                   width_cm,
-                  height_cm
+                  height_cm,
+                  piece_count
              FROM order_intake.shipments
             WHERE id = ANY($1)"#,
     )
@@ -848,6 +863,7 @@ async fn batch_shipment_dims(
         "length_cm":   r.length_cm,
         "width_cm":    r.width_cm,
         "height_cm":   r.height_cm,
+        "piece_count": r.piece_count,
     })).collect();
 
     Ok((StatusCode::OK, Json(serde_json::json!({ "dims": dims }))))
@@ -1011,5 +1027,19 @@ mod list_scope_tests {
     #[test]
     fn no_roles_is_left_to_the_permission_check() {
         assert!(!field_worker_only(&[]));
+    }
+}
+
+#[cfg(test)]
+mod dims_query_tests {
+    use super::*;
+
+    #[test]
+    fn every_repeated_shipment_id_is_read() {
+        let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+        let q = DimsQuery::parse(Some(&format!("shipment_ids={a}&shipment_ids={b}"))).expect("the form hub-ops sends");
+        assert_eq!(q.shipment_ids, vec![a, b]);
+        assert!(DimsQuery::parse(None).expect("no ids").shipment_ids.is_empty());
+        assert!(DimsQuery::parse(Some("shipment_ids=nope")).is_err());
     }
 }

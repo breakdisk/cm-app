@@ -852,7 +852,8 @@ async fn leave_hub(conn: &mut PgConnection, tenant: Uuid, parcel: &Parcel) -> Re
     .execute(&mut *conn)
     .await?
     .rows_affected();
-    adjust_load(conn, tenant, parcel.hub_id, -i64::try_from(moved).unwrap_or(0)).await
+    adjust_load(conn, tenant, parcel.hub_id, -i64::try_from(moved).unwrap_or(0)).await?;
+    Ok(())
 }
 
 /// A returned parcel is back on the manifest, ready to be given out again.
@@ -873,10 +874,16 @@ async fn back_in_hub(conn: &mut PgConnection, tenant: Uuid, parcel: &Parcel) -> 
     .execute(&mut *conn)
     .await?
     .rows_affected();
-    adjust_load(conn, tenant, parcel.hub_id, i64::try_from(moved).unwrap_or(0)).await
+    adjust_load(conn, tenant, parcel.hub_id, i64::try_from(moved).unwrap_or(0)).await?;
+    Ok(())
 }
 
-async fn adjust_load(conn: &mut PgConnection, tenant: Uuid, hub: Uuid, by: i64) -> Result<(), StoreError> {
+pub(crate) async fn adjust_load(
+    conn: &mut PgConnection,
+    tenant: Uuid,
+    hub: Uuid,
+    by: i64,
+) -> Result<(), sqlx::Error> {
     sqlx::query(
         "UPDATE hub_ops.hubs SET current_load = GREATEST(current_load + $3, 0)::int
           WHERE id = $1 AND tenant_id = $2",
@@ -891,7 +898,7 @@ async fn adjust_load(conn: &mut PgConnection, tenant: Uuid, hub: Uuid, by: i64) 
 
 /// Shared by assignment and carrier routing, induction row or not. Taken before
 /// any induction row lock.
-async fn lock_shipment(conn: &mut PgConnection, shipment_id: Uuid) -> Result<(), sqlx::Error> {
+pub(crate) async fn lock_shipment(conn: &mut PgConnection, shipment_id: Uuid) -> Result<(), sqlx::Error> {
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1::text, 1))")
         .bind(shipment_id)
         .execute(conn)
