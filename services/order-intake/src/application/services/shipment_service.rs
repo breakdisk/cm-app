@@ -1290,6 +1290,9 @@ impl ShipmentService {
                             },
                             boxes: boxes_of(declared.collect(), cmd.piece_count, cmd.weight_grams),
                             rate_version: box_order.and_then(|b| b.rate_version),
+                            // Boxes sent under a box order: the customer already
+                            // ordered, whether or not the price is still held.
+                            placed_order: box_order.is_some(),
                         };
                         let offer = chosen_offer(self.box_pricer.as_ref(), &query).await?;
                         rows = with_credit(

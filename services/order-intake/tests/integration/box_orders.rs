@@ -248,6 +248,8 @@ struct Carriers {
     /// Set: the partner accepts level discounts.
     accepting: Mutex<bool>,
     asked: Mutex<Vec<Value>>,
+    /// Each box sizes question: the rate version and whether the order was placed.
+    sized: Mutex<Vec<(Option<i32>, bool)>>,
 }
 
 /// Keeps the `member_discount` of each price asked, and answers nothing.
@@ -323,7 +325,8 @@ impl BoxPricer for Carriers {
         }
         Ok(PackingOffers { partners })
     }
-    async fn box_sizes(&self, _: Uuid, _: Uuid, _: Option<i32>) -> Result<BoxSizes, BoxPricerError> {
+    async fn box_sizes(&self, _: Uuid, _: Uuid, version: Option<i32>, placed: bool) -> Result<BoxSizes, BoxPricerError> {
+        self.sized.lock().unwrap().push((version, placed));
         let size = |id: &str| BoxSizeInfo { id: id.into(), name: id.into(), dimensions: Value::Null, max_weight_kg: 50.0 };
         Ok(BoxSizes { sizes: vec![size("jumbo"), size("xl")], carrier_name: Some("Atlas".into()) })
     }
@@ -357,6 +360,7 @@ fn build(url: Option<&str>) -> Ctx {
         cheap: Default::default(),
         accepting: Default::default(),
         asked: Default::default(),
+        sized: Default::default(),
     });
     let orders = Arc::new(Orders { shipments: repo.clone(), ..Default::default() });
     let mut svc = ShipmentService::new(
@@ -1595,4 +1599,80 @@ async fn staff_cancelling_a_cash_order_stops_the_driver_and_it_stays_cancelled()
     let refused = set_by_staff(&c, visit, ShipmentStatus::Pending).await;
     assert!(matches!(refused, Err(AppError::BusinessRule(_))), "{refused:?}");
     assert_eq!(status_of(&c, visit), ShipmentStatus::Cancelled);
+}
+
+// ── Whether carrier is told the order already exists ─────────────────────────
+
+/// `placed_order` of each offers question, in order.
+fn placed(c: &Ctx) -> Vec<Value> {
+    c.carriers.asked.lock().unwrap().iter().map(|q| q["placed_order"].clone()).collect()
+}
+
+#[tokio::test]
+async fn a_staff_order_with_own_boxes_is_not_marked_as_placed() {
+    let c = ctx();
+    let admin = token(&c, "admin", Uuid::new_v4(), None);
+    let mut body = order_body("k1");
+    body["has_packing"] = json!(false);
+    body["extras"] = json!([]);
+    body["expected_total_cents"] = json!(0);
+    let (status, order) = send(&c, &admin, "POST", "/v1/box-orders", &body).await;
+    assert_eq!(status, 201, "{order}");
+    assert_eq!(*c.carriers.sized.lock().unwrap(), [(Some(3), false)]);
+}
+
+#[tokio::test]
+async fn a_placed_order_is_marked_even_when_its_price_hold_ended() {
+    let c = ctx();
+    let t = token(&c, "customer", Uuid::new_v4(), None);
+    let order = ordered(&c, &t, "k1").await;
+    set_status(&c, &order, ShipmentStatus::Delivered);
+    let id: Uuid = order["id"].as_str().expect("id").parse().expect("uuid");
+    c.orders.edit(id, |o| o.created_at = Utc::now() - Duration::days(32));
+    let body = ready_body(&order, &[0], "r");
+    let (status, price) = send(&c, &t, "POST", &url(&order, "/ready/price"), &body).await;
+    assert_eq!(status, 200, "{price}");
+    let (status, sent) = send(&c, &t, "POST", &url(&order, "/ready"), &body).await;
+    assert_eq!(status, 201, "{sent}");
+    assert_eq!(placed(&c), [json!(true), json!(true)]);
+    assert!(c.carriers.asked.lock().unwrap().iter().all(|q| q.get("rate_version").is_none()));
+}
+
+#[tokio::test]
+async fn a_new_price_at_pickup_is_marked_as_placed() {
+    let c = ctx();
+    let id = Uuid::new_v4();
+    c.orders.facts.lock().unwrap().insert(id, facts("pickup_assigned"));
+    let (status, answer) =
+        internal(&c, "GET", &format!("/v1/internal/shipments/{id}/box-sizes"), &Value::Null).await;
+    assert_eq!(status, 200, "{answer}");
+    let body = json!({ "size_ids": ["jumbo"], "actor_id": Uuid::new_v4() });
+    let (status, answer) =
+        internal(&c, "POST", &format!("/v1/internal/shipments/{id}/box-price"), &body).await;
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(*c.carriers.sized.lock().unwrap(), [(Some(3), true)]);
+    assert_eq!(placed(&c), [json!(true)]);
+}
+
+#[tokio::test]
+async fn a_partner_cannot_widen_its_list_with_carrier_id() {
+    let c = ctx();
+    let customer = token(&c, "customer", Uuid::new_v4(), None);
+    ordered(&c, &customer, "k1").await;
+    let own = token(&c, "partner", Uuid::new_v4(), Some(CARRIER));
+    let rival = token(&c, "partner", Uuid::new_v4(), Some(RIVAL));
+    let admin = token(&c, "admin", Uuid::new_v4(), None);
+    // A partner's own claim wins; staff may narrow to one partner; a customer's
+    // list is their own whatever they name.
+    for (t, named, total) in [
+        (&own, RIVAL, 1),
+        (&rival, CARRIER, 0),
+        (&admin, CARRIER, 1),
+        (&admin, RIVAL, 0),
+        (&customer, RIVAL, 1),
+    ] {
+        let uri = format!("/v1/box-orders?carrier_id={named}");
+        let (status, list) = send(&c, t, "GET", &uri, &Value::Null).await;
+        assert_eq!((status, &list["total"]), (200, &json!(total)), "{named} {list}");
+    }
 }

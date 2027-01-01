@@ -114,6 +114,8 @@ pub async fn create(
 pub struct ListQuery {
     pub phone: Option<String>,
     pub state: Option<String>,
+    /// Company staff only: one partner's orders.
+    pub carrier_id: Option<Uuid>,
     pub limit: Option<i64>,
     pub offset: Option<i64>,
 }
@@ -126,7 +128,7 @@ pub async fn list(
     let asker = asker(&claims, Doing::Acting)?;
     let (data, total) = s
         .box_orders()
-        .list(&asker, q.phone, q.state, q.limit.unwrap_or(20), q.offset.unwrap_or(0))
+        .list(&asker, q.phone, q.state, q.carrier_id, q.limit.unwrap_or(20), q.offset.unwrap_or(0))
         .await?;
     Ok(Json(serde_json::json!({ "data": data, "total": total })))
 }

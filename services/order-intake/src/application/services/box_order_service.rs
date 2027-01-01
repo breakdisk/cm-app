@@ -709,7 +709,7 @@ impl BoxOrderService {
             let answer = self
                 .shipments
                 .box_pricer
-                .box_sizes(asker.tenant_id, body.carrier_id, Some(body.rate_version))
+                .box_sizes(asker.tenant_id, body.carrier_id, Some(body.rate_version), false) // not ordered yet
                 .await
                 .map_err(pricer_error)?;
             let mut names = Vec::new();
@@ -919,15 +919,18 @@ impl BoxOrderService {
         asker: &Asker,
         phone: Option<String>,
         state: Option<String>,
+        carrier_id: Option<Uuid>,
         limit: i64,
         offset: i64,
     ) -> AppResult<(Vec<BoxOrderView>, i64)> {
         let filter = OrderFilter {
             tenant_id: asker.tenant_id,
             account_id: (asker.caller == Caller::Customer).then_some(asker.user_id),
+            // Staff may narrow to one partner; a partner is held to its own.
             carrier_id: match asker.caller {
                 Caller::Partner(pid) => Some(pid),
-                _ => None,
+                Caller::Staff => carrier_id,
+                Caller::Customer => None,
             },
             phone: phone.map(|p| normalize_phone(&p)).filter(|p| !p.is_empty()),
             state: state.filter(|s| !s.is_empty()),
@@ -1013,6 +1016,7 @@ impl BoxOrderService {
                 })
                 .collect(),
             rate_version: booking.rate_version,
+            placed_order: true,
         };
         let offer = chosen_offer(self.shipments.box_pricer.as_ref(), &query).await?;
         let rows = with_credit(offer.rows, booking.credit_cents, booking.taken_off_shipping);
@@ -1320,7 +1324,7 @@ impl BoxOrderService {
         let answer = self
             .shipments
             .box_pricer
-            .box_sizes(facts.tenant_id, partner.carrier_id, Some(partner.rate_version))
+            .box_sizes(facts.tenant_id, partner.carrier_id, Some(partner.rate_version), true)
             .await
             .map_err(pricer_error)?;
         Ok(RepriceSizes { sizes: answer.sizes, boxes: facts.weights.len(), currency, total_cents })
@@ -1352,6 +1356,7 @@ impl BoxOrderService {
                 })
                 .collect(),
             rate_version: Some(partner.rate_version),
+            placed_order: true,
         };
         let offer = chosen_offer(self.shipments.box_pricer.as_ref(), &query).await?;
         let rows = with_credit(offer.rows, facts.credit_cents, facts.taken_off_shipping);

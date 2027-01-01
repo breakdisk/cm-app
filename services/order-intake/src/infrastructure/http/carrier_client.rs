@@ -72,8 +72,11 @@ impl BoxPricer for CarrierClient {
         tenant_id: Uuid,
         carrier_id: Uuid,
         rate_version: Option<i32>,
+        placed_order: bool,
     ) -> Result<BoxSizes, BoxPricerError> {
-        let mut url = self.internal(&format!("carriers/{carrier_id}/box-sizes?tenant_id={tenant_id}"));
+        let mut url = self.internal(&format!(
+            "carriers/{carrier_id}/box-sizes?tenant_id={tenant_id}&placed_order={placed_order}"
+        ));
         if let Some(version) = rate_version {
             url.push_str(&format!("&rate_version={version}"));
         }
@@ -140,5 +143,36 @@ impl CarrierClient {
         resp.json::<CarrierQuoteBreakdown>()
             .await
             .map_err(|e| format!("carrier quote response did not parse: {e}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    #[tokio::test]
+    async fn the_box_sizes_question_always_says_whether_the_order_was_placed() {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&asked);
+        let app = axum::Router::new().fallback(move |uri: axum::http::Uri| async move {
+            seen.lock().unwrap().push(uri.query().unwrap_or_default().to_owned());
+            axum::Json(serde_json::json!({ "sizes": [] }))
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = CarrierClient::new(format!("http://{}", listener.local_addr().unwrap()));
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let tenant = Uuid::new_v4();
+        client.box_sizes(tenant, Uuid::new_v4(), Some(3), true).await.unwrap();
+        client.box_sizes(tenant, Uuid::new_v4(), None, false).await.unwrap();
+
+        assert_eq!(
+            *asked.lock().unwrap(),
+            [
+                format!("tenant_id={tenant}&placed_order=true&rate_version=3"),
+                format!("tenant_id={tenant}&placed_order=false"),
+            ]
+        );
     }
 }
