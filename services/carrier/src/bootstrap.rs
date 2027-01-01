@@ -21,7 +21,7 @@ use crate::{
             aramex::AramexAdapter,
         },
         cache::CachedCarrierRepository,
-        db::{PgBoxRateRepository, PgCarrierBookingRepository, PgCarrierRepository, PgMarketplaceRepository, PgSlaRecordRepository},
+        db::{PgBoxRateRepository, PgCarrierBookingRepository, PgCarrierRepository, PgMarketplaceRepository, PgPartnerServiceRepository, PgSlaRecordRepository},
         messaging::{start_allocation_booking_worker, start_delivery_consumer, CarrierPublisher},
         storage::{S3StorageAdapter, StorageAdapter},
     },
@@ -377,6 +377,7 @@ pub async fn run() -> anyhow::Result<()> {
         storage,
         booking_repo: Some(booking_repo as Arc<dyn crate::infrastructure::db::CarrierBookingStore>),
         box_rates: Arc::new(PgBoxRateRepository::new(pool.clone())),
+        partner_services: Arc::new(PgPartnerServiceRepository::new(pool.clone())),
         identity: Arc::new(crate::infrastructure::identity_client::IdentityClient::new(
             cfg.services.identity_url.clone(),
             logisticos_auth::internal::secret(),

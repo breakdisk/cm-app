@@ -21,7 +21,7 @@ use logisticos_carrier::{
     },
     infrastructure::{
         adapters::AdapterRegistry,
-        db::{PgBoxRateRepository, PgMarketplaceRepository, PgSlaRecordRepository},
+        db::{PgBoxRateRepository, PgPartnerServiceRepository, PgMarketplaceRepository, PgSlaRecordRepository},
         external::ExternalCarrierClient,
         messaging::CarrierPublisher,
     },
@@ -112,7 +112,8 @@ fn make_app(repo: InMemoryCarrierRepo) -> Router {
         adapter_registry: Arc::new(AdapterRegistry::new()),
         storage: None,
         booking_repo: None,
-        box_rates: Arc::new(PgBoxRateRepository::new(pool)),
+        box_rates: Arc::new(PgBoxRateRepository::new(pool.clone())),
+        partner_services: Arc::new(PgPartnerServiceRepository::new(pool)),
         identity: Arc::new(logisticos_carrier::infrastructure::identity_client::IdentityClient::new(
             "http://127.0.0.1:1", "test-internal",
         )),

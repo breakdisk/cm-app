@@ -21,7 +21,10 @@ use crate::infrastructure::adapters::AdapterRegistry;
 use crate::infrastructure::identity_client::IdentityClient;
 use crate::infrastructure::{external::ExternalCarrierClient, messaging::CarrierPublisher};
 use crate::domain::box_rates::BoxRates;
-use crate::infrastructure::db::{BoxRateRepository, CarrierBookingRecord, CarrierBookingStore, StoredBoxRates};
+use crate::domain::partner_services::{Country, Facts, PartnerService, ProofRule, Service, ServiceEvent};
+use crate::infrastructure::db::{
+    BoxRateRepository, CarrierBookingRecord, CarrierBookingStore, PartnerServiceRepository, StoredBoxRates,
+};
 use crate::AppState;
 
 #[derive(Default)]
@@ -498,6 +501,66 @@ impl BoxRateRepository for BoxRateCards {
     }
 }
 
+/// Partners' services, with the SQL's version and tenant rules. Seed
+/// `partners` (`services` is filled from `rows`) and `rules` as a test needs.
+#[derive(Default)]
+pub struct PartnerServices {
+    pub partners: Mutex<Vec<(Uuid, Facts)>>,
+    pub rows:     Mutex<Vec<PartnerService>>,
+    /// `(tenant, carrier, service, entry)`.
+    pub history:  Mutex<Vec<(Uuid, Uuid, Service, ServiceEvent)>>,
+    pub rules:    Mutex<Vec<(Service, Country, ProofRule)>>,
+}
+
+#[async_trait]
+impl PartnerServiceRepository for PartnerServices {
+    async fn facts(&self, t: Uuid, c: Option<Uuid>) -> anyhow::Result<Vec<Facts>> {
+        let rows = self.rows.lock().unwrap();
+        Ok(self.partners.lock().unwrap().iter()
+            .filter(|(pt, f)| *pt == t && c.is_none_or(|c| f.carrier_id == c))
+            .map(|(_, f)| Facts {
+                services: rows.iter().filter(|s| s.tenant_id == t && s.carrier_id == f.carrier_id).cloned().collect(),
+                ..f.clone()
+            })
+            .collect())
+    }
+    async fn save(&self, next: &PartnerService, expected: i32, action: &str, by: Uuid) -> anyhow::Result<bool> {
+        let mut rows = self.rows.lock().unwrap();
+        let at = rows.iter().position(|s| s.carrier_id == next.carrier_id && s.service == next.service);
+        let current = at.map(|i| &rows[i]);
+        if current.map_or(0, |s| s.version) != expected || current.is_some_and(|s| s.tenant_id != next.tenant_id) {
+            return Ok(false);
+        }
+        let before = current.map(serde_json::to_value).transpose()?;
+        self.history.lock().unwrap().push((next.tenant_id, next.carrier_id, next.service, ServiceEvent {
+            version: next.version,
+            action: action.to_owned(),
+            reason: next.reason.clone(),
+            actor_id: by,
+            before,
+            after: serde_json::to_value(next)?,
+            created_at: Utc::now(),
+        }));
+        match at {
+            Some(i) => rows[i] = next.clone(),
+            None => rows.push(next.clone()),
+        }
+        Ok(true)
+    }
+    async fn events(&self, t: Uuid, c: Uuid, service: Service) -> anyhow::Result<Vec<ServiceEvent>> {
+        Ok(self.history.lock().unwrap().iter()
+            .filter(|(ht, hc, hs, _)| *ht == t && *hc == c && *hs == service)
+            .map(|(_, _, _, e)| e.clone())
+            .collect())
+    }
+    async fn proof_rules(&self, service: Service, country: Country) -> anyhow::Result<Vec<ProofRule>> {
+        Ok(self.rules.lock().unwrap().iter()
+            .filter(|(s, c, _)| *s == service && *c == country)
+            .map(|(_, _, r)| r.clone())
+            .collect())
+    }
+}
+
 pub fn noop_kafka() -> Arc<KafkaProducer> {
     let cluster = rdkafka::mocking::MockCluster::new(1).expect("mock kafka cluster");
     let brokers = cluster.bootstrap_servers();
@@ -531,6 +594,7 @@ pub fn app_state(
         storage:          None,
         booking_repo:     bookings.map(|b| b as Arc<dyn CarrierBookingStore>),
         box_rates:        Arc::new(BoxRateCards::default()),
+        partner_services: Arc::new(PartnerServices::default()),
         // Nothing listens here; tests that link a user replace it.
         identity:         Arc::new(IdentityClient::new("http://127.0.0.1:1", "test-internal")),
     }
