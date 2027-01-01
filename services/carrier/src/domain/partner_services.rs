@@ -282,7 +282,8 @@ impl PartnerService {
                 next.decided(by, now);
             }
             Move::Renew { proof } => {
-                if self.status != Status::Approved || proof.is_empty() {
+                // A carried-over service was approved on no documents.
+                if self.status != Status::Approved || self.carried_over || proof.is_empty() {
                     return Err("Only an approved service with new documents can be renewed.".into());
                 }
                 next.set_proof(proof);
@@ -483,6 +484,14 @@ mod tests {
         let renewed = go(&s, Move::Renew { proof: vec![proof(Some("2028-03-14"))] });
         assert_eq!((renewed.status, renewed.valid_until), (Status::Approved, Some(day("2028-03-14"))));
         assert!(refused(&s, Move::Renew { proof: vec![] }));
+    }
+
+    #[test]
+    fn a_carried_over_service_cannot_be_renewed() {
+        let carried = PartnerService {
+            status: Status::Approved, carried_over: true, version: 1, ..new(Service::Pickup)
+        };
+        assert!(refused(&carried, Move::Renew { proof: vec![proof(Some("2028-03-14"))] }));
     }
 
     #[test]

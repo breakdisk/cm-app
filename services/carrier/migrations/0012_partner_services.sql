@@ -10,7 +10,8 @@ CREATE TABLE IF NOT EXISTS carrier.partner_services (
     status          TEXT        NOT NULL
                     CHECK (status IN ('draft', 'submitted', 'approved', 'sent_back', 'stopped')),
     paused          BOOLEAN     NOT NULL DEFAULT false,
-    details         JSONB       NOT NULL DEFAULT '{}'::jsonb,
+    details         JSONB       NOT NULL
+                    DEFAULT '{"country": null, "cities": [], "modes": [], "routes": ""}'::jsonb,
     pending_details JSONB,
     proof           JSONB       NOT NULL DEFAULT '[]'::jsonb,
     valid_until     DATE,
@@ -112,6 +113,8 @@ added AS (
     RETURNING *
 )
 INSERT INTO carrier.partner_service_events (tenant_id, carrier_id, service, version, action, after, actor_id)
-SELECT tenant_id, carrier_id, service, version, 'carried_over', to_jsonb(added),
+-- `after` has the same fields as the entries the service writes.
+SELECT tenant_id, carrier_id, service, version, 'carried_over',
+       to_jsonb(added) - 'created_at' - 'updated_at',
        '00000000-0000-0000-0000-000000000000'
   FROM added;

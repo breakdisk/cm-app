@@ -22,6 +22,7 @@ use crate::infrastructure::identity_client::IdentityClient;
 use crate::infrastructure::{external::ExternalCarrierClient, messaging::CarrierPublisher};
 use crate::domain::box_rates::BoxRates;
 use crate::domain::partner_services::{Country, Facts, PartnerService, ProofRule, Service, ServiceEvent};
+use crate::infrastructure::db::partner_service_repo::reason_of_move;
 use crate::infrastructure::db::{
     BoxRateRepository, CarrierBookingRecord, CarrierBookingStore, PartnerServiceRepository, StoredBoxRates,
 };
@@ -503,6 +504,7 @@ impl BoxRateRepository for BoxRateCards {
 
 /// Partners' services, with the SQL's version and tenant rules. Seed
 /// `partners` (`services` is filled from `rows`) and `rules` as a test needs.
+/// A MicroHub or an unknown carrier is one that is not in `partners`.
 #[derive(Default)]
 pub struct PartnerServices {
     pub partners: Mutex<Vec<(Uuid, Facts)>>,
@@ -510,6 +512,12 @@ pub struct PartnerServices {
     /// `(tenant, carrier, service, entry)`.
     pub history:  Mutex<Vec<(Uuid, Uuid, Service, ServiceEvent)>>,
     pub rules:    Mutex<Vec<(Service, Country, ProofRule)>>,
+}
+
+impl PartnerServices {
+    fn is_partner(&self, tenant: Uuid, carrier: Uuid) -> bool {
+        self.partners.lock().unwrap().iter().any(|(t, f)| *t == tenant && f.carrier_id == carrier)
+    }
 }
 
 #[async_trait]
@@ -531,11 +539,15 @@ impl PartnerServiceRepository for PartnerServices {
         if current.map_or(0, |s| s.version) != expected || current.is_some_and(|s| s.tenant_id != next.tenant_id) {
             return Ok(false);
         }
+        if expected == 0 && !self.is_partner(next.tenant_id, next.carrier_id) {
+            return Ok(false);
+        }
+        let reason = reason_of_move(current, next).map(str::to_owned);
         let before = current.map(serde_json::to_value).transpose()?;
         self.history.lock().unwrap().push((next.tenant_id, next.carrier_id, next.service, ServiceEvent {
             version: next.version,
             action: action.to_owned(),
-            reason: next.reason.clone(),
+            reason,
             actor_id: by,
             before,
             after: serde_json::to_value(next)?,
@@ -548,6 +560,9 @@ impl PartnerServiceRepository for PartnerServices {
         Ok(true)
     }
     async fn events(&self, t: Uuid, c: Uuid, service: Service) -> anyhow::Result<Vec<ServiceEvent>> {
+        if !self.is_partner(t, c) {
+            return Ok(vec![]);
+        }
         Ok(self.history.lock().unwrap().iter()
             .filter(|(ht, hc, hs, _)| *ht == t && *hc == c && *hs == service)
             .map(|(_, _, _, e)| e.clone())

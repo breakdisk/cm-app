@@ -29,6 +29,15 @@ pub trait PartnerServiceRepository: Send + Sync {
     async fn proof_rules(&self, service: Service, country: Country) -> anyhow::Result<Vec<ProofRule>>;
 }
 
+/// The reason a history entry records: only what this move brought. The row
+/// keeps the company's last reason through later moves, which are not its own.
+/// A move that gives a reason is a decision, so it changes `decided_at`, which
+/// the database keeps to the microsecond.
+pub(crate) fn reason_of_move<'a>(before: Option<&PartnerService>, next: &'a PartnerService) -> Option<&'a str> {
+    let micros = |s: &PartnerService| s.decided_at.map(|at| at.timestamp_micros());
+    next.reason.as_deref().filter(|_| before.and_then(micros) != micros(next))
+}
+
 /// The word stored for one of the enums: the same as in JSON.
 fn word(value: impl Serialize) -> anyhow::Result<String> {
     match serde_json::to_value(value)? {
@@ -153,20 +162,27 @@ impl PartnerServiceRepository for PgPartnerServiceRepository {
         .await?;
         let before = before.map(PartnerService::try_from).transpose()?;
 
-        // Of two first saves, the primary key lets one in.
+        // A first save needs a partner of the tenant, not a MicroHub: a wrong
+        // row would stand in the real partner's way. Of two first saves, the
+        // primary key lets one in.
         let statement = if expected == 0 {
-            "INSERT INTO carrier.partner_services (tenant_id, carrier_id, service, status, paused, details,
-                pending_details, proof, valid_until, carried_over, reason, version, submitted_at,
-                decided_by, decided_at)
-             SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15 WHERE $16 = 0
-             ON CONFLICT (carrier_id, service) DO NOTHING"
+            format!(
+                "INSERT INTO carrier.partner_services (tenant_id, carrier_id, service, status, paused, details,
+                    pending_details, proof, valid_until, carried_over, reason, version, submitted_at,
+                    decided_by, decided_at)
+                 SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15
+                 FROM carrier.carriers
+                 WHERE carriers.id = $2 AND carriers.tenant_id = $1 AND {NOT_A_STORE} AND $16 = 0
+                 ON CONFLICT (carrier_id, service) DO NOTHING"
+            )
         } else {
             "UPDATE carrier.partner_services SET status = $4, paused = $5, details = $6,
                 pending_details = $7, proof = $8, valid_until = $9, carried_over = $10, reason = $11,
                 version = $12, submitted_at = $13, decided_by = $14, decided_at = $15, updated_at = now()
              WHERE tenant_id = $1 AND carrier_id = $2 AND service = $3 AND version = $16"
+                .to_owned()
         };
-        let written = sqlx::query(statement)
+        let written = sqlx::query(&statement)
             .bind(next.tenant_id)
             .bind(next.carrier_id)
             .bind(&service)
@@ -200,9 +216,9 @@ impl PartnerServiceRepository for PgPartnerServiceRepository {
         .bind(&service)
         .bind(next.version)
         .bind(action)
-        .bind(before.map(Json))
+        .bind(before.as_ref().map(Json))
         .bind(Json(next))
-        .bind(&next.reason)
+        .bind(reason_of_move(before.as_ref(), next))
         .bind(by)
         .execute(&mut *tx)
         .await?;
@@ -212,12 +228,13 @@ impl PartnerServiceRepository for PgPartnerServiceRepository {
 
     async fn events(&self, tenant: Uuid, carrier: Uuid, service: Service) -> anyhow::Result<Vec<ServiceEvent>> {
         type EventRow = (i32, String, Option<String>, Uuid, Option<serde_json::Value>, serde_json::Value, DateTime<Utc>);
-        let rows: Vec<EventRow> = sqlx::query_as(
-            "SELECT version, action, reason, actor_id, before, after, created_at
-             FROM carrier.partner_service_events
-             WHERE tenant_id = $1 AND carrier_id = $2 AND service = $3
-             ORDER BY version, created_at",
-        )
+        let rows: Vec<EventRow> = sqlx::query_as(&format!(
+            "SELECT e.version, e.action, e.reason, e.actor_id, e.before, e.after, e.created_at
+             FROM carrier.partner_service_events e
+             JOIN carrier.carriers ON carriers.id = e.carrier_id AND carriers.tenant_id = e.tenant_id
+             WHERE e.tenant_id = $1 AND e.carrier_id = $2 AND e.service = $3 AND {NOT_A_STORE}
+             ORDER BY e.version, e.created_at"
+        ))
         .bind(tenant)
         .bind(carrier)
         .bind(word(service)?)

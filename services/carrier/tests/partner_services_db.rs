@@ -1,10 +1,10 @@
 //! A partner's services against a real database. Needs carrier's migrations
 //! applied; skipped locally without DATABASE_URL, fatal in CI.
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, Utc};
 use logisticos_carrier::domain::entities::{Carrier, SlaCommitment};
 use logisticos_carrier::domain::partner_services::{
-    Closed, Country, Details, Move, PartnerService, Service, Status,
+    Closed, Country, Details, Move, PartnerService, Proof, Service, Status,
 };
 use logisticos_carrier::domain::repositories::CarrierRepository;
 use logisticos_carrier::infrastructure::db::{
@@ -36,6 +36,32 @@ async fn partner(pool: &PgPool, tenant: Uuid) -> Uuid {
 
 /// Whole seconds: the database keeps no finer than microseconds.
 fn now() -> DateTime<Utc> { "2027-01-10T08:00:00Z".parse().expect("time") }
+
+async fn make_microhub(pool: &PgPool, tenant: Uuid, carrier: Uuid) {
+    sqlx::query(
+        "INSERT INTO carrier.store_partner_profiles (carrier_id, tenant_id, origin_product, origin_ref,
+            status, lat, lng, daily_capacity, max_weight_g, idempotency_key, request_hash, created_by)
+         VALUES ($1, $2, 'test', $1, 'active', 0, 0, 1, 1, $3, 'x', $1)",
+    )
+    .bind(carrier)
+    .bind(tenant)
+    .bind(carrier.to_string())
+    .execute(pool)
+    .await
+    .expect("profile");
+}
+
+/// Rows and history entries stored for a carrier, whatever the tenant.
+async fn stored(pool: &PgPool, carrier: Uuid) -> (i64, i64) {
+    sqlx::query_as(
+        "SELECT (SELECT count(*) FROM carrier.partner_services WHERE carrier_id = $1),
+                (SELECT count(*) FROM carrier.partner_service_events WHERE carrier_id = $1)",
+    )
+    .bind(carrier)
+    .fetch_one(pool)
+    .await
+    .expect("count")
+}
 
 fn application(tenant: Uuid, carrier: Uuid, by: Uuid) -> PartnerService {
     let details = Details { country: Some(Country::Uae), cities: vec!["Dubai".into()], ..Details::default() };
@@ -96,21 +122,77 @@ async fn a_microhub_has_no_facts() {
     let Some(pool) = pool().await else { return };
     let tenant = Uuid::new_v4();
     let carrier = partner(&pool, tenant).await;
-    sqlx::query(
-        "INSERT INTO carrier.store_partner_profiles (carrier_id, tenant_id, origin_product, origin_ref,
-            status, lat, lng, daily_capacity, max_weight_g, idempotency_key, request_hash, created_by)
-         VALUES ($1, $2, 'test', $1, 'active', 0, 0, 1, 1, $3, 'x', $1)",
-    )
-    .bind(carrier)
-    .bind(tenant)
-    .bind(carrier.to_string())
-    .execute(&pool)
-    .await
-    .expect("profile");
+    make_microhub(&pool, tenant, carrier).await;
 
     let repo = PgPartnerServiceRepository::new(pool);
     assert!(repo.facts(tenant, Some(carrier)).await.expect("facts").is_empty());
     assert!(repo.facts(tenant, None).await.expect("facts").is_empty());
+}
+
+#[tokio::test]
+async fn a_first_save_needs_a_partner_of_the_company() {
+    let Some(pool) = pool().await else { return };
+    let (tenant, other, by) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+    let (hub, carrier) = (partner(&pool, tenant).await, partner(&pool, tenant).await);
+    make_microhub(&pool, tenant, hub).await;
+    let repo = PgPartnerServiceRepository::new(pool.clone());
+
+    assert!(!repo.save(&application(tenant, hub, by), 0, "submitted", by).await.expect("a MicroHub"));
+    assert!(!repo.save(&application(other, carrier, by), 0, "submitted", by).await.expect("not theirs"));
+    assert_eq!((stored(&pool, hub).await, stored(&pool, carrier).await), ((0, 0), (0, 0)));
+
+    // The wrong company's try does not stand in the partner's way.
+    assert!(repo.save(&application(tenant, carrier, by), 0, "submitted", by).await.expect("save"));
+}
+
+#[tokio::test]
+async fn a_microhub_has_no_history() {
+    let Some(pool) = pool().await else { return };
+    let (tenant, by) = (Uuid::new_v4(), Uuid::new_v4());
+    let carrier = partner(&pool, tenant).await;
+    let repo = PgPartnerServiceRepository::new(pool.clone());
+    assert!(repo.save(&application(tenant, carrier, by), 0, "submitted", by).await.expect("save"));
+    make_microhub(&pool, tenant, carrier).await;
+    assert!(repo.events(tenant, carrier, Service::Pickup).await.expect("events").is_empty());
+}
+
+#[tokio::test]
+async fn a_history_entry_has_a_reason_only_when_the_move_brought_one() {
+    let Some(pool) = pool().await else { return };
+    let (tenant, by) = (Uuid::new_v4(), Uuid::new_v4());
+    let carrier = partner(&pool, tenant).await;
+    let repo = PgPartnerServiceRepository::new(pool);
+    let later = |hours| now() + Duration::hours(hours);
+    let read = || async { repo.facts(tenant, Some(carrier)).await.expect("facts").remove(0).services.remove(0) };
+    let proof = vec![Proof { code: "UAE_PARTNER_TRADE_LICENSE".into(), document_id: Uuid::new_v4(), expiry_date: None }];
+
+    let first = application(tenant, carrier, by);
+    assert!(repo.save(&first, 0, "submitted", by).await.expect("save"));
+    let change = Move::Save { details: first.details.clone(), submit: true };
+    let send_back = || Move::SendBack { reason: "Which city?".into() };
+    for (action, m, at) in [
+        ("approved", Move::Approve { proof }, 1),
+        ("submitted", change.clone(), 2),
+        ("sent_back", send_back(), 3),
+        ("paused", Move::Pause, 4),
+        ("resumed", Move::Resume, 5),
+        ("submitted", change, 6),
+        ("sent_back", send_back(), 7),
+        // The same words again, in a new decision.
+        ("stopped", Move::Stop { reason: "Which city?".into() }, 8),
+    ] {
+        let current = read().await;
+        let next = current.apply(m, by, later(at)).expect(action);
+        assert!(repo.save(&next, current.version, action, by).await.expect(action));
+    }
+
+    let events = repo.events(tenant, carrier, Service::Pickup).await.expect("events");
+    let reasons: Vec<_> = events.iter().map(|e| (e.action.as_str(), e.reason.as_deref())).collect();
+    let why = Some("Which city?");
+    assert_eq!(reasons, [
+        ("submitted", None), ("approved", None), ("submitted", None), ("sent_back", why),
+        ("paused", None), ("resumed", None), ("submitted", None), ("sent_back", why), ("stopped", why),
+    ]);
 }
 
 #[tokio::test]
@@ -173,18 +255,26 @@ async fn partners_working_before_the_release_are_carried_over() {
     let tenant = Uuid::new_v4();
     let (boxes, trucks) = (partner(&pool, tenant).await, partner(&pool, tenant).await);
     let (recent, long_ago) = (partner(&pool, tenant).await, partner(&pool, tenant).await);
+    let (many, hub) = (partner(&pool, tenant).await, partner(&pool, tenant).await);
+    make_microhub(&pool, tenant, hub).await;
 
-    sqlx::query(
-        "INSERT INTO carrier.box_rate_cards (id, tenant_id, carrier_id, version, rates, created_by)
-         VALUES (gen_random_uuid(), $1, $2, 1, '{}', $2)",
-    )
-    .bind(tenant).bind(boxes).execute(&pool).await.expect("card");
-    sqlx::query(
-        "INSERT INTO carrier.vehicle_listings (tenant_id, carrier_id, vehicle_plate, size_class, idle_from, idle_until)
-         VALUES ($1, $2, 'TEST', 'van', now(), now())",
-    )
-    .bind(tenant).bind(trucks).execute(&pool).await.expect("listing");
-    for (carrier, days) in [(recent, 10), (long_ago, 200)] {
+    for (carrier, version) in [(boxes, 1), (many, 1), (many, 2)] {
+        sqlx::query(
+            "INSERT INTO carrier.box_rate_cards (id, tenant_id, carrier_id, version, rates, created_by)
+             VALUES (gen_random_uuid(), $1, $2, $3, '{}', $2)",
+        )
+        .bind(tenant).bind(carrier).bind(version).execute(&pool).await.expect("card");
+    }
+    // `trucks` has only a listing that has ended.
+    for (carrier, status) in [(trucks, "expired"), (many, "active"), (many, "paused")] {
+        sqlx::query(
+            "INSERT INTO carrier.vehicle_listings
+                (tenant_id, carrier_id, vehicle_plate, size_class, idle_from, idle_until, status)
+             VALUES ($1, $2, 'TEST', 'van', now(), now(), $3)",
+        )
+        .bind(tenant).bind(carrier).bind(status).execute(&pool).await.expect("listing");
+    }
+    for (carrier, days) in [(recent, 10), (long_ago, 200), (hub, 10), (many, 10), (many, 20)] {
         sqlx::query(
             "INSERT INTO carrier.sla_records (tenant_id, carrier_id, shipment_id, zone, promised_by, created_at)
              VALUES ($1, $2, gen_random_uuid(), 'north', now(), now() - make_interval(days => $3))",
@@ -197,6 +287,9 @@ async fn partners_working_before_the_release_are_carried_over() {
     sqlx::query(carry_over).execute(&pool).await.expect("carry over");
     sqlx::query(carry_over).execute(&pool).await.expect("and again");
 
+    assert_eq!(stored(&pool, hub).await, (0, 0), "a MicroHub is not carried over");
+    assert_eq!(stored(&pool, many).await, (4, 4), "one row and one entry per service");
+
     let repo = PgPartnerServiceRepository::new(pool);
     let facts = repo.facts(tenant, None).await.expect("facts");
     let of = |id: Uuid| facts.iter().find(|f| f.carrier_id == id).expect("partner");
@@ -204,6 +297,7 @@ async fn partners_working_before_the_release_are_carried_over() {
     assert_eq!(services(boxes), [Service::BalikbayanBox, Service::Pickup]);
     assert_eq!(services(trucks), [Service::Freight]);
     assert_eq!(services(recent), [Service::LastMile]);
+    assert_eq!(services(many), [Service::BalikbayanBox, Service::Freight, Service::LastMile, Service::Pickup]);
     assert!(services(long_ago).is_empty());
 
     for s in facts.iter().flat_map(|f| &f.services) {
@@ -211,6 +305,8 @@ async fn partners_working_before_the_release_are_carried_over() {
         let events = repo.events(tenant, s.carrier_id, s.service).await.expect("events");
         assert_eq!(events.len(), 1);
         assert_eq!((events[0].action.as_str(), events[0].actor_id), ("carried_over", Uuid::nil()));
+        // The same shape as the entries `save` writes.
+        assert_eq!(events[0].after, serde_json::to_value(s).expect("json"));
     }
 
     // A new carrier is not active; once it is, the carried-over box is open.
