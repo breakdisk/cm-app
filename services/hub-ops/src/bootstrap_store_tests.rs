@@ -183,12 +183,18 @@ pub(super) struct Partners {
     asked: Mutex<Vec<(Uuid, Uuid)>>,
     /// Holds each question until the other one has arrived.
     together: Mutex<Option<Arc<tokio::sync::Barrier>>>,
+    /// Ask this real client instead of the script.
+    via: Mutex<Option<Arc<CarrierPartnerCheck>>>,
 }
 
 #[async_trait::async_trait]
 impl PartnerCheck for Partners {
     async fn last_mile(&self, tenant: Uuid, carrier: Uuid) -> anyhow::Result<Answer> {
         self.asked.lock().unwrap().push((tenant, carrier));
+        let via = self.via.lock().unwrap().clone();
+        if let Some(client) = via {
+            return client.last_mile(tenant, carrier).await;
+        }
         let together = self.together.lock().unwrap().clone();
         if let Some(barrier) = together {
             barrier.wait().await;
@@ -1634,6 +1640,30 @@ async fn an_auto_rule_drops_a_closed_fallback_partner() {
     let sent = w.published(topics::HUB_DISPATCH_REQUESTED);
     assert_eq!(sent.len(), 2);
     assert!(sent.iter().all(|e| e["fallback_carrier_id"].is_null()), "{sent:?}");
+    w.db.drop_db().await;
+}
+
+#[tokio::test]
+async fn a_partner_carrier_does_not_know_does_not_block_the_container() {
+    let Some(w) = enforcing_world().await else { return };
+    w.route_zone("carrier").await;
+    let app = Router::new().route(
+        "/v1/internal/carriers/:carrier_id/services/last_mile",
+        axum::routing::get(|| async { Json(json!({"open": false, "reason": "unknown_partner", "partner": null})) }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let url = format!("http://{}", listener.local_addr().expect("addr"));
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    *w.partners.via.lock().unwrap() =
+        Some(Arc::new(CarrierPartnerCheck::new(url, INTERNAL.to_owned()).expect("client")));
+
+    let (container, st, body) = w.open_two().await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert_eq!(body["not_sent_to_partner"],
+        "This partner cannot take last mile work: unknown partner. The parcels went to your own drivers.");
+    assert_eq!(w.container_status(container).await, "deconsolidated");
+    assert_eq!(w.published(topics::HUB_DISPATCH_REQUESTED).len(), 2);
+    assert!(w.carrier_requests().is_empty());
     w.db.drop_db().await;
 }
 

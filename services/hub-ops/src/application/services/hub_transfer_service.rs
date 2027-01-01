@@ -429,6 +429,15 @@ impl HubTransferService {
             not_sent_to_partner: None,
         };
 
+        // Enforcing changes where these parcels go, so say so in either mode.
+        if route.routing_type == RoutingType::Carrier && route.carrier_id.is_none() {
+            tracing::warn!(
+                %tenant_id, hub_id = %container.destination_hub.inner(), zone = destination_zone,
+                at = "container_opening",
+                "carrier rule without a partner"
+            );
+        }
+
         route.not_sent_to_partner = match (route.routing_type, route.carrier_id) {
             (RoutingType::OwnDriver, _) | (RoutingType::Auto, None) => None,
             // A rule saved before a partner was required.

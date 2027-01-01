@@ -26,7 +26,8 @@ pub trait PartnerCheck: Send + Sync {
 struct LastMile {
     open: bool,
     reason: Option<String>,
-    partner: String,
+    /// Carrier has no name for a partner it does not know.
+    partner: Option<String>,
 }
 
 pub struct CarrierPartnerCheck {
@@ -61,7 +62,7 @@ impl PartnerCheck for CarrierPartnerCheck {
             return Ok(Answer::Open);
         }
         let reason = reason.ok_or_else(|| anyhow::anyhow!("carrier said closed without a reason"))?;
-        Ok(Answer::Closed { partner, reason })
+        Ok(Answer::Closed { partner: partner.unwrap_or_default(), reason })
     }
 }
 
@@ -121,6 +122,21 @@ mod tests {
             ask(&url).await.expect("answer"),
             Answer::Closed { partner: "Sample Partner".into(), reason: "proof_expired".into() },
         );
+    }
+
+    #[tokio::test]
+    async fn a_partner_carrier_cannot_name_is_still_an_answer() {
+        for body in [
+            r#"{"open":false,"reason":"unknown_partner","partner":null}"#,
+            r#"{"open":false,"reason":"unknown_partner"}"#,
+        ] {
+            let (url, _) = carrier(StatusCode::OK, body, Duration::ZERO).await;
+            assert_eq!(
+                ask(&url).await.expect("answer"),
+                Answer::Closed { partner: String::new(), reason: "unknown_partner".into() },
+                "{body}",
+            );
+        }
     }
 
     #[tokio::test]
