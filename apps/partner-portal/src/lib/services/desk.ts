@@ -3,12 +3,15 @@
  * save or a switch running. While one runs, no form is opened or closed and
  * nothing else starts, so that its answer is always shown where it was asked.
  */
-import type { ServiceName } from "@/lib/api/partner-services";
+import type { ServiceName, ServiceState } from "@/lib/api/partner-services";
 
 export interface Desk {
   opened: ServiceName | null;
   busy: ServiceName | null;
 }
+
+/** Only the company reopens a stopped service, so it takes nothing from the partner. */
+export const hasForm = (state: ServiceState): boolean => state !== "stopped";
 
 export const openForm = (desk: Desk, service: ServiceName): Desk => (desk.busy ? desk : { ...desk, opened: service });
 

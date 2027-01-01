@@ -14,7 +14,10 @@ export default function ServicesPage() {
   const [failed, setFailed] = useState(false);
 
   const reload = useCallback(async () => {
-    if (carrierId) setList(await partnerServicesApi.list(carrierId));
+    if (!carrierId) return;
+    setList(await partnerServicesApi.list(carrierId));
+    // A list read after a change also ends an earlier "could not be loaded".
+    setFailed(false);
   }, [carrierId]);
 
   const load = useCallback(() => {

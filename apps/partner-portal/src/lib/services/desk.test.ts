@@ -1,5 +1,5 @@
 import { describe, expect, it } from "@jest/globals";
-import { begin, closeForm, finish, openForm, saved, type Desk } from "./desk";
+import { begin, closeForm, finish, hasForm, openForm, saved, type Desk } from "./desk";
 
 const idle: Desk = { opened: "pickup", busy: null };
 const uploading: Desk = { opened: "pickup", busy: "pickup" };
@@ -24,5 +24,12 @@ describe("the desk", () => {
   it("closes only the form of the service that was saved", () => {
     expect(saved(idle, "pickup")).toEqual({ opened: null, busy: null });
     expect(saved({ opened: "freight", busy: null }, "pickup")).toEqual({ opened: "freight", busy: null });
+  });
+
+  it("has no form for a stopped service only", () => {
+    expect(hasForm("stopped")).toBe(false);
+    for (const state of ["not_offered", "draft", "waiting", "open", "sent_back", "paused", "expired"] as const) {
+      expect(hasForm(state)).toBe(true);
+    }
   });
 });

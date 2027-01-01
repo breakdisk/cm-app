@@ -1,6 +1,6 @@
 "use client";
 /** All services of a partner, sold and done, with the form of one at a time. */
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Check, Clock } from "lucide-react";
 import { useTranslations } from "next-intl";
 import { NeonBadge, type BadgeVariant } from "@/components/ui/neon-badge";
@@ -8,7 +8,7 @@ import { Button, FOCUS, Panel } from "@/components/store/ui";
 import { BADGE, useDay } from "./DocumentField";
 import { cn } from "@/lib/design-system/cn";
 import { ServiceForm, type Outcome } from "./ServiceForm";
-import { begin, closeForm, finish, openForm, saved, type Desk } from "@/lib/services/desk";
+import { begin, closeForm, finish, hasForm, openForm, saved, type Desk } from "@/lib/services/desk";
 import {
   beingChecked, endsSoon, groups,
   type Details, type Problem, type ServiceList, type ServiceName, type ServiceState, type ServiceView, type UploadInput,
@@ -45,6 +45,8 @@ export function ServicesView({ list, today, reloadFailed, onSave, onSwitch, onUp
   const now = useRef(desk);
   const [said, setSaid] = useState<Partial<Record<ServiceName, Said>>>({});
   const busy = desk.busy !== null;
+  // A save that met a newer version: its form may be gone once the list is shown.
+  const conflicted = useRef<ServiceName | null>(null);
 
   const move = (next: Desk) => { now.current = next; setDesk(next); };
   const say = (service: ServiceName, what: Said | undefined) => setSaid((all) => ({ ...all, [service]: what }));
@@ -57,12 +59,22 @@ export function ServicesView({ list, today, reloadFailed, onSave, onSwitch, onUp
     move(next);
   }
 
-  function close(service: ServiceName) {
+  // After the render that shows the newer list: the pressed button went with the form.
+  useEffect(() => {
+    const service = conflicted.current;
+    if (!service) return;
+    conflicted.current = null;
+    const view = list.services.find((s) => s.service === service);
+    if (view && !hasForm(view.state)) focusOn(service);
+  });
+
+  /** False = something is running and the form stays. */
+  function close(service: ServiceName): boolean {
     const next = closeForm(now.current);
-    if (next === now.current) return;
+    if (next === now.current) return false;
     say(service, undefined);
     move(next);
-    focusOn(service);
+    return true;
   }
 
   /** Runs one change of a service; "busy" means another is still running. */
@@ -97,6 +109,7 @@ export function ServicesView({ list, today, reloadFailed, onSave, onSwitch, onUp
       if (closed) focusOn(service);
     } else if (problem !== "busy" && problem.kind === "changed") {
       // The newer service may have no form, so the row says it too.
+      conflicted.current = service;
       say(service, problem);
     }
     return problem;
@@ -105,7 +118,7 @@ export function ServicesView({ list, today, reloadFailed, onSave, onSwitch, onUp
   function row(view: ServiceView) {
     const { service, state } = view;
     const name = t(`name.${service}`);
-    const formOpen = desk.opened === service && state !== "stopped";
+    const formOpen = desk.opened === service && hasForm(state);
     const words = said[service];
     const action = (label: string, onClick: () => void) => (
       <Button
@@ -206,7 +219,7 @@ export function ServicesView({ list, today, reloadFailed, onSave, onSwitch, onUp
               today={today}
               busy={busy}
               onUpload={(input) => run(service, () => onUpload(input))}
-              onClose={() => close(service)}
+              onClose={() => { if (close(service)) focusOn(service); }}
               onSave={(details, submit) => save(view, details, submit)}
             />
           )}
