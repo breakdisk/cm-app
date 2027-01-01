@@ -4,6 +4,7 @@ import { useId, useState } from "react";
 import { useLocale, useTranslations } from "next-intl";
 import { NeonBadge, type BadgeVariant } from "@/components/ui/neon-badge";
 import { Button, FIELD } from "@/components/store/ui";
+import { cn } from "@/lib/design-system/cn";
 import {
   ACCEPTED_TYPES, fileProblem, type DocumentState, type Problem, type ServiceDocument, type UploadInput,
 } from "@/lib/api/partner-services";
@@ -18,6 +19,9 @@ const KNOWN = [
 const TONE: Record<DocumentState, BadgeVariant> = {
   missing: "amber", waiting: "cyan", approved: "green", rejected: "red", expired: "red", unknown: "muted",
 };
+
+/** Letter spacing and a mono face break the joined letters of Arabic. */
+export const BADGE = "rtl:font-sans rtl:text-xs rtl:tracking-normal";
 
 const pad = (n: number) => String(n).padStart(2, "0");
 const isoDay = (d: Date) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
@@ -85,7 +89,7 @@ export function DocumentField({ doc, today, uploading, onUpload }: {
     <li className="space-y-3 rounded-lg border border-glass-border p-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <h5 className="min-w-0 text-sm font-medium text-white">{name}</h5>
-        <NeonBadge variant={TONE[doc.state]} className={doc.state === "unknown" ? "text-white/70" : undefined}>
+        <NeonBadge variant={TONE[doc.state]} className={cn(BADGE, doc.state === "unknown" && "text-white/70")}>
           {t(`docState.${doc.state}`)}
         </NeonBadge>
       </div>
@@ -131,7 +135,7 @@ export function DocumentField({ doc, today, uploading, onUpload }: {
           {doc.needs_end_date && (
             <label className="block min-w-0 space-y-1">
               <span className="text-xs text-white/60">{t("upload.endDate")}</span>
-              <input type="date" className={FIELD} min={isoDay(today)} value={expiry} onChange={(e) => setExpiry(e.target.value)} />
+              <input type="date" className={FIELD} min={isoDay(today)} max="9999-12-31" value={expiry} onChange={(e) => setExpiry(e.target.value)} />
             </label>
           )}
           <div className="sm:col-span-2">

@@ -12,7 +12,7 @@ export function ServiceNoticeView({ list, service }: { list: ServiceList; servic
   if (!list.enforced || !view?.closed_because) return null;
   return (
     <div role="note" className="flex flex-wrap items-center gap-x-3 rounded-lg border border-amber-signal/40 bg-amber-surface p-3 text-sm text-white">
-      <p className="min-w-0 flex-1">
+      <p className="min-w-0 flex-1 basis-64">
         <strong className="font-semibold">{t("notice.title", { service: t(`name.${service}`) })}</strong>{" "}
         {t("notice.body")}
       </p>

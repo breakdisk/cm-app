@@ -5,7 +5,8 @@ import { Check, Clock } from "lucide-react";
 import { useTranslations } from "next-intl";
 import { NeonBadge, type BadgeVariant } from "@/components/ui/neon-badge";
 import { Button, FOCUS, Panel } from "@/components/store/ui";
-import { useDay } from "./DocumentField";
+import { BADGE, useDay } from "./DocumentField";
+import { cn } from "@/lib/design-system/cn";
 import { ServiceForm } from "./ServiceForm";
 import {
   endsSoon, groups,
@@ -105,7 +106,7 @@ export function ServicesView({ list, today, onSave, onSwitch, onUpload, onRetry 
               <span className="text-sm text-white/60">{t("notOpenYet")}</span>
             ) : (
               state !== "not_offered" && (
-                <NeonBadge variant={TONE[state]} className={TONE[state] === "muted" ? "text-white/70" : undefined}>
+                <NeonBadge variant={TONE[state]} className={cn(BADGE, TONE[state] === "muted" && "text-white/70")}>
                   {t(`state.${state}`)}
                 </NeonBadge>
               )

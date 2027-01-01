@@ -32,6 +32,7 @@ import { NeonBadge } from "@/components/ui/neon-badge";
 import { CarrierProvider, useCarrier } from "@/contexts/carrier-context";
 import { useBranding } from "@/lib/branding";
 import { isOpenRoute } from "@/lib/api/partner-services";
+import { FOCUS } from "@/components/store/ui";
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -183,7 +184,7 @@ function PendingVerificationScreen() {
             While you wait
           </p>
           <ul className="space-y-1.5 text-xs text-white/50 font-mono">
-            <li>• <Link href="/services" className="inline-flex min-h-[44px] items-center text-amber-signal underline underline-offset-2">{t("pendingLink")}</Link></li>
+            <li>• <Link href="/services" className={cn("inline-flex min-h-[44px] items-center text-amber-signal underline underline-offset-2", FOCUS)}>{t("pendingLink")}</Link></li>
             <li>• Visit <Link href="/settings" className="text-amber-signal/80 hover:text-amber-signal underline underline-offset-2">Settings</Link> to complete your carrier profile</li>
             <li>• Prepare your rate cards for the rates page</li>
             <li>• Contact your account manager to expedite review</li>
