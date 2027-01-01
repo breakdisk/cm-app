@@ -34,6 +34,7 @@ pub trait HubRepository: Send + Sync {
 pub trait InductionRepository: Send + Sync {
     /// Every lookup is tenant-scoped in SQL: another tenant's row is `None`.
     async fn find_by_id(&self, id: &InductionId, tenant_id: &TenantId) -> anyhow::Result<Option<ParcelInduction>>;
+    /// The shipment's induction at a hub it has not left yet.
     async fn find_by_shipment(&self, shipment_id: Uuid, tenant_id: &TenantId) -> anyhow::Result<Option<ParcelInduction>>;
     async fn list_active(&self, hub_id: &HubId, tenant_id: &TenantId) -> anyhow::Result<Vec<ParcelInduction>>;
     async fn save(&self, induction: &ParcelInduction) -> anyhow::Result<()>;

@@ -571,5 +571,47 @@
   "restricted": {
     "message": "Your company can finish its current work but cannot take new orders.",
     "reason": "Reason: <v>{reason}</v>"
+  },
+  "containers": {
+    "title": "Container",
+    "allContainers": "All containers",
+    "route": "{from} to {to}",
+    "arrives": "arrives {date}",
+    "status": {
+      "planning": "Open",
+      "manifested": "Closed",
+      "loading": "Loading",
+      "sealed": "Sealed",
+      "in_transit": "In transit",
+      "arrived_at_port": "At port",
+      "customs": "In customs",
+      "released": "Released",
+      "deconsolidated": "Unpacked",
+      "delivered": "Delivered"
+    },
+    "scanTitle": "Scan boxes in",
+    "boxLabel": "Box label",
+    "loaded": "Loaded",
+    "notSaved": "Not saved. Scan it again.",
+    "noAnswer": "No answer from the server. Try again.",
+    "refusedTitle": "{count, plural, one {# box did not go in} other {# boxes did not go in}}",
+    "refusedHint": "Take each box out of the container, or scan it again.",
+    "removed": "Taken out",
+    "waiting": "{count, plural, one {# scan waiting} other {# scans waiting}}",
+    "close": "Close container",
+    "reopen": "Open again",
+    "depart": "Depart",
+    "takeOff": "Take off",
+    "back": "Back",
+    "onBoard": "On board: {boxes, plural, one {# box} other {# boxes}}, {shipments, plural, one {# shipment} other {# shipments}}",
+    "pallets": "{count, plural, one {Also # pallet} other {Also # pallets}}",
+    "empty": "Nothing is loaded yet.",
+    "boxes": "{count, plural, one {# box} other {# boxes}}",
+    "boxesOf": "{loaded} of {count, plural, one {# box} other {# boxes}}",
+    "departTitle": "Send the container off",
+    "departEffect": "Customers see their shipment as in transit. This cannot be undone.",
+    "eta": "Expected arrival (optional)",
+    "billOfLading": "Bill of lading (optional)",
+    "reference": "Transport reference (optional)"
   }
 }

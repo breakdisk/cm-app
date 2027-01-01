@@ -104,7 +104,12 @@ export interface ConfirmPlanBody {
 }
 
 export interface ScanPieceResult {
+  /** The parcel as the plan names it. */
   awb:          string;
+  /** All its boxes are in. Until then the plan does not count it. */
+  awb_complete:    boolean;
+  loaded_pieces:   number;
+  expected_pieces: number;
   loaded_count: number;
   total_count:  number;
   plan_status:  'confirmed' | 'loaded';

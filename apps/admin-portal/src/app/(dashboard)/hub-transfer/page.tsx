@@ -12,6 +12,7 @@
  * tenant-scoped server-side via the JWT; this page never sends tenant_id.
  */
 import { useCallback, useEffect, useMemo, useState } from "react";
+import Link from "next/link";
 import { AnimatePresence, motion } from "framer-motion";
 import { toast } from "sonner";
 import { variants } from "@/lib/design-system/tokens";
@@ -28,6 +29,8 @@ import {
   type ContainerSummary, type TransferManifest, type RoutingConfig,
   type HubLocation, type HubInventory, type RoutingType,
 } from "@/lib/api/hub-transfer";
+import { createContainerLoadingApi } from "@/lib/api/container-loading";
+import { DepartModal } from "@/components/containers/DepartModal";
 import { cn } from "@/lib/utils";
 
 type Tab = "board" | "customs" | "routing" | "inventory";
@@ -42,7 +45,7 @@ const TABS: { key: Tab; label: string; icon: typeof Container }[] = [
 const STATUS_TONE: Record<string, "green" | "amber" | "red" | "muted" | "cyan"> = {
   released: "green", deconsolidated: "green", delivered: "green",
   customs: "amber", arrived_at_port: "cyan", in_transit: "cyan",
-  manifested: "muted",
+  manifested: "muted", planning: "amber",
 };
 
 function shortId(id: string) { return id.slice(0, 8); }
@@ -224,6 +227,7 @@ function ContainerBoard({ hubId, hubs }: { hubId: string; hubs: Hub[] }) {
   const [busy, setBusy] = useState<string | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
   const [deconsolidateId, setDeconsolidateId] = useState<string | null>(null);
+  const [departing, setDeparting] = useState<ContainerSummary | null>(null);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -247,6 +251,8 @@ function ContainerBoard({ hubId, hubs }: { hubId: string; hubs: Hub[] }) {
   function nextAction(c: ContainerSummary): { label: string; run: () => void } | null {
     const customs = isCustomsMode(c.transport_mode);
     switch (c.status) {
+      case "manifested":
+        return { label: "Depart",         run: () => setDeparting(c) };
       case "in_transit":
         return customs
           ? { label: "Arrive at Port",    run: () => act(c.id, () => api.arriveAtPort(c.id),    "Arrived at port ✓") }
@@ -301,11 +307,21 @@ function ContainerBoard({ hubId, hubs }: { hubId: string; hubs: Hub[] }) {
                         <p className="mt-1 text-2xs font-mono text-white/40">
                           {c.awb_count ?? 0} AWB · {shortId(c.origin_hub_id)} → {shortId(c.destination_hub_id)}
                         </p>
+                        {(c.status === "planning" || c.status === "manifested") && (
+                          <Link
+                            href={`/hub-transfer/${c.id}`}
+                            aria-label={`${c.status === "planning" ? "Load" : "View boxes of"} container ${shortId(c.id)}`}
+                            className="mt-2 flex min-h-[44px] w-full items-center justify-center gap-1.5 rounded-lg border border-cyan-500/40 bg-cyan-500/10 px-2 text-xs font-semibold text-cyan-300 transition-colors hover:bg-cyan-500/20 focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-neon"
+                          >
+                            <PackageCheck size={13} aria-hidden />
+                            {c.status === "planning" ? "Load" : "View boxes"}
+                          </Link>
+                        )}
                         {next && (
                           <button
                             onClick={next.run}
                             disabled={busy === c.id}
-                            className="mt-2 flex w-full items-center justify-center gap-1.5 rounded-lg border border-cyan-500/40 bg-cyan-500/10 px-2 py-1.5 text-2xs font-semibold text-cyan-300 transition-colors hover:bg-cyan-500/20 disabled:opacity-40"
+                            className="mt-2 flex min-h-[44px] w-full items-center justify-center gap-1.5 rounded-lg border border-cyan-500/40 bg-cyan-500/10 px-2 text-xs font-semibold text-cyan-300 transition-colors hover:bg-cyan-500/20 disabled:opacity-40"
                           >
                             {busy === c.id ? <Loader2 size={11} className="animate-spin" /> : <ChevronRight size={11} />}
                             {next.label}
@@ -327,6 +343,13 @@ function ContainerBoard({ hubId, hubs }: { hubId: string; hubs: Hub[] }) {
             hubs={hubs}
             onClose={() => setCreateOpen(false)}
             onCreate={() => { setCreateOpen(false); load(); }}
+          />
+        )}
+        {departing && (
+          <DepartModal
+            view={departing}
+            onClose={() => setDeparting(null)}
+            onDepart={(departure) => createContainerLoadingApi().depart(departing.id, departure).finally(load)}
           />
         )}
         {deconsolidateId && (

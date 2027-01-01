@@ -176,37 +176,16 @@ impl ConsolidationPlanRepository for NoPlans {
     async fn upsert(&self, _: &ConsolidationPlan) -> anyhow::Result<ConsolidationPlan> { unimplemented!("reached plans") }
     async fn update_placements(&self, _: Uuid, _: Uuid, _: Value) -> anyhow::Result<ConsolidationPlan> { unimplemented!("reached plans") }
     async fn confirm(&self, _: Uuid, _: Uuid, _: Uuid) -> anyhow::Result<ConsolidationPlan> { unimplemented!("reached plans") }
-    async fn mark_loaded(&self, _: Uuid, _: Uuid) -> anyhow::Result<bool> { unimplemented!("reached plans") }
-    async fn insert_loading(&self, _: Uuid, _: Uuid, _: &str, _: Option<Uuid>) -> anyhow::Result<bool> { unimplemented!("reached plans") }
-    async fn loading_count(&self, _: Uuid, _: Uuid) -> anyhow::Result<i64> { unimplemented!("reached plans") }
 }
 
 /// The direct-SQL container surface used by the HTTP handlers.
-struct FakeOps { rows: Vec<ContainerRow>, w: Arc<Counters> }
+struct FakeOps { w: Arc<Counters> }
 #[async_trait::async_trait]
 impl ContainerOps for FakeOps {
-    async fn find_by_id(&self, id: Uuid, t: Uuid) -> anyhow::Result<Option<ContainerRow>> {
-        Ok(self.rows.iter().find(|r| r.id == id && r.tenant_id == t).map(|r| ContainerRow {
-            id: r.id, tenant_id: r.tenant_id, status: r.status.clone(),
-            departed_at: r.departed_at, estimated_arrival: r.estimated_arrival,
-            master_awbs: r.master_awbs.clone(),
-        }))
-    }
-    async fn shipment_ids_for_container(&self, _: Uuid, _: Uuid) -> anyhow::Result<Vec<Uuid>> { Ok(vec![]) }
-    async fn mark_departed(&self, id: Uuid, t: Uuid, _: Option<chrono::DateTime<chrono::Utc>>) -> anyhow::Result<()> {
-        if self.rows.iter().any(|r| r.id == id && r.tenant_id == t) { self.w.note("ops.depart"); Ok(()) }
-        else { anyhow::bail!("not found") }
-    }
     async fn create(&self, _: Uuid, _: Uuid, _: &str, _: Uuid, _: Uuid, _: Option<&str>) -> anyhow::Result<()> {
         self.w.note("ops.create"); Ok(())
     }
     async fn resolve_awbs_to_shipment_ids(&self, _: Uuid, _: &[String]) -> anyhow::Result<Vec<Uuid>> { Ok(vec![]) }
-    async fn add_pallet(&self, _: Uuid, _: Uuid, _: Uuid, _: &[String]) -> anyhow::Result<()> { self.w.note("ops.add_pallet"); Ok(()) }
-    async fn add_loose_piece(&self, _: Uuid, _: Uuid, _: &str, _: &str) -> anyhow::Result<()> { self.w.note("ops.add_loose"); Ok(()) }
-    async fn finalise(&self, id: Uuid, t: Uuid) -> anyhow::Result<()> {
-        if self.rows.iter().any(|r| r.id == id && r.tenant_id == t) { self.w.note("ops.finalise"); Ok(()) }
-        else { anyhow::bail!("not found") }
-    }
     async fn store_held_awbs(&self, _: Uuid, _: Load<'_>) -> anyhow::Result<Vec<String>> { Ok(vec![]) }
     async fn delete_planning(&self, _: Uuid, _: Uuid) -> anyhow::Result<()> { self.w.note("ops.delete"); Ok(()) }
 }
@@ -248,11 +227,6 @@ fn world() -> World {
         owner.clone(), logisticos_types::HubId::from_uuid(hub.id.inner()), location.id,
         InventoryUnit::Consolidated(pallet.id.clone()), Uuid::new_v4(),
     );
-    let row = ContainerRow {
-        id: container.id.inner(), tenant_id: owner.inner(), status: "manifested".into(),
-        departed_at: None, estimated_arrival: None, master_awbs: vec![],
-    };
-
     let ids = (hub.id.inner(), pallet.id.inner(), container.id.inner(), location.id, inventory.id);
     let hub_repo: Arc<dyn HubRepository> = Arc::new(FakeHubs { hubs: vec![hub], w: w.clone() });
     let pallet_repo: Arc<dyn PalletRepository> = Arc::new(FakePallets { items: vec![pallet], w: w.clone() });
@@ -262,7 +236,7 @@ fn world() -> World {
 
     let state = AppState {
         svc: Arc::new(HubService::new(hub_repo.clone(), Arc::new(FakeInductions))),
-        containers: Arc::new(FakeOps { rows: vec![row], w: w.clone() }),
+        containers: Arc::new(FakeOps { w: w.clone() }),
         consolidation_svc: Arc::new(ConsolidationService::new(Arc::new(NoSpecs), Arc::new(NoPlans), bc.clone())),
         pallet_svc: Arc::new(PalletService::new(pallet_repo.clone(), ctr_repo.clone(), kafka.clone())),
         hub_transfer_svc: Arc::new(HubTransferService::new(
@@ -276,10 +250,17 @@ fn world() -> World {
             Arc::new(NoStores),
         )),
         hub_broadcaster: bc,
-        kafka,
-        payments_url: String::new(),
-        pod_url: String::new(),
-        order_intake_url: String::new(),
+        gates: Gates::default(),
+        dock: Dock {
+            loading: Arc::new(ContainerLoading::new(
+                sqlx::postgres::PgPoolOptions::new()
+                    .connect_lazy("postgres://unused@127.0.0.1:1/unused")
+                    .expect("lazy pool"),
+                Gates::default(),
+            )),
+            screens: HubBroadcaster::new(),
+            events: Arc::new(KafkaProducer::new("127.0.0.1:1").expect("producer")),
+        },
         store_parcels: Arc::new(crate::store_parcels::StoreParcels::new(
             sqlx::postgres::PgPoolOptions::new()
                 .connect_lazy("postgres://unused@127.0.0.1:1/unused")
@@ -487,12 +468,15 @@ fn write_cases(w: &World) -> Vec<(&'static str, String, Option<Value>)> {
         ("POST", format!("/v1/consolidation/plans/{id}/confirm"), Some(json!({"destination_hub_id": hub, "transport_mode": "road"}))),
         ("POST", format!("/v1/consolidation/plans/{id}/scan"), Some(json!({"awb": "a"}))),
         ("POST", "/v1/hubs".into(), Some(json!({"name": "h", "address": "a", "lat": 0.0, "lng": 0.0, "capacity": 1, "serving_zones": []}))),
+        ("POST", format!("/v1/containers/{ctr}/load-loose-piece"), Some(json!({"piece_awb": "a", "master_awb": "b"}))),
+        ("POST", format!("/v1/containers/{ctr}/pieces"), Some(json!({"awb": "a"}))),
+        ("POST", format!("/v1/containers/{ctr}/unload"), Some(json!({"awb": "a"}))),
         ("PUT",  format!("/v1/containers/{ctr}/depart"), Some(json!({}))),
         ("POST", format!("/v1/containers/{ctr}/finalise"), None),
         ("POST", format!("/v1/containers/{ctr}/load-pallet"), Some(json!({"pallet_id": pallet, "master_awbs": []}))),
-        ("POST", format!("/v1/containers/{ctr}/load-loose-piece"), Some(json!({"piece_awb": "a", "master_awb": "b"}))),
-        ("POST", format!("/v1/pallets/{pallet}/seal"), None),
         ("POST", format!("/v1/pallets/{pallet}/load"), Some(json!({"container_id": ctr}))),
+        ("POST", format!("/v1/containers/{ctr}/reopen"), None),
+        ("POST", format!("/v1/pallets/{pallet}/seal"), None),
         ("POST", format!("/v1/containers/{ctr}/arrive"), None),
         ("POST", format!("/v1/containers/{ctr}/arrive-at-port"), Some(json!({}))),
         ("POST", format!("/v1/containers/{ctr}/enter-customs"), Some(json!({}))),
@@ -511,8 +495,9 @@ fn write_cases(w: &World) -> Vec<(&'static str, String, Option<Value>)> {
 }
 
 /// Cases at the head of `write_cases` that are not hub-scoped (specs, hub
-/// creation, ...) and so have no "foreign tenant" form.
-const NON_TENANT_CASES: usize = 9;
+/// creation, ...) and so have no "foreign tenant" form, or that need a database
+/// (loading: see `bootstrap_loading_tests.rs`).
+const NON_TENANT_CASES: usize = 17;
 
 #[tokio::test]
 async fn foreign_tenant_writes_are_404_and_write_nothing() {
@@ -539,7 +524,7 @@ async fn partner_bound_token_is_403_on_every_mutating_route_and_writes_nothing()
     ).with_partner(Some(Uuid::new_v4()));
     let tok = w.jwt.issue_access_token(claims).expect("token");
     let cases = write_cases(&w);
-    assert!(cases.len() >= 29, "route list shrank: {}", cases.len());
+    assert!(cases.len() >= 32, "route list shrank: {}", cases.len());
     for (m, uri, body) in cases {
         let mut req = Request::builder().method(m).uri(&uri)
             .header(header::AUTHORIZATION, format!("Bearer {tok}"));
@@ -571,19 +556,11 @@ fn clear_customs_tenant_code_comes_from_the_jwt_not_the_body() {
     assert!(none.details.is_empty());
 }
 
-/// The body-supplied ids must be checked too: the container is the caller's
-/// but the pallet is not, and the hubs on a new container are not.
+/// The body-supplied ids must be checked too: the hubs on a new container are
+/// not the caller's. (A pallet that is not: `bootstrap_loading_tests.rs`.)
 #[tokio::test]
 async fn foreign_ids_inside_an_own_request_are_404() {
     let w = world();
-    let x = stranger();
-    // x owns nothing, so seed x its own container via a second world is overkill:
-    // use the owner's container id with the owner token and a foreign pallet id.
-    let st = call(
-        &w, "POST", &format!("/v1/containers/{}/load-pallet", w.container), w.owner,
-        Some(json!({"pallet_id": Uuid::new_v4(), "master_awbs": []})),
-    ).await;
-    assert_eq!(st, StatusCode::NOT_FOUND);
     let st = call(
         &w, "POST", "/v1/containers", w.owner,
         Some(json!({"transport_mode": "road", "origin_hub_id": w.hub, "destination_hub_id": Uuid::new_v4()})),
@@ -594,15 +571,12 @@ async fn foreign_ids_inside_an_own_request_are_404() {
         Some(json!({"inventory_id": w.inventory, "to_location_id": Uuid::new_v4()})),
     ).await;
     assert_eq!(st, StatusCode::NOT_FOUND);
-    let _ = x;
     assert_eq!(w.w.count(), 0, "{:?}", w.w.writes.lock().unwrap());
 }
 
 #[tokio::test]
-async fn owner_can_still_mutate_own_container() {
+async fn owner_can_still_move_own_inventory() {
     let w = world();
-    assert_eq!(call(&w, "POST", &format!("/v1/containers/{}/finalise", w.container), w.owner, None).await, StatusCode::OK);
-    assert_eq!(w.w.writes.lock().unwrap().as_slice(), ["ops.finalise"]);
     let st = call(
         &w, "POST", "/v1/hub-transfer/inventory/move", w.owner,
         Some(json!({"inventory_id": w.inventory, "to_location_id": w.location})),
@@ -704,6 +678,8 @@ fn sql_literals(src: &str) -> Vec<String> {
 fn every_hub_ops_statement_mentions_tenant_id() {
     let files = [
         ("bootstrap.rs", include_str!("bootstrap.rs")),
+        ("container_loading/service.rs", include_str!("container_loading/service.rs")),
+        ("container_loading/held.rs", include_str!("container_loading/held.rs")),
         ("infrastructure/db/mod.rs", include_str!("infrastructure/db/mod.rs")),
         ("infrastructure/db/hub_transfer.rs", include_str!("infrastructure/db/hub_transfer.rs")),
     ];
