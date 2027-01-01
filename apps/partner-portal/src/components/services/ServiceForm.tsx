@@ -5,7 +5,7 @@ import { useTranslations } from "next-intl";
 import { Button, FIELD, FOCUS } from "@/components/store/ui";
 import { DocumentField, useDocumentName } from "./DocumentField";
 import {
-  canSend, type Country, type Details, type Mode, type Problem, type ServiceView, type UploadInput,
+  canSend, citiesProblem, type Country, type Details, type Mode, type Problem, type ServiceView, type UploadInput,
 } from "@/lib/api/partner-services";
 
 const MODES: Mode[] = ["road", "sea", "air"];
@@ -43,12 +43,14 @@ export function ServiceForm({ view, today, busy, onSave, onUpload, onClose }: {
   const freight = view.service === "freight";
   const details: Details = {
     country,
-    cities: needsCities ? cities.split(/[,،\n]/).map((c) => c.trim()).filter(Boolean) : [],
+    cities: needsCities ? [...new Set(cities.split(/[,،\n]/).map((c) => c.trim()).filter(Boolean))] : [],
     modes: freight ? modes : [],
     routes: freight ? routes.trim() : "",
   };
   const asked = view.documents.filter((d) => d.country === country);
-  const missing = canSend(view, details);
+  // Over the limits not even a draft is kept, so this is said before anything else.
+  const limit = citiesProblem(details.cities);
+  const missing = limit ?? canSend(view, details);
   const missingText = missing === null ? null
     : missing.startsWith("document:")
       ? t("missing.document", {
@@ -60,7 +62,7 @@ export function ServiceForm({ view, today, busy, onSave, onUpload, onClose }: {
   const name = t(`name.${view.service}`);
 
   async function save(submit: boolean) {
-    if (busy || (submit && missing !== null)) return;
+    if (busy || limit !== null || (submit && missing !== null)) return;
     setProblem(null);
     const failed = await onSave(details, submit);
     if (failed !== "busy") setProblem(failed);
@@ -184,7 +186,12 @@ export function ServiceForm({ view, today, busy, onSave, onUpload, onClose }: {
           {t("action.send")}
         </Button>
         {draft && (
-          <Button className={inactive} aria-disabled={busy} onClick={() => void save(false)}>{t("action.saveDraft")}</Button>
+          <Button
+            className={inactive}
+            aria-disabled={busy || limit !== null}
+            aria-describedby={limit ? `${id}-missing` : undefined}
+            onClick={() => void save(false)}
+          >{t("action.saveDraft")}</Button>
         )}
         <Button className={inactive} aria-disabled={busy} onClick={onClose}>{t("action.close")}</Button>
       </div>

@@ -77,6 +77,9 @@ export type Problem = { kind: "changed" } | { kind: "failed"; detail: string };
 export const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
 export const ACCEPTED_TYPES = ["image/jpeg", "image/png", "image/webp", "application/pdf"];
 export const EXPIRY_WARNING_DAYS = 30;
+/** The server's limits; it refuses more, even on a draft. */
+export const MAX_CITIES = 50;
+export const MAX_CITY_CHARS = 80;
 
 const services = (carrierId: string) => `/v1/carriers/${carrierId}/services`;
 
@@ -96,16 +99,20 @@ export const partnerServicesApi = {
     return data.data;
   },
 
-  async save(carrierId: string, service: ServiceName, body: SaveBody): Promise<void> {
-    await createApiClient().put(`${services(carrierId)}/${service}`, body);
+  /** Each change answers with the service as it now is. */
+  async save(carrierId: string, service: ServiceName, body: SaveBody): Promise<ServiceView> {
+    const { data } = await createApiClient().put<ServiceView>(`${services(carrierId)}/${service}`, body);
+    return data;
   },
 
-  async pause(carrierId: string, service: ServiceName, version: number): Promise<void> {
-    await createApiClient().post(`${services(carrierId)}/${service}/pause`, { version });
+  async pause(carrierId: string, service: ServiceName, version: number): Promise<ServiceView> {
+    const { data } = await createApiClient().post<ServiceView>(`${services(carrierId)}/${service}/pause`, { version });
+    return data;
   },
 
-  async resume(carrierId: string, service: ServiceName, version: number): Promise<void> {
-    await createApiClient().post(`${services(carrierId)}/${service}/resume`, { version });
+  async resume(carrierId: string, service: ServiceName, version: number): Promise<ServiceView> {
+    const { data } = await createApiClient().post<ServiceView>(`${services(carrierId)}/${service}/resume`, { version });
+    return data;
   },
 
   /** Resolves only once the server has kept the file. */
@@ -133,14 +140,41 @@ export function groups(all: ServiceView[]): { sell: ServiceView[]; do: ServiceVi
   };
 }
 
+/** The list with one service replaced by the server's newer view of it. */
+export function withService(list: ServiceList, view: ServiceView): ServiceList {
+  return { ...list, services: list.services.map((s) => (s.service === view.service ? view : s)) };
+}
+
+export function citiesProblem(cities: string[]): "cities_too_many" | "city_too_long" | null {
+  if (cities.length > MAX_CITIES) return "cities_too_many";
+  return cities.some((c) => [...c].length > MAX_CITY_CHARS) ? "city_too_long" : null;
+}
+
+/**
+ * Whether the ending proof was replaced and only the company's check is owed:
+ * something waits, nothing is needed, and no approved document ends by the
+ * service's end date.
+ */
+export function beingChecked(view: ServiceView): boolean {
+  const asked = view.documents.filter((d) => d.country === view.details.country);
+  const ending = (d: ServiceDocument) => !!d.expiry_date && !!view.valid_until && d.expiry_date <= view.valid_until;
+  return asked.some((d) => d.state === "waiting")
+    && asked.every((d) => d.state === "waiting" || (d.state === "approved" && !ending(d)));
+}
+
 /**
  * The first thing still missing before the service can be sent, or null:
- * `country`, `cities`, `freight`, `documents_unknown` or `document:<code>`.
+ * `country`, `cities`, `cities_too_many`, `city_too_long`, `freight`,
+ * `documents_unknown` or `document:<code>`.
  * Only the documents of the chosen country count.
  */
 export function canSend(view: ServiceView, details: Details): string | null {
   if (!details.country) return "country";
-  if ((view.service === "pickup" || view.service === "last_mile") && details.cities.length === 0) return "cities";
+  if (view.service === "pickup" || view.service === "last_mile") {
+    if (details.cities.length === 0) return "cities";
+    const over = citiesProblem(details.cities);
+    if (over) return over;
+  }
   if (view.service === "freight" && (details.modes.length === 0 || !details.routes.trim())) return "freight";
   const asked = view.documents.filter((d) => d.country === details.country);
   if (asked.some((d) => d.state === "unknown")) return "documents_unknown";
@@ -182,7 +216,9 @@ export async function perform(action: () => Promise<void>, reload: () => Promise
     await action();
   } catch (e) {
     const { status, message } = e as { status?: number; message?: string };
-    if (status !== 409) return { kind: "failed", detail: message ?? "" };
+    // Only a refusal of what was sent is worth repeating; the rest is for programmers.
+    const detail = status === 422 ? (message ?? "").replace(/^(Validation failed|Business rule violation): /, "") : "";
+    if (status !== 409) return { kind: "failed", detail };
     await refresh();
     return { kind: "changed" };
   }

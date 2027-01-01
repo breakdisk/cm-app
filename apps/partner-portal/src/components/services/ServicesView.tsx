@@ -10,7 +10,7 @@ import { cn } from "@/lib/design-system/cn";
 import { ServiceForm, type Outcome } from "./ServiceForm";
 import { begin, closeForm, finish, openForm, saved, type Desk } from "@/lib/services/desk";
 import {
-  endsSoon, groups,
+  beingChecked, endsSoon, groups,
   type Details, type Problem, type ServiceList, type ServiceName, type ServiceState, type ServiceView, type UploadInput,
 } from "@/lib/api/partner-services";
 
@@ -31,9 +31,11 @@ const INACTIVE = "aria-disabled:cursor-not-allowed aria-disabled:opacity-40";
 
 const heading = (service: ServiceName) => `service-${service}`;
 
-export function ServicesView({ list, today, onSave, onSwitch, onUpload, onRetry }: ServiceActions & {
+export function ServicesView({ list, today, reloadFailed, onSave, onSwitch, onUpload, onRetry }: ServiceActions & {
   list: ServiceList;
   today: Date;
+  /** Reading the list again did not work; the one shown is the last one read. */
+  reloadFailed?: boolean;
   onRetry: () => void;
 }) {
   const t = useTranslations("services");
@@ -79,7 +81,10 @@ export function ServicesView({ list, today, onSave, onSwitch, onUpload, onRetry 
     if (now.current.busy) return;
     say(view.service, undefined);
     const problem = await run(view.service, () => onSwitch(view, to));
-    if (problem !== "busy") say(view.service, problem ?? undefined);
+    if (problem === "busy") return;
+    say(view.service, problem ?? undefined);
+    // The pressed button is replaced by the other one.
+    if (!problem || problem.kind === "changed") focusOn(view.service);
   }
 
   async function save(view: ServiceView, details: Details, submit: boolean): Promise<Outcome> {
@@ -90,6 +95,9 @@ export function ServicesView({ list, today, onSave, onSwitch, onUpload, onRetry 
       move(saved(now.current, service));
       say(service, { kind: submit ? "sent" : "saved" });
       if (closed) focusOn(service);
+    } else if (problem !== "busy" && problem.kind === "changed") {
+      // The newer service may have no form, so the row says it too.
+      say(service, problem);
     }
     return problem;
   }
@@ -116,6 +124,7 @@ export function ServicesView({ list, today, onSave, onSwitch, onUpload, onRetry 
       : approved ? t(view.carried_over || state === "expired" ? "action.addDocuments" : "action.change")
       : null;
     const ending = state !== "expired" && endsSoon(view.valid_until, today);
+    const checked = beingChecked(view);
 
     return (
       <li key={service}>
@@ -155,9 +164,11 @@ export function ServicesView({ list, today, onSave, onSwitch, onUpload, onRetry 
 
           {view.carried_over && <p className="text-sm text-white/70">{t("carriedOver")}</p>}
           {state === "expired" && view.valid_until && (
-            <p className="text-sm text-red-signal">{t("ranOut", { date: day(view.valid_until) })}</p>
+            <p className="text-sm text-red-signal">{t(checked ? "ranOutChecked" : "ranOut", { date: day(view.valid_until) })}</p>
           )}
-          {ending && view.valid_until && <p className="text-sm text-amber-signal">{t("endsSoon", { date: day(view.valid_until) })}</p>}
+          {ending && view.valid_until && (
+            <p className="text-sm text-amber-signal">{t(checked ? "endsSoonChecked" : "endsSoon", { date: day(view.valid_until) })}</p>
+          )}
           {!ending && state !== "expired" && view.valid_until && (
             <p className="text-sm text-white/60">{t("endsOn", { date: day(view.valid_until) })}</p>
           )}
@@ -183,7 +194,7 @@ export function ServicesView({ list, today, onSave, onSwitch, onUpload, onRetry 
           <p role="status" className={words?.kind === "sent" || words?.kind === "saved" ? "text-sm text-green-signal" : "sr-only"}>
             {words?.kind === "sent" || words?.kind === "saved" ? t(`form.${words.kind}`) : ""}
           </p>
-          {(words?.kind === "changed" || words?.kind === "failed") && (
+          {!formOpen && (words?.kind === "changed" || words?.kind === "failed") && (
             <p role="alert" className="text-sm text-red-signal">
               {t(`problem.${words.kind}`)} {words.kind === "failed" && <bdi>{words.detail}</bdi>}
             </p>
@@ -211,6 +222,12 @@ export function ServicesView({ list, today, onSave, onSwitch, onUpload, onRetry 
       <p className="text-sm text-white/70">{t("intro")}</p>
       {!list.partner_active && (
         <p className="rounded-lg border border-amber-signal/30 bg-amber-surface p-3 text-sm text-white">{t("beforeActivation")}</p>
+      )}
+      {reloadFailed && (
+        <div role="alert" className="flex flex-wrap items-center gap-3 rounded-lg border border-red-signal/30 bg-red-surface p-3 text-sm text-white">
+          <span className="min-w-0 flex-1">{t("loadFailed")}</span>
+          <Button onClick={onRetry}>{t("retry")}</Button>
+        </div>
       )}
       {!list.documents_available && (
         <div role="alert" className="flex flex-wrap items-center gap-3 rounded-lg border border-amber-signal/30 bg-amber-surface p-3 text-sm text-white">

@@ -1,6 +1,6 @@
 import { beforeAll, beforeEach, describe, expect, it, jest } from "@jest/globals";
 import {
-  canSend, endsSoon, fileProblem, groups, isOpenRoute, perform,
+  beingChecked, canSend, endsSoon, fileProblem, groups, isOpenRoute, perform, withService,
   type Details, type ServiceDocument, type ServiceName, type ServiceView,
 } from "@/lib/api/partner-services";
 
@@ -65,6 +65,42 @@ describe("canSend", () => {
   });
 });
 
+describe("the limits on cities", () => {
+  const many = (n: number) => Array.from({ length: n }, (_, i) => `City ${i}`);
+  it("allows 50 names of 80 characters, and no more", () => {
+    const pickup = view("pickup");
+    expect(canSend(pickup, details({ cities: many(50) }))).toBeNull();
+    expect(canSend(pickup, details({ cities: many(51) }))).toBe("cities_too_many");
+    expect(canSend(pickup, details({ cities: ["x".repeat(80)] }))).toBeNull();
+    expect(canSend(pickup, details({ cities: ["x".repeat(81)] }))).toBe("city_too_long");
+  });
+});
+
+describe("beingChecked", () => {
+  const ends = (code: string, state: ServiceDocument["state"], expiry: string | null) => ({ ...doc(code, state), expiry_date: expiry });
+  const pickup = (documents: ServiceDocument[]): ServiceView => ({
+    ...view("pickup", documents), state: "open", valid_until: "2027-01-20", details: details(),
+  });
+
+  it("is true once the ending document was replaced and the new one waits", () => {
+    expect(beingChecked(pickup([ends("PH_A", "approved", null), ends("PH_B", "waiting", "2028-01-01")]))).toBe(true);
+  });
+
+  it("is false while the ending document stands, or one is still needed", () => {
+    expect(beingChecked(pickup([ends("PH_A", "waiting", "2028-01-01"), ends("PH_B", "approved", "2027-01-20")]))).toBe(false);
+    expect(beingChecked(pickup([ends("PH_A", "waiting", "2028-01-01"), ends("PH_B", "expired", "2027-01-01")]))).toBe(false);
+    expect(beingChecked(pickup([ends("PH_A", "approved", "2027-01-20")]))).toBe(false);
+  });
+});
+
+describe("withService", () => {
+  it("puts the server's view in place of the old one", () => {
+    const list = { partner_active: true, enforced: false, documents_available: true, services: [view("pickup"), view("freight")] };
+    const next = withService(list, { ...view("pickup"), version: 4, state: "waiting" });
+    expect(next.services.map((s) => [s.service, s.version])).toEqual([["pickup", 4], ["freight", 0]]);
+  });
+});
+
 describe("the gate", () => {
   it("lets a partner waiting for activation open /services", () => {
     expect(isOpenRoute("/services", "pending_verification")).toBe(true);
@@ -106,9 +142,14 @@ describe("perform", () => {
     expect(reload).toHaveBeenCalledTimes(1);
   });
 
-  it("keeps the server's words for other refusals and does not reload", async () => {
-    const problem = await perform(() => Promise.reject({ status: 422, message: "Add at most 50 cities." }), reload);
-    expect(problem).toEqual({ kind: "failed", detail: "Add at most 50 cities." });
+  it("keeps the server's words for a refusal only, without its prefix", async () => {
+    const said = (status: number | undefined, message: string) =>
+      perform(() => Promise.reject({ status, message }), reload);
+    expect(await said(422, "Business rule violation: Add at least one city.")).toEqual({ kind: "failed", detail: "Add at least one city." });
+    expect(await said(422, "Validation failed: Add at most 50 cities.")).toEqual({ kind: "failed", detail: "Add at most 50 cities." });
+    for (const [status, message] of [[500, "Internal error"], [503, "Service unavailable: x"], [undefined, "Network Error"], [undefined, "timeout of 120000ms exceeded"]] as const) {
+      expect(await said(status, message)).toEqual({ kind: "failed", detail: "" });
+    }
     expect(reload).not.toHaveBeenCalled();
   });
 
@@ -124,9 +165,10 @@ describe("perform", () => {
 
 describe("partnerServicesApi", () => {
   it("sends the version that was loaded", async () => {
-    put.mockResolvedValue({ data: {} });
+    put.mockResolvedValue({ data: { version: 4 } });
     post.mockResolvedValue({ data: {} });
-    await partnerServicesApi.save("c1", "pickup", { version: 3, details: details(), submit: true });
+    await expect(partnerServicesApi.save("c1", "pickup", { version: 3, details: details(), submit: true }))
+      .resolves.toEqual({ version: 4 });
     await partnerServicesApi.pause("c1", "pickup", 4);
     await partnerServicesApi.resume("c1", "pickup", 5);
     expect(put).toHaveBeenCalledWith("/v1/carriers/c1/services/pickup", { version: 3, details: details(), submit: true });

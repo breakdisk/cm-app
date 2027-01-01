@@ -339,6 +339,8 @@
     "endsOn": "Proof ends on {date}",
     "endsSoon": "Your proof ends on {date}. Upload the new one before then.",
     "ranOut": "Your proof ran out on {date}. Upload a new one.",
+    "ranOutChecked": "Your proof ran out on {date}. Your new document is being checked.",
+    "endsSoonChecked": "Your proof ends on {date}. Your new document is being checked.",
     "carriedOver": "Approved before proof was asked",
     "changeWaiting": "Your change is waiting for approval.",
     "reason": "Your company wrote:",
@@ -400,6 +402,8 @@
       "failed": "The file was not received. Try again."
     },
     "missing": {
+      "cities_too_many": "Add at most 50 cities.",
+      "city_too_long": "A city name can have at most 80 characters.",
       "country": "Choose a country.",
       "cities": "Add at least one city.",
       "freight": "Choose road, sea or air, and write your routes.",

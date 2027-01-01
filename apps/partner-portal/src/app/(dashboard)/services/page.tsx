@@ -5,7 +5,7 @@ import { useTranslations } from "next-intl";
 import { Button } from "@/components/store/ui";
 import { ServicesView } from "@/components/services/ServicesView";
 import { useCarrier } from "@/contexts/carrier-context";
-import { partnerServicesApi, perform, type ServiceList } from "@/lib/api/partner-services";
+import { partnerServicesApi, perform, withService, type ServiceList, type ServiceView } from "@/lib/api/partner-services";
 
 export default function ServicesPage() {
   const t = useTranslations("services");
@@ -38,14 +38,17 @@ export default function ServicesPage() {
   }
 
   const id = carrierId!;
+  // The server's answer is shown at once, also when the list cannot be read again.
+  const apply = (view: ServiceView) => setList((all) => all && withService(all, view));
   return (
     <ServicesView
       list={list}
       today={new Date()}
+      reloadFailed={failed}
       onRetry={load}
       onSave={(view, details, submit) =>
-        perform(() => partnerServicesApi.save(id, view.service, { version: view.version, details, submit }), reload)}
-      onSwitch={(view, to) => perform(() => partnerServicesApi[to](id, view.service, view.version), reload)}
+        perform(async () => apply(await partnerServicesApi.save(id, view.service, { version: view.version, details, submit })), reload)}
+      onSwitch={(view, to) => perform(async () => apply(await partnerServicesApi[to](id, view.service, view.version)), reload)}
       onUpload={(input) => perform(() => partnerServicesApi.upload(input), reload)}
     />
   );

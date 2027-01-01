@@ -1,9 +1,9 @@
 "use client";
 /** One document a service asks for: where it stands, and its upload. */
-import { useId, useState } from "react";
+import { useId, useRef, useState } from "react";
 import { useLocale, useTranslations } from "next-intl";
 import { NeonBadge, type BadgeVariant } from "@/components/ui/neon-badge";
-import { Button, FIELD } from "@/components/store/ui";
+import { Button, FIELD, FOCUS } from "@/components/store/ui";
 import { cn } from "@/lib/design-system/cn";
 import {
   ACCEPTED_TYPES, fileProblem, type DocumentState, type ServiceDocument, type UploadInput,
@@ -54,6 +54,8 @@ export function DocumentField({ doc, today, busy, uploading, onUpload }: {
   const day = useDay();
   const name = useDocumentName()(doc);
   const id = useId();
+  // Takes the keyboard focus when the button that had it goes away.
+  const title = useRef<HTMLHeadingElement>(null);
   const [another, setAnother] = useState(false);
   const [file, setFile] = useState<File | null>(null);
   const [number, setNumber] = useState("");
@@ -86,12 +88,13 @@ export function DocumentField({ doc, today, busy, uploading, onUpload }: {
     setExpiry("");
     setAnother(false);
     setReceived(true);
+    title.current?.focus();
   }
 
   return (
     <li className="space-y-3 rounded-lg border border-glass-border p-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <h5 className="min-w-0 text-sm font-medium text-white">{name}</h5>
+        <h5 ref={title} tabIndex={-1} className={`min-w-0 text-sm font-medium text-white ${FOCUS}`}>{name}</h5>
         <NeonBadge variant={TONE[doc.state]} className={cn(BADGE, doc.state === "unknown" && "text-white/70")}>
           {t(`docState.${doc.state}`)}
         </NeonBadge>
@@ -107,7 +110,7 @@ export function DocumentField({ doc, today, busy, uploading, onUpload }: {
       </p>
 
       {replaceable && !another && (
-        <Button onClick={() => setAnother(true)} aria-label={t("actionFor", { action: t("action.replace"), service: name })}>
+        <Button onClick={() => { setAnother(true); title.current?.focus(); }} aria-label={t("actionFor", { action: t("action.replace"), service: name })}>
           {t("action.replace")}
         </Button>
       )}

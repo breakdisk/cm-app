@@ -97,7 +97,43 @@ describe("ServicesView", () => {
   });
 });
 
+describe("a replacement that waits for the check", () => {
+  const replaced = [doc("PH_PARTNER_GOODS_INSURANCE", "waiting", { expiry_date: "2028-01-01" })];
+  const pickup = (state: "open" | "expired", valid_until: string) =>
+    page(list([view("pickup", { state, version: 2, valid_until, documents: replaced })]));
+
+  it("asks for no new upload", () => {
+    const ending = pickup("open", "2027-01-20");
+    expect(ending).toContain("being checked");
+    expect(ending).not.toContain("Upload the new one");
+    const ran = pickup("expired", "2027-01-01");
+    expect(ran).toContain("being checked");
+    expect(ran).not.toContain("Upload a new one");
+  });
+});
+
+describe("a list that could not be read again", () => {
+  it("says so above the list", () => {
+    const html = render(
+      <ServicesView list={list([view("pickup")])} today={new Date(2027, 0, 2)} reloadFailed
+        onSave={noop} onSwitch={noop} onUpload={noop} onRetry={() => {}} />,
+    );
+    expect(html).toContain(t.loadFailed);
+    expect(html.indexOf(t.loadFailed)).toBeLessThan(html.indexOf(t.name.pickup));
+  });
+});
+
 describe("ServiceForm", () => {
+  it("refuses too many cities in both languages, for a draft too", () => {
+    const cities = Array.from({ length: 51 }, (_, i) => `C${i}`);
+    const over = view("pickup", { details: { country: "PH", cities, modes: [], routes: "" } });
+    for (const [locale, messages] of [["en", en], ["ar", ar]] as const) {
+      const html = form(over, locale);
+      expect(html).toContain(messages.services.missing.cities_too_many);
+      expect(html.match(/aria-disabled="true"/g)).toHaveLength(2);
+    }
+  });
+
   it("asks only for the documents still missing", () => {
     const html = form(view("freight", {
       documents: [
