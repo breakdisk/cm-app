@@ -2,7 +2,8 @@ use axum::{extract::{Path, State, Query}, Json};
 use std::sync::Arc;
 use uuid::Uuid;
 use serde::Deserialize;
-use logisticos_auth::{middleware::AuthClaims, rbac::permissions, require_permission};
+use logisticos_auth::{claims::Claims, middleware::AuthClaims, rbac::permissions, require_permission};
+use logisticos_auth::partner::require_unscoped_when;
 use logisticos_errors::AppError;
 use crate::api::http::AppState;
 use crate::api::http::upload::{resolve_type_for_profile, store_upload_of_type, UploadDocumentRequest};
@@ -11,6 +12,13 @@ use crate::domain::entities::{ComplianceAuditLog, ComplianceProfile, DriverDocum
 
 #[derive(Deserialize)]
 pub struct QueueParams { pub limit: Option<i64>, pub offset: Option<i64> }
+
+/// Review is the company's own work: a partner login is refused whatever role it
+/// holds, so no partner can approve its own documents. Always on, with no
+/// rollout switch.
+fn require_unscoped(c: &Claims, what: &'static str) -> Result<(), AppError> {
+    require_unscoped_when(c, true, what)
+}
 
 /// Resolve a document an admin named, and prove it belongs to their tenant.
 ///
@@ -26,7 +34,7 @@ pub struct QueueParams { pub limit: Option<i64>, pub offset: Option<i64> }
 /// routes, deliberately, so ids there cannot be probed.
 async fn authorize_document(
     state:  &AppState,
-    claims: &logisticos_auth::claims::Claims,
+    claims: &Claims,
     doc_id: Uuid,
 ) -> Result<(DriverDocument, ComplianceProfile), AppError> {
     let doc = state.compliance.documents.find_by_id(doc_id).await?
@@ -62,6 +70,7 @@ pub async fn review_queue(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     require_permission!(claims, permissions::COMPLIANCE_REVIEW);
+    require_unscoped(&claims, "compliance review queue")?;
     let docs = state.compliance.documents
         .list_pending_review(Some(claims.tenant_id), params.limit.unwrap_or(50), params.offset.unwrap_or(0))
         .await?;
@@ -74,6 +83,7 @@ pub async fn list_profiles(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     require_permission!(claims, permissions::COMPLIANCE_REVIEW);
+    require_unscoped(&claims, "compliance profiles")?;
     let profiles = state.compliance.profiles
         .list_by_tenant(claims.tenant_id, None, params.limit.unwrap_or(100), params.offset.unwrap_or(0))
         .await?;
@@ -86,6 +96,7 @@ pub async fn get_profile(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     require_permission!(claims, permissions::COMPLIANCE_REVIEW);
+    require_unscoped(&claims, "compliance profiles")?;
     let profile = state.compliance.profiles.find_by_id(profile_id).await?
         .ok_or(AppError::NotFound { resource: "ComplianceProfile", id: profile_id.to_string() })?;
     if profile.tenant_id != claims.tenant_id {
@@ -120,6 +131,7 @@ pub async fn get_profile_by_entity(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     require_permission!(claims, permissions::COMPLIANCE_REVIEW);
+    require_unscoped(&claims, "compliance profiles")?;
     // Tenant comes from the token and is part of the lookup key, so a foreign
     // entity_id cannot resolve at all. There is no cross-tenant read to guard
     // against here, unlike the by-id route where the row is found first and
@@ -155,6 +167,7 @@ pub async fn approve_document(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     require_permission!(claims, permissions::COMPLIANCE_REVIEW);
+    require_unscoped(&claims, "document review")?;
     authorize_document(&state, &claims, doc_id).await?;
     state.compliance.review_document(doc_id, true, None, claims.user_id).await?;
     Ok(Json(serde_json::json!({ "data": { "ok": true } })))
@@ -167,6 +180,7 @@ pub async fn reject_document(
     Json(req): Json<RejectRequest>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     require_permission!(claims, permissions::COMPLIANCE_REVIEW);
+    require_unscoped(&claims, "document review")?;
     authorize_document(&state, &claims, doc_id).await?;
     state.compliance.review_document(doc_id, false, Some(req.reason), claims.user_id).await?;
     Ok(Json(serde_json::json!({ "data": { "ok": true } })))
@@ -195,6 +209,7 @@ pub async fn document_content(
     use axum::response::IntoResponse;
 
     require_permission!(claims, permissions::COMPLIANCE_REVIEW);
+    require_unscoped(&claims, "compliance documents")?;
     let (doc, profile) = authorize_document(&state, &claims, doc_id).await?;
 
     if !is_presignable(&doc.file_url) {
@@ -268,6 +283,7 @@ pub async fn list_document_types(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     require_permission!(claims, permissions::COMPLIANCE_REVIEW);
+    require_unscoped(&claims, "compliance document types")?;
     let types = state.compliance.doc_types.list_all().await?;
     Ok(Json(serde_json::json!({ "data": types })))
 }
@@ -282,6 +298,7 @@ pub async fn suspend_profile(
     Json(req): Json<SuspendRequest>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     require_permission!(claims, permissions::COMPLIANCE_ADMIN);
+    require_unscoped(&claims, "compliance suspension")?;
     // NotFound for a foreign tenant, before anything is mutated or published.
     let profile = profile_in_tenant(
         state.compliance.profiles.find_by_id(profile_id).await?,
@@ -298,6 +315,7 @@ pub async fn reinstate_profile(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     require_permission!(claims, permissions::COMPLIANCE_ADMIN);
+    require_unscoped(&claims, "compliance suspension")?;
     let profile = profile_in_tenant(
         state.compliance.profiles.find_by_id(profile_id).await?,
         profile_id,
@@ -333,6 +351,7 @@ pub async fn upload_document_for_profile(
     Json(req): Json<UploadDocumentRequest>,
 ) -> Result<(axum::http::StatusCode, Json<serde_json::Value>), AppError> {
     require_permission!(claims, permissions::COMPLIANCE_ADMIN);
+    require_unscoped(&claims, "upload on behalf")?;
     let profile = profile_in_tenant(
         state.compliance.profiles.find_by_id(profile_id).await?,
         profile_id,
