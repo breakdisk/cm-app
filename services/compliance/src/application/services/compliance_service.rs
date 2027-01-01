@@ -22,12 +22,14 @@ use crate::infrastructure::messaging::ComplianceProducer;
 pub enum DocumentActor {
     Driver(Uuid),
     Admin(Uuid),
+    /// A partner login uploading its own partner's document.
+    Partner(Uuid),
 }
 
 impl DocumentActor {
     pub fn id(self) -> Uuid {
         match self {
-            Self::Driver(id) | Self::Admin(id) => id,
+            Self::Driver(id) | Self::Admin(id) | Self::Partner(id) => id,
         }
     }
 
@@ -35,6 +37,7 @@ impl DocumentActor {
         match self {
             Self::Driver(_) => "driver",
             Self::Admin(_)  => "admin",
+            Self::Partner(_) => "partner",
         }
     }
 }
@@ -557,6 +560,11 @@ mod tests {
         let e = submission_audit_entry(t, p, d, DocumentActor::Admin(a));
         assert_eq!(e.actor_type, "admin");
         assert_eq!(e.actor_id, a);
+    }
+
+    #[test]
+    fn a_partner_submission_is_recorded_as_the_partner() {
+        assert_eq!(DocumentActor::Partner(Uuid::nil()).actor_type(), "partner");
     }
 
     #[test]

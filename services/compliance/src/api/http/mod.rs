@@ -62,6 +62,10 @@ fn protected_router(state: Arc<AppState>) -> Router<Arc<AppState>> {
             get(driver_routes::get_document))
         .route("/api/v1/compliance/me/documents/:doc_id/url",
             get(driver_routes::get_document_url))
+        // ── Partner self-service routes ─────────────────────────────────────
+        .route("/api/v1/compliance/partner/documents/upload",
+            post(partner_routes::upload)
+                .layer(DefaultBodyLimit::max(MAX_UPLOAD_BODY_BYTES)))
         // ── Admin back-office routes ────────────────────────────────────────
         .route("/api/v1/compliance/admin/queue",
             get(admin_routes::review_queue))
@@ -107,6 +111,7 @@ fn protected_router(state: Arc<AppState>) -> Router<Arc<AppState>> {
 
 mod health;
 mod driver_routes;
+mod partner_routes;
 mod upload;
 mod admin_routes;
 mod internal_routes;
