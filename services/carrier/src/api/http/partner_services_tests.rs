@@ -612,11 +612,34 @@ async fn details_are_kept_within_limits() {
     assert_eq!(w.rows(), 0);
 
     let mut cities: Vec<String> = (0..50).map(|i| format!("{i:0>80}")).collect();
-    cities.extend(["".into(), "  ".into(), format!(" {} ", cities[0])]);
+    let repeats: Vec<String> = cities.iter().map(|c| format!(" {c} ")).collect();
+    cities.extend(repeats);
+    cities.extend(["".into(), "  ".into()]);
     let (s, b) = w.put(w.partner(), w.mine, "freight",
         with(json!({ "cities": cities, "routes": "a".repeat(1000) }))).await;
     assert_eq!(s, StatusCode::OK, "{b}");
     assert_eq!(b["details"]["cities"].as_array().expect("cities").len(), 50);
+}
+
+#[tokio::test]
+async fn a_body_over_the_limit_is_refused() {
+    let w = world();
+    // Blank cities are dropped, so only its size is wrong.
+    let body = json!({ "version": 0, "submit": false, "details": { "cities": vec!["  "; 20_000] } });
+    let (s, b) = w.put(w.partner(), w.mine, "pickup", body).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{b}");
+    assert!(message(&b).contains("length limit exceeded"), "{b}");
+    assert_eq!(w.rows(), 0);
+
+    w.approved(Service::Pickup);
+    for to in ["pause", "resume"] {
+        let path = format!("/v1/carriers/{}/services/pickup/{to}", w.mine);
+        let body = json!({ "version": 1, "padding": "a".repeat(70_000) });
+        let (s, b) = w.send(w.partner(), Method::POST, path, body).await;
+        assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{b}");
+        assert!(message(&b).contains("length limit exceeded"), "{b}");
+    }
+    assert_eq!(w.view("pickup").await["version"], 1);
 }
 
 #[tokio::test]

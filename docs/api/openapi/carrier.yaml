@@ -500,6 +500,7 @@ paths:
         needs no documents. `submit` needs every document of the service and
         country, uploaded and neither rejected nor expired. A change to an
         approved service is sent, and waits while the service stays open.
+        The body is limited to 64 KB (this also holds for pause and resume).
       parameters:
         - $ref: "#/components/parameters/CarrierId"
         - $ref: "#/components/parameters/ServiceName"

@@ -24,6 +24,8 @@ use crate::AppState;
 const MAX_CITIES: usize = 50;
 const MAX_CITY_CHARS: usize = 80;
 const MAX_ROUTES_CHARS: usize = 1000;
+/// Far above what details within those limits need.
+pub(super) const MAX_BODY_BYTES: usize = 64 * 1024;
 /// The history actions a partner takes; any other is the company's decision.
 const PARTNER_ACTIONS: [&str; 4] = ["saved", "submitted", "paused", "resumed"];
 
@@ -255,31 +257,32 @@ pub(super) struct SaveService {
     submit:  bool,
 }
 
-/// The first of each, in the order given.
-fn without_repeats<T: PartialEq>(all: Vec<T>) -> Vec<T> {
-    let mut kept = Vec::with_capacity(all.len());
-    for one in all {
-        if !kept.contains(&one) {
-            kept.push(one);
+/// Trims city names, drops blank and repeated entries, and refuses details
+/// that are too long. A list is not compared beyond its limit, so a large one
+/// costs little.
+fn within_limits(mut details: Details) -> Result<Details, AppError> {
+    let refuse = |text: String| Err(AppError::Validation(text));
+    let mut cities: Vec<String> = Vec::new();
+    for city in details.cities.iter().map(|c| c.trim()).filter(|c| !c.is_empty()) {
+        if city.chars().count() > MAX_CITY_CHARS {
+            return refuse(format!("A city name can have at most {MAX_CITY_CHARS} characters."));
+        }
+        if !cities.iter().any(|kept| kept == city) {
+            if cities.len() == MAX_CITIES {
+                return refuse(format!("Add at most {MAX_CITIES} cities."));
+            }
+            cities.push(city.to_owned());
         }
     }
-    kept
-}
-
-/// Trims city names, drops blank and repeated entries, and refuses details
-/// that are too long.
-fn within_limits(mut details: Details) -> Result<Details, AppError> {
-    details.cities = without_repeats(
-        details.cities.iter().map(|c| c.trim()).filter(|c| !c.is_empty()).map(str::to_owned).collect(),
-    );
-    details.modes = without_repeats(details.modes);
-    let refuse = |text: String| Err(AppError::Validation(text));
-    if details.cities.len() > MAX_CITIES {
-        return refuse(format!("Add at most {MAX_CITIES} cities."));
+    details.cities = cities;
+    // There are only three modes, so what is kept stays that short.
+    let mut modes = Vec::new();
+    for mode in details.modes {
+        if !modes.contains(&mode) {
+            modes.push(mode);
+        }
     }
-    if details.cities.iter().any(|c| c.chars().count() > MAX_CITY_CHARS) {
-        return refuse(format!("A city name can have at most {MAX_CITY_CHARS} characters."));
-    }
+    details.modes = modes;
     if details.routes.chars().count() > MAX_ROUTES_CHARS {
         return refuse(format!("Routes can have at most {MAX_ROUTES_CHARS} characters."));
     }

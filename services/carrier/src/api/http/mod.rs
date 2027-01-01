@@ -1,5 +1,5 @@
 use axum::{
-    extract::{Multipart, Path, Query, State},
+    extract::{DefaultBodyLimit, Multipart, Path, Query, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Json},
     routing::{get, post, put},
@@ -139,9 +139,12 @@ pub fn router() -> Router<AppState> {
         .route("/v1/carriers/:id/balikbayan-rates",            get(box_rates::get_box_rates).put(box_rates::put_box_rates))
         // The services a partner applies for
         .route("/v1/carriers/:id/services",                    get(partner_services::list_services))
-        .route("/v1/carriers/:id/services/:service",           put(partner_services::save_service))
-        .route("/v1/carriers/:id/services/:service/pause",     post(partner_services::pause_service))
-        .route("/v1/carriers/:id/services/:service/resume",    post(partner_services::resume_service))
+        .route("/v1/carriers/:id/services/:service",           put(partner_services::save_service)
+                                                        .layer(DefaultBodyLimit::max(partner_services::MAX_BODY_BYTES)))
+        .route("/v1/carriers/:id/services/:service/pause",     post(partner_services::pause_service)
+                                                        .layer(DefaultBodyLimit::max(partner_services::MAX_BODY_BYTES)))
+        .route("/v1/carriers/:id/services/:service/resume",    post(partner_services::resume_service)
+                                                        .layer(DefaultBodyLimit::max(partner_services::MAX_BODY_BYTES)))
         .route("/v1/carriers/:id/services/:service/events",    get(partner_services::list_service_events))
         // SLA reporting
         .route("/v1/carriers/:id/sla-summary",                 get(sla_summary))
