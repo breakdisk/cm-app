@@ -1,13 +1,14 @@
 "use client";
 /** All services of a partner, sold and done, with the form of one at a time. */
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { Check, Clock } from "lucide-react";
 import { useTranslations } from "next-intl";
 import { NeonBadge, type BadgeVariant } from "@/components/ui/neon-badge";
 import { Button, FOCUS, Panel } from "@/components/store/ui";
 import { BADGE, useDay } from "./DocumentField";
 import { cn } from "@/lib/design-system/cn";
-import { ServiceForm } from "./ServiceForm";
+import { ServiceForm, type Outcome } from "./ServiceForm";
+import { begin, closeForm, finish, openForm, saved, type Desk } from "@/lib/services/desk";
 import {
   endsSoon, groups,
   type Details, type Problem, type ServiceList, type ServiceName, type ServiceState, type ServiceView, type UploadInput,
@@ -26,6 +27,8 @@ export interface ServiceActions {
 
 type Said = Problem | { kind: "sent" | "saved" };
 
+const INACTIVE = "aria-disabled:cursor-not-allowed aria-disabled:opacity-40";
+
 const heading = (service: ServiceName) => `service-${service}`;
 
 export function ServicesView({ list, today, onSave, onSwitch, onUpload, onRetry }: ServiceActions & {
@@ -35,37 +38,73 @@ export function ServicesView({ list, today, onSave, onSwitch, onUpload, onRetry 
 }) {
   const t = useTranslations("services");
   const day = useDay();
-  const [opened, setOpened] = useState<ServiceName | null>(null);
+  const [desk, setDesk] = useState<Desk>({ opened: null, busy: null });
+  // Read and written at once, so that two quick presses cannot both start.
+  const now = useRef(desk);
   const [said, setSaid] = useState<Partial<Record<ServiceName, Said>>>({});
-  const [switching, setSwitching] = useState(false);
+  const busy = desk.busy !== null;
 
+  const move = (next: Desk) => { now.current = next; setDesk(next); };
   const say = (service: ServiceName, what: Said | undefined) => setSaid((all) => ({ ...all, [service]: what }));
-  const open = (service: ServiceName) => { say(service, undefined); setOpened(service); };
-  const close = (service: ServiceName) => {
-    setOpened(null);
-    document.getElementById(heading(service))?.focus();
-  };
+  const focusOn = (service: ServiceName) => document.getElementById(heading(service))?.focus();
+
+  function open(service: ServiceName) {
+    const next = openForm(now.current, service);
+    if (next === now.current) return;
+    say(service, undefined);
+    move(next);
+  }
+
+  function close(service: ServiceName) {
+    const next = closeForm(now.current);
+    if (next === now.current) return;
+    say(service, undefined);
+    move(next);
+    focusOn(service);
+  }
+
+  /** Runs one change of a service; "busy" means another is still running. */
+  async function run(service: ServiceName, action: () => Promise<Problem | null>): Promise<Outcome> {
+    const started = begin(now.current, service);
+    if (!started) return "busy";
+    move(started);
+    try {
+      return await action();
+    } finally {
+      move(finish(now.current));
+    }
+  }
 
   async function flip(view: ServiceView, to: "pause" | "resume") {
-    if (switching) return;
-    setSwitching(true);
+    if (now.current.busy) return;
     say(view.service, undefined);
-    const problem = await onSwitch(view, to);
-    setSwitching(false);
-    say(view.service, problem ?? undefined);
+    const problem = await run(view.service, () => onSwitch(view, to));
+    if (problem !== "busy") say(view.service, problem ?? undefined);
+  }
+
+  async function save(view: ServiceView, details: Details, submit: boolean): Promise<Outcome> {
+    const { service } = view;
+    const problem = await run(service, () => onSave(view, details, submit));
+    if (problem === null) {
+      const closed = now.current.opened === service;
+      move(saved(now.current, service));
+      say(service, { kind: submit ? "sent" : "saved" });
+      if (closed) focusOn(service);
+    }
+    return problem;
   }
 
   function row(view: ServiceView) {
     const { service, state } = view;
     const name = t(`name.${service}`);
-    const formOpen = opened === service && state !== "stopped";
+    const formOpen = desk.opened === service && state !== "stopped";
     const words = said[service];
-    const action = (label: string, onClick: () => void, extra?: { disabled: boolean }) => (
+    const action = (label: string, onClick: () => void) => (
       <Button
         onClick={onClick}
         aria-label={t("actionFor", { action: label, service: name })}
-        aria-disabled={extra?.disabled}
-        className="aria-disabled:opacity-40"
+        aria-disabled={busy}
+        className={INACTIVE}
       >
         {label}
       </Button>
@@ -93,7 +132,8 @@ export function ServicesView({ list, today, onSave, onSwitch, onUpload, onRetry 
                       className={`h-5 w-5 cursor-pointer accent-green-signal ${FOCUS}`}
                       checked={formOpen}
                       aria-label={t("offer", { service: name })}
-                      onChange={() => (formOpen ? setOpened(null) : open(service))}
+                      aria-disabled={busy}
+                      onChange={() => (formOpen ? close(service) : open(service))}
                     />
                   </label>
                 ) : (
@@ -135,8 +175,8 @@ export function ServicesView({ list, today, onSave, onSwitch, onUpload, onRetry 
           {!formOpen && (edit || state === "open" || state === "paused") && (
             <div className="flex flex-wrap gap-2">
               {edit && action(edit, () => open(service))}
-              {state === "open" && action(t("action.pause"), () => void flip(view, "pause"), { disabled: switching })}
-              {state === "paused" && action(t("action.resume"), () => void flip(view, "resume"), { disabled: switching })}
+              {state === "open" && action(t("action.pause"), () => void flip(view, "pause"))}
+              {state === "paused" && action(t("action.resume"), () => void flip(view, "resume"))}
             </div>
           )}
 
@@ -153,16 +193,10 @@ export function ServicesView({ list, today, onSave, onSwitch, onUpload, onRetry 
             <ServiceForm
               view={view}
               today={today}
-              onUpload={onUpload}
+              busy={busy}
+              onUpload={(input) => run(service, () => onUpload(input))}
               onClose={() => close(service)}
-              onSave={async (details, submit) => {
-                const problem = await onSave(view, details, submit);
-                if (!problem) {
-                  say(service, { kind: submit ? "sent" : "saved" });
-                  close(service);
-                }
-                return problem;
-              }}
+              onSave={(details, submit) => save(view, details, submit)}
             />
           )}
         </Panel>

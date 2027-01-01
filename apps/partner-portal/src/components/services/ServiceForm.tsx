@@ -11,12 +11,17 @@ import {
 const MODES: Mode[] = ["road", "sea", "air"];
 const inactive = "aria-disabled:cursor-not-allowed aria-disabled:opacity-40";
 
-export function ServiceForm({ view, today, onSave, onUpload, onClose }: {
+/** What came of a save or an upload; "busy" = another change is still running. */
+export type Outcome = Problem | null | "busy";
+
+export function ServiceForm({ view, today, busy, onSave, onUpload, onClose }: {
   view: ServiceView;
   today: Date;
+  /** Something is running: nothing else starts and the form stays. */
+  busy: boolean;
   /** Null = saved; the caller then closes the form. */
-  onSave: (details: Details, submit: boolean) => Promise<Problem | null>;
-  onUpload: (input: UploadInput) => Promise<Problem | null>;
+  onSave: (details: Details, submit: boolean) => Promise<Outcome>;
+  onUpload: (input: UploadInput) => Promise<Outcome>;
   onClose: () => void;
 }) {
   const t = useTranslations("services");
@@ -29,7 +34,6 @@ export function ServiceForm({ view, today, onSave, onUpload, onClose }: {
   const [cities, setCities] = useState(start.cities.join(", "));
   const [modes, setModes] = useState<Mode[]>(start.modes);
   const [routes, setRoutes] = useState(start.routes);
-  const [saving, setSaving] = useState(false);
   const [problem, setProblem] = useState<Problem | null>(null);
   const [uploading, setUploading] = useState<string | null>(null);
 
@@ -51,18 +55,15 @@ export function ServiceForm({ view, today, onSave, onUpload, onClose }: {
         name: documentName(asked.find((d) => `document:${d.code}` === missing) ?? { code: "", name: "" }),
       })
       : t(`missing.${missing}`);
-  const approved = view.state === "open" || view.state === "paused" || view.state === "expired";
   // A draft of a waiting service would take it back from the company.
   const draft = view.state === "not_offered" || view.state === "draft" || view.state === "sent_back";
   const name = t(`name.${view.service}`);
 
   async function save(submit: boolean) {
-    if (saving || uploading !== null || (submit && missing !== null)) return;
-    setSaving(true);
+    if (busy || (submit && missing !== null)) return;
     setProblem(null);
     const failed = await onSave(details, submit);
-    setSaving(false);
-    setProblem(failed);
+    if (failed !== "busy") setProblem(failed);
   }
 
   async function upload(input: UploadInput) {
@@ -72,19 +73,22 @@ export function ServiceForm({ view, today, onSave, onUpload, onClose }: {
     return failed;
   }
 
-  const off = saving || uploading !== null;
-
   return (
     <section aria-labelledby={`${id}-title`} className="space-y-4 border-t border-glass-border pt-4">
       <h4 id={`${id}-title`} ref={title} tabIndex={-1} className={`font-heading text-sm font-semibold text-white ${FOCUS}`}>
         {t("form.title", { service: name })}
       </h4>
-      {approved && <p className="text-sm text-white/60">{t("form.changeHelp")}</p>}
+      {view.state === "open" && <p className="text-sm text-white/60">{t("form.changeHelp")}</p>}
 
       <div className="grid gap-3 sm:grid-cols-2">
         <label className="block min-w-0 space-y-1">
           <span className="text-xs text-white/60">{t("form.country")}</span>
-          <select className={FIELD} value={country ?? ""} onChange={(e) => setCountry((e.target.value || null) as Country | null)}>
+          <select
+            className={`${FIELD} ${inactive}`}
+            aria-disabled={busy}
+            value={country ?? ""}
+            onChange={(e) => { if (!busy) setCountry((e.target.value || null) as Country | null); }}
+          >
             <option value="">{t("form.countryChoose")}</option>
             <option value="UAE">{t("form.UAE")}</option>
             <option value="PH">{t("form.PH")}</option>
@@ -150,10 +154,12 @@ export function ServiceForm({ view, today, onSave, onUpload, onClose }: {
           <p className="text-sm text-white/60">{t("form.noDocuments")}</p>
         ) : (
           <>
-            {approved && <p className="text-xs text-white/60">{t("form.renewHelp")}</p>}
+            {view.state === "open" && !view.carried_over && view.valid_until && (
+              <p className="text-xs text-white/60">{t("form.renewHelp")}</p>
+            )}
             <ul className="space-y-2">
               {asked.map((doc) => (
-                <DocumentField key={doc.code} doc={doc} today={today} uploading={uploading} onUpload={upload} />
+                <DocumentField key={doc.code} doc={doc} today={today} busy={busy} uploading={uploading} onUpload={upload} />
               ))}
             </ul>
           </>
@@ -171,16 +177,16 @@ export function ServiceForm({ view, today, onSave, onUpload, onClose }: {
         <Button
           tone="primary"
           className={inactive}
-          aria-disabled={off || missing !== null}
+          aria-disabled={busy || missing !== null}
           aria-describedby={missingText ? `${id}-missing` : undefined}
           onClick={() => void save(true)}
         >
           {t("action.send")}
         </Button>
         {draft && (
-          <Button className={inactive} aria-disabled={off} onClick={() => void save(false)}>{t("action.saveDraft")}</Button>
+          <Button className={inactive} aria-disabled={busy} onClick={() => void save(false)}>{t("action.saveDraft")}</Button>
         )}
-        <Button onClick={onClose}>{t("action.close")}</Button>
+        <Button className={inactive} aria-disabled={busy} onClick={onClose}>{t("action.close")}</Button>
       </div>
     </section>
   );

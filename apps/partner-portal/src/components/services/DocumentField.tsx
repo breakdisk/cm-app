@@ -6,8 +6,9 @@ import { NeonBadge, type BadgeVariant } from "@/components/ui/neon-badge";
 import { Button, FIELD } from "@/components/store/ui";
 import { cn } from "@/lib/design-system/cn";
 import {
-  ACCEPTED_TYPES, fileProblem, type DocumentState, type Problem, type ServiceDocument, type UploadInput,
+  ACCEPTED_TYPES, fileProblem, type DocumentState, type ServiceDocument, type UploadInput,
 } from "@/lib/api/partner-services";
+import type { Outcome } from "./ServiceForm";
 
 /** Codes with a name in the messages; any other uses the server's name. */
 const KNOWN = [
@@ -40,12 +41,14 @@ export function useDocumentName() {
   return (doc: Pick<ServiceDocument, "code" | "name">) => (KNOWN.includes(doc.code) ? t(doc.code) : doc.name);
 }
 
-export function DocumentField({ doc, today, uploading, onUpload }: {
+export function DocumentField({ doc, today, busy, uploading, onUpload }: {
   doc: ServiceDocument;
   today: Date;
-  /** The code of the document being uploaded: one goes at a time. */
+  /** Something is running on the page: one change goes at a time. */
+  busy: boolean;
+  /** The code of the document being uploaded. */
   uploading: string | null;
-  onUpload: (input: UploadInput) => Promise<Problem | null>;
+  onUpload: (input: UploadInput) => Promise<Outcome>;
 }) {
   const t = useTranslations("services");
   const day = useDay();
@@ -60,7 +63,6 @@ export function DocumentField({ doc, today, uploading, onUpload }: {
 
   const needed = doc.state === "missing" || doc.state === "rejected" || doc.state === "expired";
   const replaceable = doc.state === "waiting" || doc.state === "approved";
-  const busy = uploading !== null;
 
   async function upload() {
     if (busy) return;
@@ -74,6 +76,7 @@ export function DocumentField({ doc, today, uploading, onUpload }: {
     setError(null);
     setReceived(false);
     const problem = await onUpload({ code: doc.code, number, expiry: doc.needs_end_date ? expiry : null, file });
+    if (problem === "busy") return;
     if (problem) {
       setError({ text: t("upload.failed"), detail: problem.kind === "failed" ? problem.detail : undefined });
       return;

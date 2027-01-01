@@ -41,7 +41,7 @@ const page = (data: ServiceList, locale = "en", today = new Date(2027, 0, 2)) =>
   render(<ServicesView list={data} today={today} onSave={noop} onSwitch={noop} onUpload={noop} onRetry={() => {}} />, locale);
 
 const form = (v: ServiceView, locale = "en") =>
-  render(<ServiceForm view={v} today={new Date(2027, 0, 2)} onSave={noop} onUpload={noop} onClose={() => {}} />, locale);
+  render(<ServiceForm view={v} busy={false} today={new Date(2027, 0, 2)} onSave={noop} onUpload={noop} onClose={() => {}} />, locale);
 
 const files = (html: string) => (html.match(/type="file"/g) ?? []).length;
 
@@ -133,6 +133,32 @@ describe("ServiceForm", () => {
     expect(form(view("pickup", { state: "not_offered" }))).toContain(t.action.saveDraft);
     for (const state of ["open", "waiting", "paused", "expired"] as const) {
       expect(form(view("pickup", { state, version: 1 }))).not.toContain(t.action.saveDraft);
+    }
+  });
+});
+
+describe("the help under an approved service", () => {
+  const proof = [doc("PH_PARTNER_GOODS_INSURANCE", "approved", { expiry_date: "2027-06-01" })];
+  const approved = (over: Partial<ServiceView>) =>
+    form(view("pickup", { state: "open", version: 1, valid_until: "2027-06-01", documents: proof, ...over }));
+  const stays = words(t.form.changeHelp);
+  const renews = words(t.form.renewHelp);
+
+  it("promises both only for an open service with proof", () => {
+    expect(approved({})).toContain(stays);
+    expect(approved({})).toContain(renews);
+  });
+
+  it("does not speak of an old document to a carried-over service", () => {
+    const html = approved({ carried_over: true, valid_until: null });
+    expect(html).toContain(stays);
+    expect(html).not.toContain(renews);
+    expect(html).not.toContain("old one");
+  });
+
+  it("says nothing about staying open when expired or paused", () => {
+    for (const html of [approved({ state: "expired" }), approved({ state: "paused", paused: true })]) {
+      expect(html).not.toContain("stays open");
     }
   });
 });
