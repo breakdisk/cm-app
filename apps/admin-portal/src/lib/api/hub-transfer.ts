@@ -99,6 +99,35 @@ export interface CreateContainerBody {
   carrier_ref?:       string;
 }
 
+export interface RoutingBody {
+  hub_id:                    string;
+  destination_zone:          string;
+  routing_type:              RoutingType;
+  carrier_id?:               string;
+  auto_fallback_window_mins?: number;
+}
+
+export interface RoutingForm {
+  destination_zone: string;
+  routing_type:     RoutingType;
+  /** "" = no partner. */
+  carrier_id:       string;
+  window:           string;
+}
+
+/** Null = not to be sent: no zone, or a partner rule without a partner. */
+export function routingBody(hubId: string, form: RoutingForm): RoutingBody | null {
+  const zone = form.destination_zone.trim();
+  if (!zone || (form.routing_type === "carrier" && !form.carrier_id)) return null;
+  return {
+    hub_id: hubId,
+    destination_zone: zone,
+    routing_type: form.routing_type,
+    ...(form.routing_type !== "own_driver" && form.carrier_id ? { carrier_id: form.carrier_id } : {}),
+    auto_fallback_window_mins: parseInt(form.window, 10) || 30,
+  };
+}
+
 // ── Client ────────────────────────────────────────────────────────────────────
 
 export function createHubTransferApi() {
@@ -131,18 +160,19 @@ export function createHubTransferApi() {
     releaseDomestic: (id: string) => http.post(`/v1/containers/${id}/release-domestic`),
     clearCustoms:    (id: string, body: ClearCustomsBody = {}) =>
       http.post(`/v1/containers/${id}/clear-customs`, body),
-    deconsolidate:   (id: string, destinationZone: string) =>
-      http.post(`/v1/containers/${id}/deconsolidate`, { destination_zone: destinationZone }),
+    /** Resolves to why the parcels went to own drivers, when a partner could not take them. */
+    async deconsolidate(id: string, destinationZone: string): Promise<string | null> {
+      const { data } = await http.post<{ not_sent_to_partner?: string | null }>(
+        `/v1/containers/${id}/deconsolidate`, { destination_zone: destinationZone });
+      return data.not_sent_to_partner ?? null;
+    },
 
     // ── Routing config ──
     async listRouting(hubId: string): Promise<RoutingConfig[]> {
       const { data } = await http.get<RoutingConfig[]>("/v1/hub-transfer/routing-config", { params: { hub_id: hubId } });
       return data ?? [];
     },
-    upsertRouting: (body: {
-      hub_id: string; destination_zone: string; routing_type: RoutingType;
-      carrier_id?: string; auto_fallback_window_mins?: number;
-    }) => http.post("/v1/hub-transfer/routing-config", body),
+    upsertRouting: (body: RoutingBody) => http.post("/v1/hub-transfer/routing-config", body),
 
     // ── Locations + inventory ──
     async listLocations(hubId: string, zoneId?: string): Promise<HubLocation[]> {

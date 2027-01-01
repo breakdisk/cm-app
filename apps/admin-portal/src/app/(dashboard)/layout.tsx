@@ -35,6 +35,7 @@ import { usePermissions } from "@/hooks/usePermissions";
 import { signOut } from "@/lib/auth/sign-out";
 import { authFetch } from "@/lib/auth/auth-fetch";
 import { useTranslations } from "next-intl";
+import { useApplications } from "@/components/carriers/services/useApplications";
 import { filterNav } from "@/lib/stores/access";
 import { ADMIN_MENU, canOpenPath } from "@/lib/nav/menu";
 import { NoAccess } from "@/components/no-access";
@@ -50,6 +51,8 @@ interface NavItem {
   href: string;
   icon: React.ElementType;
   badge?: string | number;
+  /** What the badge counts, for a screen reader. */
+  badgeLabel?: string;
   requiredPermission?: string | string[];
 }
 
@@ -168,7 +171,8 @@ function NavLink({
                   boxShadow: "0 0 6px rgba(255,59,92,0.5)",
                 }}
               >
-                {item.badge}
+                <span aria-hidden={item.badgeLabel ? true : undefined}>{item.badge}</span>
+                {item.badgeLabel && <span className="sr-only">{item.badgeLabel}</span>}
               </span>
             )}
           </motion.span>
@@ -181,7 +185,8 @@ function NavLink({
           className="absolute right-1.5 top-1.5 flex h-3.5 w-3.5 items-center justify-center rounded-full text-2xs font-bold text-white"
           style={{ background: "#FF3B5C", boxShadow: "0 0 5px rgba(255,59,92,0.5)" }}
         >
-          {item.badge}
+          <span aria-hidden={item.badgeLabel ? true : undefined}>{item.badge}</span>
+          {item.badgeLabel && <span className="sr-only">{item.badgeLabel}</span>}
         </span>
       )}
 
@@ -228,6 +233,8 @@ function Dashboard({ children }: DashboardLayoutProps) {
   const { hasPermission, displayName, displayRole, loading: identityLoading, failed: identityFailed } = usePermissions();
   const tTitle = useTranslations("stores");
   const pageTitle = /^\/stores(\/|$)/.test(pathname) ? tTitle("nav") : routeTitle;
+  const { total: waiting } = useApplications(hasPermission("carriers:manage"));
+  const tWaiting = useTranslations("partnerServices.waiting");
 
   // Poll live alert count from AI-escalation + compliance queues (30s cadence).
   const checkAlerts = useCallback(async () => {
@@ -272,7 +279,10 @@ function Dashboard({ children }: DashboardLayoutProps) {
   const visibleNavItems = identityLoading
     ? []
     : filterNav(NAV_ITEMS, hasPermission).map((item) =>
-        item.href === "/stores" ? { ...item, label: tTitle("nav") } : item,
+        item.href === "/stores" ? { ...item, label: tTitle("nav") }
+        : item.href === "/carriers" && waiting > 0
+          ? { ...item, badge: waiting > 99 ? "99+" : waiting, badgeLabel: tWaiting("badge", { count: waiting }) }
+          : item,
       );
 
   const initials = displayName

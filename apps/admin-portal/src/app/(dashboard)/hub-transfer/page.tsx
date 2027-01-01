@@ -12,6 +12,7 @@
  * tenant-scoped server-side via the JWT; this page never sends tenant_id.
  */
 import { useCallback, useEffect, useMemo, useState } from "react";
+import { useTranslations } from "next-intl";
 import Link from "next/link";
 import { AnimatePresence, motion } from "framer-motion";
 import { toast } from "sonner";
@@ -25,13 +26,17 @@ import {
 import { createHubsApi, hubIdOf, type Hub } from "@/lib/api/hubs";
 import {
   createHubTransferApi, CONTAINER_BOARD_COLUMNS, TRANSPORT_MODES,
-  customsTone, transportModeLabel, isCustomsMode,
+  customsTone, transportModeLabel, isCustomsMode, routingBody,
   type ContainerSummary, type TransferManifest, type RoutingConfig,
-  type HubLocation, type HubInventory, type RoutingType,
+  type HubLocation, type HubInventory, type RoutingType, type RoutingForm,
 } from "@/lib/api/hub-transfer";
 import { createContainerLoadingApi } from "@/lib/api/container-loading";
 import { DepartModal } from "@/components/containers/DepartModal";
+import { NotSentNotice, PartnerField } from "@/components/containers/PartnerField";
+import { createCarriersApi } from "@/lib/api/carriers";
+import { partnerServicesApi, problemFrom, type OpenPartner } from "@/lib/api/partner-services";
 import { cn } from "@/lib/utils";
+import { button } from "@/components/dialog";
 
 type Tab = "board" | "customs" | "routing" | "inventory";
 
@@ -158,9 +163,11 @@ function DeconsolidateModal({
 }: {
   containerId: string;
   onClose: () => void;
-  onDone: () => void;
+  /** With why the parcels went to own drivers, when a partner could not take them. */
+  onDone: (notSent: string | null) => void;
   api: ReturnType<typeof createHubTransferApi>;
 }) {
+  const t = useTranslations("hubRouting");
   const [zone, setZone] = useState("");
   const [busy, setBusy] = useState(false);
 
@@ -168,11 +175,11 @@ function DeconsolidateModal({
     e.preventDefault();
     setBusy(true);
     try {
-      await api.deconsolidate(containerId, zone.trim());
+      const notSent = await api.deconsolidate(containerId, zone.trim());
       toast.success("Deconsolidation triggered — routing fan-out in progress");
-      onDone();
+      onDone(notSent);
     } catch (e) {
-      toast.error((e as { message?: string })?.message ?? "Deconsolidation failed");
+      toast.error(problemFrom(e).detail || t("openFailed"));
     } finally {
       setBusy(false);
     }
@@ -228,6 +235,7 @@ function ContainerBoard({ hubId, hubs }: { hubId: string; hubs: Hub[] }) {
   const [createOpen, setCreateOpen] = useState(false);
   const [deconsolidateId, setDeconsolidateId] = useState<string | null>(null);
   const [departing, setDeparting] = useState<ContainerSummary | null>(null);
+  const [notSent, setNotSent] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -279,6 +287,8 @@ function ContainerBoard({ hubId, hubs }: { hubId: string; hubs: Hub[] }) {
           <Plus size={12} /> New Container
         </button>
       </div>
+
+      {notSent && <NotSentNotice text={notSent} onClose={() => setNotSent(null)} />}
 
       {loading ? <CardLoader label="loading containers…" /> : containers.length === 0 ? (
         <EmptyState icon={Container} title="No containers in scope" hint="Create a container or wait for manifests to appear." />
@@ -357,7 +367,7 @@ function ContainerBoard({ hubId, hubs }: { hubId: string; hubs: Hub[] }) {
             containerId={deconsolidateId}
             api={api}
             onClose={() => setDeconsolidateId(null)}
-            onDone={() => { setDeconsolidateId(null); load(); }}
+            onDone={(why) => { setNotSent(why); setDeconsolidateId(null); load(); }}
           />
         )}
       </AnimatePresence>
@@ -438,8 +448,29 @@ function RoutingConfigView({ hubId }: { hubId: string }) {
   const api = useMemo(() => createHubTransferApi(), []);
   const [rows, setRows] = useState<RoutingConfig[]>([]);
   const [loading, setLoading] = useState(true);
-  const [form, setForm] = useState({ destination_zone: "", routing_type: "auto" as RoutingType, window: "30" });
+  const t = useTranslations("hubRouting");
+  const blank: RoutingForm = { destination_zone: "", routing_type: "auto", carrier_id: "", window: "30" };
+  const [form, setForm] = useState<RoutingForm>(blank);
   const [saving, setSaving] = useState(false);
+  // Partners open for last mile; null until read, or when it cannot be.
+  const [open, setOpen] = useState<OpenPartner[] | null>(null);
+  const [listing, setListing] = useState(true);
+  // Every partner's name, for a rule whose partner is not open.
+  const [names, setNames] = useState<Map<string, string>>(new Map());
+
+  const loadPartners = useCallback(async () => {
+    setListing(true);
+    createCarriersApi().listAllCarriers()
+      .then((all) => setNames(new Map(all.map((c) => [c.id, c.name]))))
+      .catch(() => {});
+    try { setOpen(await partnerServicesApi.openFor("last_mile")); }
+    catch { setOpen(null); }
+    finally { setListing(false); }
+  }, []);
+
+  useEffect(() => { void loadPartners(); }, [loadPartners]);
+
+  const replaces = rows.some((r) => r.destination_zone === form.destination_zone.trim());
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -452,19 +483,20 @@ function RoutingConfigView({ hubId }: { hubId: string }) {
 
   async function save(e: React.FormEvent) {
     e.preventDefault();
-    if (!form.destination_zone.trim()) { toast.error("Destination zone is required"); return; }
+    const body = routingBody(hubId, form);
+    if (!body) { toast.error(t(form.destination_zone.trim() ? "needed" : "zoneNeeded")); return; }
+    // Without the list a new partner cannot be chosen; a stored one stays.
+    if (form.routing_type === "carrier" && open === null && !rows.some((r) => r.carrier_id === form.carrier_id)) {
+      toast.error(t("listFailed"));
+      return;
+    }
     setSaving(true);
     try {
-      await api.upsertRouting({
-        hub_id: hubId,
-        destination_zone: form.destination_zone.trim(),
-        routing_type: form.routing_type,
-        auto_fallback_window_mins: parseInt(form.window, 10) || 30,
-      });
-      toast.success("Routing rule saved");
-      setForm({ destination_zone: "", routing_type: "auto", window: "30" });
+      await api.upsertRouting(body);
+      toast.success(t("saved"));
+      setForm(blank);
       await load();
-    } catch (e) { toast.error((e as { message?: string })?.message ?? "Save failed"); }
+    } catch (e) { toast.error(problemFrom(e).detail || t("saveFailed")); }
     finally { setSaving(false); }
   }
 
@@ -478,16 +510,32 @@ function RoutingConfigView({ hubId }: { hubId: string }) {
             <div className="flex flex-col gap-2">
               {rows.map((r) => (
                 <GlassCard key={r.id} size="sm">
-                  <div className="flex items-center justify-between">
-                    <div className="flex items-center gap-2">
-                      <MapPin size={13} className="text-white/40" />
-                      <span className="font-mono text-sm text-white">{r.destination_zone}</span>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex min-w-0 items-center gap-2">
+                      <MapPin size={13} className="shrink-0 text-white/40" />
+                      <span className="break-words font-mono text-sm text-white">{r.destination_zone}</span>
                     </div>
-                    <div className="flex items-center gap-2">
+                    <div className="flex min-w-0 flex-wrap items-center gap-2">
                       <NeonBadge variant={ROUTING_TONE[r.routing_type]}>{r.routing_type.replace("_", " ")}</NeonBadge>
                       {r.routing_type === "auto" && (
                         <span className="text-2xs font-mono text-white/30">{r.auto_fallback_window_mins}m fallback</span>
                       )}
+                      {r.routing_type !== "own_driver" && r.carrier_id && (
+                        <span className="min-w-0 break-words text-xs text-white/70">
+                          {open && !open.some((p) => p.carrier_id === r.carrier_id)
+                            ? t("notOpen", { name: names.get(r.carrier_id) ?? t("unknownName") })
+                            : names.get(r.carrier_id) ?? t("unknownName")}
+                        </span>
+                      )}
+                      <button type="button" className={button.plain} aria-label={t("editFor", { zone: r.destination_zone })}
+                        onClick={() => setForm({
+                          destination_zone: r.destination_zone,
+                          routing_type: r.routing_type,
+                          carrier_id: r.carrier_id ?? "",
+                          window: String(r.auto_fallback_window_mins || 30),
+                        })}>
+                        {t("edit")}
+                      </button>
                     </div>
                   </div>
                 </GlassCard>
@@ -513,6 +561,18 @@ function RoutingConfigView({ hubId }: { hubId: string }) {
               <option value="carrier">Carrier</option>
             </select>
           </Field>
+          {form.routing_type !== "own_driver" && (
+            <PartnerField
+              open={open}
+              loading={listing}
+              names={names}
+              required={form.routing_type === "carrier"}
+              value={form.carrier_id}
+              onChange={(carrier_id) => setForm((f) => ({ ...f, carrier_id }))}
+              onRetry={() => void loadPartners()}
+            />
+          )}
+          {replaces && <p className="text-xs text-amber-signal">{t("replaces")}</p>}
           {form.routing_type === "auto" && (
             <Field label="Fallback Window (mins)">
               <input type="number" min={1} value={form.window} onChange={(e) => setForm((f) => ({ ...f, window: e.target.value }))}

@@ -48,13 +48,18 @@ export function typeLabel(names: Map<string, string>, typeId: string): string {
  * since, the two are the same uuid and the second entry is a harmless
  * duplicate. Rows predating it are the reason to keep it.
  *
- * Couriers only. driver-ops drivers can also hold a compliance profile — both
+ * Partners are keyed by their carrier id, which is their `entity_id`.
+ *
+ * Of the people, couriers only. driver-ops drivers can also hold a compliance profile — both
  * roles map to entity type `driver` — but that tier's own `id`/`user_id`
  * split-brain is still open, so keying on it would be building on a bug. They
  * fall through to a short id.
  */
-export function buildEntityNames(couriers: AdminCourier[]): Map<string, string> {
-  const names = new Map<string, string>();
+export function buildEntityNames(
+  couriers: AdminCourier[],
+  partners: { id: string; name: string }[] = [],
+): Map<string, string> {
+  const names = new Map<string, string>(partners.map((p) => [p.id, p.name]));
   for (const c of couriers) {
     const name = [c.first_name, c.last_name].filter(Boolean).join(" ").trim();
     if (!name) continue;

@@ -1,7 +1,7 @@
 "use client";
 /**
  * Admin Portal — Carrier Detail
- * Full profile, SLA metrics, rate cards, compliance status management,
+ * Full profile, SLA metrics, rate cards, the services and their approval,
  * API key generation, and suspend/activate controls for a single carrier.
  *
  * Route: /admin/carriers/:id
@@ -18,27 +18,11 @@ import {
   AlertTriangle, CheckCircle2, Clock, Package, Mail, Phone,
   Globe, Shield, Calendar, ChevronRight, X, UserPlus, Users,
 } from "lucide-react";
-import { createCarriersApi, linkPartnerUser, type Carrier, type ZoneSlaRow, type ComplianceStatus } from "@/lib/api/carriers";
+import { createCarriersApi, linkPartnerUser, type Carrier, type ZoneSlaRow } from "@/lib/api/carriers";
 import { createIdentityApi, type InviteUserResult } from "@/lib/api/identity";
 import { PartnerLinkNotice } from "@/components/carriers/PartnerLinkNotice";
+import { ServicesCard } from "@/components/carriers/services/ServicesCard";
 import { usePermissions } from "@/hooks/usePermissions";
-
-const COMPLIANCE_OPTIONS: { value: ComplianceStatus; label: string; variant: "green" | "cyan" | "amber" | "red" | "muted" }[] = [
-  { value: "pending_submission", label: "Pending Submission", variant: "amber"  },
-  { value: "under_review",       label: "Under Review",       variant: "cyan"   },
-  { value: "compliant",          label: "Compliant",          variant: "green"  },
-  { value: "expiring_soon",      label: "Expiring Soon",      variant: "amber"  },
-  { value: "expired",            label: "Expired",            variant: "red"    },
-  { value: "rejected",           label: "Rejected",           variant: "red"    },
-  { value: "suspended",          label: "Suspended",          variant: "red"    },
-];
-
-function complianceVariant(s: ComplianceStatus): "green" | "cyan" | "amber" | "red" | "muted" {
-  return COMPLIANCE_OPTIONS.find((o) => o.value === s)?.variant ?? "muted";
-}
-function complianceLabel(s: ComplianceStatus): string {
-  return COMPLIANCE_OPTIONS.find((o) => o.value === s)?.label ?? s;
-}
 
 function statusVariant(s: string): "green" | "amber" | "red" | "muted" {
   if (s === "active")               return "green";
@@ -68,7 +52,6 @@ function CarrierDetailInner() {
   const { hasPermission } = usePermissions();
   const canManageCarriers  = hasPermission("carriers:manage");
   const canManageApiKeys   = hasPermission("api_keys:manage");
-  const canManageCompliance = hasPermission("compliance:admin");
 
   const [carrier,      setCarrier]      = useState<Carrier | null>(null);
   const [zones,        setZones]        = useState<ZoneSlaRow[]>([]);
@@ -84,11 +67,6 @@ function CarrierDetailInner() {
   const [generatingKey,  setGeneratingKey]  = useState(false);
   const [revealedKey,    setRevealedKey]    = useState<string | null>(null);
   const [copied,         setCopied]         = useState(false);
-
-  // Compliance edit
-  const [complianceEdit, setComplianceEdit] = useState(false);
-  const [pendingCompliance, setPendingCompliance] = useState<ComplianceStatus | null>(null);
-  const [savingCompliance,  setSavingCompliance]  = useState(false);
 
   const [actionMsg, setActionMsg] = useState<string | null>(null);
 
@@ -179,22 +157,6 @@ function CarrierDetailInner() {
     navigator.clipboard.writeText(revealedKey);
     setCopied(true);
     setTimeout(() => setCopied(false), 2500);
-  };
-
-  const handleSaveCompliance = async () => {
-    if (!pendingCompliance) return;
-    setSavingCompliance(true);
-    try {
-      await api.updateCarrier(carrierId, { compliance_status: pendingCompliance });
-      setComplianceEdit(false);
-      setPendingCompliance(null);
-      setActionMsg("Compliance status updated.");
-      await load();
-    } catch (e) {
-      setActionMsg(`Failed: ${e instanceof Error ? e.message : "unknown error"}`);
-    } finally {
-      setSavingCompliance(false);
-    }
   };
 
   const identityApi = createIdentityApi();
@@ -450,7 +412,7 @@ function CarrierDetailInner() {
           </GlassCard>
         </motion.div>
 
-        {/* SLA Commitment + Compliance */}
+        {/* SLA Commitment */}
         <div className="flex flex-col gap-5">
           <motion.div variants={variants.fadeInUp}>
             <GlassCard padding="none">
@@ -482,80 +444,13 @@ function CarrierDetailInner() {
             </GlassCard>
           </motion.div>
 
-          {/* Compliance */}
-          <motion.div variants={variants.fadeInUp}>
-            <GlassCard padding="none">
-              <div className="flex items-center justify-between px-5 py-4 border-b border-glass-border">
-                <div className="flex items-center gap-3">
-                  <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-purple-plasma/10 border border-purple-plasma/20">
-                    <Shield size={14} className="text-purple-plasma" />
-                  </div>
-                  <div>
-                    <h2 className="font-heading text-sm font-semibold text-white">Compliance / KYB</h2>
-                    <p className="text-2xs font-mono text-white/30 mt-0.5">Verification &amp; document status</p>
-                  </div>
-                </div>
-                {/* Live compliance badge */}
-                <span className={`text-2xs font-mono font-bold px-3 py-1.5 rounded-full border ${
-                  carrier.compliance_status === "compliant"
-                    ? "bg-green-signal/15 border-green-signal/30 text-green-signal"
-                    : carrier.compliance_status === "under_review"
-                    ? "bg-cyan-neon/15 border-cyan-neon/30 text-cyan-neon"
-                    : carrier.compliance_status === "expired" || carrier.compliance_status === "rejected" || carrier.compliance_status === "suspended"
-                    ? "bg-red-signal/15 border-red-signal/30 text-red-signal"
-                    : "bg-amber-signal/15 border-amber-signal/30 text-amber-signal"
-                }`}>
-                  {complianceLabel(carrier.compliance_status)}
-                </span>
-              </div>
-
-              <div className="px-5 py-4">
-                {canManageCompliance && (!complianceEdit ? (
-                  <button
-                    onClick={() => { setComplianceEdit(true); setPendingCompliance(carrier.compliance_status); }}
-                    className="w-full rounded-xl border border-glass-border py-2.5 text-xs font-semibold text-white/50 hover:text-white hover:border-cyan-neon/30 transition-colors font-mono"
-                  >
-                    Change Status
-                  </button>
-                ) : (
-                  <div className="space-y-3">
-                    <div className="grid grid-cols-2 gap-2">
-                      {COMPLIANCE_OPTIONS.map((opt) => (
-                        <button
-                          key={opt.value}
-                          onClick={() => setPendingCompliance(opt.value)}
-                          className={`rounded-xl border px-3 py-2 text-2xs font-mono transition-colors text-left ${
-                            pendingCompliance === opt.value
-                              ? "border-cyan-neon/50 bg-cyan-surface text-cyan-neon"
-                              : "border-glass-border text-white/40 hover:text-white"
-                          }`}
-                        >
-                          {opt.label}
-                        </button>
-                      ))}
-                    </div>
-                    <div className="flex gap-2">
-                      <button
-                        onClick={() => { setComplianceEdit(false); setPendingCompliance(null); }}
-                        className="flex-1 rounded-xl border border-glass-border py-2.5 text-xs text-white/50 hover:text-white transition-colors"
-                      >
-                        Cancel
-                      </button>
-                      <button
-                        onClick={handleSaveCompliance}
-                        disabled={savingCompliance || pendingCompliance === carrier.compliance_status}
-                        className="flex-1 rounded-lg border border-cyan-neon/40 bg-cyan-surface py-2 text-xs font-semibold text-cyan-neon hover:bg-cyan-neon/20 disabled:opacity-40 transition-colors"
-                      >
-                        {savingCompliance ? "Saving…" : "Save"}
-                      </button>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            </GlassCard>
-          </motion.div>
         </div>
       </div>
+
+      {/* Services: what the partner applied for. Read again when its status changes. */}
+      <motion.div variants={variants.fadeInUp}>
+        <ServicesCard key={carrier.status} carrierId={carrierId} />
+      </motion.div>
 
       {/* API Credentials */}
       <motion.div variants={variants.fadeInUp}>
@@ -634,7 +529,7 @@ function CarrierDetailInner() {
               <div>
                 <h2 className="font-heading text-sm font-semibold text-white">Partner Portal Access</h2>
                 <p className="text-2xs font-mono text-white/30 mt-0.5">
-                  SLA dashboard · Payout statements · Compliance docs
+                  SLA dashboard · Payout statements · Services
                 </p>
               </div>
             </div>
@@ -662,7 +557,7 @@ function CarrierDetailInner() {
                 <p className="text-xs text-white/40 leading-relaxed">
                   Inviting a user creates a{" "}
                   <span className="text-purple-plasma/80 font-medium">partner role</span>{" "}
-                  account and links it to this carrier, so they can view their SLA reports, payout summaries, and compliance status.
+                  account and links it to this carrier, so they can view their SLA reports, payout summaries, and services.
                   To link a partner user who already exists, enter their email.
                 </p>
               </div>
@@ -735,7 +630,7 @@ function CarrierDetailInner() {
                   <div className="flex items-center gap-3 rounded-xl border border-glass-border bg-glass-100/40 px-4 py-3">
                     <span className="text-2xs font-mono text-white/30 uppercase tracking-widest">Role Assigned</span>
                     <NeonBadge variant="purple">partner</NeonBadge>
-                    <span className="ml-auto text-2xs font-mono text-white/20">SLA · Payouts · Compliance</span>
+                    <span className="ml-auto text-2xs font-mono text-white/20">SLA · Payouts · Services</span>
                   </div>
 
                   {/* Actions */}
@@ -906,7 +801,6 @@ function CarrierDetailInner() {
                     { label: "Contact Email",    value: carrier.contact_email },
                     { label: "On-Time Target",   value: `${carrier.sla.on_time_target_pct}%` },
                     { label: "Max Delivery Days",value: `${carrier.sla.max_delivery_days} days` },
-                    { label: "Compliance",       value: carrier.compliance_status.replace(/_/g, " ") },
                   ].map((row) => (
                     <div key={row.label} className="flex items-center justify-between px-4 py-2.5">
                       <span className="text-xs font-mono text-white/40">{row.label}</span>

@@ -42,6 +42,7 @@ import {
   type ComplianceProfile,
 } from "@/lib/api/compliance";
 import { fetchCouriers } from "@/lib/api/couriers";
+import { createCarriersApi } from "@/lib/api/carriers";
 import { buildEntityNames, buildTypeNames } from "@/lib/compliance/labels";
 import { attentionCount } from "@/lib/compliance/profile-list";
 import { usePermissions } from "@/hooks/usePermissions";
@@ -122,7 +123,7 @@ function ComplianceConsole() {
   useEffect(() => { refresh(); }, [refresh]);
 
   /**
-   * The two lookups that turn uuids into words, fetched once rather than on the
+   * The lookups that turn uuids into words, fetched once rather than on the
    * 30-second refresh: the document-type catalogue is seeded by migration and
    * does not move, and a courier's name changes far more slowly than their
    * document status.
@@ -137,9 +138,10 @@ function ComplianceConsole() {
     fetchDocumentTypes()
       .then((t) => setTypeNames(buildTypeNames(t)))
       .catch(() => {});
-    fetchCouriers()
-      .then((c) => setEntityNames(buildEntityNames(c)))
-      .catch(() => {});
+    Promise.all([
+      fetchCouriers().catch(() => []),
+      createCarriersApi().listAllCarriers().catch(() => []),
+    ]).then(([couriers, partners]) => setEntityNames(buildEntityNames(couriers, partners)));
   }, []);
 
   /**

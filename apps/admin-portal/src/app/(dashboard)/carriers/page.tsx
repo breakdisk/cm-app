@@ -17,6 +17,7 @@ import { GlassCard } from "@/components/ui/glass-card";
 import { NeonBadge } from "@/components/ui/neon-badge";
 import { LiveMetric } from "@/components/ui/live-metric";
 import { OnboardCarrierModal } from "@/components/carriers/OnboardCarrierModal";
+import { WaitingList } from "@/components/carriers/services/WaitingList";
 import { GitBranch, Plus, LineChart, Wallet, X, Store, RefreshCw, Power, PauseCircle, ExternalLink } from "lucide-react";
 import { authFetch } from "@/lib/auth/auth-fetch";
 import { usePermissions } from "@/hooks/usePermissions";
@@ -406,6 +407,8 @@ function CarriersPageInner() {
           </GlassCard>
         ))}
       </motion.div>
+
+      <WaitingList />
 
       {/* Carrier table */}
       <motion.div variants={variants.fadeInUp}>
