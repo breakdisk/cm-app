@@ -459,6 +459,17 @@ fn reason_given(reason: Option<String>) -> Result<String, AppError> {
     Ok(reason)
 }
 
+/// What every route about one partner's decisions checks before it judges the
+/// body: the caller may decide, and `id` is a partner of its company. The caller
+/// has refused partner logins.
+async fn decidable_partner(state: &AppState, claims: &AuthClaims, id: Uuid) -> Result<(), AppError> {
+    claims.require_permission(permissions::CARRIERS_MANAGE)?;
+    partner_record(state, claims, id).await?;
+    // A MicroHub is not found.
+    facts_of(state, claims.tenant_id, id).await?;
+    Ok(())
+}
+
 /// Approves what waits, on the documents as they are now: the request carries
 /// no proof.
 pub(super) async fn approve_service(
@@ -468,8 +479,7 @@ pub(super) async fn approve_service(
     body: Result<Json<Decision>, JsonRejection>,
 ) -> Result<Json<ServiceView>, AppError> {
     require_unscoped(&claims, "service approval")?;
-    claims.require_permission(permissions::CARRIERS_MANAGE)?;
-    partner_record(&state, &claims, id).await?;
+    decidable_partner(&state, &claims, id).await?;
     let version = decision(body)?.version;
     let service = service_named(&name)?;
     let tenant = claims.tenant_id;
@@ -489,25 +499,29 @@ pub(super) async fn approve_service(
 }
 
 /// The documents an approval rests on. Every one the country asks for must be
-/// approved and not past its end date.
+/// approved, not past its end date, and have one where the rule needs it.
 fn proof_of(
     country: Country,
     rules: &[(Country, ProofRule)],
     documents: &[PartnerDocument],
 ) -> Result<Vec<Proof>, AppError> {
     let now = Utc::now();
-    let needed: Vec<DocumentView> = rules.iter()
+    let needed: Vec<(&ProofRule, DocumentView)> = rules.iter()
         .filter(|(of, _)| *of == country)
-        .map(|(of, rule)| document_view(*of, rule, Some(documents), now))
+        .map(|(of, rule)| (rule, document_view(*of, rule, Some(documents), now)))
         .collect();
     let not_ready: Vec<String> = needed.iter()
-        .filter_map(|d| d.state.not_approved_because().map(|why| format!("{} ({why})", d.name)))
+        .filter_map(|(rule, d)| {
+            let why = d.state.not_approved_because()
+                .or_else(|| (!rule.accepts_end_date(d.expiry_date)).then_some("no end date"))?;
+            Some(format!("{} ({why})", d.name))
+        })
         .collect();
     if !not_ready.is_empty() {
-        return Err(AppError::Conflict(format!("These documents are not approved: {}.", not_ready.join(", "))));
+        return Err(AppError::Conflict(format!("These documents are not ready: {}.", not_ready.join(", "))));
     }
     Ok(needed.into_iter()
-        .filter_map(|d| Some(Proof { code: d.code, document_id: d.document_id?, expiry_date: d.expiry_date }))
+        .filter_map(|(_, d)| Some(Proof { code: d.code, document_id: d.document_id?, expiry_date: d.expiry_date }))
         .collect())
 }
 
@@ -518,8 +532,7 @@ pub(super) async fn send_back_service(
     body: Result<Json<Decision>, JsonRejection>,
 ) -> Result<Json<ServiceView>, AppError> {
     require_unscoped(&claims, "service approval")?;
-    claims.require_permission(permissions::CARRIERS_MANAGE)?;
-    partner_record(&state, &claims, id).await?;
+    decidable_partner(&state, &claims, id).await?;
     let Decision { version, reason } = decision(body)?;
     let sent_back = Move::SendBack { reason: reason_given(reason)? };
     make_move(&state, &claims, id, service_named(&name)?, version, sent_back, "sent_back").await
@@ -532,8 +545,7 @@ pub(super) async fn stop_service(
     body: Result<Json<Decision>, JsonRejection>,
 ) -> Result<Json<ServiceView>, AppError> {
     require_unscoped(&claims, "service approval")?;
-    claims.require_permission(permissions::CARRIERS_MANAGE)?;
-    partner_record(&state, &claims, id).await?;
+    decidable_partner(&state, &claims, id).await?;
     let Decision { version, reason } = decision(body)?;
     let stopped = Move::Stop { reason: reason_given(reason)? };
     make_move(&state, &claims, id, service_named(&name)?, version, stopped, "stopped").await
@@ -578,9 +590,7 @@ pub(super) async fn list_open_work(
     Path(id): Path<Uuid>,
 ) -> Result<Json<Value>, AppError> {
     require_unscoped(&claims, "a partner's open work")?;
-    claims.require_permission(permissions::CARRIERS_MANAGE)?;
-    partner_record(&state, &claims, id).await?;
-    facts_of(&state, claims.tenant_id, id).await?;
+    decidable_partner(&state, &claims, id).await?;
     let work = state.partner_services.open_work(claims.tenant_id, id).await?;
     Ok(Json(json!({ "data": work })))
 }

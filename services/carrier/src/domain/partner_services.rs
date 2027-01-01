@@ -86,6 +86,14 @@ pub struct ProofRule {
     pub needs_end_date: bool,
 }
 
+impl ProofRule {
+    /// Whether a document ending on `expiry` can serve as this proof. Without
+    /// the date the rule asks for, the service would never expire.
+    pub fn accepts_end_date(&self, expiry: Option<NaiveDate>) -> bool {
+        !self.needs_end_date || expiry.is_some()
+    }
+}
+
 /// One entry of a service's history.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ServiceEvent {
@@ -275,6 +283,9 @@ impl PartnerService {
                     return Err("Only an approved service can be stopped.".into());
                 }
                 next.status = Status::Stopped;
+                // Reopening restores what the company approved; the history
+                // keeps the change, and the partner can ask for it again.
+                next.pending_details = None;
                 next.reason = Some(reason);
                 next.decided(by, now);
             }
@@ -319,9 +330,9 @@ impl PartnerService {
     }
 
     /// A carried-over service was approved on no documents, and is opened again
-    /// the same way unless a change was asked for since.
+    /// the same way.
     fn reopens_without_proof(&self) -> bool {
-        self.status == Status::Stopped && self.carried_over && self.pending_details.is_none()
+        self.status == Status::Stopped && self.carried_over
     }
 
     fn set_proof(&mut self, proof: Vec<Proof>) {
@@ -569,13 +580,21 @@ mod tests {
         assert_eq!((reopened.status, reopened.carried_over, reopened.valid_until), (Status::Approved, true, None));
         assert_eq!(check(&reopened), Ok(()));
 
-        // Not with a change waiting, and not for a service approved on proof.
-        let waiting = go(&go(&carried, Move::Save { details: details(), submit: true }), why());
-        assert!(refused(&waiting, Move::Approve { proof: vec![] }));
+        // Not for a service approved on proof.
         assert!(refused(&go(&approved(Service::Pickup), why()), Move::Approve { proof: vec![] }));
-
-        let proven = go(&waiting, Move::Approve { proof: vec![proof(None)] });
+        let proven = go(&stopped, Move::Approve { proof: vec![proof(None)] });
         assert!(!proven.carried_over);
-        assert_eq!(proven.details, details());
+    }
+
+    #[test]
+    fn stopping_drops_a_waiting_change() {
+        let carried = PartnerService {
+            status: Status::Approved, carried_over: true, version: 1, ..new(Service::Pickup)
+        };
+        let stopped = go(&go(&carried, Move::Save { details: details(), submit: true }), why());
+        assert_eq!(stopped.pending_details, None);
+        // It opens again as the company had approved it.
+        let reopened = go(&stopped, Move::Approve { proof: vec![] });
+        assert_eq!((reopened.details, reopened.pending_details), (carried.details, None));
     }
 }

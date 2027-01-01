@@ -28,6 +28,7 @@ services/analytics/src/api/http/mod.rs::sla_trend: denied  # tenant-wide SLA tre
 services/carrier/src/api/http/box_rates.rs::get_box_rates: scoped  # load_readable_carrier: own carrier only
 services/carrier/src/api/http/box_rates.rs::put_box_rates: scoped  # load_writable_carrier: own carrier only
 services/carrier/src/api/http/partner_services.rs::approve_service: denied  # the company decides; partner logins refused even with an admin role
+services/carrier/src/api/http/partner_services.rs::decidable_partner: scoped  # partner_record, after the caller has refused partner logins
 services/carrier/src/api/http/partner_services.rs::list_applications: denied  # every partner's applications; partner logins refused
 services/carrier/src/api/http/partner_services.rs::list_open_partners: denied  # every open partner of the company; partner logins refused
 services/carrier/src/api/http/partner_services.rs::list_open_work: denied  # the company's view before it stops a service; partner logins refused

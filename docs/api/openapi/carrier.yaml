@@ -636,9 +636,9 @@ paths:
         is refused, whatever roles it holds.
         The server reads the documents again; no proof is sent. Every document of
         the service and country (`pending_details`, else `details`) must be
-        approved and not past its end date. A stopped service that was carried
-        over, with no change waiting, is reopened without documents. The body is
-        limited to 64 KB.
+        approved, not past its end date, and have an end date where one is
+        needed. A stopped service that was carried over is reopened without
+        documents. The body is limited to 64 KB.
       parameters:
         - $ref: "#/components/parameters/CarrierId"
         - $ref: "#/components/parameters/ServiceName"
@@ -698,7 +698,9 @@ paths:
       description: |
         Company staff with `carriers:manage`. A partner login (token with `pid`)
         is refused, whatever roles it holds.
-        Work already accepted continues.
+        Work already accepted continues. A change waiting for approval is
+        dropped (the history keeps it), so reopening restores the version the
+        company had approved; the partner can then ask for the change again.
       parameters:
         - $ref: "#/components/parameters/CarrierId"
         - $ref: "#/components/parameters/ServiceName"

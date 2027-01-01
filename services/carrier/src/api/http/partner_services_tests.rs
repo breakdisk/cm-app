@@ -707,6 +707,52 @@ async fn approval_needs_every_document_approved() {
 }
 
 #[tokio::test]
+async fn approval_needs_the_end_date_the_rule_asks_for() {
+    let w = world();
+    let (licence, _) = w.apply_for_pickup("approved", "approved").await;
+    w.docs.docs.lock().expect("lock").iter_mut()
+        .find(|(_, _, d)| d.id == licence).expect("document").2.expiry_date = None;
+    let (s, b) = w.decide(w.admin(), w.mine, "pickup", "approve", at_version(1)).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{b}");
+    assert!(message(&b).contains("Trade licence (no end date)"), "{b}");
+    assert!(!message(&b).contains("Goods in transit insurance"), "{b}");
+    assert_eq!((w.row().status, w.row().version), (Status::Submitted, 1));
+}
+
+#[tokio::test]
+async fn an_approved_document_whose_date_has_passed_is_not_enough() {
+    let w = world();
+    let (_, insurance) = w.apply_for_pickup("approved", "approved").await;
+    w.docs.docs.lock().expect("lock").iter_mut()
+        .find(|(_, _, d)| d.id == insurance).expect("document").2.expiry_date =
+        Some((Utc::now() - Duration::days(2)).date_naive());
+    let (s, b) = w.decide(w.admin(), w.mine, "pickup", "approve", at_version(1)).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{b}");
+    assert!(message(&b).contains("Goods in transit insurance (past its end date)"), "{b}");
+    assert_eq!(w.row().status, Status::Submitted);
+}
+
+#[tokio::test]
+async fn sending_back_a_change_leaves_the_service_open() {
+    let w = world();
+    w.approved(Service::Pickup);
+    w.upload(LICENCE, "approved", 90, 1);
+    w.upload(INSURANCE, "approved", 90, 1);
+    let (s, b) = w.put(w.partner(), w.mine, "pickup", save(1, true)).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["pending_details"]["country"], "UAE");
+
+    let body = json!({ "version": 2, "reason": "Which city?" });
+    let (s, b) = w.decide(w.admin(), w.mine, "pickup", "send-back", body).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(
+        (&b["state"], &b["reason"], &b["pending_details"]),
+        (&json!("open"), &json!("Which city?"), &Value::Null),
+    );
+    assert_eq!(w.view("pickup").await, b);
+}
+
+#[tokio::test]
 async fn approval_keeps_what_it_was_based_on() {
     let w = world();
     let (licence, insurance) = w.apply_for_pickup("approved", "approved").await;
@@ -799,13 +845,26 @@ async fn a_carried_over_service_that_was_stopped_is_reopened_without_documents()
         version: 1,
         ..PartnerService::new(w.tenant, w.mine, Service::Pickup)
     });
-    let body = json!({ "version": 1, "reason": "Complaints" });
+    // A change waits when the company stops the service.
+    for code in [PH_REGISTRATION, PH_INSURANCE] {
+        w.upload(code, "submitted", 90, 1);
+    }
+    let change = json!({ "version": 1, "submit": true, "details": { "country": "PH", "cities": ["Cebu"] } });
+    let (s, b) = w.put(w.partner(), w.mine, "pickup", change).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let body = json!({ "version": 2, "reason": "Complaints" });
     let (s, b) = w.decide(w.admin(), w.mine, "pickup", "stop", body).await;
     assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["pending_details"], Value::Null);
+    let (_, history) = w.events(w.admin(), w.mine, "pickup").await;
+    assert_eq!(history["data"][1]["before"]["pending_details"]["country"], "PH");
+
+    // It opens again as the company had approved it.
     w.docs.unreadable.store(true, Ordering::SeqCst);
-    let (s, b) = w.decide(w.admin(), w.mine, "pickup", "approve", at_version(2)).await;
+    let (s, b) = w.decide(w.admin(), w.mine, "pickup", "approve", at_version(3)).await;
     assert_eq!(s, StatusCode::OK, "{b}");
     assert_eq!((&b["state"], &b["carried_over"]), (&json!("open"), &json!(true)));
+    assert_eq!(b["details"]["country"], Value::Null);
     assert!(w.row().proof.is_empty());
 }
 
@@ -856,6 +915,17 @@ async fn another_companys_admin_gets_not_found() {
         assert_eq!((s, &b["error"]["code"]), (StatusCode::NOT_FOUND, &json!("NOT_FOUND")), "{b}");
     }
     assert_eq!(w.rows(), 0);
+}
+
+#[tokio::test]
+async fn the_record_is_found_before_the_body_is_judged() {
+    let w = world();
+    for id in [w.foreign, w.hub, Uuid::new_v4()] {
+        for to in ["approve", "send-back", "stop"] {
+            let (s, b) = w.decide(w.admin(), id, "pickup", to, json!({ "version": "one" })).await;
+            assert_eq!(s, StatusCode::NOT_FOUND, "{to} {b}");
+        }
+    }
 }
 
 #[tokio::test]

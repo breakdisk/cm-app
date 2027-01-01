@@ -609,7 +609,11 @@ impl PartnerServiceRepository for PartnerServices {
                 })
             })
             .collect();
-        all.sort_by_key(|a| (a.submitted_at, a.carrier_id));
+        // As the SQL orders: a missing time last, then the service's stored word.
+        all.sort_by_cached_key(|a| {
+            let service = serde_json::to_value(a.service).ok().and_then(|v| v.as_str().map(str::to_owned));
+            (a.submitted_at.is_none(), a.submitted_at, a.carrier_id, service)
+        });
         let total = i64::try_from(all.len())?;
         Ok((page(all, LIST_LIMIT, 0), total))
     }
