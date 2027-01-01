@@ -11,6 +11,15 @@ use crate::{
     application::services::ComplianceService,
 };
 
+/// Does an expired document suspend its whole profile?
+///
+/// Never for a partner: a partner applies per service, so what an expired
+/// document stops is decided for each service in the carrier service. A
+/// suspended profile is also not lifted by an approved renewal.
+fn suspends_on_expiry(entity_type: &str, days_past: i64, grace_days: i64) -> bool {
+    entity_type != "partner" && days_past > grace_days
+}
+
 pub struct ExpiryCheckerService {
     compliance:  Arc<ComplianceService>,
     documents:   Arc<dyn DriverDocumentRepository>,
@@ -118,7 +127,7 @@ impl ExpiryCheckerService {
                 }
             };
 
-            if days_past > grace_days {
+            if suspends_on_expiry(&profile.entity_type, days_past, grace_days) {
                 self.compliance.suspend(
                     profile.tenant_id,
                     profile.id,
@@ -129,5 +138,22 @@ impl ExpiryCheckerService {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::suspends_on_expiry;
+
+    #[test]
+    fn a_partner_is_never_suspended_by_the_daily_check() {
+        assert!(!suspends_on_expiry("partner", 1, 0));
+        assert!(!suspends_on_expiry("partner", 365, 0));
+    }
+
+    #[test]
+    fn a_driver_is_suspended_once_the_grace_period_is_over() {
+        assert!(!suspends_on_expiry("driver", 7, 7));
+        assert!(suspends_on_expiry("driver", 8, 7));
     }
 }

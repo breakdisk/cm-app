@@ -57,7 +57,7 @@ services/carrier/src/store_partners/http.rs::directory: denied  # tenant staff o
 services/carrier/src/store_partners/http.rs::my_store: scoped  # the store named by the token's pid
 
 # ── compliance: a partner's own documents ────────────────────────────────────
-services/compliance/src/api/http/partner_routes.rs::upload: scoped  # the partner is the token's pid; refused without one
+services/compliance/src/api/http/partner_routes.rs::uploading_partner: scoped  # the partner is the token's pid; refused without one
 
 # ── delivery-experience: tenant-wide tracking ────────────────────────────────
 services/delivery-experience/src/api/http/mod.rs::get_by_shipment_id: denied  # tracking carries the driver's phone and position; owner-scoped for merchants, so partners are refused

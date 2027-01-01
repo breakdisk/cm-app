@@ -127,7 +127,15 @@ impl ComplianceService {
             created_at:       Utc::now(),
             updated_at:       Utc::now(),
         };
-        self.profiles.save(&profile).await?;
+        if let Err(e) = self.profiles.save(&profile).await {
+            // Another request may have created it between the lookup and the
+            // insert, which the unique key refuses. Use that one; it was
+            // audited and announced by its creator.
+            return match self.profiles.find_by_entity(tenant_id, entity_type, entity_id).await? {
+                Some(p) => Ok((p, false)),
+                None => Err(e),
+            };
+        }
         self.audit.append(&ComplianceAuditLog {
             id:                    Uuid::new_v4(),
             tenant_id,
@@ -564,7 +572,10 @@ mod tests {
 
     #[test]
     fn a_partner_submission_is_recorded_as_the_partner() {
-        assert_eq!(DocumentActor::Partner(Uuid::nil()).actor_type(), "partner");
+        let (t, p, d, u) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let e = submission_audit_entry(t, p, d, DocumentActor::Partner(u));
+        assert_eq!(e.actor_type, "partner");
+        assert_eq!(e.actor_id, u);
     }
 
     #[test]
@@ -714,6 +725,44 @@ mod tests {
             Arc::new(ComplianceProducer::new(Arc::new(kafka))),
         );
         (svc, profiles, audit)
+    }
+
+    /// Another request inserts the profile between the lookup and the insert:
+    /// the first lookup misses, the insert fails, the second lookup finds it.
+    struct RacingProfiles { winner: ComplianceProfile, lookups: Mutex<u32> }
+
+    #[async_trait]
+    impl ComplianceProfileRepository for RacingProfiles {
+        async fn find_by_entity(&self, _: Uuid, _: &str, _: Uuid)
+            -> anyhow::Result<Option<ComplianceProfile>>
+        {
+            let mut n = self.lookups.lock().unwrap();
+            *n += 1;
+            Ok((*n > 1).then(|| self.winner.clone()))
+        }
+        async fn find_by_id(&self, _: Uuid) -> anyhow::Result<Option<ComplianceProfile>> { Ok(None) }
+        async fn list_by_tenant(&self, _: Uuid, _: Option<&str>, _: i64, _: i64)
+            -> anyhow::Result<Vec<ComplianceProfile>> { Ok(vec![]) }
+        async fn save(&self, _: &ComplianceProfile) -> anyhow::Result<()> {
+            anyhow::bail!("duplicate key value violates unique constraint")
+        }
+    }
+
+    #[tokio::test]
+    async fn a_profile_created_at_the_same_moment_is_reused() {
+        let winner = mock_profile(ComplianceStatus::PendingSubmission);
+        let (_, _, audit) = service_over(winner.clone());
+        let kafka = logisticos_events::producer::KafkaProducer::new("127.0.0.1:1")
+            .expect("a producer is created without connecting");
+        let svc = ComplianceService::new(
+            Arc::new(RacingProfiles { winner: winner.clone(), lookups: Mutex::new(0) }),
+            Arc::new(NoDocs), Arc::new(NoTypes), audit.clone(),
+            Arc::new(ComplianceProducer::new(Arc::new(kafka))),
+        );
+        let got = svc.ensure_profile(winner.tenant_id, "partner", winner.entity_id, "UAE")
+            .await.expect("the other request's profile");
+        assert_eq!(got.id, winner.id);
+        assert_eq!(*audit.0.lock().unwrap(), 0);
     }
 
     #[tokio::test]
