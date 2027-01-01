@@ -1,0 +1,149 @@
+import { describe, expect, it } from "@jest/globals";
+import type { ReactElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { NextIntlClientProvider } from "next-intl";
+import type { ServiceDocument, ServiceList, ServiceName, ServiceView } from "@/lib/api/partner-services";
+import en from "../../../../messages/en.json";
+import ar from "../../../../messages/ar.json";
+import { ServiceForm } from "../ServiceForm";
+import { ServiceNoticeView } from "../ServiceNotice";
+import { ServicesView } from "../ServicesView";
+
+const render = (node: ReactElement, locale = "en") =>
+  renderToStaticMarkup(
+    <NextIntlClientProvider locale={locale} messages={locale === "ar" ? ar : en} timeZone="UTC">
+      {node}
+    </NextIntlClientProvider>,
+  );
+
+const t = en.services;
+const words = (s: string) => s.replace(/'/g, "&#x27;").replace(/"/g, "&quot;");
+
+const doc = (code: string, state: ServiceDocument["state"], over: Partial<ServiceDocument> = {}): ServiceDocument => ({
+  country: "PH", code, name: `Server name of ${code}`, needs_end_date: true, state,
+  document_id: null, expiry_date: null, rejection_reason: null, ...over,
+});
+
+const view = (service: ServiceName, over: Partial<ServiceView> = {}): ServiceView => ({
+  service, can_apply: !["microhub", "hub", "relocation", "fulfillment"].includes(service),
+  state: "not_offered", paused: false,
+  details: { country: "PH", cities: ["Cebu"], modes: [], routes: "" }, pending_details: null,
+  valid_until: null, carried_over: false, reason: null, version: 0, closed_because: "not_offered",
+  documents: [], ...over,
+});
+
+const list = (services: ServiceView[], over: Partial<ServiceList> = {}): ServiceList => ({
+  partner_active: true, enforced: false, documents_available: true, services, ...over,
+});
+
+const noop = async () => null;
+const page = (data: ServiceList, locale = "en", today = new Date(2027, 0, 2)) =>
+  render(<ServicesView list={data} today={today} onSave={noop} onSwitch={noop} onUpload={noop} onRetry={() => {}} />, locale);
+
+const form = (v: ServiceView, locale = "en") =>
+  render(<ServiceForm view={v} today={new Date(2027, 0, 2)} onSave={noop} onUpload={noop} onClose={() => {}} />, locale);
+
+const files = (html: string) => (html.match(/type="file"/g) ?? []).length;
+
+describe("ServicesView", () => {
+  it("offers no tick for a service that is not open yet", () => {
+    const html = page(list([view("hub"), view("microhub")]));
+    expect(html).not.toContain('type="checkbox"');
+    expect(html).toContain(t.notOpenYet);
+    expect(page(list([view("pickup")]))).toContain('type="checkbox"');
+  });
+
+  it("shows the company's reason on a service sent back", () => {
+    const html = page(list([view("freight", { state: "sent_back", version: 2, reason: "Insurance is for another name." })]));
+    expect(html).toContain(t.state.sent_back);
+    expect(html).toContain("Insurance is for another name.");
+    expect(html).toContain(t.action.fix);
+  });
+
+  it("warns from 30 days before the end date, not earlier", () => {
+    const open = (valid_until: string) => page(list([view("pickup", { state: "open", version: 2, valid_until })]));
+    expect(open("2027-02-01")).toContain("Upload the new one before then");
+    expect(open("2027-02-02")).not.toContain("Upload the new one before then");
+  });
+
+  it("says documents cannot be shown, and keeps the list, when documents_available is false", () => {
+    const html = page(list([view("pickup", { state: "open", version: 1 })], { documents_available: false }));
+    expect(html).toContain(words(t.documentsUnavailable));
+    expect(html).toContain(t.name.pickup);
+  });
+
+  it("asks a carried-over service for documents without saying it will close", () => {
+    const html = page(list([view("pickup", { state: "open", version: 1, carried_over: true })]));
+    expect(html).toContain(words(t.carriedOver));
+    expect(html).toContain(t.action.addDocuments);
+  });
+
+  it("tells a partner waiting for activation when services bring work", () => {
+    const html = page(list([view("pickup")], { partner_active: false }));
+    expect(html).toContain(words(t.beforeActivation));
+    expect(page(list([view("pickup")]))).not.toContain(words(t.beforeActivation));
+  });
+
+  it("offers pause on an open service and resume on a paused one", () => {
+    expect(page(list([view("pickup", { state: "open", version: 1 })]))).toContain(t.action.pause);
+    expect(page(list([view("pickup", { state: "paused", paused: true, version: 1 })]))).toContain(t.action.resume);
+  });
+
+  it("is complete in Arabic", () => {
+    const html = page(list([view("balikbayan_box"), view("hub")]), "ar");
+    expect(html).toContain(ar.services.sell);
+    expect(html).toContain(ar.services.name.balikbayan_box);
+    expect(html).toContain(ar.services.notOpenYet);
+  });
+});
+
+describe("ServiceForm", () => {
+  it("asks only for the documents still missing", () => {
+    const html = form(view("freight", {
+      documents: [
+        doc("PH_PARTNER_BUSINESS_REGISTRATION", "approved"),
+        doc("PH_PARTNER_GOODS_INSURANCE", "waiting"),
+        doc("PH_PARTNER_TRANSPORT_LICENSE", "missing"),
+        doc("UAE_PARTNER_TRADE_LICENSE", "missing", { country: "UAE" }),
+      ],
+    }));
+    expect(files(html)).toBe(1);
+    expect(html).toContain(t.docState.approved);
+    expect(html).toContain(t.docState.waiting);
+    expect(html).not.toContain(t.documents.UAE_PARTNER_TRADE_LICENSE);
+  });
+
+  it("uses the server's name for a document it does not know", () => {
+    expect(form(view("pickup", { documents: [doc("PH_NEW", "missing")] }))).toContain("Server name of PH_NEW");
+  });
+
+  it("shows why a document was refused", () => {
+    const refused = doc("PH_PARTNER_GOODS_INSURANCE", "rejected", { rejection_reason: "Too blurry" });
+    expect(form(view("pickup", { documents: [refused] }))).toContain("Too blurry");
+  });
+
+  it("does not allow sending while documents cannot be read", () => {
+    const html = form(view("pickup", { documents: [doc("PH_PARTNER_GOODS_INSURANCE", "unknown")] }));
+    expect(files(html)).toBe(0);
+    expect(html).toContain(words(t.missing.documents_unknown));
+    expect(html).toMatch(/aria-disabled="true"[^>]*>Send for approval/);
+  });
+
+  it("offers no draft for a service that is approved or waiting", () => {
+    expect(form(view("pickup", { state: "not_offered" }))).toContain(t.action.saveDraft);
+    for (const state of ["open", "waiting", "paused", "expired"] as const) {
+      expect(form(view("pickup", { state, version: 1 }))).not.toContain(t.action.saveDraft);
+    }
+  });
+});
+
+describe("ServiceNotice", () => {
+  const closed = view("freight", { closed_because: "not_approved", state: "waiting" });
+  const notice = (data: ServiceList) => render(<ServiceNoticeView list={data} service="freight" />);
+
+  it("shows the notice only when checks are on and the service is not open", () => {
+    expect(notice(list([closed], { enforced: true }))).toContain('href="/services"');
+    expect(notice(list([closed], { enforced: false }))).toBe("");
+    expect(notice(list([view("freight", { closed_because: null, state: "open" })], { enforced: true }))).toBe("");
+  });
+});

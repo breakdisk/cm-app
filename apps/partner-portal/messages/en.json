@@ -286,5 +286,139 @@
       "payout": "Payout",
       "commission_paid_in": "Commission paid in"
     }
+  },
+  "services": {
+    "nav": "Services",
+    "intro": "Choose the services you can do and add proof. Your company checks it and approves.",
+    "sell": "What you sell",
+    "do": "What you do",
+    "beforeActivation": "Your services bring work after the company activates your account.",
+    "pendingLink": "Choose your services",
+    "documentsUnavailable": "We cannot show your documents right now. Your list is safe. Try again later.",
+    "loading": "Loading your services…",
+    "loadFailed": "Your services could not be loaded.",
+    "noPartner": "Your partner account could not be loaded.",
+    "retry": "Try again",
+    "notOpenYet": "Not open yet",
+    "offer": "Offer {service}",
+    "name": {
+      "balikbayan_box": "Balikbayan Box",
+      "pickup": "Pickup",
+      "last_mile": "Last mile",
+      "freight": "Freight",
+      "microhub": "MicroHub",
+      "hub": "Hub",
+      "relocation": "Home and office move",
+      "fulfillment": "Fulfillment"
+    },
+    "state": {
+      "not_offered": "Not offered",
+      "draft": "Not sent yet",
+      "waiting": "Waiting for approval",
+      "open": "Open",
+      "sent_back": "Sent back",
+      "paused": "Paused",
+      "stopped": "Stopped",
+      "expired": "Proof ran out"
+    },
+    "action": {
+      "continue": "Continue",
+      "view": "View",
+      "fix": "Fix",
+      "change": "Change",
+      "addDocuments": "Add documents",
+      "pause": "Pause",
+      "resume": "Resume",
+      "send": "Send for approval",
+      "saveDraft": "Save for later",
+      "close": "Close",
+      "upload": "Upload",
+      "replace": "Upload another file"
+    },
+    "actionFor": "{action}: {service}",
+    "endsOn": "Proof ends on {date}",
+    "endsSoon": "Your proof ends on {date}. Upload the new one before then.",
+    "ranOut": "Your proof ran out on {date}. Upload a new one.",
+    "carriedOver": "Approved before proof was asked",
+    "changeWaiting": "Your change is waiting for approval.",
+    "reason": "Your company wrote:",
+    "stoppedHelp": "Ask your company to open it again.",
+    "needsPickup": "Pickup must also be open.",
+    "needsPrices": "Save your box prices under Rate Cards.",
+    "form": {
+      "title": "{service}: details and proof",
+      "country": "Country",
+      "countryChoose": "Choose a country",
+      "UAE": "United Arab Emirates",
+      "PH": "Philippines",
+      "cities": "Cities you serve",
+      "citiesHelp": "Separate cities with a comma.",
+      "modes": "How you carry freight",
+      "road": "Road",
+      "sea": "Sea",
+      "air": "Air",
+      "routes": "Your routes",
+      "routesHelp": "For example: Dubai to Cebu by sea.",
+      "documents": "Proof",
+      "chooseCountry": "Choose a country to see which documents are needed.",
+      "noDocuments": "No documents are needed.",
+      "renewHelp": "Your company checks a new document. The service stays open until the old one ends.",
+      "changeHelp": "The service stays open while your company checks the change.",
+      "sent": "Sent to your company.",
+      "saved": "Saved."
+    },
+    "documents": {
+      "UAE_PARTNER_TRADE_LICENSE": "Trade licence",
+      "UAE_PARTNER_GOODS_INSURANCE": "Goods in transit insurance",
+      "UAE_PARTNER_TRANSPORT_LICENSE": "Transport or freight forwarder licence",
+      "PH_PARTNER_BUSINESS_REGISTRATION": "Business registration",
+      "PH_PARTNER_GOODS_INSURANCE": "Goods in transit insurance",
+      "PH_PARTNER_TRANSPORT_LICENSE": "Transport or freight forwarder licence",
+      "PH_PARTNER_FORWARDER_ACCREDITATION": "Freight forwarder accreditation"
+    },
+    "docState": {
+      "missing": "Needed",
+      "waiting": "Received, waiting for check",
+      "approved": "Approved",
+      "rejected": "Refused",
+      "expired": "Ran out",
+      "unknown": "Cannot be shown now"
+    },
+    "upload": {
+      "file": "File (PDF, JPEG, PNG or WebP, up to 10 MB)",
+      "chooseFile": "Choose a file",
+      "number": "Document number",
+      "endDate": "End date",
+      "uploading": "Uploading…",
+      "received": "Received.",
+      "noFile": "Choose a file.",
+      "noNumber": "Write the document number.",
+      "noEndDate": "Choose an end date that is today or later.",
+      "empty": "This file is empty.",
+      "too_large": "This file is larger than 10 MB.",
+      "type": "Use a PDF, JPEG, PNG or WebP file.",
+      "failed": "The file was not received. Try again."
+    },
+    "missing": {
+      "country": "Choose a country.",
+      "cities": "Add at least one city.",
+      "freight": "Choose road, sea or air, and write your routes.",
+      "documents_unknown": "Your documents cannot be shown now, so this cannot be sent. Try again later.",
+      "document": "Upload first: {name}."
+    },
+    "problem": {
+      "changed": "This service was changed somewhere else. Check it and try again.",
+      "failed": "This did not work. Try again."
+    },
+    "notice": {
+      "title": "{service} is not open.",
+      "body": "It gets no new work until it is open.",
+      "link": "Go to Services"
+    },
+    "settings": {
+      "title": "Services and documents",
+      "body": "Choose the services you offer and upload your documents on the Services page.",
+      "link": "Open Services"
+    }
   }
 }
