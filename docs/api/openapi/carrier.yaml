@@ -652,7 +652,7 @@ paths:
         "404":
           description: No such partner of the company (a MicroHub is none), or no such service
         "409":
-          description: The version is old, or documents are not approved (each is named, with why)
+          description: The version is old, or documents are not ready: not approved, past the end date, or without the end date one needs (each is named, with why)
         "422":
           description: There is nothing to approve
         "503":

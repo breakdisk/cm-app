@@ -93,7 +93,10 @@ pub fn ensure_type_fits_profile(
             doc_type.code, profile.entity_type,
         )));
     }
-    if !doc_type.jurisdiction.eq_ignore_ascii_case(&profile.jurisdiction) {
+    // A partner may work in more than one country, as in its own upload.
+    if profile.entity_type != "partner"
+        && !doc_type.jurisdiction.eq_ignore_ascii_case(&profile.jurisdiction)
+    {
         return Err(AppError::Validation(format!(
             "Document type '{}' is for jurisdiction {}, but this profile is in {}.",
             doc_type.code, doc_type.jurisdiction, profile.jurisdiction,
@@ -447,6 +450,19 @@ mod tests {
         assert!(check(&partner, &driver_type(), Some("2030-01-01")).is_err());
         // A driver's profile is judged as before.
         assert!(check(&driver_profile("UAE"), &driver_type(), None).is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_partners_documents_of_another_country_are_accepted() {
+        // A partner may work in more than one; the profile keeps its first.
+        let partner = ComplianceProfile { entity_type: "partner".into(), ..driver_profile("PH") };
+        let uae = partner_type(true);
+        let not_for_partners = dtype("UAE_DRIVING_LICENSE", "UAE", &["driver"]);
+        let repo = Types(Mutex::new(vec![uae.clone(), not_for_partners.clone()]));
+        let got = resolve_type_for_profile(&repo, &partner, Some(uae.id), None).await.expect("fits");
+        assert_eq!(got.id, uae.id);
+        let refused = resolve_type_for_profile(&repo, &partner, Some(not_for_partners.id), None).await;
+        assert!(matches!(refused, Err(AppError::Validation(_))));
     }
 
     #[tokio::test]
