@@ -65,7 +65,10 @@ export interface DocumentType {
 async function okJson(r: Response) {
   const j = await r.json().catch(() => ({}));
   // Backend wraps errors as { "error": { "code": "...", "message": "..." } }
-  if (!r.ok) throw new Error(j?.error?.message ?? j?.message ?? `HTTP ${r.status}`);
+  // The status rides along, for callers that tell a refusal from a failure.
+  if (!r.ok) {
+    throw Object.assign(new Error(j?.error?.message ?? j?.message ?? `HTTP ${r.status}`), { status: r.status });
+  }
   return j;
 }
 

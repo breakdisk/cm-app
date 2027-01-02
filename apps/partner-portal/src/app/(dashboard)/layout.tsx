@@ -24,11 +24,15 @@ import {
   Store,
   Clock,
   ShieldOff,
+  BadgeCheck,
 } from "lucide-react";
+import { useTranslations } from "next-intl";
 import { cn } from "@/lib/design-system/cn";
 import { NeonBadge } from "@/components/ui/neon-badge";
 import { CarrierProvider, useCarrier } from "@/contexts/carrier-context";
 import { useBranding } from "@/lib/branding";
+import { isOpenRoute } from "@/lib/api/partner-services";
+import { FOCUS } from "@/components/store/ui";
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -54,6 +58,8 @@ const NAV_ITEMS: NavItem[] = [
   { label: "Rate Cards",    href: "/rates",       icon: Tag },
   { label: "Manifests",     href: "/manifests",   icon: ClipboardList },
   { label: "Drivers",       href: "/drivers",     icon: Users },
+  // The label of this one comes from the messages.
+  { label: "Services",      href: "/services",    icon: BadgeCheck },
   { label: "Settings",      href: "/settings",    icon: Settings },
 ];
 
@@ -145,6 +151,7 @@ function NavLink({
 // ─── Status gate screens (D) ──────────────────────────────────────────────────
 
 function PendingVerificationScreen() {
+  const t = useTranslations("services");
   return (
     <div className="flex flex-1 flex-col items-center justify-center p-8 text-center">
       <motion.div
@@ -177,6 +184,7 @@ function PendingVerificationScreen() {
             While you wait
           </p>
           <ul className="space-y-1.5 text-xs text-white/50 font-mono">
+            <li>• <Link href="/services" className={cn("inline-flex min-h-[44px] items-center text-amber-signal underline underline-offset-2", FOCUS)}>{t("pendingLink")}</Link></li>
             <li>• Visit <Link href="/settings" className="text-amber-signal/80 hover:text-amber-signal underline underline-offset-2">Settings</Link> to complete your carrier profile</li>
             <li>• Prepare your rate cards for the rates page</li>
             <li>• Contact your account manager to expedite review</li>
@@ -232,7 +240,8 @@ function DashboardLayoutInner({ children }: DashboardLayoutProps) {
   const [signingOut,  setSigningOut]  = useState(false);
   const [signOutFailed, setSignOutFailed] = useState(false);
   const pathname  = usePathname();
-  const pageTitle = getPageTitle(pathname);
+  const t = useTranslations("services");
+  const pageTitle = pathname === "/services" ? t("nav") : getPageTitle(pathname);
 
   const { carrier, loading: carrierLoading } = useCarrier();
   const { branding } = useBranding();
@@ -246,14 +255,8 @@ function DashboardLayoutInner({ children }: DashboardLayoutProps) {
     : "—";
 
   // ── D: Status gate ────────────────────────────────────────────────────────
-  // Settings is accessible regardless of status so the partner can complete
-  // their profile while pending. All other routes are gated.
-  const isSettingsRoute = pathname === "/settings" || pathname.startsWith("/settings/");
-  const isGated =
-    !carrierLoading &&
-    carrier !== null &&
-    (carrier.status === "pending_verification" || carrier.status === "suspended") &&
-    !isSettingsRoute;
+  // A partner that is not active keeps the pages it needs to become so.
+  const isGated = !carrierLoading && carrier !== null && !isOpenRoute(pathname, carrier.status);
 
   async function handleSignOut() {
     setSigningOut(true);
@@ -365,7 +368,7 @@ function DashboardLayoutInner({ children }: DashboardLayoutProps) {
           {NAV_ITEMS.map((item) => (
             <NavLink
               key={item.href}
-              item={item}
+              item={item.href === "/services" ? { ...item, label: t("nav") } : item}
               isActive={
                 item.href === "/"
                   ? pathname === "/"

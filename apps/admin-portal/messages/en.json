@@ -613,5 +613,230 @@
     "eta": "Expected arrival (optional)",
     "billOfLading": "Bill of lading (optional)",
     "reference": "Transport reference (optional)"
+  },
+  "partnerServices": {
+    "title": "Services",
+    "subtitle": "What this partner may do, and on what proof",
+    "loading": "Loading the services…",
+    "loadFailed": "The services could not be loaded.",
+    "retry": "Try again",
+    "drivers": "Active drivers: {count}",
+    "driversUnknown": "The number of active drivers cannot be shown.",
+    "noDriver": "This partner has no active driver. You can still approve.",
+    "none": "This partner has not applied for any service.",
+    "notOffered": "Not offered: {names}",
+    "listJoin": ", ",
+    "name": {
+      "balikbayan_box": "Balikbayan Box",
+      "pickup": "Pickup",
+      "last_mile": "Last mile",
+      "freight": "Freight",
+      "microhub": "MicroHub",
+      "hub": "Hub",
+      "relocation": "Home and office move",
+      "fulfillment": "Fulfillment"
+    },
+    "state": {
+      "not_offered": "Not offered",
+      "draft": "Not sent yet",
+      "waiting": "Waiting for approval",
+      "open": "Open",
+      "sent_back": "Sent back",
+      "paused": "Paused by the partner",
+      "stopped": "Stopped",
+      "expired": "Proof ran out"
+    },
+    "carriedOver": "Approved before proof was asked",
+    "proofEnds": "Proof ends on {date}.",
+    "proofEnded": "Proof ended on {date}.",
+    "renewSoon": "Ask the partner for the new document.",
+    "ranOut": "Proof ran out on {date}.",
+    "noNewWork": "It gets no new work until the proof is renewed.",
+    "notEnforced": "The checks are not switched on yet, so what is shown here does not stop any work.",
+    "partnerNotActive": "The partner is not active yet. An approved service brings no work until you activate the partner.",
+    "needsPickup": "Pickup must also be open.",
+    "needsPrices": "The partner has not saved box prices.",
+    "reasonGiven": "Reason given:",
+    "approvedNow": "Approved now",
+    "asked": "Asked for",
+    "noDetails": "No details were saved.",
+    "detail": {
+      "country": "Country",
+      "cities": "Cities",
+      "modes": "Modes",
+      "routes": "Routes"
+    },
+    "country": {
+      "UAE": "United Arab Emirates",
+      "PH": "Philippines"
+    },
+    "mode": {
+      "road": "Road",
+      "sea": "Sea",
+      "air": "Air"
+    },
+    "action": {
+      "approve": "Approve",
+      "reopen": "Reopen",
+      "sendBack": "Send back",
+      "stop": "Stop"
+    },
+    "actionFor": "{action}: {service}",
+    "documentsUnavailable": "The documents cannot be read right now, so nothing can be approved on them.",
+    "blockedTitle": "Approve is off until every document is ready:",
+    "noDocuments": "There is no document to approve it on.",
+    "blocker": {
+      "missing": "not uploaded",
+      "waiting": "waiting for review",
+      "rejected": "refused",
+      "expired": "past its end date",
+      "unknown": "cannot be read",
+      "no_end_date": "no end date"
+    },
+    "documents": {
+      "UAE_PARTNER_TRADE_LICENSE": "Trade licence",
+      "UAE_PARTNER_GOODS_INSURANCE": "Goods in transit insurance",
+      "UAE_PARTNER_TRANSPORT_LICENSE": "Transport or freight forwarder licence",
+      "PH_PARTNER_BUSINESS_REGISTRATION": "Business registration",
+      "PH_PARTNER_GOODS_INSURANCE": "Goods in transit insurance",
+      "PH_PARTNER_TRANSPORT_LICENSE": "Transport or freight forwarder licence",
+      "PH_PARTNER_FORWARDER_ACCREDITATION": "Freight forwarder accreditation"
+    },
+    "docState": {
+      "missing": "Not uploaded",
+      "waiting": "Waiting for review",
+      "approved": "Approved",
+      "rejected": "Refused",
+      "expired": "Ran out",
+      "unknown": "Cannot be read"
+    },
+    "document": {
+      "title": "Documents",
+      "open": "Open",
+      "close": "Close",
+      "approve": "Approve document",
+      "reject": "Reject document",
+      "ends": "Ends {date}",
+      "ended": "Ended {date}",
+      "noEnd": "An end date is needed and none was given.",
+      "refused": "Refused:",
+      "loading": "Opening…",
+      "openFile": "Open the file in a new tab",
+      "openFailed": "The document could not be opened. Try again."
+    },
+    "history": {
+      "title": "History",
+      "loading": "Loading the history…",
+      "failed": "The history could not be loaded.",
+      "empty": "Nothing has happened yet.",
+      "action": {
+        "saved": "Saved",
+        "submitted": "Sent for approval",
+        "approved": "Approved",
+        "sent_back": "Sent back",
+        "stopped": "Stopped",
+        "paused": "Paused",
+        "resumed": "Resumed",
+        "renewed": "Proof renewed",
+        "carried_over": "Carried over",
+        "other": "Changed",
+        "proof_rejected": "Sent back: a document was refused"
+      },
+      "actor": {
+        "partner": "Partner",
+        "company": "Company",
+        "system": "System"
+      }
+    },
+    "dialog": {
+      "title": {
+        "approve": "Approve {service}",
+        "reopen": "Reopen {service}",
+        "sendBack": "Send back {service}",
+        "stop": "Stop {service}",
+        "rejectDocument": "Reject {service}"
+      },
+      "confirm": {
+        "approve": "Approve service",
+        "reopen": "Reopen service",
+        "sendBack": "Send back to the partner",
+        "stop": "Stop this service",
+        "rejectDocument": "Reject this document"
+      },
+      "reason": "Reason (the partner reads it)",
+      "required": "Write a reason.",
+      "too_long": "A reason can have at most 500 characters.",
+      "cancel": "Cancel",
+      "working": "Working…",
+      "dropsChange": "The change that is waiting is dropped.",
+      "workContinues": "Work already accepted continues.",
+      "stopEnforced": "The partner gets no new work for this service.",
+      "stopNotEnforced": "The checks are not switched on yet, so stopping does not keep new work from this partner yet.",
+      "unseen": "I have not seen all the open work. Stop anyway.",
+      "gone": "This is no longer possible. Close this and check the service.",
+      "sendsBack": "This document is approved. Refusing it sends back these approved services: {services}. Work already accepted continues.",
+      "closesBoxes": "Balikbayan Box needs Pickup, so it also closes for new orders.",
+      "closesBoxesNotEnforced": "Balikbayan Box needs Pickup to be open. The checks are not switched on yet, so this does not keep new box orders from this partner yet."
+    },
+    "work": {
+      "title": "Open work with this partner",
+      "loading": "Loading the open work…",
+      "failed": "The open work could not all be loaded.",
+      "parcels": "Parcels on the way: {count}",
+      "bookings": "Truck bookings: {count}",
+      "bookingsCut": "Truck bookings: {shown} of {total}",
+      "boxes": "Box orders with the customer: {count}",
+      "packing": "Box orders, packing on its way: {count}",
+      "packingFailed": "Box orders, packing failed: {count}",
+      "boxesCut": "Box orders with the customer: {shown} of {total}",
+      "boxCount": "{count, plural, one {# box} other {# boxes}}",
+      "bookingStatus": {
+        "pending": "Waiting",
+        "accepted": "Accepted",
+        "in_transit": "On the way",
+        "disputed": "Disputed"
+      }
+    },
+    "problem": {
+      "changed": "This was changed somewhere else. The newest version is loaded; check it and try again.",
+      "failed": "This did not work. Try again."
+    },
+    "waiting": {
+      "title": "Waiting for approval",
+      "cut": "{shown} of {total}",
+      "change": "Change",
+      "failed": "The waiting applications could not be loaded.",
+      "badge": "{count, plural, one {# application waiting} other {# applications waiting}}",
+      "renewals": "Renewed documents wait on the Compliance page."
+    },
+    "driversLoading": "Counting the active drivers…",
+    "settling": "The services may take a moment to update.",
+    "uploadReplaces": "This replaces the partner's current {name}. The new one waits for review.",
+    "uploadEndDate": "End date"
+  },
+  "hubRouting": {
+    "partner": "Partner",
+    "choose": "Choose a partner",
+    "none": "No partner",
+    "notOpen": "{name} (not open for last mile)",
+    "unknownName": "Partner not found",
+    "loadingList": "Loading the partners…",
+    "listFailed": "The partner list could not be loaded. A partner rule cannot be saved without it.",
+    "noneOpen": "No partner is open for last mile.",
+    "retry": "Try again",
+    "needed": "Choose the partner for this rule.",
+    "zoneNeeded": "Destination zone is required.",
+    "edit": "Edit",
+    "editFor": "Edit the rule for {zone}",
+    "replaces": "A rule for this zone exists. Saving replaces it.",
+    "saved": "Routing rule saved",
+    "saveFailed": "The rule was not saved. Try again.",
+    "openFailed": "The container was not opened. Try again.",
+    "dismiss": "Close",
+    "noPartnerChosen": "No partner chosen",
+    "newRule": "New routing rule",
+    "editRule": "Edit the rule for {zone}",
+    "openUnknown": "The result is not known: the container may already be open. Check the board before you try again.",
+    "saveUnknown": "The result is not known: the rule may be saved. Check the list before you try again."
   }
 }

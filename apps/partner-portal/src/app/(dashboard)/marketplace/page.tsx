@@ -69,6 +69,8 @@ import { PickupModal, type PickupModalBooking } from "@/components/marketplace/P
 import { AcceptBookingModal, type AcceptModalBooking } from "@/components/marketplace/AcceptBookingModal";
 import { DeliverModal, type DeliverModalBooking } from "@/components/marketplace/DeliverModal";
 import { useCarrier } from "@/contexts/carrier-context";
+import { ServiceNotice } from "@/components/services/ServiceNotice";
+import { carrierIdOf } from "@/lib/api/carriers";
 
 // ── Status styling ────────────────────────────────────────────────────────────
 
@@ -792,6 +794,8 @@ function MarketplacePageInner() {
 
   return (
     <div className="space-y-6">
+      <ServiceNotice carrierId={carrier ? carrierIdOf(carrier) : null} service="freight" />
+
       {/* ── Header row ────────────────────────────────────────────────────── */}
       <div className="flex flex-wrap items-start justify-between gap-4">
         <div>

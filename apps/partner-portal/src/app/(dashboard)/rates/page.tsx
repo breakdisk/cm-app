@@ -5,7 +5,8 @@
  * chooses one first):
  *   GET /v1/carriers/:id        → partner's own rate_cards
  *   PUT /v1/carriers/:id        → save edited rate_cards array (CARRIERS_MANAGE)
- *   GET /v1/carriers/rate-shop  → calculator showing all carriers' quotes
+ *   GET /v1/carriers/rate-shop  → price calculator: a partner sees its own price only,
+ *                                  company staff who chose a partner see all
  *
  * Edit-mode invariants enforced client-side: service_type unique per
  * carrier (rate engine picks the first match), base_rate >= 0, per_kg >= 0,
@@ -464,7 +465,7 @@ function RateShopCalculator() {
             <Calculator size={14} className="text-purple-plasma" />
             Rate Shop Calculator
           </h2>
-          <p className="text-2xs font-mono text-white/30 mt-0.5">Compare carrier quotes for a hypothetical shipment.</p>
+          <p className="text-2xs font-mono text-white/30 mt-0.5">See the price for a shipment.</p>
         </div>
       </div>
 

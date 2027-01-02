@@ -33,6 +33,7 @@ import { useCompanyCurrency } from "@/lib/rates/currency";
 import { useRatesCarrier } from "@/lib/rates/use-rates-carrier";
 import { ImportRatesDialog } from "@/components/rates/ImportRatesDialog";
 import { PartnerBar } from "@/components/rates/PartnerBar";
+import { ServiceNotice } from "@/components/services/ServiceNotice";
 import { BoxSizesManager }      from "@/components/balikbayan/BoxSizesManager";
 import { SeaCargoTab }           from "@/components/balikbayan/SeaCargoTab";
 import { AirCargoTab }           from "@/components/balikbayan/AirCargoTab";
@@ -88,6 +89,11 @@ export default function BalikbayanRatesPage() {
       </motion.div>
 
       <PartnerBar partner={partner} />
+
+      {/* A partner's own page only: a company operator has its own screens for this. */}
+      {partner.choices === null && (
+        <ServiceNotice carrierId={carrier ? carrierIdOf(carrier) : null} service="balikbayan_box" />
+      )}
 
       {/* Keyed by partner: changing it drops the rates and any edit. */}
       {carrier && (

@@ -72,7 +72,6 @@ export interface UpdateCarrierPayload {
   api_endpoint?: string;
   sla?: SlaCommitment;
   rate_cards?: RateCard[];
-  compliance_status?: ComplianceStatus;
 }
 
 export interface ZoneSlaRow {
