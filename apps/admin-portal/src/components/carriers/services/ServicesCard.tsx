@@ -8,12 +8,12 @@ import { button } from "@/components/dialog";
 import { usePermissions } from "@/hooks/usePermissions";
 import { approveDocument, rejectDocument } from "@/lib/api/compliance";
 import {
-  announceDecision, partnerServicesApi, restingOn,
+  announceDecision, closesBoxes, partnerServicesApi, restingOn,
   type Problem, type ServiceDocument, type ServiceList, type ServiceName, type ServiceView,
 } from "@/lib/api/partner-services";
 import { DecisionDialog, type Asking } from "./DecisionDialog";
 import { documentHeading } from "./DocumentRow";
-import { confirmDecision, readAgainLater, sendOnce, type Sender } from "./send";
+import { confirmDecision, latestOnly, readAgainLater, sendOnce, type Sender } from "./send";
 import { ServiceRow, serviceHeading, type RowProps } from "./ServiceRow";
 
 export function ServicesList({ list, onRetry, problems = {}, ...row }: Omit<RowProps, "enforced"> & {
@@ -73,19 +73,30 @@ export function ServicesCard({ carrierId }: { carrierId: string }) {
   const [settling, setSettling] = useState(false);
   const cancelReread = useRef<() => void>();
   const sending = useRef(false);
+  const [startRead] = useState(latestOnly);
+  const mounted = useRef(true);
   const focusNext = useRef<string | null>(null);
 
+  // Reads can answer out of order: only the latest one is shown.
   const load = useCallback(async () => {
+    const latest = startRead();
     try {
-      setList(await partnerServicesApi.list(carrierId));
-      setFailed(false);
+      const next = await partnerServicesApi.list(carrierId);
+      if (latest() && mounted.current) {
+        setList(next);
+        setFailed(false);
+      }
       return true;
     } catch {
-      setFailed(true);
+      if (latest() && mounted.current) setFailed(true);
       return false;
     }
-  }, [carrierId]);
+  }, [carrierId, startRead]);
 
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
   useEffect(() => { void load(); }, [load]);
   useEffect(() => () => cancelReread.current?.(), [carrierId]);
   useEffect(() => {
@@ -123,11 +134,15 @@ export function ServicesCard({ carrierId }: { carrierId: string }) {
       carrierId, view, kind, documentId: doc?.document_id, reason,
     });
     if (problem === null) {
-      if (sendsBack) {
+      if (sendsBack && mounted.current) {
         setSettling(true);
         cancelReread.current?.();
         cancelReread.current = readAgainLater(() => {
-          void load().then(() => { setSettling(false); announceDecision(); });
+          void load().then(() => {
+            if (mounted.current) setSettling(false);
+            // The menu count is outside this card.
+            announceDecision();
+          });
         });
       }
       focusNext.current = kind === "rejectDocument" ? documentHeading(view.service, doc!.code) : serviceHeading(view.service);
@@ -187,8 +202,7 @@ export function ServicesCard({ carrierId }: { carrierId: string }) {
           enforced={list.enforced}
           drivers={drivers ?? null}
           affected={asking.doc ? restingOn(list.services, asking.doc) : []}
-          closesBoxes={asking.kind === "stop" && asking.service === "pickup"
-            && list.services.some((s) => s.service === "balikbayan_box" && s.state === "open")}
+          closesBoxes={closesBoxes(list.services, asking.kind, asking.service, asking.doc)}
           onConfirm={confirm}
           onClose={() => { if (!sending.current) setAsking(null); }}
         />

@@ -1,6 +1,6 @@
 import { describe, expect, it, jest } from "@jest/globals";
 import type { ServiceView } from "@/lib/api/partner-services";
-import { confirmDecision, readAgainLater, sendOnce, type Sender } from "./send";
+import { confirmDecision, latestOnly, readAgainLater, sendOnce, type Sender } from "./send";
 
 const view = (version: number) => ({ service: "pickup", version }) as ServiceView;
 
@@ -84,5 +84,16 @@ describe("reading once more", () => {
     jest.runAllTimers();
     expect(read).toHaveBeenCalledTimes(1);
     jest.useRealTimers();
+  });
+});
+
+describe("reads that answer out of order", () => {
+  it("keeps only the latest one", () => {
+    const start = latestOnly();
+    const first = start();
+    expect(first()).toBe(true);
+    const second = start();
+    expect(first()).toBe(false);
+    expect(second()).toBe(true);
   });
 });

@@ -806,7 +806,8 @@
     },
     "driversLoading": "Counting the active drivers…",
     "settling": "The services may take a moment to update.",
-    "uploadReplaces": "This replaces the partner's current {name}. The new one waits for review."
+    "uploadReplaces": "This replaces the partner's current {name}. The new one waits for review.",
+    "uploadEndDate": "End date"
   },
   "hubRouting": {
     "partner": "Partner",

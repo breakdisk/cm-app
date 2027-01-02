@@ -13,7 +13,7 @@ import { DecisionBody, type DecisionBodyProps } from "./DecisionDialog";
 import { WaitingLines } from "./WaitingList";
 import { HISTORY_ACTIONS } from "./History";
 import { fileFor } from "./DocumentRow";
-import { restingOn } from "@/lib/api/partner-services";
+import { closesBoxes, restingOn } from "@/lib/api/partner-services";
 
 const render = (node: ReactElement, locale = "en") =>
   renderToStaticMarkup(
@@ -246,6 +246,26 @@ describe("refusing an approved document", () => {
   it("sends back only approved services that rest on the same document", () => {
     expect(restingOn(services, { country: "PH", code })).toEqual(["pickup", "freight", "last_mile"]);
     expect(restingOn(services, { country: "PH", code: "OTHER" })).toEqual([]);
+  });
+});
+
+describe("Balikbayan Box when Pickup goes", () => {
+  const box = view({ service: "balikbayan_box", state: "open" });
+  const pickup = view({ state: "open" });
+  const approved = doc("approved");
+
+  it("closes with a stopped Pickup, or a refused document Pickup rests on", () => {
+    expect(closesBoxes([pickup, box], "stop", "pickup")).toBe(true);
+    expect(closesBoxes([pickup, box], "rejectDocument", "freight", approved)).toBe(true);
+    expect(closesBoxes([pickup, box], "rejectDocument", "pickup", doc("waiting"))).toBe(false);
+    expect(closesBoxes([view({ state: "waiting" }), box], "rejectDocument", "pickup", approved)).toBe(false);
+    expect(closesBoxes([pickup], "stop", "pickup")).toBe(false);
+  });
+
+  it("is said in the dialog for the refusal too, by the same rule for the checks", () => {
+    const over = { kind: "rejectDocument" as const, view: view(), closesBoxes: true };
+    expect(dialog(over)).toContain(words(t.dialog.closesBoxes));
+    expect(dialog({ ...over, enforced: false })).toContain(words(t.dialog.closesBoxesNotEnforced));
   });
 });
 

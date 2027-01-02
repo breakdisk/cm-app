@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { renderToStaticMarkup } from "react-dom/server";
 import { NextIntlClientProvider } from "next-intl";
 import { canSuspend } from "@/lib/compliance/labels";
+import { needsEndDate } from "@/lib/compliance/upload";
 import en from "../../../messages/en.json";
 import { ReplaceWarning } from "./upload-document-modal";
 
@@ -37,6 +38,15 @@ describe("a partner in the compliance console", () => {
     expect(warning("partner")).not.toMatch(/courier|driver/i);
     expect(warning("partner")).toContain("Insurance");
     expect(warning("driver")).toContain("courier");
+  });
+});
+
+describe("a partner's end date on upload", () => {
+  it("is needed when the type has one; drivers are as before", () => {
+    expect(needsEndDate("partner", { has_expiry: true })).toBe(true);
+    expect(needsEndDate("partner", { has_expiry: false })).toBe(false);
+    expect(needsEndDate("partner", undefined)).toBe(false);
+    expect(needsEndDate("driver", { has_expiry: true })).toBe(false);
   });
 });
 

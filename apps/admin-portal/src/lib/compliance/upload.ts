@@ -90,3 +90,8 @@ export function replacesApproved(
 ): boolean {
   return !!typeId && documents.some((d) => d.document_type_id === typeId && d.status === "approved");
 }
+
+/** The server refuses a partner's document without the end date its type has. */
+export function needsEndDate(entityType: string, type: { has_expiry: boolean } | undefined): boolean {
+  return entityType === "partner" && !!type?.has_expiry;
+}

@@ -182,6 +182,18 @@ export function restingOn(services: ServiceView[], doc: Pick<ServiceDocument, "c
     .map((s) => s.service);
 }
 
+/**
+ * Whether Balikbayan Box, open now, stops taking orders with this: it needs
+ * Pickup, which is being stopped or sent back for a refused document.
+ */
+export function closesBoxes(
+  services: ServiceView[], kind: DialogKind, service: ServiceName, doc?: ServiceDocument,
+): boolean {
+  const losesPickup = kind === "stop" ? service === "pickup"
+    : kind === "rejectDocument" && doc?.state === "approved" && restingOn(services, doc).includes("pickup");
+  return losesPickup && services.some((s) => s.service === "balikbayan_box" && s.state === "open");
+}
+
 /** A carried-over service was approved on no documents, and reopens the same way. */
 const reopensWithoutProof = (view: ServiceView) => view.state === "stopped" && view.carried_over;
 

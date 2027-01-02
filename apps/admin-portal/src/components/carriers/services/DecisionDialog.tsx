@@ -29,7 +29,7 @@ export interface DecisionBodyProps {
   /** For `rejectDocument`: where the document stands, and the services resting on it. */
   documentState?: DocumentState;
   affected?: ServiceName[];
-  /** For a stop: Balikbayan Box is open and needs the service being stopped. */
+  /** Balikbayan Box is open and loses the Pickup it needs. */
   closesBoxes?: boolean;
   reason: string;
   busy: boolean;
@@ -110,6 +110,10 @@ export function DecisionBody(props: DecisionBodyProps) {
     || (kind === "stop" && (!work || (unseenNeeded && !props.unseen)))
     || (kind === "approve" && !canApprove(view, props.today));
 
+  const boxesClose = props.closesBoxes && (
+    <p className="text-amber-signal">{t(props.enforced ? "dialog.closesBoxes" : "dialog.closesBoxesNotEnforced")}</p>
+  );
+
   return (
     <div className="space-y-4 text-sm text-white/70">
       {kind === "approve" && (
@@ -125,14 +129,11 @@ export function DecisionBody(props: DecisionBodyProps) {
           {t("dialog.sendsBack", { services: props.affected.map((s) => t(`name.${s}`)).join(t("listJoin")) })}
         </p>
       )}
+      {kind === "rejectDocument" && boxesClose}
       {kind === "stop" && possible && (
         <>
           <p>{t(props.enforced ? "dialog.stopEnforced" : "dialog.stopNotEnforced")}</p>
-          {props.closesBoxes && (
-            <p className="text-amber-signal">
-              {t(props.enforced ? "dialog.closesBoxes" : "dialog.closesBoxesNotEnforced")}
-            </p>
-          )}
+          {boxesClose}
           {view.pending_details && <p className="text-amber-signal">{t("dialog.dropsChange")}</p>}
           <p>{t("dialog.workContinues")}</p>
           <OpenWorkList work={work} />

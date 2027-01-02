@@ -8,6 +8,7 @@ import type { DocumentType } from "@/lib/api/compliance";
 import {
   ACCEPTED_CONTENT_TYPES,
   MAX_DOCUMENT_NUMBER_LENGTH,
+  needsEndDate,
   nextFocusIndex,
   readFileAsBase64,
   replacesApproved,
@@ -50,6 +51,7 @@ export function ReplaceWarning({ entityType, name }: { entityType: string; name:
  * permission regardless.
  */
 export function UploadDocumentModal({ profileId, profile, documents, onClose, onUploaded }: Props) {
+  const t = useTranslations("partnerServices");
   const [types,     setTypes]     = useState<DocumentType[]>([]);
   const [typesErr,  setTypesErr]  = useState<string | null>(null);
   const [typeId,    setTypeId]    = useState("");
@@ -119,9 +121,10 @@ export function UploadDocumentModal({ profileId, profile, documents, onClose, on
   const offered = typesForProfile(types, profile);
   const chosen = offered.find((t) => t.id === typeId);
   const trimmedNumber = number.trim();
+  const needsEnd = needsEndDate(profile.entity_type, chosen);
   const canSubmit =
     !busy && !!typeId && trimmedNumber.length > 0 &&
-    trimmedNumber.length <= MAX_DOCUMENT_NUMBER_LENGTH && !!file;
+    trimmedNumber.length <= MAX_DOCUMENT_NUMBER_LENGTH && !!file && (!needsEnd || !!expiry);
 
   async function submit() {
     if (!canSubmit || !file) return;
@@ -222,9 +225,11 @@ export function UploadDocumentModal({ profileId, profile, documents, onClose, on
               />
             </div>
             <div className="flex flex-col gap-1">
-              <label htmlFor="upl-expiry" className={LABEL}>Expiry date (optional)</label>
+              <label htmlFor="upl-expiry" className={LABEL}>
+                {needsEnd ? t("uploadEndDate") : "Expiry date (optional)"}
+              </label>
               <input
-                id="upl-expiry" type="date" value={expiry}
+                id="upl-expiry" type="date" value={expiry} required={needsEnd}
                 onChange={(e) => setExpiry(e.target.value)}
                 disabled={busy} className={INPUT}
               />

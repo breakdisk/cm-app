@@ -53,6 +53,15 @@ export function confirmDecision(sender: Sender, api: DecisionApi, { carrierId, v
       : api.decide(carrierId, view.service, kind, view.version, reason));
 }
 
+/** Each call starts a read; the returned check says whether it is still the latest one. */
+export function latestOnly(): () => () => boolean {
+  let count = 0;
+  return () => {
+    const mine = ++count;
+    return () => mine === count;
+  };
+}
+
 /** For what follows an event a moment later. Returns the cancel. */
 export function readAgainLater(read: () => void, ms = 3000): () => void {
   const timer = setTimeout(read, ms);
