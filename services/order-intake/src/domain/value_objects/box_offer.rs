@@ -72,6 +72,9 @@ pub struct BoxOfferQuery {
     /// Price with this saved rate version. Needs `carrier_id`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rate_version: Option<i32>,
+    /// This prices an order that already exists: carrier's checks on taking
+    /// new work do not apply to it.
+    pub placed_order: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -101,6 +104,8 @@ pub enum BoxPricerError {
     /// Carrier refused the request itself.
     Invalid(String),
     Unavailable(String),
+    /// Carrier has no box sizes for this partner: it no longer takes the work.
+    Gone,
 }
 
 /// The body of carrier's `POST /v1/internal/packing-offers`.
@@ -191,6 +196,7 @@ pub trait BoxPricer: Send + Sync {
         _tenant_id: Uuid,
         _carrier_id: Uuid,
         _rate_version: Option<i32>,
+        _placed_order: bool,
     ) -> Result<BoxSizes, BoxPricerError> {
         Err(BoxPricerError::Unavailable("box sizes are not available".into()))
     }
@@ -225,6 +231,9 @@ pub fn pricer_error(e: BoxPricerError) -> AppError {
             AppError::Validation("Check the box weights, sizes and addresses and try again".into())
         }
         BoxPricerError::Unavailable(why) => unavailable(&why),
+        BoxPricerError::Gone => {
+            partner_is_gone("This partner can no longer supply this order. Please choose again.")
+        }
     }
 }
 

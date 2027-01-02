@@ -152,7 +152,7 @@ impl BoxPricer for Carriers {
         }
         Ok(PackingOffers { partners })
     }
-    async fn box_sizes(&self, _: Uuid, _: Uuid, _: Option<i32>) -> Result<BoxSizes, BoxPricerError> {
+    async fn box_sizes(&self, _: Uuid, _: Uuid, _: Option<i32>, _: bool) -> Result<BoxSizes, BoxPricerError> {
         let size = |id: &str| BoxSizeInfo { id: id.into(), name: id.into(), dimensions: Value::Null, max_weight_kg: 50.0 };
         Ok(BoxSizes { sizes: vec![size("jumbo"), size("xl")], carrier_name: Some("Atlas".into()) })
     }
@@ -343,6 +343,10 @@ async fn the_listing_is_the_callers_own() {
     let admin = token(&c, "admin", Uuid::new_v4(), None);
     for (token, total) in [(&t, 1), (&own, 1), (&admin, 1), (&rival, 0), (&stranger, 0)] {
         assert_eq!(listed(&c, token, "?phone=%2B971500000001").await, total);
+    }
+    // Staff may narrow to one partner; a partner's own claim wins.
+    for (token, named, total) in [(&admin, CARRIER, 1), (&admin, RIVAL, 0), (&own, RIVAL, 1), (&rival, CARRIER, 0)] {
+        assert_eq!(listed(&c, token, &format!("?carrier_id={named}")).await, total);
     }
     let (status, _) = send(&c, &rival, "GET", &url(&order, ""), &Value::Null).await;
     assert_eq!(status, 404);
