@@ -328,3 +328,13 @@ async fn an_unreachable_identity_is_503() {
     assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{b}");
     assert_eq!(b["error"]["code"], "SERVICE_UNAVAILABLE");
 }
+
+#[tokio::test]
+async fn the_old_document_upload_is_gone() {
+    let w = world();
+    let uri = format!("/v1/carriers/{}/compliance-documents", w.mine);
+    for claims in [w.partner(Some(w.mine)), w.admin()] {
+        let (s, b) = w.send(claims, Method::POST, &uri, None).await;
+        assert_eq!(s, StatusCode::NOT_FOUND, "{b}");
+    }
+}

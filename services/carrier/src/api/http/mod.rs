@@ -1,5 +1,5 @@
 use axum::{
-    extract::{DefaultBodyLimit, Multipart, Path, Query, State},
+    extract::{DefaultBodyLimit, Path, Query, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Json},
     routing::{get, post, put},
@@ -136,7 +136,6 @@ pub fn router() -> Router<AppState> {
         .route("/v1/carriers/:id/suspend",                     post(suspend_carrier))
         .route("/v1/carriers/:id/api-key",                     post(generate_api_key))
         .route("/v1/carriers/:id/members",                     post(link_member))
-        .route("/v1/carriers/:id/compliance-documents",        post(upload_compliance_document))
         .route("/v1/carriers/:id/balikbayan-rates",            get(box_rates::get_box_rates).put(box_rates::put_box_rates))
         // The services a partner applies for
         .route("/v1/carriers/:id/services",                    get(partner_services::list_services))
@@ -546,60 +545,6 @@ async fn create_sla_record(
         .create_sla_record(record, body.total_cost_cents, body.method)
         .await?;
     Ok::<_, AppError>((StatusCode::CREATED, Json(created)))
-}
-
-// ── Compliance document upload ────────────────────────────────────────────────
-
-/// POST /v1/carriers/:id/compliance-documents
-///
-/// Accepts a multipart upload containing `doc_type` (text field) and `file`
-/// (the document). Updates the carrier's compliance_status to `under_review`.
-/// In production the file bytes would be streamed to object storage (S3/GCS);
-/// currently only the metadata is persisted to keep the service storage-agnostic.
-async fn upload_compliance_document(
-    State(state): State<AppState>,
-    claims: AuthClaims,
-    Path(id): Path<Uuid>,
-    mut multipart: Multipart,
-) -> impl IntoResponse {
-    claims.require_permission(permissions::CARRIERS_READ)?;
-    // This mutates compliance_status to `under_review`, so it takes the write
-    // scope: a partner may submit documents for its own carrier only. Left
-    // open, it would let one partner knock a competitor back into review.
-    load_writable_carrier(&state, &claims, id).await?;
-
-    let mut doc_type  = String::new();
-    let mut filename  = String::from("unknown");
-    let mut file_size = 0usize;
-
-    while let Some(field) = multipart.next_field().await.map_err(|e| AppError::internal(e.into()))? {
-        let name = field.name().unwrap_or("").to_owned();
-        match name.as_str() {
-            "doc_type" => {
-                doc_type = field.text().await.map_err(|e| AppError::internal(e.into()))?;
-            }
-            "file" => {
-                if let Some(fname) = field.file_name() { filename = fname.to_owned(); }
-                let bytes = field.bytes().await.map_err(|e| AppError::internal(e.into()))?;
-                file_size = bytes.len();
-                // Production: stream bytes to object storage here.
-            }
-            _ => {}
-        }
-    }
-
-    if doc_type.is_empty() {
-        return Err(AppError::BusinessRule("doc_type field is required".into()));
-    }
-
-    state.carrier_svc.submit_compliance_documents(id, &doc_type, &filename).await?;
-
-    Ok::<_, AppError>((StatusCode::CREATED, Json(serde_json::json!({
-        "message":    "Document received — under review",
-        "doc_type":   doc_type,
-        "filename":   filename,
-        "size_bytes": file_size,
-    }))))
 }
 
 // ── Marketplace — listings ────────────────────────────────────────────────────
