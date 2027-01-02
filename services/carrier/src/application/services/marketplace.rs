@@ -460,8 +460,9 @@ pub struct MarketplaceService {
     shipments: Option<Arc<dyn ShipmentDirectory>>,
     /// Source of the carrier's `contact_email` for event refs.
     carriers: Option<Arc<dyn CarrierRepository>>,
-    /// Asked before a partner's listing is shown or booked.
-    gate: Option<Arc<ServiceGate>>,
+    /// Asked before a partner's listing is shown or booked. Not optional, so
+    /// no wiring can skip the check by leaving it out.
+    gate: Arc<ServiceGate>,
     /// Hours after delivery a merchant may still dispute. Always within the
     /// bound `sanitize_dispute_window_hours` enforces.
     dispute_window_hours: i64,
@@ -470,7 +471,11 @@ pub struct MarketplaceService {
 }
 
 impl MarketplaceService {
-    pub fn new(repo: Arc<dyn MarketplaceRepository>, kafka: Arc<KafkaProducer>) -> Self {
+    pub fn new(
+        repo: Arc<dyn MarketplaceRepository>,
+        kafka: Arc<KafkaProducer>,
+        gate: Arc<ServiceGate>,
+    ) -> Self {
         Self {
             repo,
             kafka,
@@ -480,7 +485,7 @@ impl MarketplaceService {
             dispatch: None,
             shipments: None,
             carriers: None,
-            gate: None,
+            gate,
             dispute_window_hours: crate::config::DEFAULT_DISPUTE_WINDOW_HOURS,
             #[cfg(test)]
             published: std::sync::Mutex::new(Vec::new()),
@@ -497,8 +502,9 @@ impl MarketplaceService {
         self
     }
 
+    #[cfg(test)]
     pub fn with_gate(mut self, gate: Arc<ServiceGate>) -> Self {
-        self.gate = Some(gate);
+        self.gate = gate;
         self
     }
 
@@ -750,10 +756,7 @@ impl MarketplaceService {
             SizeClass::from_str(sc).map_err(|e| AppError::BusinessRule(e.to_string()))?;
         }
         // Filtered inside the query, so hidden listings do not use up the limit.
-        let only = match &self.gate {
-            Some(gate) => gate.only(tenant_id, Service::Freight).await?,
-            None => None,
-        };
+        let only = self.gate.only(tenant_id, Service::Freight).await?;
         let listings = self.repo
             .find_available_listings(
                 tenant_id, min_weight_kg.max(0.0), size_class, Utc::now(), limit.clamp(1, 100), only.as_deref(),
@@ -761,9 +764,9 @@ impl MarketplaceService {
             .await
             .map_err(AppError::internal)?;
         // Report mode hid nothing: note whose listings it would have.
-        if let (Some(gate), None) = (&self.gate, &only) {
+        if only.is_none() {
             let partners: Vec<Uuid> = listings.iter().map(|l| l.carrier_id).collect();
-            gate.keep(tenant_id, Service::Freight, &partners, "listings").await?;
+            self.gate.keep(tenant_id, Service::Freight, &partners, "listings").await?;
         }
         Ok(listings)
     }
@@ -815,14 +818,13 @@ impl MarketplaceService {
 
         // New work only for an open partner, asked before anything is held or
         // written. A booking already made is never asked about again.
-        if let Some(gate) = &self.gate {
-            let open = gate
-                .keep(tenant_id, Service::Freight, &[listing.carrier_id], "booking")
-                .await
-                .map_err(anyhow::Error::from)?;
-            if !open.contains(&listing.carrier_id) {
-                return Err(BookingError::Unavailable(cmd.listing_id));
-            }
+        let open = self
+            .gate
+            .keep(tenant_id, Service::Freight, &[listing.carrier_id], "booking")
+            .await
+            .map_err(anyhow::Error::from)?;
+        if !open.contains(&listing.carrier_id) {
+            return Err(BookingError::Unavailable(cmd.listing_id));
         }
 
         // Fail closed: without dispatch there is no way to reserve the shipment,
@@ -2272,7 +2274,7 @@ mod booking_tests {
         payments: Option<Arc<FakePayments>>,
         dispatch: Option<Arc<crate::test_support::FakeDispatch>>,
     ) -> MarketplaceService {
-        let mut svc = MarketplaceService::new(repo, noop_kafka())
+        let mut svc = MarketplaceService::new(repo, noop_kafka(), crate::test_support::open_gate())
             .with_shipments(Arc::new(crate::test_support::FakeDirectory::default()));
         if let Some(d) = dispatch { svc = svc.with_dispatch(d); }
         match payments {
@@ -2349,7 +2351,7 @@ mod booking_tests {
         let l = listing(tenant);
         let repo = FakeRepo::with_listing(l.clone());
         let d = Arc::new(FakeDispatch::default());
-        let svc = MarketplaceService::new(repo.clone(), noop_kafka()).with_dispatch(d.clone());
+        let svc = MarketplaceService::new(repo.clone(), noop_kafka(), crate::test_support::open_gate()).with_dispatch(d.clone());
         let r = svc
             .create_booking(tenant, Uuid::new_v4(), true, None, cmd(l.id, BookingPaymentMethod::Invoice))
             .await;

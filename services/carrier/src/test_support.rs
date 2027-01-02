@@ -707,6 +707,22 @@ pub fn noop_kafka() -> Arc<KafkaProducer> {
 }
 
 /// An `AppState` over in-memory repos, signing JWTs with `secret`.
+/// A gate that refuses nothing, for tests about something else.
+pub fn open_gate() -> Arc<ServiceGate> {
+    Arc::new(ServiceGate::new(Arc::new(PartnerServices::default()), false))
+}
+
+/// The secret the real internal router reads from the environment, set once.
+pub fn internal_secret() -> String {
+    static SET: std::sync::Once = std::sync::Once::new();
+    SET.call_once(|| {
+        if logisticos_auth::internal::secret().is_empty() {
+            std::env::set_var(logisticos_auth::internal::SECRET_ENV, "test-internal");
+        }
+    });
+    logisticos_auth::internal::secret()
+}
+
 pub fn app_state(
     carriers: Arc<Carriers>,
     market: Arc<Market>,
@@ -723,7 +739,7 @@ pub fn app_state(
             Arc::new(ExternalCarrierClient::new(None).expect("client")),
         )),
         marketplace_svc:  Arc::new(
-            MarketplaceService::new(market, kafka)
+            MarketplaceService::new(market, kafka, open_gate())
                 .with_dispatch(Arc::new(FakeDispatch::default()))
                 .with_shipments(Arc::new(FakeDirectory::default())),
         ),

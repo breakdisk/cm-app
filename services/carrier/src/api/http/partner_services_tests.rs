@@ -21,7 +21,7 @@ use crate::infrastructure::db::PartnerServiceRepository;
 use crate::domain::partner_services::{Country, Facts, PartnerService, ProofRule, Service, Status};
 use crate::infrastructure::adapters::AdapterRegistry;
 use crate::infrastructure::compliance_client::PartnerDocument;
-use crate::test_support::{app_state, Carriers, Market, PartnerDocs, PartnerServices};
+use crate::test_support::{app_state, internal_secret, Carriers, Market, PartnerDocs, PartnerServices};
 
 const LICENCE: &str = "UAE_PARTNER_TRADE_LICENSE";
 const INSURANCE: &str = "UAE_PARTNER_GOODS_INSURANCE";
@@ -1082,12 +1082,7 @@ async fn the_choice_list_holds_only_open_partners_by_name() {
 impl World {
     /// `GET /v1/internal/carriers/:id/services/:service`, on the real internal router.
     async fn open_for(&self, carrier: Uuid, service: &str, tenant: Uuid, secret: bool) -> (StatusCode, Value) {
-        static SET: std::sync::Once = std::sync::Once::new();
-        SET.call_once(|| {
-            if logisticos_auth::internal::secret().is_empty() {
-                std::env::set_var(logisticos_auth::internal::SECRET_ENV, "test-internal");
-            }
-        });
+        let key = internal_secret();
         let mut state = app_state(
             self.carriers.clone(), Arc::new(Market::default()), AdapterRegistry::new(), "s", None,
         );
@@ -1096,7 +1091,7 @@ impl World {
         let mut req = Request::builder()
             .uri(format!("/v1/internal/carriers/{carrier}/services/{service}?tenant_id={tenant}"));
         if secret {
-            req = req.header(logisticos_auth::internal::HEADER, logisticos_auth::internal::secret());
+            req = req.header(logisticos_auth::internal::HEADER, key);
         }
         let resp = super::internal_router()
             .with_state(state)

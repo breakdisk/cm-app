@@ -186,7 +186,7 @@ pub fn router() -> Router<AppState> {
         .route("/v1/marketplace/bookings/:booking_id/reject",  post(reject_booking))
         .route("/v1/marketplace/bookings/:booking_id/pickup",  post(record_pickup))
         .route("/v1/marketplace/bookings/:booking_id/deliver", post(deliver_booking))
-        // Internal — called by dispatch when allocating a carrier to a shipment.
+        // Internal, for allocating a carrier to a shipment. Nothing calls it.
         // JWT-protected like the rest of router(); body tenant_id must match it.
         .route("/v1/internal/sla-records",                     post(create_sla_record))
 }
@@ -492,8 +492,8 @@ async fn breach_reasons(
 
 // ── Internal endpoints ────────────────────────────────────────────────────────
 
-/// Body for `POST /v1/internal/sla-records` — sent by dispatch when it allocates
-/// a carrier to a shipment. The route sits inside the JWT-protected `router()`;
+/// Body for `POST /v1/internal/sla-records`, which allocates a carrier to a
+/// shipment. The route sits inside the JWT-protected `router()`;
 /// `tenant_id` stays in the body for request-shape compatibility but must equal
 /// the caller's tenant.
 #[derive(Debug, Deserialize)]
@@ -525,7 +525,9 @@ fn ensure_body_tenant(body_tenant: Uuid, claims_tenant: Uuid, carrier_id: Uuid) 
 
 /// POST /v1/internal/sla-records
 /// Creates a per-shipment SLA commitment record and emits `carrier.allocated`.
-/// Called by dispatch immediately after carrier selection.
+/// It has no caller (the hub consumer uses the service, not this route). This
+/// is new work that is not checked here: whoever adds a caller must first check
+/// that the partner's service is open.
 async fn create_sla_record(
     State(state): State<AppState>,
     claims: AuthClaims,
@@ -1042,7 +1044,7 @@ mod booking_route_tests {
             carriers.clone(), market.clone(), AdapterRegistry::new(), "test-secret", None,
         );
         state.marketplace_svc = Arc::new(
-            MarketplaceService::new(market.clone(), noop_kafka())
+            MarketplaceService::new(market.clone(), noop_kafka(), crate::test_support::open_gate())
                 .with_dispatch(dispatch.clone())
                 .with_shipments(FakeDirectory::answering(answer)),
         );

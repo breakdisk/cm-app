@@ -75,7 +75,9 @@ mod tests {
     use crate::test_support::{noop_kafka, Market};
 
     fn svc() -> MarketplaceService {
-        MarketplaceService::new(Arc::new(Market::default()), noop_kafka())
+        MarketplaceService::new(
+            Arc::new(Market::default()), noop_kafka(), crate::test_support::open_gate(),
+        )
     }
 
     #[tokio::test]

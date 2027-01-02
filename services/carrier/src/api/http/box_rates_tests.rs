@@ -21,7 +21,7 @@ use crate::application::services::service_gate::ServiceGate;
 use crate::domain::entities::{Carrier, RateCard, SlaCommitment};
 use crate::domain::partner_services::Service;
 use crate::infrastructure::adapters::AdapterRegistry;
-use crate::test_support::{app_state, BoxRateCards, Carriers, Market, PartnerServices};
+use crate::test_support::{app_state, internal_secret, BoxRateCards, Carriers, Market, PartnerServices};
 
 struct World {
     carriers: Arc<Carriers>,
@@ -348,19 +348,6 @@ async fn a_saved_version_keeps_its_price() {
 }
 
 // ── Only open partners are offered new work ──────────────────────────────────
-
-const SECRET: &str = "test-internal";
-
-/// The real internal router reads the secret from the environment.
-fn internal_secret() -> String {
-    static SET: std::sync::Once = std::sync::Once::new();
-    SET.call_once(|| {
-        if logisticos_auth::internal::secret().is_empty() {
-            std::env::set_var(logisticos_auth::internal::SECRET_ENV, SECRET);
-        }
-    });
-    logisticos_auth::internal::secret()
-}
 
 const BOXES: [Service; 2] = [Service::BalikbayanBox, Service::Pickup];
 

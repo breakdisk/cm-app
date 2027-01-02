@@ -92,6 +92,7 @@ pub async fn run() -> anyhow::Result<()> {
     let marketplace_svc_inner = MarketplaceService::new(
         Arc::clone(&marketplace_repo) as Arc<dyn crate::domain::repositories::MarketplaceRepository>,
         Arc::clone(&kafka_producer),
+        Arc::clone(&gate),
     );
     // Online booking payment. Absent config leaves `payments: None`, which
     // refuses `payment_method: "online"` with a clear business-rule error and
@@ -100,8 +101,7 @@ pub async fn run() -> anyhow::Result<()> {
     let marketplace_svc_inner = {
         let mut m = marketplace_svc_inner
             .with_carriers(Arc::clone(&carrier_repo) as Arc<dyn crate::domain::repositories::CarrierRepository>)
-            .with_dispute_window(cfg.marketplace.dispute_window_hours)
-            .with_gate(Arc::clone(&gate));
+            .with_dispute_window(cfg.marketplace.dispute_window_hours);
         if cfg.services.dispatch_url.is_empty() {
             tracing::warn!("SERVICES__DISPATCH_URL unset — marketplace booking fails closed (503)");
         } else {
