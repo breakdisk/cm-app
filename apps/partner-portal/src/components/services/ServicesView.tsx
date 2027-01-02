@@ -136,7 +136,9 @@ export function ServicesView({ list, today, reloadFailed, onSave, onSwitch, onUp
       : state === "sent_back" ? t("action.fix")
       : approved ? t(view.carried_over || state === "expired" ? "action.addDocuments" : "action.change")
       : null;
-    const ending = state !== "expired" && endsSoon(view.valid_until, today);
+    // A stopped service keeps its old date until the company reopens it; the document rows say how things are.
+    const dated = state !== "expired" && state !== "stopped";
+    const ending = dated && endsSoon(view.valid_until, today);
     const checked = beingChecked(view);
     const proof = stoppedProof(view);
 
@@ -183,7 +185,7 @@ export function ServicesView({ list, today, reloadFailed, onSave, onSwitch, onUp
           {ending && view.valid_until && (
             <p className="text-sm text-amber-signal">{t(checked ? "endsSoonChecked" : "endsSoon", { date: day(view.valid_until) })}</p>
           )}
-          {!ending && state !== "expired" && view.valid_until && (
+          {!ending && dated && view.valid_until && (
             <p className="text-sm text-white/60">{t(hasEnded(view.valid_until, today) ? "endedOn" : "endsOn", { date: day(view.valid_until) })}</p>
           )}
           {view.pending_details && <p className="text-sm text-cyan-neon">{t("changeWaiting")}</p>}

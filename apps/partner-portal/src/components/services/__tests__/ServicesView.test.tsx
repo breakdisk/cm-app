@@ -273,6 +273,22 @@ describe("a stopped service", () => {
       expect(files(html)).toBe(0);
     }
   });
+
+  it("shows no service date, which stays old until the company reopens it", () => {
+    for (const valid_until of ["2026-12-01", "2027-01-20", "2027-06-01"]) {
+      for (const carried_over of [false, true]) {
+        const html = stopped({ valid_until, carried_over, documents: [] });
+        expect(html).not.toContain("Proof end");
+        expect(html).not.toContain("Upload the new one");
+      }
+    }
+  });
+
+  it("keeps the state of each document", () => {
+    const html = stopped({ valid_until: "2026-12-01" });
+    expect(html).not.toContain("Proof ended on");
+    expect(html).toContain(t.docState.expired);
+  });
 });
 
 describe("an end date that has passed", () => {
