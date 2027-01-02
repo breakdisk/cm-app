@@ -250,6 +250,8 @@ struct Carriers {
     asked: Mutex<Vec<Value>>,
     /// Each box sizes question: the rate version and whether the order was placed.
     sized: Mutex<Vec<(Option<i32>, bool)>>,
+    /// Set: carrier has no box sizes for the partner.
+    gone: Mutex<bool>,
 }
 
 /// Keeps the `member_discount` of each price asked, and answers nothing.
@@ -327,6 +329,9 @@ impl BoxPricer for Carriers {
     }
     async fn box_sizes(&self, _: Uuid, _: Uuid, version: Option<i32>, placed: bool) -> Result<BoxSizes, BoxPricerError> {
         self.sized.lock().unwrap().push((version, placed));
+        if *self.gone.lock().unwrap() {
+            return Err(BoxPricerError::Gone);
+        }
         let size = |id: &str| BoxSizeInfo { id: id.into(), name: id.into(), dimensions: Value::Null, max_weight_kg: 50.0 };
         Ok(BoxSizes { sizes: vec![size("jumbo"), size("xl")], carrier_name: Some("Atlas".into()) })
     }
@@ -361,6 +366,7 @@ fn build(url: Option<&str>) -> Ctx {
         accepting: Default::default(),
         asked: Default::default(),
         sized: Default::default(),
+        gone: Default::default(),
     });
     let orders = Arc::new(Orders { shipments: repo.clone(), ..Default::default() });
     let mut svc = ShipmentService::new(
@@ -1640,6 +1646,7 @@ async fn a_placed_order_is_marked_even_when_its_price_hold_ended() {
 
 #[tokio::test]
 async fn a_new_price_at_pickup_is_marked_as_placed() {
+    // Already booked, so accepted work, with or without a box order.
     let c = ctx();
     let id = Uuid::new_v4();
     c.orders.facts.lock().unwrap().insert(id, facts("pickup_assigned"));
@@ -1675,4 +1682,40 @@ async fn a_partner_cannot_widen_its_list_with_carrier_id() {
         let (status, list) = send(&c, t, "GET", &uri, &Value::Null).await;
         assert_eq!((status, &list["total"]), (200, &json!(total)), "{named} {list}");
     }
+}
+
+#[tokio::test]
+async fn a_new_order_for_a_partner_with_no_box_sizes_says_choose_again() {
+    let c = ctx();
+    *c.carriers.gone.lock().unwrap() = true;
+    let admin = token(&c, "admin", Uuid::new_v4(), None);
+    let mut body = order_body("k1");
+    body["has_packing"] = json!(false);
+    body["extras"] = json!([]);
+    body["expected_total_cents"] = json!(0);
+    let (status, answer) = send(&c, &admin, "POST", "/v1/box-orders", &body).await;
+    assert_eq!((status, &answer["error"]["code"]), (409, &json!("PARTNER_UNAVAILABLE")), "{answer}");
+    assert_eq!(*c.carriers.sized.lock().unwrap(), [(Some(3), false)]);
+    assert!(c.orders.orders.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_placed_order_is_left_alone_when_its_box_sizes_are_missing() {
+    let c = ctx();
+    let t = token(&c, "customer", Uuid::new_v4(), None);
+    let order = ordered(&c, &t, "k1").await;
+    set_status(&c, &order, ShipmentStatus::Delivered);
+    let (status, sent) = send(&c, &t, "POST", &url(&order, "/ready"), &ready_body(&order, &[0], "r")).await;
+    assert_eq!(status, 201, "{sent}");
+    let id: Uuid = sent["id"].as_str().expect("id").parse().expect("uuid");
+    c.orders.facts.lock().unwrap().insert(id, facts("pickup_assigned"));
+    let (_, before) = send(&c, &t, "GET", &url(&order, ""), &Value::Null).await;
+
+    *c.carriers.gone.lock().unwrap() = true;
+    let (status, answer) =
+        internal(&c, "GET", &format!("/v1/internal/shipments/{id}/box-sizes"), &Value::Null).await;
+    assert_eq!((status, &answer["error"]["code"]), (409, &json!("PARTNER_UNAVAILABLE")), "{answer}");
+    let (_, after) = send(&c, &t, "GET", &url(&order, ""), &Value::Null).await;
+    assert_eq!(before, after);
+    assert!(c.orders.stored.lock().unwrap().is_empty());
 }

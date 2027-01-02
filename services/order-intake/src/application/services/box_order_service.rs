@@ -1016,6 +1016,7 @@ impl BoxOrderService {
                 })
                 .collect(),
             rate_version: booking.rate_version,
+            // The box order is already booked, so this is accepted work.
             placed_order: true,
         };
         let offer = chosen_offer(self.shipments.box_pricer.as_ref(), &query).await?;
@@ -1321,6 +1322,7 @@ impl BoxOrderService {
 
     pub async fn reprice_sizes(&self, shipment_id: Uuid) -> AppResult<RepriceSizes> {
         let (facts, partner, total_cents, currency) = self.repriceable(shipment_id).await?;
+        // Already booked, so accepted work, with or without a box order.
         let answer = self
             .shipments
             .box_pricer
@@ -1356,6 +1358,7 @@ impl BoxOrderService {
                 })
                 .collect(),
             rate_version: Some(partner.rate_version),
+            // Already booked, so accepted work, with or without a box order.
             placed_order: true,
         };
         let offer = chosen_offer(self.shipments.box_pricer.as_ref(), &query).await?;

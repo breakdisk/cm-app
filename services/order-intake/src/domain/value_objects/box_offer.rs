@@ -104,6 +104,8 @@ pub enum BoxPricerError {
     /// Carrier refused the request itself.
     Invalid(String),
     Unavailable(String),
+    /// Carrier has no box sizes for this partner: it no longer takes the work.
+    Gone,
 }
 
 /// The body of carrier's `POST /v1/internal/packing-offers`.
@@ -229,6 +231,9 @@ pub fn pricer_error(e: BoxPricerError) -> AppError {
             AppError::Validation("Check the box weights, sizes and addresses and try again".into())
         }
         BoxPricerError::Unavailable(why) => unavailable(&why),
+        BoxPricerError::Gone => {
+            partner_is_gone("This partner can no longer supply this order. Please choose again.")
+        }
     }
 }
 
