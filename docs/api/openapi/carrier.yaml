@@ -193,6 +193,8 @@ paths:
         Returns pricing quotes from all active carriers that cover the specified
         service type and weight. Results are sorted by total estimated cost ascending
         (cheapest first). Only carriers with matching rate cards are returned.
+        A partner's login is shown its own price only, and is refused with 403
+        when it names no partner.
 
         This endpoint powers the AI carrier selection and is also exposed directly
         to operations staff for manual carrier override decisions.

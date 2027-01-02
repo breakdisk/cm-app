@@ -17,7 +17,7 @@ use uuid::Uuid;
 
 use super::box_offers::{internal_box_offers, internal_box_sizes, InternalBoxOffers, SizesQuery};
 use crate::domain::box_rates::{tests::card_json, BoxRates};
-use crate::domain::entities::{Carrier, SlaCommitment};
+use crate::domain::entities::{Carrier, RateCard, SlaCommitment};
 use crate::infrastructure::adapters::AdapterRegistry;
 use crate::test_support::{app_state, BoxRateCards, Carriers, Market};
 
@@ -343,4 +343,54 @@ async fn a_saved_version_keeps_its_price() {
     assert_eq!((old.offers[0].member_discounts, newest.offers[0].member_discounts), (false, true));
     let Json(gone) = ask(Some(9)).await.expect("unknown version");
     assert!(gone.offers.is_empty());
+}
+
+#[tokio::test]
+async fn a_partner_sees_only_its_own_price_in_the_calculator() {
+    let w = world();
+    for c in w.carriers.0.lock().expect("lock").iter_mut() {
+        c.activate().expect("active");
+        c.rate_cards = vec![RateCard {
+            service_type: "standard".into(), base_rate_cents: 500, per_kg_cents: 100,
+            max_weight_kg: 30.0, coverage_zones: vec![],
+        }];
+    }
+    let quoted = |claims: Claims| {
+        let state = app_state(w.carriers.clone(), Arc::new(Market::default()), AdapterRegistry::new(), "s", None);
+        async move {
+            let app = super::router()
+                .layer(axum::middleware::from_fn(move |mut req: Request<Body>, next: Next| {
+                    let claims = claims.clone();
+                    async move {
+                        req.extensions_mut().insert(claims);
+                        next.run(req).await
+                    }
+                }))
+                .with_state(state);
+            let req = Request::builder()
+                .uri("/v1/carriers/rate-shop?service_type=standard&weight_kg=2")
+                .body(Body::empty())
+                .expect("request");
+            let resp = app.oneshot(req).await.expect("response");
+            let status = resp.status();
+            let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body");
+            let body: Value = serde_json::from_slice(&bytes).unwrap_or_default();
+            let mut ids: Vec<String> = body["quotes"].as_array().into_iter().flatten()
+                .map(|q| q["carrier_id"].as_str().expect("carrier_id").to_owned())
+                .collect();
+            ids.sort();
+            (status, ids)
+        }
+    };
+    let only = |ids: &[Uuid]| {
+        let mut ids: Vec<String> = ids.iter().map(Uuid::to_string).collect();
+        ids.sort();
+        (StatusCode::OK, ids)
+    };
+    assert_eq!(quoted(w.partner()).await, only(&[w.mine]));
+    assert_eq!(quoted(w.admin()).await, only(&[w.mine, w.rival]));
+    // A login bound to a record that sells nothing sees no one's price.
+    assert_eq!(quoted(w.claims("partner", Some(Uuid::new_v4()))).await, only(&[]));
+    // One that names no partner is refused, with the rollout switch off (the default here).
+    assert_eq!(quoted(w.claims("partner", None)).await, (StatusCode::FORBIDDEN, vec![]));
 }
