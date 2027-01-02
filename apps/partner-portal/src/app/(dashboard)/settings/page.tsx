@@ -22,6 +22,7 @@ import {
 } from "lucide-react";
 import { variants } from "@/lib/design-system/tokens";
 import { carriersApi, carrierIdOf, fmtPhp, type Carrier } from "@/lib/api/carriers";
+import { isOpenRoute } from "@/lib/api/partner-services";
 
 function gradeBadge(grade: string): "green" | "cyan" | "amber" | "red" {
   switch (grade) {
@@ -457,20 +458,22 @@ export default function PartnerSettingsPage() {
           </motion.div>
 
           {/* Services and documents */}
-          <motion.div variants={variants.fadeInUp}>
-            <GlassCard>
-              <div className="space-y-3">
-                <h2 className="font-heading text-base font-semibold text-white">{t("title")}</h2>
-                <p className="text-sm text-white/60">{t("body")}</p>
-                <Link
-                  href="/services"
-                  className="flex min-h-[44px] w-full items-center justify-center rounded-lg border border-cyan-neon/30 bg-cyan-surface px-4 text-sm font-semibold text-cyan-neon hover:border-cyan-neon/60 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-green-signal"
-                >
-                  {t("link")}
-                </Link>
-              </div>
-            </GlassCard>
-          </motion.div>
+          {isOpenRoute("/services", carrier.status) && (
+            <motion.div variants={variants.fadeInUp}>
+              <GlassCard>
+                <div className="space-y-3">
+                  <h2 className="font-heading text-base font-semibold text-white">{t("title")}</h2>
+                  <p className="text-sm text-white/60">{t("body")}</p>
+                  <Link
+                    href="/services"
+                    className="flex min-h-[44px] w-full items-center justify-center rounded-lg border border-cyan-neon/30 bg-cyan-surface px-4 text-sm font-semibold text-cyan-neon hover:border-cyan-neon/60 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-green-signal"
+                  >
+                    {t("link")}
+                  </Link>
+                </div>
+              </GlassCard>
+            </motion.div>
+          )}
 
         </div>
       ) : null}

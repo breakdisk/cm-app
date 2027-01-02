@@ -6,7 +6,7 @@ import { NeonBadge, type BadgeVariant } from "@/components/ui/neon-badge";
 import { Button, FIELD, FOCUS } from "@/components/store/ui";
 import { cn } from "@/lib/design-system/cn";
 import {
-  ACCEPTED_TYPES, fileProblem, type DocumentState, type ServiceDocument, type UploadInput,
+  ACCEPTED_TYPES, fileProblem, hasEnded, type DocumentState, type ServiceDocument, type UploadInput,
 } from "@/lib/api/partner-services";
 import type { Outcome } from "./ServiceForm";
 
@@ -52,7 +52,7 @@ export function NotRefreshed({ onRetry }: { onRetry: () => void }) {
   );
 }
 
-export function DocumentField({ doc, today, busy, uploading, stale, onRetry, onUpload }: {
+export function DocumentField({ doc, today, busy, uploading, stale, next, onRetry, onUpload }: {
   doc: ServiceDocument;
   today: Date;
   /** Something is running on the page: one change goes at a time. */
@@ -61,6 +61,8 @@ export function DocumentField({ doc, today, busy, uploading, stale, onRetry, onU
   uploading: string | null;
   /** The list could not be read again, so the state shown may be old. */
   stale?: boolean;
+  /** What the person does after an upload, said with "Received". */
+  next?: string;
   onRetry?: () => void;
   onUpload: (input: UploadInput) => Promise<Outcome>;
 }) {
@@ -114,13 +116,13 @@ export function DocumentField({ doc, today, busy, uploading, stale, onRetry, onU
         </NeonBadge>
       </div>
       {doc.state === "approved" && doc.expiry_date && (
-        <p className="text-xs text-white/60">{t("endsOn", { date: day(doc.expiry_date) })}</p>
+        <p className="text-xs text-white/60">{t(hasEnded(doc.expiry_date, today) ? "endedOn" : "endsOn", { date: day(doc.expiry_date) })}</p>
       )}
       {doc.state === "rejected" && doc.rejection_reason && (
         <p className="text-sm text-red-signal"><bdi>{doc.rejection_reason}</bdi></p>
       )}
       <p role="status" className={received ? "text-sm text-green-signal" : "sr-only"}>
-        {received ? t("upload.received") : ""}
+        {received ? `${t("upload.received")}${next ? ` ${next}` : ""}` : ""}
       </p>
       {received && stale && onRetry && (
         // The button goes while the list is read, so the heading takes the focus first.
@@ -180,5 +182,27 @@ export function DocumentField({ doc, today, busy, uploading, stale, onRetry, onU
         </p>
       )}
     </li>
+  );
+}
+
+/** The documents of one country, each with its upload; one upload at a time. */
+export function ProofList({ docs, onUpload, ...rest }: Omit<Parameters<typeof DocumentField>[0], "doc" | "uploading"> & {
+  docs: ServiceDocument[];
+}) {
+  const [uploading, setUploading] = useState<string | null>(null);
+
+  async function upload(input: UploadInput) {
+    setUploading(input.code);
+    const failed = await onUpload(input);
+    setUploading(null);
+    return failed;
+  }
+
+  return (
+    <ul className="space-y-2">
+      {docs.map((doc) => (
+        <DocumentField key={doc.code} doc={doc} uploading={uploading} onUpload={upload} {...rest} />
+      ))}
+    </ul>
   );
 }

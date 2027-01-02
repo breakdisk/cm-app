@@ -233,3 +233,9 @@ export async function perform(action: () => Promise<void>, reload: () => Promise
   await refresh();
   return null;
 }
+
+/** Whether a YYYY-MM-DD last day is before today. */
+export function hasEnded(lastDay: string, today: Date): boolean {
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return lastDay.slice(0, 10) < `${today.getFullYear()}-${pad(today.getMonth() + 1)}-${pad(today.getDate())}`;
+}

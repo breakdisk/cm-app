@@ -5,12 +5,12 @@ import { Check, Clock } from "lucide-react";
 import { useTranslations } from "next-intl";
 import { NeonBadge, type BadgeVariant } from "@/components/ui/neon-badge";
 import { Button, FOCUS, Panel } from "@/components/store/ui";
-import { BADGE, useDay } from "./DocumentField";
+import { BADGE, ProofList, useDay } from "./DocumentField";
 import { cn } from "@/lib/design-system/cn";
 import { ServiceForm, type Outcome } from "./ServiceForm";
-import { begin, closeForm, finish, hasForm, openForm, saved, type Desk } from "@/lib/services/desk";
+import { begin, closeForm, finish, hasForm, openForm, saved, stoppedProof, type Desk } from "@/lib/services/desk";
 import {
-  beingChecked, endsSoon, groups,
+  beingChecked, endsSoon, groups, hasEnded,
   type Details, type Problem, type ServiceList, type ServiceName, type ServiceState, type ServiceView, type UploadInput,
 } from "@/lib/api/partner-services";
 
@@ -138,6 +138,7 @@ export function ServicesView({ list, today, reloadFailed, onSave, onSwitch, onUp
       : null;
     const ending = state !== "expired" && endsSoon(view.valid_until, today);
     const checked = beingChecked(view);
+    const proof = stoppedProof(view);
 
     return (
       <li key={service}>
@@ -183,7 +184,7 @@ export function ServicesView({ list, today, reloadFailed, onSave, onSwitch, onUp
             <p className="text-sm text-amber-signal">{t(checked ? "endsSoonChecked" : "endsSoon", { date: day(view.valid_until) })}</p>
           )}
           {!ending && state !== "expired" && view.valid_until && (
-            <p className="text-sm text-white/60">{t("endsOn", { date: day(view.valid_until) })}</p>
+            <p className="text-sm text-white/60">{t(hasEnded(view.valid_until, today) ? "endedOn" : "endsOn", { date: day(view.valid_until) })}</p>
           )}
           {view.pending_details && <p className="text-sm text-cyan-neon">{t("changeWaiting")}</p>}
           {view.reason && (
@@ -192,7 +193,9 @@ export function ServicesView({ list, today, reloadFailed, onSave, onSwitch, onUp
               <p className="break-words text-white" dir="auto">{view.reason}</p>
             </div>
           )}
-          {state === "stopped" && <p className="text-sm text-white/70">{t("stoppedHelp")}</p>}
+          {state === "stopped" && (
+            <p className="text-sm text-white/70">{t(proof.length ? "stoppedProofHelp" : "stoppedHelp")}</p>
+          )}
           {view.closed_because === "pickup_not_open" && <p className="text-sm text-white/70">{t("needsPickup")}</p>}
           {view.closed_because === "no_price_card" && <p className="text-sm text-white/70">{t("needsPrices")}</p>}
 
@@ -211,6 +214,14 @@ export function ServicesView({ list, today, reloadFailed, onSave, onSwitch, onUp
             <p role="alert" className="text-sm text-red-signal">
               {t(`problem.${words.kind}`)} {words.kind === "failed" && <bdi>{words.detail}</bdi>}
             </p>
+          )}
+
+          {proof.length > 0 && (
+            <div className="space-y-2">
+              <h4 className="text-xs uppercase tracking-wider text-white/60">{t("form.documents")}</h4>
+              <ProofList docs={proof} today={today} busy={busy} stale={reloadFailed} onRetry={onRetry}
+                next={t("stoppedNext")} onUpload={(input) => run(service, () => onUpload(input))} />
+            </div>
           )}
 
           {formOpen && (

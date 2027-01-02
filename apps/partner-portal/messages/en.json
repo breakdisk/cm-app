@@ -337,6 +337,7 @@
     },
     "actionFor": "{action}: {service}",
     "endsOn": "Proof ends on {date}",
+    "endedOn": "Proof ended on {date}",
     "endsSoon": "Your proof ends on {date}. Upload the new one before then.",
     "ranOut": "Your proof ran out on {date}. Upload a new one.",
     "ranOutChecked": "Your proof ran out on {date}. Your new document is being checked.",
@@ -345,6 +346,8 @@
     "changeWaiting": "Your change is waiting for approval.",
     "reason": "Your company wrote:",
     "stoppedHelp": "Ask your company to open it again.",
+    "stoppedProofHelp": "Upload any missing proof here, then ask your company to open it again.",
+    "stoppedNext": "When all the proof is here, ask your company to open it again.",
     "needsPickup": "Pickup must also be open.",
     "needsPrices": "Save your box prices under Rate Cards.",
     "form": {

@@ -3,7 +3,7 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { useTranslations } from "next-intl";
 import { Button, FIELD, FOCUS } from "@/components/store/ui";
-import { DocumentField, useDocumentName } from "./DocumentField";
+import { ProofList, useDocumentName } from "./DocumentField";
 import {
   canSend, citiesProblem, type Country, type Details, type Mode, type Problem, type ServiceView, type UploadInput,
 } from "@/lib/api/partner-services";
@@ -38,7 +38,6 @@ export function ServiceForm({ view, today, busy, stale, onRetry, onSave, onUploa
   const [modes, setModes] = useState<Mode[]>(start.modes);
   const [routes, setRoutes] = useState(start.routes);
   const [problem, setProblem] = useState<Problem | null>(null);
-  const [uploading, setUploading] = useState<string | null>(null);
 
   useEffect(() => { title.current?.focus(); }, []);
 
@@ -69,13 +68,6 @@ export function ServiceForm({ view, today, busy, stale, onRetry, onSave, onUploa
     setProblem(null);
     const failed = await onSave(details, submit);
     if (failed !== "busy") setProblem(failed);
-  }
-
-  async function upload(input: UploadInput) {
-    setUploading(input.code);
-    const failed = await onUpload(input);
-    setUploading(null);
-    return failed;
   }
 
   return (
@@ -167,12 +159,7 @@ export function ServiceForm({ view, today, busy, stale, onRetry, onSave, onUploa
             {view.state === "open" && !view.carried_over && view.valid_until && (
               <p className="text-xs text-white/60">{t("form.renewHelp")}</p>
             )}
-            <ul className="space-y-2">
-              {asked.map((doc) => (
-                <DocumentField key={doc.code} doc={doc} today={today} busy={busy} uploading={uploading}
-                  stale={stale} onRetry={onRetry} onUpload={upload} />
-              ))}
-            </ul>
+            <ProofList docs={asked} today={today} busy={busy} stale={stale} onRetry={onRetry} onUpload={onUpload} />
           </>
         )}
       </div>

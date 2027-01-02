@@ -245,3 +245,47 @@ describe("an upload whose list could not be read again", () => {
     expect(marked).toBe(1);
   });
 });
+
+describe("a stopped service", () => {
+  const proof = [
+    doc("PH_PARTNER_BUSINESS_REGISTRATION", "approved", { expiry_date: "2028-01-01" }),
+    doc("PH_PARTNER_GOODS_INSURANCE", "expired", { expiry_date: "2026-12-01" }),
+  ];
+  const stopped = (over: Partial<ServiceView> = {}, locale = "en") =>
+    page(list([view("pickup", { state: "stopped", version: 3, documents: proof, ...over })]), locale);
+
+  it("takes the missing proof and nothing else", () => {
+    const html = stopped();
+    expect(html).toContain(words(t.stoppedProofHelp));
+    expect(html).not.toContain(words(t.stoppedHelp));
+    expect(files(html)).toBe(1);
+    expect(html).not.toContain("<select");
+    expect(html).not.toContain(t.form.cities);
+    expect(html).not.toContain(t.action.send);
+    expect(stopped({}, "ar")).toContain(ar.services.stoppedProofHelp);
+  });
+
+  it("keeps the old words when it needs no proof", () => {
+    for (const over of [{ carried_over: true }, { documents: [] }]) {
+      const html = stopped(over);
+      expect(html).toContain(words(t.stoppedHelp));
+      expect(html).not.toContain(words(t.stoppedProofHelp));
+      expect(files(html)).toBe(0);
+    }
+  });
+});
+
+describe("an end date that has passed", () => {
+  const paused = (valid_until: string, locale = "en") =>
+    page(list([view("pickup", { state: "paused", paused: true, version: 2, valid_until })]), locale);
+
+  it("says ended, also for a paused service", () => {
+    expect(paused("2027-01-01")).toContain("Proof ended on");
+    expect(paused("2027-01-01", "ar")).toContain(ar.services.endedOn.split("{")[0]);
+    expect(paused("2027-06-01")).toContain("Proof ends on");
+  });
+
+  it("still says ends on the last day itself", () => {
+    expect(paused("2027-01-02")).not.toContain("Proof ended on");
+  });
+});
