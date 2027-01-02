@@ -16,6 +16,17 @@ pub struct Config {
     pub order_intake: OrderIntakeConfig,
     #[serde(default)]
     pub services: ServicesConfig,
+    #[serde(default)]
+    pub partner_services: PartnerServicesConfig,
+}
+
+/// `PARTNER_SERVICES__*`.
+#[derive(Debug, Deserialize, Clone, Default)]
+pub struct PartnerServicesConfig {
+    /// Refuse a partner that does not do last mile. Off means report mode:
+    /// parcels are routed as the rule says and the refusal is only logged.
+    #[serde(default)]
+    pub enforce: bool,
 }
 
 /// `SERVICES__*` base URLs.
@@ -32,6 +43,9 @@ pub struct ServicesConfig {
     pub pod_url: String,
     #[serde(default)]
     pub order_intake_url: String,
+    /// Asked whether a partner does last mile. Unset means it cannot be asked.
+    #[serde(default)]
+    pub carrier_url: String,
 }
 
 /// Downstream payments service config for billing clearance checks.
@@ -140,6 +154,13 @@ mod tests {
     fn an_address_of_its_own_wins() {
         let gates = with(&[("services.payments_url", "http://a"), ("payments.url", "http://b")]).gates();
         assert_eq!(gates.payments_url, "http://b");
+    }
+
+    #[test]
+    fn partner_checks_are_off_until_the_deployment_turns_them_on() {
+        assert!(!with(&[]).partner_services.enforce);
+        assert!(!with(&[("partner_services.enforce", "false")]).partner_services.enforce);
+        assert!(with(&[("partner_services.enforce", "true")]).partner_services.enforce);
     }
 
     #[test]

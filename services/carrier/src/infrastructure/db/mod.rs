@@ -1,7 +1,9 @@
 pub mod booking_repo;
 pub mod box_rate_repo;
+pub mod partner_service_repo;
 pub use box_rate_repo::{BoxRateRepository, PgBoxRateRepository, StoredBoxRates};
 pub use booking_repo::{CarrierBookingRecord, CarrierBookingStore, PgCarrierBookingRepository};
+pub use partner_service_repo::{PartnerServiceRepository, PgPartnerServiceRepository};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -830,6 +832,7 @@ impl MarketplaceRepository for PgMarketplaceRepository {
         size_class:    Option<&str>,
         at:            DateTime<Utc>,
         limit:         i64,
+        only:          Option<&[Uuid]>,
     ) -> anyhow::Result<Vec<VehicleListing>> {
         // `$3::text IS NULL OR size_class = $3` keeps this one statement rather
         // than two: an optional filter concatenated into the SQL is how a
@@ -842,11 +845,12 @@ impl MarketplaceRepository for PgMarketplaceRepository {
                    AND max_weight_kg >= $2 \
                    AND ($3::text IS NULL OR size_class = $3) \
                    AND idle_from <= $4 AND idle_until > $4 \
+                   AND ($6::uuid[] IS NULL OR carrier_id = ANY($6)) \
                  ORDER BY base_price_cents ASC, per_km_cents ASC \
                  LIMIT $5"
             ),
         )
-        .bind(tenant_id).bind(min_weight_kg).bind(size_class).bind(at).bind(limit)
+        .bind(tenant_id).bind(min_weight_kg).bind(size_class).bind(at).bind(limit).bind(only)
         .fetch_all(&self.pool).await?;
         rows.into_iter().map(VehicleListing::try_from).collect()
     }

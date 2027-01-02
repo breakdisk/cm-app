@@ -1,4 +1,6 @@
 pub mod marketplace;
+pub mod proof_refresh;
+pub mod service_gate;
 
 pub use marketplace::{
     AcceptBookingInput, AcceptedBooking, AssignedDispatch, AuthorizedIntent, BookingError, BookingPayments, CreateBookingCommand, CreateListingCommand,
@@ -253,8 +255,10 @@ impl CarrierService {
         Ok(quotes)
     }
 
-    /// Called by `POST /v1/internal/sla-records` when dispatch allocates a carrier
-    /// to a shipment. Creates the SLA record and publishes a `carrier.allocated` event.
+    /// Called by the hub-carrier consumer (`infrastructure/hub_carrier_consumer.rs`) when
+    /// a hub books a carrier for a shipment. The HTTP route `POST /v1/internal/sla-records`
+    /// has no caller; the consumer uses this service directly. Creates the SLA record and
+    /// publishes a `carrier.allocated` event.
     ///
     /// The carrier is loaded first and must belong to `record.tenant_id`. A carrier
     /// that does not exist and one that belongs to another tenant are refused with

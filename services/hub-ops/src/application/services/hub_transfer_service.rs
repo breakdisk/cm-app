@@ -17,6 +17,7 @@
 use std::sync::Arc;
 
 use chrono::Utc;
+use crate::partner_check::{Answer, PartnerCheck};
 use crate::store_parcels::StoreHold;
 use logisticos_errors::{AppError, AppResult};
 use logisticos_events::{
@@ -76,6 +77,14 @@ pub struct DeconsolidateCommand {
     pub sla_hours:        i64,
 }
 
+/// An opened container, and why its parcels were not handed to the rule's
+/// partner, in words for the hub screen.
+#[derive(Debug)]
+pub struct Deconsolidated {
+    pub container:           Container,
+    pub not_sent_to_partner: Option<String>,
+}
+
 /// Where transfer events go. `KafkaProducer` outside tests.
 #[async_trait::async_trait]
 pub trait TransferEvents: Send + Sync {
@@ -87,6 +96,15 @@ impl TransferEvents for KafkaProducer {
     async fn publish_raw(&self, topic: &str, key: &str, payload: &str) -> anyhow::Result<()> {
         KafkaProducer::publish_raw(self, topic, key, payload).await
     }
+}
+
+/// A zone's last-mile rule as it applies to one container.
+struct Route {
+    routing_type: RoutingType,
+    carrier_id:   Option<Uuid>,
+    window_mins:  i32,
+    /// Why the rule's partner was left out.
+    not_sent_to_partner: Option<String>,
 }
 
 // ── Service ─────────────────────────────────────────────────────────────────────
@@ -103,6 +121,10 @@ pub struct HubTransferService {
     kafka:          Arc<dyn TransferEvents>,
     /// Keeps a shipment from getting both a carrier and a store.
     store_hold:     Arc<dyn StoreHold>,
+    /// Whether a rule's partner does last mile.
+    partners:         Arc<dyn PartnerCheck>,
+    /// Off is report mode: a closed partner is logged, nothing else changes.
+    enforce_partners: bool,
 }
 
 impl HubTransferService {
@@ -118,6 +140,8 @@ impl HubTransferService {
         routing_repo:   Arc<dyn HubRoutingConfigRepository>,
         kafka:          Arc<dyn TransferEvents>,
         store_hold:     Arc<dyn StoreHold>,
+        partners:         Arc<dyn PartnerCheck>,
+        enforce_partners: bool,
     ) -> Self {
         Self {
             hub_repo,
@@ -130,6 +154,8 @@ impl HubTransferService {
             routing_repo,
             kafka,
             store_hold,
+            partners,
+            enforce_partners,
         }
     }
 
@@ -328,10 +354,17 @@ impl HubTransferService {
 
     /// Released → Deconsolidated. Emits `hub.container.deconsolidated` then fans out a
     /// last-mile routing request per shipment based on the destination-zone routing rule.
-    pub async fn deconsolidate(&self, cmd: DeconsolidateCommand) -> AppResult<Container> {
+    ///
+    /// The rule and its partner are decided before the container is saved, so a
+    /// refusal changes nothing and staff can try again.
+    pub async fn deconsolidate(&self, cmd: DeconsolidateCommand) -> AppResult<Deconsolidated> {
         let mut container = self.load_container(&cmd.tenant_id, &cmd.container_id).await?;
         let children = container.deconsolidate().map_err(business_rule)?;
-        self.container_repo.save(&container).await.map_err(AppError::Internal)?;
+        let route = self.route_for(&container, &cmd.destination_zone).await?;
+        // Someone else may have opened it while carrier was being asked.
+        if !self.container_repo.claim_deconsolidation(&container).await.map_err(AppError::Internal)? {
+            return Err(AppError::Conflict("This container has already been opened".into()));
+        }
 
         // Auto-resolve shipment IDs from the container's master AWBs when the
         // caller (e.g. the MCP tool) did not supply them explicitly. This ensures
@@ -372,32 +405,105 @@ impl HubTransferService {
             .await
             .map_err(AppError::Internal)?;
 
-        self.fan_out_routing(&container, &cmd).await?;
-        Ok(container)
+        let routed = self.fan_out_routing(&container, &cmd, &route).await?;
+        let not_sent_to_partner = route
+            .not_sent_to_partner
+            .filter(|_| routed > 0)
+            .map(|why| format!("{why} The parcels went to your own drivers."));
+        Ok(Deconsolidated { container, not_sent_to_partner })
     }
 
-    /// Resolve the destination-zone routing rule and emit one dispatch/carrier
-    /// request per shipment. Defaults to own-driver dispatch when no rule exists.
+    /// The destination-zone rule as it applies now: own drivers when there is no
+    /// rule, and no partner that may not be handed parcels.
+    async fn route_for(&self, container: &Container, destination_zone: &str) -> AppResult<Route> {
+        let tenant_id = container.tenant_id.inner();
+        let config = self
+            .routing_repo
+            .find(tenant_id, container.destination_hub.inner(), destination_zone)
+            .await
+            .map_err(AppError::Internal)?;
+        let mut route = Route {
+            routing_type: config.as_ref().map(|c| c.routing_type).unwrap_or(RoutingType::OwnDriver),
+            carrier_id: config.as_ref().and_then(|c| c.carrier_id),
+            window_mins: config.as_ref().map(|c| c.auto_fallback_window_mins).unwrap_or(0),
+            not_sent_to_partner: None,
+        };
+
+        // Enforcing changes where these parcels go, so say so in either mode.
+        if route.routing_type == RoutingType::Carrier && route.carrier_id.is_none() {
+            tracing::warn!(
+                %tenant_id, hub_id = %container.destination_hub.inner(), zone = destination_zone,
+                at = "container_opening",
+                "carrier rule without a partner"
+            );
+        }
+
+        route.not_sent_to_partner = match (route.routing_type, route.carrier_id) {
+            (RoutingType::OwnDriver, _) | (RoutingType::Auto, None) => None,
+            // A rule saved before a partner was required.
+            (RoutingType::Carrier, None) => self
+                .enforce_partners
+                .then(|| "The rule for this zone names no partner.".to_owned()),
+            (_, Some(carrier_id)) => self.partner_refusal(tenant_id, carrier_id, "container_opening").await?,
+        };
+        if route.not_sent_to_partner.is_some() {
+            if route.routing_type == RoutingType::Carrier {
+                route.routing_type = RoutingType::OwnDriver;
+            }
+            route.carrier_id = None;
+        }
+        Ok(route)
+    }
+
+    /// Asks carrier once whether the partner does last mile. `Some` says why it
+    /// must not be used. In report mode the answer is only logged: always `None`.
+    async fn partner_refusal(
+        &self,
+        tenant_id:  Uuid,
+        carrier_id: Uuid,
+        at:         &'static str,
+    ) -> AppResult<Option<String>> {
+        let refused = self.enforce_partners;
+        match self.partners.last_mile(tenant_id, carrier_id).await {
+            Ok(Answer::Open) => Ok(None),
+            Ok(Answer::Closed { partner, reason }) => {
+                tracing::warn!(
+                    %tenant_id, %carrier_id, service = "last_mile", %reason, at, refused,
+                    "partner service closed"
+                );
+                let name = if partner.is_empty() { "This partner" } else { partner.as_str() };
+                Ok(refused.then(|| closed_message(name, &reason)))
+            }
+            Err(error) => {
+                tracing::warn!(
+                    %tenant_id, %carrier_id, service = "last_mile", %error, at, refused,
+                    "partner service could not be checked"
+                );
+                if refused {
+                    return Err(AppError::ServiceUnavailable(
+                        "The partner could not be checked, so nothing was changed. Try again.".into(),
+                    ));
+                }
+                Ok(None)
+            }
+        }
+    }
+
+    /// Emit one dispatch/carrier request per shipment, as `route` says. Returns
+    /// how many shipments were routed.
     async fn fan_out_routing(
         &self,
         container: &Container,
         cmd:       &DeconsolidateCommand,
-    ) -> AppResult<()> {
+        route:     &Route,
+    ) -> AppResult<usize> {
         let destination_zone = cmd.destination_zone.as_str();
         let shipment_ids     = cmd.shipment_ids.as_slice();
         let service_level    = cmd.service_level.clone();
         let sla_hours        = cmd.sla_hours;
         let tenant_id = container.tenant_id.inner();
         let hub_id    = container.destination_hub.inner();
-        let config = self
-            .routing_repo
-            .find(tenant_id, hub_id, destination_zone)
-            .await
-            .map_err(AppError::Internal)?;
-
-        let routing_type = config.as_ref().map(|c| c.routing_type).unwrap_or(RoutingType::OwnDriver);
-        let carrier_id   = config.as_ref().and_then(|c| c.carrier_id);
-        let window_mins  = config.as_ref().map(|c| c.auto_fallback_window_mins).unwrap_or(0);
+        let &Route { routing_type, carrier_id, window_mins, .. } = route;
         let now = Utc::now().to_rfc3339();
 
         let held = self
@@ -406,6 +512,7 @@ impl HubTransferService {
             .await
             .map_err(AppError::Internal)?;
 
+        let mut routed = 0;
         for &shipment_id in shipment_ids {
             if held.contains(&shipment_id) {
                 tracing::info!(shipment_id = %shipment_id, "held by a store, not routed");
@@ -467,6 +574,7 @@ impl HubTransferService {
                         .map_err(AppError::Internal)?;
                 }
             }
+            routed += 1;
         }
 
         tracing::info!(
@@ -476,7 +584,7 @@ impl HubTransferService {
             shipments    = shipment_ids.len(),
             "Deconsolidation routing fan-out complete"
         );
-        Ok(())
+        Ok(routed)
     }
 
     // ── Manifests / routing / locations / inventory (read + admin) ───────────────
@@ -520,6 +628,21 @@ impl HubTransferService {
 
     pub async fn upsert_routing_config(&self, config: &HubRoutingConfig) -> AppResult<()> {
         self.require_hub(&config.tenant_id, config.hub_id.inner()).await?;
+        match (config.routing_type, config.carrier_id) {
+            (RoutingType::OwnDriver, _) | (RoutingType::Auto, None) => {}
+            // Its parcels would reach nobody, so this is refused in report mode too.
+            (RoutingType::Carrier, None) => {
+                return Err(AppError::Validation("Choose the partner for this rule".into()));
+            }
+            (_, Some(carrier_id)) => {
+                if let Some(why) = self
+                    .partner_refusal(config.tenant_id.inner(), carrier_id, "hub_rule")
+                    .await?
+                {
+                    return Err(AppError::Conflict(why));
+                }
+            }
+        }
         self.routing_repo.save(config).await.map_err(AppError::Internal)
     }
 
@@ -656,4 +779,49 @@ fn master_awb_strings(container: &Container) -> Vec<String> {
 
 fn business_rule<E: std::fmt::Display>(e: E) -> AppError {
     AppError::BusinessRule(e.to_string())
+}
+
+/// What staff read when a partner may not be handed parcels. `reason` is
+/// carrier's code; one this service does not know reads as closed.
+fn closed_message(partner: &str, reason: &str) -> String {
+    let why = match reason {
+        "partner_not_active" => "the partner is not active",
+        "not_offered" => "the partner has not applied for last mile",
+        "not_approved" => "its last mile service is not approved",
+        "stopped" => "its last mile service was stopped",
+        "paused" => "its last mile service is paused",
+        "proof_expired" => "the proof for its last mile service has run out",
+        "pickup_not_open" => "its pickup service is not open",
+        "no_price_card" => "it has no price card",
+        "unknown_partner" => "it is not on your list of partners",
+        _ => "its last mile service is closed",
+    };
+    format!("{partner} cannot take last mile work: {why}. Open Carriers, choose the partner, and look at its services.")
+}
+
+#[cfg(test)]
+mod closed_message_tests {
+    use super::closed_message;
+
+    #[test]
+    fn each_reason_reads_as_words_and_says_where_to_fix_it() {
+        for (reason, why) in [
+            ("partner_not_active", "the partner is not active"),
+            ("not_offered", "the partner has not applied for last mile"),
+            ("not_approved", "its last mile service is not approved"),
+            ("stopped", "its last mile service was stopped"),
+            ("paused", "its last mile service is paused"),
+            ("proof_expired", "the proof for its last mile service has run out"),
+            ("pickup_not_open", "its pickup service is not open"),
+            ("no_price_card", "it has no price card"),
+            ("unknown_partner", "it is not on your list of partners"),
+            ("something_new", "its last mile service is closed"),
+        ] {
+            assert_eq!(
+                closed_message("Sample Partner", reason),
+                format!("Sample Partner cannot take last mile work: {why}. Open Carriers, choose the partner, and look at its services."),
+                "{reason}",
+            );
+        }
+    }
 }

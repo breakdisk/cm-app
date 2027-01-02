@@ -25,6 +25,7 @@ use logisticos_auth::claims::Claims;
 use logisticos_types::{ContainerId, PalletId, TenantId, TransportMode};
 
 use super::*;
+use crate::partner_check::{Answer, PartnerCheck};
 use crate::application::services::hub_transfer_repositories::{
     HubInventoryRepository, HubLocationRepository, HubRoutingConfigRepository, HubScanRepository,
     HubTransferManifestRepository,
@@ -58,6 +59,12 @@ impl HubRepository for FakeHubs {
         Ok(self.hubs.iter().filter(|h| h.tenant_id == *t).cloned().collect())
     }
     async fn save(&self, _h: &Hub) -> anyhow::Result<()> { self.w.note("hub.save"); Ok(()) }
+}
+
+struct OpenPartners;
+#[async_trait::async_trait]
+impl PartnerCheck for OpenPartners {
+    async fn last_mile(&self, _: Uuid, _: Uuid) -> anyhow::Result<Answer> { Ok(Answer::Open) }
 }
 
 struct NoStores;
@@ -103,6 +110,7 @@ impl ContainerRepository for FakeContainers {
         Ok(self.items.iter().find(|c| c.id.inner() == id.inner() && c.tenant_id == *t).cloned())
     }
     async fn save(&self, _c: &Container) -> anyhow::Result<()> { self.w.note("container.save"); Ok(()) }
+    async fn claim_deconsolidation(&self, _c: &Container) -> anyhow::Result<bool> { self.w.note("container.claim"); Ok(true) }
     async fn resolve_awbs_to_shipment_ids(&self, _: &[String], _: &TenantId) -> anyhow::Result<Vec<Uuid>> { Ok(vec![]) }
 }
 
@@ -248,6 +256,8 @@ fn world() -> World {
             Arc::new(FakeRouting { w: w.clone() }),
             kafka.clone(),
             Arc::new(NoStores),
+            Arc::new(OpenPartners),
+            false,
         )),
         hub_broadcaster: bc,
         gates: Gates::default(),
