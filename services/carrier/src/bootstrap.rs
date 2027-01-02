@@ -8,7 +8,7 @@ use logisticos_events::producer::KafkaProducer;
 
 use crate::{
     api::{http, middleware::propagate_request_id},
-    application::services::{CarrierService, MarketplaceService},
+    application::services::{service_gate::ServiceGate, CarrierService, MarketplaceService},
     config::Config,
     infrastructure::{
         adapters::{
@@ -85,6 +85,10 @@ pub async fn run() -> anyhow::Result<()> {
         Arc::clone(&publisher),
         external_client,
     ));
+    let partner_services: Arc<dyn crate::infrastructure::db::PartnerServiceRepository> =
+        Arc::new(PgPartnerServiceRepository::new(pool.clone()));
+    let gate = Arc::new(ServiceGate::new(Arc::clone(&partner_services), cfg.partner_services.enforce));
+
     let marketplace_svc_inner = MarketplaceService::new(
         Arc::clone(&marketplace_repo) as Arc<dyn crate::domain::repositories::MarketplaceRepository>,
         Arc::clone(&kafka_producer),
@@ -96,7 +100,8 @@ pub async fn run() -> anyhow::Result<()> {
     let marketplace_svc_inner = {
         let mut m = marketplace_svc_inner
             .with_carriers(Arc::clone(&carrier_repo) as Arc<dyn crate::domain::repositories::CarrierRepository>)
-            .with_dispute_window(cfg.marketplace.dispute_window_hours);
+            .with_dispute_window(cfg.marketplace.dispute_window_hours)
+            .with_gate(Arc::clone(&gate));
         if cfg.services.dispatch_url.is_empty() {
             tracing::warn!("SERVICES__DISPATCH_URL unset — marketplace booking fails closed (503)");
         } else {
@@ -369,8 +374,6 @@ pub async fn run() -> anyhow::Result<()> {
     ));
     tokio::spawn(Arc::clone(&stores).run_sweeper(shutdown_rx.clone()));
 
-    let partner_services: Arc<dyn crate::infrastructure::db::PartnerServiceRepository> =
-        Arc::new(PgPartnerServiceRepository::new(pool.clone()));
     let partner_documents: Arc<dyn crate::infrastructure::compliance_client::PartnerDocuments> =
         Arc::new(crate::infrastructure::compliance_client::ComplianceClient::new(
             cfg.services.compliance_url.clone(),
@@ -408,7 +411,7 @@ pub async fn run() -> anyhow::Result<()> {
         box_rates: Arc::new(PgBoxRateRepository::new(pool.clone())),
         partner_services,
         partner_documents,
-        enforce_partner_services: cfg.partner_services.enforce,
+        gate,
         identity: Arc::new(crate::infrastructure::identity_client::IdentityClient::new(
             cfg.services.identity_url.clone(),
             logisticos_auth::internal::secret(),

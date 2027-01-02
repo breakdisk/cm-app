@@ -1,18 +1,21 @@
 //! A partner's services against a real database. Needs carrier's migrations
 //! applied; skipped locally without DATABASE_URL, fatal in CI.
 
+use std::sync::Arc;
+
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use logisticos_carrier::application::services::proof_refresh::refresh;
+use logisticos_carrier::application::services::service_gate::ServiceGate;
 use logisticos_carrier::infrastructure::compliance_client::{PartnerDocument, PartnerDocuments};
-use logisticos_carrier::domain::entities::{Carrier, SlaCommitment};
+use logisticos_carrier::domain::entities::{Carrier, SizeClass, SlaCommitment, VehicleListing};
 use logisticos_carrier::domain::partner_services::{
-    Closed, Country, Details, Move, PartnerService, Proof, Service, Status,
+    Closed, Country, Details, Mode, Move, PartnerService, Proof, Service, Status,
 };
-use logisticos_carrier::domain::repositories::CarrierRepository;
+use logisticos_carrier::domain::repositories::{CarrierRepository, MarketplaceRepository};
 use logisticos_carrier::infrastructure::db::partner_service_repo::{OpenWork, LIST_LIMIT};
 use logisticos_carrier::infrastructure::db::{
-    PartnerServiceRepository, PgCarrierRepository, PgPartnerServiceRepository,
+    PartnerServiceRepository, PgCarrierRepository, PgMarketplaceRepository, PgPartnerServiceRepository,
 };
 use logisticos_types::TenantId;
 use sqlx::{postgres::PgPoolOptions, PgPool};
@@ -550,4 +553,68 @@ async fn a_refused_document_sends_the_stored_service_back_once() {
     let last = events.last().expect("entry");
     assert_eq!((events.len(), last.action.as_str(), last.actor_id), (3, "proof_rejected", Uuid::nil()));
     assert_eq!(last.reason.as_deref(), Some("Trade licence was refused"));
+}
+
+/// An active carrier of the tenant with one listing at `price`, open for freight.
+async fn trucker(pool: &PgPool, tenant: Uuid, price: i64) -> (Uuid, Uuid) {
+    let carrier = partner(pool, tenant).await;
+    sqlx::query("UPDATE carrier.carriers SET status = 'active' WHERE id = $1")
+        .bind(carrier)
+        .execute(pool)
+        .await
+        .expect("activate");
+    let by = Uuid::new_v4();
+    let repo = PgPartnerServiceRepository::new(pool.clone());
+    let details = Details {
+        country: Some(Country::Uae), modes: vec![Mode::Road], routes: "Dubai".into(), ..Details::default()
+    };
+    let asked = PartnerService::new(tenant, carrier, Service::Freight)
+        .apply(Move::Save { details, submit: true }, by, now())
+        .expect("apply");
+    assert!(repo.save(&asked, 0, "submitted", by).await.expect("save"));
+    let proof = vec![Proof { code: "UAE_PARTNER_TRADE_LICENSE".into(), document_id: Uuid::new_v4(), expiry_date: None }];
+    let approved = asked.apply(Move::Approve { proof }, by, now()).expect("approve");
+    assert!(repo.save(&approved, 1, "approved", by).await.expect("save"));
+
+    let listing = VehicleListing::new(
+        tenant, carrier, "ABC-123".into(), SizeClass::Van, 1000.0, None, price, 200, None,
+        "Metro".into(), Utc::now() - Duration::hours(1), Utc::now() + Duration::hours(8), 15,
+    );
+    PgMarketplaceRepository::new(pool.clone()).create_listing(&listing).await.expect("listing");
+    (carrier, listing.id)
+}
+
+#[tokio::test]
+async fn a_hidden_listing_does_not_use_up_the_limit_of_the_query() {
+    let Some(pool) = pool().await else { return };
+    let tenant = Uuid::new_v4();
+    let (cheap_carrier, cheap) = trucker(&pool, tenant, 1_000).await;
+    let (_, dear) = trucker(&pool, tenant, 2_000).await;
+    // Another company's open partner is never in the answer.
+    trucker(&pool, Uuid::new_v4(), 1).await;
+
+    let services = PgPartnerServiceRepository::new(pool.clone());
+    let row = services.facts(tenant, Some(cheap_carrier)).await.expect("facts").remove(0).services.remove(0);
+    let by = Uuid::new_v4();
+    let stopped = row.apply(Move::Stop { reason: "No insurance".into() }, by, now()).expect("stop");
+    assert!(services.save(&stopped, row.version, "stopped", by).await.expect("save"));
+
+    let market = PgMarketplaceRepository::new(pool.clone());
+    let found = |only: Option<Vec<Uuid>>, limit: i64| {
+        let market = &market;
+        async move {
+            let listings = market
+                .find_available_listings(tenant, 0.0, None, Utc::now(), limit, only.as_deref())
+                .await
+                .expect("listings");
+            listings.into_iter().map(|l| l.id).collect::<Vec<_>>()
+        }
+    };
+    let enforcing = ServiceGate::new(Arc::new(PgPartnerServiceRepository::new(pool.clone())), true);
+    let open = enforcing.only(tenant, Service::Freight).await.expect("open");
+    assert_eq!(found(open, 1).await, vec![dear]);
+    assert_eq!(found(None, 1).await, vec![cheap]);
+    assert_eq!(found(None, 10).await, vec![cheap, dear]);
+    // No partner open is no listing, not every listing.
+    assert_eq!(found(Some(vec![]), 10).await, Vec::<Uuid>::new());
 }

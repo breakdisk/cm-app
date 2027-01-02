@@ -93,7 +93,8 @@ pub trait MarketplaceRepository: Send + Sync {
     /// Listings a merchant may book right now: active, inside their idle
     /// window, and big enough for the load. Tenant-scoped -- the buy side is
     /// the one marketplace read that deliberately crosses carriers, because
-    /// choosing between them is the product.
+    /// choosing between them is the product. `only` keeps to those carriers,
+    /// before `limit` is counted.
     async fn find_available_listings(
         &self,
         tenant_id:     Uuid,
@@ -101,6 +102,7 @@ pub trait MarketplaceRepository: Send + Sync {
         size_class:    Option<&str>,
         at:            chrono::DateTime<chrono::Utc>,
         limit:         i64,
+        only:          Option<&[Uuid]>,
     ) -> anyhow::Result<Vec<VehicleListing>>;
 
     async fn create_booking(&self, booking: &MarketplaceBooking) -> anyhow::Result<()>;

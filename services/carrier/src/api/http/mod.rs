@@ -11,6 +11,7 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use logisticos_auth::middleware::AuthClaims;
+use logisticos_auth::partner::{partner_access, PartnerAccess};
 use logisticos_auth::rbac::{permissions, shipments_tenant_wide};
 use logisticos_errors::AppError;
 
@@ -207,7 +208,9 @@ pub fn internal_router() -> Router<AppState> {
         .route("/v1/internal/box-offers", post(box_offers::internal_box_offers))
         // The boxes a partner sells before shipping, and one card version's sizes.
         .route("/v1/internal/packing-offers", post(box_offers::internal_packing_offers))
-        .route("/v1/internal/carriers/:carrier_id/box-sizes", get(box_offers::internal_box_sizes)))
+        .route("/v1/internal/carriers/:carrier_id/box-sizes", get(box_offers::internal_box_sizes))
+        // Called by hub-ops: may this partner be given this kind of work.
+        .route("/v1/internal/carriers/:carrier_id/services/:service", get(partner_services::internal_open_for)))
 }
 
 /// Unauthenticated webhook routes — 3PL systems authenticate with a per-carrier
@@ -420,7 +423,11 @@ async fn rate_shop(
     use logisticos_types::TenantId;
     claims.require_permission(permissions::CARRIERS_READ)?;
     let tenant_id = TenantId::from_uuid(claims.tenant_id);
-    let quotes = state.carrier_svc.shop_rates(&tenant_id, &q.service_type, q.weight_kg).await?;
+    let mut quotes = state.carrier_svc.shop_rates(&tenant_id, &q.service_type, q.weight_kg).await?;
+    // A partner's login is shown its own price, not its competitors'.
+    if let PartnerAccess::Scoped(pid) = partner_access(&claims)? {
+        quotes.retain(|quote| quote.carrier_id == pid);
+    }
     Ok::<_, AppError>((StatusCode::OK, Json(serde_json::json!({"quotes": quotes}))))
 }
 

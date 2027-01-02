@@ -193,6 +193,7 @@ paths:
         Returns pricing quotes from all active carriers that cover the specified
         service type and weight. Results are sorted by total estimated cost ascending
         (cheapest first). Only carriers with matching rate cards are returned.
+        A partner-bound login is shown its own price only.
 
         This endpoint powers the AI carrier selection and is also exposed directly
         to operations staff for manual carrier override decisions.
@@ -652,7 +653,7 @@ paths:
         "404":
           description: No such partner of the company (a MicroHub is none), or no such service
         "409":
-          description: The version is old, or documents are not ready: not approved, past the end date, or without the end date one needs (each is named, with why)
+          description: "The version is old, or documents are not ready: not approved, past the end date, or without the end date one needs (each is named, with why)"
         "422":
           description: There is nothing to approve
         "503":
@@ -839,7 +840,9 @@ paths:
       responses:
         "200":
           description: >-
-            Offers, cheapest first, or why there are none. Each offer's
+            Offers, cheapest first, or why there are none. While partner services
+            are enforced, a question without `placed_order` leaves out partners
+            whose Balikbayan Box service is not open. Each offer's
             `member_discounts` says whether its partner accepts level discounts,
             as the card version that was priced had it.
         "422":
@@ -849,7 +852,10 @@ paths:
       operationId: internalPackingOffers
       tags: [Carriers]
       summary: Partners that sell boxes to this sender and can ship them by sea
-      description: Service to service, with the shared internal secret. One entry per matching origin.
+      description: >-
+        Service to service, with the shared internal secret. One entry per matching
+        origin. While partner services are enforced, only partners whose
+        Balikbayan Box service is open.
       security: []
       requestBody:
         required: true
@@ -885,6 +891,11 @@ paths:
         - { name: carrier_id, in: path, required: true, schema: { type: string, format: uuid } }
         - { name: tenant_id, in: query, required: true, schema: { type: string, format: uuid } }
         - { name: rate_version, in: query, required: true, schema: { type: integer } }
+        - name: placed_order
+          in: query
+          required: false
+          description: True for an order already placed, which the partner's service does not refuse.
+          schema: { type: boolean, default: false }
       responses:
         "200":
           description: The sizes in the partner's order
@@ -897,7 +908,48 @@ paths:
                     type: array
                     items: { $ref: "#/components/schemas/BoxSizeInfo" }
         "404":
-          description: No such version, or the partner is not active
+          description: >-
+            No such version, the partner is not active, or, for a new order while
+            partner services are enforced, its Balikbayan Box service is not open
+  /internal/carriers/{carrier_id}/services/{service}:
+    get:
+      operationId: internalPartnerServiceOpen
+      tags: [Carriers]
+      summary: Whether a partner may be given new work of a kind
+      description: >-
+        Service to service, with the shared internal secret. The answer is what the
+        rule says whether or not partner services are enforced; the caller decides
+        what to do with it.
+      security: []
+      parameters:
+        - { name: carrier_id, in: path, required: true, schema: { type: string, format: uuid } }
+        - name: service
+          in: path
+          required: true
+          schema:
+            type: string
+            enum: [balikbayan_box, pickup, last_mile, freight, microhub, hub, relocation, fulfillment]
+        - { name: tenant_id, in: query, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200":
+          description: The answer
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [open, reason, partner]
+                properties:
+                  open: { type: boolean }
+                  reason:
+                    type: string
+                    nullable: true
+                    enum: [partner_not_active, not_offered, not_approved, stopped, paused, proof_expired, pickup_not_open, no_price_card, unknown_partner, null]
+                  partner:
+                    type: string
+                    nullable: true
+                    description: The partner's name; null when it is not a partner of the company
+        "404":
+          description: No such service
   /store-partners:
     get:
       operationId: listStores
@@ -1719,6 +1771,10 @@ components:
         rate_version:
           type: integer
           description: Price with this saved version; needs carrier_id. The partner must still be active.
+        placed_order:
+          type: boolean
+          default: false
+          description: True for an order already placed, which the partner's service does not refuse.
         origin_name: { type: string }
         from: { $ref: "#/components/schemas/Place" }
         to:

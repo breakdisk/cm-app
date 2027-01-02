@@ -1,5 +1,6 @@
 pub mod marketplace;
 pub mod proof_refresh;
+pub mod service_gate;
 
 pub use marketplace::{
     AcceptBookingInput, AcceptedBooking, AssignedDispatch, AuthorizedIntent, BookingError, BookingPayments, CreateBookingCommand, CreateListingCommand,

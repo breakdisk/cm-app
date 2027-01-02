@@ -2,7 +2,7 @@
 //! and its company decides.
 
 use axum::{
-    extract::{rejection::JsonRejection, Path, State},
+    extract::{rejection::JsonRejection, Path, Query, State},
     response::Json,
 };
 use chrono::{DateTime, NaiveDate, Utc};
@@ -258,10 +258,38 @@ pub(super) async fn list_services(
     }
     Ok(Json(json!({ "data": {
         "partner_active": facts.active,
-        "enforced": state.enforce_partner_services,
+        "enforced": state.gate.enforces(),
         "documents_available": documents.is_some(),
         "services": services,
     } })))
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct AskedTenant {
+    tenant_id: Uuid,
+}
+
+#[derive(Debug, Serialize)]
+pub(super) struct OpenAnswer {
+    open:    bool,
+    reason:  Option<Closed>,
+    /// `None` for a partner that is not the company's.
+    partner: Option<String>,
+}
+
+/// `GET /v1/internal/carriers/:carrier_id/services/:service` -- what the rule
+/// says, in report mode too: the caller decides what to do with it.
+pub(super) async fn internal_open_for(
+    State(state): State<AppState>,
+    Path((carrier_id, name)): Path<(Uuid, String)>,
+    Query(asked): Query<AskedTenant>,
+) -> Result<Json<OpenAnswer>, AppError> {
+    let service = service_named(&name)?;
+    let facts = state.partner_services.facts(asked.tenant_id, Some(carrier_id)).await?.pop();
+    let reason = facts.as_ref()
+        .map_or(Err(Closed::UnknownPartner), |f| f.check(service, Utc::now()))
+        .err();
+    Ok(Json(OpenAnswer { open: reason.is_none(), reason, partner: facts.map(|f| f.name) }))
 }
 
 #[derive(Debug, Deserialize)]

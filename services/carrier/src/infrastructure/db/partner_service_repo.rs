@@ -81,7 +81,7 @@ pub(crate) fn reason_of_move<'a>(before: Option<&PartnerService>, next: &'a Part
 }
 
 /// The word stored for one of the enums: the same as in JSON.
-fn word(value: impl Serialize) -> anyhow::Result<String> {
+pub(crate) fn word(value: impl Serialize) -> anyhow::Result<String> {
     match serde_json::to_value(value)? {
         serde_json::Value::String(s) => Ok(s),
         other => anyhow::bail!("not a word: {other}"),

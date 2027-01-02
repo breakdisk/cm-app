@@ -12,8 +12,9 @@ use logisticos_types::TenantId;
 use uuid::Uuid;
 
 use crate::application::services::{CarrierService, MarketplaceService, ShipmentDirectory, ShipmentOwner};
+use crate::application::services::service_gate::ServiceGate;
 use crate::domain::entities::{
-    BookingStatus, Carrier, CarrierId, MarketplaceBooking, SlaRecord, VehicleListing, ZoneSlaRow,
+    BookingStatus, Carrier, CarrierId, CarrierStatus, MarketplaceBooking, SlaRecord, VehicleListing, ZoneSlaRow,
 };
 use crate::domain::repositories::{
     BreachReasonRow, CarrierRepository, MarketplaceRepository, SlaRecordRepository,
@@ -47,7 +48,12 @@ impl CarrierRepository for Carriers {
         }))
     }
     async fn list(&self, _t: &TenantId, _l: i64, _o: i64) -> anyhow::Result<Vec<Carrier>> { Ok(vec![]) }
-    async fn list_active(&self, _t: &TenantId) -> anyhow::Result<Vec<Carrier>> { Ok(vec![]) }
+    async fn list_active(&self, t: &TenantId) -> anyhow::Result<Vec<Carrier>> {
+        Ok(self.0.lock().unwrap().iter()
+            .filter(|c| c.tenant_id == *t && c.status == CarrierStatus::Active)
+            .cloned()
+            .collect())
+    }
     async fn save(&self, c: &Carrier) -> anyhow::Result<()> {
         let mut all = self.0.lock().unwrap();
         all.retain(|x| x.id != c.id);
@@ -254,7 +260,7 @@ impl MarketplaceRepository for Market {
     async fn update_listing(&self, _l: &VehicleListing) -> anyhow::Result<()> { Ok(()) }
     async fn delete_listing(&self, _id: Uuid) -> anyhow::Result<bool> { Ok(true) }
     async fn find_available_listings(
-        &self, _t: Uuid, _w: f32, _s: Option<&str>, _at: chrono::DateTime<Utc>, _l: i64,
+        &self, _t: Uuid, _w: f32, _s: Option<&str>, _at: chrono::DateTime<Utc>, _l: i64, _only: Option<&[Uuid]>,
     ) -> anyhow::Result<Vec<VehicleListing>> { Ok(vec![]) }
     async fn create_booking(&self, b: &MarketplaceBooking) -> anyhow::Result<()> {
         self.bookings.lock().unwrap().push(b.clone());
@@ -520,6 +526,10 @@ pub struct PartnerServices {
     pub work:     Mutex<Vec<(Uuid, Uuid, OpenWork)>>,
     /// Every read fails once something has been saved -- a database blip.
     pub reads_fail_after_save: std::sync::atomic::AtomicBool,
+    /// Every `facts` read fails -- compliance with the rule cannot be known.
+    pub reads_fail: std::sync::atomic::AtomicBool,
+    /// How often `facts` was asked.
+    pub reads:    std::sync::atomic::AtomicUsize,
     /// The next N `save` calls find the version old.
     pub lose_saves: std::sync::atomic::AtomicUsize,
     /// How often `carriers_with_proof` was asked.
@@ -527,6 +537,27 @@ pub struct PartnerServices {
 }
 
 impl PartnerServices {
+    /// An active partner of `tenant`, with a price card and these services approved.
+    pub fn add_partner(&self, tenant: Uuid, carrier: Uuid, approved: &[Service]) {
+        self.partners.lock().unwrap().push((tenant, Facts {
+            carrier_id: carrier, name: "Partner".into(), active: true, has_price_card: true, services: vec![],
+        }));
+        self.rows.lock().unwrap().extend(approved.iter().map(|&service| PartnerService {
+            status: Status::Approved,
+            version: 1,
+            ..PartnerService::new(tenant, carrier, service)
+        }));
+    }
+
+    /// The company stops one of the partner's services.
+    pub fn stop(&self, carrier: Uuid, service: Service) {
+        for row in self.rows.lock().unwrap().iter_mut() {
+            if row.carrier_id == carrier && row.service == service {
+                row.status = Status::Stopped;
+            }
+        }
+    }
+
     fn readable(&self) -> anyhow::Result<()> {
         if self.reads_fail_after_save.load(std::sync::atomic::Ordering::SeqCst)
             && !self.history.lock().unwrap().is_empty()
@@ -545,6 +576,10 @@ impl PartnerServices {
 impl PartnerServiceRepository for PartnerServices {
     async fn facts(&self, t: Uuid, c: Option<Uuid>) -> anyhow::Result<Vec<Facts>> {
         self.readable()?;
+        self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if self.reads_fail.load(std::sync::atomic::Ordering::SeqCst) {
+            anyhow::bail!("connection reset by peer");
+        }
         let rows = self.rows.lock().unwrap();
         Ok(self.partners.lock().unwrap().iter()
             .filter(|(pt, f)| *pt == t && c.is_none_or(|c| f.carrier_id == c))
@@ -699,7 +734,7 @@ pub fn app_state(
         box_rates:        Arc::new(BoxRateCards::default()),
         partner_services: Arc::new(PartnerServices::default()),
         partner_documents: Arc::new(PartnerDocs::default()),
-        enforce_partner_services: false,
+        gate:             Arc::new(ServiceGate::new(Arc::new(PartnerServices::default()), false)),
         // Nothing listens here; tests that link a user replace it.
         identity:         Arc::new(IdentityClient::new("http://127.0.0.1:1", "test-internal")),
     }

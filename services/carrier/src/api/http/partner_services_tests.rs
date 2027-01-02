@@ -14,6 +14,7 @@ use serde_json::{json, Value};
 use tower::ServiceExt;
 use uuid::Uuid;
 
+use crate::application::services::service_gate::ServiceGate;
 use crate::domain::entities::{Carrier, SlaCommitment};
 use crate::infrastructure::db::partner_service_repo::{OpenBooking, OpenWork};
 use crate::infrastructure::db::PartnerServiceRepository;
@@ -103,7 +104,7 @@ impl World {
         );
         state.partner_services = self.services.clone();
         state.partner_documents = self.docs.clone();
-        state.enforce_partner_services = self.enforce;
+        state.gate = Arc::new(ServiceGate::new(self.services.clone(), self.enforce));
         let app = super::router()
             .layer(axum::middleware::from_fn(move |mut req: Request<Body>, next: Next| {
                 let claims = claims.clone();
@@ -1074,4 +1075,70 @@ async fn the_choice_list_holds_only_open_partners_by_name() {
     }
     let (s, b) = w.get(w.admin(), "/v1/carriers/open-for/teleport").await;
     assert_eq!(s, StatusCode::NOT_FOUND, "{b}");
+}
+
+// ── The question hub-ops asks ────────────────────────────────────────────────
+
+impl World {
+    /// `GET /v1/internal/carriers/:id/services/:service`, on the real internal router.
+    async fn open_for(&self, carrier: Uuid, service: &str, tenant: Uuid, secret: bool) -> (StatusCode, Value) {
+        static SET: std::sync::Once = std::sync::Once::new();
+        SET.call_once(|| {
+            if logisticos_auth::internal::secret().is_empty() {
+                std::env::set_var(logisticos_auth::internal::SECRET_ENV, "test-internal");
+            }
+        });
+        let mut state = app_state(
+            self.carriers.clone(), Arc::new(Market::default()), AdapterRegistry::new(), "s", None,
+        );
+        state.partner_services = self.services.clone();
+        state.gate = Arc::new(ServiceGate::new(self.services.clone(), self.enforce));
+        let mut req = Request::builder()
+            .uri(format!("/v1/internal/carriers/{carrier}/services/{service}?tenant_id={tenant}"));
+        if secret {
+            req = req.header(logisticos_auth::internal::HEADER, logisticos_auth::internal::secret());
+        }
+        let resp = super::internal_router()
+            .with_state(state)
+            .oneshot(req.body(Body::empty()).expect("request"))
+            .await
+            .expect("response");
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body");
+        (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    }
+}
+
+#[tokio::test]
+async fn the_internal_question_tells_the_truth_in_both_modes() {
+    let mut w = world();
+    for enforce in [false, true] {
+        w.enforce = enforce;
+        let (s, b) = w.open_for(w.mine, "last_mile", w.tenant, true).await;
+        assert_eq!((s, b), (StatusCode::OK, json!({ "open": false, "reason": "not_offered", "partner": "Partner" })));
+    }
+    w.services.rows.lock().expect("lock").push(PartnerService {
+        status: Status::Approved, version: 1, ..PartnerService::new(w.tenant, w.mine, Service::LastMile)
+    });
+    let (s, b) = w.open_for(w.mine, "last_mile", w.tenant, true).await;
+    assert_eq!((s, b), (StatusCode::OK, json!({ "open": true, "reason": null, "partner": "Partner" })));
+
+    // Another company's partner, a MicroHub and no one at all are all unknown.
+    let unknown = json!({ "open": false, "reason": "unknown_partner", "partner": null });
+    for carrier in [w.foreign, w.hub, Uuid::new_v4()] {
+        let (s, b) = w.open_for(carrier, "last_mile", w.tenant, true).await;
+        assert_eq!((s, b), (StatusCode::OK, unknown.clone()));
+    }
+    let (s, b) = w.open_for(w.mine, "last_mile", Uuid::new_v4(), true).await;
+    assert_eq!((s, b), (StatusCode::OK, unknown));
+
+    let (s, b) = w.open_for(w.mine, "teleport", w.tenant, true).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "{b}");
+    let (s, b) = w.open_for(w.mine, "last_mile", w.tenant, false).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED, "{b}");
+
+    // A failing read is never an answer.
+    w.services.reads_fail.store(true, Ordering::SeqCst);
+    let (s, b) = w.open_for(w.mine, "last_mile", w.tenant, true).await;
+    assert_eq!(s, StatusCode::INTERNAL_SERVER_ERROR, "{b}");
 }

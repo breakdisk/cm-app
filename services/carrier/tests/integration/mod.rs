@@ -105,6 +105,7 @@ fn make_app(repo: InMemoryCarrierRepo) -> Router {
         kafka,
     ));
     let jwt = Arc::new(JwtService::new(JWT_SECRET, 3600, 86400));
+    let partner_services = Arc::new(PgPartnerServiceRepository::new(pool.clone()));
     let state = AppState {
         carrier_svc,
         marketplace_svc,
@@ -112,13 +113,15 @@ fn make_app(repo: InMemoryCarrierRepo) -> Router {
         adapter_registry: Arc::new(AdapterRegistry::new()),
         storage: None,
         booking_repo: None,
-        box_rates: Arc::new(PgBoxRateRepository::new(pool.clone())),
-        partner_services: Arc::new(PgPartnerServiceRepository::new(pool)),
+        box_rates: Arc::new(PgBoxRateRepository::new(pool)),
+        gate: Arc::new(logisticos_carrier::application::services::service_gate::ServiceGate::new(
+            partner_services.clone(), false,
+        )),
+        partner_services,
         // Nothing listens here: no integration test reads documents.
         partner_documents: Arc::new(logisticos_carrier::infrastructure::compliance_client::ComplianceClient::new(
             "http://127.0.0.1:1", "test-internal",
         )),
-        enforce_partner_services: false,
         identity: Arc::new(logisticos_carrier::infrastructure::identity_client::IdentityClient::new(
             "http://127.0.0.1:1", "test-internal",
         )),
