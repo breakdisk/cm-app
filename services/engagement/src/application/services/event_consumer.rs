@@ -29,6 +29,7 @@ use crate::infrastructure::db::consent::ConsentDb;
 use crate::infrastructure::db::NotificationDb;
 use crate::application::services::vendor_alert::{alert_id, VendorAlert};
 use crate::domain::entities::notification::NotificationStatus;
+use logisticos_common::mask::mask_contact;
 use logisticos_events::topics;
 
 /// Minimal Kafka publisher interface used by the engagement service to emit
@@ -1176,7 +1177,7 @@ pub async fn notify_for_event(
         }
 
         match outcome {
-            Ok(_)  => info!(event_type, channel, recipient = %recipient, template = resolved_template, "Notification sent"),
+            Ok(_)  => info!(event_type, channel, recipient = %mask_contact(&recipient), template = resolved_template, "Notification sent"),
             Err(e) => error!(event_type, channel, err = %e, "Notification dispatch failed"),
         }
     }
@@ -1554,7 +1555,7 @@ pub async fn handle_campaign_triggered(
                 info!(
                     campaign_id = %campaign_id,
                     channel = channel_str,
-                    recipient = %recipient,
+                    recipient = %mask_contact(&recipient),
                     "Campaign send dispatched"
                 );
             }

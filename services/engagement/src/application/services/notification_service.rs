@@ -7,6 +7,7 @@
 
 use std::sync::Arc;
 use chrono::Utc;
+use logisticos_common::mask::mask_text;
 use logisticos_errors::{AppError, AppResult};
 use crate::{
     domain::entities::{
@@ -88,6 +89,8 @@ impl NotificationService {
                 );
             }
             Err(e) => {
+                // Providers quote the number back, and this is logged from here on.
+                let e = mask_text(&e);
                 notification.mark_failed(e.clone());
                 tracing::warn!(
                     notification_id = %notification.id,

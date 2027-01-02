@@ -34,6 +34,7 @@ use uuid::Uuid;
 use crate::application::services::event_consumer::EngagementPublisher;
 use crate::infrastructure::channels::ChannelAdapter;
 use crate::infrastructure::db::{consent::ConsentDb, NotificationDb, ReceiptTransition};
+use logisticos_common::mask::mask_contact;
 use logisticos_events::topics;
 
 // ---------------------------------------------------------------------------
@@ -218,16 +219,16 @@ async fn handle_whatsapp_status(status_obj: &serde_json::Value, db: &Notificatio
                 return;
             }
             if let Err(e) = db.apply_receipt(send_id, event, None).await {
-                tracing::warn!(msg_id, event, err = %e, "WhatsApp: failed to apply receipt");
+                tracing::warn!(send_id = %send_id, event, err = %e, "WhatsApp: failed to apply receipt");
             } else {
-                tracing::info!(msg_id, event, send_id = %send_id, "WhatsApp delivery receipt applied");
+                tracing::info!(event, send_id = %send_id, "WhatsApp delivery receipt applied");
             }
         }
         Ok(None) => {
-            tracing::debug!(msg_id, event, "WhatsApp: no send found for provider_message_id");
+            tracing::debug!(message = %message_event_id(msg_id), event, "WhatsApp: no send found for provider_message_id");
         }
         Err(e) => {
-            tracing::warn!(msg_id, err = %e, "WhatsApp: DB lookup failed for receipt");
+            tracing::warn!(message = %message_event_id(msg_id), err = %e, "WhatsApp: DB lookup failed for receipt");
         }
     }
 }
@@ -258,8 +259,9 @@ fn stop_requests(payload: &serde_json::Value) -> Vec<&serde_json::Value> {
         .collect()
 }
 
-/// The same Meta message always gives the same id.
-fn stop_event_id(message_id: &str) -> Uuid {
+/// The same Meta message always gives the same id. Meta's own id encodes the
+/// sender's number, so this one is logged in its place.
+fn message_event_id(message_id: &str) -> Uuid {
     let mut bytes = [0u8; 16];
     bytes.copy_from_slice(&Sha256::digest(message_id.as_bytes())[..16]);
     Uuid::from_bytes(bytes)
@@ -273,7 +275,7 @@ async fn handle_stop(msg: &serde_json::Value, state: &WebhookState) -> anyhow::R
     if from.is_empty() {
         return Ok(());
     }
-    let event = msg["id"].as_str().filter(|id| !id.is_empty()).map(stop_event_id);
+    let event = msg["id"].as_str().filter(|id| !id.is_empty()).map(message_event_id);
     let stored = match event {
         Some(event) => state.consents.stop_once(event, from).await,
         None => state.consents.stop_everywhere(from).await.map(Some),
@@ -330,7 +332,7 @@ async fn publish_inbound_event(
         serde_json::json!([])
     };
 
-    tracing::info!(message_id, from = from_phone, msg_type, body_len = body.len(), "WhatsApp inbound");
+    tracing::info!(event = %message_event_id(message_id), from = %mask_contact(from_phone), msg_type, body_len = body.len(), "WhatsApp inbound");
 
     let event = serde_json::json!({
         "message_id":         message_id,
@@ -349,8 +351,8 @@ async fn publish_inbound_event(
         from_phone,
         &serde_json::to_vec(&event).unwrap_or_default(),
     ).await {
-        Ok(_)  => tracing::info!(message_id, "WhatsApp inbound event published"),
-        Err(e) => tracing::error!(message_id, err = %e, "Failed to publish WhatsApp inbound event"),
+        Ok(_)  => tracing::info!(event = %message_event_id(message_id), "WhatsApp inbound event published"),
+        Err(e) => tracing::error!(event = %message_event_id(message_id), err = %e, "Failed to publish WhatsApp inbound event"),
     }
 }
 
@@ -560,7 +562,7 @@ mod tests {
 
     #[test]
     fn a_message_keeps_its_id() {
-        assert_eq!(stop_event_id("wamid.a"), stop_event_id("wamid.a"));
-        assert_ne!(stop_event_id("wamid.a"), stop_event_id("wamid.b"));
+        assert_eq!(message_event_id("wamid.a"), message_event_id("wamid.a"));
+        assert_ne!(message_event_id("wamid.a"), message_event_id("wamid.b"));
     }
 }

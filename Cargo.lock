@@ -3275,6 +3275,7 @@ dependencies = [
  "tonic",
  "tower-http 0.5.2",
  "tracing",
+ "tracing-subscriber",
  "uuid",
  "validator",
 ]
@@ -3286,11 +3287,13 @@ dependencies = [
  "anyhow",
  "axum 0.7.9",
  "chrono",
+ "logisticos-common",
  "serde",
  "serde_json",
  "sqlx",
  "thiserror 1.0.69",
  "tracing",
+ "tracing-subscriber",
  "uuid",
 ]
 
@@ -3455,6 +3458,7 @@ dependencies = [
  "tower 0.4.13",
  "tower-http 0.5.2",
  "tracing",
+ "tracing-subscriber",
  "uuid",
  "validator",
 ]

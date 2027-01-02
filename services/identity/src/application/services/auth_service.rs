@@ -6,6 +6,7 @@ use super::tenant_service::{company_taking_vendors, generate_temp_password, norm
 use std::fmt::Write;
 use std::time::Duration;
 use logisticos_auth::{jwt::JwtService, password::{hash_password, verify_password}, claims::Claims, rbac::default_permissions_for_role};
+use logisticos_common::mask::mask_contact;
 use logisticos_errors::{AppError, AppResult};
 use logisticos_events::{envelope::Event, topics, producer::KafkaProducer, payloads::OtpRequested};
 use crate::{
@@ -609,16 +610,16 @@ impl AuthService {
                 OtpRequested { email: identifier.to_owned(), otp_code: otp.clone(), phone_number: String::new() },
             );
             match self.kafka.publish_event(topics::OTP_REQUESTED, &event).await {
-                Ok(_) => tracing::info!(identifier = %identifier, "OTP_REQUESTED published to engagement engine"),
+                Ok(_) => tracing::info!(identifier = %mask_contact(identifier), "OTP_REQUESTED published to engagement engine"),
                 Err(e) => {
-                    tracing::warn!(identifier = %identifier, error = %e,
+                    tracing::warn!(identifier = %mask_contact(identifier), error = %e,
                         "Failed to publish OTP_REQUESTED — falling back to direct email");
                     let html = format!(
                         "<p>Your one-time verification code is: <strong>{otp}</strong></p>\
                          <p>This code expires in 5 minutes. Do not share it with anyone.</p>",
                     );
                     if let Err(mail_err) = self.email.send(identifier, "Your CargoMarket verification code", &html).await {
-                        tracing::error!(identifier = %identifier, error = %mail_err,
+                        tracing::error!(identifier = %mask_contact(identifier), error = %mail_err,
                             "Kafka and direct email both failed — OTP not delivered");
                     }
                 }
@@ -632,19 +633,17 @@ impl AuthService {
                 OtpRequested { email: String::new(), otp_code: otp.clone(), phone_number: identifier.to_owned() },
             );
             match self.kafka.publish_event(topics::OTP_REQUESTED, &event).await {
-                Ok(_) => tracing::info!(identifier = %identifier, "OTP_REQUESTED (phone) published to engagement engine"),
+                Ok(_) => tracing::info!(identifier = %mask_contact(identifier), "OTP_REQUESTED (phone) published to engagement engine"),
                 Err(e) => {
-                    tracing::error!(identifier = %identifier, error = %e,
+                    tracing::error!(identifier = %mask_contact(identifier), error = %e,
                         "Failed to publish phone OTP_REQUESTED — SMS not delivered");
                 }
             }
         }
 
-        // The code itself is a credential. Logged only when the development
-        // shortcut is explicitly enabled — never merely because APP__ENV is
-        // something other than "production".
+        // The code itself is a credential: never logged, whatever the settings.
         if dev_otp_enabled() {
-            tracing::info!(identifier = %identifier, otp = %otp, "OTP generated (123456 also accepted)");
+            tracing::warn!(identifier = %mask_contact(identifier), "the fixed development code also opens this sign-in");
         }
 
         Ok(())
@@ -711,7 +710,7 @@ impl AuthService {
             {
                 tracing::info!(
                     user_id = %pre_registered.id,
-                    phone = %normalised_phone,
+                    phone = %mask_contact(&normalised_phone),
                     "OTP login: resolved pre-registered user by phone"
                 );
                 pre_registered
@@ -731,7 +730,7 @@ impl AuthService {
                 // that's silently invisible to dispatch.
                 if role == "driver" {
                     tracing::warn!(
-                        phone = %normalised_phone,
+                        phone = %mask_contact(&normalised_phone),
                         tenant_id = %tenant.id,
                         "OTP login: no pre-registered driver found by phone — falling through to synthetic-email auto-create. This produces a shadow user; the partner-onboarded driver row will not be touched. Backfill identity.users.phone_number for this driver."
                     );
@@ -777,7 +776,7 @@ impl AuthService {
                         }
                         new_user.phone_number = Some(normalised_phone.clone());
                         new_user.phone_confirmed = true;
-                        tracing::info!(user_id = %new_user.id, phone = %normalised_phone, role = %role, "Auto-registered user via OTP");
+                        tracing::info!(user_id = %new_user.id, phone = %mask_contact(&normalised_phone), role = %role, "Auto-registered user via OTP");
                         new_user
                     }
                 }
@@ -807,7 +806,7 @@ impl AuthService {
         let refresh_token = self.jwt.issue_refresh_token(refresh_claims)
             .map_err(|e| AppError::Internal(anyhow::anyhow!(e.to_string())))?;
 
-        tracing::info!(user_id = %user.id, tenant_id = %tenant.id, identifier = %identifier, "OTP login successful");
+        tracing::info!(user_id = %user.id, tenant_id = %tenant.id, identifier = %mask_contact(identifier), "OTP login successful");
 
         Ok(OtpVerifyResult {
             access_token,

@@ -402,6 +402,10 @@ jobs:
       - name: Test the shared Kafka consumer
         run: cargo test --package logisticos-events
 
+      # Keeps phone numbers and email addresses out of every service's logs.
+      - name: Test the log masking
+        run: cargo test --package logisticos-common --package logisticos-errors --lib
+
       # Decides which addresses a tenant can make our services call.
       - name: Test the outbound HTTP client
         run: cargo test --package logisticos-outbound
