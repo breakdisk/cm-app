@@ -120,6 +120,8 @@ impl PriceRequest {
             },
             boxes: boxes_of(declared, self.piece_count, self.weight_grams),
             rate_version: None,
+            // A price shown before booking: there is no order yet.
+            placed_order: false,
         }
     }
 }

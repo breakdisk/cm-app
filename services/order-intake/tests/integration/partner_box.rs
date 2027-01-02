@@ -239,11 +239,28 @@ async fn the_partner_is_asked_for_exactly_this_box_at_price_and_at_booking() {
         "from": { "country_code": "AE", "city": "Dubai" },
         "to": { "country_code": "PH", "city": "Cebu City", "province": "Cebu" },
         "boxes": [{ "weight_grams": 20_000, "length_cm": 61, "width_cm": 61, "height_cm": 62 }],
+        "placed_order": false,
     });
     post(&c, &t, "/v1/shipments/price", &partner_body(NET)).await;
     let (status, out) = post(&c, &t, "/v1/shipments", &partner_body(NET)).await;
     assert_eq!(status, 201, "{out}");
     assert_eq!(*c.pricer.asked.lock().unwrap(), vec![expected.clone(), expected]);
+}
+
+#[tokio::test]
+async fn a_new_booking_is_not_marked_as_placed() {
+    let c = ctx();
+    let t = customer(&c);
+    for (uri, body) in [
+        ("/v1/shipments/box-offers", box_body()),
+        ("/v1/shipments/price", partner_body(NET)),
+        ("/v1/shipments", partner_body(NET)),
+    ] {
+        let (status, out) = post(&c, &t, uri, &body).await;
+        assert!(status < 300, "{uri} {out}");
+    }
+    let asked: Vec<Value> = c.pricer.asked.lock().unwrap().iter().map(|q| q["placed_order"].clone()).collect();
+    assert_eq!(asked, vec![json!(false); 3]);
 }
 
 #[tokio::test]
