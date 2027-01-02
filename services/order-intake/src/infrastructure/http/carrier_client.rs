@@ -59,12 +59,12 @@ pub struct CarrierQuoteBreakdown {
 impl BoxPricer for CarrierClient {
     async fn offers(&self, query: &BoxOfferQuery) -> Result<BoxOffers, BoxPricerError> {
         let url = self.internal("box-offers");
-        self.answer("box offers", self.http.post(url).json(query)).await
+        self.answer("box offers", self.http.post(url).json(query), false).await
     }
 
     async fn packing_offers(&self, query: &PackingQuery) -> Result<PackingOffers, BoxPricerError> {
         let url = self.internal("packing-offers");
-        self.answer("packing offers", self.http.post(url).json(query)).await
+        self.answer("packing offers", self.http.post(url).json(query), false).await
     }
 
     async fn box_sizes(
@@ -72,12 +72,16 @@ impl BoxPricer for CarrierClient {
         tenant_id: Uuid,
         carrier_id: Uuid,
         rate_version: Option<i32>,
+        placed_order: bool,
     ) -> Result<BoxSizes, BoxPricerError> {
-        let mut url = self.internal(&format!("carriers/{carrier_id}/box-sizes?tenant_id={tenant_id}"));
+        let mut url = self.internal(&format!(
+            "carriers/{carrier_id}/box-sizes?tenant_id={tenant_id}&placed_order={placed_order}"
+        ));
         if let Some(version) = rate_version {
             url.push_str(&format!("&rate_version={version}"));
         }
-        self.answer("box sizes", self.http.get(url)).await
+        // Carrier's 404 here: no card for this partner, or it is closed to new work.
+        self.answer("box sizes", self.http.get(url), true).await
     }
 }
 
@@ -90,6 +94,7 @@ impl CarrierClient {
         &self,
         what: &str,
         request: reqwest::RequestBuilder,
+        gone_on_404: bool,
     ) -> Result<T, BoxPricerError> {
         let unavailable = |why: String| BoxPricerError::Unavailable(why);
         let resp = request
@@ -101,6 +106,9 @@ impl CarrierClient {
         let status = resp.status();
         if status == reqwest::StatusCode::UNPROCESSABLE_ENTITY {
             return Err(BoxPricerError::Invalid(resp.text().await.unwrap_or_default()));
+        }
+        if gone_on_404 && status == reqwest::StatusCode::NOT_FOUND {
+            return Err(BoxPricerError::Gone);
         }
         if !status.is_success() {
             return Err(unavailable(format!("carrier {what} returned {status}")));
@@ -140,5 +148,64 @@ impl CarrierClient {
         resp.json::<CarrierQuoteBreakdown>()
             .await
             .map_err(|e| format!("carrier quote response did not parse: {e}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    #[tokio::test]
+    async fn the_box_sizes_question_always_says_whether_the_order_was_placed() {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&asked);
+        let app = axum::Router::new().fallback(move |uri: axum::http::Uri| async move {
+            seen.lock().unwrap().push(uri.query().unwrap_or_default().to_owned());
+            axum::Json(serde_json::json!({ "sizes": [] }))
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = CarrierClient::new(format!("http://{}", listener.local_addr().unwrap()));
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let tenant = Uuid::new_v4();
+        client.box_sizes(tenant, Uuid::new_v4(), Some(3), true).await.unwrap();
+        client.box_sizes(tenant, Uuid::new_v4(), None, false).await.unwrap();
+
+        assert_eq!(
+            *asked.lock().unwrap(),
+            [
+                format!("tenant_id={tenant}&placed_order=true&rate_version=3"),
+                format!("tenant_id={tenant}&placed_order=false"),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn only_a_missing_box_sizes_answer_means_the_partner_is_gone() {
+        let app = axum::Router::new().fallback(|uri: axum::http::Uri| async move {
+            if uri.query().is_some_and(|q| q.contains("rate_version=5")) {
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR
+            } else {
+                axum::http::StatusCode::NOT_FOUND
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = CarrierClient::new(format!("http://{}", listener.local_addr().unwrap()));
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let (tenant, partner) = (Uuid::new_v4(), Uuid::new_v4());
+        let missing = client.box_sizes(tenant, partner, Some(3), false).await;
+        assert!(matches!(missing, Err(BoxPricerError::Gone)), "{missing:?}");
+        let broken = client.box_sizes(tenant, partner, Some(5), false).await;
+        assert!(matches!(broken, Err(BoxPricerError::Unavailable(_))), "{broken:?}");
+        let query = PackingQuery {
+            tenant_id: tenant,
+            currency: "PHP".into(),
+            carrier_id: None,
+            from: crate::domain::value_objects::box_offer::OfferFrom { country_code: "AE".into(), city: None },
+        };
+        let offers = client.packing_offers(&query).await;
+        assert!(matches!(offers, Err(BoxPricerError::Unavailable(_))), "{offers:?}");
     }
 }
