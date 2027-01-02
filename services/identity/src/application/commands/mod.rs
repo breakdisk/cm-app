@@ -93,6 +93,7 @@ pub struct CreateApiKeyCommand {
     #[validate(length(min = 1, max = 100))]
     pub name: String,
     pub scopes: Vec<String>,
+    #[validate(range(min = 1, max = 3650))]
     pub expires_in_days: Option<u32>,  // None = no expiry
 }
 

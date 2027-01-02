@@ -27,13 +27,15 @@ use logisticos_connectors::{
     api::http::{router, AppState},
     application::ConnectorService,
     domain::{
-        entities::{ConnectorCredentials, Platform},
+        entities::{ConnectorCredentials, PickupAddress, Platform},
         repositories::CredentialsRepository,
     },
     infrastructure::{company_check::CompanyCheck, order_intake_client::OrderIntakeClient},
 };
 use logisticos_errors::{AppError, AppResult};
 use logisticos_outbound::OutboundClient;
+
+mod support;
 
 const SHOP_SECRET: &str = "test-shop-secret";
 const INTERNAL: &str = "test-internal-secret";
@@ -67,6 +69,7 @@ impl CredentialsRepository for Shops {
     async fn delete(&self, _: Uuid, _: &str) -> AppResult<()> { Ok(()) }
     async fn claim_due_syncs(&self, _: i64) -> AppResult<Vec<ConnectorCredentials>> { Ok(vec![]) }
     async fn record_sync_result(&self, _: Uuid, _: Option<&str>) -> AppResult<()> { Ok(()) }
+    async fn set_pickup_address(&self, _: Uuid, _: &str, _: &PickupAddress) -> AppResult<bool> { Ok(true) }
 }
 
 #[derive(Clone, Copy)]
@@ -127,6 +130,7 @@ struct World {
     app: Router,
     identity: Arc<Identity>,
     shipments: Arc<AtomicUsize>,
+    inbox: Arc<support::NoDatabase>,
 }
 
 /// `keep` is how long an answer is reused, `retry` how long a failure is.
@@ -155,9 +159,11 @@ async fn world(answer: Answer, keep: Duration, retry: Duration) -> World {
     ))
     .await;
 
+    let inbox = Arc::new(support::NoDatabase::default());
     let app = router(AppState {
         svc: Arc::new(ConnectorService::new(
             Arc::new(Shops),
+            Arc::clone(&inbox) as _,
             Arc::new(OrderIntakeClient::new(intake_url)),
             Arc::new(CompanyCheck::with_timings(identity_url, keep, retry)),
         )),
@@ -166,7 +172,7 @@ async fn world(answer: Answer, keep: Duration, retry: Duration) -> World {
         omnideliv: None,
         http: OutboundClient::new(Duration::from_secs(1)).expect("client"),
     });
-    World { app, identity, shipments }
+    World { app, identity, shipments, inbox }
 }
 
 impl World {
@@ -206,7 +212,9 @@ impl World {
             .header(signature_header, signature)
             .body(Body::from(body))
             .expect("request");
-        self.app.clone().oneshot(request).await.expect("response").status()
+        let status = self.app.clone().oneshot(request).await.expect("response").status();
+        self.inbox.settled().await;
+        status
     }
 
     fn shipments(&self) -> usize {
@@ -293,8 +301,9 @@ async fn and_is_asked_again_afterwards() {
     let company = Uuid::new_v4();
     world.order("shopify", company).await;
     world.identity.set(Answer::State("restricted", false));
+    let asked = world.identity.asked();
     world.order("shopify", company).await;
-    assert_eq!(world.identity.asked(), 2);
+    assert_eq!(world.identity.asked(), asked + 1);
     assert_eq!(world.shipments(), 1);
 }
 

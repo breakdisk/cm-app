@@ -221,6 +221,25 @@ impl Claims {
         self
     }
 
+    /// Cuts a person's own claims down to what a key they made may do. They are
+    /// the person's claims of today, so a key loses what its maker loses.
+    ///
+    /// The role is `merchant`, whoever made it: some routes look at the role
+    /// instead of a permission, and a key must not pass there as an admin.
+    #[must_use]
+    pub fn narrowed_to_api_key(mut self, scopes: &[String], expiry_seconds: i64) -> Self {
+        self.permissions = crate::rbac::API_KEY_SCOPES
+            .iter()
+            .filter(|p| scopes.iter().any(|s| s == *p) && self.has_permission(p))
+            .map(|p| (*p).to_owned())
+            .collect();
+        self.roles = vec!["merchant".to_owned()];
+        self.enabled_features.clear();
+        self.phone = None;
+        self.exp = self.iat + expiry_seconds;
+        self
+    }
+
     /// Mark the claims as an onboarding (draft-tenant) token. Chainable on
     /// `Claims::new(...)` so existing call sites stay untouched; only the
     /// draft-merchant branch in `exchange_firebase` needs to set this.
@@ -625,5 +644,40 @@ mod platform_tests {
             assert!(jwt.validate_access_token(&refresh).is_err());
             assert!(jwt.validate_any_access_token(&refresh).is_err());
         }
+    }
+}
+
+#[cfg(test)]
+mod api_key_tests {
+    use super::*;
+
+    fn maker(permissions: &[&str]) -> Claims {
+        Claims::new(
+            Uuid::new_v4(), Uuid::new_v4(), "demo".into(), "enterprise".into(), "a@example.test".into(),
+            vec!["admin".into()], permissions.iter().map(|p| (*p).to_owned()).collect(), 3600,
+        )
+        .with_features(vec!["enterprise_mcp".into()])
+        .with_phone(Some("+639170000000".into()))
+    }
+
+    fn held(permissions: &[&str], scopes: &[&str]) -> Vec<String> {
+        let scopes: Vec<String> = scopes.iter().map(|s| (*s).to_owned()).collect();
+        maker(permissions).narrowed_to_api_key(&scopes, 300).permissions
+    }
+
+    #[test]
+    fn a_key_holds_what_it_was_given_and_its_maker_has_and_keys_may_have() {
+        assert_eq!(held(&["shipments:read", "shipments:create"], &["shipments:read"]), ["shipments:read"]);
+        assert!(held(&["shipments:read"], &["shipments:create"]).is_empty(), "its maker cannot");
+        assert!(held(&["users:manage", "*"], &["users:manage", "*"]).is_empty(), "no key can");
+        assert_eq!(held(&["*"], &["shipments:cancel"]), ["shipments:cancel"]);
+    }
+
+    #[test]
+    fn a_key_is_not_an_admin_and_ends_soon() {
+        let c = maker(&["*"]).narrowed_to_api_key(&["shipments:read".into()], 300);
+        assert_eq!(c.roles, ["merchant"]);
+        assert!(c.enabled_features.is_empty() && c.phone.is_none());
+        assert_eq!(c.exp - c.iat, 300);
     }
 }

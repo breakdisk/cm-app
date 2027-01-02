@@ -7,7 +7,6 @@ export interface ApiKey {
   id: string | { 0: string };
   tenant_id: string | { 0: string };
   name: string;
-  key_hash: string;            // client never needs this, but backend returns it
   key_prefix: string;          // safe-to-display "lsk_live_ab12..." form
   scopes: string[];
   is_active: boolean;

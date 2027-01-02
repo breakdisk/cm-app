@@ -1,2 +1,4 @@
 pub mod credentials;
-pub use credentials::{ConnectorCredentials, Platform};
+pub mod incoming_order;
+pub use credentials::{ConnectorCredentials, PickupAddress, Platform};
+pub use incoming_order::{IncomingOrder, OpenOrder};

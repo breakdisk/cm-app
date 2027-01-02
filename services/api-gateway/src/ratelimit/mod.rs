@@ -117,6 +117,8 @@ pub enum PublicClass {
     OtpSend,
     OtpVerify,
     Auth,
+    /// Keys identity has to be asked about, so that guesses stay slow.
+    ApiKey,
     /// Signature-checked downstream; never shares a counter with other traffic.
     Webhook,
     Browse,
@@ -147,6 +149,7 @@ impl PublicClass {
             PublicClass::OtpSend => "otp_send",
             PublicClass::OtpVerify => "otp_verify",
             PublicClass::Auth => "auth",
+            PublicClass::ApiKey => "api_key",
             PublicClass::Webhook => "webhook",
             PublicClass::Browse => "browse",
         }
@@ -156,7 +159,7 @@ impl PublicClass {
         match self {
             PublicClass::OtpSend => 10,
             PublicClass::OtpVerify => 10,
-            PublicClass::Auth => 60,
+            PublicClass::Auth | PublicClass::ApiKey => 60,
             PublicClass::Webhook => 1_000,
             PublicClass::Browse => 600,
         }
@@ -167,7 +170,7 @@ impl PublicClass {
     pub fn platform_limit(self) -> Option<u64> {
         match self {
             PublicClass::OtpSend | PublicClass::OtpVerify => Some(100),
-            PublicClass::Auth | PublicClass::Webhook | PublicClass::Browse => None,
+            PublicClass::Auth | PublicClass::ApiKey | PublicClass::Webhook | PublicClass::Browse => None,
         }
     }
 }
@@ -220,7 +223,10 @@ pub struct PublicBucket {
 }
 
 pub fn public_bucket(path: &str, client: IpAddr, trusted: &[IpAddr]) -> PublicBucket {
-    let class = PublicClass::of(path);
+    class_bucket(PublicClass::of(path), client, trusted)
+}
+
+pub fn class_bucket(class: PublicClass, client: IpAddr, trusted: &[IpAddr]) -> PublicBucket {
     let name = class.name();
     let window = current_window();
 
@@ -260,6 +266,19 @@ pub fn diner_bucket(tenant_id: &str, session_id: Uuid) -> PublicBucket {
             format!("ratelimit:diner:tenant:{tenant_id}:{window}"),
             DINER_TENANT_LIMIT,
         )),
+    }
+}
+
+/// The counters for an API key: its own, then all of the company's keys. They
+/// are apart from the company's people, so a script that runs wild does not
+/// lock them out.
+pub fn key_bucket(tenant_id: &str, key_id: Uuid, tier: &str) -> PublicBucket {
+    let window = current_window();
+    let limit = limit_for_tier(tier);
+    PublicBucket {
+        key: format!("ratelimit:api_key:{key_id}:{window}"),
+        limit,
+        platform: Some((format!("ratelimit:api_keys:{tenant_id}:{window}"), limit * 2)),
     }
 }
 

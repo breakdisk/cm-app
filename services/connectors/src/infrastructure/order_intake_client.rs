@@ -13,6 +13,8 @@ pub struct InternalCreateShipmentRequest {
     pub tenant_slug:       String,
     pub source_platform:   String,
     pub external_order_id: Option<String>,
+    /// The same key gives the same shipment back instead of a second one.
+    pub idempotency_key:   Option<String>,
 
     pub customer_name:    String,
     pub customer_phone:   String,
@@ -67,6 +69,9 @@ impl OrderIntakeClient {
     }
 
     /// Create a shipment via the internal order-intake endpoint.
+    ///
+    /// `BusinessRule` means the order itself was refused and sending it again
+    /// will not help. `ExternalService` means it may.
     pub async fn create_shipment(
         &self,
         req: &InternalCreateShipmentRequest,
@@ -88,10 +93,7 @@ impl OrderIntakeClient {
         let status = resp.status();
         if !status.is_success() {
             let body = resp.text().await.unwrap_or_default();
-            return Err(AppError::ExternalService {
-                service: "order-intake".into(),
-                message: format!("HTTP {status}: {body}"),
-            });
+            return Err(refused(status, &body));
         }
 
         resp.json::<CreatedShipmentResponse>().await.map_err(|e| AppError::ExternalService {
@@ -99,4 +101,19 @@ impl OrderIntakeClient {
             message: format!("failed to parse response: {e}"),
         })
     }
+}
+
+fn refused(status: reqwest::StatusCode, body: &str) -> AppError {
+    if !matches!(status.as_u16(), 400 | 409 | 413 | 422) {
+        // The body may repeat the buyer's details, and this message is logged.
+        return AppError::ExternalService {
+            service: "order-intake".into(),
+            message: format!("HTTP {status}"),
+        };
+    }
+    let said = serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|b| b.pointer("/error/message")?.as_str().map(str::to_owned))
+        .unwrap_or_else(|| format!("the order was refused (HTTP {status})"));
+    AppError::BusinessRule(said.chars().take(300).collect())
 }

@@ -648,7 +648,15 @@ paths:
       operationId: listApiKeys
       tags: [API Keys]
       summary: List API keys for the tenant
-      description: Returns all active API keys. The key secret is never returned after creation.
+      description: |
+        Every key of the company, revoked ones included. The key itself is never
+        returned after creation.
+
+        A key is sent as `Authorization: Bearer lsk_live_…` or `X-API-Key`. It
+        works on these routes only: `GET|POST /v1/shipments`,
+        `POST /v1/shipments/bulk|price|quote`, `GET /v1/shipments/{id}`,
+        `GET /v1/shipments/{id}/events|cancellation-preview` and
+        `POST /v1/shipments/{id}/cancel`.
       responses:
         "200":
           description: List of API keys
@@ -657,12 +665,10 @@ paths:
               schema:
                 type: object
                 properties:
-                  api_keys:
+                  data:
                     type: array
                     items:
                       $ref: "#/components/schemas/ApiKey"
-                  count:
-                    type: integer
         "401":
           $ref: "#/components/responses/Unauthorized"
 
@@ -671,8 +677,8 @@ paths:
       tags: [API Keys]
       summary: Create a new API key
       description: |
-        Creates a new API key with specified scopes. The `key` field is returned only once
-        on creation — it cannot be retrieved afterwards. Store it securely.
+        The key works in the name of the person who makes it and can never do more
+        than they can. `raw_key` is returned once and cannot be read again.
       requestBody:
         required: true
         content:
@@ -684,22 +690,37 @@ paths:
                 summary: API key for e-commerce integration
                 value:
                   name: "Shopify Integration"
-                  scopes: ["shipments:create", "shipments:read", "tracking:read"]
-                  expires_at: "2027-03-24T00:00:00Z"
+                  scopes: ["shipments:create", "shipments:read"]
+                  expires_in_days: 365
       responses:
-        "201":
+        "200":
           description: API key created — secret returned only once
           content:
             application/json:
               schema:
-                allOf:
-                  - $ref: "#/components/schemas/ApiKey"
-                  - type: object
+                type: object
+                properties:
+                  data:
+                    type: object
+                    required: [key_id, raw_key, key_prefix, scopes]
                     properties:
-                      key:
+                      key_id:
+                        type: string
+                        format: uuid
+                      raw_key:
                         type: string
                         description: The full API key — shown only at creation
-                        example: "los_live_sk_a1b2c3d4e5f6g7h8i9j0..."
+                        example: "lsk_live_…"
+                      key_prefix:
+                        type: string
+                      scopes:
+                        type: array
+                        items:
+                          type: string
+                      expires_at:
+                        type: string
+                        format: date-time
+                        nullable: true
         "401":
           $ref: "#/components/responses/Unauthorized"
         "403":
@@ -710,7 +731,7 @@ paths:
       operationId: revokeApiKey
       tags: [API Keys]
       summary: Revoke an API key
-      description: Immediately invalidates the key. Any requests using this key will receive 401.
+      description: Ends the key. The gateway answers 401 within 30 seconds.
       parameters:
         - name: id
           in: path
@@ -1474,8 +1495,8 @@ components:
           example: Shopify Integration
         key_prefix:
           type: string
-          description: First 8 characters of the key for identification
-          example: los_live_
+          description: The start of the key, to tell keys apart
+          example: lsk_live_a1b
         scopes:
           type: array
           items:
@@ -1518,12 +1539,15 @@ components:
           type: array
           items:
             type: string
+            enum: ["shipments:create", "shipments:read", "shipments:cancel"]
           minItems: 1
           example: ["shipments:create", "shipments:read"]
-        expires_at:
-          type: string
-          format: date-time
+        expires_in_days:
+          type: integer
+          minimum: 1
+          maximum: 3650
           nullable: true
+          description: Left out, the key does not end by itself.
       required: [name, scopes]
 
     PartnerMembership:

@@ -858,7 +858,7 @@ function ApiKeysTab() {
   const [error, setError]             = useState<string | null>(null);
   const [creating, setCreating]       = useState(false);
   const [newName, setNewName]         = useState("");
-  const [newScopes, setNewScopes]     = useState("shipments:read,shipments:write");
+  const [newScopes, setNewScopes]     = useState("shipments:read,shipments:create");
   const [justCreated, setJustCreated] = useState<CreateApiKeyResult | null>(null);
   const [revokingId, setRevokingId]   = useState<string | null>(null);
 
@@ -958,7 +958,7 @@ function ApiKeysTab() {
           <input
             value={newScopes}
             onChange={(e) => setNewScopes(e.target.value)}
-            placeholder="Scopes (comma-separated)"
+            placeholder="shipments:create, shipments:read, shipments:cancel"
             className="rounded-lg border border-white/10 bg-white/[0.03] px-3 py-2 text-sm font-mono text-white placeholder-white/25 outline-none focus:border-[#00E5FF]/40"
           />
           <button

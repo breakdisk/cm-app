@@ -64,6 +64,10 @@ use crate::{
     },
 };
 
+/// This many shipments failing to send in a row means the broker, not one
+/// shipment: the sweep stops, as each publish can wait seconds.
+const BROKER_DOWN_AFTER: usize = 3;
+
 pub struct ShipmentListFilter {
     pub tenant_id:   uuid::Uuid,
     pub merchant_id: Option<uuid::Uuid>,
@@ -384,6 +388,24 @@ pub trait ShipmentRepository: Send + Sync {
         Box::pin(async move {
             if let Some(mut s) = self.find_by_id(&ShipmentId::from_uuid(shipment_id)).await? {
                 s.pending_dispatch_events = None;
+                self.save(&s).await?;
+            }
+            Ok(())
+        })
+    }
+
+    /// These held events have gone out, the others have not: they are not sent
+    /// again with them.
+    fn forget_held<'a>(
+        &'a self,
+        shipment_id: uuid::Uuid,
+        sent: &'a [&'a str],
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<()>> + Send + 'a>> {
+        Box::pin(async move {
+            if let Some(mut s) = self.find_by_id(&ShipmentId::from_uuid(shipment_id)).await? {
+                if let Some(held) = s.pending_dispatch_events.as_mut().and_then(|e| e.as_object_mut()) {
+                    held.retain(|key, _| !sent.contains(&key.as_str()));
+                }
                 self.save(&s).await?;
             }
             Ok(())
@@ -1507,21 +1529,21 @@ impl ShipmentService {
             serde_json::json!({ "shipment_id": shipment.id.inner() }),
         );
 
-        // ── Hold for payment, or fall through to publish after persisting ──────
-        // AwaitingPayment: none of the three events above fire yet — dispatch,
-        // engagement, and analytics must not see this shipment until
-        // payment.intent.captured (Task 19) republishes them unchanged. Instead
-        // a payment intent is opened here (before the row is written, so a
-        // failed payments call leaves nothing behind) and its checkout URL is
-        // returned to the caller.
+        // ── Hold the events on the row ─────────────────────────────────────────
+        // Saved with the shipment, so that a publish which does not happen is
+        // sent again. They go out after the row is persisted, never before: a
+        // failed save must not leave dispatch/engagement/analytics acting on a
+        // shipment that does not exist.
         //
-        // Every other shipment publishes below, *after* the row is persisted —
-        // the ordering this method has always had. Publishing first would let a
-        // failed save leave dispatch/engagement/analytics acting on a shipment
-        // that does not exist.
-        let awb_json = serde_json::to_value(&awb_event).map_err(|e| AppError::Internal(e.into()))?;
-        let created_json = serde_json::to_value(&event).map_err(|e| AppError::Internal(e.into()))?;
-        let confirmed_json = serde_json::to_value(&confirmed_event).map_err(|e| AppError::Internal(e.into()))?;
+        // AwaitingPayment: they wait until payment.intent.captured (Task 19),
+        // so dispatch never sees an unpaid shipment. A payment intent is opened
+        // here (before the row is written, so a failed payments call leaves
+        // nothing behind) and its checkout URL is returned to the caller.
+        shipment.pending_dispatch_events = Some(serde_json::json!({
+            "awb_issued": serde_json::to_value(&awb_event).map_err(|e| AppError::Internal(e.into()))?,
+            "shipment_created": serde_json::to_value(&event).map_err(|e| AppError::Internal(e.into()))?,
+            "shipment_confirmed": serde_json::to_value(&confirmed_event).map_err(|e| AppError::Internal(e.into()))?,
+        }));
 
         let mut checkout_url: Option<String> = None;
 
@@ -1562,12 +1584,6 @@ impl ShipmentService {
         // customer their month's code or their balance.
         let persisted: AppResult<()> = async {
         if payment_status == PaymentRequirement::AwaitingPayment {
-            shipment.pending_dispatch_events = Some(serde_json::json!({
-                "awb_issued": awb_json,
-                "shipment_created": created_json,
-                "shipment_confirmed": confirmed_json,
-            }));
-
             let amount_cents = verified_amount_cents
                 .expect("AwaitingPayment always comes with an amount: a verified quote's or the card charge");
             let currency = verified_currency
@@ -1671,32 +1687,11 @@ impl ShipmentService {
         }
 
         // ── Publish the lifecycle events ──────────────────────────────────────
-        // Skipped entirely for AwaitingPayment: those three payloads are held in
-        // `pending_dispatch_events` above and republished verbatim once payment
-        // captures, so dispatch never sees an unpaid shipment.
+        // An unpaid shipment's stay held until payment captures. Otherwise a
+        // failed publish never fails the booking: the sweep sends them again.
         if payment_status != PaymentRequirement::AwaitingPayment {
-            if let Ok(payload) = serde_json::to_string(&awb_event) {
-                let _ = self.publisher
-                    .publish(topics::AWB_ISSUED, master_awb.as_str(), &payload)
-                    .await;
-            }
-
-            let payload = serde_json::to_string(&event).map_err(|e| AppError::Internal(e.into()))?;
-            // Fire-and-forget — Kafka unavailability must not prevent shipment creation.
-            if let Err(e) = self.publisher
-                .publish(topics::SHIPMENT_CREATED, &shipment.id.to_string(), &payload)
-                .await
-            {
-                tracing::warn!(error = %e, shipment_id = %shipment.id, "ShipmentCreated event publish failed (non-fatal)");
-            }
-
-            if let Ok(p) = serde_json::to_string(&confirmed_event) {
-                if let Err(e) = self.publisher
-                    .publish(topics::SHIPMENT_CONFIRMED, &shipment.id.to_string(), &p)
-                    .await
-                {
-                    tracing::warn!(error = %e, shipment_id = %shipment.id, "ShipmentConfirmed event publish failed (non-fatal)");
-                }
+            if let Err(e) = self.send_held(&shipment).await {
+                tracing::warn!(error = %e, shipment_id = %shipment.id, "events not published, kept to be sent again");
             }
         }
 
@@ -1911,7 +1906,7 @@ impl ShipmentService {
         Ok(true)
     }
 
-    /// Publishes the dispatch events a shipment held for its payment, then
+    /// Publishes the dispatch events a shipment still holds, then
     /// drops them. Nothing is sent for one still unpaid, or no longer waiting to
     /// be picked up. Sending twice sends the same events.
     pub async fn release_held(&self, shipment_id: uuid::Uuid) -> anyhow::Result<()> {
@@ -1923,28 +1918,37 @@ impl ShipmentService {
         {
             return Ok(());
         }
+        self.send_held(&shipment).await
+    }
+
+    /// Publishes the events held on a shipment and drops them once all are out.
+    /// All three are tried even when one fails, and only that one is kept.
+    async fn send_held(&self, shipment: &Shipment) -> anyhow::Result<()> {
         let Some(events) = shipment.pending_dispatch_events.as_ref() else {
             return Ok(());
         };
+        let shipment_id = shipment.id.inner();
 
         let awb_key = shipment.awb.as_str().to_string();
         let shipment_key = shipment_id.to_string();
-        let mut failures = Vec::new();
+        let (mut sent, mut failures) = (Vec::new(), Vec::new());
         for (topic, key, data_key) in [
             (topics::AWB_ISSUED, &awb_key, "awb_issued"),
             (topics::SHIPMENT_CREATED, &shipment_key, "shipment_created"),
             (topics::SHIPMENT_CONFIRMED, &shipment_key, "shipment_confirmed"),
         ] {
-            // A missing key is a malformed record: nothing to send, and no
-            // retry would help.
-            let Some(payload) = events.get(data_key) else {
-                tracing::error!(shipment_id = %shipment_id, topic, "held dispatch event is missing");
-                continue;
-            };
-            if let Err(e) = self.publisher.publish(topic, key, &payload.to_string()).await {
-                tracing::error!(shipment_id = %shipment_id, topic, error = %e, "held dispatch event not published");
-                failures.push(topic);
+            // Sent by an earlier try.
+            let Some(payload) = events.get(data_key) else { continue };
+            match self.publisher.publish(topic, key, &payload.to_string()).await {
+                Ok(()) => sent.push(data_key),
+                Err(e) => {
+                    tracing::error!(shipment_id = %shipment_id, topic, error = %e, "held dispatch event not published");
+                    failures.push(topic);
+                }
             }
+        }
+        if !failures.is_empty() && !sent.is_empty() {
+            self.repo.forget_held(shipment_id, &sent).await?;
         }
         anyhow::ensure!(
             failures.is_empty(),
@@ -1953,23 +1957,39 @@ impl ShipmentService {
         self.repo.clear_held(shipment_id).await
     }
 
-    /// Sends the events of shipments released before `older_than` ago whose
-    /// publish did not happen. Returns how many were sent. Those booked over a
-    /// day ago are only reported.
+    /// Sends the events of shipments booked or released before `older_than` ago
+    /// whose publish did not happen. Returns how many were sent. Those booked over a
+    /// day ago are left alone: see [`Self::report_stale_held`].
     pub async fn sweep_held_events(&self, older_than: chrono::Duration) -> AppResult<usize> {
+        let held = self.repo.held(Utc::now() - older_than).await.map_err(AppError::Internal)?;
+        let mut sent = 0;
+        let mut failed_in_a_row = 0;
+        for shipment_id in held {
+            match self.release_held(shipment_id).await {
+                Ok(()) => {
+                    sent += 1;
+                    failed_in_a_row = 0;
+                }
+                Err(e) => {
+                    tracing::error!(shipment_id = %shipment_id, error = %e, "sweep: held events still not sent");
+                    failed_in_a_row += 1;
+                    if failed_in_a_row == BROKER_DOWN_AFTER {
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(sent)
+    }
+
+    /// Names the shipments the sweep no longer sends for their age, so that
+    /// somebody looks at them.
+    pub async fn report_stale_held(&self) -> AppResult<()> {
         let (stale, ids) = self.repo.stale_held().await.map_err(AppError::Internal)?;
         if stale > 0 {
             tracing::error!(count = stale, shipment_ids = ?ids, "held dispatch events over a day old are not sent");
         }
-        let held = self.repo.held(Utc::now() - older_than).await.map_err(AppError::Internal)?;
-        let mut sent = 0;
-        for shipment_id in held {
-            match self.release_held(shipment_id).await {
-                Ok(()) => sent += 1,
-                Err(e) => tracing::error!(shipment_id = %shipment_id, error = %e, "sweep: held events still not sent"),
-            }
-        }
-        Ok(sent)
+        Ok(())
     }
 
     /// The customer of an unpaid card order pays cash instead. The bank page is

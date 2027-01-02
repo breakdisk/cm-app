@@ -647,7 +647,7 @@ async fn internal_create_shipment(
         pay_by_card:       false,
         visit_on:          None,
         intake:            None,
-        idempotency_key:   None,
+        idempotency_key:   cmd.idempotency_key,
         freight_mode: None,
         fragile: false,
         redeem_points: false,

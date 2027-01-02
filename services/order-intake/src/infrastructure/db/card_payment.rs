@@ -1,6 +1,7 @@
 //! A shipment waiting for its card payment. Each change is one statement whose
 //! `WHERE` decides the race between the payment notice, a cancellation and a
-//! change to cash.
+//! change to cash. Also the dispatch events every booking holds on its row
+//! until they are published.
 
 use chrono::{DateTime, Utc};
 use sqlx::PgPool;
@@ -75,9 +76,10 @@ pub(super) async fn to_cash(
     Ok(done.rows_affected() > 0)
 }
 
-/// Shipments released for dispatch before `older_than` whose events are still
-/// held: whoever released them did not get to publish. Booked in the last day
-/// only: an older one is not sent to a driver unasked.
+/// Shipments free for dispatch, unchanged since `older_than`, whose events are
+/// still held: whoever booked or released them did not publish. Booked in the last day
+/// only: an older one is not sent to a driver unasked. In no order: the sweep
+/// stops after a few failures, and the same few must not block the rest.
 pub(super) async fn held(pool: &PgPool, older_than: DateTime<Utc>) -> anyhow::Result<Vec<Uuid>> {
     Ok(sqlx::query_scalar(
         "SELECT id FROM order_intake.shipments
@@ -86,7 +88,7 @@ pub(super) async fn held(pool: &PgPool, older_than: DateTime<Utc>) -> anyhow::Re
             AND status IN ('pending', 'confirmed')
             AND created_at > NOW() - INTERVAL '1 day'
             AND updated_at < $1
-          ORDER BY updated_at
+          ORDER BY random()
           LIMIT 100",
     )
     .bind(older_than)
@@ -94,13 +96,14 @@ pub(super) async fn held(pool: &PgPool, older_than: DateTime<Utc>) -> anyhow::Re
     .await?)
 }
 
-/// Those [`held`] leaves behind for their age: how many, and up to 20 ids.
+/// Those [`held`] leaves behind, for their age or because they moved on without
+/// being announced, until they are finished: how many, and up to 20 ids.
 pub(super) async fn stale_held(pool: &PgPool) -> anyhow::Result<(i64, Vec<Uuid>)> {
     let rows: Vec<(Uuid, i64)> = sqlx::query_as(
         "SELECT id, COUNT(*) OVER () FROM order_intake.shipments
           WHERE pending_dispatch_events IS NOT NULL
             AND payment_status IN ('paid', 'not_required')
-            AND status IN ('pending', 'confirmed')
+            AND status NOT IN ('delivered', 'cancelled', 'returned', 'failed')
             AND created_at <= NOW() - INTERVAL '1 day'
           ORDER BY created_at DESC
           LIMIT 20",
@@ -109,6 +112,19 @@ pub(super) async fn stale_held(pool: &PgPool) -> anyhow::Result<(i64, Vec<Uuid>)
     .await?;
     let count = rows.first().map_or(0, |r| r.1);
     Ok((count, rows.into_iter().map(|r| r.0).collect()))
+}
+
+/// Drops the held events that went out, where others did not.
+pub(super) async fn forget_held(pool: &PgPool, shipment_id: Uuid, sent: &[&str]) -> anyhow::Result<()> {
+    sqlx::query(
+        "UPDATE order_intake.shipments SET pending_dispatch_events = pending_dispatch_events - $2::text[]
+          WHERE id = $1",
+    )
+    .bind(shipment_id)
+    .bind(sent)
+    .execute(pool)
+    .await?;
+    Ok(())
 }
 
 pub(super) async fn clear_held(pool: &PgPool, shipment_id: Uuid) -> anyhow::Result<()> {

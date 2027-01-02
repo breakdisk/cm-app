@@ -131,6 +131,9 @@ const ONBOARDING_PERMISSIONS: &[&str] = &[
     logisticos_auth::rbac::permissions::BILLING_SETUP,
 ];
 
+/// The gateway asks again twice a minute; this only has to outlast a request.
+const API_KEY_TOKEN_SECONDS: i64 = 120;
+
 /// Who gets those permissions: the people who can send the application. Anyone
 /// else in such a company gets none.
 const ONBOARDING_ROLES: &[&str] = &["merchant_owner", "merchant", "admin", "tenant_admin"];
@@ -1038,6 +1041,26 @@ impl AuthService {
         );
 
         self.build_exchange_result(&tenant, &user).await
+    }
+
+    /// A short access token for a key, in the name of the person who made it.
+    /// It stops working when that person or the company does.
+    pub async fn api_key_token(
+        &self,
+        key: &crate::domain::entities::ApiKey,
+        maker: &logisticos_types::UserId,
+    ) -> AppResult<String> {
+        let refused = || AppError::Unauthorized("Invalid API key".into());
+        let user = self.user_repo.find_by_id(maker).await.map_err(AppError::Internal)?
+            .filter(|u| u.is_active && u.tenant_id == key.tenant_id)
+            .ok_or_else(refused)?;
+        let tenant = self.tenant_repo.find_by_id(&key.tenant_id).await.map_err(AppError::Internal)?
+            .filter(|t| !t.is_closed() && !t.is_draft())
+            .ok_or_else(refused)?;
+        let claims = self.company_claims(&tenant, &user).await?
+            .narrowed_to_api_key(&key.scopes, API_KEY_TOKEN_SECONDS);
+        self.jwt.issue_access_token(claims)
+            .map_err(|e| AppError::Internal(anyhow::anyhow!(e.to_string())))
     }
 
     async fn mint_for_existing_user(

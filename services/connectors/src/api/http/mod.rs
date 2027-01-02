@@ -2,7 +2,7 @@
 //!
 //! Two route groups:
 //! - **Unauthenticated**: `/v1/connectors/{platform}/{tenant_id}/webhook`
-//!   Secured by HMAC — no JWT. Returns 200 immediately to satisfy platform retry logic.
+//!   Secured by HMAC — no JWT. 200 once the order is stored, 503 when it could not be.
 //! - **Authenticated**: `/v1/connectors/credentials`
 //!   JWT-protected CRUD for managing per-tenant connector credentials.
 
@@ -13,7 +13,7 @@ use axum::{
     extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Json},
-    routing::{delete, post},
+    routing::{delete, get, post, put},
     Router,
 };
 use logisticos_auth::middleware::AuthClaims;
@@ -22,7 +22,10 @@ use logisticos_outbound::OutboundClient;
 use serde::Deserialize;
 use uuid::Uuid;
 
-use crate::application::{connector_service::check_shop_addresses, ConnectorService};
+use crate::{
+    application::{connector_service::check_shop_addresses, ConnectorService},
+    domain::entities::{PickupAddress, Platform},
+};
 
 // ── AppState ─────────────────────────────────────────────────────────────────
 
@@ -45,61 +48,39 @@ pub struct AppState {
 
 /// POST /v1/connectors/shopify/{tenant_id}/webhook
 async fn shopify_webhook(
-    State(state):            State<AppState>,
-    Path(tenant_id):         Path<Uuid>,
-    headers:                 HeaderMap,
-    body:                    Bytes,
-) -> impl IntoResponse {
-    let topic = headers
-        .get("X-Shopify-Topic")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    let hmac_header = headers
-        .get("X-Shopify-Hmac-Sha256")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-
-    match state.svc.handle_shopify_webhook(tenant_id, topic, &body, hmac_header).await {
-        Ok(_) => StatusCode::OK.into_response(),
-        Err(AppError::Unauthorized(msg)) => {
-            tracing::warn!(tenant_id = %tenant_id, msg, "shopify webhook auth failed");
-            StatusCode::UNAUTHORIZED.into_response()
-        }
-        Err(e) => {
-            tracing::error!(error = ?e, tenant_id = %tenant_id, "shopify webhook error");
-            // Return 200 to prevent Shopify from retrying on our internal errors.
-            // Shopify will retry on 5xx — we log and swallow to avoid spam.
-            StatusCode::OK.into_response()
-        }
-    }
+    State(state): State<AppState>, Path(tenant_id): Path<Uuid>, headers: HeaderMap, body: Bytes,
+) -> StatusCode {
+    take_in(&state, Platform::Shopify, tenant_id, &headers, &body, "X-Shopify-Topic", "X-Shopify-Hmac-Sha256").await
 }
 
 /// POST /v1/connectors/woocommerce/{tenant_id}/webhook
 async fn woocommerce_webhook(
-    State(state):    State<AppState>,
-    Path(tenant_id): Path<Uuid>,
-    headers:         HeaderMap,
-    body:            Bytes,
-) -> impl IntoResponse {
-    let event = headers
-        .get("X-WC-Webhook-Topic")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    let sig_header = headers
-        .get("X-WC-Webhook-Signature")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
+    State(state): State<AppState>, Path(tenant_id): Path<Uuid>, headers: HeaderMap, body: Bytes,
+) -> StatusCode {
+    take_in(&state, Platform::Woocommerce, tenant_id, &headers, &body, "X-WC-Webhook-Topic", "X-WC-Webhook-Signature").await
+}
 
-    match state.svc.handle_woocommerce_webhook(tenant_id, event, &body, sig_header).await {
-        Ok(_) => StatusCode::OK.into_response(),
+async fn take_in(
+    state: &AppState,
+    platform: Platform,
+    tenant_id: Uuid,
+    headers: &HeaderMap,
+    body: &Bytes,
+    topic: &str,
+    signature: &str,
+) -> StatusCode {
+    let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok()).unwrap_or("");
+    let name = platform.as_str();
+    match state.svc.receive(platform, tenant_id, header(topic), body, header(signature)).await {
+        Ok(()) => StatusCode::OK,
         Err(AppError::Unauthorized(msg)) => {
-            tracing::warn!(tenant_id = %tenant_id, msg, "woocommerce webhook auth failed");
-            StatusCode::UNAUTHORIZED.into_response()
+            tracing::warn!(company_id = %tenant_id, platform = name, msg, "webhook refused");
+            StatusCode::UNAUTHORIZED
         }
+        // Not stored: the shop sends it again only if it is told so.
         Err(e) => {
-            tracing::error!(error = ?e, tenant_id = %tenant_id, "woocommerce webhook error");
-            // Return 200 — WooCommerce retries on non-2xx; log and swallow internal errors.
-            StatusCode::OK.into_response()
+            tracing::error!(error = ?e, company_id = %tenant_id, platform = name, "webhook could not be stored");
+            StatusCode::SERVICE_UNAVAILABLE
         }
     }
 }
@@ -131,7 +112,7 @@ async fn upsert_credentials(
     claims: AuthClaims,
     Json(body): Json<UpsertCredentialsBody>,
 ) -> impl IntoResponse {
-    use crate::domain::entities::{ConnectorCredentials, Platform};
+    use crate::domain::entities::ConnectorCredentials;
     use chrono::Utc;
 
     let platform = Platform::from_str(&body.platform).ok_or_else(|| {
@@ -168,6 +149,8 @@ async fn upsert_credentials(
             creds.platform.as_str(),
             creds.tenant_id,
         ),
+        // Only the saved row knows it: reconnecting keeps the earlier address.
+        pickup_address: None,
         // A connection that was just created has, by definition, never synced.
         last_synced_at: None,
         sync_interval_mins: None,
@@ -314,6 +297,44 @@ async fn delete_credentials(
     Ok::<_, AppError>(StatusCode::NO_CONTENT)
 }
 
+/// PUT /v1/connectors/credentials/:platform/pickup-address
+async fn set_pickup_address(
+    State(state): State<AppState>,
+    claims: AuthClaims,
+    Path(platform): Path<String>,
+    Json(address): Json<PickupAddress>,
+) -> Result<StatusCode, AppError> {
+    state.svc.set_pickup_address(claims.tenant_id, &platform, &address).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// GET /v1/connectors/orders — shop orders that are not shipments yet
+async fn open_orders(State(state): State<AppState>, claims: AuthClaims) -> Result<impl IntoResponse, AppError> {
+    Ok(Json(state.svc.inbox.open_orders(claims.tenant_id).await?))
+}
+
+/// POST /v1/connectors/orders/:id/retry
+async fn retry_order(
+    State(state): State<AppState>, claims: AuthClaims, Path(id): Path<Uuid>,
+) -> Result<StatusCode, AppError> {
+    found(id, state.svc.inbox.retry(claims.tenant_id, id).await?)
+}
+
+/// POST /v1/connectors/orders/:id/dismiss
+async fn dismiss_order(
+    State(state): State<AppState>, claims: AuthClaims, Path(id): Path<Uuid>,
+) -> Result<StatusCode, AppError> {
+    found(id, state.svc.inbox.dismiss(claims.tenant_id, id).await?)
+}
+
+fn found(id: Uuid, done: bool) -> Result<StatusCode, AppError> {
+    if done {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(AppError::NotFound { resource: "Order needing attention", id: id.to_string() })
+    }
+}
+
 /// A shop connection belongs to the whole company, so it takes a role that
 /// ships for the company. A vendor runs one store and has none.
 async fn require_shop_permission(
@@ -344,6 +365,10 @@ pub fn router(state: AppState) -> Router {
     let credential_routes = Router::new()
         .route("/credentials",           post(upsert_credentials).get(list_credentials))
         .route("/credentials/:platform", delete(delete_credentials))
+        .route("/credentials/:platform/pickup-address", put(set_pickup_address))
+        .route("/orders",             get(open_orders))
+        .route("/orders/:id/retry",   post(retry_order))
+        .route("/orders/:id/dismiss", post(dismiss_order))
         .route("/catalog/sync",          post(sync_catalog))
         .layer(axum::middleware::from_fn(require_shop_permission))
         .layer(auth_layer);

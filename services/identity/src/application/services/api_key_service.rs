@@ -1,7 +1,10 @@
 use std::sync::Arc;
+use logisticos_auth::{claims::Claims, rbac::API_KEY_SCOPES};
+use rand::{rngs::OsRng, RngCore};
 use sha2::{Sha256, Digest};
 use logisticos_errors::{AppError, AppResult};
-use logisticos_types::{ApiKeyId, TenantId};
+use logisticos_types::{ApiKeyId, TenantId, UserId};
+use validator::Validate;
 use crate::{
     application::commands::{CreateApiKeyCommand, CreateApiKeyResult},
     domain::{entities::ApiKey, repositories::ApiKeyRepository},
@@ -18,8 +21,18 @@ impl ApiKeyService {
 
     /// Generate a new API key, store its hash, and return the raw key once (never again).
     /// Key format: `lsk_live_<32 random hex chars>` — 40 chars total, unambiguous prefix.
-    pub async fn create(&self, tenant_id: &TenantId, cmd: CreateApiKeyCommand) -> AppResult<CreateApiKeyResult> {
-        let tenant_id = tenant_id.clone();
+    /// `maker` can only give the key what they may do themselves.
+    pub async fn create(&self, maker: &Claims, cmd: CreateApiKeyCommand) -> AppResult<CreateApiKeyResult> {
+        cmd.validate().map_err(|e| AppError::Validation(e.to_string()))?;
+        if cmd.scopes.is_empty() || !cmd.scopes.iter().all(|s| API_KEY_SCOPES.contains(&s.as_str())) {
+            return Err(AppError::Validation(format!(
+                "An API key can be given one or more of: {}", API_KEY_SCOPES.join(", ")
+            )));
+        }
+        if let Some(missing) = cmd.scopes.iter().find(|s| !maker.has_permission(s)) {
+            return Err(AppError::Forbidden { resource: missing.clone() });
+        }
+        let tenant_id = TenantId::from_uuid(maker.tenant_id);
         // Generate 16 cryptographically random bytes → 32-char hex string
         let raw_suffix = generate_secure_hex(16);
         let raw_key = format!("lsk_live_{raw_suffix}");
@@ -45,6 +58,7 @@ impl ApiKeyService {
             expires_at,
             last_used_at: None,
             created_at:   chrono::Utc::now(),
+            created_by:   Some(UserId::from_uuid(maker.user_id)),
         };
 
         self.api_key_repo.save(&api_key).await.map_err(AppError::Internal)?;
@@ -82,20 +96,21 @@ impl ApiKeyService {
         Ok(())
     }
 
-    /// Authenticate an incoming API key from a request header.
-    /// Hashes the provided raw key and looks it up in the DB.
-    pub async fn authenticate(&self, raw_key: &str) -> AppResult<ApiKey> {
-        let key_hash = sha256_hex(raw_key);
-        let api_key = self.api_key_repo
-            .find_by_hash(&key_hash).await
+    /// The key and the person it works for. One answer for every key that does
+    /// not work, so the caller learns nothing about the others.
+    pub async fn authenticate(&self, raw_key: &str) -> AppResult<(ApiKey, UserId)> {
+        let found = self.api_key_repo
+            .find_by_hash(&sha256_hex(raw_key)).await
             .map_err(AppError::Internal)?
-            .ok_or_else(|| AppError::Unauthorized("Invalid API key".into()))?;
+            .filter(ApiKey::is_valid);
+        let refused = || AppError::Unauthorized("Invalid API key".into());
+        let key = found.ok_or_else(refused)?;
+        let maker = key.created_by.clone().ok_or_else(refused)?;
 
-        if !api_key.is_valid() {
-            return Err(AppError::Unauthorized("API key is expired or revoked".into()));
+        if let Err(e) = self.api_key_repo.used_now(&key.id).await {
+            tracing::warn!(error = %e, key_id = %key.id, "could not note when an API key was used");
         }
-
-        Ok(api_key)
+        Ok((key, maker))
     }
 }
 
@@ -105,25 +120,9 @@ fn sha256_hex(input: &str) -> String {
     format!("{:x}", hasher.finalize())
 }
 
-/// Generate `n` random bytes as a lowercase hex string using OS entropy.
+/// `n` bytes from the operating system's random source, in hex.
 fn generate_secure_hex(n: usize) -> String {
-    // Use std::collections::hash_map for seeding until rand crate is available.
-    // In production environments, replace with `rand::thread_rng().gen::<[u8; N]>()`.
-    use std::time::SystemTime;
-    let mut output = String::with_capacity(n * 2);
-    let base = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-
-    // XOR-shift PRNG seeded from time — sufficient for key generation when combined with
-    // the SHA-256 hash that protects the stored value. Swap for rand::OsRng in production.
-    let mut state = base ^ (base >> 33);
-    for _ in 0..n {
-        state ^= state << 13;
-        state ^= state >> 7;
-        state ^= state << 17;
-        output.push_str(&format!("{:02x}", (state & 0xFF) as u8));
-    }
-    output
+    let mut bytes = vec![0_u8; n];
+    OsRng.fill_bytes(&mut bytes);
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }

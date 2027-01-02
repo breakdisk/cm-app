@@ -52,6 +52,40 @@ pub struct ConnectorCredentials {
     pub created_at:     DateTime<Utc>,
 }
 
+/// Where a shop's parcels are picked up. Without it no order can be booked.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PickupAddress {
+    pub line1:        String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line2:        Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub barangay:     Option<String>,
+    pub city:         String,
+    pub province:     String,
+    pub postal_code:  String,
+    pub country_code: String,
+}
+
+impl PickupAddress {
+    /// The first thing wrong with it, for the person who typed it.
+    pub fn problem(&self) -> Option<&'static str> {
+        let blank = |s: &str| s.trim().is_empty();
+        if blank(&self.line1) {
+            Some("Enter the street address.")
+        } else if blank(&self.city) {
+            Some("Enter the city.")
+        } else if blank(&self.province) {
+            Some("Enter the province or emirate.")
+        } else if blank(&self.postal_code) {
+            Some("Enter the postal code.")
+        } else if self.country_code.len() != 2 || !self.country_code.bytes().all(|b| b.is_ascii_uppercase()) {
+            Some("Enter the country as two capital letters, such as PH or AE.")
+        } else {
+            None
+        }
+    }
+}
+
 impl ConnectorCredentials {
     // ── Config accessors ────────────────────────────────────────────────────
 
@@ -131,6 +165,17 @@ impl ConnectorCredentials {
             .take(3)
             .collect::<String>()
             .to_uppercase()
+    }
+
+    /// Which shop this connection is, written one way however it was typed.
+    pub fn shop(&self) -> String {
+        let address = match self.platform {
+            Platform::Shopify => self.shopify_shop_domain(),
+            Platform::Woocommerce => self.woo_store_url(),
+        };
+        let address = address.unwrap_or_default().trim().to_lowercase();
+        let address = address.strip_prefix("https://").or(address.strip_prefix("http://")).unwrap_or(&address);
+        address.trim_end_matches('/').to_owned()
     }
 
     /// Extract origin address config as an AddressInput-compatible map.

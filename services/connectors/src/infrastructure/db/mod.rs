@@ -5,9 +5,12 @@ use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
 use crate::domain::{
-    entities::{ConnectorCredentials, Platform},
+    entities::{ConnectorCredentials, PickupAddress, Platform},
     repositories::CredentialsRepository,
 };
+
+mod order_inbox;
+pub use order_inbox::PgOrderInbox;
 
 pub struct PgCredentialsRepository {
     pool: PgPool,
@@ -132,7 +135,15 @@ impl CredentialsRepository for PgCredentialsRepository {
                    merchant_id    = EXCLUDED.merchant_id,
                    tenant_slug    = EXCLUDED.tenant_slug,
                    webhook_secret = EXCLUDED.webhook_secret,
-                   config         = EXCLUDED.config,
+                   -- Reconnecting sends new keys, not the pickup address. Keep
+                   -- it, unless the shop now belongs to someone else.
+                   config         = CASE
+                       WHEN credentials.merchant_id = EXCLUDED.merchant_id
+                        AND credentials.config ? 'origin_address'
+                       THEN jsonb_build_object('origin_address', credentials.config->'origin_address')
+                            || EXCLUDED.config
+                       ELSE EXCLUDED.config
+                   END,
                    is_active      = EXCLUDED.is_active,
                    updated_at     = EXCLUDED.updated_at"#,
         )
@@ -150,6 +161,27 @@ impl CredentialsRepository for PgCredentialsRepository {
         .await
         .map_err(AppError::Database)?;
         Ok(())
+    }
+
+    async fn set_pickup_address(
+        &self,
+        tenant_id: Uuid,
+        platform: &str,
+        address: &PickupAddress,
+    ) -> AppResult<bool> {
+        let done = sqlx::query(
+            "UPDATE connectors.credentials
+                SET config = config || jsonb_build_object('origin_address', $3::jsonb),
+                    updated_at = NOW()
+              WHERE tenant_id = $1 AND platform = $2 AND is_active = true",
+        )
+        .bind(tenant_id)
+        .bind(platform)
+        .bind(sqlx::types::Json(address))
+        .execute(&self.pool)
+        .await
+        .map_err(AppError::Database)?;
+        Ok(done.rows_affected() > 0)
     }
 
     async fn delete(&self, tenant_id: Uuid, platform: &str) -> AppResult<()> {
