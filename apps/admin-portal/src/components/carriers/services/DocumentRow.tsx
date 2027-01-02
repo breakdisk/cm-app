@@ -6,7 +6,7 @@ import { NeonBadge } from "@/components/ui/neon-badge";
 import { button } from "@/components/dialog";
 import { cn } from "@/lib/design-system/cn";
 import { fetchDocumentBlobUrl } from "@/lib/api/compliance";
-import type { ServiceDocument } from "@/lib/api/partner-services";
+import { hasEnded, type ServiceDocument } from "@/lib/api/partner-services";
 import { DOCUMENT_TONE, FOCUS, OFF, badgeClass, useDay, useDocumentName } from "./shared";
 
 export const documentHeading = (service: string, code: string) => `document-${service}-${code}`;
@@ -24,9 +24,10 @@ interface FileView {
 export const fileFor = (view: FileView, documentId: string | null): FileView =>
   view.id === documentId ? view : {};
 
-export function DocumentRow({ id, doc, canReview, busy, onApprove, onReject }: {
+export function DocumentRow({ id, doc, today, canReview, busy, onApprove, onReject }: {
   id: string;
   doc: ServiceDocument;
+  today: Date;
   /** compliance:review: to see the file and decide on it. */
   canReview: boolean;
   busy: boolean;
@@ -88,7 +89,7 @@ export function DocumentRow({ id, doc, canReview, busy, onApprove, onReject }: {
           {t(`docState.${doc.state}`)}
         </NeonBadge>
       </div>
-      {doc.expiry_date && <p className="mt-1 text-xs text-white/60">{t("document.ends", { date: day(doc.expiry_date) })}</p>}
+      {doc.expiry_date && <p className="mt-1 text-xs text-white/60">{t(hasEnded(doc.expiry_date, today) ? "document.ended" : "document.ends", { date: day(doc.expiry_date) })}</p>}
       {doc.needs_end_date && !doc.expiry_date && doc.document_id && (
         <p className="mt-1 text-xs text-amber-signal">{t("document.noEnd")}</p>
       )}

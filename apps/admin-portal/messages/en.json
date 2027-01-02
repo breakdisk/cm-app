@@ -648,6 +648,7 @@
     },
     "carriedOver": "Approved before proof was asked",
     "proofEnds": "Proof ends on {date}.",
+    "proofEnded": "Proof ended on {date}.",
     "renewSoon": "Ask the partner for the new document.",
     "ranOut": "Proof ran out on {date}.",
     "noNewWork": "It gets no new work until the proof is renewed.",
@@ -716,6 +717,7 @@
       "approve": "Approve document",
       "reject": "Reject document",
       "ends": "Ends {date}",
+      "ended": "Ended {date}",
       "noEnd": "An end date is needed and none was given.",
       "refused": "Refused:",
       "loading": "Opening…",
@@ -784,6 +786,8 @@
       "bookings": "Truck bookings: {count}",
       "bookingsCut": "Truck bookings: {shown} of {total}",
       "boxes": "Box orders with the customer: {count}",
+      "packing": "Box orders, packing on its way: {count}",
+      "packingFailed": "Box orders, packing failed: {count}",
       "boxesCut": "Box orders with the customer: {shown} of {total}",
       "boxCount": "{count, plural, one {# box} other {# boxes}}",
       "bookingStatus": {
@@ -802,7 +806,8 @@
       "cut": "{shown} of {total}",
       "change": "Change",
       "failed": "The waiting applications could not be loaded.",
-      "badge": "{count, plural, one {# application waiting} other {# applications waiting}}"
+      "badge": "{count, plural, one {# application waiting} other {# applications waiting}}",
+      "renewals": "Renewed documents wait on the Compliance page."
     },
     "driversLoading": "Counting the active drivers…",
     "settling": "The services may take a moment to update.",

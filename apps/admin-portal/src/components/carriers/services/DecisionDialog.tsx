@@ -48,12 +48,13 @@ export interface DecisionBodyProps {
 const wordsFor = (kind: DialogKind, view: ServiceView) =>
   kind === "approve" && view.state === "stopped" ? "reopen" : kind;
 
-const incomplete = (work: OpenWork) => !work.carrier || !work.boxes;
+const incomplete = (work: OpenWork) =>
+  !work.carrier || !work.boxes || work.packing === null || work.packingFailed === null;
 
 function OpenWorkList({ work }: { work: OpenWork | undefined }) {
   const t = useTranslations("partnerServices.work");
   if (!work) return <p role="status">{t("loading")}</p>;
-  const { carrier, boxes } = work;
+  const { carrier, boxes, packing, packingFailed } = work;
   const bookings = carrier && (carrier.truck_bookings.length < carrier.truck_bookings_total
     ? t("bookingsCut", { shown: carrier.truck_bookings.length, total: carrier.truck_bookings_total })
     : t("bookings", { count: carrier.truck_bookings_total }));
@@ -94,6 +95,8 @@ function OpenWorkList({ work }: { work: OpenWork | undefined }) {
           )}
         </>
       )}
+      {packing !== null && <p>{t("packing", { count: packing })}</p>}
+      {packingFailed !== null && <p>{t("packingFailed", { count: packingFailed })}</p>}
     </section>
   );
 }
@@ -217,7 +220,7 @@ export function DecisionDialog({
     if (asking.kind !== "stop") return;
     partnerServicesApi.openWork(carrierId)
       .then(setWork)
-      .catch(() => setWork({ carrier: null, boxes: null }));
+      .catch(() => setWork({ carrier: null, boxes: null, packing: null, packingFailed: null }));
   }, [asking.kind, carrierId]);
 
   async function confirm() {

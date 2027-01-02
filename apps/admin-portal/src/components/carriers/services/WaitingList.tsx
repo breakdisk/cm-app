@@ -39,15 +39,27 @@ export function WaitingLines({ applications, total }: { applications: Applicatio
   );
 }
 
+/** A renewal is a document to check, not an application, so the list above does not hold it. */
+export function RenewalsNote() {
+  const t = useTranslations("partnerServices.waiting");
+  return (
+    <Link href="/compliance" className="inline-flex min-h-11 items-center text-sm text-white/60 underline hover:text-white">
+      {t("renewals")}
+    </Link>
+  );
+}
+
 export function WaitingList() {
   const t = useTranslations("partnerServices.waiting");
   const { hasPermission } = usePermissions();
-  const { data, total, failed } = useApplications(hasPermission("carriers:manage"));
+  const manages = hasPermission("carriers:manage");
+  const { data, total, failed } = useApplications(manages);
 
   return (
     <>
       {failed && <p role="alert" className="text-sm text-red-signal">{t("failed")}</p>}
       <WaitingLines applications={data} total={total} />
+      {manages && <RenewalsNote />}
     </>
   );
 }

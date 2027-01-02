@@ -13,6 +13,7 @@ import { DecisionBody, type DecisionBodyProps } from "./DecisionDialog";
 import { WaitingLines } from "./WaitingList";
 import { HISTORY_ACTIONS } from "./History";
 import { fileFor } from "./DocumentRow";
+import { RenewalsNote } from "./WaitingList";
 import { closesBoxes, restingOn } from "@/lib/api/partner-services";
 
 const render = (node: ReactElement, locale = "en") =>
@@ -52,7 +53,7 @@ const card = (data: ServiceList, { manage = true, review = true, drivers = 2 as 
 const dialog = (over: Partial<DecisionBodyProps> = {}, locale = "en") =>
   render(
     <DecisionBody kind="stop" view={view({ state: "open" })} partnerActive enforced drivers={2} reason="" busy={false}
-      problem={null} work={{ carrier: { parcels: 0, truck_bookings: [], truck_bookings_total: 0 }, boxes: { data: [], total: 0 } }}
+      problem={null} work={{ carrier: { parcels: 0, truck_bookings: [], truck_bookings_total: 0 }, boxes: { data: [], total: 0 }, packing: 0, packingFailed: 0 }}
       unseen={false} today={new Date(2027, 0, 2)} onReason={noop} onUnseen={noop} onConfirm={noop} onClose={noop} {...over} />,
     locale,
   );
@@ -150,7 +151,7 @@ describe("a decision", () => {
 
     const html = dialog({ reason: "x", work: {
       carrier: { parcels: 3, truck_bookings: [{ id: "t1", awb: "AWB-1", status: "accepted" }], truck_bookings_total: 340 },
-      boxes: { data: [{ id: "b1", customer_name: "Sample Customer", boxes: 2 }], total: 140 },
+      boxes: { data: [{ id: "b1", customer_name: "Sample Customer", boxes: 2 }], total: 140 }, packing: 0, packingFailed: 0,
     } });
     expect(html).toContain("Parcels on the way: 3");
     expect(html).toContain("1 of 340");
@@ -161,7 +162,7 @@ describe("a decision", () => {
   });
 
   it("asks for an extra tick when the open work cannot be loaded", () => {
-    const work = { carrier: null, boxes: null };
+    const work = { carrier: null, boxes: null, packing: null, packingFailed: null };
     const html = dialog({ reason: "x", work });
     expect(html).toContain(words(t.work.failed));
     expect(off(button(html, t.dialog.confirm.stop))).toBe(true);
@@ -211,7 +212,7 @@ describe("a decision", () => {
   it("names the cut lists by how many are shown", () => {
     const html = dialog({ reason: "x", work: {
       carrier: { parcels: 0, truck_bookings: [{ id: "t1", awb: "A", status: "accepted" }], truck_bookings_total: 340 },
-      boxes: { data: [{ id: "b1", customer_name: "Sample Customer", boxes: 1 }], total: 140 },
+      boxes: { data: [{ id: "b1", customer_name: "Sample Customer", boxes: 1 }], total: 140 }, packing: 0, packingFailed: 0,
     } });
     expect(html).toContain('aria-label="Truck bookings: 1 of 340"');
     expect(html).toContain('aria-label="Box orders with the customer: 1 of 140"');
@@ -340,5 +341,45 @@ describe("the partner page", () => {
 describe("compliance names", () => {
   it("names a partner", () => {
     expect(buildEntityNames([], [{ id: "c1", name: "Sample Partner" }]).get("c1")).toBe("Sample Partner");
+  });
+});
+
+describe("open work of box orders without their packing", () => {
+  const work = (packing: number | null, packingFailed: number | null) => ({
+    carrier: { parcels: 0, truck_bookings: [], truck_bookings_total: 0 }, boxes: { data: [], total: 0 }, packing, packingFailed,
+  });
+
+  it("has its own lines", () => {
+    const html = dialog({ reason: "x", work: work(4, 2) });
+    expect(html).toContain("Box orders, packing on its way: 4");
+    expect(html).toContain("Box orders, packing failed: 2");
+    expect(dialog({ reason: "x", work: work(4, 2) }, "ar")).toContain(ar.partnerServices.work.packing.split("{")[0]);
+  });
+
+  it("asks for the extra tick when one could not be counted", () => {
+    const html = dialog({ reason: "x", work: work(null, 0) });
+    expect(html).not.toContain("packing on its way");
+    expect(html).toContain(words(t.work.failed));
+    expect(off(button(html, t.dialog.confirm.stop))).toBe(true);
+  });
+});
+
+describe("an end date that has passed", () => {
+  it("says ended, also for a paused service and its document", () => {
+    const html = card(list([view({
+      state: "paused", paused: true, valid_until: "2027-01-01",
+      documents: [doc("expired", { expiry_date: "2027-01-01" })],
+    })]));
+    expect(html).toContain("Proof ended on Jan 1, 2027.");
+    expect(html).toContain("Ended Jan 1, 2027");
+    expect(html).not.toContain("Proof ends on");
+  });
+});
+
+describe("renewed documents", () => {
+  it("are said to wait on the Compliance page", () => {
+    const html = render(<RenewalsNote />);
+    expect(html).toContain(words(t.waiting.renewals));
+    expect(html).toContain('href="/compliance"');
   });
 });

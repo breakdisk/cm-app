@@ -83,6 +83,9 @@ export interface OpenWork {
   } | null;
   /** Box orders in a customer's hands. */
   boxes: { data: { id: string; customer_name: string; boxes: number }[]; total: number } | null;
+  /** Box orders whose packing is on its way, or failed; null = not counted. */
+  packing: number | null;
+  packingFailed: number | null;
 }
 
 export type Decision = "approve" | "sendBack" | "stop";
@@ -124,12 +127,18 @@ export const partnerServicesApi = {
 
   async openWork(carrierId: string): Promise<OpenWork> {
     const client = createApiClient();
-    const [work, boxes] = await Promise.allSettled([
-      client.get<{ data: NonNullable<OpenWork["carrier"]> }>(`${carrier(carrierId)}/open-work`),
+    const orders = (state: string, limit: number) =>
       client.get<{ data: { id: string; customer_name: string; boxes: unknown[] }[]; total: number }>("/v1/box-orders", {
-        params: { carrier_id: carrierId, state: "with_customer", limit: 100, offset: 0 },
-      }),
+        params: { carrier_id: carrierId, state, limit, offset: 0 },
+      });
+    // Only the count is shown of the orders without their packing.
+    const [work, boxes, packing, packingFailed] = await Promise.allSettled([
+      client.get<{ data: NonNullable<OpenWork["carrier"]> }>(`${carrier(carrierId)}/open-work`),
+      orders("with_customer", 100),
+      orders("packing_ordered", 1),
+      orders("packing_failed", 1),
     ]);
+    const total = (read: typeof packing) => (read.status === "fulfilled" ? read.value.data.total : null);
     return {
       carrier: work.status === "fulfilled" ? work.value.data.data : null,
       boxes: boxes.status === "fulfilled"
@@ -138,6 +147,8 @@ export const partnerServicesApi = {
             total: boxes.value.data.total,
           }
         : null,
+      packing: total(packing),
+      packingFailed: total(packingFailed),
     };
   },
 
@@ -268,4 +279,10 @@ export const announceDecision = () => window.dispatchEvent(new Event(DECIDED));
 export function onDecision(listener: () => void): () => void {
   window.addEventListener(DECIDED, listener);
   return () => window.removeEventListener(DECIDED, listener);
+}
+
+/** Whether a YYYY-MM-DD last day is before today. */
+export function hasEnded(lastDay: string, today: Date): boolean {
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return lastDay.slice(0, 10) < `${today.getFullYear()}-${pad(today.getMonth() + 1)}-${pad(today.getDate())}`;
 }

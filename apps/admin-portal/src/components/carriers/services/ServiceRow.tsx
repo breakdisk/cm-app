@@ -6,7 +6,7 @@ import { NeonBadge } from "@/components/ui/neon-badge";
 import { button } from "@/components/dialog";
 import { cn } from "@/lib/design-system/cn";
 import {
-  blockers, canApprove, countryOf, decisions, driverWarning, endsSoon,
+  blockers, canApprove, hasEnded, countryOf, decisions, driverWarning, endsSoon,
   type Decision, type Details, type Problem, type ServiceDocument, type ServiceView,
 } from "@/lib/api/partner-services";
 import { DocumentRow, documentHeading } from "./DocumentRow";
@@ -120,7 +120,7 @@ export function ServiceRow({ view, problem, ...props }: RowProps & {
       )}
       {state !== "expired" && view.valid_until && (
         <p className={cn("text-sm", ending ? "text-amber-signal" : "text-white/60")}>
-          {t("proofEnds", { date: day(view.valid_until) })} {ending && t("renewSoon")}
+          {t(hasEnded(view.valid_until, today) ? "proofEnded" : "proofEnds", { date: day(view.valid_until) })} {ending && t("renewSoon")}
         </p>
       )}
       {view.closed_because === "pickup_not_open" && <p className="text-sm text-white/70">{t("needsPickup")}</p>}
@@ -141,6 +141,7 @@ export function ServiceRow({ view, problem, ...props }: RowProps & {
               key={`${d.country}-${d.code}`}
               id={documentHeading(service, d.code)}
               doc={d}
+              today={today}
               canReview={canReview}
               busy={busy}
               onApprove={() => props.onApproveDocument(view, d)}

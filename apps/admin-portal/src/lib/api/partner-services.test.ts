@@ -141,3 +141,36 @@ describe("open work", () => {
     expect(work.boxes).toBeNull();
   });
 });
+
+describe("box orders that still wait for their packing", () => {
+  const answer = (failing?: string) =>
+    client.get.mockImplementation(async (url, options) => {
+      if (url !== "/v1/box-orders") return { data: { data: { parcels: 0, truck_bookings: [], truck_bookings_total: 0 } } };
+      const { state } = (options as { params: { state: string } }).params;
+      if (state === failing) throw { status: 500 };
+      return { data: { data: [], total: state === "packing_ordered" ? 4 : state === "packing_failed" ? 2 : 0 } };
+    });
+
+  it("counts the packing on its way and the packing that failed", async () => {
+    answer();
+    const work = await api.partnerServicesApi.openWork("c1");
+    expect(work.packing).toBe(4);
+    expect(work.packingFailed).toBe(2);
+    expect(client.get).toHaveBeenCalledWith("/v1/box-orders", { params: { carrier_id: "c1", state: "packing_ordered", limit: 1, offset: 0 } });
+  });
+
+  it("does not read a failed request as none", async () => {
+    answer("packing_ordered");
+    const work = await api.partnerServicesApi.openWork("c1");
+    expect(work.packing).toBeNull();
+    expect(work.packingFailed).toBe(2);
+  });
+});
+
+describe("a last day that has passed", () => {
+  it("is before today, not today itself", () => {
+    const today = new Date(2027, 0, 2);
+    expect(api.hasEnded("2027-01-01", today)).toBe(true);
+    expect(api.hasEnded("2027-01-02", today)).toBe(false);
+  });
+});
