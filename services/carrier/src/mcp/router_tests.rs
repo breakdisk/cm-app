@@ -197,10 +197,24 @@ async fn manage_own_alone_cannot_book_or_cancel() {
 async fn a_partner_bound_token_cannot_reach_bookings_even_with_the_permission() {
     let h = harness();
     let t = h.token(&[permissions::CARRIERS_READ, permissions::CARRIERS_MANAGE], Some(Uuid::new_v4()));
-    for tool in ["track_carrier_shipment", "get_carrier_label", "book_carrier_shipment", "cancel_carrier_shipment"] {
+    for tool in ALL_TOOLS {
         let (s, _) = h.call(&t, tool, valid_args(tool)).await;
         assert_eq!(s, StatusCode::FORBIDDEN, "{tool}");
     }
+    assert!(h.calls().is_empty());
+}
+
+#[tokio::test]
+async fn a_partner_login_naming_no_partner_is_refused_too() {
+    let h = harness();
+    let claims = Claims::new(
+        Uuid::new_v4(), h.tenant, "t".into(), "enterprise".into(), "u@t.test".into(),
+        vec!["partner".into()], vec![permissions::CARRIERS_READ.into()], 300,
+    );
+    let t = h.jwt.issue_access_token(claims).expect("token");
+    assert!(h.list(&t).await.is_empty());
+    let (s, _) = h.call(&t, "get_carrier_rates", valid_args("get_carrier_rates")).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
     assert!(h.calls().is_empty());
 }
 

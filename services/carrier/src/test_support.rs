@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 use crate::application::services::{CarrierService, MarketplaceService, ShipmentDirectory, ShipmentOwner};
 use crate::domain::entities::{
-    BookingStatus, Carrier, CarrierId, MarketplaceBooking, SlaRecord, VehicleListing, ZoneSlaRow,
+    BookingStatus, Carrier, CarrierId, CarrierStatus, MarketplaceBooking, SlaRecord, VehicleListing, ZoneSlaRow,
 };
 use crate::domain::repositories::{
     BreachReasonRow, CarrierRepository, MarketplaceRepository, SlaRecordRepository,
@@ -39,7 +39,12 @@ impl CarrierRepository for Carriers {
         }))
     }
     async fn list(&self, _t: &TenantId, _l: i64, _o: i64) -> anyhow::Result<Vec<Carrier>> { Ok(vec![]) }
-    async fn list_active(&self, _t: &TenantId) -> anyhow::Result<Vec<Carrier>> { Ok(vec![]) }
+    async fn list_active(&self, t: &TenantId) -> anyhow::Result<Vec<Carrier>> {
+        Ok(self.0.lock().unwrap().iter()
+            .filter(|c| c.tenant_id == *t && c.status == CarrierStatus::Active)
+            .cloned()
+            .collect())
+    }
     async fn save(&self, c: &Carrier) -> anyhow::Result<()> {
         let mut all = self.0.lock().unwrap();
         all.retain(|x| x.id != c.id);

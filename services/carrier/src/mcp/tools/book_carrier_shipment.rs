@@ -181,7 +181,7 @@ mod tests {
     fn audit_row_takes_tenant_and_actor_from_the_token_never_from_arguments() {
         let ctx = McpContext {
             tenant_id: Uuid::new_v4(), actor_uid: Uuid::new_v4(),
-            permissions: vec![], partner_id: None, trace_id: "t".into(),
+            permissions: vec![], is_partner: false, trace_id: "t".into(),
         };
         let other_tenant = Uuid::new_v4();
         let args = json!({

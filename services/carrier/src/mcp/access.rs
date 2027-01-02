@@ -21,10 +21,9 @@
 //! real carrier, so they take the tenant-wide operator permission and never
 //! `carriers:manage-own`, which a partner holds.
 //!
-//! `partner_denied` tools act on a booking reference or tracking number
-//! through the tenant's own 3PL credentials. A partner is another carrier's
-//! operator: it may rate-shop (as over HTTP) but must not read or cancel the
-//! tenant's bookings.
+//! Every tool is `partner_denied`: they all use the tenant's own 3PL
+//! credentials, to quote its negotiated prices or to act on its bookings. A
+//! partner is another carrier's operator and gets neither.
 
 use logisticos_auth::rbac::permissions;
 
@@ -34,12 +33,12 @@ pub struct McpToolRule {
     pub tool: &'static str,
     /// The caller needs this permission (`*` satisfies any).
     pub permission: &'static str,
-    /// Refuse a partner-scoped token even if it holds `permission`.
+    /// Refuse a partner's login even if it holds `permission`.
     pub partner_denied: bool,
 }
 
 pub const MCP_TOOL_RULES: &[McpToolRule] = &[
-    McpToolRule { tool: "get_carrier_rates",       permission: permissions::CARRIERS_READ,   partner_denied: false },
+    McpToolRule { tool: "get_carrier_rates",       permission: permissions::CARRIERS_READ,   partner_denied: true  },
     McpToolRule { tool: "track_carrier_shipment",  permission: permissions::CARRIERS_READ,   partner_denied: true  },
     McpToolRule { tool: "get_carrier_label",       permission: permissions::CARRIERS_READ,   partner_denied: true  },
     McpToolRule { tool: "book_carrier_shipment",   permission: permissions::CARRIERS_MANAGE, partner_denied: true  },
@@ -80,7 +79,7 @@ pub fn authorize(ctx: &McpContext, tool: &str) -> Result<(), Denied> {
     if !ctx.has_permission(rule.permission) {
         return Err(Denied::MissingPermission { tool: rule.tool, permission: rule.permission });
     }
-    if rule.partner_denied && ctx.partner_id.is_some() {
+    if rule.partner_denied && ctx.is_partner {
         return Err(Denied::PartnerScoped { tool: rule.tool });
     }
     Ok(())
@@ -96,7 +95,7 @@ mod tests {
             tenant_id:   Uuid::new_v4(),
             actor_uid:   Uuid::new_v4(),
             permissions: perms.iter().map(|p| (*p).to_string()).collect(),
-            partner_id:  partner.then(Uuid::new_v4),
+            is_partner:  partner,
             trace_id:    "t".into(),
         }
     }
@@ -148,11 +147,10 @@ mod tests {
     }
 
     #[test]
-    fn a_partner_may_rate_shop_but_not_touch_bookings() {
+    fn a_partner_may_use_no_tool() {
         let c = ctx(&[permissions::CARRIERS_READ, permissions::CARRIERS_MANAGE], true);
-        assert_eq!(authorize(&c, "get_carrier_rates"), Ok(()));
-        for t in ["track_carrier_shipment", "get_carrier_label", "book_carrier_shipment", "cancel_carrier_shipment"] {
-            assert_eq!(authorize(&c, t), Err(Denied::PartnerScoped { tool: t }), "{t}");
+        for r in MCP_TOOL_RULES {
+            assert_eq!(authorize(&c, r.tool), Err(Denied::PartnerScoped { tool: r.tool }));
         }
     }
 

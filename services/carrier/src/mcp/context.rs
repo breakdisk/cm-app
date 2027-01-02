@@ -7,8 +7,9 @@ pub struct McpContext {
     pub tenant_id:   Uuid,
     pub actor_uid:   Uuid,
     pub permissions: Vec<String>,
-    /// Set when the token is bound to a partner (a carrier's own operator).
-    pub partner_id:  Option<Uuid>,
+    /// A partner's login (a carrier's own operator), whether or not the token
+    /// names which partner.
+    pub is_partner:  bool,
     pub trace_id:    String,
 }
 

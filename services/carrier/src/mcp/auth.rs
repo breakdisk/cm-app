@@ -1,6 +1,6 @@
 use axum::http::HeaderMap;
 use std::sync::Arc;
-use logisticos_auth::jwt::JwtService;
+use logisticos_auth::{jwt::JwtService, partner::PartnerScope};
 use super::context::McpContext;
 
 pub fn extract_context(headers: &HeaderMap, jwt: &Arc<JwtService>) -> Result<McpContext, String> {
@@ -15,12 +15,13 @@ pub fn extract_context(headers: &HeaderMap, jwt: &Arc<JwtService>) -> Result<Mcp
         .map_err(|e| format!("Invalid token: {e}"))?;
 
     let claims = data.claims;
+    let is_partner = claims.partner_scope() != PartnerScope::NotPartner;
 
     Ok(McpContext {
         tenant_id:   claims.tenant_id,
         actor_uid:   claims.user_id,
         permissions: claims.permissions,
-        partner_id:  claims.pid,
+        is_partner,
         trace_id:    uuid::Uuid::new_v4().to_string(),
     })
 }
