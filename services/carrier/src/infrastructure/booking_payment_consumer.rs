@@ -401,7 +401,7 @@ mod tests {
             .unwrap();
 
         let repo: Arc<dyn MarketplaceRepository> = market.clone();
-        let svc = Arc::new(MarketplaceService::new(market.clone(), noop_kafka()));
+        let svc = Arc::new(MarketplaceService::new(market.clone(), noop_kafka(), crate::test_support::open_gate()));
         let (_stop, shutdown) = watch::channel(false);
         let consumer = tokio::spawn(async move {
             start_booking_payment_consumer(&brokers, "t", repo, None, svc, shutdown).await

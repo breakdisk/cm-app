@@ -93,7 +93,10 @@ pub fn ensure_type_fits_profile(
             doc_type.code, profile.entity_type,
         )));
     }
-    if !doc_type.jurisdiction.eq_ignore_ascii_case(&profile.jurisdiction) {
+    // A partner may work in more than one country, as in its own upload.
+    if profile.entity_type != "partner"
+        && !doc_type.jurisdiction.eq_ignore_ascii_case(&profile.jurisdiction)
+    {
         return Err(AppError::Validation(format!(
             "Document type '{}' is for jurisdiction {}, but this profile is in {}.",
             doc_type.code, doc_type.jurisdiction, profile.jurisdiction,
@@ -133,6 +136,21 @@ pub fn check_expiry(
         )),
         Some(_) => Ok(()),
     }
+}
+
+/// What staff uploading for a partner must also meet, as the partner's own
+/// upload does. Other kinds of profile are not checked here.
+pub fn check_partner_upload(
+    profile: &ComplianceProfile,
+    t:       &DocumentType,
+    req:     &UploadDocumentRequest,
+    today:   NaiveDate,
+) -> Result<(), AppError> {
+    if profile.entity_type != "partner" {
+        return Ok(());
+    }
+    ensure_partner_type(t)?;
+    check_expiry(t, parse_date(req.expiry_date.clone())?, today)
 }
 
 /// Resolve the named type and prove it fits the profile, in one step so a
@@ -412,6 +430,39 @@ mod tests {
     fn a_driver_document_type_is_refused_for_a_partner() {
         assert!(ensure_partner_type(&driver_type()).is_err());
         assert!(ensure_partner_type(&partner_type(true)).is_ok());
+    }
+
+    #[test]
+    fn staff_uploading_for_a_partner_need_the_end_date() {
+        let today = date("2027-01-02");
+        let partner = ComplianceProfile { entity_type: "partner".into(), ..driver_profile("UAE") };
+        let ends = |expiry: Option<&str>| UploadDocumentRequest {
+            expiry_date: expiry.map(str::to_owned),
+            ..req()
+        };
+        let check = |profile, t: &DocumentType, expiry| check_partner_upload(profile, t, &ends(expiry), today);
+
+        for bad in [None, Some("2027-01-01"), Some("01/05/2027")] {
+            assert!(matches!(check(&partner, &partner_type(true), bad), Err(AppError::Validation(_))), "{bad:?}");
+        }
+        assert!(check(&partner, &partner_type(true), Some("2027-01-02")).is_ok());
+        assert!(check(&partner, &partner_type(false), None).is_ok());
+        assert!(check(&partner, &driver_type(), Some("2030-01-01")).is_err());
+        // A driver's profile is judged as before.
+        assert!(check(&driver_profile("UAE"), &driver_type(), None).is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_partners_documents_of_another_country_are_accepted() {
+        // A partner may work in more than one; the profile keeps its first.
+        let partner = ComplianceProfile { entity_type: "partner".into(), ..driver_profile("PH") };
+        let uae = partner_type(true);
+        let not_for_partners = dtype("UAE_DRIVING_LICENSE", "UAE", &["driver"]);
+        let repo = Types(Mutex::new(vec![uae.clone(), not_for_partners.clone()]));
+        let got = resolve_type_for_profile(&repo, &partner, Some(uae.id), None).await.expect("fits");
+        assert_eq!(got.id, uae.id);
+        let refused = resolve_type_for_profile(&repo, &partner, Some(not_for_partners.id), None).await;
+        assert!(matches!(refused, Err(AppError::Validation(_))));
     }
 
     #[tokio::test]

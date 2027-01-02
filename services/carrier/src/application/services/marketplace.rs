@@ -7,11 +7,13 @@ use uuid::Uuid;
 
 use logisticos_errors::{AppError, AppResult};
 
+use crate::application::services::service_gate::ServiceGate;
 use crate::domain::{
     entities::{
         BookingPaymentMethod, BookingPaymentStatus, BookingStatus, CompletionSource, DisputeOutcome, ListingStatus,
         MarketplaceBooking, SizeClass, VehicleListing,
     },
+    partner_services::Service,
     repositories::{CarrierRepository, MarketplaceRepository},
 };
 
@@ -458,6 +460,9 @@ pub struct MarketplaceService {
     shipments: Option<Arc<dyn ShipmentDirectory>>,
     /// Source of the carrier's `contact_email` for event refs.
     carriers: Option<Arc<dyn CarrierRepository>>,
+    /// Asked before a partner's listing is shown or booked. Not optional, so
+    /// no wiring can skip the check by leaving it out.
+    gate: Arc<ServiceGate>,
     /// Hours after delivery a merchant may still dispute. Always within the
     /// bound `sanitize_dispute_window_hours` enforces.
     dispute_window_hours: i64,
@@ -466,7 +471,11 @@ pub struct MarketplaceService {
 }
 
 impl MarketplaceService {
-    pub fn new(repo: Arc<dyn MarketplaceRepository>, kafka: Arc<KafkaProducer>) -> Self {
+    pub fn new(
+        repo: Arc<dyn MarketplaceRepository>,
+        kafka: Arc<KafkaProducer>,
+        gate: Arc<ServiceGate>,
+    ) -> Self {
         Self {
             repo,
             kafka,
@@ -476,6 +485,7 @@ impl MarketplaceService {
             dispatch: None,
             shipments: None,
             carriers: None,
+            gate,
             dispute_window_hours: crate::config::DEFAULT_DISPUTE_WINDOW_HOURS,
             #[cfg(test)]
             published: std::sync::Mutex::new(Vec::new()),
@@ -489,6 +499,12 @@ impl MarketplaceService {
 
     pub fn with_shipments(mut self, d: Arc<dyn ShipmentDirectory>) -> Self {
         self.shipments = Some(d);
+        self
+    }
+
+    #[cfg(test)]
+    pub fn with_gate(mut self, gate: Arc<ServiceGate>) -> Self {
+        self.gate = gate;
         self
     }
 
@@ -739,10 +755,20 @@ impl MarketplaceService {
             // is a 400 and not an empty result that reads as "nothing available".
             SizeClass::from_str(sc).map_err(|e| AppError::BusinessRule(e.to_string()))?;
         }
-        self.repo
-            .find_available_listings(tenant_id, min_weight_kg.max(0.0), size_class, Utc::now(), limit.clamp(1, 100))
+        // Filtered inside the query, so hidden listings do not use up the limit.
+        let only = self.gate.only(tenant_id, Service::Freight).await?;
+        let listings = self.repo
+            .find_available_listings(
+                tenant_id, min_weight_kg.max(0.0), size_class, Utc::now(), limit.clamp(1, 100), only.as_deref(),
+            )
             .await
-            .map_err(AppError::internal)
+            .map_err(AppError::internal)?;
+        // Report mode hid nothing: note whose listings it would have.
+        if only.is_none() {
+            let partners: Vec<Uuid> = listings.iter().map(|l| l.carrier_id).collect();
+            self.gate.keep(tenant_id, Service::Freight, &partners, "listings").await?;
+        }
+        Ok(listings)
     }
 
     /// Place a booking against a listing.
@@ -788,6 +814,17 @@ impl MarketplaceService {
                 requested: cmd.cargo_weight_kg,
                 max: listing.max_weight_kg,
             });
+        }
+
+        // New work only for an open partner, asked before anything is held or
+        // written. A booking already made is never asked about again.
+        let open = self
+            .gate
+            .keep(tenant_id, Service::Freight, &[listing.carrier_id], "booking")
+            .await
+            .map_err(anyhow::Error::from)?;
+        if !open.contains(&listing.carrier_id) {
+            return Err(BookingError::Unavailable(cmd.listing_id));
         }
 
         // Fail closed: without dispatch there is no way to reserve the shipment,
@@ -1936,9 +1973,14 @@ mod booking_tests {
         async fn update_listing(&self, _l: &VehicleListing) -> anyhow::Result<()> { Ok(()) }
         async fn delete_listing(&self, _id: Uuid) -> anyhow::Result<bool> { Ok(true) }
         async fn find_available_listings(
-            &self, _t: Uuid, _w: f32, _s: Option<&str>, _at: DateTime<Utc>, _l: i64,
+            &self, _t: Uuid, _w: f32, _s: Option<&str>, _at: DateTime<Utc>, limit: i64, only: Option<&[Uuid]>,
         ) -> anyhow::Result<Vec<VehicleListing>> {
-            Ok(self.listings.lock().unwrap().clone())
+            // As the SQL: the carriers asked for, cheapest first, then the limit.
+            let mut all = self.listings.lock().unwrap().clone();
+            all.retain(|l| only.is_none_or(|ids| ids.contains(&l.carrier_id)));
+            all.sort_by_key(|l| (l.base_price_cents, l.per_km_cents));
+            all.truncate(usize::try_from(limit).unwrap_or(0));
+            Ok(all)
         }
         async fn create_booking(&self, b: &MarketplaceBooking) -> anyhow::Result<()> {
             if self.fail_create.load(std::sync::atomic::Ordering::SeqCst) {
@@ -2232,7 +2274,7 @@ mod booking_tests {
         payments: Option<Arc<FakePayments>>,
         dispatch: Option<Arc<crate::test_support::FakeDispatch>>,
     ) -> MarketplaceService {
-        let mut svc = MarketplaceService::new(repo, noop_kafka())
+        let mut svc = MarketplaceService::new(repo, noop_kafka(), crate::test_support::open_gate())
             .with_shipments(Arc::new(crate::test_support::FakeDirectory::default()));
         if let Some(d) = dispatch { svc = svc.with_dispatch(d); }
         match payments {
@@ -2309,7 +2351,7 @@ mod booking_tests {
         let l = listing(tenant);
         let repo = FakeRepo::with_listing(l.clone());
         let d = Arc::new(FakeDispatch::default());
-        let svc = MarketplaceService::new(repo.clone(), noop_kafka()).with_dispatch(d.clone());
+        let svc = MarketplaceService::new(repo.clone(), noop_kafka(), crate::test_support::open_gate()).with_dispatch(d.clone());
         let r = svc
             .create_booking(tenant, Uuid::new_v4(), true, None, cmd(l.id, BookingPaymentMethod::Invoice))
             .await;
@@ -2358,6 +2400,107 @@ mod booking_tests {
         let (r, repo, d, svc) = book_answering(answer, tenant, user, false).await;
         assert!(matches!(r, Err(BookingError::DirectoryUnavailable)), "{r:?}");
         assert_nothing_happened(&repo, &d, &svc);
+    }
+
+    // ── Only open partners bring listings ─────────────────────────────────
+
+    use crate::test_support::PartnerServices;
+
+    /// A gate over `listings`' partners, all open for freight.
+    fn freight_gate(
+        listings: &[VehicleListing], enforce: bool,
+    ) -> (Arc<PartnerServices>, Arc<ServiceGate>) {
+        let services = Arc::new(PartnerServices::default());
+        for l in listings {
+            services.add_partner(l.tenant_id, l.carrier_id, &[Service::Freight]);
+        }
+        (services.clone(), Arc::new(ServiceGate::new(services, enforce)))
+    }
+
+    #[tokio::test]
+    async fn a_hidden_listing_does_not_use_up_the_limit() {
+        let tenant = Uuid::new_v4();
+        let cheap = listing(tenant);
+        let mut dear = listing(tenant);
+        dear.base_price_cents += 100;
+        let repo = FakeRepo::with_listing(cheap.clone());
+        repo.listings.lock().unwrap().push(dear.clone());
+
+        for (enforce, first) in [(true, dear.id), (false, cheap.id)] {
+            let (services, gate) = freight_gate(&[cheap.clone(), dear.clone()], enforce);
+            services.stop(cheap.carrier_id, Service::Freight);
+            let svc = service(repo.clone(), None).with_gate(gate);
+            let found = svc.find_available_listings(tenant, 0.0, None, 1).await.unwrap();
+            assert_eq!(found.iter().map(|l| l.id).collect::<Vec<_>>(), vec![first], "enforce {enforce}");
+            // One question for all partners, however many listings.
+            assert_eq!(services.reads.load(std::sync::atomic::Ordering::SeqCst), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_listing_of_a_closed_partner_cannot_be_booked() {
+        let tenant = Uuid::new_v4();
+        let l = listing(tenant);
+        for enforce in [true, false] {
+            let (services, gate) = freight_gate(std::slice::from_ref(&l), enforce);
+            services.stop(l.carrier_id, Service::Freight);
+            let repo = FakeRepo::with_listing(l.clone());
+            let d = Arc::new(FakeDispatch::default());
+            let svc = service_d(repo.clone(), Some(Arc::new(FakePayments::default())), Some(d.clone()))
+                .with_gate(gate);
+            let r = book(&svc, tenant, Uuid::new_v4(), None, cmd(l.id, BookingPaymentMethod::Online)).await;
+            if enforce {
+                assert!(matches!(r, Err(BookingError::Unavailable(id)) if id == l.id), "{r:?}");
+                assert_nothing_happened(&repo, &d, &svc);
+            } else {
+                r.expect("report mode refuses nothing");
+                assert_eq!(d.holds.lock().unwrap().len(), 1);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_booking_made_earlier_can_still_be_accepted_and_delivered() {
+        let tenant = Uuid::new_v4();
+        let l = listing(tenant);
+        let (services, gate) = freight_gate(std::slice::from_ref(&l), true);
+        let svc = service(FakeRepo::with_listing(l.clone()), Some(Arc::new(FakePayments::default())))
+            .with_gate(gate);
+        let placed = book(&svc, tenant, Uuid::new_v4(), None, cmd(l.id, BookingPaymentMethod::Invoice))
+            .await
+            .unwrap();
+
+        services.stop(l.carrier_id, Service::Freight);
+        services.reads_fail.store(true, std::sync::atomic::Ordering::SeqCst);
+        let id = placed.booking.id;
+        svc.accept_booking(id, l.carrier_id, AcceptBookingInput::default()).await.expect("accept");
+        let input = RecordPickupInput { picked_up_by: None, pickup_notes: None };
+        svc.record_pickup(id, l.carrier_id, input).await.expect("pickup");
+        let done = svc.deliver_by_portal(id, l.carrier_id, DeliverBookingInput::default()).await.expect("deliver");
+        assert_eq!(done.status, BookingStatus::Delivered);
+    }
+
+    #[tokio::test]
+    async fn a_check_that_cannot_be_made_stops_new_work_only_when_enforcing() {
+        let tenant = Uuid::new_v4();
+        let l = listing(tenant);
+        for enforce in [true, false] {
+            let (services, gate) = freight_gate(std::slice::from_ref(&l), enforce);
+            services.reads_fail.store(true, std::sync::atomic::Ordering::SeqCst);
+            let repo = FakeRepo::with_listing(l.clone());
+            let d = Arc::new(FakeDispatch::default());
+            let svc = service_d(repo.clone(), None, Some(d.clone())).with_gate(gate);
+            let found = svc.find_available_listings(tenant, 0.0, None, 10).await;
+            let booked = book(&svc, tenant, Uuid::new_v4(), None, cmd(l.id, BookingPaymentMethod::Invoice)).await;
+            if enforce {
+                assert!(matches!(found, Err(AppError::Internal(_))), "{found:?}");
+                assert!(matches!(booked, Err(BookingError::Other(_))), "{booked:?}");
+                assert_nothing_happened(&repo, &d, &svc);
+            } else {
+                assert_eq!(found.unwrap().len(), 1);
+                booked.expect("booked");
+            }
+        }
     }
 
     // ── Dispatch hold ─────────────────────────────────────────────────────

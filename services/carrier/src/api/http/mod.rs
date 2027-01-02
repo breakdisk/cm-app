@@ -1,5 +1,5 @@
 use axum::{
-    extract::{Multipart, Path, Query, State},
+    extract::{DefaultBodyLimit, Multipart, Path, Query, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Json},
     routing::{get, post, put},
@@ -29,10 +29,13 @@ pub mod admin_marketplace;
 pub mod box_offers;
 pub mod box_rates;
 pub mod internal_quote;
+pub mod partner_services;
 #[cfg(test)]
 mod box_rates_tests;
 #[cfg(test)]
 mod partner_identity_tests;
+#[cfg(test)]
+mod partner_services_tests;
 
 // ── Carrier authorization helpers ─────────────────────────────────────────────
 //
@@ -135,6 +138,25 @@ pub fn router() -> Router<AppState> {
         .route("/v1/carriers/:id/members",                     post(link_member))
         .route("/v1/carriers/:id/compliance-documents",        post(upload_compliance_document))
         .route("/v1/carriers/:id/balikbayan-rates",            get(box_rates::get_box_rates).put(box_rates::put_box_rates))
+        // The services a partner applies for
+        .route("/v1/carriers/:id/services",                    get(partner_services::list_services))
+        .route("/v1/carriers/:id/services/:service",           put(partner_services::save_service)
+                                                        .layer(DefaultBodyLimit::max(partner_services::MAX_BODY_BYTES)))
+        .route("/v1/carriers/:id/services/:service/pause",     post(partner_services::pause_service)
+                                                        .layer(DefaultBodyLimit::max(partner_services::MAX_BODY_BYTES)))
+        .route("/v1/carriers/:id/services/:service/resume",    post(partner_services::resume_service)
+                                                        .layer(DefaultBodyLimit::max(partner_services::MAX_BODY_BYTES)))
+        .route("/v1/carriers/:id/services/:service/events",    get(partner_services::list_service_events))
+        // The company's decisions about them
+        .route("/v1/carriers/:id/services/:service/approve",   post(partner_services::approve_service)
+                                                        .layer(DefaultBodyLimit::max(partner_services::MAX_BODY_BYTES)))
+        .route("/v1/carriers/:id/services/:service/send-back", post(partner_services::send_back_service)
+                                                        .layer(DefaultBodyLimit::max(partner_services::MAX_BODY_BYTES)))
+        .route("/v1/carriers/:id/services/:service/stop",      post(partner_services::stop_service)
+                                                        .layer(DefaultBodyLimit::max(partner_services::MAX_BODY_BYTES)))
+        .route("/v1/carriers/service-applications",            get(partner_services::list_applications))
+        .route("/v1/carriers/open-for/:service",               get(partner_services::list_open_partners))
+        .route("/v1/carriers/:id/open-work",                   get(partner_services::list_open_work))
         // SLA reporting
         .route("/v1/carriers/:id/sla-summary",                 get(sla_summary))
         .route("/v1/carriers/:id/sla-history",                 get(sla_history))
@@ -164,7 +186,7 @@ pub fn router() -> Router<AppState> {
         .route("/v1/marketplace/bookings/:booking_id/reject",  post(reject_booking))
         .route("/v1/marketplace/bookings/:booking_id/pickup",  post(record_pickup))
         .route("/v1/marketplace/bookings/:booking_id/deliver", post(deliver_booking))
-        // Internal — called by dispatch when allocating a carrier to a shipment.
+        // Internal, for allocating a carrier to a shipment. Nothing calls it.
         // JWT-protected like the rest of router(); body tenant_id must match it.
         .route("/v1/internal/sla-records",                     post(create_sla_record))
 }
@@ -186,7 +208,9 @@ pub fn internal_router() -> Router<AppState> {
         .route("/v1/internal/box-offers", post(box_offers::internal_box_offers))
         // The boxes a partner sells before shipping, and one card version's sizes.
         .route("/v1/internal/packing-offers", post(box_offers::internal_packing_offers))
-        .route("/v1/internal/carriers/:carrier_id/box-sizes", get(box_offers::internal_box_sizes)))
+        .route("/v1/internal/carriers/:carrier_id/box-sizes", get(box_offers::internal_box_sizes))
+        // Called by hub-ops: may this partner be given this kind of work.
+        .route("/v1/internal/carriers/:carrier_id/services/:service", get(partner_services::internal_open_for)))
 }
 
 /// Unauthenticated webhook routes — 3PL systems authenticate with a per-carrier
@@ -468,8 +492,8 @@ async fn breach_reasons(
 
 // ── Internal endpoints ────────────────────────────────────────────────────────
 
-/// Body for `POST /v1/internal/sla-records` — sent by dispatch when it allocates
-/// a carrier to a shipment. The route sits inside the JWT-protected `router()`;
+/// Body for `POST /v1/internal/sla-records`, which allocates a carrier to a
+/// shipment. The route sits inside the JWT-protected `router()`;
 /// `tenant_id` stays in the body for request-shape compatibility but must equal
 /// the caller's tenant.
 #[derive(Debug, Deserialize)]
@@ -501,7 +525,9 @@ fn ensure_body_tenant(body_tenant: Uuid, claims_tenant: Uuid, carrier_id: Uuid) 
 
 /// POST /v1/internal/sla-records
 /// Creates a per-shipment SLA commitment record and emits `carrier.allocated`.
-/// Called by dispatch immediately after carrier selection.
+/// It has no caller (the hub consumer uses the service, not this route). This
+/// is new work that is not checked here: whoever adds a caller must first check
+/// that the partner's service is open.
 async fn create_sla_record(
     State(state): State<AppState>,
     claims: AuthClaims,
@@ -1018,7 +1044,7 @@ mod booking_route_tests {
             carriers.clone(), market.clone(), AdapterRegistry::new(), "test-secret", None,
         );
         state.marketplace_svc = Arc::new(
-            MarketplaceService::new(market.clone(), noop_kafka())
+            MarketplaceService::new(market.clone(), noop_kafka(), crate::test_support::open_gate())
                 .with_dispatch(dispatch.clone())
                 .with_shipments(FakeDirectory::answering(answer)),
         );

@@ -8,7 +8,7 @@ use logisticos_events::producer::KafkaProducer;
 
 use crate::{
     api::{http, middleware::propagate_request_id},
-    application::services::{CarrierService, MarketplaceService},
+    application::services::{service_gate::ServiceGate, CarrierService, MarketplaceService},
     config::Config,
     infrastructure::{
         adapters::{
@@ -21,7 +21,7 @@ use crate::{
             aramex::AramexAdapter,
         },
         cache::CachedCarrierRepository,
-        db::{PgBoxRateRepository, PgCarrierBookingRepository, PgCarrierRepository, PgMarketplaceRepository, PgSlaRecordRepository},
+        db::{PgBoxRateRepository, PgCarrierBookingRepository, PgCarrierRepository, PgMarketplaceRepository, PgPartnerServiceRepository, PgSlaRecordRepository},
         messaging::{start_allocation_booking_worker, start_delivery_consumer, CarrierPublisher},
         storage::{S3StorageAdapter, StorageAdapter},
     },
@@ -85,9 +85,14 @@ pub async fn run() -> anyhow::Result<()> {
         Arc::clone(&publisher),
         external_client,
     ));
+    let partner_services: Arc<dyn crate::infrastructure::db::PartnerServiceRepository> =
+        Arc::new(PgPartnerServiceRepository::new(pool.clone()));
+    let gate = Arc::new(ServiceGate::new(Arc::clone(&partner_services), cfg.partner_services.enforce));
+
     let marketplace_svc_inner = MarketplaceService::new(
         Arc::clone(&marketplace_repo) as Arc<dyn crate::domain::repositories::MarketplaceRepository>,
         Arc::clone(&kafka_producer),
+        Arc::clone(&gate),
     );
     // Online booking payment. Absent config leaves `payments: None`, which
     // refuses `payment_method: "online"` with a clear business-rule error and
@@ -369,6 +374,33 @@ pub async fn run() -> anyhow::Result<()> {
     ));
     tokio::spawn(Arc::clone(&stores).run_sweeper(shutdown_rx.clone()));
 
+    let partner_documents: Arc<dyn crate::infrastructure::compliance_client::PartnerDocuments> =
+        Arc::new(crate::infrastructure::compliance_client::ComplianceClient::new(
+            cfg.services.compliance_url.clone(),
+            logisticos_auth::internal::secret(),
+        ));
+
+    // A later decision on a partner's document reaches the services approved on
+    // it: from compliance's event, and daily in case one was lost.
+    {
+        let brokers  = cfg.kafka.brokers.clone();
+        let group_id = cfg.kafka.group_id.clone();
+        let repo     = Arc::clone(&partner_services);
+        let docs     = Arc::clone(&partner_documents);
+        tokio::spawn(async move {
+            if let Err(e) = crate::infrastructure::partner_document_consumer::start_partner_document_consumer(
+                &brokers, &group_id, repo, docs,
+            ).await {
+                tracing::error!("Partner-document consumer exited with error: {e}");
+            }
+        });
+    }
+    tokio::spawn(crate::application::services::proof_refresh::run_daily(
+        Arc::clone(&partner_services),
+        Arc::clone(&partner_documents),
+        shutdown_rx.clone(),
+    ));
+
     let state = AppState {
         carrier_svc,
         marketplace_svc,
@@ -377,6 +409,9 @@ pub async fn run() -> anyhow::Result<()> {
         storage,
         booking_repo: Some(booking_repo as Arc<dyn crate::infrastructure::db::CarrierBookingStore>),
         box_rates: Arc::new(PgBoxRateRepository::new(pool.clone())),
+        partner_services,
+        partner_documents,
+        gate,
         identity: Arc::new(crate::infrastructure::identity_client::IdentityClient::new(
             cfg.services.identity_url.clone(),
             logisticos_auth::internal::secret(),

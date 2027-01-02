@@ -6,11 +6,13 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use chrono::Utc;
 use logisticos_auth::jwt::JwtService;
+use logisticos_errors::{AppError, AppResult};
 use logisticos_events::producer::KafkaProducer;
 use logisticos_types::TenantId;
 use uuid::Uuid;
 
 use crate::application::services::{CarrierService, MarketplaceService, ShipmentDirectory, ShipmentOwner};
+use crate::application::services::service_gate::ServiceGate;
 use crate::domain::entities::{
     BookingStatus, Carrier, CarrierId, CarrierStatus, MarketplaceBooking, SlaRecord, VehicleListing, ZoneSlaRow,
 };
@@ -18,10 +20,17 @@ use crate::domain::repositories::{
     BreachReasonRow, CarrierRepository, MarketplaceRepository, SlaRecordRepository,
 };
 use crate::infrastructure::adapters::AdapterRegistry;
+use crate::infrastructure::compliance_client::{PartnerDocument, PartnerDocuments};
 use crate::infrastructure::identity_client::IdentityClient;
 use crate::infrastructure::{external::ExternalCarrierClient, messaging::CarrierPublisher};
 use crate::domain::box_rates::BoxRates;
-use crate::infrastructure::db::{BoxRateRepository, CarrierBookingRecord, CarrierBookingStore, StoredBoxRates};
+use crate::domain::partner_services::{Country, Facts, PartnerService, ProofRule, Service, ServiceEvent, Status};
+use crate::infrastructure::db::partner_service_repo::{
+    reason_of_move, Application, OpenWork, LIST_LIMIT,
+};
+use crate::infrastructure::db::{
+    BoxRateRepository, CarrierBookingRecord, CarrierBookingStore, PartnerServiceRepository, StoredBoxRates,
+};
 use crate::AppState;
 
 #[derive(Default)]
@@ -251,7 +260,7 @@ impl MarketplaceRepository for Market {
     async fn update_listing(&self, _l: &VehicleListing) -> anyhow::Result<()> { Ok(()) }
     async fn delete_listing(&self, _id: Uuid) -> anyhow::Result<bool> { Ok(true) }
     async fn find_available_listings(
-        &self, _t: Uuid, _w: f32, _s: Option<&str>, _at: chrono::DateTime<Utc>, _l: i64,
+        &self, _t: Uuid, _w: f32, _s: Option<&str>, _at: chrono::DateTime<Utc>, _l: i64, _only: Option<&[Uuid]>,
     ) -> anyhow::Result<Vec<VehicleListing>> { Ok(vec![]) }
     async fn create_booking(&self, b: &MarketplaceBooking) -> anyhow::Result<()> {
         self.bookings.lock().unwrap().push(b.clone());
@@ -503,11 +512,214 @@ impl BoxRateRepository for BoxRateCards {
     }
 }
 
+/// Partners' services, with the SQL's version and tenant rules. Seed
+/// `partners` (`services` is filled from `rows`) and `rules` as a test needs.
+/// A MicroHub or an unknown carrier is one that is not in `partners`.
+#[derive(Default)]
+pub struct PartnerServices {
+    pub partners: Mutex<Vec<(Uuid, Facts)>>,
+    pub rows:     Mutex<Vec<PartnerService>>,
+    /// `(tenant, carrier, service, entry)`.
+    pub history:  Mutex<Vec<(Uuid, Uuid, Service, ServiceEvent)>>,
+    pub rules:    Mutex<Vec<(Service, Country, ProofRule)>>,
+    /// `(tenant, carrier, work)`; a partner without an entry has none.
+    pub work:     Mutex<Vec<(Uuid, Uuid, OpenWork)>>,
+    /// Every read fails once something has been saved -- a database blip.
+    pub reads_fail_after_save: std::sync::atomic::AtomicBool,
+    /// Every `facts` read fails -- compliance with the rule cannot be known.
+    pub reads_fail: std::sync::atomic::AtomicBool,
+    /// How often `facts` was asked.
+    pub reads:    std::sync::atomic::AtomicUsize,
+    /// The next N `save` calls find the version old.
+    pub lose_saves: std::sync::atomic::AtomicUsize,
+    /// How often `carriers_with_proof` was asked.
+    pub sweeps: std::sync::atomic::AtomicUsize,
+}
+
+impl PartnerServices {
+    /// An active partner of `tenant`, with a price card and these services approved.
+    pub fn add_partner(&self, tenant: Uuid, carrier: Uuid, approved: &[Service]) {
+        self.partners.lock().unwrap().push((tenant, Facts {
+            carrier_id: carrier, name: "Partner".into(), active: true, has_price_card: true, services: vec![],
+        }));
+        self.rows.lock().unwrap().extend(approved.iter().map(|&service| PartnerService {
+            status: Status::Approved,
+            version: 1,
+            ..PartnerService::new(tenant, carrier, service)
+        }));
+    }
+
+    /// The company stops one of the partner's services.
+    pub fn stop(&self, carrier: Uuid, service: Service) {
+        for row in self.rows.lock().unwrap().iter_mut() {
+            if row.carrier_id == carrier && row.service == service {
+                row.status = Status::Stopped;
+            }
+        }
+    }
+
+    fn readable(&self) -> anyhow::Result<()> {
+        if self.reads_fail_after_save.load(std::sync::atomic::Ordering::SeqCst)
+            && !self.history.lock().unwrap().is_empty()
+        {
+            anyhow::bail!("connection reset by peer");
+        }
+        Ok(())
+    }
+
+    fn is_partner(&self, tenant: Uuid, carrier: Uuid) -> bool {
+        self.partners.lock().unwrap().iter().any(|(t, f)| *t == tenant && f.carrier_id == carrier)
+    }
+}
+
+#[async_trait]
+impl PartnerServiceRepository for PartnerServices {
+    async fn facts(&self, t: Uuid, c: Option<Uuid>) -> anyhow::Result<Vec<Facts>> {
+        self.readable()?;
+        self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if self.reads_fail.load(std::sync::atomic::Ordering::SeqCst) {
+            anyhow::bail!("connection reset by peer");
+        }
+        let rows = self.rows.lock().unwrap();
+        Ok(self.partners.lock().unwrap().iter()
+            .filter(|(pt, f)| *pt == t && c.is_none_or(|c| f.carrier_id == c))
+            .map(|(_, f)| Facts {
+                services: rows.iter().filter(|s| s.tenant_id == t && s.carrier_id == f.carrier_id).cloned().collect(),
+                ..f.clone()
+            })
+            .collect())
+    }
+    async fn save(&self, next: &PartnerService, expected: i32, action: &str, by: Uuid) -> anyhow::Result<bool> {
+        if take_one(&self.lose_saves) {
+            return Ok(false);
+        }
+        let mut rows = self.rows.lock().unwrap();
+        let at = rows.iter().position(|s| s.carrier_id == next.carrier_id && s.service == next.service);
+        let current = at.map(|i| &rows[i]);
+        if current.map_or(0, |s| s.version) != expected || current.is_some_and(|s| s.tenant_id != next.tenant_id) {
+            return Ok(false);
+        }
+        if expected == 0 && !self.is_partner(next.tenant_id, next.carrier_id) {
+            return Ok(false);
+        }
+        let reason = reason_of_move(current, next).map(str::to_owned);
+        let before = current.map(serde_json::to_value).transpose()?;
+        self.history.lock().unwrap().push((next.tenant_id, next.carrier_id, next.service, ServiceEvent {
+            version: next.version,
+            action: action.to_owned(),
+            reason,
+            actor_id: by,
+            before,
+            after: serde_json::to_value(next)?,
+            created_at: Utc::now(),
+        }));
+        match at {
+            Some(i) => rows[i] = next.clone(),
+            None => rows.push(next.clone()),
+        }
+        Ok(true)
+    }
+    async fn events(&self, t: Uuid, c: Uuid, service: Service) -> anyhow::Result<Vec<ServiceEvent>> {
+        if !self.is_partner(t, c) {
+            return Ok(vec![]);
+        }
+        Ok(self.history.lock().unwrap().iter()
+            .filter(|(ht, hc, hs, _)| *ht == t && *hc == c && *hs == service)
+            .map(|(_, _, _, e)| e.clone())
+            .collect())
+    }
+    async fn proof_rules(&self, service: Service, country: Country) -> anyhow::Result<Vec<ProofRule>> {
+        self.readable()?;
+        Ok(self.rules.lock().unwrap().iter()
+            .filter(|(s, c, _)| *s == service && *c == country)
+            .map(|(_, _, r)| r.clone())
+            .collect())
+    }
+    async fn waiting(&self, t: Uuid) -> anyhow::Result<(Vec<Application>, i64)> {
+        let partners = self.partners.lock().unwrap();
+        let mut all: Vec<Application> = self.rows.lock().unwrap().iter()
+            .filter(|s| s.tenant_id == t && (s.status == Status::Submitted
+                || (s.status == Status::Approved && s.pending_details.is_some())))
+            .filter_map(|s| {
+                let (_, partner) = partners.iter().find(|(pt, f)| *pt == t && f.carrier_id == s.carrier_id)?;
+                Some(Application {
+                    carrier_id:   s.carrier_id,
+                    carrier_name: partner.name.clone(),
+                    service:      s.service,
+                    submitted_at: s.submitted_at,
+                    is_change:    s.status == Status::Approved,
+                })
+            })
+            .collect();
+        // As the SQL orders: a missing time last, then the service's stored word.
+        all.sort_by_cached_key(|a| {
+            let service = serde_json::to_value(a.service).ok().and_then(|v| v.as_str().map(str::to_owned));
+            (a.submitted_at.is_none(), a.submitted_at, a.carrier_id, service)
+        });
+        let total = i64::try_from(all.len())?;
+        Ok((page(all, LIST_LIMIT, 0), total))
+    }
+    async fn carriers_with_proof(&self) -> anyhow::Result<Vec<(Uuid, Uuid)>> {
+        self.sweeps.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let mut pairs: Vec<(Uuid, Uuid)> = self.rows.lock().unwrap().iter()
+            .filter(|s| s.status == Status::Approved && !s.proof.is_empty())
+            .map(|s| (s.tenant_id, s.carrier_id))
+            .collect();
+        pairs.sort_unstable();
+        pairs.dedup();
+        Ok(pairs)
+    }
+    async fn open_work(&self, t: Uuid, c: Uuid) -> anyhow::Result<OpenWork> {
+        Ok(self.work.lock().unwrap().iter()
+            .find(|(wt, wc, _)| *wt == t && *wc == c)
+            .map(|(_, _, work)| work.clone())
+            .unwrap_or_default())
+    }
+}
+
+/// Partners' documents as compliance holds them. `unreadable` stands for
+/// compliance being down.
+#[derive(Default)]
+pub struct PartnerDocs {
+    /// `(tenant, carrier, document)`.
+    pub docs:       Mutex<Vec<(Uuid, Uuid, PartnerDocument)>>,
+    pub unreadable: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait]
+impl PartnerDocuments for PartnerDocs {
+    async fn list(&self, t: Uuid, c: Uuid) -> AppResult<Vec<PartnerDocument>> {
+        if self.unreadable.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(AppError::ServiceUnavailable("the documents cannot be read right now".into()));
+        }
+        Ok(self.docs.lock().unwrap().iter()
+            .filter(|(dt, dc, _)| *dt == t && *dc == c)
+            .map(|(_, _, d)| d.clone())
+            .collect())
+    }
+}
+
 pub fn noop_kafka() -> Arc<KafkaProducer> {
     let cluster = rdkafka::mocking::MockCluster::new(1).expect("mock kafka cluster");
     let brokers = cluster.bootstrap_servers();
     Box::leak(Box::new(cluster));
     Arc::new(KafkaProducer::new(&brokers).expect("noop kafka producer"))
+}
+
+/// A gate that refuses nothing, for tests about something else.
+pub fn open_gate() -> Arc<ServiceGate> {
+    Arc::new(ServiceGate::new(Arc::new(PartnerServices::default()), false))
+}
+
+/// The secret the real internal router reads from the environment, set once.
+pub fn internal_secret() -> String {
+    static SET: std::sync::Once = std::sync::Once::new();
+    SET.call_once(|| {
+        if logisticos_auth::internal::secret().is_empty() {
+            std::env::set_var(logisticos_auth::internal::SECRET_ENV, "test-internal");
+        }
+    });
+    logisticos_auth::internal::secret()
 }
 
 /// An `AppState` over in-memory repos, signing JWTs with `secret`.
@@ -527,7 +739,7 @@ pub fn app_state(
             Arc::new(ExternalCarrierClient::new(None).expect("client")),
         )),
         marketplace_svc:  Arc::new(
-            MarketplaceService::new(market, kafka)
+            MarketplaceService::new(market, kafka, open_gate())
                 .with_dispatch(Arc::new(FakeDispatch::default()))
                 .with_shipments(Arc::new(FakeDirectory::default())),
         ),
@@ -536,6 +748,9 @@ pub fn app_state(
         storage:          None,
         booking_repo:     bookings.map(|b| b as Arc<dyn CarrierBookingStore>),
         box_rates:        Arc::new(BoxRateCards::default()),
+        partner_services: Arc::new(PartnerServices::default()),
+        partner_documents: Arc::new(PartnerDocs::default()),
+        gate:             Arc::new(ServiceGate::new(Arc::new(PartnerServices::default()), false)),
         // Nothing listens here; tests that link a user replace it.
         identity:         Arc::new(IdentityClient::new("http://127.0.0.1:1", "test-internal")),
     }
