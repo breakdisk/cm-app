@@ -171,7 +171,7 @@ function NavLink({
                   boxShadow: "0 0 6px rgba(255,59,92,0.5)",
                 }}
               >
-                <span aria-hidden={item.badgeLabel ? true : undefined}>{item.badge}</span>
+                <span dir="ltr" aria-hidden={item.badgeLabel ? true : undefined}>{item.badge}</span>
                 {item.badgeLabel && <span className="sr-only">{item.badgeLabel}</span>}
               </span>
             )}
@@ -185,7 +185,7 @@ function NavLink({
           className="absolute right-1.5 top-1.5 flex h-3.5 w-3.5 items-center justify-center rounded-full text-2xs font-bold text-white"
           style={{ background: "#FF3B5C", boxShadow: "0 0 5px rgba(255,59,92,0.5)" }}
         >
-          <span aria-hidden={item.badgeLabel ? true : undefined}>{item.badge}</span>
+          <span dir="ltr" aria-hidden={item.badgeLabel ? true : undefined}>{item.badge}</span>
           {item.badgeLabel && <span className="sr-only">{item.badgeLabel}</span>}
         </span>
       )}
