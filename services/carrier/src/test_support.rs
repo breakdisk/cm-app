@@ -706,7 +706,6 @@ pub fn noop_kafka() -> Arc<KafkaProducer> {
     Arc::new(KafkaProducer::new(&brokers).expect("noop kafka producer"))
 }
 
-/// An `AppState` over in-memory repos, signing JWTs with `secret`.
 /// A gate that refuses nothing, for tests about something else.
 pub fn open_gate() -> Arc<ServiceGate> {
     Arc::new(ServiceGate::new(Arc::new(PartnerServices::default()), false))
@@ -723,6 +722,7 @@ pub fn internal_secret() -> String {
     logisticos_auth::internal::secret()
 }
 
+/// An `AppState` over in-memory repos, signing JWTs with `secret`.
 pub fn app_state(
     carriers: Arc<Carriers>,
     market: Arc<Market>,

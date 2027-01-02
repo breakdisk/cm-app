@@ -960,8 +960,9 @@ pub struct CarrierTrackingEvent {
     pub received_at:     String,
 }
 
-/// Emitted by carrier service when dispatch records a carrier allocation for a
-/// shipment (POST /v1/internal/sla-records). Consumed by: analytics.
+/// Emitted by carrier service when a hub books a carrier allocation for a shipment
+/// (via the hub-carrier consumer, which calls the service directly; the HTTP route
+/// POST /v1/internal/sla-records has no caller). Consumed by: analytics.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CarrierAllocated {
     pub carrier_id:       Uuid,

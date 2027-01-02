@@ -170,7 +170,8 @@ paths:
         Customers only. Cheapest first, before loyalty discounts, in the
         tenant's billing currency. `has_rates` false means no partner has saved
         rates: the box is priced as before. With `has_rates` true and no offers,
-        `reason` says what is missing. A level discount comes off an offer only
+        `reason` says what is missing, or is null when no partner can take the box now.
+        A level discount comes off an offer only
         when its `member_discounts` is true.
       requestBody:
         required: true

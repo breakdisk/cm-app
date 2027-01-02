@@ -1,7 +1,6 @@
 # Partner services: rollout runbook (DRAFT)
 
-Status: draft, not yet run on production. **TO CONFIRM** marks what must be
-checked on the live servers before the step that uses it.
+Status: draft, not yet run on production.
 
 A partner is open for a service only with an approved, unexpired, not paused
 record, plus a price card or truck listing where the service needs one.
@@ -39,18 +38,17 @@ for s in carrier compliance order-intake hub-ops; do
 done
 ```
 
-Expected: four identical hashes, none equal to the first (fallback) hash. If not,
-set the value in Dokploy and recreate the four services. (The images are Debian
-slim, so `printenv` is there.)
+Expected now: the same hash for carrier, order-intake and hub-ops, different from the first (fallback) hash. Compliance prints the hash of nothing (`e3b0c442...`) until this release's compose file is on the server and its container is recreated. Run the check again right after updating compliance, before updating carrier: then all four are the same. If one service differs, recreate that service so that it takes the existing value. Never change the value here: every service, the admin portal and landing share it, and changing it is a separate job (`docs/runbooks/internal-route-auth-rollout.md`).
 
 **1.2 Kafka topics `compliance` and `compliance.dlq` exist on the live broker.**
 
 ```bash
 scripts/create-kafka-topics.sh
 scripts/check-kafka-partitions.sh
+docker exec logisticos-kafka kafka-topics --bootstrap-server kafka:29092 --list | grep -xE 'compliance(\.dlq)?'
 ```
 
-Expected: both topics listed, no orphaned partition. Green CI does not prove it.
+Expected: the last command prints both names, and the partition check says OK. Green CI does not prove it.
 Both scripts run on the server, next to the broker; read their headers first.
 
 **1.3 Database dumps** (they hold personal data; keep them restricted):
@@ -78,10 +76,7 @@ last good deployment of each there.
 
 **1.5 Record today's offers** (read only): one box offer request per origin and the
 available truck listings. Keep the responses for section 3.
-The body of `POST /v1/internal/box-offers` is `tenant_id` plus the fields of
-`OfferRequest` (`docs/api/openapi/carrier.yaml`); it needs the internal secret header.
-For `GET /v1/marketplace/available`, open the truck listings signed in as company staff
-and save what the page shows. Expected: one saved answer per origin.
+The body of `POST /v1/internal/box-offers` is `BoxOfferRequest` in `docs/api/openapi/carrier.yaml`, without `placed_order`; send the secret in the header `X-Internal-Secret`. For `GET /v1/marketplace/available`, open the truck listings in the merchant portal and save the answer. Expected: one saved answer per origin.
 
 ---
 
@@ -97,12 +92,9 @@ rebuild themselves, about five minutes after a merge that touches them. So merge
 portals last, and wait for Dokploy's own backend deployment to say "done" before
 updating a service, or the two collide.
 
-**Rehearse first.** compliance and carrier each add one migration
-(`20270102000001` and `12`). Start the new image against a copy of the live database,
-then the old image against that same copy as in section 9. order-intake and hub-ops
-add none.
+**Rehearse first, cut off from the live servers.** compliance and carrier each add one migration (`20270102000001` and `12`). Restore the dumps of 1.3 into a separate Postgres, on a Docker network that holds nothing else, never `logisticos`. Start the new image there with `DATABASE__URL` at the copy, and with Kafka, Redis and every `SERVICES__*` URL at addresses that do not exist or at throwaway containers. On the live network, a second carrier would take live events and could release payment holds. The migration runs before anything else: check that its row is in `_sqlx_migrations`. Then start the old image on the same copy as in section 9. order-intake and hub-ops add none.
 
-In the compose directory on the server (`docs/runbooks/deployment.md`), for each service:
+In the compose directory on the server (the folder is named in `docs/runbooks/e2e-lifecycle-test.md`), for each service:
 
 ```bash
 docker compose pull <service> && docker compose up -d --no-deps <service>
@@ -117,9 +109,9 @@ curl -s "http://$IP:<port>/health"
 | carrier | 8010 | `SELECT to_regclass('carrier.partner_services')` in `svc_carrier` is not empty |
 | hub-ops | 8009 | Existing zone rules still load |
 
-Expected for each: health OK, and the running image is the one of the merge commit
-(`docker inspect`, as in 1.4). Then look for the new code inside it, because a green
-build alone does not prove it:
+Expected for each: health OK, and the running image id equals that of `ghcr.io/breakdisk/logisticos-service-<service>:<full merge commit>` (pull that tag and compare). Pull only after that service's own build job has succeeded.
+
+Then look for the new code inside it, because a green build alone does not prove it:
 
 ```bash
 docker exec logisticos-carrier sh -c 'grep -c "service-applications" /proc/1/exe'
@@ -139,12 +131,12 @@ portal is up. Nobody edits zone rules in between.
 ## 3. Compare (step 3)
 
 With flags still `false`, repeat the section 1.5 requests.
-Expected: the same offers and listings. Any difference stops the rollout.
+Expected: the same offers and listings. A listing may differ only because its own time window began or ended, or its partner changed it. Any other difference stops the rollout.
 
 Then:
 
 1. List the carried-over services (`carried_over` true) and have the owner check them.
-2. Compare hub-ops rules of type `carrier` with partners that do last mile. A partner
+2. Compare the partners in all hub-ops rules (`carrier_id IS NOT NULL`, types `carrier` and `auto`) with those whose last mile service is approved. A partner
    that never had a job is not carried over, so it shows as closed.
 3. Count zone rules of type `carrier` without a partner, in `svc_hub_ops`:
 
@@ -189,22 +181,18 @@ Expected after PR F: the route answers 404, and no caller in `apps/`.
 | `carrier rule without a partner` | hub-ops | `tenant_id`, `hub_id`, `zone`, `at` |
 
 ```bash
-docker logs --since 168h logisticos-carrier 2>&1 | grep 'partner service closed' > closed-carrier.log
-docker logs --since 168h logisticos-hub-ops 2>&1 | grep -E 'partner service closed|carrier rule without a partner' > closed-hub-ops.log
-# The logs are JSON, one object per line: distinct partner, service and reason.
+docker logs --since 168h logisticos-carrier 2>&1 | grep -E 'partner service closed|could not be checked' > closed-carrier.log
+docker logs --since 168h logisticos-hub-ops 2>&1 | grep -E 'partner service closed|carrier rule without a partner|could not be checked' > closed-hub-ops.log
+# The logs are coloured text, one line per entry (APP__ENV is development), not JSON.
 for f in closed-carrier.log closed-hub-ops.log; do
-  python3 - "$f" <<'PY'
-import json, sys
-seen = set()
-for line in open(sys.argv[1]):
-    try: entry = json.loads(line)
-    except ValueError: continue
-    x = entry.get("fields", entry)
-    seen.add((x.get("tenant_id"), x.get("carrier_id"), x.get("service"), x.get("reason"), x.get("message")))
-for row in sorted(seen, key=str): print(*row)
-PY
+  echo "== $f: $(wc -l < "$f") lines, $(grep -c 'could not be checked' "$f") failed checks"
+  sed -E 's/\x1b\[[0-9;]*m//g' "$f" \
+    | grep -oE '(partner service closed|carrier rule without a partner), .*' \
+    | sed -E 's/, (at|refused): [^,]*//g' | sort | uniq -c
 done
 ```
+
+Failed checks must be 0. A failed check says nothing about the partner, and after enforcing it refuses the work. If a file has lines but the table is empty, the log format has changed: read the file itself.
 
 A container's log ends when it is recreated, so save the lines before every update of
 carrier or hub-ops. Report mode only sees listings on the pages people opened. So also
@@ -212,12 +200,20 @@ list, straight from the database, the partners with an active listing but withou
 approved freight service (`svc_carrier`, tables `carrier.carriers`,
 `carrier.partner_services` and the listings), and approve or correct those too.
 
+```sql
+SELECT DISTINCT l.tenant_id, l.carrier_id FROM carrier.vehicle_listings l
+  LEFT JOIN carrier.partner_services s ON s.carrier_id = l.carrier_id AND s.service = 'freight'
+ WHERE l.status = 'active'
+   AND (s.status IS DISTINCT FROM 'approved' OR s.paused OR s.valid_until < current_date);
+```
+
 Count distinct partners, services and reasons, not lines. Read the meaning:
 
 - `at` of `box_offers`, `packing_offers` or `box_sizes`: closed for box work **and has
   a price card**. It does not mean it would have been served.
 - `at` of `booking` or `listings`: a truck listing is closed for that partner.
-- `carrier rule without a partner`: zone rules that would be refused.
+- `at` of `container_opening` or `hub_rule` (hub-ops): last mile is closed for a partner used when a container was opened, or named in a rule being saved.
+- `carrier rule without a partner`: when enforcing, these parcels go to own drivers.
 
 Expected: a table of distinct partner, service and reason for the company to approve
 or correct. **No automated test checks the hub-ops line.** Check once on the live
@@ -228,16 +224,14 @@ service that the lines appear with these fields.
 ## 7. Enforce (step 7, owner decision)
 
 Needs owner decisions 1 to 6, the document list confirmed, and the report reviewed.
-Set `PARTNER_SERVICES__ENFORCE=true` for **carrier and hub-ops together** (Dokploy
-environment), then recreate both:
+Set `PARTNER_SERVICES__ENFORCE=true` for **carrier and hub-ops together**, in the Dokploy environment and in `.env` in the compose directory, then recreate both:
 
 ```bash
 docker compose up -d --no-deps carrier hub-ops
 for s in carrier hub-ops; do docker exec logisticos-$s printenv PARTNER_SERVICES__ENFORCE; done
 ```
 
-Expected: both are healthy and print `true`. New `partner service closed` lines say
-`"refused":true`.
+Expected: both are healthy and print `true`. New `partner service closed` lines end with `refused: true` (remove the colour codes before searching for it).
 
 ---
 
@@ -256,13 +250,16 @@ If one fails, go back (section 9).
 
 | Service | Going back | What stays |
 |---|---|---|
-| Compliance | Redeploy the image from 1.4 | New document types; the old image ignores them |
+| Compliance | Redeploy the image from 1.4 | New document types and partners' documents. The old daily check can suspend the compliance profile of a partner whose document has expired; look for that before going forward again |
 | Order-intake | Redeploy the image from 1.4 | Nothing: no migration. Go back only after carrier, see below |
 | Carrier | Redeploy the image from 1.4 | `carrier.partner_services`, its events, carried-over rows; the old image ignores them |
 | Hub-ops | Redeploy the image from 1.4 | Zone rules; the old admin screen cannot save a carrier rule with a partner |
 | Portals | Redeploy the previous build | Nothing in the data |
 
 Go back in the reverse order: portals, hub-ops, carrier, order-intake, compliance.
+
+If enforcing is on, turn it off first (below). To put an old image back:
+`docker tag rollback/logisticos-<service>:before-partner-services ghcr.io/breakdisk/logisticos-service-<service>:latest && docker compose up -d --no-deps <service>`. Do not pull.
 
 The new tables and rows stay. But **an older image refuses to start while the database
 records a migration it does not know.** For compliance and carrier, stop the service,
@@ -281,7 +278,7 @@ Before updating that service again, move the row back the same way, or the migra
 runs a second time. The dumps in 1.3 are the last resort only.
 
 **Emergency way back after enforcing:** set `PARTNER_SERVICES__ENFORCE=false` for
-carrier **and** hub-ops, in the Dokploy environment and on the VPS, then:
+carrier **and** hub-ops, in the Dokploy environment and in that `.env`, then:
 
 ```bash
 docker compose up -d --no-deps carrier hub-ops
