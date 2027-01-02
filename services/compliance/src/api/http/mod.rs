@@ -1,6 +1,7 @@
 use std::sync::Arc;
 use axum::{Router, extract::DefaultBodyLimit, routing::{get, post}};
 use tower_http::trace::TraceLayer;
+use logisticos_auth::internal::{protect_with, secret, InternalGuard};
 use logisticos_auth::jwt::JwtService;
 use crate::application::services::ComplianceService;
 use crate::infrastructure::storage::DocumentStorage;
@@ -19,14 +20,29 @@ pub struct AppState {
     pub pool:       sqlx::PgPool,   // for health check only
 }
 
-/// Public router: health probes only — no auth required.
+/// Health probes need no auth; internal routes take the shared secret; all the
+/// rest take a sign-in.
 pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/health", get(health::health))
         .route("/ready",  get(health::ready))
+        .merge(internal_router())
         .merge(protected_router(state.clone()))
         .with_state(state)
         .layer(TraceLayer::new_for_http())
+}
+
+/// Service-to-service routes, with no JWT. Never in report mode: the platform
+/// runs in it, and it would hand these lists to a caller with no secret. An
+/// unset secret matches nothing.
+fn internal_router() -> Router<Arc<AppState>> {
+    protect_with(
+        Router::new().route(
+            "/v1/internal/compliance/partners/:carrier_id/documents",
+            get(partner_routes::internal_documents),
+        ),
+        InternalGuard::new(secret(), false),
+    )
 }
 
 /// Protected router: all /api/v1/* routes require a valid Bearer JWT.
@@ -62,6 +78,10 @@ fn protected_router(state: Arc<AppState>) -> Router<Arc<AppState>> {
             get(driver_routes::get_document))
         .route("/api/v1/compliance/me/documents/:doc_id/url",
             get(driver_routes::get_document_url))
+        // ── Partner self-service routes ─────────────────────────────────────
+        .route("/api/v1/compliance/partner/documents/upload",
+            post(partner_routes::upload)
+                .layer(DefaultBodyLimit::max(MAX_UPLOAD_BODY_BYTES)))
         // ── Admin back-office routes ────────────────────────────────────────
         .route("/api/v1/compliance/admin/queue",
             get(admin_routes::review_queue))
@@ -107,6 +127,7 @@ fn protected_router(state: Arc<AppState>) -> Router<Arc<AppState>> {
 
 mod health;
 mod driver_routes;
+mod partner_routes;
 mod upload;
 mod admin_routes;
 mod internal_routes;

@@ -1,8 +1,9 @@
 //! The base64 document upload, shared by the courier's own route
-//! (`/me/documents/upload`) and the admin's on-behalf route
-//! (`/admin/profiles/:profile_id/documents`).
+//! (`/me/documents/upload`), the admin's on-behalf route
+//! (`/admin/profiles/:profile_id/documents`) and the partner's route
+//! (`/partner/documents/upload`).
 //!
-//! One body type and one validation path: the two routes differ in *who* is
+//! One body type and one validation path: the routes differ in *who* is
 //! acting and *whose* profile it lands on, never in what a valid upload is.
 
 use base64::Engine as _;
@@ -99,6 +100,39 @@ pub fn ensure_type_fits_profile(
         )));
     }
     Ok(())
+}
+
+/// A partner may only upload a document type meant for partners. The country
+/// is not checked: a partner may work in more than one.
+pub fn ensure_partner_type(t: &DocumentType) -> Result<(), AppError> {
+    if !t.applicable_to.iter().any(|a| a == "partner") {
+        return Err(AppError::Validation(format!(
+            "Document type '{}' does not apply to a partner.",
+            t.code,
+        )));
+    }
+    Ok(())
+}
+
+/// A type that expires needs an end date that is today or later.
+pub fn check_expiry(
+    t: &DocumentType,
+    expiry: Option<NaiveDate>,
+    today: NaiveDate,
+) -> Result<(), AppError> {
+    if !t.has_expiry {
+        return Ok(());
+    }
+    match expiry {
+        None => Err(AppError::Validation(format!(
+            "Document type '{}' needs an expiry_date.",
+            t.code,
+        ))),
+        Some(d) if d < today => Err(AppError::Validation(
+            "This document has already expired.".into(),
+        )),
+        Some(_) => Ok(()),
+    }
 }
 
 /// Resolve the named type and prove it fits the profile, in one step so a
@@ -349,6 +383,35 @@ mod tests {
             .await.unwrap_err();
         assert!(matches!(err, AppError::NotFound { .. }));
         assert_eq!(err.status_code(), axum::http::StatusCode::NOT_FOUND);
+    }
+
+    // --- partner uploads ------------------------------------------------
+
+    fn date(s: &str) -> NaiveDate {
+        NaiveDate::parse_from_str(s, "%Y-%m-%d").expect("date")
+    }
+
+    fn partner_type(has_expiry: bool) -> DocumentType {
+        DocumentType { has_expiry, ..dtype("UAE_PARTNER_TRADE_LICENSE", "UAE", &["partner"]) }
+    }
+
+    fn driver_type() -> DocumentType {
+        dtype("UAE_DRIVING_LICENSE", "UAE", &["driver"])
+    }
+
+    #[test]
+    fn a_licence_needs_a_future_end_date() {
+        let today = date("2027-01-02");
+        assert!(check_expiry(&partner_type(true), None, today).is_err());
+        assert!(check_expiry(&partner_type(true), Some(date("2027-01-01")), today).is_err());
+        assert!(check_expiry(&partner_type(true), Some(today), today).is_ok());
+        assert!(check_expiry(&partner_type(false), None, today).is_ok());
+    }
+
+    #[test]
+    fn a_driver_document_type_is_refused_for_a_partner() {
+        assert!(ensure_partner_type(&driver_type()).is_err());
+        assert!(ensure_partner_type(&partner_type(true)).is_ok());
     }
 
     #[tokio::test]

@@ -56,6 +56,23 @@ services/carrier/src/api/http/mod.rs::upload_compliance_document: scoped  # load
 services/carrier/src/store_partners/http.rs::directory: denied  # tenant staff only; partner-bound tokens refused
 services/carrier/src/store_partners/http.rs::my_store: scoped  # the store named by the token's pid
 
+# ── compliance: review is the company's work, never a partner's ──────────────
+services/compliance/src/api/http/admin_routes.rs::approve_document: denied  # document review; partner logins refused even with an admin role
+services/compliance/src/api/http/admin_routes.rs::document_content: denied  # document review; partner logins refused even with an admin role
+services/compliance/src/api/http/admin_routes.rs::get_profile: denied  # document review; partner logins refused even with an admin role
+services/compliance/src/api/http/admin_routes.rs::get_profile_by_entity: denied  # document review; partner logins refused even with an admin role
+services/compliance/src/api/http/admin_routes.rs::list_document_types: denied  # document review; partner logins refused even with an admin role
+services/compliance/src/api/http/admin_routes.rs::list_profiles: denied  # document review; partner logins refused even with an admin role
+services/compliance/src/api/http/admin_routes.rs::reinstate_profile: denied  # document review; partner logins refused even with an admin role
+services/compliance/src/api/http/admin_routes.rs::reject_document: denied  # document review; partner logins refused even with an admin role
+services/compliance/src/api/http/admin_routes.rs::require_unscoped: denied  # the review lock itself: refuses every partner login, with no rollout switch
+services/compliance/src/api/http/admin_routes.rs::review_queue: denied  # document review; partner logins refused even with an admin role
+services/compliance/src/api/http/admin_routes.rs::suspend_profile: denied  # document review; partner logins refused even with an admin role
+services/compliance/src/api/http/admin_routes.rs::upload_document_for_profile: denied  # document review; partner logins refused even with an admin role
+
+# ── compliance: a partner's own documents ────────────────────────────────────
+services/compliance/src/api/http/partner_routes.rs::uploading_partner: scoped  # the partner is the token's pid; refused without one
+
 # ── delivery-experience: tenant-wide tracking ────────────────────────────────
 services/delivery-experience/src/api/http/mod.rs::get_by_shipment_id: denied  # tracking carries the driver's phone and position; owner-scoped for merchants, so partners are refused
 services/delivery-experience/src/api/http/mod.rs::list_shipments: denied  # every shipment's tracking in the tenant
