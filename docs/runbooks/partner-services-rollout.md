@@ -86,6 +86,8 @@ Order: compliance, order-intake, carrier, then hub-ops and the admin portal in o
 window, then the partner portal. Order-intake goes before carrier, so carrier never
 sees a placed order without its mark (an old carrier ignores the mark).
 
+**Compliance needs the image of the carrier merge.** Two compliance fixes arrive with that merge, not with the first compliance one. If compliance is updated before it, update compliance again after it. Without them staff can save a partner's insurance without an end date.
+
 **How a merge behaves.** Merging to `master` builds the service images but does not
 update the running services: they are updated by hand, one by one. The portals do
 rebuild themselves, about five minutes after a merge that touches them. So merge the
@@ -214,6 +216,8 @@ Count distinct partners, services and reasons, not lines. Read the meaning:
 - `at` of `booking` or `listings`: a truck listing is closed for that partner.
 - `at` of `container_opening` or `hub_rule` (hub-ops): last mile is closed for a partner used when a container was opened, or named in a rule being saved.
 - `carrier rule without a partner`: when enforcing, these parcels go to own drivers.
+
+In report mode, opening a container or saving a zone rule with a partner can take up to 3 seconds longer while carrier does not answer.
 
 Expected: a table of distinct partner, service and reason for the company to approve
 or correct. **No automated test checks the hub-ops line.** Check once on the live

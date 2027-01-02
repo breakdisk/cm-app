@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use logisticos_auth::middleware::AuthClaims;
-use logisticos_auth::partner::require_unscoped_when;
+use logisticos_auth::partner::{require_unscoped_when, PartnerScope};
 use logisticos_auth::rbac::permissions;
 use logisticos_errors::AppError;
 
@@ -665,6 +665,8 @@ pub(super) async fn list_service_events(
     partner_record(&state, &claims, id).await?;
     facts_of(&state, claims.tenant_id, id).await?;
     let events = state.partner_services.events(claims.tenant_id, id, service_named(&name)?).await?;
-    let events: Vec<Value> = events.into_iter().map(|e| event_view(e, claims.pid.is_some())).collect();
+    // Any partner login, also one that names no partner.
+    let for_partner = claims.partner_scope() != PartnerScope::NotPartner;
+    let events: Vec<Value> = events.into_iter().map(|e| event_view(e, for_partner)).collect();
     Ok(Json(json!({ "data": events })))
 }

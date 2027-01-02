@@ -556,6 +556,17 @@ async fn history_names_staff_only_to_the_company() {
     assert_eq!(b["data"][1]["after"]["version"], 2);
     assert_eq!(b["data"][1]["before"]["status"], "draft");
 
+    // A partner login that also has an admin role and names no partner reads
+    // the history as a partner does.
+    let mut both = w.claims("admin", None);
+    both.roles.push("partner".into());
+    let (s, b) = w.events(both, w.mine, "pickup").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let text = b.to_string();
+    for hidden in ["actor_id", "decided_by", "tenant_id", "carrier_id", &staff.to_string()] {
+        assert!(!text.contains(hidden), "{hidden}: {text}");
+    }
+
     let (s, b) = w.events(w.admin(), w.mine, "pickup").await;
     assert_eq!(s, StatusCode::OK, "{b}");
     assert_eq!(b["data"][1]["actor"], "company");
