@@ -56,9 +56,8 @@ impl CarrierAuthority {
         matches!(self, Self::Tenant)
     }
 
-    /// Writing `compliance_status` is the KYB verdict. A partner submitting
-    /// documents moves to `under_review` through the upload endpoint; only a
-    /// tenant operator may declare a carrier `compliant`.
+    /// Writing `compliance_status` is the KYB verdict: only a tenant operator
+    /// may declare a carrier `compliant`.
     pub fn allows_compliance_override(self) -> bool {
         matches!(self, Self::Tenant)
     }
