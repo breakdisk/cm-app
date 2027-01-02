@@ -174,6 +174,30 @@ export interface ShopConnection {
    *  only moves when someone presses Sync. */
   sync_interval_mins: number | null;
   created_at:  string;
+  /** `null` = orders from this shop cannot be booked until there is one. */
+  pickup_address: ShopPickupAddress | null;
+}
+
+/** Where a shop's parcels are collected. */
+export interface ShopPickupAddress {
+  line1:        string;
+  city:         string;
+  province:     string;
+  postal_code:  string;
+  country_code: string;
+}
+
+/** A shop order that is not a shipment yet. */
+export interface ShopOrder {
+  id:              string;
+  platform:        string;
+  order_number:    string;
+  /** `waiting` is tried again by itself; `needs_attention` is not. */
+  status:          "waiting" | "needs_attention";
+  reason:          string | null;
+  attempts:        number;
+  next_attempt_at: string;
+  received_at:     string;
 }
 
 /** One credential input. `secret` masks it; absent means a plain text field. */
@@ -251,6 +275,28 @@ export const connectorsApi = {
       method: "DELETE",
     });
     await expectOk(res, "disconnect");
+  },
+
+  async setPickupAddress(platform: string, address: ShopPickupAddress): Promise<void> {
+    const res = await authFetch(`${API_BASE}/v1/connectors/credentials/${platform}/pickup-address`, {
+      method:  "PUT",
+      headers: { "Content-Type": "application/json" },
+      body:    JSON.stringify(address),
+    });
+    await expectOk(res, "pickup address");
+  },
+
+  /** Newest first. Empty while the server does not know the route yet. */
+  async openOrders(): Promise<ShopOrder[]> {
+    const res = await authFetch(`${API_BASE}/v1/connectors/orders`);
+    if (res.status === 404) return [];
+    await expectOk(res, "shop orders");
+    return res.json();
+  },
+
+  async settleOrder(id: string, how: "retry" | "dismiss"): Promise<void> {
+    const res = await authFetch(`${API_BASE}/v1/connectors/orders/${id}/${how}`, { method: "POST" });
+    await expectOk(res, how);
   },
 };
 

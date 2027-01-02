@@ -11,6 +11,8 @@
 import { useCallback, useEffect, useState } from "react";
 
 import { GlassCard } from "@/components/ui/glass-card";
+import { PickupAddressForm } from "@/components/storefront/pickup-address-form";
+import { ShopOrders } from "@/components/storefront/shop-orders";
 import {
   connectorsApi,
   SHOP_PLATFORMS,
@@ -73,6 +75,7 @@ export function ShopConnections({ vendorId }: { vendorId: string }) {
   const [secret, setSecret] = useState("");
   const [saving, setSaving] = useState(false);
   const [err, setErr] = useState<string | null>(null);
+  const [addressFor, setAddressFor] = useState<string | null>(null);
 
   const reload = useCallback(async () => {
     try {
@@ -152,43 +155,66 @@ export function ShopConnections({ vendorId }: { vendorId: string }) {
       {connections && connections.length > 0 && (
         <div className="divide-y divide-white/5">
           {connections.map((c) => (
-            <div
-              key={c.id}
-              className="flex flex-col gap-2 p-4 sm:flex-row sm:items-center sm:justify-between"
-            >
-              <div className="min-w-0">
-                <div className="flex flex-wrap items-center gap-2">
-                  <p className="text-sm text-white">
-                    {SHOP_PLATFORMS.find((p) => p.value === c.platform)?.label ?? c.platform}
+            <div key={c.id} className="p-4">
+              <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <p className="text-sm text-white">
+                      {SHOP_PLATFORMS.find((p) => p.value === c.platform)?.label ?? c.platform}
+                    </p>
+                    {(() => {
+                      const st = syncState(c);
+                      return (
+                        <span
+                          className={`rounded-full border px-2 py-0.5 text-[11px] ${TONE[st.tone]}`}
+                        >
+                          {st.label}
+                        </span>
+                      );
+                    })()}
+                  </div>
+                  {/* Generated server-side. The merchant pastes it into their
+                      shop so order events reach us. */}
+                  <p className="mt-1 break-all font-mono text-[11px] text-white/40">
+                    {c.webhook_url}
                   </p>
-                  {(() => {
-                    const st = syncState(c);
-                    return (
-                      <span
-                        className={`rounded-full border px-2 py-0.5 text-[11px] ${TONE[st.tone]}`}
-                      >
-                        {st.label}
-                      </span>
-                    );
-                  })()}
+                  <p className={`mt-1 text-xs ${c.pickup_address ? "text-white/45" : "text-amber-300"}`}>
+                    {c.pickup_address
+                      ? `Parcels are collected at ${c.pickup_address.line1}, ${c.pickup_address.city}.`
+                      : "No pickup address. Orders from this shop wait until you add one."}{" "}
+                    <button
+                      type="button"
+                      onClick={() => setAddressFor((p) => (p === c.platform ? null : c.platform))}
+                      className="text-cyan-300 underline underline-offset-2 hover:text-cyan-200"
+                    >
+                      {addressFor === c.platform ? "Cancel" : c.pickup_address ? "Change" : "Add pickup address"}
+                    </button>
+                  </p>
                 </div>
-                {/* Generated server-side. The merchant pastes it into their
-                    shop so order events reach us. */}
-                <p className="mt-1 break-all font-mono text-[11px] text-white/40">
-                  {c.webhook_url}
-                </p>
+                <button
+                  type="button"
+                  onClick={() => void disconnect(c.platform)}
+                  className="shrink-0 self-start rounded-lg border border-white/10 px-3 py-1.5 text-xs text-white/50 hover:bg-white/5 hover:text-white/80"
+                >
+                  Disconnect
+                </button>
               </div>
-              <button
-                type="button"
-                onClick={() => void disconnect(c.platform)}
-                className="shrink-0 self-start rounded-lg border border-white/10 px-3 py-1.5 text-xs text-white/50 hover:bg-white/5 hover:text-white/80"
-              >
-                Disconnect
-              </button>
+              {addressFor === c.platform && (
+                <PickupAddressForm
+                  platform={c.platform}
+                  current={c.pickup_address}
+                  onSaved={() => {
+                    setAddressFor(null);
+                    void reload();
+                  }}
+                />
+              )}
             </div>
           ))}
         </div>
       )}
+
+      <ShopOrders />
 
       {open && (
         <div className="space-y-3 border-t border-white/5 p-4">
