@@ -5,7 +5,7 @@ import { useTranslations } from "next-intl";
 import { Button } from "@/components/store/ui";
 import { ServicesView } from "@/components/services/ServicesView";
 import { useCarrier } from "@/contexts/carrier-context";
-import { partnerServicesApi, perform, withService, type ServiceList, type ServiceView } from "@/lib/api/partner-services";
+import { markFailed, partnerServicesApi, perform, withService, type ServiceList, type ServiceView } from "@/lib/api/partner-services";
 
 export default function ServicesPage() {
   const t = useTranslations("services");
@@ -20,10 +20,13 @@ export default function ServicesPage() {
     setFailed(false);
   }, [carrierId]);
 
+  // After a change too: a list that stays old is said, with a way to read it again.
+  const refresh = useCallback(() => markFailed(reload, () => setFailed(true))(), [reload]);
+
   const load = useCallback(() => {
     setFailed(false);
-    reload().catch(() => setFailed(true));
-  }, [reload]);
+    refresh().catch(() => {});
+  }, [refresh]);
 
   useEffect(() => { load(); }, [load]);
 
@@ -50,9 +53,9 @@ export default function ServicesPage() {
       reloadFailed={failed}
       onRetry={load}
       onSave={(view, details, submit) =>
-        perform(async () => apply(await partnerServicesApi.save(id, view.service, { version: view.version, details, submit })), reload)}
-      onSwitch={(view, to) => perform(async () => apply(await partnerServicesApi[to](id, view.service, view.version)), reload)}
-      onUpload={(input) => perform(() => partnerServicesApi.upload(input), reload)}
+        perform(async () => apply(await partnerServicesApi.save(id, view.service, { version: view.version, details, submit })), refresh)}
+      onSwitch={(view, to) => perform(async () => apply(await partnerServicesApi[to](id, view.service, view.version)), refresh)}
+      onUpload={(input) => perform(() => partnerServicesApi.upload(input), refresh)}
     />
   );
 }

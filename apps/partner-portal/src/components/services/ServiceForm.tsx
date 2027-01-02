@@ -14,11 +14,14 @@ const inactive = "aria-disabled:cursor-not-allowed aria-disabled:opacity-40";
 /** What came of a save or an upload; "busy" = another change is still running. */
 export type Outcome = Problem | null | "busy";
 
-export function ServiceForm({ view, today, busy, onSave, onUpload, onClose }: {
+export function ServiceForm({ view, today, busy, stale, onRetry, onSave, onUpload, onClose }: {
   view: ServiceView;
   today: Date;
   /** Something is running: nothing else starts and the form stays. */
   busy: boolean;
+  /** The list could not be read again. */
+  stale?: boolean;
+  onRetry?: () => void;
   /** Null = saved; the caller then closes the form. */
   onSave: (details: Details, submit: boolean) => Promise<Outcome>;
   onUpload: (input: UploadInput) => Promise<Outcome>;
@@ -102,9 +105,10 @@ export function ServiceForm({ view, today, busy, onSave, onUpload, onClose }: {
             <label htmlFor={`${id}-cities`} className="block text-xs text-white/60">{t("form.cities")}</label>
             <input
               id={`${id}-cities`}
-              className={FIELD}
+              className={`${FIELD} read-only:opacity-40`}
               dir="auto"
               aria-describedby={`${id}-cities-help`}
+              readOnly={busy}
               value={cities}
               onChange={(e) => setCities(e.target.value)}
             />
@@ -121,9 +125,12 @@ export function ServiceForm({ view, today, busy, onSave, onUpload, onClose }: {
                   <label key={mode} className="flex min-h-[44px] items-center gap-2 text-sm text-white">
                     <input
                       type="checkbox"
-                      className={`h-5 w-5 accent-green-signal ${FOCUS}`}
+                      className={`h-5 w-5 accent-green-signal ${inactive} ${FOCUS}`}
+                      aria-disabled={busy}
                       checked={modes.includes(mode)}
-                      onChange={(e) => setModes(e.target.checked ? [...modes, mode] : modes.filter((m) => m !== mode))}
+                      onChange={(e) => {
+                        if (!busy) setModes(e.target.checked ? [...modes, mode] : modes.filter((m) => m !== mode));
+                      }}
                     />
                     {t(`form.${mode}`)}
                   </label>
@@ -134,7 +141,8 @@ export function ServiceForm({ view, today, busy, onSave, onUpload, onClose }: {
               <label htmlFor={`${id}-routes`} className="block text-xs text-white/60">{t("form.routes")}</label>
               <textarea
                 id={`${id}-routes`}
-                className={`${FIELD} py-2`}
+                className={`${FIELD} py-2 read-only:opacity-40`}
+                readOnly={busy}
                 dir="auto"
                 rows={3}
                 maxLength={1000}
@@ -161,7 +169,8 @@ export function ServiceForm({ view, today, busy, onSave, onUpload, onClose }: {
             )}
             <ul className="space-y-2">
               {asked.map((doc) => (
-                <DocumentField key={doc.code} doc={doc} today={today} busy={busy} uploading={uploading} onUpload={upload} />
+                <DocumentField key={doc.code} doc={doc} today={today} busy={busy} uploading={uploading}
+                  stale={stale} onRetry={onRetry} onUpload={upload} />
               ))}
             </ul>
           </>

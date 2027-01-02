@@ -205,6 +205,14 @@ export function fileProblem(file: { size: number; type: string }): "empty" | "to
   return ACCEPTED_TYPES.includes(file.type) ? null : "type";
 }
 
+/** A read that fails is marked for the page, and still fails for its caller. */
+export function markFailed(read: () => Promise<void>, onFail: () => void): () => Promise<void> {
+  return () => read().catch((e) => {
+    onFail();
+    throw e;
+  });
+}
+
 /**
  * Runs one change and reads the list again. An old version also reads it again,
  * so that the next try names the new one.

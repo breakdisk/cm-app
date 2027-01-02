@@ -218,6 +218,8 @@ export function ServicesView({ list, today, reloadFailed, onSave, onSwitch, onUp
               view={view}
               today={today}
               busy={busy}
+              stale={reloadFailed}
+              onRetry={onRetry}
               onUpload={(input) => run(service, () => onUpload(input))}
               onClose={() => { if (close(service)) focusOn(service); }}
               onSave={(details, submit) => save(view, details, submit)}

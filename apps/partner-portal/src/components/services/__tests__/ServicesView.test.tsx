@@ -6,6 +6,8 @@ import type { ServiceDocument, ServiceList, ServiceName, ServiceView } from "@/l
 import en from "../../../../messages/en.json";
 import ar from "../../../../messages/ar.json";
 import { ServiceForm } from "../ServiceForm";
+import { NotRefreshed } from "../DocumentField";
+import { markFailed } from "@/lib/api/partner-services";
 import { ServiceNoticeView } from "../ServiceNotice";
 import { ServicesView } from "../ServicesView";
 
@@ -207,5 +209,39 @@ describe("ServiceNotice", () => {
     expect(notice(list([closed], { enforced: true }))).toContain('href="/services"');
     expect(notice(list([closed], { enforced: false }))).toBe("");
     expect(notice(list([view("freight", { closed_because: null, state: "open" })], { enforced: true }))).toBe("");
+  });
+});
+
+describe("a save that is running", () => {
+  const freight = view("freight", { state: "draft", version: 1 });
+  const busy = (v: ServiceView) =>
+    render(<ServiceForm view={v} busy today={new Date(2027, 0, 2)} onSave={noop} onUpload={noop} onClose={() => {}} />);
+  const tags = (html: string, tag: RegExp) => html.match(tag) ?? [];
+
+  it("keeps what is typed from changing under it", () => {
+    const [cities] = tags(busy(view("pickup", { state: "draft", version: 1 })), /<input[^>]*cities-help[^>]*>/g);
+    expect(cities).toContain("readonly");
+    const html = busy(freight);
+    expect(tags(html, /<textarea[^>]*>/g)[0]).toContain("readonly");
+    const modes = tags(html, /<input[^>]*type="checkbox"[^>]*>/g);
+    expect(modes).toHaveLength(3);
+    for (const mode of modes) expect(mode).toContain('aria-disabled="true"');
+    expect(form(freight)).not.toContain("readonly");
+  });
+});
+
+describe("an upload whose list could not be read again", () => {
+  it("says so beside the document, with Try again", () => {
+    const html = render(<NotRefreshed onRetry={() => {}} />);
+    expect(html).toContain(t.upload.notRefreshed);
+    expect(html).toContain(t.retry);
+    expect(html).toContain('role="alert"');
+  });
+
+  it("marks the failed read for the page, also after a change", async () => {
+    let marked = 0;
+    await expect(markFailed(async () => { throw new Error("offline"); }, () => { marked += 1; })()).rejects.toThrow("offline");
+    await markFailed(async () => {}, () => { marked += 1; })();
+    expect(marked).toBe(1);
   });
 });

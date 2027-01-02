@@ -396,6 +396,7 @@
       "noFile": "Choose a file.",
       "noNumber": "Write the document number.",
       "noEndDate": "Choose an end date that is today or later.",
+      "notRefreshed": "The list could not be refreshed, so what is shown here may be old.",
       "empty": "This file is empty.",
       "too_large": "This file is larger than 10 MB.",
       "type": "Use a PDF, JPEG, PNG or WebP file.",

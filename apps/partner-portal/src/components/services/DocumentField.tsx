@@ -41,13 +41,27 @@ export function useDocumentName() {
   return (doc: Pick<ServiceDocument, "code" | "name">) => (KNOWN.includes(doc.code) ? t(doc.code) : doc.name);
 }
 
-export function DocumentField({ doc, today, busy, uploading, onUpload }: {
+/** The file arrived, but the list that would show it could not be read. */
+export function NotRefreshed({ onRetry }: { onRetry: () => void }) {
+  const t = useTranslations("services");
+  return (
+    <div role="alert" className="flex flex-wrap items-center gap-3 text-sm text-amber-signal">
+      <span className="min-w-0 flex-1">{t("upload.notRefreshed")}</span>
+      <Button onClick={onRetry}>{t("retry")}</Button>
+    </div>
+  );
+}
+
+export function DocumentField({ doc, today, busy, uploading, stale, onRetry, onUpload }: {
   doc: ServiceDocument;
   today: Date;
   /** Something is running on the page: one change goes at a time. */
   busy: boolean;
   /** The code of the document being uploaded. */
   uploading: string | null;
+  /** The list could not be read again, so the state shown may be old. */
+  stale?: boolean;
+  onRetry?: () => void;
   onUpload: (input: UploadInput) => Promise<Outcome>;
 }) {
   const t = useTranslations("services");
@@ -108,6 +122,10 @@ export function DocumentField({ doc, today, busy, uploading, onUpload }: {
       <p role="status" className={received ? "text-sm text-green-signal" : "sr-only"}>
         {received ? t("upload.received") : ""}
       </p>
+      {received && stale && onRetry && (
+        // The button goes while the list is read, so the heading takes the focus first.
+        <NotRefreshed onRetry={() => { title.current?.focus(); onRetry(); }} />
+      )}
 
       {replaceable && !another && (
         <Button onClick={() => { setAnother(true); title.current?.focus(); }} aria-label={t("actionFor", { action: t("action.replace"), service: name })}>
