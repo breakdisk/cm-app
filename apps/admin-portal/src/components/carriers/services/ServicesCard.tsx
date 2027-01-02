@@ -8,11 +8,12 @@ import { button } from "@/components/dialog";
 import { usePermissions } from "@/hooks/usePermissions";
 import { approveDocument, rejectDocument } from "@/lib/api/compliance";
 import {
-  announceDecision, partnerServicesApi, problemFrom,
+  announceDecision, partnerServicesApi, restingOn,
   type Problem, type ServiceDocument, type ServiceList, type ServiceName, type ServiceView,
 } from "@/lib/api/partner-services";
 import { DecisionDialog, type Asking } from "./DecisionDialog";
 import { documentHeading } from "./DocumentRow";
+import { confirmDecision, readAgainLater, sendOnce, type Sender } from "./send";
 import { ServiceRow, serviceHeading, type RowProps } from "./ServiceRow";
 
 export function ServicesList({ list, onRetry, problems = {}, ...row }: Omit<RowProps, "enforced"> & {
@@ -29,7 +30,9 @@ export function ServicesList({ list, onRetry, problems = {}, ...row }: Omit<RowP
     <>
       <div className="space-y-2 px-4 py-3 sm:px-5">
         <p className="text-sm text-white/70">
-          {row.drivers === null ? t("driversUnknown") : t("drivers", { count: row.drivers })}
+          {row.drivers === undefined ? t("driversLoading")
+            : row.drivers === null ? t("driversUnknown")
+            : t("drivers", { count: row.drivers })}
         </p>
         {!list.enforced && <p className="text-sm text-amber-signal">{t("notEnforced")}</p>}
         {!list.partner_active && <p className="text-sm text-amber-signal">{t("partnerNotActive")}</p>}
@@ -62,11 +65,13 @@ export function ServicesCard({ carrierId }: { carrierId: string }) {
   const { hasPermission } = usePermissions();
   const [list, setList] = useState<ServiceList | null>(null);
   const [failed, setFailed] = useState(false);
-  const [drivers, setDrivers] = useState<number | null>(null);
+  const [drivers, setDrivers] = useState<number | null | undefined>(undefined);
   const [asking, setAsking] = useState<Asking | null>(null);
   const [problems, setProblems] = useState<Partial<Record<ServiceName, Problem>>>({});
   const [busy, setBusy] = useState(false);
-  // Read and written at once, so that two quick presses cannot both send.
+  // Documents were refused, and the services follow by an event.
+  const [settling, setSettling] = useState(false);
+  const cancelReread = useRef<() => void>();
   const sending = useRef(false);
   const focusNext = useRef<string | null>(null);
 
@@ -74,12 +79,15 @@ export function ServicesCard({ carrierId }: { carrierId: string }) {
     try {
       setList(await partnerServicesApi.list(carrierId));
       setFailed(false);
+      return true;
     } catch {
       setFailed(true);
+      return false;
     }
   }, [carrierId]);
 
   useEffect(() => { void load(); }, [load]);
+  useEffect(() => () => cancelReread.current?.(), [carrierId]);
   useEffect(() => {
     partnerServicesApi.activeDrivers(carrierId).then(setDrivers).catch(() => setDrivers(null));
   }, [carrierId]);
@@ -91,31 +99,14 @@ export function ServicesCard({ carrierId }: { carrierId: string }) {
     focusNext.current = null;
   });
 
-  /** One decision or review at a time. "busy" = another is still being sent. */
-  async function send(action: () => Promise<void>): Promise<Problem | null | "busy"> {
-    if (sending.current) return "busy";
-    sending.current = true;
-    setBusy(true);
-    let problem: Problem | null = null;
-    try {
-      await action();
-    } catch (e) {
-      problem = problemFrom(e);
-    }
-    // An old version reads the list again, so that the next try names the new one.
-    if (!problem || problem.kind === "changed") await load();
-    if (!problem) announceDecision();
-    sending.current = false;
-    setBusy(false);
-    return problem;
-  }
+  const sender: Sender = { lock: sending, setBusy, reload: load, announce: announceDecision };
 
   async function approveOne(view: ServiceView, doc: ServiceDocument) {
     const { service } = view;
     const id = doc.document_id;
     if (!id) return;
     setProblems((p) => ({ ...p, [service]: undefined }));
-    const problem = await send(() => approveDocument(id));
+    const problem = await sendOnce(sender, () => approveDocument(id));
     if (problem === "busy") return;
     if (problem) setProblems((p) => ({ ...p, [service]: problem }));
     else focusNext.current = documentHeading(service, doc.code);
@@ -126,11 +117,19 @@ export function ServicesCard({ carrierId }: { carrierId: string }) {
     const view = list?.services.find((s) => s.service === asking.service);
     if (!view) return null;
     const { kind, doc } = asking;
-    const problem = await send(() =>
-      kind === "rejectDocument"
-        ? rejectDocument(doc!.document_id!, reason.trim())
-        : partnerServicesApi.decide(carrierId, view.service, kind, view.version, reason));
+    const sendsBack = doc?.state === "approved" && restingOn(list!.services, doc).length > 0;
+    const api = { decide: partnerServicesApi.decide, rejectDocument };
+    const problem = await confirmDecision(sender, api, {
+      carrierId, view, kind, documentId: doc?.document_id, reason,
+    });
     if (problem === null) {
+      if (sendsBack) {
+        setSettling(true);
+        cancelReread.current?.();
+        cancelReread.current = readAgainLater(() => {
+          void load().then(() => { setSettling(false); announceDecision(); });
+        });
+      }
       focusNext.current = kind === "rejectDocument" ? documentHeading(view.service, doc!.code) : serviceHeading(view.service);
       setAsking(null);
     }
@@ -157,6 +156,9 @@ export function ServicesCard({ carrierId }: { carrierId: string }) {
           <button type="button" className={button.plain} onClick={() => void load()}>{t("retry")}</button>
         </div>
       )}
+      <p role="status" className={settling ? "px-4 py-3 text-sm text-amber-signal sm:px-5" : "sr-only"}>
+        {settling ? t("settling") : ""}
+      </p>
       {!list ? (
         !failed && <p role="status" className="px-5 py-4 text-sm text-white/60">{t("loading")}</p>
       ) : (
@@ -183,7 +185,10 @@ export function ServicesCard({ carrierId }: { carrierId: string }) {
           carrierId={carrierId}
           partnerActive={list.partner_active}
           enforced={list.enforced}
-          drivers={drivers}
+          drivers={drivers ?? null}
+          affected={asking.doc ? restingOn(list.services, asking.doc) : []}
+          closesBoxes={asking.kind === "stop" && asking.service === "pickup"
+            && list.services.some((s) => s.service === "balikbayan_box" && s.state === "open")}
           onConfirm={confirm}
           onClose={() => { if (!sending.current) setAsking(null); }}
         />

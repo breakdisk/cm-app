@@ -11,6 +11,9 @@ import ar from "../../../../messages/ar.json";
 import { ServicesList } from "./ServicesCard";
 import { DecisionBody, type DecisionBodyProps } from "./DecisionDialog";
 import { WaitingLines } from "./WaitingList";
+import { HISTORY_ACTIONS } from "./History";
+import { fileFor } from "./DocumentRow";
+import { restingOn } from "@/lib/api/partner-services";
 
 const render = (node: ReactElement, locale = "en") =>
   renderToStaticMarkup(
@@ -179,10 +182,113 @@ describe("a decision", () => {
     expect(html).toContain('role="alert"');
   });
 
+  it("says in the reader's language that the newest version is loaded", () => {
+    const over = { reason: "x", problem: { kind: "changed" as const, detail: "" } };
+    expect(dialog(over)).toContain(words(t.problem.changed));
+    expect(dialog(over, "ar")).toContain(ar.partnerServices.problem.changed);
+    const more = dialog({ reason: "x", problem: { kind: "changed", detail: "These documents are not ready: Insurance." } });
+    expect(more).toContain(words(t.problem.changed));
+    expect(more).toContain("These documents are not ready: Insurance.");
+  });
+
+  it("compares the old and new details before sending a change back", () => {
+    const changed = view({ state: "open", pending_details: { country: "PH", cities: ["Davao"], modes: [], routes: "" } });
+    const html = dialog({ kind: "sendBack", view: changed });
+    expect(html).toContain(t.approvedNow);
+    expect(html).toContain("Davao");
+  });
+
+  it("names the approved services that a refused approved document sends back", () => {
+    const over = { kind: "rejectDocument" as const, view: view(), affected: ["pickup", "freight"] as const };
+    const html = dialog({ ...over, affected: [...over.affected], documentState: "approved" });
+    expect(html).toContain(t.name.pickup);
+    expect(html).toContain(t.name.freight);
+    expect(html).toContain("Work already accepted continues.");
+    expect(dialog({ ...over, affected: [...over.affected], documentState: "waiting" })).not.toContain("sends back");
+    expect(dialog({ kind: "rejectDocument", view: view(), affected: [], documentState: "approved" })).not.toContain("sends back");
+  });
+
+  it("names the cut lists by how many are shown", () => {
+    const html = dialog({ reason: "x", work: {
+      carrier: { parcels: 0, truck_bookings: [{ id: "t1", awb: "A", status: "accepted" }], truck_bookings_total: 340 },
+      boxes: { data: [{ id: "b1", customer_name: "Sample Customer", boxes: 1 }], total: 140 },
+    } });
+    expect(html).toContain('aria-label="Truck bookings: 1 of 340"');
+    expect(html).toContain('aria-label="Box orders with the customer: 1 of 140"');
+  });
+
+  it("says that stopping Pickup also closes Balikbayan Box, and claims no loss while the checks are off", () => {
+    expect(dialog({ closesBoxes: true })).toContain(words(t.dialog.closesBoxes));
+    const off = dialog({ closesBoxes: true, enforced: false });
+    expect(off).toContain(words(t.dialog.closesBoxesNotEnforced));
+    expect(off).not.toContain(words(t.dialog.closesBoxes));
+    expect(dialog()).not.toContain(words(t.dialog.closesBoxes));
+  });
+
   it("drops the button when the decision no longer applies", () => {
     const html = dialog({ view: view({ state: "waiting" }), reason: "x" });
     expect(html).toContain(words(t.dialog.gone));
     expect(button(html, t.dialog.confirm.stop)).toBe("");
+  });
+});
+
+describe("refusing an approved document", () => {
+  const code = doc("approved").code;
+  const services = [
+    view({ state: "open" }),
+    view({ service: "freight", state: "expired" }),
+    view({ service: "last_mile", state: "paused" }),
+    view({ service: "balikbayan_box", state: "waiting" }),
+    view({ service: "hub", state: "open", carried_over: true }),
+    view({ service: "microhub", state: "open", details: { country: "UAE", cities: [], modes: [], routes: "" } }),
+  ];
+
+  it("sends back only approved services that rest on the same document", () => {
+    expect(restingOn(services, { country: "PH", code })).toEqual(["pickup", "freight", "last_mile"]);
+    expect(restingOn(services, { country: "PH", code: "OTHER" })).toEqual([]);
+  });
+});
+
+describe("the driver count", () => {
+  it("tells loading from a failed read", () => {
+    const html = (drivers: number | null | undefined) =>
+      render(<ServicesList carrierId="c1" list={list([])} drivers={drivers} canManage canReview busy={false}
+        today={new Date(2027, 0, 2)} onDecide={noop} onApproveDocument={noop} onRejectDocument={noop} />);
+    expect(html(undefined)).toContain(words(t.driversLoading));
+    expect(html(undefined)).not.toContain(words(t.driversUnknown));
+    expect(html(null)).toContain(words(t.driversUnknown));
+  });
+});
+
+describe("the file shown under a document", () => {
+  it("is never one read for another upload", () => {
+    const old = { id: "d1", url: "blob:old" };
+    expect(fileFor(old, "d1")).toBe(old);
+    expect(fileFor(old, "d2")).toEqual({});
+  });
+});
+
+describe("the history", () => {
+  // Every action the carrier service writes.
+  const written = ["saved", "submitted", "approved", "sent_back", "stopped", "paused", "resumed",
+    "renewed", "proof_rejected", "carried_over"];
+
+  it("names every action in both languages", () => {
+    expect([...HISTORY_ACTIONS].sort()).toEqual([...written].sort());
+    for (const action of written) {
+      for (const messages of [en, ar]) {
+        expect((messages.partnerServices.history.action as Record<string, string>)[action]).toBeTruthy();
+      }
+    }
+  });
+});
+
+describe("the page headers on a phone", () => {
+  const source = (path: string) => readFileSync(join(process.cwd(), "src/app/(dashboard)", path), "utf8");
+
+  it("let the row wrap", () => {
+    expect(source("carriers/[id]/page.tsx")).toContain('flex flex-wrap items-start justify-between gap-4');
+    expect(source("carriers/page.tsx")).toContain('flex flex-wrap items-center justify-between gap-3');
   });
 });
 

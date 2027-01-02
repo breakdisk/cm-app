@@ -242,28 +242,28 @@ function CarrierDetailInner() {
       className="flex flex-col gap-5 p-6"
     >
       {/* Back + header */}
-      <motion.div variants={variants.fadeInUp} className="flex items-start justify-between gap-4">
-        <div className="flex items-start gap-3">
+      <motion.div variants={variants.fadeInUp} className="flex flex-wrap items-start justify-between gap-4">
+        <div className="flex min-w-0 items-start gap-3">
           <button
             onClick={() => router.back()}
             className="mt-0.5 flex h-8 w-8 items-center justify-center rounded-lg border border-glass-border text-white/40 hover:text-white transition-colors"
           >
             <ArrowLeft size={14} />
           </button>
-          <div>
-            <div className="flex items-center gap-2">
-              <h1 className="font-heading text-2xl font-bold text-white">{carrier.name}</h1>
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-2">
+              <h1 className="min-w-0 break-words font-heading text-2xl font-bold text-white">{carrier.name}</h1>
               <span className="text-sm font-mono text-cyan-neon/60">{carrier.code}</span>
               <NeonBadge variant={statusVariant(carrier.status)} dot={isActive}>
                 {carrier.status.replace(/_/g, " ")}
               </NeonBadge>
             </div>
-            <p className="text-xs text-white/30 font-mono mt-0.5">
+            <p className="break-all text-xs text-white/30 font-mono mt-0.5">
               ID: {carrier.id} · Onboarded {new Date(carrier.onboarded_at).toLocaleDateString("en-PH")}
             </p>
           </div>
         </div>
-        <div className="flex items-center gap-2 flex-shrink-0">
+        <div className="flex flex-wrap items-center gap-2">
           <button
             onClick={load}
             className="flex items-center gap-1 rounded-lg border border-glass-border px-3 py-2 text-xs text-white/60 hover:text-white transition-colors"

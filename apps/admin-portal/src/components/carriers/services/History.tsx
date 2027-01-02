@@ -7,7 +7,11 @@ import { cn } from "@/lib/design-system/cn";
 import { partnerServicesApi, type ServiceEvent, type ServiceName } from "@/lib/api/partner-services";
 import { FOCUS } from "./shared";
 
-const ACTIONS = ["saved", "submitted", "approved", "sent_back", "stopped", "paused", "resumed", "renewed", "carried_over"];
+/** Every action the carrier service writes. */
+export const HISTORY_ACTIONS = [
+  "saved", "submitted", "approved", "sent_back", "stopped", "paused", "resumed",
+  "renewed", "proof_rejected", "carried_over",
+];
 
 export function History({ carrierId, service, version, label }: {
   carrierId: string;
@@ -48,7 +52,7 @@ export function History({ carrierId, service, version, label }: {
           <ol className="space-y-2 border-s border-glass-border ps-3">
             {events.map((e, i) => (
               <li key={`${e.version}-${i}`} className="text-xs text-white/60">
-                <p className="text-sm text-white">{t(`action.${ACTIONS.includes(e.action) ? e.action : "other"}`)}</p>
+                <p className="text-sm text-white">{t(`action.${HISTORY_ACTIONS.includes(e.action) ? e.action : "other"}`)}</p>
                 <p>{time(e.created_at)} · {t(`actor.${e.actor}`)}</p>
                 {e.reason && <p className="break-words text-white/70" dir="auto">{e.reason}</p>}
               </li>

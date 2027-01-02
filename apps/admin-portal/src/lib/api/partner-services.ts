@@ -157,13 +157,29 @@ export const partnerServicesApi = {
   },
 };
 
+/** The server's advice for an old version: the screen has already read the list again. */
+const RELOAD_ADVICE = /Reload the page and try again/;
+
 /** The server's sentence reaches the page only for a 409 or 422. */
 export function problemFrom(error: unknown): Problem {
   const { status, message } = (error ?? {}) as { status?: number; message?: string };
   const detail = status === 409 || status === 422
     ? (message ?? "").replace(/^(Conflict|Validation failed|Business rule violation): /, "")
     : "";
-  return { kind: status === 409 ? "changed" : "failed", detail };
+  return { kind: status === 409 ? "changed" : "failed", detail: RELOAD_ADVICE.test(detail) ? "" : detail };
+}
+
+/**
+ * The approved services that rest on this kind of document: refusing an approved
+ * one sends them back. A carried-over service rests on none.
+ */
+export function restingOn(services: ServiceView[], doc: Pick<ServiceDocument, "country" | "code">): ServiceName[] {
+  return services
+    .filter((s) => (s.state === "open" || s.state === "paused" || s.state === "expired")
+      && !s.carried_over
+      && s.details.country === doc.country
+      && s.documents.some((d) => d.country === doc.country && d.code === doc.code))
+    .map((s) => s.service);
 }
 
 /** A carried-over service was approved on no documents, and reopens the same way. */

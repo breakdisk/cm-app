@@ -737,7 +737,8 @@
         "resumed": "Resumed",
         "renewed": "Proof renewed",
         "carried_over": "Carried over",
-        "other": "Changed"
+        "other": "Changed",
+        "proof_rejected": "Sent back: a document was refused"
       },
       "actor": {
         "partner": "Partner",
@@ -770,7 +771,10 @@
       "stopEnforced": "The partner gets no new work for this service.",
       "stopNotEnforced": "The checks are not switched on yet, so stopping does not keep new work from this partner yet.",
       "unseen": "I have not seen all the open work. Stop anyway.",
-      "gone": "This is no longer possible. Close this and check the service."
+      "gone": "This is no longer possible. Close this and check the service.",
+      "sendsBack": "This document is approved. Refusing it sends back these approved services: {services}. Work already accepted continues.",
+      "closesBoxes": "Balikbayan Box needs Pickup, so it also closes for new orders.",
+      "closesBoxesNotEnforced": "Balikbayan Box needs Pickup to be open. The checks are not switched on yet, so this does not keep new box orders from this partner yet."
     },
     "work": {
       "title": "Open work with this partner",
@@ -790,7 +794,7 @@
       }
     },
     "problem": {
-      "changed": "This was changed somewhere else. Check it and try again.",
+      "changed": "This was changed somewhere else. The newest version is loaded; check it and try again.",
       "failed": "This did not work. Try again."
     },
     "waiting": {
@@ -799,7 +803,10 @@
       "change": "Change",
       "failed": "The waiting applications could not be loaded.",
       "badge": "{count, plural, one {# application waiting} other {# applications waiting}}"
-    }
+    },
+    "driversLoading": "Counting the active drivers…",
+    "settling": "The services may take a moment to update.",
+    "uploadReplaces": "This replaces the partner's current {name}. The new one waits for review."
   },
   "hubRouting": {
     "partner": "Partner",
@@ -819,6 +826,11 @@
     "saved": "Routing rule saved",
     "saveFailed": "The rule was not saved. Try again.",
     "openFailed": "The container was not opened. Try again.",
-    "dismiss": "Close"
+    "dismiss": "Close",
+    "noPartnerChosen": "No partner chosen",
+    "newRule": "New routing rule",
+    "editRule": "Edit the rule for {zone}",
+    "openUnknown": "The result is not known: the container may already be open. Check the board before you try again.",
+    "saveUnknown": "The result is not known: the rule may be saved. Check the list before you try again."
   }
 }

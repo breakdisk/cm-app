@@ -261,7 +261,7 @@ function CarriersPageInner() {
       className="flex flex-col gap-5 p-6"
     >
       {/* Header */}
-      <motion.div variants={variants.fadeInUp} className="flex items-center justify-between">
+      <motion.div variants={variants.fadeInUp} className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="font-heading text-2xl font-bold text-white flex items-center gap-2">
             <GitBranch size={22} className="text-cyan-neon" />
@@ -273,7 +273,7 @@ function CarriersPageInner() {
               : `${carriers.length} carrier${carriers.length === 1 ? "" : "s"} · ${carriers.filter((c) => c.status === "active").length} active`}
           </p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <a
             href="/admin/marketplace"
             title="Cross-partner marketplace oversight"

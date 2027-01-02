@@ -11,6 +11,19 @@ import { DOCUMENT_TONE, FOCUS, OFF, badgeClass, useDay, useDocumentName } from "
 
 export const documentHeading = (service: string, code: string) => `document-${service}-${code}`;
 
+interface FileView {
+  /** The upload this was read for. */
+  id?: string | null;
+  url?: string;
+  loading?: boolean;
+  failed?: boolean;
+  notImage?: boolean;
+}
+
+/** What may be shown under this upload: never another one's file. */
+export const fileFor = (view: FileView, documentId: string | null): FileView =>
+  view.id === documentId ? view : {};
+
 export function DocumentRow({ id, doc, canReview, busy, onApprove, onReject }: {
   id: string;
   doc: ServiceDocument;
@@ -23,7 +36,10 @@ export function DocumentRow({ id, doc, canReview, busy, onApprove, onReject }: {
   const t = useTranslations("partnerServices");
   const day = useDay();
   const name = useDocumentName()(doc);
-  const [view, setView] = useState<{ url?: string; loading?: boolean; failed?: boolean; notImage?: boolean }>({});
+  const [held, setView] = useState<FileView>({});
+  const view = fileFor(held, doc.document_id);
+  const current = useRef(doc.document_id);
+  current.current = doc.document_id;
   const mounted = useRef(true);
   const opener = useRef<HTMLButtonElement>(null);
 
@@ -34,23 +50,25 @@ export function DocumentRow({ id, doc, canReview, busy, onApprove, onReject }: {
 
   // Released when it is closed, replaced or the row goes away.
   useEffect(() => {
-    const url = view.url;
+    const url = held.url;
     return url ? () => URL.revokeObjectURL(url) : undefined;
-  }, [view.url]);
+  }, [held.url]);
 
   // A new upload is another document: the one shown is no longer it.
   useEffect(() => setView({}), [doc.document_id]);
 
   // On a press only: the server records every time a file is read.
   async function open() {
-    if (view.loading || !doc.document_id) return;
-    setView({ loading: true });
+    const id = doc.document_id;
+    if (view.loading || !id) return;
+    setView({ id, loading: true });
     try {
-      const url = await fetchDocumentBlobUrl(doc.document_id);
-      if (mounted.current) setView({ url });
+      const url = await fetchDocumentBlobUrl(id);
+      // Another upload may have taken its place while this one was being read.
+      if (mounted.current && current.current === id) setView({ id, url });
       else URL.revokeObjectURL(url);
     } catch {
-      if (mounted.current) setView({ failed: true });
+      if (mounted.current && current.current === id) setView({ id, failed: true });
     }
   }
 

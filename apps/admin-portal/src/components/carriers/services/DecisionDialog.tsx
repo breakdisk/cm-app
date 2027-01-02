@@ -3,13 +3,14 @@
 import { useEffect, useId, useState } from "react";
 import Link from "next/link";
 import { useTranslations } from "next-intl";
-import { Dialog, button, field } from "@/components/dialog";
+import { Dialog, button, field, focusRefusal } from "@/components/dialog";
 import { cn } from "@/lib/design-system/cn";
 import {
   canApprove, decisions, driverWarning, partnerServicesApi, reasonProblem, MAX_REASON_CHARS,
-  type DialogKind, type OpenWork, type Problem, type ServiceDocument, type ServiceName, type ServiceView,
+  type DialogKind, type DocumentState, type OpenWork, type Problem, type ServiceDocument, type ServiceName,
+  type ServiceView,
 } from "@/lib/api/partner-services";
-import { Comparison } from "./ServiceRow";
+import { Comparison, ProblemNote } from "./ServiceRow";
 import { OFF, useDocumentName } from "./shared";
 
 export interface Asking {
@@ -25,6 +26,11 @@ export interface DecisionBodyProps {
   partnerActive: boolean;
   enforced: boolean;
   drivers: number | null;
+  /** For `rejectDocument`: where the document stands, and the services resting on it. */
+  documentState?: DocumentState;
+  affected?: ServiceName[];
+  /** For a stop: Balikbayan Box is open and needs the service being stopped. */
+  closesBoxes?: boolean;
   reason: string;
   busy: boolean;
   problem: Problem | null;
@@ -48,6 +54,12 @@ function OpenWorkList({ work }: { work: OpenWork | undefined }) {
   const t = useTranslations("partnerServices.work");
   if (!work) return <p role="status">{t("loading")}</p>;
   const { carrier, boxes } = work;
+  const bookings = carrier && (carrier.truck_bookings.length < carrier.truck_bookings_total
+    ? t("bookingsCut", { shown: carrier.truck_bookings.length, total: carrier.truck_bookings_total })
+    : t("bookings", { count: carrier.truck_bookings_total }));
+  const orders = boxes && (boxes.data.length < boxes.total
+    ? t("boxesCut", { shown: boxes.data.length, total: boxes.total })
+    : t("boxes", { count: boxes.total }));
 
   return (
     <section aria-label={t("title")} className="space-y-2 rounded-lg border border-glass-border p-3">
@@ -56,13 +68,9 @@ function OpenWorkList({ work }: { work: OpenWork | undefined }) {
       {carrier && (
         <>
           <p>{t("parcels", { count: carrier.parcels })}</p>
-          <p>
-            {carrier.truck_bookings.length < carrier.truck_bookings_total
-              ? t("bookingsCut", { shown: carrier.truck_bookings.length, total: carrier.truck_bookings_total })
-              : t("bookings", { count: carrier.truck_bookings_total })}
-          </p>
+          <p>{bookings}</p>
           {carrier.truck_bookings.length > 0 && (
-            <ul className="max-h-32 overflow-y-auto ps-3 text-xs" tabIndex={0} aria-label={t("bookings", { count: carrier.truck_bookings_total })}>
+            <ul className="max-h-32 overflow-y-auto ps-3 text-xs" tabIndex={0} aria-label={bookings!}>
               {carrier.truck_bookings.map((b) => (
                 <li key={b.id} className="break-all">
                   <bdi>{b.awb}</bdi> · {["pending", "accepted", "in_transit", "disputed"].includes(b.status) ? t(`bookingStatus.${b.status}`) : b.status}
@@ -74,13 +82,9 @@ function OpenWorkList({ work }: { work: OpenWork | undefined }) {
       )}
       {boxes && (
         <>
-          <p>
-            {boxes.data.length < boxes.total
-              ? t("boxesCut", { shown: boxes.data.length, total: boxes.total })
-              : t("boxes", { count: boxes.total })}
-          </p>
+          <p>{orders}</p>
           {boxes.data.length > 0 && (
-            <ul className="max-h-32 overflow-y-auto ps-3 text-xs" tabIndex={0} aria-label={t("boxes", { count: boxes.total })}>
+            <ul className="max-h-32 overflow-y-auto ps-3 text-xs" tabIndex={0} aria-label={orders!}>
               {boxes.data.map((o) => (
                 <li key={o.id}>
                   <Link href="/box-orders" className="underline"><bdi>{o.customer_name}</bdi></Link> · {t("boxCount", { count: o.boxes })}
@@ -115,9 +119,20 @@ export function DecisionBody(props: DecisionBodyProps) {
           {driverWarning(view.service, props.drivers) && <p className="text-amber-signal">{t("noDriver")}</p>}
         </>
       )}
+      {kind === "sendBack" && possible && <Comparison view={view} />}
+      {kind === "rejectDocument" && props.documentState === "approved" && !!props.affected?.length && (
+        <p className="text-amber-signal">
+          {t("dialog.sendsBack", { services: props.affected.map((s) => t(`name.${s}`)).join(t("listJoin")) })}
+        </p>
+      )}
       {kind === "stop" && possible && (
         <>
           <p>{t(props.enforced ? "dialog.stopEnforced" : "dialog.stopNotEnforced")}</p>
+          {props.closesBoxes && (
+            <p className="text-amber-signal">
+              {t(props.enforced ? "dialog.closesBoxes" : "dialog.closesBoxesNotEnforced")}
+            </p>
+          )}
           {view.pending_details && <p className="text-amber-signal">{t("dialog.dropsChange")}</p>}
           <p>{t("dialog.workContinues")}</p>
           <OpenWorkList work={work} />
@@ -147,12 +162,13 @@ export function DecisionBody(props: DecisionBodyProps) {
         </label>
       )}
 
-      {problem && (
-        <p role="alert" className="break-words text-red-signal">
-          {problem.detail ? <bdi>{problem.detail}</bdi> : t(`problem.${problem.kind}`)}
+      {problem && <ProblemNote problem={problem} />}
+      {/* The pressed button is gone with the decision; the reason for it takes the focus. */}
+      {!possible && (
+        <p role="alert" tabIndex={-1} ref={focusRefusal} className="text-amber-signal focus:outline-none">
+          {t("dialog.gone")}
         </p>
       )}
-      {!possible && <p role="alert" className="text-amber-signal">{t("dialog.gone")}</p>}
 
       <div className="flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
         <button type="button" className={cn(button.plain, OFF)} aria-disabled={busy} onClick={props.onClose}>
@@ -173,13 +189,17 @@ export function DecisionBody(props: DecisionBodyProps) {
   );
 }
 
-export function DecisionDialog({ asking, view, carrierId, partnerActive, enforced, drivers, onConfirm, onClose }: {
+export function DecisionDialog({
+  asking, view, carrierId, partnerActive, enforced, drivers, affected, closesBoxes, onConfirm, onClose,
+}: {
   asking: Asking;
   view: ServiceView;
   carrierId: string;
   partnerActive: boolean;
   enforced: boolean;
   drivers: number | null;
+  affected: ServiceName[];
+  closesBoxes: boolean;
   /** Null = done, and the dialog is closed by the caller. */
   onConfirm: (reason: string) => Promise<Problem | null | "busy">;
   onClose: () => void;
@@ -222,6 +242,9 @@ export function DecisionDialog({ asking, view, carrierId, partnerActive, enforce
         partnerActive={partnerActive}
         enforced={enforced}
         drivers={drivers}
+        documentState={asking.doc?.state}
+        affected={affected}
+        closesBoxes={closesBoxes}
         reason={reason}
         busy={busy}
         problem={problem}

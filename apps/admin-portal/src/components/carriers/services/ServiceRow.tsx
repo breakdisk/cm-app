@@ -18,7 +18,8 @@ export const serviceHeading = (service: string) => `service-${service}`;
 export interface RowProps {
   carrierId: string;
   enforced: boolean;
-  drivers: number | null;
+  /** Undefined while being read, null when it cannot be. */
+  drivers: number | null | undefined;
   canManage: boolean;
   canReview: boolean;
   busy: boolean;
@@ -63,6 +64,17 @@ export function Comparison({ view }: { view: ServiceView }) {
     <div className="grid gap-2 sm:grid-cols-2">
       <DetailList view={view} details={view.details} title={t("approvedNow")} />
       <DetailList view={view} details={view.pending_details} title={t("asked")} />
+    </div>
+  );
+}
+
+/** What went wrong, in the reader's language, with the server's sentence when it says more. */
+export function ProblemNote({ problem }: { problem: Problem }) {
+  const t = useTranslations("partnerServices.problem");
+  const detail = problem.detail && <p><bdi>{problem.detail}</bdi></p>;
+  return (
+    <div role="alert" className="break-words text-sm text-red-signal">
+      {problem.kind === "changed" ? <><p>{t("changed")}</p>{detail}</> : detail || <p>{t("failed")}</p>}
     </div>
   );
 }
@@ -138,9 +150,9 @@ export function ServiceRow({ view, problem, ...props }: RowProps & {
         </ul>
       )}
 
-      {problem && <p role="alert" className="text-sm text-red-signal">{t(`problem.${problem.kind}`)}</p>}
+      {problem && <ProblemNote problem={problem} />}
 
-      {offered.includes("approve") && driverWarning(service, drivers) && (
+      {offered.includes("approve") && driverWarning(service, drivers ?? null) && (
         <p className="text-sm text-amber-signal">{t("noDriver")}</p>
       )}
       {offered.includes("approve") && !approvable && (
