@@ -76,6 +76,8 @@ fn internal_router() -> Router<Arc<AppState>> {
     use logisticos_auth::internal::{protect_with, secret, InternalGuard};
     protect_with(Router::new()
         .route("/v1/internal/auth/exchange-firebase", post(auth::exchange_firebase))
+        // The gateway, for a request that carries an API key.
+        .route("/v1/internal/auth/exchange-api-key", post(api_keys::exchange_internal))
         // Platform staff, who belong to no company.
         .route("/v1/internal/platform/lookup", post(platform::lookup_internal))
         .route("/v1/internal/auth/exchange-platform", post(platform::exchange_internal))

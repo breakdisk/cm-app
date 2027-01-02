@@ -21,6 +21,7 @@ use tower_http::{
 use logisticos_auth::jwt::JwtService;
 
 use crate::{
+    api_keys::{carries_key, key_in, key_may_reach, ApiKeys, KeyError, KeySession},
     company_gate::{self, applicant_may_reach, platform_may_reach, refusal, REDIS_TIMEOUT},
     config::Config,
     proxy::{
@@ -28,8 +29,8 @@ use crate::{
         ProxyClient,
     },
     ratelimit::{
-        check_public_rate_limit, check_rate_limit, client_ip, diner_bucket, limit_for_tier,
-        parse_trusted_ips, public_bucket, staff_bucket,
+        check_public_rate_limit, check_rate_limit, class_bucket, client_ip, diner_bucket,
+        key_bucket, limit_for_tier, parse_trusted_ips, public_bucket, staff_bucket, PublicClass,
     },
     registry::{McpRegistry, seed_platform_servers},
 };
@@ -42,6 +43,7 @@ pub struct AppState {
     pub registry: Arc<McpRegistry>,
     pub cfg:      Arc<Config>,
     pub trusted_server_ips: Arc<Vec<IpAddr>>,
+    pub api_keys: Arc<ApiKeys>,
 }
 
 pub async fn run() -> anyhow::Result<()> {
@@ -91,6 +93,7 @@ pub async fn run() -> anyhow::Result<()> {
         registry: Arc::new(registry),
         cfg:      Arc::new(cfg.clone()),
         trusted_server_ips: Arc::new(trusted_server_ips),
+        api_keys: Arc::new(ApiKeys::new(&cfg.services.identity_url)),
     };
 
     // Build CORS layer from config.
@@ -188,6 +191,22 @@ async fn proxy_handler(
         // LogisticOS session; authenticated by NI's own webhook signature,
         // verified inside the payments service handler.
         || path.starts_with("/v1/payments/webhooks/");
+
+    let key_session = match key_in(req.headers()) {
+        Some(key) if !is_public => match key_session(&state, key, peer_addr.ip(), req.headers()).await {
+            Ok(session) if key_may_reach(req.method().as_str(), path) => Some(session),
+            Ok(_) => {
+                return refusal(
+                    StatusCode::FORBIDDEN,
+                    "API_KEY_NOT_ALLOWED",
+                    "An API key cannot be used here. It books, reads and cancels shipments.",
+                );
+            }
+            Err(refused) => return *refused,
+        },
+        _ => None,
+    };
+    let auth_header = key_session.as_ref().map(|k| k.access_token.clone()).or(auth_header);
 
     // `tenant_id` is what upstreams are told; platform staff have no company.
     // `company` is the one whose state is looked up.
@@ -287,6 +306,8 @@ async fn proxy_handler(
         Some(public_bucket(path, client, &state.trusted_server_ips))
     } else if let Some(staff_id) = staff_id {
         Some(staff_bucket(staff_id))
+    } else if let (Some(key), Some(company)) = (&key_session, company) {
+        Some(key_bucket(&company.to_string(), key.key_id, &subscription_tier))
     } else {
         diner_session
             .zip(company)
@@ -393,12 +414,16 @@ async fn proxy_handler(
         if is_hop_by_hop(name)
             || name.as_str() == "x-forwarded-for"
             || name.as_str() == "x-tenant-id"
+            || carries_key(name, value)
         {
             continue;
         }
         if let Ok(v) = value.to_str() {
             upstream_req = upstream_req.header(name.as_str(), v);
         }
+    }
+    if let Some(key) = &key_session {
+        upstream_req = upstream_req.bearer_auth(&key.access_token);
     }
     if let Some(tenant_id) = &tenant_id {
         upstream_req = upstream_req.header("X-Tenant-Id", tenant_id);
@@ -579,6 +604,49 @@ async fn bounded<T, E: Into<anyhow::Error>>(
         .await
         .map_err(|_| anyhow::anyhow!("timed out"))?
         .map_err(Into::into)
+}
+
+/// What an API key stands for, or the answer to send instead.
+async fn key_session(
+    state: &AppState,
+    key: &str,
+    peer: IpAddr,
+    headers: &HeaderMap,
+) -> Result<KeySession, Box<Response>> {
+    if let Some(session) = state.api_keys.recent(key) {
+        return Ok(session);
+    }
+    let bucket = class_bucket(PublicClass::ApiKey, client_ip(peer, headers), &state.trusted_server_ips);
+    let counted = bounded(async {
+        let mut redis = state.redis.get_multiplexed_async_connection().await?;
+        check_public_rate_limit(&mut redis, &bucket).await
+    })
+    .await;
+    match counted {
+        Ok((false, _, _)) => {
+            return Err(Box::new(refusal(
+                StatusCode::TOO_MANY_REQUESTS,
+                "RATE_LIMITED",
+                "Too many API keys tried from this address. Wait a minute.",
+            )));
+        }
+        Ok(_) => {}
+        Err(e) => tracing::warn!(err = %e, "Rate limit Redis error — allowing request"),
+    }
+    state.api_keys.exchange(key).await.map_err(|e| {
+        Box::new(match e {
+            KeyError::Invalid => refusal(
+                StatusCode::UNAUTHORIZED,
+                "API_KEY_INVALID",
+                "This API key does not exist, has ended or was revoked.",
+            ),
+            KeyError::Unavailable => refusal(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "API_KEY_UNCHECKED",
+                "The API key could not be checked. Try again shortly.",
+            ),
+        })
+    })
 }
 
 fn invalid_path() -> Response {

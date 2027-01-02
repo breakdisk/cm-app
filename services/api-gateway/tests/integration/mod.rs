@@ -61,6 +61,11 @@ async fn echo(req: Request) -> axum::response::Response {
     };
     let body = axum::body::to_bytes(req.into_body(), 1 << 20).await.unwrap_or_else(|_| Bytes::new());
 
+    if uri.path() == "/identity/v1/internal/auth/exchange-api-key" {
+        let secret = headers.get("x-internal-secret").and_then(|v| v.first());
+        return exchange_key(secret.map(String::as_str), &body);
+    }
+
     if let Some(code) = uri.path().rsplit_once("/status/").and_then(|(_, c)| c.parse::<u16>().ok()) {
         let mut h = HeaderMap::new();
         h.insert("x-upstream", "yes".parse().expect("hv"));
@@ -75,6 +80,34 @@ async fn echo(req: Request) -> axum::response::Response {
         "body": String::from_utf8_lossy(&body),
     }))
     .into_response()
+}
+
+const INTERNAL: &str = "gateway-test-internal-secret";
+const KEY_COMPANY: Uuid = Uuid::from_u128(0x11111111_1111_4111_8111_111111111111);
+
+/// Every key identity was asked about.
+static EXCHANGED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Identity, for keys: those that start `lsk_live_good` are accepted.
+fn exchange_key(secret: Option<&str>, body: &[u8]) -> axum::response::Response {
+    let body: Value = serde_json::from_slice(body).expect("json");
+    let key = body["key"].as_str().expect("key").to_owned();
+    EXCHANGED.lock().unwrap().push(key.clone());
+    let refused = |code: &str| (StatusCode::UNAUTHORIZED, Json(json!({ "error": { "code": code } }))).into_response();
+    if key.starts_with("lsk_live_down") {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+    if key.starts_with("lsk_live_secret") || secret != Some(INTERNAL) {
+        return refused("internal_secret_required");
+    }
+    if !key.starts_with("lsk_live_good") {
+        return refused("UNAUTHORIZED");
+    }
+    let mut maker = claims("growth", KEY_COMPANY);
+    maker.permissions = vec!["shipments:read".into(), "users:manage".into()];
+    let claims = maker.narrowed_to_api_key(&["shipments:read".into()], 120);
+    let token = JwtService::new(SECRET, 3600, 86_400).issue_access_token(claims).expect("token");
+    Json(json!({ "key_id": Uuid::new_v4(), "access_token": token })).into_response()
 }
 
 fn start() -> Harness {
@@ -102,6 +135,7 @@ fn start() -> Harness {
         std::env::remove_var(k);
     }
 
+    std::env::set_var(logisticos_auth::internal::SECRET_ENV, INTERNAL);
     std::env::set_var("APP__HOST", "127.0.0.1");
     std::env::set_var("APP__PORT", gateway_port.to_string());
     std::env::set_var("APP__ENV", "test");
@@ -513,4 +547,83 @@ async fn the_mcp_registry_endpoints_list_the_seeded_platform_tools() {
 
     let v: Value = get("/mcp/servers", None).await.json().await.expect("json");
     assert!(!v["servers"].as_array().expect("servers").is_empty());
+}
+
+// ── API keys ────────────────────────────────────────────────────────────
+
+fn asked_about(key: &str) -> usize {
+    EXCHANGED.lock().unwrap().iter().filter(|k| *k == key).count()
+}
+
+async fn with_header(path: &str, name: &str, value: &str) -> reqwest::Response {
+    client().get(format!("{}{path}", h().gateway)).header(name, value).send().await.expect("send")
+}
+
+async fn refusal_code(resp: reqwest::Response) -> (u16, String) {
+    let status = resp.status().as_u16();
+    let body: Value = resp.json().await.expect("json");
+    (status, body["error"]["code"].as_str().unwrap_or_default().to_owned())
+}
+
+#[tokio::test]
+async fn a_key_is_forwarded_as_its_companys_session_and_never_itself() {
+    for (name, value) in [("authorization", "Bearer lsk_live_good1"), ("x-api-key", "lsk_live_good1")] {
+        let v = echoed(with_header("/v1/shipments?page=2", name, value).await).await;
+        assert_eq!(v["path"], "/order_intake/v1/shipments");
+        assert_eq!(v["headers"]["x-tenant-id"], json!([KEY_COMPANY.to_string()]));
+        let sent = v["headers"]["authorization"].as_array().expect("one value");
+        assert_eq!(sent.len(), 1);
+        let token = sent[0].as_str().unwrap().strip_prefix("Bearer ").expect("bearer");
+        let claims = h().jwt.validate_access_token(token).expect("a session").claims;
+        assert_eq!(claims.permissions, ["shipments:read"]);
+        assert!(!v.to_string().contains("lsk_live_"), "{name}: {v}");
+    }
+}
+
+#[tokio::test]
+async fn a_key_that_was_just_accepted_is_not_asked_about_again() {
+    let key = "lsk_live_good2";
+    for _ in 0..3 {
+        assert_eq!(get("/v1/shipments", Some(key)).await.status(), 200);
+    }
+    assert_eq!(asked_about(key), 1);
+}
+
+#[tokio::test]
+async fn a_key_reaches_shipments_only() {
+    for path in ["/v1/users", "/v1/api-keys", "/v1/connectors/orders", "/v1/shipments/home/slots", "/v1/platform/companies"] {
+        let answer = refusal_code(get(path, Some("lsk_live_good3")).await).await;
+        assert_eq!(answer, (403, "API_KEY_NOT_ALLOWED".into()), "{path}");
+    }
+}
+
+#[tokio::test]
+async fn a_key_that_identity_refuses_or_cannot_check_is_not_let_through() {
+    for (key, status, code) in [
+        ("lsk_live_unknown", 401, "API_KEY_INVALID"),
+        ("lsk_live_down", 503, "API_KEY_UNCHECKED"),
+        ("lsk_live_secret", 503, "API_KEY_UNCHECKED"),
+    ] {
+        let answer = refusal_code(get("/v1/shipments", Some(key)).await).await;
+        assert_eq!(answer, (status, code.into()), "{key}");
+    }
+}
+
+#[tokio::test]
+async fn a_sign_in_goes_before_a_key_and_the_key_is_dropped() {
+    let company = Uuid::new_v4();
+    let resp = client().get(format!("{}/v1/shipments", h().gateway))
+        .bearer_auth(token("starter", company)).header("x-api-key", "lsk_live_good4")
+        .send().await.expect("send");
+    let v = echoed(resp).await;
+    assert_eq!(v["headers"]["x-tenant-id"], json!([company.to_string()]));
+    assert!(v["headers"].get("x-api-key").is_none());
+    assert_eq!(asked_about("lsk_live_good4"), 0);
+}
+
+#[tokio::test]
+async fn a_key_sent_to_a_public_path_goes_nowhere() {
+    let v = echoed(with_header("/v1/public/branding", "authorization", "Bearer lsk_live_good5").await).await;
+    assert!(!v.to_string().contains("lsk_live_"), "{v}");
+    assert_eq!(asked_about("lsk_live_good5"), 0);
 }

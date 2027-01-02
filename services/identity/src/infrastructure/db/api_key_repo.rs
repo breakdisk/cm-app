@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 use sqlx::PgPool;
-use logisticos_types::{ApiKeyId, TenantId};
+use logisticos_types::{ApiKeyId, TenantId, UserId};
 use crate::domain::{entities::ApiKey, repositories::ApiKeyRepository};
 
 pub struct PgApiKeyRepository {
@@ -23,6 +23,7 @@ struct ApiKeyRow {
     expires_at:   Option<chrono::DateTime<chrono::Utc>>,
     last_used_at: Option<chrono::DateTime<chrono::Utc>>,
     created_at:   chrono::DateTime<chrono::Utc>,
+    created_by:   Option<uuid::Uuid>,
 }
 
 impl From<ApiKeyRow> for ApiKey {
@@ -38,6 +39,7 @@ impl From<ApiKeyRow> for ApiKey {
             expires_at:   r.expires_at,
             last_used_at: r.last_used_at,
             created_at:   r.created_at,
+            created_by:   r.created_by.map(UserId::from_uuid),
         }
     }
 }
@@ -49,7 +51,7 @@ impl ApiKeyRepository for PgApiKeyRepository {
     async fn find_by_hash(&self, key_hash: &str) -> anyhow::Result<Option<ApiKey>> {
         let row = sqlx::query_as::<_, ApiKeyRow>(
             r#"SELECT id, tenant_id, name, key_hash, key_prefix, scopes,
-                      is_active, expires_at, last_used_at, created_at
+                      is_active, expires_at, last_used_at, created_at, created_by
                FROM identity.api_keys
                WHERE key_hash = $1 AND is_active = true"#
         )
@@ -63,8 +65,8 @@ impl ApiKeyRepository for PgApiKeyRepository {
         sqlx::query(
             r#"INSERT INTO identity.api_keys
                    (id, tenant_id, name, key_hash, key_prefix, scopes,
-                    is_active, expires_at, last_used_at, created_at)
-               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+                    is_active, expires_at, last_used_at, created_at, created_by)
+               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
                ON CONFLICT (id) DO UPDATE SET
                    name         = EXCLUDED.name,
                    scopes       = EXCLUDED.scopes,
@@ -82,6 +84,7 @@ impl ApiKeyRepository for PgApiKeyRepository {
         .bind(key.expires_at)
         .bind(key.last_used_at)
         .bind(key.created_at)
+        .bind(key.created_by.as_ref().map(UserId::inner))
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -90,7 +93,7 @@ impl ApiKeyRepository for PgApiKeyRepository {
     async fn list_by_tenant(&self, tenant_id: &TenantId) -> anyhow::Result<Vec<ApiKey>> {
         let rows = sqlx::query_as::<_, ApiKeyRow>(
             r#"SELECT id, tenant_id, name, key_hash, key_prefix, scopes,
-                      is_active, expires_at, last_used_at, created_at
+                      is_active, expires_at, last_used_at, created_at, created_by
                FROM identity.api_keys
                WHERE tenant_id = $1
                ORDER BY created_at DESC"#
@@ -105,6 +108,14 @@ impl ApiKeyRepository for PgApiKeyRepository {
     /// The key remains in the table for audit purposes.
     async fn revoke(&self, id: &ApiKeyId) -> anyhow::Result<()> {
         sqlx::query("UPDATE identity.api_keys SET is_active = false WHERE id = $1")
+            .bind(id.inner())
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    async fn used_now(&self, id: &ApiKeyId) -> anyhow::Result<()> {
+        sqlx::query("UPDATE identity.api_keys SET last_used_at = NOW() WHERE id = $1")
             .bind(id.inner())
             .execute(&self.pool)
             .await?;

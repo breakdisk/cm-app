@@ -427,6 +427,7 @@ pub trait ApiKeyRepository: Send + Sync {
     async fn save(&self, key: &ApiKey) -> anyhow::Result<()>;
     async fn list_by_tenant(&self, tenant_id: &TenantId) -> anyhow::Result<Vec<ApiKey>>;
     async fn revoke(&self, id: &logisticos_types::ApiKeyId) -> anyhow::Result<()>;
+    async fn used_now(&self, id: &logisticos_types::ApiKeyId) -> anyhow::Result<()>;
 }
 
 #[async_trait]

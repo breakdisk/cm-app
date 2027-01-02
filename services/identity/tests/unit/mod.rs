@@ -276,6 +276,7 @@ mod api_key_tests {
             expires_at: None,
             last_used_at: None,
             created_at: Utc::now(),
+            created_by: None,
         }
     }
 

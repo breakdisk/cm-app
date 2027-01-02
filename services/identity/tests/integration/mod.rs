@@ -521,6 +521,14 @@ impl ApiKeyRepository for InMemoryApiKeyRepository {
         }
         Ok(())
     }
+
+    async fn used_now(&self, id: &ApiKeyId) -> anyhow::Result<()> {
+        let mut store = self.keys.lock().unwrap();
+        if let Some(k) = store.iter_mut().find(|k| &k.id == id) {
+            k.last_used_at = Some(chrono::Utc::now());
+        }
+        Ok(())
+    }
 }
 
 // ─── InMemoryAuthIdentityRepository ─────────────────────────────────────────
@@ -1486,7 +1494,7 @@ mod api_keys {
             )
             .json(&json!({
                 "name":   "Read-Only Key",
-                "scopes": ["shipments:read", "analytics:view"]
+                "scopes": ["shipments:read", "shipments:cancel"]
             }))
             .await;
 
@@ -1499,7 +1507,7 @@ mod api_keys {
             .map(|v| v.as_str().unwrap())
             .collect();
         assert!(scopes.contains(&"shipments:read"));
-        assert!(scopes.contains(&"analytics:view"));
+        assert!(scopes.contains(&"shipments:cancel"));
         // expires_at should be None when not provided
         assert_eq!(body["data"]["expires_at"], Value::Null);
     }
@@ -1570,6 +1578,7 @@ mod api_keys {
             expires_at:   None,
             last_used_at: None,
             created_at:   chrono::Utc::now(),
+            created_by:   None,
         };
         api_key_repo.keys.lock().unwrap().push(other_key);
 
@@ -3834,5 +3843,151 @@ mod audit_log {
                 .await;
             assert_eq!(r.status_code(), 403, "{role}");
         }
+    }
+}
+
+// ─── API keys in use ────────────────────────────────────────────────────────
+
+mod api_keys_in_use {
+    use super::*;
+
+    struct World {
+        server:  TestClient,
+        jwt:     Arc<JwtService>,
+        tenants: Arc<InMemoryTenantRepository>,
+        users:   Arc<InMemoryUserRepository>,
+        keys:    Arc<InMemoryApiKeyRepository>,
+        tenant:  Tenant,
+        owner:   User,
+    }
+
+    fn world() -> World {
+        std::env::set_var("LOGISTICOS_INTERNAL_SECRET", SECRET);
+        let tenants = Arc::new(InMemoryTenantRepository::new());
+        let users = Arc::new(InMemoryUserRepository::new());
+        let keys = Arc::new(InMemoryApiKeyRepository::new());
+        let (tenant, owner) = seed_tenant_and_owner(&tenants, &users, "keys-tenant", "password123");
+        let (server, jwt) = build_test_server(tenants.clone(), users.clone(), keys.clone());
+        World { server, jwt, tenants, users, keys, tenant, owner }
+    }
+
+    const SECRET: &str = "test-internal-secret";
+
+    impl World {
+        async fn create(&self, body: Value) -> (u16, Value) {
+            let token = mint_admin_token(&self.jwt, self.tenant.id.inner(), self.owner.id.inner(), "keys-tenant");
+            let resp = self.server.post("/v1/api-keys")
+                .add_header(axum::http::header::AUTHORIZATION, format!("Bearer {token}").parse().unwrap())
+                .json(&body).await;
+            (resp.status_code().as_u16(), resp.json())
+        }
+
+        async fn key(&self, scopes: &[&str]) -> String {
+            let (status, body) = self.create(json!({ "name": "Shop", "scopes": scopes })).await;
+            assert_eq!(status, 200, "{body}");
+            body["data"]["raw_key"].as_str().unwrap().to_owned()
+        }
+
+        async fn exchange(&self, key: &str) -> Result<Claims, u16> {
+            let resp = self.server.post("/v1/internal/auth/exchange-api-key")
+                .add_header(
+                    axum::http::HeaderName::from_static(logisticos_auth::internal::HEADER),
+                    axum::http::HeaderValue::from_static(SECRET),
+                )
+                .json(&json!({ "key": key })).await;
+            if resp.status_code().as_u16() != 200 {
+                return Err(resp.status_code().as_u16());
+            }
+            let body: Value = resp.json();
+            let token = body["access_token"].as_str().unwrap();
+            Ok(self.jwt.validate_access_token(token).expect("a company token").claims)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_key_works_in_its_makers_name_with_its_own_scopes_only() {
+        let w = world();
+        let key = w.key(&["shipments:create", "shipments:read"]).await;
+        let claims = w.exchange(&key).await.expect("accepted");
+        assert_eq!((claims.tenant_id, claims.user_id), (w.tenant.id.inner(), w.owner.id.inner()));
+        assert_eq!(claims.permissions, ["shipments:create", "shipments:read"]);
+        assert_eq!(claims.roles, ["merchant"]);
+        assert!(claims.exp - claims.iat <= 120);
+        assert!(w.keys.keys.lock().unwrap()[0].last_used_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn without_the_internal_secret_nothing_is_exchanged() {
+        let w = world();
+        let key = w.key(&["shipments:read"]).await;
+        let resp = w.server.post("/v1/internal/auth/exchange-api-key").json(&json!({ "key": key })).await;
+        assert_eq!(resp.status_code().as_u16(), 401);
+    }
+
+    #[tokio::test]
+    async fn a_key_stops_when_it_its_maker_or_its_company_does() {
+        let w = world();
+        let key = w.key(&["shipments:read"]).await;
+        assert_eq!(w.exchange("lsk_live_00000000000000000000000000000000").await.err(), Some(401));
+
+        w.users.users.lock().unwrap()[0].is_active = false;
+        assert_eq!(w.exchange(&key).await.err(), Some(401), "its maker left");
+        w.users.users.lock().unwrap()[0].is_active = true;
+
+        w.tenants.tenants.lock().unwrap()[0].is_active = false;
+        assert_eq!(w.exchange(&key).await.err(), Some(401), "the company closed");
+        w.tenants.tenants.lock().unwrap()[0].is_active = true;
+        assert!(w.exchange(&key).await.is_ok());
+
+        w.keys.keys.lock().unwrap()[0].expires_at = Some(chrono::Utc::now() - chrono::Duration::seconds(1));
+        assert_eq!(w.exchange(&key).await.err(), Some(401), "it ended");
+        w.keys.keys.lock().unwrap()[0].expires_at = None;
+
+        w.keys.keys.lock().unwrap()[0].is_active = false;
+        assert_eq!(w.exchange(&key).await.err(), Some(401), "it was revoked");
+    }
+
+    #[tokio::test]
+    async fn a_key_loses_what_its_maker_loses() {
+        let w = world();
+        let key = w.key(&["shipments:create", "shipments:read"]).await;
+        w.users.users.lock().unwrap()[0].roles = vec!["dispatcher".into()];
+        assert_eq!(w.exchange(&key).await.expect("accepted").permissions, ["shipments:read"]);
+    }
+
+    #[tokio::test]
+    async fn a_key_from_before_makers_were_kept_does_not_work() {
+        let w = world();
+        let key = w.key(&["shipments:read"]).await;
+        w.keys.keys.lock().unwrap()[0].created_by = None;
+        assert_eq!(w.exchange(&key).await.err(), Some(401));
+    }
+
+    #[tokio::test]
+    async fn a_key_cannot_be_given_more_than_keys_may_have() {
+        let w = world();
+        for scopes in [json!([]), json!(["*"]), json!(["users:manage"]), json!(["shipments:read", "shipments:write"])] {
+            assert_eq!(w.create(json!({ "name": "K", "scopes": scopes })).await.0, 422, "{scopes}");
+        }
+        for body in [
+            json!({ "name": "", "scopes": ["shipments:read"] }),
+            json!({ "name": "K", "scopes": ["shipments:read"], "expires_in_days": 0 }),
+            json!({ "name": "K", "scopes": ["shipments:read"], "expires_in_days": 4_000_000_000_u32 }),
+        ] {
+            assert_eq!(w.create(body.clone()).await.0, 422, "{body}");
+        }
+        assert!(w.keys.keys.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_stored_hash_is_not_shown() {
+        let w = world();
+        w.key(&["shipments:read"]).await;
+        let token = mint_admin_token(&w.jwt, w.tenant.id.inner(), w.owner.id.inner(), "keys-tenant");
+        let resp = w.server.get("/v1/api-keys")
+            .add_header(axum::http::header::AUTHORIZATION, format!("Bearer {token}").parse().unwrap()).await;
+        let body: Value = resp.json();
+        assert!(body["data"][0]["key_prefix"].is_string());
+        assert!(body["data"][0].get("key_hash").is_none());
     }
 }

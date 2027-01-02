@@ -184,6 +184,15 @@ pub fn platform_permissions(level: &str) -> Vec<&'static str> {
     }
 }
 
+/// All an API key can be given: booking, following and cancelling shipments.
+/// The gateway admits a key to those routes only (`api_keys::key_may_reach`),
+/// so a permission added here needs its routes added there.
+pub const API_KEY_SCOPES: &[&str] = &[
+    permissions::SHIPMENT_CREATE,
+    permissions::SHIPMENT_READ,
+    permissions::SHIPMENT_CANCEL,
+];
+
 /// Predefined role → permissions mappings applied at tenant setup.
 /// Each role is additive; a user can hold multiple roles.
 pub fn default_permissions_for_role(role: &str) -> Vec<&'static str> {
