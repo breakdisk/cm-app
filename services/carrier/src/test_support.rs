@@ -522,6 +522,8 @@ pub struct PartnerServices {
     pub reads_fail_after_save: std::sync::atomic::AtomicBool,
     /// The next N `save` calls find the version old.
     pub lose_saves: std::sync::atomic::AtomicUsize,
+    /// How often `carriers_with_proof` was asked.
+    pub sweeps: std::sync::atomic::AtomicUsize,
 }
 
 impl PartnerServices {
@@ -623,6 +625,7 @@ impl PartnerServiceRepository for PartnerServices {
         Ok((page(all, LIST_LIMIT, 0), total))
     }
     async fn carriers_with_proof(&self) -> anyhow::Result<Vec<(Uuid, Uuid)>> {
+        self.sweeps.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let mut pairs: Vec<(Uuid, Uuid)> = self.rows.lock().unwrap().iter()
             .filter(|s| s.status == Status::Approved && !s.proof.is_empty())
             .map(|s| (s.tenant_id, s.carrier_id))

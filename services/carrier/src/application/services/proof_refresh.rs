@@ -2,6 +2,9 @@
 //! approved renewal moves the date, and a refused proof document sends the
 //! service back.
 
+use std::sync::Arc;
+use std::time::Duration;
+
 use chrono::{NaiveDate, Utc};
 use tokio::sync::watch;
 use uuid::Uuid;
@@ -12,7 +15,9 @@ use crate::domain::partner_services::{
 use crate::infrastructure::compliance_client::{PartnerDocument, PartnerDocuments};
 use crate::infrastructure::db::PartnerServiceRepository;
 
-const DAILY: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+const DAILY: Duration = Duration::from_secs(24 * 60 * 60);
+/// When the check did not get through: compliance may still be starting.
+const RETRY: Duration = Duration::from_secs(10 * 60);
 
 /// What the documents now say about a service's proof.
 #[derive(Debug, Clone, PartialEq)]
@@ -48,7 +53,7 @@ pub fn next_proof(
                     expiry_date: newer.expiry_date,
                 });
             }
-            None if held.status == "rejected" => return ProofChange::Rejected { reason: refusal(held) },
+            None if was_refused(held) => return ProofChange::Rejected { reason: refusal(held) },
             None => next.push(proof.clone()),
         }
     }
@@ -57,6 +62,13 @@ pub fn next_proof(
     } else {
         ProofChange::Same
     }
+}
+
+/// An upload marks the refused document before it as superseded, and it keeps
+/// its reason: a refusal sets one, perhaps empty, and an approval clears it.
+fn was_refused(document: &PartnerDocument) -> bool {
+    document.status == "rejected"
+        || (document.status == "superseded" && document.rejection_reason.is_some())
 }
 
 /// The newest approved document of the same kind that is newer than `held` and
@@ -80,7 +92,7 @@ fn replacement<'a>(
             );
             let usable = end_date_ok && d.expiry_date.is_none_or(|last| last >= today);
             if !usable {
-                tracing::warn!(
+                tracing::debug!(
                     document_id = %d.id,
                     proof_document_id = %held.id,
                     "an approved document cannot replace the proof: its end date is missing or past"
@@ -182,36 +194,43 @@ async fn apply_documents(
 }
 
 /// Every partner with proof, one after the other. A failure is logged and the
-/// rest go on.
-pub async fn refresh_all(repo: &dyn PartnerServiceRepository, docs: &dyn PartnerDocuments) {
+/// rest go on. `false` when anything failed.
+pub async fn refresh_all(repo: &dyn PartnerServiceRepository, docs: &dyn PartnerDocuments) -> bool {
     let partners = match repo.carriers_with_proof().await {
         Ok(partners) => partners,
         Err(e) => {
             tracing::error!(err = %e, "could not list the partners whose documents to check");
-            return;
+            return false;
         }
     };
+    let mut all_done = true;
     for (tenant, carrier) in partners {
         if let Err(e) = refresh(repo, docs, tenant, carrier).await {
             tracing::warn!(tenant_id = %tenant, carrier_id = %carrier, err = %e, "could not apply a partner's documents");
+            all_done = false;
         }
     }
+    all_done
 }
 
-/// `refresh_all` at start-up and then daily, until shutdown. It covers events
-/// that were lost. Two copies at once are harmless: a save checks the version.
+/// `refresh_all` at start-up and then daily, sooner after a failure, until
+/// shutdown. It covers events that were lost. Two copies at once are harmless:
+/// a save checks the version.
 pub async fn run_daily(
-    repo: std::sync::Arc<dyn PartnerServiceRepository>,
-    docs: std::sync::Arc<dyn PartnerDocuments>,
+    repo: Arc<dyn PartnerServiceRepository>,
+    docs: Arc<dyn PartnerDocuments>,
     mut shutdown: watch::Receiver<bool>,
 ) {
-    let mut tick = tokio::time::interval(DAILY);
+    let mut wait = Duration::ZERO;
     loop {
         tokio::select! {
-            _ = shutdown.changed() => {
-                if *shutdown.borrow_and_update() { break; }
+            changed = shutdown.changed() => {
+                // A dropped sender stops the loop too.
+                if changed.is_err() || *shutdown.borrow_and_update() { break; }
             }
-            _ = tick.tick() => refresh_all(repo.as_ref(), docs.as_ref()).await,
+            () = tokio::time::sleep(wait) => {
+                wait = if refresh_all(repo.as_ref(), docs.as_ref()).await { DAILY } else { RETRY };
+            }
         }
     }
 }
@@ -220,7 +239,8 @@ pub async fn run_daily(
 mod tests {
     use std::sync::atomic::Ordering::SeqCst;
 
-    use chrono::{DateTime, Duration, NaiveDate, Utc};
+    use chrono::{DateTime, NaiveDate, Utc};
+    use tokio::time::{sleep_until, Instant};
     use uuid::Uuid;
 
     use super::*;
@@ -249,7 +269,7 @@ mod tests {
             status: status.into(),
             expiry_date: expiry.map(day),
             rejection_reason: None,
-            submitted_at: submitted_at - Duration::days(age),
+            submitted_at: submitted_at - chrono::Duration::days(age),
         }
     }
 
@@ -369,6 +389,34 @@ mod tests {
             let old = held(status);
             assert_eq!(change(&[proof_on(&old)], &[old]), ProofChange::Same, "{status}");
         }
+    }
+
+    /// A licence that was refused and then replaced by a newer upload.
+    fn refused_then_replaced() -> PartnerDocument {
+        let mut old = held("superseded");
+        // Compliance accepts an empty reason.
+        old.rejection_reason = Some(String::new());
+        old
+    }
+
+    #[test]
+    fn a_refused_proof_stays_refused_after_another_upload() {
+        for status in ["submitted", "rejected"] {
+            let old = refused_then_replaced();
+            let new = document(LICENCE, status, Some("2028-06-01"), 1);
+            assert_eq!(
+                change(&[proof_on(&old)], &[new, old]),
+                ProofChange::Rejected { reason: "Trade licence was refused".into() },
+                "{status}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_refused_proof_is_replaced_once_the_new_upload_is_approved() {
+        let old = refused_then_replaced();
+        let new = document(LICENCE, "approved", Some("2028-06-01"), 1);
+        assert_eq!(change(&[proof_on(&old)], &[new.clone(), old]), ProofChange::Renewed(vec![proof_on(&new)]));
     }
 
     /// One partner with each of `services` approved on the same licence.
@@ -524,8 +572,41 @@ mod tests {
             d.status = "rejected".into();
         }
         w.repo.lose_saves.store(2, SeqCst);
-        refresh_all(&w.repo, &w.docs).await;
+        assert!(!refresh_all(&w.repo, &w.docs).await);
         assert_eq!(w.row(0).status, Status::Approved);
         assert_eq!(w.row(1).status, Status::SentBack);
+        assert!(refresh_all(&w.repo, &w.docs).await);
+        assert_eq!(w.row(0).status, Status::SentBack);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_check_runs_at_once_then_daily_and_sooner_after_a_failure() {
+        let w = world(&[Service::Pickup]);
+        w.refuse_licence();
+        // The first run fails.
+        w.repo.lose_saves.store(2, SeqCst);
+        let repo = Arc::new(w.repo);
+        let (stop, stopped) = watch::channel(false);
+        let start = Instant::now();
+        let task = tokio::spawn(run_daily(repo.clone(), Arc::new(w.docs), stopped));
+
+        let runs_at = |seconds: u64| {
+            let repo = repo.clone();
+            async move {
+                sleep_until(start + Duration::from_secs(seconds)).await;
+                repo.sweeps.load(SeqCst)
+            }
+        };
+        const DAY: u64 = 24 * 60 * 60;
+        assert_eq!(runs_at(1).await, 1);
+        assert_eq!(runs_at(599).await, 1);
+        assert_eq!(runs_at(601).await, 2);
+        // That one went well, so the next is a day later.
+        assert_eq!(runs_at(599 + DAY).await, 2);
+        assert_eq!(runs_at(601 + DAY).await, 3);
+
+        stop.send(true).expect("running");
+        task.await.expect("stopped");
+        assert_eq!(runs_at(3 * DAY).await, 3);
     }
 }

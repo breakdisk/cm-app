@@ -1,5 +1,5 @@
 //! Partners' services and their history. A MicroHub is not a partner, and every
-//! read is within one tenant.
+//! read is within one tenant, except `carriers_with_proof` for the daily check.
 
 use std::collections::HashMap;
 
