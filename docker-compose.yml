@@ -810,6 +810,8 @@ services:
       SERVICES__AI_LAYER_URL: http://ai-layer:8016
       SERVICES__FIELD_OPS_URL: http://field-ops:8090
       SERVICES__OMNIDELIV_URL: http://omnideliv:8091
+      # Partner services: false only logs a partner that does not do last mile; true refuses it.
+      PARTNER_SERVICES__ENFORCE: "${PARTNER_SERVICES__ENFORCE:-false}"
       RUST_LOG: info
     depends_on:
       postgres:

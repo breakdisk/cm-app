@@ -20,6 +20,7 @@ use logisticos_events::producer::KafkaProducer;
 
 use crate::{
     api::http::driver_scope,
+    partner_check::CarrierPartnerCheck,
     application::services::{
         CreateHubCommand, DispatchClaim, HubRepository, HubService, InductParcelCommand,
         InductionRepository, SortParcelCommand,
@@ -1436,6 +1437,8 @@ pub async fn run() -> anyhow::Result<()> {
         Arc::new(PgHubRoutingConfigRepository::new(pool.clone())),
         kafka.clone(),
         store_parcels.clone(),
+        Arc::new(CarrierPartnerCheck::new(cfg.services.carrier_url.clone(), logisticos_auth::internal::secret())?),
+        cfg.partner_services.enforce,
     ));
 
     let gates = cfg.gates();
@@ -1774,8 +1777,9 @@ async fn deconsolidate_handler(
 
     Ok::<_, AppError>((StatusCode::OK, Json(serde_json::json!({
         "container_id":   container_id,
-        "status":         format!("{:?}", c.status),
+        "status":         format!("{:?}", c.container.status),
         "fanned_out":     shipment_ids.len(),
+        "not_sent_to_partner": c.not_sent_to_partner,
     }))))
 }
 
