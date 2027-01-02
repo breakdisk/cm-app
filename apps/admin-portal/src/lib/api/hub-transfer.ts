@@ -128,6 +128,15 @@ export function routingBody(hubId: string, form: RoutingForm): RoutingBody | nul
   };
 }
 
+/**
+ * After a timeout, a lost connection or a server error the change may have been
+ * made: only a 4xx says that it was not.
+ */
+export function outcomeUnknown(error: unknown): boolean {
+  const status = (error as { status?: number } | null)?.status;
+  return status === undefined || status === 408 || status >= 500;
+}
+
 // ── Client ────────────────────────────────────────────────────────────────────
 
 export function createHubTransferApi() {

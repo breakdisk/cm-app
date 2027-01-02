@@ -24,14 +24,13 @@ describe("sending a decision", () => {
       if (version === 2) throw conflict;
     });
     const api = { decide, rejectDocument: jest.fn(async () => {}) };
-    let reason = "No insurance";
+    const reason = "No insurance";
     const confirm = () => confirmDecision(sender, api, { carrierId: "c1", view: latest(), kind: "stop", reason });
 
     // The server's "reload the page" is not passed on: the screen has read it again.
     expect(await confirm()).toEqual({ kind: "changed", detail: "" });
     expect(sender.reload).toHaveBeenCalledTimes(1);
     expect(sender.announce).not.toHaveBeenCalled();
-    expect(reason).toBe("No insurance");
 
     expect(await confirm()).toBeNull();
     expect(decide.mock.calls.map((c) => [c[3], c[4]])).toEqual([[2, "No insurance"], [3, "No insurance"]]);

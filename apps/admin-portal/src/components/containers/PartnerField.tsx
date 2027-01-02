@@ -22,6 +22,20 @@ export function partnerChoices(
   return [{ id: stored, name: names.get(stored) ?? unknown, open: open === null }, ...choices];
 }
 
+/** What a stored rule says about its partner; null when there is nothing to say. */
+export function rulePartner(
+  rule: { routing_type: string; carrier_id: string | null },
+  open: OpenPartner[] | null,
+  names: Map<string, string>,
+  t: (key: "noPartnerChosen" | "unknownName" | "notOpen", values?: { name: string }) => string,
+): string | null {
+  const id = rule.carrier_id;
+  if (rule.routing_type === "own_driver") return null;
+  if (!id) return rule.routing_type === "carrier" ? t("noPartnerChosen") : null;
+  const name = names.get(id) ?? t("unknownName");
+  return open && !open.some((p) => p.carrier_id === id) ? t("notOpen", { name }) : name;
+}
+
 export function PartnerField({ open, loading, names, required, value, onChange, onRetry }: {
   open: OpenPartner[] | null;
   loading?: boolean;

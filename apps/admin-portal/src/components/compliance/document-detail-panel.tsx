@@ -3,7 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import { fetchProfile, fetchDocumentBlobUrl, isStoredObject } from "@/lib/api/compliance";
 import type { DriverDocument } from "@/lib/api/compliance";
 import { cn } from "@/lib/design-system/cn";
-import { entityLabel, initialsFor, typeLabel } from "@/lib/compliance/labels";
+import { canSuspend, entityLabel, initialsFor, typeLabel } from "@/lib/compliance/labels";
 import { Check, X, ExternalLink, Eye, Loader2, ShieldOff, ShieldCheck, Upload } from "lucide-react";
 import { UploadDocumentModal } from "./upload-document-modal";
 
@@ -136,7 +136,9 @@ export function DocumentDetailPanel({
   }
 
   const { profile, documents } = detail;
-  const isSuspended = profile.overall_status === "suspended";
+  const suspends = canSuspend(profile.entity_type);
+  // With no Reinstate for a partner, a suspension must not hide its review.
+  const isSuspended = suspends && profile.overall_status === "suspended";
 
   // Sort: pending/under_review first
   const sorted = [...documents].sort((a, b) => {
@@ -187,7 +189,7 @@ export function DocumentDetailPanel({
       </div>
 
       {/* Suspend / Reinstate admin actions (only shown when admin callbacks provided) */}
-      {(onSuspend || onReinstate) && (
+      {suspends && (onSuspend || onReinstate) && (
       <div className="px-4 py-2.5 border-b border-glass-border flex items-center gap-2 flex-wrap">
         {isSuspended ? (
           <button

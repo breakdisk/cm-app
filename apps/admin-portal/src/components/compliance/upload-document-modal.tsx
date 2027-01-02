@@ -1,6 +1,7 @@
 "use client";
 import { useEffect, useRef, useState } from "react";
 import { motion } from "framer-motion";
+import { useTranslations } from "next-intl";
 import { Loader2, Upload, X } from "lucide-react";
 import { fetchDocumentTypes, uploadDocumentOnBehalf } from "@/lib/api/compliance";
 import type { DocumentType } from "@/lib/api/compliance";
@@ -31,8 +32,20 @@ const FOCUSABLE =
   'a[href], button, input, select, textarea, [tabindex]:not([tabindex="-1"])';
 const LABEL = "text-[11px] uppercase tracking-wider text-white/40";
 
+/** Said when the chosen type already has an approved document. */
+export function ReplaceWarning({ entityType, name }: { entityType: string; name: string }) {
+  const t = useTranslations("partnerServices");
+  return (
+    <span role="status" className="text-xs text-amber-300/90">
+      {entityType === "partner"
+        ? t("uploadReplaces", { name })
+        : <>This replaces the courier&apos;s current {name} and returns them to review.</>}
+    </span>
+  );
+}
+
 /**
- * Upload a document into a courier's profile on their behalf (compliance:admin).
+ * Upload a document into a courier's or partner's profile on their behalf (compliance:admin).
  * The parent decides whether to render this at all; the server enforces the
  * permission regardless.
  */
@@ -182,9 +195,7 @@ export function UploadDocumentModal({ profileId, profile, documents, onClose, on
             </select>
             {typesErr && <span className="text-xs text-red-signal/80">{typesErr}</span>}
             {chosen && replacesApproved(documents, chosen.id) && (
-              <span role="status" className="text-xs text-amber-300/90">
-                This replaces the courier&apos;s current {chosen.name} and returns them to review.
-              </span>
+              <ReplaceWarning entityType={profile.entity_type} name={chosen.name} />
             )}
           </div>
 
@@ -196,7 +207,7 @@ export function UploadDocumentModal({ profileId, profile, documents, onClose, on
               onChange={(e) => setNumber(e.target.value)}
               maxLength={MAX_DOCUMENT_NUMBER_LENGTH}
               disabled={busy}
-              placeholder="e.g. N01-23-456789"
+              placeholder={profile.entity_type === "partner" ? undefined : "e.g. N01-23-456789"}
               className={`${INPUT} font-mono`}
             />
           </div>

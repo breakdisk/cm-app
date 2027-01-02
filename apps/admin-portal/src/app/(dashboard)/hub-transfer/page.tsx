@@ -11,7 +11,7 @@
  * Hub scope is chosen from the hub selector (GET /v1/hubs). All actions are
  * tenant-scoped server-side via the JWT; this page never sends tenant_id.
  */
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslations } from "next-intl";
 import Link from "next/link";
 import { AnimatePresence, motion } from "framer-motion";
@@ -26,13 +26,13 @@ import {
 import { createHubsApi, hubIdOf, type Hub } from "@/lib/api/hubs";
 import {
   createHubTransferApi, CONTAINER_BOARD_COLUMNS, TRANSPORT_MODES,
-  customsTone, transportModeLabel, isCustomsMode, routingBody,
+  customsTone, transportModeLabel, isCustomsMode, routingBody, outcomeUnknown,
   type ContainerSummary, type TransferManifest, type RoutingConfig,
   type HubLocation, type HubInventory, type RoutingType, type RoutingForm,
 } from "@/lib/api/hub-transfer";
 import { createContainerLoadingApi } from "@/lib/api/container-loading";
 import { DepartModal } from "@/components/containers/DepartModal";
-import { NotSentNotice, PartnerField } from "@/components/containers/PartnerField";
+import { NotSentNotice, PartnerField, rulePartner } from "@/components/containers/PartnerField";
 import { createCarriersApi } from "@/lib/api/carriers";
 import { partnerServicesApi, problemFrom, type OpenPartner } from "@/lib/api/partner-services";
 import { cn } from "@/lib/utils";
@@ -159,12 +159,14 @@ function CreateContainerModal({
 
 // ── Deconsolidate Zone Modal ──────────────────────────────────────────────────
 function DeconsolidateModal({
-  containerId, onClose, onDone, api,
+  containerId, onClose, onDone, onUnknown, api,
 }: {
   containerId: string;
   onClose: () => void;
   /** With why the parcels went to own drivers, when a partner could not take them. */
   onDone: (notSent: string | null) => void;
+  /** It may be open already: say so and read the board again. */
+  onUnknown: (message: string) => void;
   api: ReturnType<typeof createHubTransferApi>;
 }) {
   const t = useTranslations("hubRouting");
@@ -179,7 +181,8 @@ function DeconsolidateModal({
       toast.success("Deconsolidation triggered — routing fan-out in progress");
       onDone(notSent);
     } catch (e) {
-      toast.error(problemFrom(e).detail || t("openFailed"));
+      if (outcomeUnknown(e)) onUnknown(t("openUnknown"));
+      else toast.error(problemFrom(e).detail || t("openFailed"));
     } finally {
       setBusy(false);
     }
@@ -368,6 +371,7 @@ function ContainerBoard({ hubId, hubs }: { hubId: string; hubs: Hub[] }) {
             api={api}
             onClose={() => setDeconsolidateId(null)}
             onDone={(why) => { setNotSent(why); setDeconsolidateId(null); load(); }}
+            onUnknown={(message) => { setNotSent(message); setDeconsolidateId(null); load(); }}
           />
         )}
       </AnimatePresence>
@@ -452,6 +456,9 @@ function RoutingConfigView({ hubId }: { hubId: string }) {
   const blank: RoutingForm = { destination_zone: "", routing_type: "auto", carrier_id: "", window: "30" };
   const [form, setForm] = useState<RoutingForm>(blank);
   const [saving, setSaving] = useState(false);
+  // The zone of the rule taken into the form with Edit.
+  const [editing, setEditing] = useState<string | null>(null);
+  const formTitle = useRef<HTMLHeadingElement>(null);
   // Partners open for last mile; null until read, or when it cannot be.
   const [open, setOpen] = useState<OpenPartner[] | null>(null);
   const [listing, setListing] = useState(true);
@@ -495,8 +502,12 @@ function RoutingConfigView({ hubId }: { hubId: string }) {
       await api.upsertRouting(body);
       toast.success(t("saved"));
       setForm(blank);
+      setEditing(null);
       await load();
-    } catch (e) { toast.error(problemFrom(e).detail || t("saveFailed")); }
+    } catch (e) {
+      if (outcomeUnknown(e)) { toast.error(t("saveUnknown")); await load(); }
+      else toast.error(problemFrom(e).detail || t("saveFailed"));
+    }
     finally { setSaving(false); }
   }
 
@@ -508,7 +519,9 @@ function RoutingConfigView({ hubId }: { hubId: string }) {
           : rows.length === 0 ? <EmptyState icon={Route} title="No routing rules" hint="Add a rule to control how deconsolidated pieces are dispatched." />
           : (
             <div className="flex flex-col gap-2">
-              {rows.map((r) => (
+              {rows.map((r) => {
+                const partner = rulePartner(r, open, names, t);
+                return (
                 <GlassCard key={r.id} size="sm">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex min-w-0 items-center gap-2">
@@ -520,33 +533,36 @@ function RoutingConfigView({ hubId }: { hubId: string }) {
                       {r.routing_type === "auto" && (
                         <span className="text-2xs font-mono text-white/30">{r.auto_fallback_window_mins}m fallback</span>
                       )}
-                      {r.routing_type !== "own_driver" && r.carrier_id && (
-                        <span className="min-w-0 break-words text-xs text-white/70">
-                          {open && !open.some((p) => p.carrier_id === r.carrier_id)
-                            ? t("notOpen", { name: names.get(r.carrier_id) ?? t("unknownName") })
-                            : names.get(r.carrier_id) ?? t("unknownName")}
-                        </span>
-                      )}
+                      {partner && <span className="min-w-0 break-words text-xs text-white/70">{partner}</span>}
                       <button type="button" className={button.plain} aria-label={t("editFor", { zone: r.destination_zone })}
-                        onClick={() => setForm({
-                          destination_zone: r.destination_zone,
-                          routing_type: r.routing_type,
-                          carrier_id: r.carrier_id ?? "",
-                          window: String(r.auto_fallback_window_mins || 30),
-                        })}>
+                        onClick={() => {
+                          setForm({
+                            destination_zone: r.destination_zone,
+                            routing_type: r.routing_type,
+                            carrier_id: r.carrier_id ?? "",
+                            window: String(r.auto_fallback_window_mins || 30),
+                          });
+                          setEditing(r.destination_zone);
+                          // The form is below the whole list on a phone.
+                          formTitle.current?.focus();
+                        }}>
                         {t("edit")}
                       </button>
                     </div>
                   </div>
                 </GlassCard>
-              ))}
+                );
+              })}
             </div>
           )}
       </div>
 
       {/* Add rule */}
       <GlassCard size="sm" className="h-fit">
-        <p className="mb-3 text-2xs font-mono uppercase tracking-widest text-white/40">New Routing Rule</p>
+        <h3 ref={formTitle} tabIndex={-1}
+          className="mb-3 scroll-mt-4 break-words rounded text-sm font-semibold text-white/70 focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-neon">
+          {editing !== null && editing === form.destination_zone.trim() ? t("editRule", { zone: editing }) : t("newRule")}
+        </h3>
         <form onSubmit={save} className="space-y-3">
           <Field label="Destination Zone">
             <input value={form.destination_zone} onChange={(e) => setForm((f) => ({ ...f, destination_zone: e.target.value }))}
@@ -749,7 +765,7 @@ export default function HubTransferPage() {
           <EmptyState icon={Container} title="Select a hub" hint="Choose a hub from the selector to view its transfer operations." />
         ) : tab === "board" ? <ContainerBoard hubId={hubId} hubs={hubs} />
           : tab === "customs" ? <CustomsQueue hubId={hubId} />
-          : tab === "routing" ? <RoutingConfigView hubId={hubId} />
+          : tab === "routing" ? <RoutingConfigView key={hubId} hubId={hubId} />
           : <InventoryMap hubId={hubId} />}
       </motion.div>
     </motion.div>

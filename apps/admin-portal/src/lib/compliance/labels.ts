@@ -36,6 +36,12 @@ export function typeLabel(names: Map<string, string>, typeId: string): string {
 }
 
 /**
+ * Suspend and Reinstate change nothing for a partner: it is stopped on its own
+ * page, by the carrier service.
+ */
+export const canSuspend = (entityType: string) => entityType !== "partner";
+
+/**
  * `entity_id → display name`, keyed both ways.
  *
  * `user_id` first, because that is what compliance stores: `entity_id` is the
