@@ -44,8 +44,10 @@ export function SizeChips({ box, sides, onPick }: {
 }
 
 /** The partners' offers for this box, or why there are none. */
-export function PartnerOffers({ offers, province, onProvince }: {
+export function PartnerOffers({ offers, tier, province, onProvince }: {
   offers: ReturnType<typeof useBoxOffers>;
+  /** The customer's level and what it takes off, where partners give it. */
+  tier?: { name: string; percent: number };
   province: string;
   onProvince: (value: string) => void;
 }) {
@@ -92,10 +94,12 @@ export function PartnerOffers({ offers, province, onProvince }: {
             const checked = !!offers.chosen && offerKey(offers.chosen) === offerKey(o);
             const total = money(o.total_cents, o.currency);
             const origin = severalOrigins(o) ? o.origin_name : null;
+            const discount = o.member_discounts && tier && tier.percent > 0
+              ? `Your ${tier.name} discount: ${tier.percent} % off here` : null;
             return (
               <Pressable key={offerKey(o)} onPress={() => offers.choose(o)}
                 accessibilityRole="radio" accessibilityState={{ checked }}
-                accessibilityLabel={[o.carrier_name, origin, transitText(o.transit_days), total].filter(Boolean).join(', ')}
+                accessibilityLabel={[o.carrier_name, origin, transitText(o.transit_days), total, discount].filter(Boolean).join(', ')}
                 style={[s.offer, checked && s.selected]}>
                 <Ionicons name={checked ? 'radio-button-on' : 'radio-button-off'} size={20} color={checked ? B.intl : B.ink} />
                 <View style={s.grow}>
@@ -103,6 +107,7 @@ export function PartnerOffers({ offers, province, onProvince }: {
                   {!!origin && <Text style={s.muted}>From {origin}</Text>}
                   <Text style={s.muted}>{transitText(o.transit_days)}</Text>
                   <Text style={s.total}>{total}</Text>
+                  {!!discount && <Text style={s.discount}>{discount}</Text>}
                 </View>
               </Pressable>
             );
@@ -133,6 +138,7 @@ const s = StyleSheet.create({
   name:      { fontSize: 14, fontWeight: '600', color: B.ink },
   muted:     { fontSize: 12, color: 'rgba(255,255,255,0.55)' },
   total:     { fontSize: 16, fontWeight: '700', color: B.ink, marginTop: 4, ...B.mono },
+  discount:  { fontSize: 12, lineHeight: 18, color: B.local, marginTop: 2 },
   warning:   { fontSize: 12, lineHeight: 18, color: B.amber },
   error:     { fontSize: 12, lineHeight: 18, color: B.danger },
   retry:     { minHeight: 44, minWidth: 44, justifyContent: 'center', alignItems: 'center', paddingHorizontal: 8 },

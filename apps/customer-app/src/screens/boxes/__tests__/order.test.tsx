@@ -4,6 +4,7 @@ import { act, fireEvent, render, waitFor } from '@testing-library/react-native';
 import { BoxOrderScreen } from '../BoxOrderScreen';
 import { createBoxOrder, getPackingOffers } from '../../../services/api/boxOrders';
 import { NoPlaceError, currentPlace } from '../../../lib/currentPlace';
+import { startCheckout } from '../../../services/checkoutSteps';
 import { PARTNER, ORDER, refusal } from './fixtures';
 
 const mockNav = { navigate: jest.fn(), replace: jest.fn(), goBack: jest.fn() };
@@ -14,6 +15,8 @@ jest.mock('../../../services/api/boxOrders', () => ({
   getPackingOffers: jest.fn(), createBoxOrder: jest.fn(),
 }));
 jest.mock('expo-location', () => ({}));
+const mockCheckout = { opened: jest.fn(), ordered: jest.fn() };
+jest.mock('../../../services/checkoutSteps', () => ({ startCheckout: jest.fn(() => mockCheckout) }));
 jest.mock('../../../lib/currentPlace', () => ({
   ...jest.requireActual('../../../lib/currentPlace'), currentPlace: jest.fn(),
 }));
@@ -120,6 +123,19 @@ test('taken off the shipping price is worded as before', async () => {
   expect(ui.getByText('Packing is taken off the shipping price')).toBeTruthy();
   expect(ui.getByText('What you pay for packing is taken off when you ship.')).toBeTruthy();
   expect(ui.queryByText(/back at pickup|refunded at pickup|comes off what you pay/)).toBeNull();
+});
+
+test('the checkout is counted as opened, and as ordered only once the server takes it', async () => {
+  create.mockRejectedValueOnce(new Error('Network Error'));
+  const ui = await filled();
+  expect(startCheckout).toHaveBeenCalledWith('packing_order');
+  expect(mockCheckout.opened).toHaveBeenCalled();
+  order(ui);
+  await ui.findByText('Network Error');
+  expect(mockCheckout.ordered).not.toHaveBeenCalled();
+  order(ui);
+  await waitFor(() => expect(mockNav.replace).toHaveBeenCalled());
+  expect(mockCheckout.ordered.mock.calls).toEqual([[{ currency: 'AED', totalCents: 6_500 }]]);
 });
 
 // ── The pin ──────────────────────────────────────────────────────────────────

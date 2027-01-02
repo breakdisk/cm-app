@@ -34,7 +34,12 @@ jest.mock('../../../services/api/auth', () => ({ getStoredToken: jest.fn(async (
 jest.mock('../../../services/passport', () => ({
   ...jest.requireActual('../../../services/passport'), passportOnFile: jest.fn(async () => ({ status: 'approved' })),
 }));
-jest.mock('../../../services/api/points', () => ({ getMyPoints: jest.fn(async () => ({ enabled: false, balance: 0 })) }));
+jest.mock('../../../services/api/points', () => ({
+  ...jest.requireActual('../../../services/api/points'),
+  getMyPoints: jest.fn(async () => ({ enabled: false, balance: 0 })),
+}));
+const mockCheckout = { opened: jest.fn(), ordered: jest.fn() };
+jest.mock('../../../services/checkoutSteps', () => ({ startCheckout: jest.fn(() => mockCheckout) }));
 jest.mock('../../../services/api/addresses', () => ({ lookupByCity: jest.fn(async () => []) }));
 jest.mock('../../../components/AwbQRCode', () => ({ AwbQRCode: () => null }));
 jest.mock('../../../components/DeliveryPinCard', () => ({
@@ -113,6 +118,7 @@ test('choosing card orders with card and opens the bank page over the order', as
   await waitFor(() => expect(mockNav.navigate).toHaveBeenCalledWith('PaymentWebView',
     { checkoutUrl: URL, shipmentId: 'p1', orderId: 'o1' }));
   expect(create.mock.calls[0][0].payment_method).toBe('card');
+  expect(mockCheckout.ordered).toHaveBeenCalledTimes(1);
   expect(mockNav.replace).toHaveBeenCalledWith('BoxOrderDetail', { id: 'o1' });
 });
 
@@ -131,6 +137,7 @@ test('card refused as not available goes back to cash', async () => {
   fireEvent.press(ui.getByRole('radio', { name: 'Card now' }));
   orderPacking(ui);
   expect(await ui.findByText(/Card is not available right now/)).toBeTruthy();
+  expect(mockCheckout.ordered).not.toHaveBeenCalled();
   expect((await ui.findByRole('radio', { name: 'Cash on delivery' }, WAIT)).props.accessibilityState)
     .toMatchObject({ checked: true });
   await waitFor(() => expect(offers).toHaveBeenCalledTimes(2), WAIT);
@@ -144,6 +151,7 @@ test('a screen left while ordering opens no bank page', async () => {
   orderPacking(ui);
   ui.unmount();
   await act(async () => answered(packed(payment())));
+  expect(mockCheckout.ordered).toHaveBeenCalledTimes(1);
   expect(mockNav.replace).not.toHaveBeenCalled();
   expect(mockNav.navigate).not.toHaveBeenCalled();
 });
@@ -187,6 +195,7 @@ test('a box paid by card goes to the bank page in place of the ready screen', as
   await waitFor(() => expect(mockNav.replace).toHaveBeenCalledWith('PaymentWebView',
     { checkoutUrl: URL, shipmentId: 's-b1', orderId: 'o1', confirm: { day: dayKey(new Date()), phone: '+639171234567' } }));
   expect(send.mock.calls[0][1].payment_method).toBe('card');
+  expect(mockCheckout.ordered).toHaveBeenCalledWith({ currency: 'AED', totalCents: 12_500 });
 });
 
 test('a ready screen left while sending opens nothing', async () => {

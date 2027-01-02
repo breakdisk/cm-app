@@ -9,6 +9,8 @@ import { PassportCard } from '../booking/PassportCard';
 import { PointsToggle } from '../booking/PointsToggle';
 import { usePassport } from '../booking/usePassport';
 import { usePoints } from '../../hooks/usePoints';
+import { canRedeemPoints } from '../../services/api/points';
+import { startCheckout } from '../../services/checkoutSteps';
 import {
   getBoxOrder, priceReady, refusalCode, sendReady,
   type BoxOrder, type BoxOrderBox, type PaymentMethod, type ReadyPrice, type ReadyPriceRequest,
@@ -63,6 +65,8 @@ export function BoxReadyScreen({ route }: { route?: any }) {
   const passportOnRecord = passport.held || passport.accepted;
   const [redeemPoints, setRedeemPoints] = useState(false);
   const { points, reload: reloadPoints } = usePoints(navigation);
+  const [checkout] = useState(() => startCheckout('box_ready'));
+  useEffect(() => checkout.opened(), [checkout]);
 
   const load = useCallback(() => {
     setLoadFailed(false);
@@ -89,8 +93,7 @@ export function BoxReadyScreen({ route }: { route?: any }) {
   } : null;
   const value = declaredValueCents(declared);
 
-  // As in the booking: points pay towards a peso price only.
-  const canRedeem = !!isConnected && !!points?.enabled && points.balance >= 100 && order?.currency === 'PHP';
+  const canRedeem = !!isConnected && !!order && canRedeemPoints(points, order.currency);
 
   // ── The price now ──────────────────────────────────────────────────────────
   const request: Omit<ReadyPriceRequest, 'idempotency_key'> | null =
@@ -166,6 +169,7 @@ export function BoxReadyScreen({ route }: { route?: any }) {
     sentBody.current = text;
     try {
       await sendReady(id, { ...body, idempotency_key: idempotency.current });
+      checkout.ordered({ currency: price.currency, totalCents: price.amount_cents });
       reloadPoints();
       const sent = await getBoxOrder(id).catch(() => null);
       const booked = sent?.boxes.filter((b) => body.box_ids.includes(b.id)) ?? [];
@@ -301,7 +305,10 @@ export function BoxReadyScreen({ route }: { route?: any }) {
       </Card>
 
       <Card title="Price">
-        {canRedeem && <PointsToggle balance={points!.balance} value={redeemPoints} onChange={setRedeemPoints} />}
+        {/* Not before there is a price; it stays while the price is asked again. */}
+        {canRedeem && !!priceKey && (redeemPoints || !!quote?.price) && (
+          <PointsToggle points={points!} currency={order.currency} value={redeemPoints} onChange={setRedeemPoints} />
+        )}
         {!priceKey ? <Text style={s.muted}>Add the box weights and the receiver's address to see the price.</Text>
           : !current ? <Loading />
           : !price ? <Failed message={current.error!} onRetry={() => { setQuote(null); setAttempt((a) => a + 1); }} />

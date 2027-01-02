@@ -26,7 +26,8 @@ import {
 } from "./csv";
 
 export type BoxRates = Omit<BalikbayanRates, "carrier_id" | "updated_at" | "version">;
-export type BoxSectionKey = keyof BoxRates;
+/** The card fields the CSV file carries, one section each. */
+export type BoxSectionKey = Exclude<keyof BoxRates, "member_discounts">;
 
 export type BoxImport =
   | { ok: true; rates: BoxRates; summary: string[] }
@@ -570,6 +571,8 @@ export function tidyForSave(rates: BoxRates): BoxRates {
     addons:               copy.addons,
     // Always sent: the server refuses a save that leaves out packing it has.
     packing: copy.packing ? tidyPacking(copy.packing) : null,
+    // Not in the CSV file, so the saved value travels with the card. Absent = off.
+    ...(copy.member_discounts ? { member_discounts: true } : {}),
   };
 }
 

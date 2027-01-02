@@ -36,6 +36,8 @@ import { DayPicker } from "./DayPicker";
 import { useBoxOrdersSupported } from "../boxes/useBoxOrdersSupported";
 import { dayLabel } from "../../utils/localDate";
 import { usePoints } from "../../hooks/usePoints";
+import { canRedeemPoints } from "../../services/api/points";
+import { startCheckout, type CheckoutScreen } from "../../services/checkoutSteps";
 import { makeIdempotencyKey } from "../../utils/idempotency";
 import { declaredValueCents } from "../../utils/validation";
 import { useDispatch, useSelector } from "react-redux";
@@ -450,6 +452,17 @@ export function BookingScreen({ route }: { route?: any }) {
   // ── Step 4 — the sender's passport (international only)
   const passport = usePassport(isIntl && step === 4, !!isConnected);
 
+  // ── Counting ─────────────────────────────────────────────────────────────
+  // One checkout for a parcel and one for a box, until something is ordered.
+  const checkouts = React.useRef<Partial<Record<CheckoutScreen, ReturnType<typeof startCheckout>>>>({});
+  const bookingKind: CheckoutScreen = isIntl ? 'box_booking' : 'parcel_booking';
+  function checkout() {
+    return (checkouts.current[bookingKind] ??= startCheckout(bookingKind));
+  }
+  React.useEffect(() => {
+    if (step >= 3 && !confirmedAwb) checkout().opened();
+  }, [step, bookingKind, confirmedAwb]); // eslint-disable-line react-hooks/exhaustive-deps
+
   // ── GPS ──────────────────────────────────────────────────────────────────
   // Dropped once the address typed is another place.
   const pickupCoords = pickupPlace
@@ -549,8 +562,12 @@ export function BookingScreen({ route }: { route?: any }) {
   const change = priceChange && priceChange.key === server.key ? priceChange : null;
   const noPrice = offers.blocked
     || (cardOn ? quoteLoading || !onlineQuote : !!isConnected && !isDemo && !server.price);
-  const canRedeem = !!isConnected && !cardOn && !!points?.enabled && points.balance >= 100
-    && currency === 'PHP';
+  // The currency of the price last shown: the switch stays while it is asked again.
+  const lastPriced = React.useRef<string | undefined>(undefined);
+  if (server.price) lastPriced.current = server.price.currency;
+  const pointsCurrency = server.price?.currency ?? (redeemPoints ? lastPriced.current : undefined);
+  const redeemable = !!isConnected && !cardOn && !!pointsCurrency && canRedeemPoints(points, pointsCurrency);
+  const tier = points?.enabled ? { name: points.tier, percent: points.percent } : undefined;
 
   // ── Pay Online eligibility (AE-region tenants only) ───────────────────────
   // Fetched once per app session from GET /v1/tenants/me (cached at the API
@@ -737,6 +754,10 @@ export function BookingScreen({ route }: { route?: any }) {
       }
 
       const response = await shipmentsService.createShipment(request);
+      checkout().ordered({
+        currency: response.fee_currency ?? currency,
+        totalCents: response.fee_cents ?? expected,
+      });
 
       if (response.checkout_url) {
         navigation.navigate('PaymentWebView', {
@@ -833,6 +854,7 @@ export function BookingScreen({ route }: { route?: any }) {
     // not per-booking — leave it as-is so the toggle doesn't flicker away.
     setPayOnline(false); setOnlineQuote(null);
     bookingIdempotencyKey.current = makeIdempotencyKey();
+    checkouts.current = {};
   }
 
   // ── Validation per step ───────────────────────────────────────────────────
@@ -1307,7 +1329,7 @@ export function BookingScreen({ route }: { route?: any }) {
               ))}
             </View>
 
-            <PartnerOffers offers={offers} province={receiverProvince} onProvince={setReceiverProvince} />
+            <PartnerOffers offers={offers} tier={tier} province={receiverProvince} onProvince={setReceiverProvince} />
 
             {isBalikbayan && canPickDay && (
               <DayPicker label="Pickup day" value={visitOn} onChange={setVisitOn} asap />
@@ -1426,13 +1448,13 @@ export function BookingScreen({ route }: { route?: any }) {
               </View>
             ))}
 
-            {canRedeem && (
-              <PointsToggle balance={points!.balance} value={redeemPoints} onChange={setRedeemPoints} />
+            {redeemable && (
+              <PointsToggle points={points!} currency={pointsCurrency!} value={redeemPoints} onChange={setRedeemPoints} />
             )}
 
             {/* Reached with no partner, e.g. after reconnecting: choose it here. */}
             {(offers.blocked || !!offers.notice) && (
-              <PartnerOffers offers={offers} province={receiverProvince} onProvince={setReceiverProvince} />
+              <PartnerOffers offers={offers} tier={tier} province={receiverProvince} onProvince={setReceiverProvince} />
             )}
             {offers.blocked ? null : card ? (
               <View style={[s.reviewRow, s.totalRow]}>

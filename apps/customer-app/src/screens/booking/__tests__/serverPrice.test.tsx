@@ -21,7 +21,9 @@ jest.mock('../../../services/api/price', () => ({
   ...jest.requireActual('../../../services/api/price'),
   getPrice: jest.fn(),
 }));
-jest.mock('../../../services/api/points', () => ({ getMyPoints: jest.fn() }));
+jest.mock('../../../services/api/points', () => ({
+  ...jest.requireActual('../../../services/api/points'), getMyPoints: jest.fn(),
+}));
 jest.mock('../../../services/api/addresses', () => ({ lookupByCity: jest.fn(), lookupByPostalCode: jest.fn() }));
 jest.mock('../../../services/api/tenant', () => ({ getMyTenant: jest.fn(async () => ({ currency: null })) }));
 jest.mock('../../../services/api/auth', () => ({
@@ -76,7 +78,7 @@ test('shows the server rows, discounts and total, and books with them', async ()
 
 test('the points switch asks the server again and is sent with the booking', async () => {
   const ui = review();
-  await ui.findByText('300 pts available');
+  await ui.findByText('Use 300 points · up to ₱30.00 off');
   priceMock.mockResolvedValue(price(9_000, { points_discount_cents: 3_000 }));
   fireEvent(ui.getByLabelText('Use loyalty points'), 'valueChange', true);
   await ui.findByText('−₱30.00');

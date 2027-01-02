@@ -14,6 +14,8 @@ export interface BoxOffer {
   transit_days: string;
   total_cents: number;
   rows: { label: string; note: string; amount_cents: number }[];
+  /** The partner takes the customer's level discount. Absent from an older server. */
+  member_discounts?: boolean;
 }
 
 export type BoxOfferReason = 'needs_size' | 'too_big' | 'route' | 'zone' | 'size' | 'currency';

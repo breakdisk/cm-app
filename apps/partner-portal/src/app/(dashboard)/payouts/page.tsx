@@ -2,6 +2,7 @@ import { CreditCard } from "lucide-react";
 import { getTranslations } from "next-intl/server";
 import { GlassCard } from "@/components/ui/glass-card";
 import { MyCardSales } from "@/components/card-sales/MyCardSales";
+import { PointsOwed } from "@/components/payouts/PointsOwed";
 
 /**
  * Payouts.
@@ -22,6 +23,8 @@ export default async function PayoutsPage() {
           {t("title")}
         </h1>
       </div>
+
+      <PointsOwed />
 
       <GlassCard glow="cyan">
         <p className="max-w-prose text-sm text-white/60">{t("notice")}</p>

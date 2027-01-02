@@ -223,3 +223,16 @@ describe("tidyForSave", () => {
     expect(r.sea_cargo[0].prices.jumbo).toBe(0);
   });
 });
+
+describe("member discounts", () => {
+  it("stays as saved after a CSV export and import, and is sent again", () => {
+    const saved = { ...small(), member_discounts: true };
+    const read = roundTrip(saved, tidyForSave(saved));
+    expect(tidyForSave(read).member_discounts).toBe(true);
+  });
+
+  it("is off when the saved card does not have it", () => {
+    expect(tidyForSave(roundTrip(small(), small())).member_discounts).toBeUndefined();
+    expect(tidyForSave({ ...small(), member_discounts: false }).member_discounts).toBeUndefined();
+  });
+});

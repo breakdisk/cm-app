@@ -76,6 +76,8 @@ export interface Campaign {
   total_sent: number;
   total_delivered: number;
   total_failed: number;
+  /** Recipients left out for lack of marketing consent. Absent from an older server. */
+  total_skipped?: number;
 
   created_by: string;
   created_at: string;

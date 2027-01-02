@@ -7,7 +7,16 @@
   },
   "payouts": {
     "title": "Payouts",
-    "notice": "Statements to download are not available yet. For a question about a payment you are owed, contact your operations team."
+    "notice": "Statements to download are not available yet. For a question about a payment you are owed, contact your operations team.",
+    "points": {
+      "heading": "Points used by customers: owed to you",
+      "who": "The company that runs the points programme pays you this amount.",
+      "month": "Month",
+      "empty": "No points were used on your boxes in this month.",
+      "loading": "Loading…",
+      "failed": "The points could not be loaded.",
+      "retry": "Try again"
+    }
   },
   "store": {
     "skip": "Skip to content",
