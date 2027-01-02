@@ -940,6 +940,14 @@ impl ShipmentRepository for PgShipmentRepository {
         Box::pin(card_payment::held(&self.pool, older_than))
     }
 
+    fn forget_held<'a>(
+        &'a self,
+        shipment_id: Uuid,
+        sent: &'a [&'a str],
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>> {
+        Box::pin(card_payment::forget_held(&self.pool, shipment_id, sent))
+    }
+
     fn clear_held<'a>(
         &'a self,
         shipment_id: Uuid,

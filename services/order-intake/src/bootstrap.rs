@@ -281,17 +281,34 @@ pub async fn run() -> anyhow::Result<()> {
                     Ok(_) => {}
                     Err(e) => tracing::error!(err = ?e, "Shipment payment sweep failed"),
                 }
-                // Orders paid or changed to cash whose events never went out.
-                // Left alone for two minutes, so one being released now is not
-                // sent twice.
-                match svc_for_sweep.sweep_held_events(chrono::Duration::minutes(2)).await {
-                    Ok(count) if count > 0 => tracing::info!(count, "Shipment payment sweep: sent held events"),
-                    Ok(_) => {}
-                    Err(e) => tracing::error!(err = ?e, "Held dispatch event sweep failed"),
-                }
             }
         });
     }
+
+    // Events a booking or a released card order did not get to publish. Always
+    // on: every booking holds its events until they are out, card or not. Left
+    // alone for a minute, so one being sent now is not sent twice.
+    let svc_for_held = Arc::clone(&svc);
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(30));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut round = 0_u32;
+        loop {
+            tick.tick().await;
+            // Once an hour.
+            if round == 0 {
+                if let Err(e) = svc_for_held.report_stale_held().await {
+                    tracing::error!(err = ?e, "Held dispatch events could not be checked for age");
+                }
+            }
+            match svc_for_held.sweep_held_events(chrono::Duration::minutes(1)).await {
+                Ok(count) if count > 0 => tracing::info!(count, "Held event sweep: sent held events"),
+                Ok(_) => {}
+                Err(e) => tracing::error!(err = ?e, "Held dispatch event sweep failed"),
+            }
+            round = (round + 1) % 120;
+        }
+    });
 
     // Axum router
     use axum::http::{HeaderName, HeaderValue, Method};

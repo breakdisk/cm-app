@@ -23,6 +23,7 @@ Two ways for a merchant's own systems to send us orders did not work.
 2. `connectors.incoming_orders` holds one row per order, unique by company, platform, shop and the shop's order id. A worker books it with an idempotency key made from the row's id, so a repeat is the same shipment.
 3. A failure of ours is retried, from one minute up to an hour apart, for about a day. An order that cannot be booked as it stands waits for the merchant, who retries or removes it in the portal.
 4. The order's contents are deleted once it is booked or removed.
+5. Every booking, from a shop or not, stores the events that announce it in its own row (`pending_dispatch_events`, until now only for unpaid card orders). They are sent right after saving and dropped as they go out. What did not go out is tried again every 30 seconds for a day; after that it is only reported in the log, because nobody expects a driver for it any more.
 
 ### API keys
 

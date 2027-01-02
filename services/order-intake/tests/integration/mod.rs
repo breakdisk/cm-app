@@ -541,6 +541,13 @@ const TEST_JWT_SECRET: &str = "order-intake-integration-test-secret";
 const TEST_QUOTE_TOKEN_SECRET: &str = "order-intake-integration-test-quote-token-secret";
 const TEST_SHIPMENT_RETURN_URL_BASE: &str = "https://portal.test.local";
 
+/// The events held on the stored shipment an API answer is about.
+async fn held_events(repo: &InMemoryShipmentRepository, answer: &Value) -> Value {
+    let id: uuid::Uuid = answer["id"].as_str().and_then(|id| id.parse().ok()).expect("id");
+    let stored = repo.find_by_id(&ShipmentId::from_uuid(id)).await.expect("find").expect("stored");
+    stored.pending_dispatch_events.expect("held events")
+}
+
 /// Build a TestClient with in-memory repo + no-op publisher.
 /// Returns the client and the JWT service so callers can mint tokens.
 ///
@@ -2576,16 +2583,18 @@ mod payment_aware_create {
         let resp_body: Value = resp.json();
         assert_eq!(resp_body["payment_status"], "awaiting_payment");
         assert_eq!(resp_body["checkout_url"], "https://checkout.test/pay/abc");
+        assert!(resp_body.get("pending_dispatch_events").is_none(), "held events are internal");
+        let held = held_events(&repo, &resp_body).await;
         assert!(
-            resp_body["pending_dispatch_events"]["awb_issued"].is_object(),
+            held["awb_issued"].is_object(),
             "awb_issued event must be held"
         );
         assert!(
-            resp_body["pending_dispatch_events"]["shipment_created"].is_object(),
+            held["shipment_created"].is_object(),
             "shipment_created event must be held"
         );
         assert!(
-            resp_body["pending_dispatch_events"]["shipment_confirmed"].is_object(),
+            held["shipment_confirmed"].is_object(),
             "shipment_confirmed event must be held"
         );
 
@@ -5115,8 +5124,9 @@ mod box_price {
     async fn a_vehicle_move_off_the_rate_card_gets_no_stored_fee() {
         let c = ctx();
         let (payments_url, _) = mock_payments().await;
+        let repo = Arc::new(InMemoryShipmentRepository::new());
         let (server, jwt, _) = build_test_server_with_publisher_and_payments(
-            Arc::new(InMemoryShipmentRepository::new()),
+            Arc::clone(&repo),
             Arc::clone(&c.events) as Arc<dyn EventPublisher>,
             &payments_url,
         );
@@ -5138,7 +5148,7 @@ mod box_price {
         let (status, created) = post(&server, "/v1/shipments", &t, &body).await;
         assert_eq!(status, 201, "{created}");
         assert!(created.get("fee_cents").is_none(), "{created}");
-        assert_eq!(kind_of(&created["pending_dispatch_events"]["shipment_created"]), Some("move"));
+        assert_eq!(kind_of(&held_events(&repo, &created).await["shipment_created"]), Some("move"));
     }
 
     /// The move screen with online payment refused: `standard`, sizes, no token,

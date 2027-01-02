@@ -78,9 +78,12 @@ pub struct Shipment {
     pub payment_intent_id: Option<Uuid>,
     pub payment_status: PaymentRequirement,
     /// Serialized AwbIssued/ShipmentCreated/ShipmentConfirmed event payloads,
-    /// held here while `payment_status == AwaitingPayment` instead of being
-    /// published — see the design spec's note on why this replaces a new
-    /// ShipmentStatus variant. `None` once paid (or if payment was never required).
+    /// saved with the row and kept until all are published, so a broker outage
+    /// loses none. While `payment_status == AwaitingPayment` they are not sent
+    /// at all — see the design spec's note on why this replaces a new
+    /// ShipmentStatus variant. `None` once published.
+    /// Internal: never part of an API answer.
+    #[serde(skip_serializing)]
     pub pending_dispatch_events: Option<serde_json::Value>,
     pub idempotency_key: Option<String>,
     /// When the job is booked to start. `None` for a shipment booked without a

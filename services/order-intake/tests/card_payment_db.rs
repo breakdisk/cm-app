@@ -43,6 +43,10 @@ use logisticos_types::awb::{Awb, ServiceCode, TenantCode};
 struct Recorder {
     published: Mutex<Vec<(String, Value)>>,
     down: AtomicBool,
+    /// One topic that cannot be written while the others can.
+    broken: Mutex<Option<&'static str>>,
+    /// Shipments whose sending was tried: each try begins with `awb.issued`.
+    tried: AtomicUsize,
 }
 
 impl Recorder {
@@ -76,7 +80,11 @@ impl EventPublisher for Recorder {
         payload: &'a str,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<()>> + Send + 'a>> {
         Box::pin(async move {
+            if topic == topics::AWB_ISSUED {
+                self.tried.fetch_add(1, Ordering::SeqCst);
+            }
             anyhow::ensure!(!self.down.load(Ordering::SeqCst), "broker down");
+            anyhow::ensure!(*self.broken.lock().expect("broken") != Some(topic), "topic down");
             let event = serde_json::from_str(payload)?;
             self.published.lock().expect("published").push((topic.to_owned(), event));
             Ok(())
@@ -622,4 +630,112 @@ async fn payments_being_down_leaves_no_order() {
     let out = c.svc.create(packing_order(c.tenant)).await.map(|_| ());
     assert!(matches!(out, Err(AppError::ServiceUnavailable(_))), "{out:?}");
     assert_eq!(rows(&c).await, 0);
+}
+
+/// A packing visit paid in cash: an ordinary booking.
+async fn cash_booking(c: &Ctx) -> Uuid {
+    let mut cmd = packing_order(c.tenant);
+    cmd.pay_by_card = false;
+    let made = c.svc.create(cmd).await.expect("cash booking");
+    let answer = serde_json::to_value(&made.shipment).expect("json");
+    assert!(answer.get("pending_dispatch_events").is_none(), "held events are not for the caller");
+    made.shipment.id.inner()
+}
+
+async fn sweep(c: &Ctx) -> usize {
+    c.svc.sweep_held_events(chrono::Duration::minutes(1)).await.expect("sweep")
+}
+
+#[tokio::test]
+async fn a_booking_made_while_the_broker_is_down_is_announced_by_the_sweep() {
+    let Some(c) = ctx().await else { return };
+    let _alone = SWEEPING.lock().await;
+    c.events.down.store(true, Ordering::SeqCst);
+    let id = cash_booking(&c).await;
+    assert!(stored(&c, id).await.held);
+    c.events.down.store(false, Ordering::SeqCst);
+    untouched_for_an_hour(&c, &[id]).await;
+    sweep(&c).await;
+    sweep(&c).await;
+    assert_eq!(c.events.topics_for(id), ALL_THREE);
+    assert!(!stored(&c, id).await.held);
+}
+
+/// A shop is messaged, and a customer's orders counted, on each of these.
+#[tokio::test]
+async fn one_broken_topic_does_not_send_the_others_again() {
+    let Some(c) = ctx().await else { return };
+    let _alone = SWEEPING.lock().await;
+    *c.events.broken.lock().expect("broken") = Some(topics::AWB_ISSUED);
+    let id = cash_booking(&c).await;
+    for _ in 0..2 {
+        untouched_for_an_hour(&c, &[id]).await;
+        sweep(&c).await;
+    }
+    assert_eq!(c.events.topics_for(id), [topics::SHIPMENT_CREATED, topics::SHIPMENT_CONFIRMED]);
+    assert!(stored(&c, id).await.held);
+
+    *c.events.broken.lock().expect("broken") = None;
+    untouched_for_an_hour(&c, &[id]).await;
+    sweep(&c).await;
+    assert_eq!(c.events.topics_for(id), [topics::SHIPMENT_CREATED, topics::SHIPMENT_CONFIRMED, topics::AWB_ISSUED]);
+    assert!(!stored(&c, id).await.held);
+}
+
+#[tokio::test]
+async fn a_shipment_that_moved_on_unannounced_is_reported_until_it_is_finished() {
+    let Some(c) = ctx().await else { return };
+    let _alone = SWEEPING.lock().await;
+    c.events.down.store(true, Ordering::SeqCst);
+    let id = cash_booking(&c).await;
+    for (status, reported) in [("at_hub", true), ("delivered", false)] {
+        sqlx::query("UPDATE order_intake.shipments SET status = $2, created_at = NOW() - INTERVAL '25 hours' WHERE id = $1")
+            .bind(id)
+            .bind(status)
+            .execute(&c.pool)
+            .await
+            .expect("seed");
+        let (_, ids) = c.svc.repo.stale_held().await.expect("stale");
+        assert_eq!(ids.contains(&id), reported, "{status}");
+    }
+}
+
+#[tokio::test]
+async fn a_booking_made_with_the_broker_up_is_announced_once() {
+    let Some(c) = ctx().await else { return };
+    let id = cash_booking(&c).await;
+    assert_eq!(c.events.topics_for(id), ALL_THREE);
+    assert!(!stored(&c, id).await.held);
+}
+
+#[tokio::test]
+async fn a_booking_cancelled_before_it_was_announced_never_is() {
+    let Some(c) = ctx().await else { return };
+    let _alone = SWEEPING.lock().await;
+    c.events.down.store(true, Ordering::SeqCst);
+    let id = cash_booking(&c).await;
+    cancel(&c, id).await;
+    c.events.down.store(false, Ordering::SeqCst);
+    untouched_for_an_hour(&c, &[id]).await;
+    sweep(&c).await;
+    assert_eq!(announced(&c, id), 0);
+}
+
+#[tokio::test]
+async fn a_sweep_gives_up_while_the_broker_is_down() {
+    let Some(c) = ctx().await else { return };
+    let _alone = SWEEPING.lock().await;
+    c.events.down.store(true, Ordering::SeqCst);
+    let mut ids = Vec::new();
+    for _ in 0..5 {
+        ids.push(cash_booking(&c).await);
+    }
+    untouched_for_an_hour(&c, &ids).await;
+    c.events.tried.store(0, Ordering::SeqCst);
+    assert_eq!(sweep(&c).await, 0);
+    assert_eq!(c.events.tried.load(Ordering::SeqCst), 3);
+    // Not left for other tests' sweeps.
+    for id in ids {
+        c.svc.repo.clear_held(id).await.expect("clear");
+    }
 }
