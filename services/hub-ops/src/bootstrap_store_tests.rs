@@ -1616,7 +1616,7 @@ async fn parcels_of_a_closed_partner_go_to_own_drivers() {
     let (container, st, body) = w.open_two().await;
     assert_eq!(st, StatusCode::OK, "{body}");
     assert_eq!(body["not_sent_to_partner"],
-        "Sample Partner cannot take last mile work: proof expired. The parcels went to your own drivers.");
+        "Sample Partner cannot take last mile work: the proof for its last mile service has run out. Open Carriers, choose the partner, and look at its services. The parcels went to your own drivers.");
     assert_eq!(w.container_status(container).await, "deconsolidated");
     assert!(w.published(topics::HUB_CARRIER_BOOKING_REQUESTED).is_empty());
     let sent = w.published(topics::HUB_DISPATCH_REQUESTED);
@@ -1636,7 +1636,7 @@ async fn an_auto_rule_drops_a_closed_fallback_partner() {
     let (_, st, body) = w.open_two().await;
     assert_eq!(st, StatusCode::OK, "{body}");
     assert_eq!(body["not_sent_to_partner"],
-        "Sample Partner cannot take last mile work: proof expired. The parcels went to your own drivers.");
+        "Sample Partner cannot take last mile work: the proof for its last mile service has run out. Open Carriers, choose the partner, and look at its services. The parcels went to your own drivers.");
     let sent = w.published(topics::HUB_DISPATCH_REQUESTED);
     assert_eq!(sent.len(), 2);
     assert!(sent.iter().all(|e| e["fallback_carrier_id"].is_null()), "{sent:?}");
@@ -1660,7 +1660,7 @@ async fn a_partner_carrier_does_not_know_does_not_block_the_container() {
     let (container, st, body) = w.open_two().await;
     assert_eq!(st, StatusCode::OK, "{body}");
     assert_eq!(body["not_sent_to_partner"],
-        "This partner cannot take last mile work: unknown partner. The parcels went to your own drivers.");
+        "This partner cannot take last mile work: it is not on your list of partners. Open Carriers, choose the partner, and look at its services. The parcels went to your own drivers.");
     assert_eq!(w.container_status(container).await, "deconsolidated");
     assert_eq!(w.published(topics::HUB_DISPATCH_REQUESTED).len(), 2);
     assert!(w.carrier_requests().is_empty());
@@ -1730,7 +1730,7 @@ async fn a_rule_naming_a_closed_partner_cannot_be_saved() {
         let (st, body) = w.save_rule(routing, Some(w.store)).await;
         assert_eq!(st, StatusCode::CONFLICT, "{body}");
         assert!(body["error"]["message"].as_str().unwrap_or("")
-            .ends_with("Sample Partner cannot take last mile work: proof expired"), "{body}");
+            .ends_with("Sample Partner cannot take last mile work: the proof for its last mile service has run out. Open Carriers, choose the partner, and look at its services."), "{body}");
     }
     assert_eq!(w.rules().await, 0);
     assert_eq!(*w.partners.asked.lock().unwrap(), [(w.tenant, w.store), (w.tenant, w.store)]);

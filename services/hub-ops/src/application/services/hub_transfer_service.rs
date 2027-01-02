@@ -409,7 +409,7 @@ impl HubTransferService {
         let not_sent_to_partner = route
             .not_sent_to_partner
             .filter(|_| routed > 0)
-            .map(|why| format!("{why}. The parcels went to your own drivers."));
+            .map(|why| format!("{why} The parcels went to your own drivers."));
         Ok(Deconsolidated { container, not_sent_to_partner })
     }
 
@@ -443,7 +443,7 @@ impl HubTransferService {
             // A rule saved before a partner was required.
             (RoutingType::Carrier, None) => self
                 .enforce_partners
-                .then(|| "The rule for this zone names no partner".to_owned()),
+                .then(|| "The rule for this zone names no partner.".to_owned()),
             (_, Some(carrier_id)) => self.partner_refusal(tenant_id, carrier_id, "container_opening").await?,
         };
         if route.not_sent_to_partner.is_some() {
@@ -472,7 +472,7 @@ impl HubTransferService {
                     "partner service closed"
                 );
                 let name = if partner.is_empty() { "This partner" } else { partner.as_str() };
-                Ok(refused.then(|| format!("{name} cannot take last mile work: {}", reason.replace('_', " "))))
+                Ok(refused.then(|| closed_message(name, &reason)))
             }
             Err(error) => {
                 tracing::warn!(
@@ -779,4 +779,49 @@ fn master_awb_strings(container: &Container) -> Vec<String> {
 
 fn business_rule<E: std::fmt::Display>(e: E) -> AppError {
     AppError::BusinessRule(e.to_string())
+}
+
+/// What staff read when a partner may not be handed parcels. `reason` is
+/// carrier's code; one this service does not know reads as closed.
+fn closed_message(partner: &str, reason: &str) -> String {
+    let why = match reason {
+        "partner_not_active" => "the partner is not active",
+        "not_offered" => "the partner has not applied for last mile",
+        "not_approved" => "its last mile service is not approved",
+        "stopped" => "its last mile service was stopped",
+        "paused" => "its last mile service is paused",
+        "proof_expired" => "the proof for its last mile service has run out",
+        "pickup_not_open" => "its pickup service is not open",
+        "no_price_card" => "it has no price card",
+        "unknown_partner" => "it is not on your list of partners",
+        _ => "its last mile service is closed",
+    };
+    format!("{partner} cannot take last mile work: {why}. Open Carriers, choose the partner, and look at its services.")
+}
+
+#[cfg(test)]
+mod closed_message_tests {
+    use super::closed_message;
+
+    #[test]
+    fn each_reason_reads_as_words_and_says_where_to_fix_it() {
+        for (reason, why) in [
+            ("partner_not_active", "the partner is not active"),
+            ("not_offered", "the partner has not applied for last mile"),
+            ("not_approved", "its last mile service is not approved"),
+            ("stopped", "its last mile service was stopped"),
+            ("paused", "its last mile service is paused"),
+            ("proof_expired", "the proof for its last mile service has run out"),
+            ("pickup_not_open", "its pickup service is not open"),
+            ("no_price_card", "it has no price card"),
+            ("unknown_partner", "it is not on your list of partners"),
+            ("something_new", "its last mile service is closed"),
+        ] {
+            assert_eq!(
+                closed_message("Sample Partner", reason),
+                format!("Sample Partner cannot take last mile work: {why}. Open Carriers, choose the partner, and look at its services."),
+                "{reason}",
+            );
+        }
+    }
 }
