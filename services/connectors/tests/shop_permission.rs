@@ -17,6 +17,8 @@ use logisticos_outbound::OutboundClient;
 use tower::ServiceExt;
 use uuid::Uuid;
 
+mod support;
+
 struct NoShops;
 
 #[async_trait]
@@ -26,6 +28,9 @@ impl CredentialsRepository for NoShops {
     async fn delete(&self, _t: Uuid, _p: &str) -> AppResult<()> { Ok(()) }
     async fn claim_due_syncs(&self, _limit: i64) -> AppResult<Vec<ConnectorCredentials>> { Ok(vec![]) }
     async fn record_sync_result(&self, _id: Uuid, _error: Option<&str>) -> AppResult<()> { Ok(()) }
+    async fn set_pickup_address(
+        &self, _t: Uuid, _p: &str, _a: &logisticos_connectors::domain::entities::PickupAddress,
+    ) -> AppResult<bool> { Ok(true) }
     async fn list_for_tenant(&self, _t: Uuid) -> AppResult<Vec<ConnectorCredentials>> { Ok(vec![]) }
 }
 
@@ -35,6 +40,7 @@ fn app() -> Router {
     router(AppState {
         svc: Arc::new(ConnectorService::new(
             Arc::new(NoShops),
+            Arc::new(support::NoDatabase::default()),
             Arc::new(OrderIntakeClient::new("http://127.0.0.1:9".into())),
             Arc::new(CompanyCheck::new("http://127.0.0.1:9".into())),
         )),

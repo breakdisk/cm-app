@@ -16,12 +16,14 @@ use logisticos_auth::{claims::Claims, jwt::JwtService};
 use logisticos_connectors::adapters::{shopify, shopify_catalog, woocommerce, woocommerce_catalog};
 use logisticos_connectors::api::http::{router, AppState};
 use logisticos_connectors::application::ConnectorService;
-use logisticos_connectors::domain::entities::{ConnectorCredentials, Platform};
+use logisticos_connectors::domain::entities::{ConnectorCredentials, PickupAddress, Platform};
 use logisticos_connectors::domain::repositories::CredentialsRepository;
 use logisticos_connectors::infrastructure::company_check::CompanyCheck;
 use logisticos_connectors::infrastructure::order_intake_client::OrderIntakeClient;
 use logisticos_errors::AppResult;
 use logisticos_outbound::OutboundClient;
+
+mod support;
 
 #[derive(Default)]
 struct Saved(Mutex<Vec<ConnectorCredentials>>);
@@ -43,6 +45,9 @@ impl CredentialsRepository for Saved {
     }
     async fn claim_due_syncs(&self, _: i64) -> AppResult<Vec<ConnectorCredentials>> {
         Ok(Vec::new())
+    }
+    async fn set_pickup_address(&self, _: Uuid, _: &str, _: &PickupAddress) -> AppResult<bool> {
+        Ok(true)
     }
     async fn record_sync_result(&self, _: Uuid, _: Option<&str>) -> AppResult<()> {
         Ok(())
@@ -70,6 +75,7 @@ async fn save(saved: Arc<Saved>, platform: &str, config: Value) -> u16 {
     let app = router(AppState {
         svc: Arc::new(ConnectorService::new(
             saved,
+            Arc::new(support::NoDatabase::default()),
             order_intake,
             Arc::new(CompanyCheck::new("http://identity:8001".into())),
         )),

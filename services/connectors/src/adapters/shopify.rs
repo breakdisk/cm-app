@@ -155,6 +155,7 @@ pub fn map_to_command(
         tenant_slug:       creds.tenant_slug.clone(),
         source_platform:   "shopify".into(),
         external_order_id: Some(order.id.to_string()),
+        idempotency_key:   None,
         customer_name,
         customer_phone,
         customer_email,
@@ -249,8 +250,7 @@ pub async fn push_tracking_back(
 fn build_origin_address(creds: &ConnectorCredentials) -> AppResult<AddressPayload> {
     let cfg = creds.origin_address().ok_or_else(|| {
         AppError::Validation(
-            "Connector credentials missing origin_address configuration. \
-             Please configure your pickup address in the LogisticOS connector settings.".into(),
+            "This shop has no pickup address. Add one, then try the order again.".into(),
         )
     })?;
 
@@ -259,7 +259,7 @@ fn build_origin_address(creds: &ConnectorCredentials) -> AppResult<AddressPayloa
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty())
             .map(str::to_string)
-            .ok_or_else(|| AppError::Validation(format!("origin_address.{key} is required")))
+            .ok_or_else(|| AppError::Validation(format!("The pickup address of this shop has no {}.", key.replace('_', " "))))
     };
 
     Ok(AddressPayload {
