@@ -235,6 +235,9 @@ pub struct InternalCreateShipmentCommand {
     pub tenant_slug:       String,
     pub source_platform:   String,    // "shopify" | "woocommerce"
     pub external_order_id: Option<String>,
+    /// The same key gives the same shipment back instead of a second one.
+    #[serde(default)]
+    pub idempotency_key:   Option<String>,
 
     #[validate(length(min = 1, max = 200))]
     pub customer_name:    String,

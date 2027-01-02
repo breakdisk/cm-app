@@ -607,3 +607,40 @@ async fn an_internal_status_change_stays_inside_the_named_tenant() {
         assert_eq!(now, stored);
     }
 }
+
+/// connectors repeats an order whose answer it never saw.
+#[tokio::test]
+async fn a_shop_order_sent_twice_under_one_key_is_one_shipment() {
+    std::env::set_var(logisticos_auth::internal::SECRET_ENV, "billing-facts-test");
+    let Some(pool) = pool().await else { return };
+    let (app, _) = app(&pool).await;
+    let tenant = Uuid::new_v4();
+    let address = json!({ "line1": "1 Test Street", "city": "Makati", "province": "Metro Manila",
+                          "postal_code": "1200", "country_code": "PH" });
+    let key = format!("shop-order:{}", Uuid::new_v4());
+    let send = |key: Option<String>| {
+        let body = json!({
+            "tenant_id": tenant, "merchant_id": Uuid::new_v4(), "tenant_slug": "demo",
+            "source_platform": "woocommerce", "external_order_id": "1", "idempotency_key": key,
+            "customer_name": "Test Buyer", "customer_phone": "+639170000000",
+            "origin": address, "destination": address, "service_type": "standard", "weight_grams": 500
+        });
+        let app = app.clone();
+        async move {
+            let request = Request::builder().method("POST").uri("/v1/internal/shipments")
+                .header("content-type", "application/json")
+                .header(logisticos_auth::internal::HEADER, logisticos_auth::internal::secret())
+                .body(Body::from(body.to_string())).expect("request");
+            let response = app.oneshot(request).await.expect("response");
+            assert_eq!(response.status().as_u16(), 201);
+            let bytes = response.into_body().collect().await.expect("body").to_bytes();
+            serde_json::from_slice::<Value>(&bytes).expect("json")["awb"].clone()
+        }
+    };
+    let first = send(Some(key.clone())).await;
+    assert_eq!(send(Some(key)).await, first);
+    assert_eq!(stored(&pool, tenant).await, 1);
+    // A caller that sends none, as before this field existed.
+    assert_ne!(send(None).await, first);
+    assert_eq!(stored(&pool, tenant).await, 2);
+}
