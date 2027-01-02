@@ -193,7 +193,8 @@ paths:
         Returns pricing quotes from all active carriers that cover the specified
         service type and weight. Results are sorted by total estimated cost ascending
         (cheapest first). Only carriers with matching rate cards are returned.
-        A partner-bound login is shown its own price only.
+        A partner's login is shown its own price only, and is refused with 403
+        when it names no partner.
 
         This endpoint powers the AI carrier selection and is also exposed directly
         to operations staff for manual carrier override decisions.
@@ -842,7 +843,10 @@ paths:
           description: >-
             Offers, cheapest first, or why there are none. While partner services
             are enforced, a question without `placed_order` leaves out partners
-            whose Balikbayan Box service is not open. Each offer's
+            whose Balikbayan Box service is not open. When that leaves none, the
+            answer keeps `has_rates: true` with no offers and no reason, so the
+            customer is asked to choose again; the same when `carrier_id` names a
+            partner left out this way. Each offer's
             `member_discounts` says whether its partner accepts level discounts,
             as the card version that was priced had it.
         "422":

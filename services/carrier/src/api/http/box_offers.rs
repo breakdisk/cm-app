@@ -91,11 +91,22 @@ pub async fn internal_box_offers(
             saved.push((id, name, card));
         }
     }
+    let had_cards = !saved.is_empty();
+    let named = req.request.carrier_id;
+    let had_named = saved.iter().any(|(id, ..)| Some(*id) == named);
     // A placed order is priced whatever the partner's service says now.
     if !req.placed_order {
         keep_open(&state, req.tenant_id, &mut saved, "box_offers").await?;
     }
-    Ok(Json(answer(&cards(&saved), &req.request)))
+    let mut priced = answer(&cards(&saved), &req.request);
+    // Closing a partner is not "no partner rates": the customer is asked to
+    // choose again, not moved to the company's own price.
+    priced.has_rates |= had_cards;
+    // Nor is it a route the named partner does not serve.
+    if had_named && !saved.iter().any(|(id, ..)| Some(*id) == named) {
+        priced.reason = None;
+    }
+    Ok(Json(priced))
 }
 
 /// `POST /v1/internal/packing-offers`

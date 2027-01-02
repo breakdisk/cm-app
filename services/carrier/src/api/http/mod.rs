@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use logisticos_auth::middleware::AuthClaims;
-use logisticos_auth::partner::{partner_access, PartnerAccess};
+use logisticos_auth::partner::{resolve_partner_access, PartnerAccess};
 use logisticos_auth::rbac::{permissions, shipments_tenant_wide};
 use logisticos_errors::AppError;
 
@@ -423,9 +423,11 @@ async fn rate_shop(
     use logisticos_types::TenantId;
     claims.require_permission(permissions::CARRIERS_READ)?;
     let tenant_id = TenantId::from_uuid(claims.tenant_id);
+    // A partner's login is shown its own price, not its competitors'. One that
+    // names no partner is refused whatever the rollout switch says.
+    let access = resolve_partner_access(&claims, true)?;
     let mut quotes = state.carrier_svc.shop_rates(&tenant_id, &q.service_type, q.weight_kg).await?;
-    // A partner's login is shown its own price, not its competitors'.
-    if let PartnerAccess::Scoped(pid) = partner_access(&claims)? {
+    if let PartnerAccess::Scoped(pid) = access {
         quotes.retain(|quote| quote.carrier_id == pid);
     }
     Ok::<_, AppError>((StatusCode::OK, Json(serde_json::json!({"quotes": quotes}))))

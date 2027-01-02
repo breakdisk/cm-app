@@ -456,10 +456,16 @@ async fn a_closed_partner_gets_no_box_or_packing_offer() {
     let (s, b) = packing_of(&w, &services, true).await;
     assert_eq!((s, offered(&b, "partners")), (StatusCode::OK, only(&[w.rival])), "{b}");
 
-    // With none open it is as with no partner rates: the usual price applies.
+    // Naming the closed partner is not a route it does not serve.
+    let asked_for_mine = json!({ "carrier_id": w.mine });
+    let (_, b) = box_offers(&w, &services, true, asked_for_mine).await;
+    assert_eq!(b, json!({ "has_rates": true, "offers": [], "reason": null }));
+
+    // With none open the company still has partner rates: the customer is asked
+    // to choose again and is not moved to the usual price.
     services.stop(w.rival, Service::BalikbayanBox);
     let (_, b) = box_offers(&w, &services, true, json!({})).await;
-    assert_eq!(b, json!({ "has_rates": false, "offers": [], "reason": null }));
+    assert_eq!(b, json!({ "has_rates": true, "offers": [], "reason": null }));
     let (_, b) = packing_of(&w, &services, true).await;
     assert_eq!(b, json!({ "partners": [] }));
 }
@@ -579,9 +585,21 @@ async fn a_partner_sees_only_its_own_price_in_the_calculator() {
                 .body(Body::empty())
                 .expect("request");
             let resp = app.oneshot(req).await.expect("response");
-            assert_eq!(resp.status(), StatusCode::OK);
+            let status = resp.status();
             let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body");
-            offered(&serde_json::from_slice(&bytes).expect("json"), "quotes")
+            (status, serde_json::from_slice::<Value>(&bytes).unwrap_or_default())
+        }
+    };
+    // Refused with the rollout switch off (the default here) as with it on.
+    let (status, b) = quoted(w.claims("partner", None)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{b}");
+    assert!(b.get("quotes").is_none(), "{b}");
+    let quoted = |claims: Claims| {
+        let asked = quoted(claims);
+        async move {
+            let (status, b) = asked.await;
+            assert_eq!(status, StatusCode::OK, "{b}");
+            offered(&b, "quotes")
         }
     };
     assert_eq!(quoted(w.partner()).await, only(&[w.mine]));
